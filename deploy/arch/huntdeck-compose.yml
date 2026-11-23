@@ -1,0 +1,53 @@
+# Self-hosted HuntDeck (program/scope intake feed) — HackerOne + Bugcrowd only.
+# Bound strictly to loopback; Hackbot reads it at http://127.0.0.1:8088 (config.huntdeck_url).
+#
+# Usage:
+#   cp huntdeck-compose.yml ~/.config/hackbot/huntdeck/compose.yml
+#   docker compose -f ~/.config/hackbot/huntdeck/compose.yml up -d
+#
+# Set HUNTDECK_IMAGE to the pinned image digest you build/pull (e.g. huntdeck@sha256:...).
+# Platform credentials live in ~/.config/hackbot/huntdeck/.env (never committed):
+#   H1_USERNAME=...  H1_API_TOKEN=...  BUGCROWD_TOKEN=...
+
+name: huntdeck
+
+services:
+  huntdeck:
+    image: ${HUNTDECK_IMAGE:-huntdeck:local}
+    container_name: huntdeck
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:8088"
+    env_file:
+      - .env
+    environment:
+      HUNTDECK_BIND: "0.0.0.0:8088"
+      HUNTDECK_PLATFORMS: "hackerone,bugcrowd"
+      HUNTDECK_ENABLE_HACKERONE: "true"
+      HUNTDECK_ENABLE_BUGCROWD: "true"
+      HUNTDECK_ENABLE_INTIGRITI: "false"
+      HUNTDECK_ENABLE_YESWEHACK: "false"
+      HUNTDECK_ENABLE_FEDERACY: "false"
+      HUNTDECK_DB_PATH: "/data/huntdeck.sqlite"
+      HUNTDECK_REFRESH_INTERVAL_MIN: "60"
+    volumes:
+      - huntdeck-data:/data
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  huntdeck-data:

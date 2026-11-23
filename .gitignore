@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments
+.venv/
+venv/
+.env
+
+# Hackbot runtime state
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite*
+*.db
+*.db-*
+*.sock
+*.token
+var/
+artifacts/
+bundles/
+.private/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
