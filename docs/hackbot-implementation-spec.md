@@ -1,221 +1,193 @@
-# Hackbot — Implementation Specification (v4.1 Final — Frozen)
+# Hackbot — Implementation Specification (v5.1 Final — Frozen)
 
-*(Structured strictly per Matt Pocock's `to-spec` template: Problem Statement, Solution, Extensive User Stories, Implementation Decisions with concrete SQLite/JSON contracts and zero brittle code paths, Testing Decisions at highest seams, Out of Scope, and Phased Build Roadmap with `S1`/`M2` Experiment Gates and Calibration LAST.)*
+*(Structured strictly per Matt Pocock's `to-spec` template: Problem Statement, Solution, Extensive User Stories, Implementation Decisions with concrete 7-table SQLite/JSON contracts and zero brittle code paths, Testing Decisions at highest seams, Out of Scope, and Phased Build Roadmap with Role-Agnostic Build First, Phase 1 `Arc S1/M2` Gate, and Single-Model Conveyor Eval #2 vs. Eval #1 Comparison LAST.)*
 
 ---
 
 ## Problem Statement
 
-As a solo security researcher operating on a single local Arch Linux laptop (Ryzen 5 5600H, 16 GB RAM + 8 GB `zram` + 16 GB swap, GTX 1650, \$0 cloud spend) with Daemon/Zeron (`zgx`) and Droid, ad-hoc bug hunting fails in five concrete ways:
-1. **2026 Duplicate Decay & Signal Accuracy:** Rival clusters sweep top-level IDORs and low-friction public surfaces rapidly—so noisy sprays from one residential IP risk WAF bans, shallow ephemeral passes miss `\$3k–\$15k` nested foreign-key bugs, and `Informative` or `Not Applicable` closures tank HackerOne Signal below 3.0.
-2. **Codebase & Containment Friction:** Mismatching real `daemon-v2` internals (Daemon port `27690` vs `27654`, airgapped `show_visual` callbacks, `mitmproxy` OpenSSL TLS re-termination vs `curl_cffi`, or WAL `-shm` file locks across processes) breaks containment and stability before hunting starts.
-3. **Weak-Model Coverage Gaps vs. Checkbox Theater:** Open-weight Flash models skip classic checks when unguided, yet forcing 14-row `Stop` hooks induces dummy `GET /` checkbox theater while bloated skills ruin routing.
-4. **Silent False Negatives & Imperfect Supervision:** Weak workhorses quietly exit with 0 Claims when stumped, naive blind-falsifier kills bury genuine one-shot/race bugs, and naive auth stripping breaks CSRF/JWT/OAuth testing.
-5. **Operator Setup & Attention Drain:** Routine scope checks, platform polling, proxy debugging, manual multi-account setup, and manual report assembly pull the operator away from final finding review.
+As a solo security researcher operating on one laptop (building ~90% first on Windows, then cutting over to barebones Arch Linux with Ryzen 5 5600H, 16 GB RAM + 8 GB `zram` + 16 GB swap, GTX 1650, \$0 cloud spend) with Daemon/Zeron (`zgx`) and Droid, ad-hoc and unguided hunting fail in five concrete ways:
+1. **Wide-Context Skimming & Developer-Comment Anchoring:** As measured on our `Arc (S1, M2)` blind eval (`0/2` across 5 unguided High models), dumping ~1,200 files at once without focused slicing, bug-bounty rules, comment-skeptic framing, bidirectional dataflow checks, or local executable tests induces shallow config/version-diff reports while critical bugs (`S1`, `M2`) sit right beneath confident developer safety comments.
+2. **2026 Signup Walls & HackerOne Signal Math:** ~75% of closed black-box SaaS targets erect CAPTCHAs, SMS/card gates, or WAF bans from one residential IP, while `Informative` (`0`) and `Not Applicable` (`-5`) closures mathematically tank HackerOne Signal below 3.0.
+3. **Codebase Containment & Workstream Leaks:** Droid's built-in `DroidSandboxManager` `allowedDomains: []` still prepends 23 `DEFAULT_FACTORY_DOMAINS` + injects SRT proxies (`60s` hangs instead of kernel `ENETUNREACH`) and mutates the process-wide `SandboxService` singleton in `droid daemon`; meanwhile, `workstream_launch.rs` drops per-chat autonomy and `DROID_SESSION_OPTION`, and `restrictToolIds: []` fails open.
+4. **Orchestration, Auth Recovery & Blind-Spot Risks:** Without a persisted `runs` SQLite table, `hackbot.gateway` lacks O(1) crash-safe `HB_CAP_TOKEN` validation/recovery; dropping all post-run checks when shallow noise fails Brake 1 leaves Conveyor blind to automatic Workstream promotion; dropping every deterministic captured-flow ID swap wastes free IDOR sweeps; and letting `Neon` verify its own or High/Critical claims invites same-family blind spots.
+5. **Premature Specialization Risk:** Hardcoding permanent model roles (`scout`/`prover`/drops) from an unguided static eval locks stereotypes before testing candidate models one at a time inside the real finished Hackbot setup.
 
 ---
 
 ## Solution
 
-Build **one clean Linux-native Python user service (`hackbot`, under `systemd --user`)** backed by **one SQLite `WAL` database (`hunt.sqlite`)** + **Program Twin** & structured **`target_facts` Briefs**, **self-hosted HuntDeck Docker (`mem_limit: 512m`, scoped strictly to HackerOne + Bugcrowd)**, **5-minute direct watchers**, and **only two surgical `daemon-v2` Droid primitives** on Daemon Engine IPC port **`27690`** (zero sandbox fork!), presenting a zero-debug UX in **Hackbot HQ** via active-turn read-only `show_visual` cards paired with native **`AskUser` (`respond_to_input`)** pills and slash commands:
-- **2026 Freshness, Program Twins, Direct Watchers & `signal_bootstrap` → `bounty_ev`:** Maintain compounding Program Twins (`client_symbols`, `endpoint_graph`) on HackerOne + Bugcrowd; fire low-RPS surgical Fast-Strikes (< 1–2 RPS) on exact AST set-diffs & CT/JS/Git changes; clear 3 clean `Resolved` H1 reports in `signal_bootstrap` (banning Low/Info/accepted-risk noise since `Duplicate` is excluded from Signal while `Informative`/`N/A` tank it), then switch to `bounty_ev`.
-- **Two-Part `Gemini 4 Neon` Supervision** (`agy` over Daemon IPC; **`Opus 4.8` via Zeron's Droid harness `custom:claude-plan-opus-4-8`**, using its verified `CLAUDE_CODE_ENTRYPOINT=daemon` relay as fallback / optional 3rd juror): Deterministic Python drops obvious exclusions (< 50 ms); `Neon` handles scope sign-off, routing/promotion, **Part A automatic 0-Claim `Exit Audits`**, and **Part B typed evidence-gated `hb ask-neon`** calls—escalating to you only for genuine high-risk legal ambiguity (**Final Submission** stays strictly human-only).
-- **Pure Capability-Socket Airgap, Test Session Store & Dual-Paired `opencode browse`:** Using stock Droid **`bwrap --unshare-net`** (`allowedDomains: []` + **`allowUnixSockets: ["/run/hackbot/hb.sock"]`**, natively supported at `DroidSandboxManager.ts:1320-1333`), zero network exists inside the agent sandbox (`hunt.sqlite*` hidden `0600` on host). Host `hackbot.gateway` dials upstream natively with **`curl_cffi.requests.AsyncSession(impersonate="chrome131")`** and attaches disposable test-account credentials (`sessions` table for `user_a`/`user_b`/`admin`; agents inspect test tokens directly while `hb pack` scrubs sensitive tokens on report export, and real Host Chrome Gmail/H1/Bugcrowd/`~/.daemon/ipc-token` credentials stay strictly outside `bwrap`). Browser A (`hunt-browser` w/ `--proxy-server` + `--host-resolver-rules`) runs `hb browse` (`execute`, `snapshot`, `network`, `console`, `recording`, `screenshot_diff`, `webmcp`, `hb js unlock-flags`); Host Chrome (Browser B, never exposed to agents) lets host-side `hackbot.orchestrator` run `hb otp read` & Brake 3 `browse handoff`. CAPTCHA, credit-card, SMS, and manual enterprise-onboarding walls auto-drop cleanly.
-- **`hb sweep` + `hb graph-mutate`, Atomic Hypotheses, 5 Skills & Split-Safe Brakes:** Deterministic `hb sweep`, `hb js unlock-flags`, and Foreign-Key Graph Grafting (`hb graph-mutate` via `actor_objects` + Exfil/Mutation Oracles) populate `hypotheses`; `DirectOnly` Conveyor runs close **1–3 assigned Hypotheses** (`Stop`-hook enforced) across **5 v1 skills** (`bb-recon`, `bb-web-authz`, `bb-client-browser`, `bb-whitebox-diff`, `bb-falsify`; Mobile & Native RCE deferred to v2). `Neon` up-front invariants and stateless Flash micro-calls remain explicitly **`S1`/`M2`-gated experiments** before overriding multi-turn Conveyor exploration. Brake 1 precedes Brake 2 Detached Blind Falsifier—where any `REJECT` on a Brake-1 Claim routes to Split/Rebuttal instead of a silent kill. Offline `Haiku 5.5` + `eval-hillclimb` calibration runs **last** in Phase 4.
+Build **one cross-platform Python user service (`hackbot`)**—developed and validated ~90% on Windows (`HB_URL=http://127.0.0.1:27777`), then switched to barebones Arch Linux (`HB_URL=unix:///run/hackbot/hb.sock` + direct 15-line `bwrap --unshare-net` worker wrapper + `8 GB zram`) for Phase 3+ live hunting—paired with **1 tiny targeted Rust fix in `daemon-v2` (`workstream_launch.rs:94-113`)**:
+- **OSS / Hybrid Priority, Pure-Python `intake.py` First (HuntDeck Returns Phase 3) & Flat `var/twins/`:** Run `intake.py` (`bounty-targets-data` deltas, public H1/Bugcrowd scopes, GHSA, 5-min CT/JS-`ETag`/Git watchers; `0 MB` Docker RAM in Phases 1–2), bringing **HuntDeck Docker (`512m`) back in Phase 3** when private invites and full `/api/v1/disclosed` dedup matter. Store sorted flat manifests in `var/twins/<program>/*.txt`, prioritize **OSS / Hybrid H1+Bugcrowd targets**, clear 3 clean `Resolved` reports in `signal_bootstrap` (Signal >= 3.0), then flip to `bounty_ev`.
+- **`hb slice`, Hybrid FK Grafting (`hb sweep` Captured-Flow ID Swap + LLM `hb replay --set`), Kept Workstreams & `Post-Run Neon Review`:** Partition targets via **`hb slice`** (500–2,500 LOC / 3–10 file trust-boundary and destructive state-mutation slices with bidirectional checks, comment-skeptic falsification, bug-bounty rules, upstream-pin guardrails, and executable Tight Loops). Run `hb sweep` (`hb authz-matrix`, a lean ~60-line **deterministic captured-flow ID swap** swapping `UserA`'s `observations.entities_json` IDs into `UserB`'s already-valid captured writes when fields match cleanly at 0 LLM turns, `hb js unlock-flags`, `ast-grep` sink deltas) plus LLM-driven **`hb replay <flow_id> --actor user_b --set json.path=val`**. Whenever a fresh/high-value Conveyor run ends with **0 claims passing Brake 1**, trigger lightweight automatic **`Post-Run Neon Review`** (`PROMOTE_WORKSTREAM | DISPATCH_SLICE | ARCHIVE`) so rich targets promote cleanly into **kept Droid Workstreams (`Ledger` + `Shared Folders` + `SpawnAgent`)**.
+- **Direct `bwrap` Airgap, `HB_URL` + `runs.cap_token_hash`, Test Session Store & Trusted Host Chrome CDP (`@opencode/browse`):** Fix Droid's 23-domain/singleton sandbox leak with a direct 15-line `bwrap --unshare-net` Arch launcher (Windows dev uses `127.0.0.1:27777` + `HB_CAP_TOKEN`). Host `hackbot.gateway` validates tokens in O(1) via `runs`, dials natively via `curl_cffi` `chrome131` (falling back to Browser A on `cf_clearance` drift), and logs to **7-table `hunt.sqlite` (`WAL`) + `var/logs/events.jsonl`**. Browser A (`hunt-browser`) isolates untrusted browsing; **Browser B (Host Chrome via CDP, trusted host helper ONLY — never hunting agents)** drives adaptive H1/Bugcrowd `Stage Draft` (`browse handoff`) and scoped `hb otp read` (with optional headless `imaplib`).
+- **Opposite-Frontier-Family Clean-Room Falsifier → Read-Only GFM Finding Chats → Single-Model Conveyor Eval #2 LAST:** **`Opus 4.8`** falsifies High/Critical claims AND any `Neon`-authored claim; **`Neon`** falsifies workhorse Low/Medium claims (`STAGE`, `REJECT`, or 1 optional `NEEDS_CLARIFICATION`), opening dedicated non-blocking **Read-Only GFM Finding Chats**. Build the full basic Hackbot first (`Arc S1/M2` gate in Phase 1), then run **Eval #2 one candidate model at a time solo in Conveyor mode** and compare side-by-side against **Eval #1** before deciding per-model roles in Phase 4.
 
 ---
 
 ## User Stories
 
-### Intake, Program Twins, HackerOne + Bugcrowd Scope & Fast-Strike
-1. As an operator, I want self-hosted HuntDeck (Docker, capped at `512m` RAM) scoped strictly to **HackerOne + Bugcrowd** (plus private invites & pinned programs) without Cloudflare gates, supplemented by direct 5-minute CT-log, JS-manifest `ETag`, and GitHub security-commit watchers.
-2. As an operator, I want persistent **Program Twin** storage (`client_symbols`, `endpoint_graph`) in `hunt.sqlite` computing exact AST set-differences (`new_symbols EXCEPT client_symbols`) when new bundles or commits land, triggering probes within 60 seconds.
-3. As an operator, I want a `signal_bootstrap` Campaign Mode targeting responsive HackerOne programs/VDPs (> 90% response efficiency, < 3-day triage) with deterministic Medium+ impact and `< 72h` diff regressions—explicitly banning Low/Info/accepted-risk noise—so I clear 3 clean `Resolved` reports (Signal >= 3.0) before `bounty_ev` drops \$0 VDPs.
-4. As an operator, I want deterministic Intake pre-filtering (< 50 ms, 0 LLM tokens) to drop Anti-AI ToS, out-of-scope assets, credit-card/SMS/manual enterprise-sales onboarding walls, CAPTCHA/anti-bot gates, stale low-friction web > 48–72h without diffs, and barren > 14d 0-resolved assets.
-5. As an operator, I want a shared-code sibling detector and Project-Zero Variant Sweeper in `hackbot.intake` scanning approved repos and JS bundles whenever a Finding, HuntDeck disclosure, or GHSA advisory lands.
-6. As an operator, I want every 0–48h drop to enter a low-RPS surgical **Fast-Strike Lane** (Program Twin AST diff, `hb js unlock-flags`, `hb graph-mutate`, automated non-CAPTCHA self-signup `hb authz-matrix`) without firing noisy `ffuf` or generic `nuclei` sprays from my home IP.
+### OSS / Hybrid Intake, Flat Program Twins & Phase 3 HuntDeck
+1. As an operator building ~90% on Windows first without Docker WSL2 overhead, I want pure-Python **`intake.py`** polling `bounty-targets-data`, public H1/Bugcrowd scopes, GHSA, and direct 5-min watchers (`0 MB` Docker RAM in Phases 1–2), and bringing back **self-hosted HuntDeck Docker (`512m`) in Phase 3** when private invites and full historical `/api/v1/disclosed` dedup are needed.
+2. As an operator on one residential IP (< 1–2 RPS) with zero CAPTCHA/SMS/card bypass, I want **Open-Source / Source-Available / Hybrid H1+Bugcrowd programs** prioritized first so agents run fast local `cargo test` / `go test` / `pytest` / Docker Tight Loops and land 3 clean `Resolved` reports in `signal_bootstrap` (Signal >= 3.0) before `bounty_ev` drops \$0 programs.
+3. As an operator, I want canonical sorted text manifests (**`var/twins/<program>/routes.txt`, `graphql_ops.txt`, `flags.txt`, `sinks.txt`**) diffed by exact line set-difference (`new_lines - old_lines`), avoiding SQLite AST bloat and JS minifier churn.
+4. As an operator, I want deterministic Intake filtering (< 50 ms, 0 LLM turns) to drop anti-AI ToS, out-of-scope assets, CAPTCHA/card/SMS/manual-sales walls, and stale surfaces, plus Variant Sweeps across sibling repos.
 
-### Universal `Neon` Supervision, Automatic `Exit Audit` & Two Runtime Tiers
-7. As an operator, I want `Gemini 4 Neon` (`agy` via Daemon IPC) to sign unambiguous **Approved Scope** entries, choose Target routing (`FAST_STRIKE`, `CONVEYOR_1X`, `RACE_2X`, `DEEP_HUNT`, `DROP`), and escalate to me *only* for genuine high-risk legal ambiguity, keeping **Final Submission** unconditionally human-only.
-8. As an operator, I want `hackbot` to run an automatic **Part A `Exit Audit`** whenever a Conveyor Run ends with 0 Claims on a fresh or high-EV Target—sending a <= 40-line Exit Digest (`target_facts`, probed boundaries, top anomalous `flow_id`s, `dead_ends`) to `Neon` before archiving.
-9. As a Conveyor worker, I want a **Part B typed `hb ask-neon`** CLI supporting three evidence-gated intents (`--intent pivot --flows ... --hyp ...`, `--intent promote --flows ... --primitive ...`, `--intent policy --action ...`) rejecting calls lacking real `flow_id` or `file:line` citations.
-10. As an operator, I want `Opus 4.8` configured strictly as a fallback / optional 3rd-family juror via Zeron's Droid harness (`custom:claude-plan-opus-4-8`, NOT Claude Code CLI, using its verified `CLAUDE_CODE_ENTRYPOINT=daemon` relay and `isUsingOverage` guard), with `Haiku 5.5` kept completely offline outside live hunting.
-11. As an operator, I want 2-family blind racing (`pool[0]` + `pool[1]` in parallel) triggered strictly on peak windows (< 48h drops, < 24h >= \$5k commits, >= \$10k rich boundaries, or `Neon` order).
+### Cross-Platform `HB_URL`, `runs` Auth, Direct `bwrap` Airgap & Host Chrome CDP
+5. As an operator building 90% on Windows and deploying to Arch Linux before Phase 3, I want `hackbot.gateway` reachable via **`HB_URL`** (`http://127.0.0.1:27777` Win; `unix:///run/hackbot/hb.sock` Arch) authenticated per run by **`HB_CAP_TOKEN`** resolved in O(1) via **`runs.cap_token_hash`** (restricting Falsifier tokens to `runs.scoped_claim_id` and recovering interrupted runs cleanly across restarts).
+6. As an operator on Arch Linux, I want Hackbot workers wrapped directly in a **15-line `bwrap --unshare-net` launcher** (bypassing `DroidSandboxManager`'s 23 `DEFAULT_FACTORY_DOMAINS` + `HTTP_PROXY` 60s hangs and `SandboxService` singleton leak) so rogue `curl`/sockets fail immediately (`ENETUNREACH`), `0600` `hunt.sqlite*` / `~/.daemon/ipc-token` / `~/.factory` / sibling transcripts stay hidden, and regular `zgx` coding sessions work undisturbed.
+7. As an operator, I want host `hackbot.gateway` to dial upstream natively via **`curl_cffi` `chrome131`** (routing `cf_clearance` drift through Browser A `hb browse execute`), enforce `< 1–2 RPS` jittered caps and WAF/429 breakers, inject disposable `sessions` actors (`user_a`/`user_b`/`admin`), and scrub exports via `hb pack`.
+8. As an operator, I want **Browser A (`hunt-browser`)** isolated (`--proxy-server` + `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`) for agent `hb browse`, while **Browser B (Host Chrome via CDP `@opencode/browse`)** is driven **only by the trusted host helper agent** (zero hunting-agent access) for adaptive **`Stage Draft` (`browse handoff`)** and scoped **`hb otp read`** (with optional headless `imaplib`), keeping final **Submit** strictly human-only.
 
-### Pure Capability-Socket Airgap, Test Session Store & Dual-Paired `opencode browse`
-12. As an operator, I want stock Droid **`bwrap --unshare-net`** configured natively via `DroidSandboxManager.ts:1320-1333` (`allowedDomains: []`, **`allowUnixSockets: ["/run/hackbot/hb.sock"]`**) so agent shells have zero network interfaces (`ENETUNREACH` on rogue outbound sockets) while `droid daemon` stays on host `init_net`—eliminating root daemons, `nftables`, `netns`, and custom sandbox patches.
-13. As an operator, I want host **`hackbot.gateway`** (behind `/run/hackbot/hb.sock`) to enforce `Approved Scope`, block RFC1918/metadata/SNI mismatches and WAF 429 bursts, dial upstream natively via **`curl_cffi.requests.AsyncSession(impersonate="chrome131")`** (authentic BoringSSL JA3/JA4), and write `observations` into host `0600` **`hunt.sqlite*`** files hidden (`denyRead` + `denyWrite`) from `bwrap`.
-14. As a hunting agent, I want a simple **Test Session Store** (`sessions` table managed via `hb session list|get|set`) holding disposable `user_a`/`user_b`/`admin` cookies, headers, and JWTs that I can inspect directly for JWT/OAuth/CSRF analysis, while `hb pack` redacts sensitive tokens and local paths on export and personal Host Chrome / IPC credentials remain strictly outside `bwrap`.
-15. As an operator wanting zero routine setup and airtight isolation, I want **Dual-Paired `opencode browse`** separation: Browser A (`hunt-browser` launched on host with `--proxy-server=http://127.0.0.1:<local_gate_port> --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`) accessed by agents strictly via `hb browse` over `hb.sock` (`execute`, `snapshot`, `network`, `console`, `recording`, `screenshot_diff`, `webmcp`, `hb js unlock-flags`), while Browser B (Host Chrome, never exposed to agents) lets host-side `hackbot.orchestrator` execute `hb otp read --actor <actor> --from-domain <domain>` on the Gmail tab (isolated bounty Gmail profile recommended) and Brake 3 `browse handoff`, auto-dropping CAPTCHA/card/SMS/manual-sales walls.
-16. As an operator, I want impact-gated `interactsh` OAST integrated into `hb`, with bare DNS/HTTP callbacks lacking concrete security impact auto-rejected at Brake 1.
-17. As a hunting agent, I want standard **`DirectOnly`** execution driving a pure-JSON (`--json`) **`hb` CLI** and Python scripts (`import hb` over `/run/hackbot/hb.sock`) with zero QuickJS wrapper errors and zero `Execute` interactive-prompt kill triggers.
-
-### Two Clean `daemon-v2` Primitives, Hackbot HQ UX & 16 GB Arch Resources
-18. As an operator, I want per-session `allowedSkills` persisted in `SessionStore` and passed into per-session callers of `resolveEffectiveSkills`, isolating Hackbot sessions to 1–4 skills without modifying regular coding sessions.
-19. As an operator, I want Conveyor **Blind Falsifiers** spawned by `hackbot.orchestrator` via Daemon RPC (`create_chat`/`initializeSession`) on port **`27690`** (`~/.daemon/ipc-token`) in `/tmp/hb-falsify-<claim_id>`, while Workstream `SpawnAgent` (`spawn-agent.ts`) invokes worktree creation before `core.initializeSession()`, honors `detachSpace: true` (`spawn-agent.ts:197-232` tag guard omitting `spaceId` + isolated `cwd` + `denyRead`), sets `droidShieldEnabled: false`, and enforces `maxDelegationDepth` & `allowedTools`.
-20. As an operator inside Zeron (`zgx`) who never wants to debug HTTP logs, I want **Hackbot HQ** notifications to trigger an HQ turn rendering **read-only `show_visual` Review Cards** paired with **native `AskUser` pills (`respond_to_input`)** and `/stage` / `/reject` / `/more-proof` / `/promote` / `/panic` / `/status` slash commands, serializing arrivals via review queue or `QueueMessage(holdForTurnEnd: true)` when already `awaitingInput`, and calling host `browse handoff` on `Stage Draft`.
-21. As an operator, I want Conveyor Runs to archive cleanly via `Exit Audit` / `Dead End` without sidebar clutter, while `Neon`-promoted Deep Hunts launch a Droid **Workstream + Ledger** pre-seeded with `target_facts`, `hypotheses`, and `dead_ends`, delegating 1–3 specialists on disjoint surfaces.
-22. As an operator on Arch Linux (16 GB RAM + **8 GB `zram`** + 16 GB swap), I want `hackbot` to enforce `light_io` (3–4), `browser` (2 tabs), and `heavy_compute` (strictly 1, holding `semgrep`, `cargo test`, `pytest`, Docker repros under `systemd` `MemoryHigh=6G`, `MemoryMax=8G`, `CPUQuota=75%`).
-
-### Foreign-Key Grafting, Atomic Hypotheses, `S1`/`M2` Gates, 5 v1 Skills & Calibration LAST
-23. As a hunting agent, I want `hb` to auto-render a <= 50-line dated, commit- and `flow_id`-cited **`target_facts` Brief** at session start (writable via `hb fact add`).
-24. As a hunting agent, I want `hb sweep`, `hb js unlock-flags`, and **Cross-Endpoint Foreign-Key Graph Grafting (`hb graph-mutate`)** via `actor_objects` (verified by **Exfiltration** and **Cross-Tenant Mutation Oracles**) to populate concrete endpoint/commit-scoped rows in `hypotheses` (1–3 per Run, `Stop`-hook enforced), catching `$3k–$15k` nested write BOLA bugs.
-25. As a hunting agent, I want **5 lean Matt-Pocock-style v1 runtime skills** (`bb-recon`, `bb-web-authz`, `bb-client-browser`, `bb-whitebox-diff` w/ `security-review-guidelines` hook for `deep-security-review`, and `bb-falsify`) with Mobile & Native RCE deferred to v2 packs.
-26. As an operator fearing regressions from premature shortcuts, I want multi-turn Conveyor exploration preserved as the default baseline until **`Neon` up-front Security Invariants** and **stateless Flash micro-calls** prove zero recall loss in A/B validation on `blindtest-flash/` (`Arc S1` & `M2`).
-27. As an operator, I want Brake 1 followed by Brake 2 (where any `REJECT` on a Brake-1 Claim routes to Split/Rebuttal/`Neon` rather than `DEAD_END`), and Phase 4 **Final-Stage Calibration** (`Haiku 5.5` + `retro` + `eval-hillclimb` on `blindtest-flash/` `S1`/`M2` + curated real targets + **3–4 hardened decoys**) executed last.
+### `hb slice`, Hybrid FK Grafting, `Post-Run Neon Review`, Kept Workstreams & Solo-Conveyor Eval #2
+9. As an operator, I want **`hb slice`** + `Neon` to partition complex targets into **500–2,500 LOC (3–10 file)** slices around trust boundaries (bidirectional dataflow checks) and destructive state transitions (backward-slicing internal fault/restart callers), embedding bug-bounty rules, comment-skeptic falsification, upstream-pin guardrails, and executable Tight Loops.
+10. As an operator, I want `hb sweep` to run **captured-flow ID swaps (~60 lines at 0 LLM turns)** across matching `observations.entities_json` fields on already-valid `UserB` captured write flows (`hb authz-matrix`, `soft404`, CORS, `hb js unlock-flags`), while hunting agents use **`hb replay <flow_id> --actor user_b --set json.path=val`** on harder nested writes and close stuck slices cleanly via `hb hyp close --status blocked`.
+11. As an operator, I want automatic **`Post-Run Neon Review`** whenever a fresh/high-value Conveyor run ends with **0 claims passing Brake 1** so `Neon` can order `PROMOTE_WORKSTREAM`, `DISPATCH_SLICE`, or `ARCHIVE`—driving our **kept Droid Workstreams (`Deep Hunt` w/ `Ledger` + `Shared Folders` + `SpawnAgent`)**, unlocked via `workstream_launch.rs:94-113` alongside exact internal `*-cli` `restrictToolIds` (never fail-open `[]`!), external stall monitoring, and Arch **`DROID_EXECUTABLE` + `lsof`**.
+12. As an operator, I want Brake 1 followed by **1-Step Opposite-Frontier-Family Clean-Room Falsifier** (**`Opus 4.8`** verifying High/Critical claims AND any claim authored by `Neon`; **`Neon`** verifying workhorse Low/Medium claims), outputting `STAGE`, `REJECT(ratchet_note)`, or 1 optional `NEEDS_CLARIFICATION(question)` turn into non-blocking **Read-Only GFM Finding Chats** on port `27690`.
+13. As an operator, I want the **full basic role-agnostic Hackbot built first** (`Arc S1/M2` gate in Phase 1 on Windows), then in Phase 4 run **Single-Model Conveyor Eval #2** (each candidate model run **one at a time solo in Conveyor mode** with all skills & tools active and zero per-model role config), **comparing Eval #2 directly against Eval #1** before assigning any model roles!
 
 ---
 
 ## Implementation Decisions
 
 ### 1. Modules & Ownership Boundaries
-- **`hackbot` (ONE Python package under `systemd --user` on Arch Linux — zero root daemons):**
-  - `hackbot.gateway`: Host-side capability-socket Gateway behind `/run/hackbot/hb.sock` dialing upstream natively via **`curl_cffi.requests.AsyncSession(impersonate="chrome131")`** (authentic Chromium TLS JA3/JA4), enforcing `Approved Scope`, RFC1918/metadata/SNI blocks, < 1–2 RPS jittered rate/WAF breakers, `/panic` socket teardown, disposable test-account `sessions` actor injection (`--actor user_a`), Browser A (`hunt-browser` host proxy w/ `--proxy-server` + `--host-resolver-rules`) `hb browse` mediation (`execute`, `snapshot`, `network`, `console`, `recording`, `screenshot_diff`, `webmcp`, `unlock-flags`), and host-only Browser B OTP extraction (`hb otp read --from-domain ...`) via `hackbot.orchestrator`.
-  - `hackbot.store`: Single SQLite `WAL` store (**`hunt.sqlite`**: `pragma journal_mode=WAL; pragma synchronous=NORMAL; pragma busy_timeout=5000;` w/ FTS5 + JSONB) stored in a host `0600` directory hidden from `bwrap`, exposing `/run/hackbot/hb.sock` with server-enforced `run_id` scoping and read-only `observations`, plus **Program Twin** & **`target_facts` Brief** renderer (<= 50 lines).
-  - `hackbot.intake`: Self-hosted HuntDeck (`512m` cap, **HackerOne + Bugcrowd**) delta/webhook + live `/api/v1/disclosed` & `/api/v1/match` client + direct 5-minute CT/JS-`ETag`/GitHub watchers updating Program Twin AST diffs + deterministic hard pre-filter + Shared-Code Dedup + Project-Zero Variant Sweeper.
-  - `hackbot.orchestrator`: Async event loop (`asyncio`) talking to Daemon Engine IPC (`ZERON_IPC_PORT`, default **`27690`**, configurable fallback `27654` for upstream Zeron, via `~/.daemon/ipc-token`), driving semaphores (`light_io`, `browser`, `heavy_compute` + `systemd` cgroup slice), `Neon` Executive Gate (w/ Zeron-Droid `Opus 4.8` fallback), 0-Claim `Exit Audits`, typed `hb ask-neon` bridge, RPC spawning for Conveyor Falsifiers (`/tmp/hb-falsify-<claim_id>`), `launch_workstream` for Deep Hunts, Hackbot HQ turns (active-turn read-only `show_visual` + `AskUser` `respond_to_input` + serialized queue / `QueueMessage(holdForTurnEnd: true)` when `awaitingInput`), and Brake 3 `Stage Draft` + host `browse handoff`.
-  - `hackbot.gate` + `hackbot.pack`: Zero-token Mechanical Gate library + `hb sweep` / `hb graph-mutate` / `hb js unlock-flags` deterministic engines + submission packager (`hb pack`).
-  - `hackbot.hb`: Unified pure-JSON (`--json`) CLI & importable Python helper (`import hb` over `/run/hackbot/hb.sock`) invoked in **`DirectOnly`** mode via `Execute`.
-- **`daemon-v2` (Exactly 2 Surgical Primitives + Stock `bwrap --unshare-net`):**
-  1. Per-session `allowedSkills` persisted in `SessionStore` via `initializeSession` and threaded through `resolveEffectiveSkills.ts:43` consumers.
-  2. Dual spawning: RPC `create_chat`/`initializeSession` for standalone Conveyor sessions (since `SpawnAgent` at `spawn-agent.ts:319,408` enforces `Orchestrator`-only), plus Workstream `spawn-agent.ts` extended with `model`, `reasoningEffort`, `allowedSkills`, `isolation` (creating git worktrees *before* `core.initializeSession()`, fixing `spawn-agent.ts:210-212`), `detachSpace` (guarding `prepareMissionSession`/`getMissionV2SpaceId` at `spawn-agent.ts:197-202` and omitting `spaceId` in `upsertMissionV2SessionTag` at line `232`, plus isolated `cwd` and `denyRead` on parent transcripts), `droidShieldEnabled: false`, and harness `maxDelegationDepth`/`allowedTools`.
-  *(Zero `DroidSandboxManager.ts` fork: `DroidSandboxManager.ts:1320-1333` natively configures `bwrap --unshare-net` with `allowedDomains: []` + `allowUnixSockets: ["/run/hackbot/hb.sock"]`, plus stock `context-store`, `Ledger`, and `PreToolUse`/`PostToolUse`/`Stop` Hooks.)*
-- **`hackbot-skills` (5 Lean v1 Runtime Skills):** `bb-recon`, `bb-web-authz`, `bb-client-browser`, `bb-whitebox-diff` (w/ `security-review-guidelines` hook), and `bb-falsify`. Offline improvement uses Matt Pocock `retro` + `writing-for-agents` + Droid `eval-hillclimb`. *(Mobile `bb-mobile` and Native RCE `bb-native-rce` deferred cleanly to v2 packs.)*
+- **`hackbot` (ONE Cross-Platform Python Package — Windows Dev → Arch `systemd --user`):**
+  - `hackbot.gateway`: Listens on `HB_URL` (`http://127.0.0.1:27777` Win; `unix:///run/hackbot/hb.sock` Arch), authenticates **`HB_CAP_TOKEN`** in O(1) via `runs.cap_token_hash` (enforcing read/replay-only `scoped_claim_id` isolation for Clean-Room Falsifiers), enforces `Approved Scope`, blocks RFC1918/metadata/SNI mismatches and WAF 429 bursts, dials via `curl_cffi` `chrome131` (Browser A fallback on `cf_clearance` drift), injects `sessions` actors, indexes `entities_json` on captured flows, and mediates Browser A (`hunt-browser`).
+  - `hackbot.store`: Host-side **7-table `hunt.sqlite` (`WAL`)** + FTS5 + JSONB (`0600` host dir hidden from Arch `bwrap`), append-only **`var/logs/events.jsonl`**, auto-rendered `<= 50`-line `Target Brief`, and disk **`var/twins/<program>/*.txt`** line manifests.
+  - `hackbot.intake`: Pure-Python `intake.py` poller (`bounty-targets-data`, public H1/Bugcrowd feeds, GHSA, 5-min CT/JS-`ETag`/Git watchers) in Phases 1–2 prioritizing OSS/Hybrid targets, adding self-hosted **HuntDeck Docker (`512m`) in Phase 3** (`/api/v1/disclosed`, `/api/v1/match`, private invites), computing `var/twins/` line diffs, filtering blockers (< 50 ms), and running Variant Sweeps.
+  - `hackbot.slicer`: Deterministic + `Neon` **`hb slice`** extractor generating 500–2,500 LOC trust-boundary & destructive-state slices with bidirectional checks, comment-skeptic instructions, upstream-pin guardrails, bug-bounty rules, and Tight-Loop hints.
+  - `hackbot.orchestrator`: Async loop on `ZERON_IPC_PORT` (`27690`, `~/.daemon/ipc-token`) managing semaphores (`light_io: 3–4`, `browser: 2`, `heavy_compute: 1`), external stall detection, direct 15-line `bwrap --unshare-net` launch on Arch, Conveyor RPC (`create_chat` + `DROID_SESSION_OPTION`), **Post-Run Neon Review** (`0` Brake-1-passing claims), **Kept Droid Workstream launches (`launch_workstream` w/ `Ledger` + `Shared Folders` + `SpawnAgent`)**, opposite-family 1-step Clean-Room Falsifier (`Opus 4.8` / `Neon`) + optional 1-turn `NEEDS_CLARIFICATION`, **Read-Only GFM Finding Chats**, and trusted Host Chrome CDP helpers (`Stage Draft` `browse handoff` + `hb otp read` / optional headless `imaplib`).
+  - `hackbot.gate` + `hackbot.pack`: Zero-token Brake 1 Mechanical Gate, `hb sweep` (w/ ~60-line **captured-flow ID swap**, `hb authz-matrix`, `hb js unlock-flags`), and redacting `hb pack`.
+  - `hackbot.hb`: Unified `--json` CLI & `import hb` client over `HB_URL` + `HB_CAP_TOKEN`, including `hb replay <flow_id> --actor user_b --set json.path=val` under `DirectOnly`.
+- **`daemon-v2` (TypeScript Primitives ALREADY Present + ONE Small Rust Fix):**
+  - Already implemented: `resolveEffectiveSkills.ts:43-64` (`allowedSkills`), `spawn-agent.ts:96-395` (`AgentLaunchOptions`), `crates/harness/src/droid/session.rs:553-561` (`DROID_SESSION_OPTION`).
+  - **Only 1 Code Edit Required:** Patch `crates/harness/src/droid/workstream_launch.rs:94-113` so `launch_workstream` reads per-chat `autonomyLevel` from `launch.config` and forwards `DROID_SESSION_OPTION` (`allowedSkills`, `droidShieldEnabled: false`, explicit internal `*-cli` `restrictToolIds`).
+- **`hackbot-skills` (5 Lean v1 Runtime Skills):** `bb-recon`, `bb-web-authz`, `bb-client-browser`, **`bb-whitebox`** (enforcing `hb slice`, bidirectional dataflow, comment-skeptic lens, upstream-pin guardrails, and executable local tests), and **`bb-falsify`**. (Mobile & Native RCE deferred to v2.)
 
-### 2. Unified `hunt.sqlite` (`WAL` + FTS5 + JSONB) Schema
-- **Pipeline Tables:**
-  - `programs(program_id, platform [hackerone|bugcrowd], handle, huntdeck_etag, anti_ai_verdict, auth_gate_type [none|email_otp|blocked_captcha_sms_card], shared_code_family, required_headers_json, payout_ceiling_usd, approved_scope_hash, approved_by [neon|operator], status, updated_at)`
-  - `targets(target_id, program_id, campaign_mode [signal_bootstrap|bounty_ev], freshness_tier [zero_hour|friction_2_14d|diff_0h], exec_mode [fast_strike|conveyor_1x|conveyor_2x|deep_hunt], workstream_session_id, status, ev_score, structural_flags_json, budget_reqs, spent_reqs, kill_at, pool_rotation_count)`
-  - `runs(run_id, target_id, task_kind [fast_strike|map|sweep|graph_mutate|hunt|chain|rebuttal|falsify|jury|variant], resource_class [light_io|browser|heavy_compute], harness, model_id, model_family, chat_id, assigned_hyp_ids_json, status, stall_strikes, retry_count, started_at, ended_at)`
-  - `claims(claim_id, target_id, hyp_id, builder_run_id, builder_family, severity_est, cvss_vector, cwe, root_cause_hash, precommitted_bar, repro_cmd, bundle_dir, bundle_sha256, mech_gate_status, mech_gate_json, falsifier_verdict [pass|reject_split|needs_proof], rebuttal_count, jury_json, human_status, human_reason, created_at)`
-  - `executive_decisions(decision_id, target_id, run_id, kind [scope_signoff|triage_dispatch|promotion|exit_audit|ask_neon_pivot|ask_neon_promote|ask_neon_policy|brake2_split|upfront_invariants], decided_by [neon|opus48_fallback|operator], action, reason, flow_refs_json, created_at)`
-- **Forensic, Hypothesis, Program Twin & Memory Tables (No Duplicate `disclosed_index` — Live HuntDeck API Used Directly):**
-  - `observations(flow_id, ts, program_id, target_id, actor_profile, host, url_hash, method, path_shape, status, content_type, body_hash, body_len, body_ref, scope_status, unreliable)`
-  - `denials(denial_id, ts, target_id, host, port, hook, reason, detail)`
-  - `js_artifacts(artifact_id, target_id, url, bundle_sha256, extracted_routes_json, permissions_json, graphql_ops_json, first_seen, last_seen)`
-  - `client_symbols(symbol_id, program_id, bundle_sha, kind [route|graphql_op|zod_schema|feature_flag|perm_guard], symbol_name, ast_hash, raw_ast, first_seen, last_seen)` *(Persistent Program Twin AST index for exact cross-deploy set-diffing)*
-  - `endpoint_graph(endpoint_id, program_id, method, path_shape, auth_scheme, required_roles_json, input_schema_json, foreign_key_fields_json, updated_at)` *(Persistent Program Twin endpoint & parameter schema map)*
-  - `actor_objects(obj_id, target_id, actor, entity_type, field_name, value, parent_org_id, read_verify_flow_id, canary_token, created_at)` *(Typed entity index powering `hb graph-mutate` Foreign-Key Grafting + Exfil/Mutation Oracles)*
-  - `sessions(session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, updated_at)` *(Disposable hunting test-account store; real Host Chrome/IPC credentials never enter SQLite)*
-  - `target_facts(fact_id, program_id, target_id, commit_sha, fact_kind [policy|waf|patched|sibling|architecture|auth], summary, proof_flow_id, superseded_by, created_at)` *(FTS5 indexed; auto-rendered into every run's `<= 50`-line Target Brief header)*
-  - `hypotheses(hyp_id, target_id, source [hb_sweep|graph_mutate|unlock_flags|program_twin_diff|recon|watcher|neon_audit], domain_skill, endpoint_or_commit, boundary, title, precommitted_bar, assigned_run_id, status [open|claim_submitted|dead_end], proof_flow_id, code_ref, created_by_model)`
-  - `dead_ends(dead_end_id, target_id, signature_hash, surface_class, boundary, proof_flow_id, conditions_tested, created_at)`
-  - `model_telemetry(run_id, model_id, model_family, domain, task_kind, tokens_in, tokens_out, duration_sec, outcome [unique|dup|fp|dead_end|stall|refusal], recorded_at)` *(Feeds Phase 4 `workhorse_pool` ranking and optional Phase 4 / v2 Domain-Specialist Model Routing Table via `SpawnAgent`'s per-agent `model?` parameter)*
+### 2. Lean 7-Table `hunt.sqlite` (`WAL` + FTS5 + JSONB) + Sidecar Logs/Twins
+- **7 Canonical SQLite Tables (`hunt.sqlite`):**
+  1. `targets(target_id, platform [hackerone|bugcrowd|oss], handle, scope_json, scope_hash, campaign_mode [signal_bootstrap|bounty_ev], freshness_tier, exec_mode [fast_strike|conveyor|deep_hunt], workstream_session_id, approved_by, status, ev_score, budget_reqs, spent_reqs, kill_at, updated_at)`
+  2. **`runs(run_id, target_id, task_kind, resource_class, harness, model_id, model_family, chat_id, assigned_hyp_ids_json, cap_token_hash, token_scope [hunter|falsifier], scoped_claim_id, status, stall_strikes, started_at, ended_at)`** *(O(1) crash-safe `HB_CAP_TOKEN` auth, strict Falsifier `<claim_id>` containment, and reboot chat recovery)*
+  3. `sessions(session_id, target_id, actor_profile [user_a|user_b|admin], cookies_json, headers_json, jwt_raw, expires_at, updated_at)`
+  4. `observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status, unreliable)` *(points to `var/flows/<flow_id>.json`; `entities_json` powers both `hb sweep`'s ~60-line deterministic ID swap and LLM `hb replay --set`)*
+  5. `facts(fact_id, target_id, commit_sha, fact_kind [policy|waf|patched|sibling|architecture|auth], summary, proof_flow_id, superseded_by, created_at)` *(FTS5 indexed → auto-rendered `<= 50`-line Target Brief)*
+  6. `hypotheses(hyp_id, target_id, source [slice|sweep|sweep_id_swap|twin_diff|recon|watcher|post_run_review], domain_skill, endpoint_or_commit, boundary, title, slice_spec_json, precommitted_bar, assigned_run_id, status [queued|running|claimed|dead_end|blocked], blocker_reason, proof_flow_id, code_ref, updated_at)`
+  7. `claims(claim_id, target_id, hyp_id, builder_run_id, builder_family, authored_by [workhorse|neon], severity_est, cvss_vector, cwe, root_cause_hash, precommitted_bar, repro_cmd, neg_control_cmd, bundle_dir, bundle_sha256, mech_gate_status, mech_gate_json, falsifier_model, falsifier_verdict [pending|needs_clarification|stage|reject], clarification_q, clarification_a, ratchet_note, finding_chat_id, human_status, human_reason, created_at)`
+- **Sidecar Files (`0` SQLite Bloat):**
+  - `var/logs/events.jsonl` — append-only run metrics, `model_telemetry` (feeding Phase 4 Eval #2 vs. Eval #1 analysis), scope denials, and `Neon` routing decisions.
+  - `var/twins/<program>/{routes,graphql_ops,flags,sinks}.txt` — sorted canonical flat manifests diffed cleanly by line subtraction (`new_lines - old_lines`).
 
-### 3. Core Contracts (Pointer Envelope, Executive Gate / `Exit Audit`, and Typed `hb ask-neon`)
+### 3. Core Contracts (`Pointer Envelope`, `hb slice`, `POST_RUN_REVIEW`, and `Clean-Room Falsifier`)
 ```json
 // Worker -> hackbot Pointer Envelope (<= 150 tokens)
 {
-  "event": "CLAIM_SUBMITTED | RUN_DONE | STALL_DETECTED",
+  "event": "CLAIM_SUBMITTED | RUN_DONE | BLOCKED_HYPOTHESIS",
   "target_id": "tgt_01J...",
   "run_id": "run_01J...",
   "artifact_refs": { "claim_id": "clm_01J...", "closed_hyp_ids": ["hyp_01J..."] },
-  "summary": "One factual line naming concrete outcome or blocker.",
-  "metrics": { "tokens": 28400, "requests": 24, "hypotheses_closed": "2/2" }
+  "summary": "One factual line naming concrete outcome or honest blocker.",
+  "metrics": { "tokens": 24100, "requests": 19, "hypotheses_closed": "2/2" }
 }
 ```
 
 ```json
-// hackbot -> Neon Executive Gate & Part A Automatic 0-Claim Exit Audit
+// hb slice Output Contract -> hypotheses.slice_spec_json
 {
-  "kind": "SCOPE_SIGNOFF | TRIAGE_DISPATCH | EXIT_AUDIT | BRAKE2_SPLIT_ADJUDICATE",
+  "slice_id": "slc_01J...",
   "target_id": "tgt_01J...",
-  "campaign_mode": "signal_bootstrap | bounty_ev",
-  "fact_packet": {
-    "target_brief_lines": ["..."],
-    "freshness_age_hours": 1.4,
-    "probed_boundaries": ["/api/v2/orgs/{id}/members"],
-    "anomalous_flows": [{ "flow_id": "flw_991", "status": 403, "len": 412, "note": "verbose role field leak" }],
-    "dead_ends_summary": [],
-    "brake2_dissent": null
-  },
-  "allowed_actions": [
-    "APPROVE_SCOPE_AND_FAST_STRIKE",
-    "DISPATCH_CONVEYOR_1X",
-    "DISPATCH_RACE_2X",
-    "DISPATCH_HYPOTHESIS",
-    "PROMOTE_WORKSTREAM",
-    "ROTATE_MODEL",
-    "CONFIRM_ARCHIVE",
-    "UPHOLD_CLAIM",
-    "REQUEST_HUNTER_REBUTTAL",
-    "CONFIRM_REJECT",
-    "ESCALATE_HUMAN"
-  ]
+  "slice_kind": "trust_boundary | destructive_state",
+  "files": ["internal/enclave/service/enclave/initrunner.go", "internal/enclave/provider/awskms/awskms.go"],
+  "loc_count": 780,
+  "bidirectional_checks": [
+    "Trace attacker-controlled req.KmsKeyArns on BOTH ExistingKey (decrypt) AND GenerateNew (wrap/attest)"
+  ],
+  "comment_skeptic_targets": [
+    { "ref": "enclave.go:149", "claim": "host and enclave share trust boundary", "falsify": "check host key-extraction via attacker KMS ARN" }
+  ],
+  "upstream_pin_exclusions": ["Do not report malachite-v0.8.0 issues fixed in pinned malachite unless active dependency"],
+  "tight_loop_cmd": "go test ./internal/enclave/... -run TestInitialize..."
 }
 ```
 
 ```json
-// Part B Typed Worker Mid-Run CLI -> hackbot -> Neon (CLI rejects missing flow_ids / code_refs)
-// Command: hb ask-neon --intent pivot --flows flw_101,flw_104 --hyp hyp_01J...
+// Automatic Lightweight Post-Run Neon Review (Triggered ONLY when 0 Claims Pass Brake 1)
 {
-  "kind": "WORKER_ASK_NEON",
-  "intent": "pivot | promote | policy",
+  "kind": "POST_RUN_REVIEW",
   "target_id": "tgt_01J...",
   "run_id": "run_01J...",
-  "hyp_id": "hyp_01J...",
-  "evidence": { "flow_ids": ["flw_101", "flw_104"], "code_refs": ["src/auth/rbac.go:88"], "planned_action": null },
-  "allowed_verdicts": [
-    "TRY_ANGLE(probe_spec)",
-    "DROP_HYPOTHESIS(reason)",
-    "KEEP_CONVEYOR",
-    "PROMOTE_WORKSTREAM(disjoint_split)",
-    "ALLOW(constraints)",
-    "DENY(reason)"
-  ]
+  "brake1_passed_claims": 0,
+  "rejected_noise_claims": 2,
+  "fact_digest": {
+    "target_brief_lines": ["..."],
+    "probed_boundaries": ["/api/v2/orgs/{id}/webhooks"],
+    "anomalous_flows": [{ "flow_id": "flw_991", "status": 403, "len": 412, "note": "verbose internal role leak" }],
+    "dead_or_blocked": ["hyp_01J... (dead_end)"]
+  },
+  "allowed_actions": ["PROMOTE_WORKSTREAM", "DISPATCH_SLICE", "ARCHIVE"]
+}
+```
+
+```json
+// Brake 2 Opposite-Frontier-Family Clean-Room Falsifier Verdict
+// Policy: verifier_model MUST be opus-4-8 if severity in (high, critical) OR authored_by == neon; else gemini-4-neon
+{
+  "kind": "CLEAN_ROOM_FALSIFY",
+  "claim_id": "clm_01J...",
+  "verifier_model": "opus-4-8 | gemini-4-neon",
+  "verdict": "STAGE | REJECT | NEEDS_CLARIFICATION",
+  "executed_repro": true,
+  "executed_neg_control": true,
+  "judged_by_patch": "Required minimum fix...",
+  "question_for_hunter": null,
+  "ratchet_note": null
 }
 ```
 
 ### 4. Security & Privacy Boundaries
-- **Pure Capability-Socket Airgap & UDS Mediation:** Stock `bwrap --unshare-net` (`allowedDomains: []`, `allowUnixSockets: ["/run/hackbot/hb.sock"]`) eliminates all direct sandbox egress while enforcing `denyRead` + `denyWrite` on `~/.daemon/ipc-token`, `~/.factory` secrets, raw `0600` `hunt.sqlite*` files, Host Chrome relay, and sibling transcripts. Disposable test-account credentials (`user_a`/`user_b`/`admin`) live in SQLite `sessions` while real personal/platform secrets stay strictly outside `bwrap`. Host `hackbot.gateway` performs all real upstream I/O via `curl_cffi` `chrome131`, preventing `sqlite3` `observations` forgery and rogue outbound packets.
-- **Email Isolation & CAPTCHA Policy:** CAPTCHA/anti-bot bypass is never implemented or attempted; CAPTCHA/card/SMS/manual-sales targets auto-drop. Non-CAPTCHA free SaaS self-signup via `hb browse` drives Browser A (`hunt-browser`, `--proxy-server` + `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`) and delegates email-OTP extraction to host-side `hackbot.orchestrator` (`hb otp read --from-domain ...`) reading Host Chrome's Gmail tab—with **a dedicated isolated bounty Gmail profile strongly recommended** over personal primary email and zero Gmail logs in `hunt.sqlite`.
-- **No Auto-Submit Invariant:** `hb pack` strips local paths/secrets and triggers `Stage Draft` (`browse handoff`) in Host Chrome only after explicit HQ `AskUser` approval or `/stage` command; external final submit stays human-only.
+- **Cross-Platform Auth & Direct `bwrap` Airgap (`HB_URL` + `HB_CAP_TOKEN` + `runs`):** All agent HTTP, browser, and DB actions transact over `HB_URL` (`http://127.0.0.1:27777` Win; `unix:///run/hackbot/hb.sock` Arch) authenticated per run by `HB_CAP_TOKEN` (`runs.cap_token_hash`). On Arch, Hackbot's 15-line `bwrap --unshare-net` launcher strips `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, mounts `/run/hackbot/hb.sock` + worker `cwd`, and hides host `0600` `hunt.sqlite*`, `~/.daemon/ipc-token`, `~/.factory`, Host Chrome CDP socket/profile, and sibling transcripts.
+- **Trusted Host Chrome CDP Isolation:** Hunting agents access only Browser A (`hunt-browser` via `hb browse`); **never** Host Chrome. Only trusted host-side helper automation drives Browser B (Host Chrome via `@opencode/browse` CDP) for `/stage` `Stage Draft` (`browse handoff`) and scoped `hb otp read` (dedicated bounty Gmail profile recommended; optional headless `imaplib` supported). CAPTCHA/card/SMS/manual-sales targets auto-drop; external submit stays strictly human-only.
 
-### 5. Verified Phase 1 `daemon-v2` Implementation Gotchas
-1. **Hackbot HQ Serialized Finding Queue (`apps/zgx/src/chat.rs:5825-5943`, `crates/rpc/src/lib.rs:132`, `ask-user.ts:74`):** `show_visual` renders inline outside folded work groups while blocked on `AskUser` (`awaitingInput`). If Finding #2 arrives while Finding #1 sits in `awaitingInput`, `hackbot.orchestrator` checks `get_chat` (`pendingInput`) and serializes Finding #2 in its review queue (or `QueueMessage` with `holdForTurnEnd: true`) rather than steering the blocked turn with `mode: "auto"`.
-2. **Droid-Shield Secret Scanner (`execute-cli.ts:784`, `command-hooks.ts:448-497`):** Disable `droidShieldEnabled: false` for unattended Hackbot sessions (or avoid `git commit` inside PoC scratch trees) so synthetic canary JWTs/tokens never stall headless runs on a Droid-Shield confirmation dialog.
-3. **`Execute` Interactive Prompt Guard (`execute-cli.ts:416, 1156`):** Droid kills commands whose stdout ends with interactive prompt patterns (`Password:`, `[y/N]`, `> `); every `hb` subcommand must emit pure JSON (`--json`).
-4. **`SpawnAgent` Tag Timing (`spawn-agent.ts:197-232`):** Because `spaceId` is stamped once before `core.initializeSession()` and never updated after spawn, `detachSpace: true` must guard `prepareMissionSession`/`getMissionV2SpaceId` (lines `198–202`) and omit `spaceId` from `upsertMissionV2SessionTag` (line `232`).
+### 5. Verified `daemon-v2` Implementation Gotchas (Mandatory Constraints)
+1. **Workstream Autonomy & Option Forwarding (`crates/harness/src/droid/workstream_launch.rs:94-113`):** Patch `launch_workstream` to read `autonomyLevel` from `launch.config` instead of global defaults and pass `DROID_SESSION_OPTION` (`allowedSkills`, `droidShieldEnabled`, `restrictToolIds`), unlocking kept Droid Workstreams cleanly alongside already-present `resolveEffectiveSkills.ts:43-64`, `spawn-agent.ts:96-395`, and `session.rs:553-561`.
+2. **Droid `DroidSandboxManager` 23-Domain Leak & `SandboxService` Singleton (`DroidSandboxManager.ts:70-97, 803-817, 1279-1286`, `SandboxPermissionPrompt.ts:673`, `entrypoints/daemon/run.ts:628-638`):** Never enable strict `allowedDomains: []` globally in `droid daemon`; use Hackbot's direct 15-line `bwrap --unshare-net` launcher on Arch so rogue sockets fail immediately (`ENETUNREACH`) instead of hitting SRT's 23-domain proxy / 60s hang or breaking normal `zgx` chats.
+3. **Internal `*-cli` `restrictToolIds` & Empty-List Fail-Open (`streamingJsonRpcExecRunner.ts:3618`, `@factory/droid-core/tools/definitions/cli/*`):** Passing `restrictToolIds: []` allows **ALL tools**. Always pass explicit internal IDs (`read-cli`, `execute-cli`, `grep_tool_cli`, `glob-search-cli`, `ls-cli`, `create-cli`, `edit-cli`; omit `task-cli` unless delegation is desired).
+4. **Droid-Shield & Interactive Prompt Guard (`execute-cli.ts:416, 784-790, 1156-1165`):** Set `droidShieldEnabled: false` so canary payloads never stall on secret-scanner prompts, and ensure every `hb` command outputs pure JSON (`--json`).
+5. **Arch Linux Cutover & `cf_clearance` (`apps/zgx/src/daemon_identity.rs:88-90`, `crates/harness/src/droid/daemon_process.rs:46`):** Export `DROID_EXECUTABLE` in `systemd --user`, install `lsof` (`pacman -S lsof`), and route `cf_clearance`-protected fetches through Browser A `hb browse execute` when rolling Arch Chromium drifts past `curl_cffi` `chrome131`.
 
 ---
 
 ## Testing Decisions
 
-Tests verify external behavior at the highest architectural seams:
+Tests verify external behavior at highest architectural seams:
 
-1. **Capability-Socket Airgap, `curl_cffi` `chrome131`, Test Session Store & Dual-Paired `browse` Seam (`hackbot.gateway` / `orchestrator`):** Execute inside stock `bwrap --unshare-net` (`allowedDomains: []`, `allowUnixSockets: ["/run/hackbot/hb.sock"]`) verifying: rogue `curl`/socket hits `ENETUNREACH`; `droid daemon` stays on `init_net`; `hackbot.gateway` enforces `Approved Scope` pre-connect, rejects RFC1918/metadata/SNI mismatches (`421`), impersonates Chromium TLS via `curl_cffi` `chrome131`, injects `sessions` actor headers (`--actor user_a`) while `hb pack` scrubs sensitive tokens and local paths on export, `bwrap` `denyRead` blocks `~/.daemon/ipc-token`, `~/.factory`, and Host Chrome relay directly, Browser A (`--proxy-server` + `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`) blocks unapproved DNS/hosts, and host-side `hb otp read` extracts an in-scope OTP/URL with zero `mail.google.com` flows in `observations`.
-2. **SQLite `WAL` via `hb.sock`, Program Twins, `hb graph-mutate` & Atomic `Stop`-Hook Seam (`hackbot.store` / `gate` + Hooks):** Stress-test host `hackbot.gateway` + `hackbot.orchestrator` concurrent WAL writes alongside parallel agent `hb.sock` calls with zero `SQLITE_BUSY`; verify `bwrap` blocks direct `open()` / `sqlite3` access to `hunt.sqlite*`; verify Program Twin AST set-diffs detect newly added symbols, `hb js unlock-flags` exposes gated frontend routes, and `hb graph-mutate` catches synthetic foreign-key BOLA via Exfiltration/Mutation Oracles; verify Brake 1 rejects missing `flow_id`, mismatched `file:line`, dirty git diffs, open assigned `hypotheses`, missing Negative Control, bare OAST callbacks, and live HuntDeck/GHSA duplicates.
-3. **Verified `daemon-v2` Primitives & Hackbot HQ UX Seam:**
-   - Per-session `allowedSkills` isolates hunting runs without affecting regular coding sessions.
-   - `hackbot.orchestrator` spawns a detached Conveyor Blind Falsifier via Daemon RPC (`create_chat`) on port **`27690`** (authenticated by mock `~/.daemon/ipc-token`) in `/tmp/hb-falsify-<id>` with `allowedSkills: ["bb-falsify"]` and `droidShieldEnabled: false`; Workstream `SpawnAgent({ isolation: "worktree", detachSpace: true })` creates an isolated git worktree, guards `spawn-agent.ts:198-202`, and omits `spaceId` at line `232`.
-   - Hackbot HQ renders active-turn read-only `show_visual` + native `AskUser` `respond_to_input` pills (`Stage Draft` triggers host-side `browse handoff`; `Reject with Reason` records decision), and a second Finding arriving during `awaitingInput` queues via review queue / `QueueMessage(holdForTurnEnd: true)`.
-4. **Two-Part `Neon` Supervision, Brake 2 Split & Arch 16 GB + `zram` Seam:** Verify deterministic Intake drops Anti-AI/card/SMS/CAPTCHA/stale targets without calling `Neon`; simulate 0-claim Conveyor Run triggering `Exit Audit`; verify `hb ask-neon` rejects calls missing `flow_id`/`code_ref`; verify Brake 2 `REJECT` routes to `NEON_SPLIT_ADJUDICATE` / `rebuttal` instead of `DEAD_END`; verify `heavy_compute` serializes `semgrep` & `cargo test` under `MemoryMax=8G`.
-5. **`S1`/`M2` Experiment A/B Gate & Phase 4 Calibration Seam (LAST):** Run offline `Haiku 5.5` + Matt Pocock `retro` + Droid `eval-hillclimb` against `blindtest-flash/` (`Arc S1` & `M2`) to gate Experiment A (`Neon` up-front invariants) and Experiment B (stateless Flash micro-calls) for zero recall loss, then benchmark 6–10 curated real targets + **3–4 hardened non-vulnerable decoys** (0 decoy FPs allowed) to lock `workhorse_pool`.
+1. **Cross-Platform `HB_URL`, `runs.cap_token_hash`, Direct `bwrap` Airgap & Gateway Seam (`gateway` / `store`):** Verify Windows (`http://127.0.0.1:27777`) and Arch (`unix:///run/hackbot/hb.sock` inside direct `bwrap --unshare-net`) enforce O(1) `HB_CAP_TOKEN` isolation via `runs` (Clean-Room Falsifier token rejected outside `scoped_claim_id`, active runs recovered on restart), rogue `curl`/socket hits immediate `ENETUNREACH` while regular `zgx` coding sessions remain online, `Approved Scope` + RFC1918/metadata/SNI (`421`) blocks work, `curl_cffi` `chrome131` (and Browser A fallback) works, **7-table** `hunt.sqlite` `WAL` + `events.jsonl` + flat `var/twins/*.txt` handle concurrent writes cleanly, and `hb pack` scrubs test credentials/paths.
+2. **Windows Phase 1 `Arc (S1, M2)` Blind Recall Gate (`slicer` + Role-Agnostic Loop):** Before implementing live web/intake wrappers, run the role-agnostic Hackbot core (`hb slice` + `bb-whitebox` + executable Tight Loops) against blinded `.git`-free `Arc` copies on Windows and verify deterministic rediscovery of `S1`/`M2` (`>= 1/2`, target `2/2`) with zero upstream `malachite-v0.8.0` FPs.
+3. **`hb sweep` Captured-Flow ID Swap, LLM `hb replay --set`, Kept Workstreams & Tool Isolation Seam:** Verify `hb sweep`'s ~60-line deterministic captured-flow ID swap flags cross-tenant write ID matches at 0 LLM turns while `hb replay --actor user_b --set` handles complex nested mutations; verify `Stop` accepts `claimed`, `dead_end`, or `blocked`; verify patched `workstream_launch.rs:94-113` launches `Deep Hunt` Workstreams (`Ledger` + `Shared Folders` + `SpawnAgent`) honoring per-chat autonomy, `allowedSkills`, `droidShieldEnabled: false`, and explicit `*-cli` `restrictToolIds`.
+4. **Brake 1 → `Post-Run Neon Review` → Opposite-Family Clean-Room Falsifier → Finding Chat & Host Chrome CDP Seam:** Verify Brake 1 rejects unverified claims; verify 0 Brake-1-passing claims triggers `POST_RUN_REVIEW` (`PROMOTE_WORKSTREAM | DISPATCH_SLICE | ARCHIVE`); verify `Opus 4.8` runs on High/Critical and `Neon`-authored claims while `Neon` runs on workhorse Low/Medium claims with optional 1-turn `NEEDS_CLARIFICATION`; verify Read-Only GFM Finding Chat opens and `/stage` invokes trusted Host Chrome CDP `Stage Draft` (`browse handoff`) + `hb otp read` with zero hunting-agent access to Host Chrome.
+5. **Phase 4 Single-Model Conveyor Eval #2 vs. Eval #1 Seam (LAST):** Test **each candidate model ONE AT A TIME solo in Conveyor mode** inside the finished Hackbot harness (all 5 skills, all tools, `hb slice`, `hb sweep`, `hb replay --set`, Brake 1, zero per-model role config) across `Arc (S1, M2)` + curated real targets + **3–4 hardened decoys** (`0` decoy FPs allowed), and compare **Eval #2 side-by-side against Eval #1** before locking model roles and specialized routing.
 
 ---
 
 ## Out of Scope
 
-- **No code edits or implementation in this pass** (v4.1 Final specification and architecture deliverables only).
-- **Mobile (`bb-mobile`: `jadx`, `frida`) & Native Binary RCE (`bb-native-rce`: `ghidra`, `afl++`, `gdb`, `rea-agents`) deferred to v2 extension packs** (v1 focuses 100% on Web/API/AuthZ/AI-MCP, Client/SPA/Extensions, and White-Box Source/Protocol Diffs on **HackerOne + Bugcrowd**).
-- **No CAPTCHA solving or anti-bot bypassing**, and **no manual browser role-recording prompts** (CAPTCHA, credit-card, SMS, and manual enterprise-onboarding walls auto-drop cleanly; free non-CAPTCHA self-signup automates via dual-paired `opencode browse` + `hb otp read`).
-- **No opaque handle-substitution credential vault (wire handle re-hydration)** (replaced by simple disposable `sessions` table + `hb pack` export redaction; personal Gmail/H1/Bugcrowd/IPC secrets never enter `bwrap`).
-- **No Day-1 guessed Domain-Specialist Model Routing Table** (preserved as a Phase 4 / v2 data-driven upgrade populated from `model_telemetry` winners and dispatched via `SpawnAgent`'s per-agent `model?`).
-- **Eliminated `ns-hunt` `netns` / `nftables` / `hb-nsenter` / root `systemd` / `DroidSandboxManager.ts` `--unshare-net` stripping / CLI `mitmproxy` TLS re-termination** (replaced by stock `bwrap --unshare-net` + native `allowUnixSockets: ["/run/hackbot/hb.sock"]` + host `curl_cffi` Gateway).
-- **No direct agent filesystem access to `hunt.sqlite*` or Host Chrome relay** (`hb.sock` UDS mediates everything cleanly).
-- **No DuckDB or Parquet snapshot export pipeline**, and **no standalone editable Markdown `wiki/*.md` files**.
-- **No Droid `ScriptOnly` QuickJS wrapper** (replaced by `DirectOnly` + pure-JSON `hb` CLI + Python `import hb`).
-- **No clickable action callbacks inside `show_visual`** (read-only visual cards paired with `AskUser` `respond_to_input` pills and slash commands).
-- **No custom `apps/zgx/plugins-builtin/hackbot/` sidebar plugin or Rust Zeron MCP `notify_parent`/`wait_any` changes in v1**.
-- **No runtime `Haiku 5.5` pool**, **no human proxy-debugging UI (Caido/Burp)**, **no Day-1 36-cell bandit**, **no cloud VPS**, and **no autonomous external report submission**.
+- **No code/deploy edits during this spec update** (specs only in artifacts and `BB/hackbot/docs/`; Phase 1 coding waits for explicit user start).
+- **No premature per-model role config before Eval #2 vs. Eval #1 comparison** (build full role-agnostic Hackbot first across Phases 1–3; specialize in Phase 4 only after solo-model Conveyor Eval #2).
+- **No Mobile (`bb-mobile`: `jadx`/`frida`) or Native Binary RCE (`bb-native-rce`: `ghidra`/`afl++`/`gdb`/`rea-agents`) in v1** (deferred cleanly to v2 extension packs).
+- **No CAPTCHA bypass or manual browser setup prompts** (CAPTCHA/card/SMS/manual-sales targets auto-drop cleanly).
+- **No Luau `show_visual` visual cards or blocking HQ `AskUser` review queues** (replaced by dedicated non-blocking Read-Only GFM Finding Chats).
+- **No 0-turn JSON schema-guessing mutator engines, 5-state Brake 2 appeal courtrooms, or mid-run worker advisor CLIs** (replaced by ~60-line captured-flow ID swap + LLM `hb replay --set`, `Post-Run Neon Review` on 0 Brake-1 passes, and 1-step opposite-family Clean-Room Falsifier).
+- **No 16-table SQLite schema, raw minified-JS AST DB tables, single-writer columnar analytical DBs, or standalone editable `wiki/*.md` files** (collapsed cleanly to 7 SQLite tables + `events.jsonl` + flat `var/twins/*.txt`).
+- **No HuntDeck Docker (`512m`) during Phases 1–2 Windows development** (pure-Python `intake.py` first; HuntDeck Docker returns in Phase 3 for private invites & full `/api/v1/disclosed` dedup).
+- **No global Droid `DroidSandboxManager` lockdown** (direct 15-line `bwrap --unshare-net` launcher on Arch protects normal `zgx` coding sessions).
+- **No autonomous external report submission** (Human clicks **Submit** after Host Chrome CDP `Stage Draft`).
 
 ---
 
-## Further Notes — Throttle-First Phased Build Roadmap (`S1`/`M2` Gates & Calibration LAST)
+## Phased Build Roadmap (Full Hackbot First → Phase 1 `S1`/`M2` Gate → Phase 3 Arch + HuntDeck → Solo-Conveyor Eval #2 LAST)
 
 | Phase | Scope | Exit Gate |
 | :--- | :--- | :--- |
-| **Phase 1 — Arch `zram` Floor, Capability-Socket Airgap, `hb.sock` WAL & 2 Droid Primitives** | Configure 8 GB `zram` + stock `bwrap --unshare-net` (`allowUnixSockets: ["/run/hackbot/hb.sock"]`) + host `hackbot.gateway` (`curl_cffi` `chrome131`) + Test Session Store (`sessions` table + `hb pack` redaction) + `0600` `hunt.sqlite` (`WAL` + Program Twins + `actor_objects` + `target_facts` + `sessions`) behind `hb.sock` + pure-JSON `hb` CLI (`DirectOnly`) + dual-paired `opencode browse` (Browser A `--proxy-server` + `--host-resolver-rules`; Host Chrome `hb otp read` & `browse handoff`) + HuntDeck Docker (`512m`, H1 + Bugcrowd) + 5-min watchers + **2** `daemon-v2` primitives on port `27690` (`allowedSkills`, RPC/Workstream w/ `spawn-agent.ts:197-232` guard + `droidShieldEnabled: false`) | Capability-socket airgap (`ENETUNREACH` inside `bwrap`), `curl_cffi` TLS, `hb.sock` WAL tamper-resistance, Mechanical Gate, Test Session Store/`hb otp read`, and 2 Droid primitive seam tests pass |
-| **Phase 2 — Two-Part `Neon` Gate, `hb sweep`, `hb graph-mutate`, 5 v1 Skills & Hackbot HQ** | Wire deterministic pre-filter + `Neon` Gate + `Exit Audit` + typed `hb ask-neon` + Zeron-Droid `Opus 4.8` fallback + Hackbot HQ serialized queue (`holdForTurnEnd: true`) + active-turn `show_visual` + `AskUser` `respond_to_input` pills + Host Chrome `browse handoff` + Arch semaphores (`semgrep` in `heavy_compute`) + `hb sweep`/`hb graph-mutate`/`hb js unlock-flags`/Atomic Hypotheses + 5 v1 skills (w/ `browse recording` & `webmcp`) + Brake 2 Split-on-Reject | Full dry run passes: Fast-Strike → `hb sweep` + `hb graph-mutate` → Atomic Hypotheses (`Stop`-hook gated) → Brake 1 → Brake 2 (`REJECT` → Split rehearsal) → Hackbot HQ card + `AskUser` `browse handoff` stage, plus `Neon` Deep Hunt promotion |
-| **Phase 3 — `S1`/`M2` Experiment Validation & Throttled Live Launch (`signal_bootstrap` → `bounty_ev`)** | Test Experiment A (`Neon` up-front invariants) & Experiment B (stateless Flash micro-calls) via A/B against `blindtest-flash/` (`Arc S1` & `M2`) to confirm zero recall loss & real usage; launch `signal_bootstrap` (1 trigger at a time, H1 + Bugcrowd, Medium+ impact) to clear 3 `Resolved` reports (Signal >= 3.0), then flip to `bounty_ev` + 2-family racing | `S1`/`M2` A/B recall verified; Signal >= 3.0 unlocked cleanly with zero `Informative`/`N/A` hits; stable < 12 GB RAM ceiling |
-| **Phase 4 (LAST) — Offline Empirical Benchmark Calibration & Continuous Ratchet** | Run offline `Haiku 5.5` transcript mining + Matt Pocock `retro` + Droid `eval-hillclimb` shootout (`blindtest-flash/` Arc `S1`/`M2` + 6–10 curated real targets + 3–4 hardened decoys) across `DeepSeek V4.1 Flash`, `MiMo V2.6 Flash`, `Muse Spark 1.3`, `Opus 4.8`, and `Gemini 4 Neon`, and optionally populate the Phase 4 / v2 Domain-Specialist Model Routing Table from measured `model_telemetry` winners | `workhorse_pool` ranked from real end-to-end data; 0 false positives on hardened decoys; permanent Ratchet regression gate active |
+| **Phase 1 — Windows Cross-Platform Core, `hb slice` & `Arc (S1, M2)` Blind Recall Gate** | Update/implement `hackbot` Python core on Windows (`gateway` on `http://127.0.0.1:27777` + `HB_CAP_TOKEN`, **7-table** `hunt.sqlite` `WAL` w/ `runs` + `events.jsonl` + flat `var/twins/`), `hb` CLI, Mechanical Gate, **`hb slice`**, **`bb-whitebox`**, and role-agnostic Conveyor RPC runner (`DirectOnly`, explicit `*-cli` `restrictToolIds`, `droidShieldEnabled: false`) | Core unit/gateway seam tests pass; blinded Hackbot core rediscovers **`Arc (S1, M2)`** on Windows (`>= 1/2`, target `2/2`, `0` `v0.8.0` FPs) |
+| **Phase 2 — Full Role-Agnostic Pipeline (`Post-Run Neon Review`, `hb sweep` ID Swap, Kept Workstreams, CDP `Stage Draft`)** | Add pure-Python `intake.py` (OSS/Hybrid H1+Bugcrowd priority + 5-min watchers), `hb sweep` (~60-line **captured-flow ID swap** + `hb authz-matrix` + `hb js unlock-flags`) + LLM `hb replay --set` (`entities_json`), external stall monitor, Browser A (`hunt-browser`), trusted Host Chrome CDP (`Stage Draft` `browse handoff` + `hb otp read` w/ optional headless `imaplib`), automatic **`Post-Run Neon Review` (0 Brake-1-passing claims)**, opposite-family 1-step Clean-Room Falsifier (`Opus 4.8` / `Neon` + max 1 `NEEDS_CLARIFICATION`), Read-Only GFM Finding Chats, and **1 small Rust patch in `workstream_launch.rs:94-113` keeping Droid Workstreams (`Deep Hunt`)** | Full Windows E2E rehearsal passes: `intake.py` → `hb slice` → `hb sweep` (ID swap) + `hb replay --set` → Brake 1 → `Post-Run Neon Review` & Deep Hunt Workstream → opposite-family Clean-Room Falsifier → Finding Chat → `/stage` Host Chrome CDP `browse handoff` |
+| **Phase 3 — Barebones Arch Cutover, HuntDeck Docker (`512m`) & Throttled Live Hunting (`signal_bootstrap` → `bounty_ev`)** | Install barebones Arch Linux + **8 GB `zram`** + `systemd` `heavy_compute` slice + export `DROID_EXECUTABLE` + install `lsof` + switch `HB_URL` to `unix:///run/hackbot/hb.sock` w/ direct **15-line `bwrap --unshare-net`** launcher + bring back **HuntDeck Docker (`512m`)** for private invites & full `/api/v1/disclosed` dedup; clear 3 clean `Resolved` OSS/Hybrid H1 reports (`signal_bootstrap`, Signal >= 3.0), then flip to `bounty_ev` | Direct `bwrap` airgap + HuntDeck pass with `zgx` coding chats unaffected; H1 Signal >= 3.0 unlocked cleanly with zero `Informative`/`N/A` hits; RAM steady < 12 GB |
+| **Phase 4 (LAST) — Single-Model Conveyor Eval #2 vs. Eval #1 Comparison & Model Specialization** | Run offline `eval-hillclimb` + `Haiku 5.5` transcript mining + Matt Pocock `retro` **inside the complete finished Hackbot** testing **each candidate model (`DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo-V2.6-Flash`) ONE AT A TIME solo in Conveyor mode** (with full skills/tools and zero per-model role config) across `Arc (S1, M2)` + curated real targets + **3–4 hardened decoys**; **compare Eval #2 directly against Eval #1** first, then finalize specialized roles (`scout`/`prover`/specialist/drop) & populate **Domain-Specialist Model Routing Table** (`SpawnAgent` `model?`) | Solo-Conveyor Eval #2 vs. Eval #1 complete; 0 decoy FPs; specialized routing & permanent Ratchets locked from measured apples-to-apples data |

@@ -5,6 +5,23 @@ Workers (stock Droid in `bwrap --unshare-net`) have **no network**; their only e
 is the gateway Unix socket `/run/hackbot/hb.sock`, which enforces scope, SSRF guard,
 budget and rate limits before dialing anything.
 
+## Implementation status
+
+The specs in [`docs/`](docs/) are **v5.1 Final**. This Python package is the earlier
+**Phase 1 (v4.1) build** and has **not** yet been brought up to v5.1, so the code and the
+specs intentionally differ. Known gaps the v5.1 rebuild will close (deferred until Arch
+bring-up; Phase 1 is not restarted yet):
+
+- **Store:** code has the v4.1 **16-table** `HuntStore` (`store.py`); v5.1 specifies a lean
+  **7-table** `hunt.sqlite` (`targets, runs, sessions, observations, facts, hypotheses, claims`)
+  plus `var/logs/events.jsonl` and flat `var/twins/<program>/*.txt`.
+- **Supervision:** add the automatic **Post-Run Neon Review** (fires when 0 claims pass Brake 1).
+- **Falsifier:** enforce **opposite frontier family** (Opus 4.8 ↔ Neon) in the 1-step Clean-Room check.
+- **Workstreams:** the `daemon-v2` `workstream_launch.rs:94-113` autonomy / `DROID_SESSION_OPTION` fix.
+
+Nothing here has been run yet (build-only: `py_compile`-clean, no tests, no live sockets/Docker).
+See `../HANDOFF.md` for the full history.
+
 ## Layout
 
 ```
