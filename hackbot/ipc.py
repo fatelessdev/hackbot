@@ -4,19 +4,20 @@ Transport: ``ws://<ipc_host>:<port>`` (default 27690, fallback 27654) with
 ``Authorization: Bearer <token>`` read from ``~/.daemon/ipc-token``
 (Windows: ``%LOCALAPPDATA%\\Daemon\\ipc-token``; env ``ZERON_IPC_TOKEN`` overrides).
 
-Framing (matches ``daemon-v2/crates/rpc/src/lib.rs``)::
+Framing (matches ``daemon-v2/crates/rpc/src/lib.rs`` — ``id`` is a ``u64``)::
 
-    client -> server: {"id": "<uuid>", "method": "<Method>", "params": {...}}
-                      {"id": "<uuid>", "cancel": true}             (stop stream)
-    server -> client: {"id": "<uuid>", "ok": <value>}              (unary ok)
-                      {"id": "<uuid>", "err": <error>}             (unary/stream err)
-                      {"id": "<uuid>", "item": <value>}            (stream item)
-                      {"id": "<uuid>", "done": true}               (stream end)
+    client -> server: {"id": 1, "method": "<Method>", "params": {...}}
+                      {"id": 1, "cancel": true}                    (stop stream)
+    server -> client: {"id": 1, "ok": <value>}                     (unary ok)
+                      {"id": 1, "err": <error>}                    (unary/stream err)
+                      {"id": 1, "item": <value>}                   (stream item)
+                      {"id": 1, "done": true}                      (stream end)
 
 Key daemon-v2 RPC methods used by Hackbot:
     * ``LocalDevice`` -> ``{"deviceId": "..."}``
     * ``WatchChats`` / ``WatchSessions`` -> first-item snapshot + cancel
-    * ``Mutate`` (``op: "createChat"``) -> creates chat with ``config.modelOptions.droidSession``
+    * ``Mutate`` (``op: "createChat"``) -> creates chat with ``config.modelOptions``
+      (``scriptMode`` + ``droidSession``), followed by ``op: "renameChat"`` for title
     * ``QueueCommand`` (``command.type: "SendMessage"``) -> durable turn send
     * ``QueueMessage`` (``holdForTurnEnd: true``) -> queued send when chat has ``pendingInput``
 """
@@ -48,9 +49,12 @@ M_QUEUE_MESSAGE = "QueueMessage"
 
 CMD_TYPE_SEND = "SendMessage"
 OP_CREATE_CHAT = "createChat"
+OP_RENAME_CHAT = "renameChat"
 
+DEFAULT_DROID_HARNESS = "acp.daemon-droid"
 FALSIFIER_SKILL = "bb-falsify"
 TOOL_EXECUTION_MODES = ("direct_only", "script_only")
+SCRIPT_MODES = ("on", "off")
 
 
 class IpcError(Exception):
@@ -61,6 +65,20 @@ class IpcError(Exception):
 
 
 # ---------------------------------------------------------------------------- droid session
+def _normalize_script_mode(value: str | bool | None) -> str | None:
+    """Normalize script mode to daemon-v2's ``modelOptions.scriptMode`` (``"on"`` | ``"off"``)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    low = str(value).strip().lower()
+    if low in ("on", "script_only", "true"):
+        return "on"
+    if low in ("off", "direct_only", "false"):
+        return "off"
+    raise ValueError(f"scriptMode must be one of {SCRIPT_MODES} or {TOOL_EXECUTION_MODES}, got {value!r}")
+
+
 def build_droid_session(
     *,
     allowed_skills: list[str] | None = None,
@@ -134,24 +152,41 @@ def build_create_chat_params(
     chat_id: str | None = None,
     device_id: str | None = None,
     parent_chat_id: str | None = None,
+    script_mode: str | bool | None = None,
+    sandbox: str | None = None,
+    access: str | None = None,
 ) -> dict[str, Any]:
     """Build a daemon-v2 ``Mutate`` (``op: "createChat"``) payload.
 
-    ``prompt`` is accepted for API compatibility (and used by
-    :meth:`DaemonIpcClient.create_chat` to dispatch the initial ``SendMessage``
-    turn via ``QueueCommand``), while the mutation itself carries ``config``
-    (including ``modelOptions.droidSession``).
+    ``prompt`` and ``title`` are accepted for API compatibility (used by
+    :meth:`DaemonIpcClient.create_chat` to dispatch ``renameChat`` and the
+    initial ``SendMessage`` via ``QueueCommand``), while ``createChat`` itself
+    carries ``config`` (including ``modelOptions.scriptMode`` and
+    ``modelOptions.droidSession``).
     """
-    del prompt  # initial turn is sent via QueueCommand(SendMessage) after Mutate
+    del prompt, title  # title uses renameChat; prompt uses QueueCommand(SendMessage)
     config: dict[str, Any] = {
         "harness": harness,
         "model": model,
     }
     if reasoning:
         config["reasoning"] = reasoning
+    if sandbox:
+        config["sandbox"] = sandbox
+    if access:
+        config["access"] = access
+
+    model_options: dict[str, Any] = {}
     ds = _normalize_droid_session(droid_session)
     if ds:
-        config["modelOptions"] = {"droidSession": ds}
+        model_options["droidSession"] = ds
+        if script_mode is None and ds.get("toolExecutionMode"):
+            model_options["scriptMode"] = _normalize_script_mode(ds["toolExecutionMode"])
+    sm = _normalize_script_mode(script_mode)
+    if sm is not None:
+        model_options["scriptMode"] = sm
+    if model_options:
+        config["modelOptions"] = model_options
 
     params: dict[str, Any] = {
         "op": OP_CREATE_CHAT,
@@ -164,8 +199,6 @@ def build_create_chat_params(
         params["spaceId"] = project_id
     if cwd:
         params["cwd"] = cwd
-    if title:
-        params["title"] = title
     if parent_chat_id:
         params["parentChatId"] = parent_chat_id
         params["childKind"] = "side" if kind == "side" else "subagent"
@@ -224,10 +257,15 @@ class DaemonIpcClient:
         self._device_id: str | None = None
         self._ws: Any = None
         self._reader: asyncio.Task[None] | None = None
-        self._pending: dict[str, asyncio.Future[Any]] = {}
-        self._stream_first: set[str] = set()
+        self._next_id: int = 0
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._stream_first: set[int] = set()
         self._event_handlers: list[Callable[[dict[str, Any]], Any]] = []
         self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
+
+    def _alloc_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
 
     def on_event(self, cb: Callable[[dict[str, Any]], Any]) -> None:
         self._event_handlers.append(cb)
@@ -244,6 +282,7 @@ class DaemonIpcClient:
         for port in dict.fromkeys(self.ports):
             url = f"ws://{self.host}:{port}"
             try:
+                # websockets >=14 uses additional_headers; <=13 uses extra_headers
                 try:
                     ws = await websockets.connect(url, additional_headers=headers, open_timeout=5)
                 except TypeError:
@@ -295,9 +334,13 @@ class DaemonIpcClient:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                mid = msg.get("id")
-                if mid is not None and str(mid) in self._pending:
-                    key = str(mid)
+                raw_mid = msg.get("id")
+                key: int | None = None
+                if isinstance(raw_mid, int) and not isinstance(raw_mid, bool):
+                    key = raw_mid
+                elif isinstance(raw_mid, str) and raw_mid.isdigit():
+                    key = int(raw_mid)
+                if key is not None and key in self._pending:
                     fut = self._pending.get(key)
                     if fut is None or fut.done():
                         continue
@@ -347,10 +390,10 @@ class DaemonIpcClient:
             self._stream_first.clear()
 
     async def request(self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> Any:
-        """Unary daemon-v2 RPC call: ``{id, method, params}`` -> ``{id, ok | err}``."""
+        """Unary daemon-v2 RPC call: ``{id: u64, method, params}`` -> ``{id, ok | err}``."""
         if self._ws is None:
             await self.connect()
-        mid = str(uuid.uuid4())
+        mid = self._alloc_id()
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
         await self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
@@ -363,7 +406,7 @@ class DaemonIpcClient:
         """Subscribe to a daemon-v2 ``Watch*`` stream, take the initial snapshot item, then cancel."""
         if self._ws is None:
             await self.connect()
-        mid = str(uuid.uuid4())
+        mid = self._alloc_id()
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
         self._stream_first.add(mid)
@@ -426,8 +469,13 @@ class DaemonIpcClient:
         *,
         device_id: str | None = None,
         parent_chat_id: str | None = None,
+        script_mode: str | bool | None = None,
+        sandbox: str | None = None,
+        access: str | None = None,
     ) -> dict[str, Any]:
-        """Create a chat via ``Mutate(op="createChat")`` and dispatch *prompt* via ``QueueCommand``."""
+        """Create a chat via ``Mutate(op="createChat")``, optionally rename it,
+        and dispatch *prompt* via ``QueueCommand``.
+        """
         dev_id = device_id or await self.local_device_id()
         chat_id = str(uuid.uuid4())
         params = build_create_chat_params(
@@ -443,8 +491,16 @@ class DaemonIpcClient:
             chat_id=chat_id,
             device_id=dev_id,
             parent_chat_id=parent_chat_id,
+            script_mode=script_mode,
+            sandbox=sandbox,
+            access=access,
         )
         created = await self.request(M_MUTATE, params)
+        if title and title.strip():
+            await self.request(
+                M_MUTATE,
+                {"op": OP_RENAME_CHAT, "chatId": chat_id, "title": title.strip()},
+            )
         cmd_reply: Any = None
         if prompt:
             cmd_reply = await self.request(
@@ -482,7 +538,7 @@ class DaemonIpcClient:
         prompt: str,
         *,
         project_id: str | None = None,
-        harness: str = "droid",
+        harness: str = DEFAULT_DROID_HARNESS,
         restrict_tool_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Detached falsifier chat: skills locked to bb-falsify, shield off, direct tools only."""
@@ -503,6 +559,7 @@ class DaemonIpcClient:
             droid_session=ds,
             kind="detached",
             title=f"falsify {claim_id}",
+            script_mode="off",
         )
 
 
@@ -562,6 +619,8 @@ __all__ = [
     "build_create_chat_params",
     "is_awaiting_input",
     "read_ipc_token",
+    "DEFAULT_DROID_HARNESS",
     "FALSIFIER_SKILL",
+    "SCRIPT_MODES",
     "TOOL_EXECUTION_MODES",
 ]
