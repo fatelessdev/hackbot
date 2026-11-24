@@ -1,166 +1,294 @@
-"""Hackbot configuration: defaults <- YAML (~/.config/hackbot/config.yaml) <- environment."""
+"""Runtime configuration, paths, rate limits, and 3-tier tool contracts for Hackbot v6 Final."""
 
 from __future__ import annotations
 
 import os
-import sys
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
-IS_POSIX = os.name == "posix"
+BASE_CLI_TOOLS: tuple[str, ...] = (
+    "read-cli",
+    "edit-cli",
+    "create-cli",
+    "apply-patch-cli",
+    "grep_tool_cli",
+    "glob-search-cli",
+    "ls-cli",
+    "execute-cli",
+    "script-cli",
+    "wait-for-script-cli",
+    "skill",
+    "todo_write",
+)
 
-DEFAULT_CONFIG_PATH = Path("~/.config/hackbot/config.yaml").expanduser()
-DEFAULT_SOCKET_PATH = "/run/hackbot/hb.sock"
-DEFAULT_IPC_PORT = 27690
-FALLBACK_IPC_PORT = 27654
+SUBAGENT_TOOLS: tuple[str, ...] = (
+    "task-cli",
+    "task-output-cli",
+    "task-stop-cli",
+)
+
+WORKSTREAM_LEAD_TOOLS: tuple[str, ...] = (
+    "spawn-agent",
+    "send-message",
+    "list-agents",
+    "interrupt-agent",
+    "create-listener",
+    "archive-agent",
+    "rename-agent",
+)
+
+WORKSTREAM_CHILD_TOOLS: tuple[str, ...] = ("send-message",)
+
+BLOCKED_TOOLS: tuple[str, ...] = (
+    "search_sessions_cli",
+    "automation-create-cli",
+    "automation-edit-cli",
+    "automation-delete-cli",
+    "propose-workstream",
+    "ask-user",
+)
+
+HACKBOT_SANDBOX_PROFILE = "hackbot-airgap"
+DEFAULT_DROID_HARNESS = "acp.daemon-droid"
+HACKBOT_HQ_SECTION = "Hackbot HQ"
+
+BWRAP_DENY_READ_PATHS: tuple[str, ...] = (
+    "~/.daemon",
+    "~/.local/share/hackbot",
+    "~/hackbot/var",
+    "~/.factory",
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+    "~/.config",
+)
+
+NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
+    ("~/.rustup", "/opt/hb-cache/rustup", "RUSTUP_HOME"),
+    ("~/.cargo", "/opt/hb-cache/cargo", "CARGO_HOME"),
+    ("~/go/pkg/mod", "/opt/hb-cache/gomod", "GOMODCACHE"),
+    ("~/.foundry", "/opt/hb-cache/foundry", "FOUNDRY_DIR"),
+)
 
 
-def _default_data_dir() -> Path:
-    return Path("~/.local/share/hackbot").expanduser()
+def restrict_tool_ids_for(
+    role: str = "conveyor",
+    *,
+    allow_subagents: bool = False,
+) -> list[str]:
+    """Return the exact @factory/droid-core positive restrictToolIds allowlist."""
+    tools = list(BASE_CLI_TOOLS)
+    if allow_subagents or role in ("deep_swarm_lead", "workstream_lead"):
+        for t in SUBAGENT_TOOLS:
+            if t not in tools:
+                tools.append(t)
+    if role in ("deep_swarm_lead", "workstream_lead"):
+        for t in WORKSTREAM_LEAD_TOOLS:
+            if t not in tools:
+                tools.append(t)
+    elif role in ("deep_swarm_child", "workstream_child"):
+        for t in WORKSTREAM_CHILD_TOOLS:
+            if t not in tools:
+                tools.append(t)
+    return tools
 
 
-def _default_ipc_token_path() -> Path:
-    if sys.platform == "win32":
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            return Path(local) / "Daemon" / "ipc-token"
-    return Path("~/.daemon/ipc-token").expanduser()
+DAEMON_ENGINE_PORT = 27690
 
 
-def _env(name: str) -> str | None:
-    val = os.environ.get(name)
-    return val if val not in (None, "") else None
+def _daemon_data_dir() -> Path:
+    """Daemon engine data dir as daemon-v2 ``apps/zgx/src/daemon_identity.rs`` resolves it."""
+    explicit = os.environ.get("ZERON_DATA_DIR")
+    if explicit:
+        return Path(explicit)
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local) / "Daemon"
+    return Path.home() / ".daemon"
 
 
-def _parse_jitter(value: Any) -> tuple[int, int]:
-    if isinstance(value, str):
-        parts = [p for p in value.replace("-", ",").split(",") if p.strip()]
-        value = [int(p) for p in parts]
-    lo, hi = int(value[0]), int(value[1])
-    if lo > hi:
-        lo, hi = hi, lo
-    return (max(0, lo), max(0, hi))
+def _daemon_ipc_port() -> int:
+    raw = os.environ.get("ZERON_IPC_PORT") or os.environ.get("ZERON_ENGINE_PORT")
+    try:
+        return int(raw) if raw else DAEMON_ENGINE_PORT
+    except ValueError:
+        return DAEMON_ENGINE_PORT
 
 
-def ensure_private_dir(path: Path, mode: int = 0o700) -> Path:
-    """Create *path* (parents included) and enforce *mode* on POSIX."""
-    path.mkdir(parents=True, exist_ok=True)
-    if IS_POSIX:
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
-    return path
-
-
-@dataclass
+@dataclass(slots=True)
 class HackbotConfig:
-    data_dir: Path = field(default_factory=_default_data_dir)
-    db_path: Path | None = None
-    artifacts_dir: Path | None = None
-    socket_path: str = DEFAULT_SOCKET_PATH
-    browser_proxy_host: str = "127.0.0.1"
-    browser_proxy_port: int = 18940
+    """Central v6 Final configuration for Arch host Gateway, DB, Brakes, and UI."""
+
+    repo_root: Path = field(
+        default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
+    )
+    gateway_socket_path: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK") or "/run/hackbot/hb.sock"
+        )
+    )
+    data_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("HACKBOT_DATA_DIR", str(Path.home() / ".local" / "share" / "hackbot")))
+    )
+    var_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("HACKBOT_VAR_DIR", str(Path.home() / "hackbot" / "var")))
+    )
+    work_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("HACKBOT_WORK_DIR", str(Path.home() / "hackbot" / "work")))
+    )
+    bounty_chrome_dir: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get("HACKBOT_BOUNTY_CHROME_DIR", str(Path.home() / ".local" / "share" / "hackbot" / "bounty-chrome"))
+        )
+    )
+    ipc_token_path: Path = field(
+        default_factory=lambda: Path(os.environ.get("ZERON_IPC_TOKEN_PATH") or str(_daemon_data_dir() / "ipc-token"))
+    )
     ipc_host: str = "127.0.0.1"
-    ipc_port: int = DEFAULT_IPC_PORT
-    ipc_fallback_port: int = FALLBACK_IPC_PORT
-    ipc_token_path: Path = field(default_factory=_default_ipc_token_path)
-    huntdeck_url: str = "http://127.0.0.1:8088"
-    default_rps: float = 1.5
-    jitter_ms: tuple[int, int] = (100, 350)
-    default_impersonate: str = "chrome131"
+    ipc_port: int = field(default_factory=_daemon_ipc_port)
+    ipc_fallback_port: int = 27654
+
+    # Raw home-ISP network safety limits (vpn_mode=True unlocks higher max_rps post-Bounty #1)
+    vpn_mode: bool = field(default_factory=lambda: os.environ.get("HACKBOT_VPN_MODE", "0") == "1")
+    max_rps_per_host: float = 0.8
+    max_rps_global: float = 2.5
+    max_rps_vpn_ceiling: float = 10.0
+    waf_freeze_seconds: int = 900
+    max_auto_signup_accounts: int = 2
+    default_target_budget_reqs: int = 5000
+
+    # Resource pools & 4-lane defaults
     max_light_io: int = 4
     max_browser: int = 2
     max_heavy_compute: int = 1
-    # Test/local override for the SSRF guard. Never enable in production.
-    allow_private_targets: bool = False
+    deep_swarm_max: int = field(default_factory=lambda: int(os.environ.get("HACKBOT_DEEP_SWARM_MAX", "1")))
+    max_subagents_per_swarm: int = 3
+    fast_pass_ttl_seconds: int = 600
+    twin_followup_seconds: int = 180
 
-    def __post_init__(self) -> None:
-        self.data_dir = Path(self.data_dir).expanduser()
-        if self.db_path is None:
-            self.db_path = self.data_dir / "hunt.sqlite"
-        else:
-            self.db_path = Path(self.db_path).expanduser()
-        if self.artifacts_dir is None:
-            self.artifacts_dir = self.data_dir / "artifacts"
-        else:
-            self.artifacts_dir = Path(self.artifacts_dir).expanduser()
-        self.ipc_token_path = Path(self.ipc_token_path).expanduser()
-        self.jitter_ms = _parse_jitter(self.jitter_ms)
-        self.ipc_port = int(self.ipc_port)
-        self.browser_proxy_port = int(self.browser_proxy_port)
-        self.default_rps = float(self.default_rps)
+    # Role-agnostic until Phase 4 Solo-Conveyor Eval #2
+    default_harness: str = DEFAULT_DROID_HARNESS
+    default_script_mode: str = "off"
+    allow_subagents_in_scripts: bool = False
+    default_workhorse_model: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_WORKHORSE_MODEL", "custom:glm-5-3")
+    )
+    default_fast_pass_model: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_FAST_PASS_MODEL", "custom:muse-spark-1-3")
+    )
+    default_deep_swarm_model: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_DEEP_SWARM_MODEL", "custom:mimo-v2-6-flash")
+    )
 
-    # ------------------------------------------------------------------ io
+    # Brake 2 opposite-family routing map (per-severity/type specifics deferred until Eval #2)
+    brake2_default_for_non_anthropic: tuple[str, str, str] = (
+        "custom:claude-plan-opus-4-8",
+        "anthropic",
+        DEFAULT_DROID_HARNESS,
+    )
+    brake2_default_for_anthropic: tuple[str, str, str] = (
+        "gemini-4-neon-xhigh",
+        "agy",
+        "agy",
+    )
+    brake2_overrides: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+
+    # Neon orchestration gates
+    post_run_review_model: str = "gemini-4-neon-xhigh"
+    post_run_review_harness: str = "agy"
+    final_submit_gate_model: str = "gemini-4-neon-xhigh"
+    final_submit_gate_harness: str = "agy"
+    auto_submit_timeout_minutes: int = 10
+
+    # OTP & notifications
+    otp_imap_host: str = "imap.gmail.com"
+    otp_imap_port: int = 993
+    otp_imap_user: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_EMAIL", "hackbot-otp@gmail.com"))
+    otp_imap_app_password: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_APP_PASSWORD", ""))
+    discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
+
+    # Watchdog bounds
+    stall_timeout_seconds: int = 300
+    max_loop_strikes: int = 3
+    signal_bootstrap_target_vdps: int = 3
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "hunt.sqlite"
+
+    @property
+    def events_log_path(self) -> Path:
+        return self.var_dir / "logs" / "events.jsonl"
+
+    @property
+    def twins_dir(self) -> Path:
+        return self.var_dir / "twins"
+
+    @property
+    def patterns_dir(self) -> Path:
+        return self.repo_root / "var" / "patterns"
+
+    @property
+    def skills_dir(self) -> Path:
+        return self.repo_root / "skills"
+
+    @property
+    def flows_dir(self) -> Path:
+        return self.var_dir / "flows"
+
+    @property
+    def bundles_dir(self) -> Path:
+        return self.data_dir / "bundles"
+
     def ensure_dirs(self) -> None:
-        """Create data/artifact dirs with private permissions (0700 on POSIX)."""
-        ensure_private_dir(self.data_dir)
-        ensure_private_dir(Path(self.artifacts_dir))
+        for d in (
+            self.data_dir,
+            self.var_dir,
+            self.var_dir / "logs",
+            self.twins_dir,
+            self.flows_dir,
+            self.bundles_dir,
+            self.work_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for f in fields(self):
-            v = getattr(self, f.name)
-            if isinstance(v, Path):
-                v = str(v)
-            elif isinstance(v, tuple):
-                v = list(v)
-            out[f.name] = v
-        return out
+    def effective_host_rps(self, program_max_rps: float) -> float:
+        ceiling = self.max_rps_vpn_ceiling if self.vpn_mode else self.max_rps_per_host
+        return max(0.05, min(float(program_max_rps), ceiling))
 
-    @classmethod
-    def load(cls, config_path: str | Path | None = None) -> "HackbotConfig":
-        """Load defaults, overlay optional YAML, then overlay env vars."""
-        values: dict[str, Any] = {}
-        path = Path(config_path).expanduser() if config_path else (
-            Path(_env("HACKBOT_CONFIG")).expanduser() if _env("HACKBOT_CONFIG") else DEFAULT_CONFIG_PATH
-        )
-        if path.is_file():
-            try:
-                import yaml  # type: ignore
-
-                with path.open("r", encoding="utf-8") as fh:
-                    loaded = yaml.safe_load(fh) or {}
-                if isinstance(loaded, dict):
-                    values.update(loaded)
-            except Exception as exc:  # pragma: no cover - surfaced to caller
-                raise RuntimeError(f"failed to load hackbot config {path}: {exc}") from exc
-
-        env_map: dict[str, tuple[str, Any]] = {
-            "HACKBOT_DATA_DIR": ("data_dir", str),
-            "HACKBOT_DB_PATH": ("db_path", str),
-            "HACKBOT_ARTIFACTS_DIR": ("artifacts_dir", str),
-            "HACKBOT_SOCK": ("socket_path", str),
-            "HACKBOT_PROXY_HOST": ("browser_proxy_host", str),
-            "HACKBOT_PROXY_PORT": ("browser_proxy_port", int),
-            "ZERON_IPC_HOST": ("ipc_host", str),
-            "ZERON_IPC_PORT": ("ipc_port", int),
-            "HACKBOT_IPC_TOKEN_PATH": ("ipc_token_path", str),
-            "HACKBOT_HUNTDECK_URL": ("huntdeck_url", str),
-            "HACKBOT_DEFAULT_RPS": ("default_rps", float),
-            "HACKBOT_JITTER_MS": ("jitter_ms", str),
-            "HACKBOT_IMPERSONATE": ("default_impersonate", str),
-            "HACKBOT_MAX_LIGHT_IO": ("max_light_io", int),
-            "HACKBOT_MAX_BROWSER": ("max_browser", int),
-            "HACKBOT_MAX_HEAVY": ("max_heavy_compute", int),
-        }
-        for env_name, (attr, conv) in env_map.items():
-            raw = _env(env_name)
-            if raw is not None:
-                values[attr] = conv(raw)
-        if _env("HACKBOT_ALLOW_PRIVATE_TARGETS") is not None:
-            values["allow_private_targets"] = _env("HACKBOT_ALLOW_PRIVATE_TARGETS") in ("1", "true", "yes")
-
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in values.items() if k in known})
+    def select_brake2_verifier(
+        self,
+        builder_family: str,
+        *,
+        severity_est: str | None = None,
+        surface_type: str | None = None,
+    ) -> tuple[str, str, str]:
+        """Always enforce falsifier_family != builder_family; configurable for post-Eval #2 rules."""
+        bf = builder_family.strip().lower()
+        for key in (
+            f"{bf}:{severity_est or ''}:{surface_type or ''}".lower(),
+            f"{bf}:{severity_est or ''}".lower(),
+            bf,
+        ):
+            if key in self.brake2_overrides:
+                cand = self.brake2_overrides[key]
+                if cand[1].lower() != bf:
+                    return cand
+        if bf == "anthropic":
+            return self.brake2_default_for_anthropic
+        return self.brake2_default_for_non_anthropic
 
 
-_CONFIG: HackbotConfig | None = None
+_DEFAULT_CONFIG: HackbotConfig | None = None
 
 
-def get_config(reload: bool = False) -> HackbotConfig:
-    global _CONFIG
-    if _CONFIG is None or reload:
-        _CONFIG = HackbotConfig.load()
-    return _CONFIG
+def get_config() -> HackbotConfig:
+    global _DEFAULT_CONFIG
+    if _DEFAULT_CONFIG is None:
+        _DEFAULT_CONFIG = HackbotConfig()
+    return _DEFAULT_CONFIG
+
+
+def set_config(cfg: HackbotConfig | None) -> None:
+    global _DEFAULT_CONFIG
+    _DEFAULT_CONFIG = cfg

@@ -1,95 +1,67 @@
 #!/usr/bin/env bash
-# Hackbot Phase 1 — Arch Linux bring-up.
-# Review before running. Idempotent. Run as your normal user (sudo is invoked where needed).
-#
-#   cd ~/hackbot && bash deploy/arch/install-arch.sh
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-DEPLOY_DIR="${REPO_DIR}/deploy/arch"
-DATA_DIR="${HOME}/.local/share/hackbot"
-CONF_DIR="${HOME}/.config/hackbot"
-UNIT_DIR="${HOME}/.config/systemd/user"
-FACTORY_DIR="${HOME}/.factory"
-USER_RUNTIME="/run/user/$(id -u)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PLUGIN_DST="${ZERON_DATA_DIR:-$HOME/.daemon}/plugins/hackbot-hq"
 
-log() { printf '[install-arch] %s\n' "$*" >&2; }
+echo "[hackbot-arch] Installing required Arch packages..."
+sudo pacman -S --needed --noconfirm \
+  python python-pip sqlite lsof bubblewrap zram-generator chromium git ripgrep
 
-# 1. System packages ----------------------------------------------------------
-log "installing system packages (python, sqlite, zram-generator, docker)"
-sudo pacman -S --needed --noconfirm python python-pip sqlite zram-generator docker docker-compose bubblewrap
-
-# 2. zram swap ------------------------------------------------------------------
-log "installing zram-generator config (8 GB zstd)"
-sudo install -m 0644 "${DEPLOY_DIR}/zram-generator.conf" /etc/systemd/zram-generator.conf
+echo "[hackbot-arch] Configuring zram (8 GB target on 16 GB host)..."
+sudo install -Dm644 "${REPO_ROOT}/deploy/arch/zram-generator.conf" /etc/systemd/zram-generator.conf
 sudo systemctl daemon-reload
-sudo systemctl restart systemd-zram-setup@zram0.service || log "zram restart deferred until reboot"
+sudo systemctl start systemd-zram-setup@zram0.service || true
 
-# 3. Private dirs -----------------------------------------------------------------
-log "creating private data/config dirs (0700)"
-install -d -m 0700 "${DATA_DIR}" "${DATA_DIR}/artifacts" "${DATA_DIR}/scopes" "${DATA_DIR}/bundles"
-install -d -m 0700 "${CONF_DIR}" "${CONF_DIR}/huntdeck"
-install -d -m 0755 "${UNIT_DIR}"
+echo "[hackbot-arch] Creating 0700 state and /run/hackbot directories..."
+install -d -m 0700 \
+  "$HOME/.local/share/hackbot/bounty-chrome" \
+  "$HOME/.local/share/hackbot/bundles" \
+  "$HOME/hackbot/var/logs" \
+  "$HOME/hackbot/var/twins" \
+  "$HOME/hackbot/var/flows" \
+  "$HOME/hackbot/work" \
+  "$HOME/.config/hackbot" \
+  "$HOME/.config/environment.d" \
+  "$HOME/.config/systemd/user"
 
-# 4. /run/hackbot -> user runtime dir (stable socket path for the Droid sandbox) ---
-log "mapping /run/hackbot -> ${USER_RUNTIME}/hackbot via tmpfiles.d"
-echo "L+ /run/hackbot - - - - ${USER_RUNTIME}/hackbot" | sudo tee /etc/tmpfiles.d/hackbot.conf >/dev/null
+# /run is root-owned tmpfs: a tmpfiles.d rule recreates /run/hackbot on every boot.
+echo "d /run/hackbot 0700 ${USER} $(id -gn) -" | sudo tee /etc/tmpfiles.d/hackbot.conf >/dev/null
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/hackbot.conf
 
-# 5. Python venv --------------------------------------------------------------------
-log "creating venv + installing hackbot[browser]"
-cd "${REPO_DIR}"
-python -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e ".[browser]"
-.venv/bin/python -m playwright install chromium
+echo "[hackbot-arch] Creating Python virtualenv and installing hackbot[browser]..."
+python -m venv "${REPO_ROOT}/.venv"
+"${REPO_ROOT}/.venv/bin/pip" install --upgrade pip
+"${REPO_ROOT}/.venv/bin/pip" install -e "${REPO_ROOT}[browser]"
 
-# 6. Byte-compile sanity check (no tests here; run pytest separately) -----------------
-.venv/bin/python -m compileall -q hackbot
+echo "[hackbot-arch] Exporting DROID_EXECUTABLE for daemon-v2..."
+export DROID_EXECUTABLE="${DROID_EXECUTABLE:-$HOME/.local/bin/droid}"
+export HB_SOCKET="/run/hackbot/hb.sock"
+cat > "$HOME/.config/environment.d/hackbot.conf" <<EOF
+DROID_EXECUTABLE=${DROID_EXECUTABLE}
+HB_SOCKET=${HB_SOCKET}
+EOF
+systemctl --user import-environment DROID_EXECUTABLE HB_SOCKET || true
 
-# 7. systemd --user units ---------------------------------------------------------------
-log "installing systemd --user unit + slice"
-install -m 0644 "${DEPLOY_DIR}/hackbot-gateway.service" "${UNIT_DIR}/hackbot-gateway.service"
-install -m 0644 "${DEPLOY_DIR}/hackbot-heavy.slice" "${UNIT_DIR}/hackbot-heavy.slice"
-# Unit expects the checkout at ~/hackbot
-if [ "${REPO_DIR}" != "${HOME}/hackbot" ] && [ ! -e "${HOME}/hackbot" ]; then
-  ln -s "${REPO_DIR}" "${HOME}/hackbot"
-fi
-[ -f "${CONF_DIR}/env" ] || install -m 0600 /dev/null "${CONF_DIR}/env"
+echo "[hackbot-arch] Installing systemd --user unit & slice..."
+install -Dm644 "${REPO_ROOT}/deploy/arch/hackbot-heavy.slice" "$HOME/.config/systemd/user/hackbot-heavy.slice"
+# The unit names ~/hackbot's venv; point it at this checkout's wherever it lives.
+unit_tmp="$(mktemp)"
+sed "s#%h/hackbot/.venv#${REPO_ROOT}/.venv#g" "${REPO_ROOT}/deploy/arch/hackbot-gateway.service" > "${unit_tmp}"
+install -Dm644 "${unit_tmp}" "$HOME/.config/systemd/user/hackbot-gateway.service"
+rm -f "${unit_tmp}"
 systemctl --user daemon-reload
-systemctl --user enable --now hackbot-gateway.service
-loginctl enable-linger "$(id -un)" || true
+systemctl --user enable --now hackbot-gateway.service || true
 
-# 8. Droid sandbox settings ----------------------------------------------------------------
-log "merging Droid sandbox settings into ~/.factory/settings.json"
-install -d -m 0700 "${FACTORY_DIR}"
-if [ -f "${FACTORY_DIR}/settings.json" ]; then
-  cp "${FACTORY_DIR}/settings.json" "${FACTORY_DIR}/settings.json.bak.$(date +%s)"
-fi
-python - "${FACTORY_DIR}/settings.json" "${DEPLOY_DIR}/droid-sandbox-settings.json" <<'PY'
-import json, os, sys
-dst, src = sys.argv[1], sys.argv[2]
-base = {}
-if os.path.exists(dst):
-    with open(dst, "r", encoding="utf-8") as fh:
-        base = json.load(fh)
-with open(src, "r", encoding="utf-8") as fh:
-    patch = json.load(fh)
-base.setdefault("general", {})["sandbox"] = patch["general"]["sandbox"]
-fd = os.open(dst, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    json.dump(base, fh, indent=2)
-    fh.write("\n")
-PY
+echo "[hackbot-arch] Staging lean UI-only plugin at ${PLUGIN_DST}..."
+install -d -m 0700 "${PLUGIN_DST}"
+install -Dm644 "${REPO_ROOT}/plugin/hackbot-hq/zeron-plugin.json" "${PLUGIN_DST}/zeron-plugin.json"
+install -Dm644 "${REPO_ROOT}/plugin/hackbot-hq/init.luau" "${PLUGIN_DST}/init.luau"
+install -Dm644 "${REPO_ROOT}/plugin/hackbot-hq/zeron.luau" "${PLUGIN_DST}/zeron.luau"
+echo "[hackbot-arch] Note: sign plugin with Zeron create_plugin / zeron plugin sign if Zeron strict signing is active."
 
-# 9. HuntDeck ---------------------------------------------------------------------------------
-log "staging HuntDeck compose (127.0.0.1:8088, 512m)"
-install -m 0600 "${DEPLOY_DIR}/huntdeck-compose.yml" "${CONF_DIR}/huntdeck/compose.yml"
-[ -f "${CONF_DIR}/huntdeck/.env" ] || install -m 0600 /dev/null "${CONF_DIR}/huntdeck/.env"
-sudo systemctl enable --now docker.service
-log "fill ${CONF_DIR}/huntdeck/.env then: docker compose -f ${CONF_DIR}/huntdeck/compose.yml up -d"
+echo "[hackbot-arch] Linking Hackbot skills into ~/.factory/skills..."
+install -d -m 0700 "$HOME/.factory/skills"
+ln -sfn "${REPO_ROOT}/skills"/bb-* "$HOME/.factory/skills/"
 
-# 10. Smoke (non-network) -------------------------------------------------------------------------
-sleep 1
-"${REPO_DIR}/.venv/bin/hb" ping || log "gateway not answering yet: journalctl --user -u hackbot-gateway -e"
-log "done"
+echo "[hackbot-arch] Done. Verify socket with: ls -l /run/hackbot/hb.sock && ${REPO_ROOT}/.venv/bin/hb status --json"

@@ -1,0 +1,58 @@
+id: "ssrf-webhook-path-sink"
+version: "1.0.0"
+title: "SSRF, Webhook Callback, Path Traversal & Dangerous Parser/Template Sinks"
+surfaces:
+  - "code"
+  - "web"
+cwe:
+  - "CWE-918"
+  - "CWE-22"
+  - "CWE-94"
+  - "CWE-502"
+min_severity: "medium"
+invariant_axis: "selector_provenance"
+summary: >
+  Detects untrusted URLs, file paths, archives, templates, or serialized payloads
+  reaching outbound HTTP/webhook fetchers, filesystem/archive extractors, or
+  template/XML/deserialization parsers without strict host allowlists, canonical
+  path containment, or safe parser modes.
+precondition_signatures:
+  - "Webhook test, URL preview, import-from-URL, PDF/image renderer, or OAuth metadata fetcher issuing outbound requests to user-supplied URLs"
+  - "HTTP redirect follower, DNS rebinding window, or IPv6/decimal IP bypass around an incomplete internal-IP blocklist"
+  - "File download, export, upload, or tar/zip archive extraction joining caller-supplied filenames without canonical root containment"
+  - "Server-side template engine, XML/XSLT/SVG parser, or pickle/YAML/JSON-type deserializer processing untrusted user input"
+sink_indicators:
+  - "webhook_url"
+  - "callback_url"
+  - "fetch_url"
+  - "extractall"
+  - "filepath.Join"
+  - "render_template_string"
+  - "yaml.load"
+match_regex:
+  - '(?i)\b(webhook_url|callback_url|import_url|preview_url|avatar_url|endpoint_url)\b'
+  - '\b(reqwest::Client|http\.Client|urllib\.request\.urlopen|requests\.(get|post|request)|axios\.(get|post)|fetch)\s*\('
+  - '\b(tarfile\.open|ZipFile|extractall|filepath\.Join|path\.join|PathBuf::join|os\.path\.join)\s*\('
+  - '\b(render_template_string|Template\(|jinja2|yaml\.load\(|pickle\.loads|Marshal\.load|unserialize\(|eval\(|exec\()'
+  - '(?i)\b(DocumentBuilderFactory|lxml\.etree|xml\.etree|libxml|wkhtmltopdf|puppeteer|playwright)\b'
+mandatory_questions:
+  - "If the target fetches a caller-supplied URL or follows 30x redirects, does it validate the resolved IP after DNS lookup AND re-validate on every redirect hop?"
+  - "When joining user-controlled file paths or extracting tar/zip entries, does the code resolve symlinks/dot-segments and verify canonical path starts with the intended base directory?"
+  - "Can untrusted input reach a template evaluator, XML external entity parser, or unsafe deserializer without escaping or safe-mode restrictions?"
+comment_red_flags:
+  - "// URL already checked for http/https scheme"
+  - "// internal webhook only"
+  - "// filenames sanitized by stripping ../"
+  - "// trusted archive format"
+trace_the_consumer_checks:
+  - "Confirm untrusted input reaches the outbound fetch, file join, or parser sink through a reachable scoped endpoint"
+  - "Confirm no egress proxy, IP-pinning dialer, chroot/canonical prefix check, or safe-loader neutralizes the payload"
+  - "For live web targets, respect hardcoded cloud-metadata/control-plane exclusions in scope.py—never exfiltrate real cloud credentials or third-party internal secrets"
+false_positive_exclusions:
+  - "Blind outbound DNS ping with zero internal service reachability, response leak, or state impact (unless explicitly in scope)"
+  - "Hardcoded/admin-only URL or path unreachable by untrusted callers"
+  - "Safe YAML/JSON loaders (yaml.safe_load) or canonicalized path checks properly rejecting traversal and symlinks"
+verification:
+  repro_template: "Run deterministic offline unit test (code) or scoped hb replay / hb browse flow (web) proving unauthorized internal-target fetch, canonical directory escape (reading/writing a controlled canary outside base dir), or template/parser code execution."
+  neg_control_template: "Run paired deterministic test supplying an allowlisted URL, normal in-root filename, or benign literal string proving the sink behaves safely and rejects traversal/disallowed schemes when guarded."
+  precommitted_bar: "Medium+ SSRF reaching internal services, arbitrary file read/write via path traversal, or server-side template/deserialization execution with deterministic repro + paired negative control."

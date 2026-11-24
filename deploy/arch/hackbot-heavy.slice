@@ -1,15 +1,8 @@
-# systemd --user slice for heavy_compute jobs (semgrep, cargo test, Docker repros)
-# Install: ~/.config/systemd/user/hackbot-heavy.slice
-# Use:     systemd-run --user --slice=hackbot-heavy.slice --scope -- semgrep ...
-
-[Unit]
-Description=Hackbot heavy_compute slice (semgrep / cargo test / Docker repros)
-Before=slices.target
-
 [Slice]
-MemoryAccounting=yes
-CPUAccounting=yes
-MemoryHigh=6G
-MemoryMax=8G
-CPUQuota=75%
-TasksMax=4096
+Description=Hackbot v6 Heavy Compute & Deep Swarm Memory Cap (16 GB RAM + 8 GB zram + 16 GB swap)
+MemoryAccounting=true
+MemoryHigh=11G
+MemoryMax=13G
+CPUAccounting=true
+CPUWeight=50
+IOWeight=50

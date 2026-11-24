@@ -1,4 +1,4 @@
-"""Small shared helpers: IDs, timestamps, hashing, URL shaping, JSON."""
+"""Deterministic hashing, ULID, path normalization, and JSON/YAML utilities."""
 
 from __future__ import annotations
 
@@ -8,62 +8,45 @@ import os
 import re
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
-
-# --------------------------------------------------------------------------- ids
-ID_PREFIXES: dict[str, str] = {
-    "program": "prg_",
-    "target": "tgt_",
-    "run": "run_",
-    "claim": "clm_",
-    "decision": "dec_",
-    "flow": "flw_",
-    "denial": "dnl_",
-    "artifact": "art_",
-    "symbol": "sym_",
-    "endpoint": "ep_",
-    "object": "obj_",
-    "session": "ses_",
-    "fact": "fct_",
-    "hypothesis": "hyp_",
-    "dead_end": "ded_",
-}
+from urllib.parse import urlparse
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_INT_RE = re.compile(r"^\d+$")
 
 
-def ulid() -> str:
-    """Return a 26-char Crockford-base32 ULID (48-bit ms time + 80-bit randomness)."""
-    ts = int(time.time() * 1000) & ((1 << 48) - 1)
-    rnd = int.from_bytes(secrets.token_bytes(10), "big")
-    value = (ts << 80) | rnd
+def utc_now_iso(offset_seconds: int = 0) -> str:
+    dt = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_ts(value: str) -> datetime:
+    cleaned = value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def new_ulid(prefix: str = "") -> str:
+    """Return a lexicographically sortable Crockford Base32 ULID, optionally prefixed."""
+    ms = int(time.time() * 1000) & ((1 << 48) - 1)
+    rand_bits = int.from_bytes(os.urandom(10), "big")
+    val = (ms << 80) | rand_bits
     chars = []
     for _ in range(26):
-        chars.append(_CROCKFORD[value & 0x1F])
-        value >>= 5
-    return "".join(reversed(chars))
+        chars.append(_CROCKFORD[val & 31])
+        val >>= 5
+    ulid = "".join(reversed(chars))
+    return f"{prefix}{ulid}" if prefix else ulid
 
 
-def new_id(kind_or_prefix: str) -> str:
-    """``new_id("flow")`` or ``new_id("flw_")`` -> ``flw_01J...``."""
-    prefix = ID_PREFIXES.get(kind_or_prefix, kind_or_prefix)
-    if not prefix.endswith("_"):
-        prefix += "_"
-    return prefix + ulid()
-
-
-# --------------------------------------------------------------------------- time
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
-
-def today() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-# --------------------------------------------------------------------------- hashing
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -72,68 +55,87 @@ def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
 
-def sha256_file(path: str | os.PathLike[str], chunk: int = 1 << 20) -> str:
+def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            block = fh.read(chunk)
-            if not block:
-                break
-            h.update(block)
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
     return h.hexdigest()
 
 
-def url_hash(url: str) -> str:
-    return sha256_text(url)
+def sha256_dir(directory: Path) -> str:
+    """Compute deterministic manifest hash over all regular files in *directory*."""
+    h = hashlib.sha256()
+    for p in sorted(directory.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(directory).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(sha256_file(p).encode("ascii"))
+            h.update(b"\n")
+    return h.hexdigest()
 
 
-# --------------------------------------------------------------------------- url shaping
-_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_INT_RE = re.compile(r"^\d+$")
-_HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
-_TOKENISH_RE = re.compile(r"^[A-Za-z0-9_\-]{24,}$")
+def compute_scope_hash(scope_obj: Any) -> str:
+    canonical = json.dumps(scope_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return sha256_text(canonical)
 
 
-def _shape_segment(seg: str) -> str:
-    if not seg:
-        return seg
-    if _INT_RE.match(seg):
-        return "{int}"
-    if _UUID_RE.match(seg):
-        return "{uuid}"
-    if _HEX_RE.match(seg):
-        return "{hex}"
-    if _TOKENISH_RE.match(seg) and any(c.isdigit() for c in seg):
-        return "{token}"
-    return seg
+def compute_attempt_hash(hyp_id: str, probe_desc: str) -> str:
+    norm = f"{hyp_id.strip()}::{' '.join(probe_desc.split()).lower()}"
+    return sha256_text(norm)[:24]
 
 
-def path_shape(url_or_path: str) -> str:
-    """Normalise a path: ``/api/users/123/orders/<uuid>`` -> ``/api/users/{int}/orders/{uuid}``.
-
-    Query keys are retained (sorted), values dropped.
-    """
-    parts = urlsplit(url_or_path)
-    path = parts.path or "/"
-    shaped = "/".join(_shape_segment(s) for s in path.split("/"))
-    if parts.query:
-        keys = sorted({kv.split("=", 1)[0] for kv in parts.query.split("&") if kv})
-        if keys:
-            shaped += "?" + "&".join(keys)
-    return shaped
-
-
-# --------------------------------------------------------------------------- json
-def dumps(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+def compute_dedup_fingerprint(
+    program_id: str,
+    root_cause_hash: str,
+    endpoint_or_symbol: str,
+    cwe: str,
+) -> str:
+    parts = [
+        program_id.strip().lower(),
+        root_cause_hash.strip().lower(),
+        " ".join(endpoint_or_symbol.split()).lower(),
+        cwe.strip().upper(),
+    ]
+    return sha256_text("|".join(parts))
 
 
-def loads_or(value: Any, default: Any) -> Any:
-    if value is None or value == "":
+def generate_cap_token() -> tuple[str, str]:
+    raw = "hb_" + secrets.token_urlsafe(32)
+    return raw, hash_cap_token(raw)
+
+
+def hash_cap_token(token: str) -> str:
+    return sha256_text(token.strip())
+
+
+def canonical_path_shape(url_or_path: str) -> str:
+    parsed = urlparse(url_or_path)
+    path = parsed.path if (parsed.scheme or parsed.netloc) else url_or_path.split("?", 1)[0]
+    segs = []
+    for seg in path.split("/"):
+        if not seg:
+            continue
+        if _INT_RE.match(seg):
+            segs.append(":num")
+        elif _UUID_RE.match(seg):
+            segs.append(":uuid")
+        elif _HEX_RE.match(seg):
+            segs.append(":hex")
+        else:
+            segs.append(seg)
+    return "/" + "/".join(segs)
+
+
+def safe_json_dumps(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=True)
+
+
+def safe_json_loads(raw: str | None, default: Any = None) -> Any:
+    if not raw:
         return default
-    if not isinstance(value, (str, bytes)):
-        return value
     try:
-        return json.loads(value)
-    except (TypeError, ValueError):
+        return json.loads(raw)
+    except ValueError:
         return default

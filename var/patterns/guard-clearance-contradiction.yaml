@@ -1,0 +1,58 @@
+id: "guard-clearance-contradiction"
+version: "1.0.0"
+title: "Guard-Clearance Contradiction on Error, Retry, Recovery, or Restart Paths (glm-5.3 Q2)"
+surfaces:
+  - "code"
+  - "web"
+  - "web3"
+cwe:
+  - "CWE-755"
+  - "CWE-636"
+  - "CWE-613"
+min_severity: "medium"
+invariant_axis: "guard_clearance"
+summary: >
+  Detects safety, anti-equivocation, authorization, lock, or revocation guards
+  enforced on the normal path that are cleared, wiped, bypassed, or desynchronized
+  during error handling, retries, restarts, WAL recovery, pauses, or session resets.
+precondition_signatures:
+  - "Consensus, validator, or signer recovery/restart handler clearing or truncating WAL/anti-equivocation state (e.g., RestartHeight)"
+  - "Error, catch, retry, or fallback branch clearing an idempotency lock, rate-limit counter, nonce, or permission check before retrying"
+  - "Password reset, email change, role downgrade, org removal, or SSO unlink failing to invalidate active sessions, JWTs, or API keys"
+  - "Smart contract try/catch, pause/unpause, or emergency withdraw skipping debt settlement, reentrancy guard, or replay nonce update"
+sink_indicators:
+  - "RestartHeight"
+  - "reset"
+  - "recover"
+  - "truncate"
+  - "wal"
+  - "retry"
+  - "fallback"
+  - "emergencyWithdraw"
+  - "revoke"
+match_regex:
+  - '\b(RestartHeight|restart_height|wipe_wal|truncate_wal|reset_wal|clear_wal)\b'
+  - '(?i)\b(wal|equivocation|double_sign|anti_replay|nonce_store|lock_guard)\b.{0,80}\b(clear|reset|wipe|truncate|delete|remove)\b'
+  - '(?i)\b(emergencyWithdraw|emergency_withdraw|force_recover|unpause|recover_state)\s*\('
+  - '(?i)\b(reset_password|change_email|remove_member|downgrade_role|unlink_sso)\b'
+  - '(?i)\bcatch\b.{0,60}\b(retry|fallback|continue|reset)\b'
+mandatory_questions:
+  - "Do any error, retry, restart, recovery, rollback, or fallback branches clear, reset, or skip the primary security or anti-equivocation guard?"
+  - "After recovery or state transition completes, can an actor replay a previously rejected action (double-sign, double-spend, reuse revoked role/session)?"
+  - "Does partial failure leave durable state mutated while reverting only the guard metadata (or vice versa)?"
+comment_red_flags:
+  - "// safe to wipe WAL on restart"
+  - "// retry assumes previous attempt had no effect"
+  - "// unreachable in normal operation"
+  - "// sessions expire naturally"
+trace_the_consumer_checks:
+  - "Confirm an attacker or realistic network/restart fault can trigger the recovery, retry, or reset branch in production"
+  - "Verify upstream_pins confirm the recovery flaw is not already patched in the production dependency/release"
+  - "Confirm no outer persistence layer or secondary guard prevents the contradictory second action"
+false_positive_exclusions:
+  - "Recovery path is unreachable in production or protected by an independent persistent guard"
+  - "Bug exists only in an older un-shipped dependency version excluded by upstream_pins"
+verification:
+  repro_template: "Run deterministic offline test or multi-step hb replay executing action 1 -> triggering recovery/retry/downgrade -> executing forbidden action 2 and asserting the guard was violated (e.g., equivocating vote signed or revoked session succeeds)."
+  neg_control_template: "Run paired deterministic test without the guard-clearing transition (or with persistent guard preserved) asserting action 2 is rejected."
+  precommitted_bar: "Medium+ double-sign, auth/session revocation bypass, replay, or invariant break after recovery/retry with deterministic repro + paired negative control."

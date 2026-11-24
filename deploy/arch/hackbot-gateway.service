@@ -1,44 +1,24 @@
-# systemd --user unit: Hackbot capability gateway (UDS JSON-RPC + Browser A proxy)
-# Install: ~/.config/systemd/user/hackbot-gateway.service
-#
-# NOTE: as a --user unit, RuntimeDirectory=hackbot resolves to
-#   $XDG_RUNTIME_DIR/hackbot  (e.g. /run/user/1000/hackbot)
-# install-arch.sh symlinks /run/hackbot -> that dir via tmpfiles.d so the
-# canonical socket path /run/hackbot/hb.sock (sandbox allowUnixSockets) resolves.
-
 [Unit]
-Description=Hackbot capability gateway (hb daemon)
-Documentation=file://%h/hackbot/README.md
+Description=Hackbot v6 Capability Gateway Daemon (/run/hackbot/hb.sock)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/hackbot
-Environment=PYTHONUNBUFFERED=1
-Environment=HACKBOT_SOCK=/run/hackbot/hb.sock
-Environment=HACKBOT_LOG_LEVEL=INFO
-EnvironmentFile=-%h/.config/hackbot/env
-ExecStart=%h/hackbot/.venv/bin/hb daemon
-RuntimeDirectory=hackbot
-RuntimeDirectoryMode=0750
 UMask=0077
+Environment=HOME=%h
+Environment=HB_SOCKET=/run/hackbot/hb.sock
+Environment=HACKBOT_DATA_DIR=%h/.local/share/hackbot
+Environment=HACKBOT_VAR_DIR=%h/hackbot/var
+Environment=HACKBOT_WORK_DIR=%h/hackbot/work
+Environment=DROID_EXECUTABLE=%h/.local/bin/droid
+EnvironmentFile=-%h/.config/hackbot/env
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/hackbot/bounty-chrome %h/hackbot/var/logs %h/hackbot/var/twins %h/hackbot/var/flows %h/hackbot/work
+ExecStart=%h/hackbot/.venv/bin/hb daemon --socket /run/hackbot/hb.sock
 Restart=on-failure
-RestartSec=3
-TimeoutStopSec=15
-KillSignal=SIGTERM
-
-# Resource ceilings
-MemoryHigh=1G
-MemoryMax=2G
-TasksMax=512
-
-# Hardening (user-unit compatible subset)
-NoNewPrivileges=yes
-PrivateTmp=yes
-LockPersonality=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=default.target

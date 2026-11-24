@@ -1,0 +1,16 @@
+{
+  "id": "hackbot-hq",
+  "name": "Hackbot HQ",
+  "version": "0.1.0",
+  "description": "Lean Mission Control UI for Hackbot v6 targets, active lanes, WAF cooldowns, and Brake 3 claim approvals",
+  "entry": "init.luau",
+  "permissions": [
+    "pages.add",
+    "navigate",
+    "sessions.read",
+    "commands"
+  ],
+  "commands": [
+    "hb"
+  ]
+}

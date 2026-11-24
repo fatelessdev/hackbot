@@ -1,686 +1,651 @@
-"""Importable Hackbot client + pure-JSON ``hb`` CLI.
+"""Unprivileged Hackbot v6 client & pure-JSON ``hb`` CLI.
 
-Agent scripts::
-
-    import hackbot.hb as hb
-    r = hb.fetch("https://api.example.com/v1/me", target="tgt_...", actor="user_a")
-    hb.fact_add("tgt_...", "authz", "orders API ignores org_id", flow=r["flow_id"])
-
-Identity is taken from the environment:
-    HACKBOT_SOCK            socket path (default /run/hackbot/hb.sock)
-    HACKBOT_RUN_ID          worker run id (binds caller to that run's target)
-    HACKBOT_OPERATOR_TOKEN  operator token (else read from <data_dir>/operator-token if readable)
-
-CLI contract: every command writes exactly one JSON document to stdout and
-never prompts. Errors -> ``{"ok": false, "error": {...}}`` with exit code 1.
-
-Domain-module CLI hooks (lazy, optional):
-    hackbot.intake.cli(argv, client)        -> JSON-serialisable
-    hackbot.browse.cli(argv, client)        (+ optional otp_cli(argv, client))
-    hackbot.gate.cli(argv, client)          (+ optional ask_neon_cli(argv, client))
+Workers inside ``bwrap`` hold ONLY ``HB_SOCKET`` (``/run/hackbot/hb.sock``) and
+``HB_CAP_TOKEN`` and talk exclusively via newline-delimited JSON to the host
+Capability Gateway. Host callers (such as the Zeron ``hackbot-hq`` plugin or
+offline dry-run checks) also invoke ``hb status`` / ``hb slice run`` /
+``hb claim approve|hold|dismiss``.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
-import itertools
 import json
 import os
 import socket
 import sys
 from pathlib import Path
-from typing import Any, NoReturn, Sequence
+from typing import Any, Sequence
 
-from .config import HackbotConfig, get_config
-
-_ids = itertools.count(1)
+from hackbot.config import HackbotConfig, get_config
+from hackbot.util import safe_json_dumps
 
 
 class HbError(Exception):
-    def __init__(self, message: str, code: int | None = None, kind: str = "error", data: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str, *, payload: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.message = message
-        self.code = code
-        self.kind = kind
-        self.data = data or {}
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"message": self.message, "code": self.code, "kind": self.kind, **({"data": self.data} if self.data else {})}
-
-
-def _read_operator_token(config: HackbotConfig) -> str | None:
-    env = os.environ.get("HACKBOT_OPERATOR_TOKEN")
-    if env:
-        return env.strip()
-    p = Path(config.data_dir) / "operator-token"
-    try:
-        return p.read_text(encoding="utf-8").strip() or None
-    except OSError:
-        return None  # expected inside the Droid sandbox (denyRead)
+        self.payload = payload or {}
 
 
 class HbClient:
-    """Synchronous newline-JSON-RPC client over the gateway Unix socket."""
+    """Synchronous client communicating with the Gateway over AF_UNIX ``hb.sock``."""
 
     def __init__(
         self,
-        socket_path: str | None = None,
+        socket_path: str | Path | None = None,
         *,
-        run_id: str | None = None,
-        operator_token: str | None = None,
+        cap_token: str | None = None,
         timeout_s: float = 300.0,
         config: HackbotConfig | None = None,
     ) -> None:
         self.config = config or get_config()
-        self.socket_path = socket_path or os.environ.get("HACKBOT_SOCK") or self.config.socket_path
-        self.run_id = run_id if run_id is not None else os.environ.get("HACKBOT_RUN_ID")
-        self.operator_token = operator_token if operator_token is not None else _read_operator_token(self.config)
+        sock_env = os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK")
+        self.socket_path = Path(socket_path) if socket_path else Path(sock_env or self.config.gateway_socket_path)
+        self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
 
-    # ------------------------------------------------------------------ transport
-    def _auth(self) -> dict[str, Any]:
-        auth: dict[str, Any] = {}
-        if self.operator_token:
-            auth["operator_token"] = self.operator_token
-        if self.run_id:
-            auth["run_id"] = self.run_id
-        return auth
+    def call(self, op: str, **params: Any) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": op}
+        if self.cap_token:
+            req["token"] = self.cap_token
+        for k, v in params.items():
+            if v is not None:
+                req[k] = v
 
-    def _envelope(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        clean = {k: v for k, v in params.items() if v is not None}
-        return {"jsonrpc": "2.0", "id": next(_ids), "method": method, "params": clean, "auth": self._auth()}
-
-    @staticmethod
-    def _unwrap(resp: dict[str, Any]) -> Any:
-        if "error" in resp and resp["error"]:
-            e = resp["error"]
-            data = dict(e.get("data") or {})
-            kind = data.pop("kind", "error")
-            raise HbError(e.get("message", "error"), e.get("code"), kind, data)
-        return resp.get("result")
-
-    def call(self, method: str, **params: Any) -> Any:
         if not hasattr(socket, "AF_UNIX"):
-            raise HbError("Unix domain sockets unavailable on this platform; run hb on the Arch host", None, "not_supported")
-        msg = self._envelope(method, params)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:  # type: ignore[attr-defined]
-            s.settimeout(self.timeout_s)
-            try:
-                s.connect(self.socket_path)
-            except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
-                raise HbError(f"cannot connect to gateway at {self.socket_path}: {exc}", None, "gateway_unavailable") from exc
-            s.sendall((json.dumps(msg, separators=(",", ":")) + "\n").encode())
-            buf = bytearray()
-            while not buf.endswith(b"\n"):
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-        if not buf:
-            raise HbError("gateway closed connection without a response", None, "gateway_unavailable")
-        return self._unwrap(json.loads(buf.decode()))
+            raise HbError("AF_UNIX sockets require Linux/POSIX runtime")
+        if not self.socket_path.exists():
+            raise HbError(f"gateway socket not found at {self.socket_path}")
 
-    async def acall(self, method: str, **params: Any) -> Any:
-        if not hasattr(asyncio, "open_unix_connection"):
-            raise HbError("Unix domain sockets unavailable on this platform", None, "not_supported")
-        reader, writer = await asyncio.open_unix_connection(self.socket_path, limit=16 * 1024 * 1024)  # type: ignore[attr-defined]
+        raw_line = (json.dumps(req, ensure_ascii=True) + "\n").encode("utf-8")
         try:
-            writer.write((json.dumps(self._envelope(method, params), separators=(",", ":")) + "\n").encode())
-            await writer.drain()
-            line = await asyncio.wait_for(reader.readline(), timeout=self.timeout_s)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.timeout_s)
+                sock.connect(str(self.socket_path))
+                sock.sendall(raw_line)
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+        except OSError as exc:
+            raise HbError(f"gateway socket error: {exc}") from exc
+
+        line = bytes(buf).decode("utf-8", errors="replace").splitlines()[0] if buf else ""
+        if not line:
+            raise HbError("empty response from gateway")
+        try:
+            resp = json.loads(line)
+        except ValueError as exc:
+            raise HbError(f"malformed gateway JSON: {exc}") from exc
+        if not resp.get("ok"):
+            raise HbError(str(resp.get("error") or "gateway call failed"), payload=resp)
+        return resp
+
+
+# ---------------------------------------------------------------------------- import helpers
+def _default_client() -> HbClient:
+    return HbClient()
+
+
+def status() -> dict[str, Any]:
+    return _default_client().call("status")
+
+
+def slice_list() -> dict[str, Any]:
+    return _default_client().call("slice", action="list")
+
+
+def slice_show(hyp_id: str) -> dict[str, Any]:
+    return _default_client().call("slice", action="show", hyp_id=hyp_id)
+
+
+def fetch(
+    url: str,
+    *,
+    method: str = "GET",
+    actor: str = "user_a",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+) -> dict[str, Any]:
+    return _default_client().call("fetch", url=url, method=method, actor=actor, headers=headers, body=body)
+
+
+def replay(
+    flow_id: str,
+    *,
+    url: str | None = None,
+    method: str | None = None,
+    actor: str | None = None,
+    body: str | None = None,
+    mutations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return _default_client().call(
+        "replay", flow_id=flow_id, url=url, method=method, actor=actor, body=body, mutations=mutations
+    )
+
+
+def sweep(
+    url: str,
+    *,
+    mode: str = "id_swap",
+    method: str = "GET",
+    actor_owner: str = "user_a",
+    actor_probe: str = "user_b",
+) -> dict[str, Any]:
+    return _default_client().call(
+        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe
+    )
+
+
+def browse(
+    action: str,
+    *,
+    actor: str = "user_a",
+    args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _default_client().call("browse", action=action, actor=actor, args=args or {})
+
+
+def obs_list(*, limit: int = 50) -> dict[str, Any]:
+    return _default_client().call("obs", action="list", limit=limit)
+
+
+def obs_get(flow_id: str) -> dict[str, Any]:
+    return _default_client().call("obs", action="get", flow_id=flow_id)
+
+
+def fact_brief() -> dict[str, Any]:
+    return _default_client().call("fact", action="brief")
+
+
+def fact_add(
+    fact_kind: str,
+    summary: str,
+    *,
+    commit_sha: str | None = None,
+    proof_flow_id: str | None = None,
+) -> dict[str, Any]:
+    return _default_client().call(
+        "fact", action="add", fact_kind=fact_kind, summary=summary, commit_sha=commit_sha, proof_flow_id=proof_flow_id
+    )
+
+
+def fact_list(query: str = "*") -> dict[str, Any]:
+    return _default_client().call("fact", action="list", query=query)
+
+
+def obj_list(*, actor: str | None = None) -> dict[str, Any]:
+    return _default_client().call("obj", action="list", actor=actor)
+
+
+def obj_add(
+    entity_type: str,
+    field_name: str,
+    value: str,
+    *,
+    actor: str = "user_a",
+    parent_org_id: str | None = None,
+    signup_email: str | None = None,
+    researcher_handle: str | None = None,
+) -> dict[str, Any]:
+    return _default_client().call(
+        "obj",
+        action="add",
+        entity_type=entity_type,
+        field_name=field_name,
+        value=value,
+        actor=actor,
+        parent_org_id=parent_org_id,
+        signup_email=signup_email,
+        researcher_handle=researcher_handle,
+    )
+
+
+def attempt(hyp_id: str, probe: str) -> dict[str, Any]:
+    return _default_client().call("attempt", hyp_id=hyp_id, probe=probe)
+
+
+def fast_pass_done(hyp_id: str) -> dict[str, Any]:
+    return _default_client().call("fast_pass_done", hyp_id=hyp_id)
+
+
+def claim_submit(
+    *,
+    hyp_id: str,
+    raw_bundle_dir: str,
+    severity_est: str,
+    cvss_vector: str,
+    cwe: str,
+    root_cause_hash: str,
+    repro_cmd: str,
+    neg_control_cmd: str,
+    endpoint_or_symbol: str | None = None,
+    precommitted_bar: str | None = None,
+) -> dict[str, Any]:
+    return _default_client().call(
+        "claim",
+        action="submit",
+        hyp_id=hyp_id,
+        raw_bundle_dir=raw_bundle_dir,
+        severity_est=severity_est,
+        cvss_vector=cvss_vector,
+        cwe=cwe,
+        root_cause_hash=root_cause_hash,
+        repro_cmd=repro_cmd,
+        neg_control_cmd=neg_control_cmd,
+        endpoint_or_symbol=endpoint_or_symbol,
+        precommitted_bar=precommitted_bar,
+    )
+
+
+def claim_get(claim_id: str) -> dict[str, Any]:
+    return _default_client().call("claim", action="get", claim_id=claim_id)
+
+
+def dead_end(hyp_id: str, *, reason: str = "exhausted") -> dict[str, Any]:
+    return _default_client().call("dead_end", hyp_id=hyp_id, reason=reason)
+
+
+# ---------------------------------------------------------------------------- host helpers
+def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
+    """Return status over Unix socket when running, else directly from host HuntStore."""
+    if hasattr(socket, "AF_UNIX") and client.socket_path.exists():
+        return client.call("status")
+    if client.cap_token:
+        raise HbError(f"worker token present but gateway socket unavailable at {client.socket_path}")
+    from hackbot.gateway import GatewayHandler
+    from hackbot.store import HuntStore
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        return GatewayHandler(store, config=cfg).handle_rpc({"op": "status"})
+    finally:
+        store.close()
+
+
+def _host_slice_run(
+    repo_root: Path,
+    *,
+    program_handle: str,
+    target_id: str | None,
+    surface_type: str,
+    max_slices: int,
+    dry_run: bool,
+    cfg: HackbotConfig,
+) -> dict[str, Any]:
+    from hackbot.slicer import TargetSlicer
+    from hackbot.store import HuntStore
+
+    if not repo_root.exists():
+        raise HbError(f"repo_root does not exist: {repo_root}")
+
+    if dry_run or not target_id:
+        mem_store = HuntStore(":memory:", config=cfg)
+        try:
+            slicer = TargetSlicer(mem_store, cfg)
+            brief, slices = slicer.slice_repo(
+                program_handle,
+                repo_root.resolve(),
+                surface_type=surface_type,
+                max_slices=max_slices,
+            )
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "program_handle": brief.program_handle,
+                "source_files_count": brief.source_files_count,
+                "total_loc": brief.total_loc,
+                "twin_sinks_count": brief.twin_sinks_count,
+                "manifests": brief.manifests,
+                "upstream_pins": brief.upstream_pins,
+                "excluded_config_count": len(brief.excluded_config_files),
+                "summary_lines": brief.summary_lines,
+                "slice_count": len(slices),
+                "slices": [s.to_dict() for s in slices],
+            }
         finally:
-            writer.close()
-        return self._unwrap(json.loads(line.decode()))
-
-    # ------------------------------------------------------------------ typed helpers
-    def ping(self) -> Any:
-        return self.call("ping")
-
-    def status(self) -> Any:
-        return self.call("status")
-
-    def panic(self, reason: str | None = None) -> Any:
-        return self.call("panic", reason=reason)
-
-    def unpanic(self) -> Any:
-        return self.call("unpanic")
-
-    def fetch(
-        self,
-        url: str,
-        target: str | None = None,
-        *,
-        method: str = "GET",
-        actor: str | None = None,
-        headers: dict[str, str] | None = None,
-        data: str | None = None,
-        json_body: Any = None,
-        timeout_s: float | None = None,
-        impersonate: str | None = None,
-        preview: bool = True,
-    ) -> Any:
-        return self.call(
-            "fetch", url=url, target_id=target, method=method, actor_profile=actor, headers=headers or {},
-            data=data, json_body=json_body, timeout_s=timeout_s, impersonate=impersonate, preview=preview,
-        )
-
-    def scope_check(self, url: str, target: str | None = None, *, method: str = "GET", resolve: bool = True,
-                    program: str | None = None, host_header: str | None = None) -> Any:
-        return self.call("scope.check", url=url, target_id=target, program_id=program, method=method,
-                         resolve=resolve, host_header=host_header)
-
-    def scope_load(self, scope: dict[str, Any], program: str, *, platform: str | None = None, handle: str | None = None) -> Any:
-        return self.call("scope.load", program_id=program, scope=scope, platform=platform, handle=handle)
-
-    def scope_approve(self, program: str, *, scope_hash: str | None = None, approved_by: str | None = None) -> Any:
-        return self.call("scope.approve", program_id=program, scope_hash=scope_hash, approved_by=approved_by)
-
-    def session_list(self, target: str | None = None, reveal: bool = False) -> Any:
-        return self.call("session.list", target_id=target, reveal=reveal)
-
-    def session_get(self, actor: str, target: str | None = None, reveal: bool = False) -> Any:
-        return self.call("session.get", target_id=target, actor_profile=actor, reveal=reveal)
-
-    def session_set(self, actor: str, target: str | None = None, *, cookies: dict[str, str] | None = None,
-                    headers: dict[str, str] | None = None, jwt_raw: str | None = None, expires_at: str | None = None,
-                    merge: bool = True) -> Any:
-        return self.call("session.set", target_id=target, actor_profile=actor, cookies=cookies, headers=headers,
-                         jwt_raw=jwt_raw, expires_at=expires_at, merge=merge)
-
-    def session_delete(self, actor: str, target: str | None = None) -> Any:
-        return self.call("session.delete", target_id=target, actor_profile=actor)
-
-    def fact_add(self, target: str | None, kind: str, summary: str, *, commit: str | None = None,
-                 flow: str | None = None, supersedes: str | None = None) -> Any:
-        return self.call("fact.add", target_id=target, fact_kind=kind, summary=summary, commit_sha=commit,
-                         proof_flow_id=flow, supersedes=supersedes)
-
-    def fact_brief(self, target: str | None = None, max_lines: int = 50) -> Any:
-        return self.call("fact.brief", target_id=target, max_lines=max_lines)
-
-    def fact_search(self, query: str, target: str | None = None, *, include_superseded: bool = False, limit: int = 50) -> Any:
-        return self.call("fact.search", query=query, target_id=target, all=include_superseded, limit=limit)
-
-    def hyp_list(self, target: str | None = None, status: str = "open") -> Any:
-        return self.call("hyp.list", target_id=target, status=status)
-
-    def hyp_add(self, title: str, target: str | None = None, **fields: Any) -> Any:
-        return self.call("hyp.add", target_id=target, title=title, **fields)
-
-    def hyp_close(self, hyp_id: str, status: str = "closed", **fields: Any) -> Any:
-        return self.call("hyp.close", hyp_id=hyp_id, status=status, **fields)
-
-    def obs_get(self, flow_id: str, body: bool = False, max_bytes: int = 65536) -> Any:
-        return self.call("obs.get", flow_id=flow_id, body=body, max_bytes=max_bytes)
-
-    def obs_list(self, target: str | None = None, **filters: Any) -> Any:
-        return self.call("obs.list", target_id=target, **filters)
-
-    def obj_add(self, actor: str, entity_type: str, field_name: str, value: str, target: str | None = None, **extra: Any) -> Any:
-        return self.call("actor_object.add", target_id=target, actor=actor, entity_type=entity_type,
-                         field_name=field_name, value=value, **extra)
-
-    def obj_list(self, target: str | None = None, actor: str | None = None, entity_type: str | None = None) -> Any:
-        return self.call("actor_object.list", target_id=target, actor=actor, entity_type=entity_type)
-
-    def claim_submit(self, target: str | None = None, **fields: Any) -> Any:
-        return self.call("claim.submit", target_id=target, **fields)
-
-    def claim_get(self, claim_id: str) -> Any:
-        return self.call("claim.get", claim_id=claim_id)
-
-    def claim_list(self, target: str | None = None, human_status: str | None = None) -> Any:
-        return self.call("claim.list", target_id=target, human_status=human_status)
-
-    def decision_record(self, kind: str, action: str, **fields: Any) -> Any:
-        return self.call("decision.record", kind=kind, action=action, **fields)
-
-    def pack(self, claim_id: str, out: str | None = None) -> Any:
-        return self.call("pack", claim_id=claim_id, out=out)
-
-
-# ---------------------------------------------------------------------------- module-level API
-_DEFAULT: HbClient | None = None
-
-
-def client() -> HbClient:
-    global _DEFAULT
-    if _DEFAULT is None:
-        _DEFAULT = HbClient()
-    return _DEFAULT
-
-
-def call(method: str, **params: Any) -> Any:
-    return client().call(method, **params)
-
-
-def fetch(url: str, target: str | None = None, **kw: Any) -> Any:
-    return client().fetch(url, target, **kw)
-
-
-def scope_check(url: str, target: str | None = None, **kw: Any) -> Any:
-    return client().scope_check(url, target, **kw)
-
-
-def status() -> Any:
-    return client().status()
-
-
-def panic(reason: str | None = None) -> Any:
-    return client().panic(reason)
-
-
-def brief(target: str | None = None, max_lines: int = 50) -> Any:
-    return client().fact_brief(target, max_lines)
-
-
-def fact_add(target: str | None, kind: str, summary: str, **kw: Any) -> Any:
-    return client().fact_add(target, kind, summary, **kw)
-
-
-def fact_search(query: str, target: str | None = None, **kw: Any) -> Any:
-    return client().fact_search(query, target, **kw)
-
-
-def obs_get(flow_id: str, **kw: Any) -> Any:
-    return client().obs_get(flow_id, **kw)
-
-
-def obs_list(target: str | None = None, **kw: Any) -> Any:
-    return client().obs_list(target, **kw)
-
-
-def hyp_add(title: str, target: str | None = None, **kw: Any) -> Any:
-    return client().hyp_add(title, target, **kw)
-
-
-def hyp_close(hyp_id: str, status: str = "closed", **kw: Any) -> Any:
-    return client().hyp_close(hyp_id, status, **kw)
-
-
-def claim_submit(target: str | None = None, **kw: Any) -> Any:
-    return client().claim_submit(target, **kw)
-
-
-# ---------------------------------------------------------------------------- CLI
-class _JsonArgParser(argparse.ArgumentParser):
-    """ArgumentParser whose errors are emitted as JSON on stdout (never prompts)."""
-
-    def error(self, message: str) -> NoReturn:  # type: ignore[override]
-        _emit({"ok": False, "error": {"kind": "usage", "message": message, "usage": self.format_usage().strip()}})
-        raise SystemExit(2)
-
-
-_PRETTY = False
-
-
-def _emit(obj: Any) -> None:
-    text = json.dumps(obj, indent=2 if _PRETTY else None, sort_keys=False, default=str, ensure_ascii=False)
-    sys.stdout.write(text + "\n")
-    sys.stdout.flush()
-
-
-def _kv_list(items: Sequence[str] | None, sep: str) -> dict[str, str]:
+            mem_store.close()
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        slicer = TargetSlicer(store, cfg)
+        brief, hyps = slicer.slice_and_queue(target_id, repo_root.resolve(), max_slices=max_slices)
+        return {
+            "ok": True,
+            "dry_run": False,
+            "target_id": target_id,
+            "program_handle": brief.program_handle,
+            "summary_lines": brief.summary_lines,
+            "queued_hyp_ids": [h.hyp_id for h in hyps],
+            "slice_count": len(hyps),
+        }
+    finally:
+        store.close()
+
+
+def _host_claim_decision(claim_id: str, action: str, reason: str | None, cfg: HackbotConfig) -> dict[str, Any]:
+    from hackbot.gate import VerificationPipeline
+    from hackbot.store import HuntStore
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        pipe = VerificationPipeline(store, config=cfg)
+        res = pipe.apply_human_decision(claim_id, action, reason=reason)
+        return {"ok": True, **res}
+    finally:
+        store.close()
+
+
+def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotConfig) -> dict[str, Any]:
+    from hackbot.gateway import GatewayHandler, GatewayServer
+    from hackbot.store import HuntStore
+
+    if os.name != "posix":
+        raise HbError("hb daemon requires Arch/Linux POSIX runtime for AF_UNIX socket")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    handler = GatewayHandler(store, config=cfg, allow_local_fixture_scope=allow_local_scope)
+    server = GatewayServer(handler, socket_path=Path(socket_path) if socket_path else None)
+    try:
+        asyncio.run(server.serve_forever())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.close()
+    return {"ok": True, "stopped": True}
+
+
+# ---------------------------------------------------------------------------- parser
+def _parse_headers(items: Sequence[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
-    for it in items or []:
-        if sep not in it:
-            raise HbError(f"expected key{sep}value, got {it!r}", None, "usage")
-        k, v = it.split(sep, 1)
-        out[k.strip()] = v.strip() if sep == ":" else v
+    for item in items or ():
+        if ":" not in item:
+            raise HbError(f"invalid header {item!r}; expected Key:Value")
+        k, v = item.split(":", 1)
+        out[k.strip()] = v.strip()
     return out
 
 
-def _load_struct(path: str) -> Any:
-    p = Path(path).expanduser()
-    text = p.read_text(encoding="utf-8")
-    if p.suffix.lower() in (".yaml", ".yml"):
-        import yaml  # type: ignore
-
-        return yaml.safe_load(text)
-    return json.loads(text)
-
-
-def _delegate(modname: str, func_names: Sequence[str], argv: list[str], cl: HbClient, prefix: Sequence[str] = ()) -> Any:
-    from .gateway import load_domain_module
-
-    try:
-        mod = load_domain_module(modname)
-    except Exception as exc:
-        raise HbError(f"hackbot.{modname} failed to import: {type(exc).__name__}: {exc}", None, "module_error") from exc
-    if mod is None:
-        raise HbError(f"hackbot.{modname} is not installed/configured", None, "not_configured", {"module": f"hackbot.{modname}"})
-    for i, name in enumerate(func_names):
-        fn = getattr(mod, name, None)
-        if callable(fn):
-            args = list(argv) if i == 0 else [*prefix, *argv]
-            res = fn(args, cl)
-            if inspect.isawaitable(res):
-                res = asyncio.run(res)  # type: ignore[arg-type]
-            return res
-    raise HbError(f"hackbot.{modname} exposes no CLI entry ({', '.join(func_names)})", None, "not_configured")
-
-
 def build_parser() -> argparse.ArgumentParser:
-    p = _JsonArgParser(prog="hb", description="Hackbot capability client (pure-JSON output).")
-    p.add_argument("--json", action="store_true", help="JSON output (always on; accepted for compatibility)")
-    p.add_argument("--pretty", action="store_true", help="indent JSON output")
-    p.add_argument("--sock", default=None, help="gateway socket path (default $HACKBOT_SOCK or /run/hackbot/hb.sock)")
-    p.add_argument("--run", dest="run_id", default=None, help="run id (default $HACKBOT_RUN_ID)")
-    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_JsonArgParser)
+    p = argparse.ArgumentParser(prog="hb", description="Hackbot v6 Final Gateway CLI (pure JSON)")
+    p.add_argument("--socket", default=None, help="Override HB_SOCKET Unix path")
+    sub = p.add_subparsers(dest="cmd", required=True)
 
-    d = sub.add_parser("daemon", help="run gateway UDS + Browser A proxy")
-    d.add_argument("--no-proxy", action="store_true")
-    d.add_argument("--no-uds", action="store_true")
-    d.add_argument("--log-level", default=os.environ.get("HACKBOT_LOG_LEVEL", "INFO"))
+    # daemon & status
+    dm = sub.add_parser("daemon", help="Start host Capability Gateway daemon")
+    dm.add_argument("--allow-local-scope", action="store_true")
 
-    sub.add_parser("status")
-    sub.add_parser("ping")
-    pp = sub.add_parser("panic")
-    pp.add_argument("--reason", default=None)
-    sub.add_parser("unpanic")
+    st = sub.add_parser("status", help="Query gateway/hunt status JSON")
+    st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
 
-    sc = sub.add_parser("scope").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = sc.add_parser("check")
-    x.add_argument("url")
-    x.add_argument("--target", default=None)
-    x.add_argument("--program", default=None)
-    x.add_argument("--method", default="GET")
-    x.add_argument("--host-header", default=None)
-    x.add_argument("--no-resolve", action="store_true")
-    x = sc.add_parser("load")
-    x.add_argument("file")
-    x.add_argument("--program", required=True)
-    x.add_argument("--platform", default=None)
-    x.add_argument("--handle", default=None)
-    x = sc.add_parser("approve")
-    x.add_argument("--program", required=True)
-    x.add_argument("--hash", dest="scope_hash", default=None)
-    x.add_argument("--by", dest="approved_by", default=None)
+    # slice
+    sl = sub.add_parser("slice", help="Inspect or run hb slice v2")
+    sl_sub = sl.add_subparsers(dest="sub", required=True)
+    sl_sub.add_parser("list")
+    sl_show = sl_sub.add_parser("show")
+    sl_show.add_argument("hyp_id")
+    sl_run = sl_sub.add_parser("run")
+    sl_run.add_argument("repo_root")
+    sl_run.add_argument("--program", default="oss-target")
+    sl_run.add_argument("--target-id", default=None)
+    sl_run.add_argument("--surface", default="code", choices=["code", "web", "web3"])
+    sl_run.add_argument("--max-slices", type=int, default=12)
+    sl_run.add_argument("--dry-run", action="store_true")
 
-    f = sub.add_parser("fetch")
-    f.add_argument("url")
-    f.add_argument("--target", default=None)
-    f.add_argument("--method", "-X", default="GET")
-    f.add_argument("--actor", default=None)
-    f.add_argument("-H", "--header", action="append", default=[], help="k:v (repeatable)")
-    f.add_argument("--data", "-d", default=None)
-    f.add_argument("--json-body", default=None, help="JSON string body")
-    f.add_argument("--timeout", type=float, default=None)
-    f.add_argument("--impersonate", default=None)
-    f.add_argument("--no-preview", action="store_true")
+    # fetch
+    ft = sub.add_parser("fetch", help="Scoped HTTP fetch through gateway")
+    ft.add_argument("url")
+    ft.add_argument("-X", "--method", default="GET")
+    ft.add_argument("--actor", default="user_a")
+    ft.add_argument("-H", "--header", action="append", default=[])
+    ft.add_argument("--body", default=None)
 
-    se = sub.add_parser("session").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = se.add_parser("list")
-    x.add_argument("--target", default=None)
-    x.add_argument("--reveal", action="store_true")
-    x = se.add_parser("get")
-    x.add_argument("--target", default=None)
-    x.add_argument("--actor", required=True)
-    x.add_argument("--reveal", action="store_true")
-    x = se.add_parser("set")
-    x.add_argument("--target", default=None)
-    x.add_argument("--actor", required=True)
-    x.add_argument("--cookie", action="append", default=[], help="name=value (repeatable)")
-    x.add_argument("-H", "--header", action="append", default=[], help="k:v (repeatable)")
-    x.add_argument("--jwt", default=None)
-    x.add_argument("--expires", default=None)
-    x.add_argument("--replace", action="store_true", help="replace instead of merge")
-    x = se.add_parser("delete")
-    x.add_argument("--target", default=None)
-    x.add_argument("--actor", required=True)
+    # replay
+    rp = sub.add_parser("replay", help="Replay observation or run mutation batch")
+    rp.add_argument("flow_id")
+    rp.add_argument("--url", default=None)
+    rp.add_argument("-X", "--method", default=None)
+    rp.add_argument("--actor", default=None)
+    rp.add_argument("--body", default=None)
+    rp.add_argument("--mutations-json", default=None)
+    rp.add_argument("--set", action="append", default=[], help="Mutation key=value override")
 
-    fa = sub.add_parser("fact").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = fa.add_parser("add")
-    x.add_argument("--target", default=None)
-    x.add_argument("--kind", default="note")
-    x.add_argument("--summary", required=True)
-    x.add_argument("--commit", default=None)
-    x.add_argument("--flow", default=None)
-    x.add_argument("--supersedes", default=None)
-    x = fa.add_parser("brief")
-    x.add_argument("--target", default=None)
-    x.add_argument("--max-lines", type=int, default=50)
-    x = fa.add_parser("search")
-    x.add_argument("query")
-    x.add_argument("--target", default=None)
-    x.add_argument("--all", action="store_true")
-    x.add_argument("--limit", type=int, default=50)
+    # sweep
+    sw = sub.add_parser("sweep", help="Multi-actor parameter sweep")
+    sw.add_argument("url")
+    sw.add_argument("--mode", default="id_swap", choices=["id_swap", "matrix"])
+    sw.add_argument("-X", "--method", default="GET")
+    sw.add_argument("--actor-owner", default="user_a")
+    sw.add_argument("--actor-probe", default="user_b")
 
-    hy = sub.add_parser("hyp").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = hy.add_parser("list")
-    x.add_argument("--target", default=None)
-    x.add_argument("--status", default="open")
-    x = hy.add_parser("add")
-    x.add_argument("--target", default=None)
-    x.add_argument("--title", required=True)
-    x.add_argument("--source", default="worker")
-    x.add_argument("--hyp-id", default=None)
-    x.add_argument("--skill", dest="domain_skill", default=None)
-    x.add_argument("--endpoint", dest="endpoint_or_commit", default=None)
-    x.add_argument("--boundary", default=None)
-    x.add_argument("--bar", dest="precommitted_bar", default=None)
-    x.add_argument("--code-ref", default=None)
-    x.add_argument("--model", dest="created_by_model", default=None)
-    x = hy.add_parser("close")
-    x.add_argument("hyp_id")
-    x.add_argument("--status", default="closed")
-    x.add_argument("--flow", default=None)
-    x.add_argument("--code-ref", default=None)
-    x.add_argument("--dead-end-sig", default=None, help="record a dead end with this signature hash")
-    x.add_argument("--surface", default=None)
-    x.add_argument("--conditions", default=None)
+    # browse
+    br = sub.add_parser("browse", help="Host Browser A CDP broker command")
+    br.add_argument("first", help="action, or actor when action follows")
+    br.add_argument("second", nargs="?", default=None, help="optional action when actor is positional")
+    br.add_argument("--actor", default=None)
+    br.add_argument("--url", default=None)
+    br.add_argument("--selector", default=None)
+    br.add_argument("--args-json", default=None)
 
-    ob = sub.add_parser("obs").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = ob.add_parser("list")
-    x.add_argument("--target", default=None)
-    x.add_argument("--host", default=None)
-    x.add_argument("--method", default=None)
-    x.add_argument("--status", type=int, default=None)
-    x.add_argument("--actor", default=None)
-    x.add_argument("--since", default=None)
-    x.add_argument("--limit", type=int, default=200)
-    x = ob.add_parser("get")
-    x.add_argument("flow_id")
-    x.add_argument("--body", action="store_true")
-    x.add_argument("--max-bytes", type=int, default=65536)
+    # obs
+    ob = sub.add_parser("obs", help="List or inspect captured observations")
+    ob_sub = ob.add_subparsers(dest="sub", required=True)
+    ob_l = ob_sub.add_parser("list")
+    ob_l.add_argument("--limit", type=int, default=50)
+    ob_g = ob_sub.add_parser("get")
+    ob_g.add_argument("flow_id")
 
-    oj = sub.add_parser("obj").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = oj.add_parser("add")
-    x.add_argument("--target", default=None)
-    x.add_argument("--actor", required=True)
-    x.add_argument("--type", dest="entity_type", required=True)
-    x.add_argument("--field", dest="field_name", required=True)
-    x.add_argument("--value", required=True)
-    x.add_argument("--org", dest="parent_org_id", default=None)
-    x.add_argument("--verify-flow", dest="read_verify_flow_id", default=None)
-    x.add_argument("--canary", dest="canary_token", default=None)
-    x = oj.add_parser("list")
-    x.add_argument("--target", default=None)
-    x.add_argument("--actor", default=None)
-    x.add_argument("--type", dest="entity_type", default=None)
+    # fact
+    fc = sub.add_parser("fact", help="Read Target Brief, search, or record durable facts")
+    fc_sub = fc.add_subparsers(dest="sub", required=True)
+    fc_sub.add_parser("brief")
+    fc_a = fc_sub.add_parser("add")
+    fc_a.add_argument("fact_kind")
+    fc_a.add_argument("summary")
+    fc_a.add_argument("--commit", default=None)
+    fc_a.add_argument("--flow", default=None)
+    fc_l = fc_sub.add_parser("list")
+    fc_l.add_argument("query", nargs="?", default="*")
 
-    cl = sub.add_parser("claim").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = cl.add_parser("submit")
-    x.add_argument("--target", default=None)
-    x.add_argument("--title", default=None)
-    x.add_argument("--hyp", dest="hyp_id", default=None)
-    x.add_argument("--severity", dest="severity_est", default=None)
-    x.add_argument("--cvss", dest="cvss_vector", default=None)
-    x.add_argument("--cwe", default=None)
-    x.add_argument("--root-cause-hash", default=None)
-    x.add_argument("--bar", dest="precommitted_bar", default=None)
-    x.add_argument("--repro", dest="repro_cmd", default=None)
-    x.add_argument("--flow", dest="flow_ids", action="append", default=[])
-    x.add_argument("--negative", dest="negative_control_flow_ids", action="append", default=[])
-    x.add_argument("--code-ref", dest="code_refs", action="append", default=[])
-    x.add_argument("--notes", default=None)
-    x = cl.add_parser("list")
-    x.add_argument("--target", default=None)
-    x.add_argument("--human-status", default=None)
-    x = cl.add_parser("get")
-    x.add_argument("claim_id")
+    # obj
+    oj = sub.add_parser("obj", help="Actor-owned object registry")
+    oj_sub = oj.add_subparsers(dest="sub", required=True)
+    oj_l = oj_sub.add_parser("list")
+    oj_l.add_argument("--actor", default=None)
+    oj_a = oj_sub.add_parser("add")
+    oj_a.add_argument("entity_type")
+    oj_a.add_argument("field_name")
+    oj_a.add_argument("value")
+    oj_a.add_argument("--actor", default="user_a")
+    oj_a.add_argument("--org", default=None)
+    oj_a.add_argument("--signup-email", default=None)
+    oj_a.add_argument("--handle", default=None)
 
-    pk = sub.add_parser("pack")
-    pk.add_argument("claim_id")
-    pk.add_argument("--out", default=None)
-    pk.add_argument("--local", action="store_true", help="pack in-process against the local store (operator, host only)")
+    # attempt & fast-pass-done
+    at = sub.add_parser("attempt", help="Record deduplication probe hash")
+    at.add_argument("hyp_id")
+    at.add_argument("probe", nargs="?", default=None)
+    at.add_argument("--probe", dest="probe_opt", default=None)
 
-    r = sub.add_parser("rpc", help="raw RPC call")
-    r.add_argument("method")
-    r.add_argument("--params", default="{}", help="JSON object")
+    fp = sub.add_parser("fast-pass-done", help="Mark fast_pass complete without closing slice")
+    fp.add_argument("hyp_id")
 
-    for name in ("intake", "browse", "gate", "ask-neon"):
-        x = sub.add_parser(name)
-        x.add_argument("args", nargs=argparse.REMAINDER)
-    otp = sub.add_parser("otp").add_subparsers(dest="sub", required=True, parser_class=_JsonArgParser)
-    x = otp.add_parser("read")
-    x.add_argument("args", nargs=argparse.REMAINDER)
+    # claim
+    cl = sub.add_parser("claim", help="Submit or review claims")
+    cl_sub = cl.add_subparsers(dest="sub", required=True)
+    cl_s = cl_sub.add_parser("submit")
+    cl_s.add_argument("--hyp", required=True)
+    cl_s.add_argument("--bundle", required=True)
+    cl_s.add_argument("--severity", required=True, choices=["low", "medium", "high", "critical"])
+    cl_s.add_argument("--cvss", required=True)
+    cl_s.add_argument("--cwe", required=True)
+    cl_s.add_argument("--root-cause-hash", required=True)
+    cl_s.add_argument("--repro", required=True)
+    cl_s.add_argument("--neg-control", required=True)
+    cl_s.add_argument("--endpoint", default=None)
+    cl_s.add_argument("--bar", default=None)
+
+    cl_g = cl_sub.add_parser("get")
+    cl_g.add_argument("claim_id")
+
+    for act in ("approve", "stage-draft", "hold", "dismiss"):
+        ca = cl_sub.add_parser(act)
+        ca.add_argument("claim_id")
+        ca.add_argument("--reason", default=None)
+
+    # dead-end
+    de = sub.add_parser("dead-end", help="Mark slice dead_end (forbidden on fast_pass)")
+    de.add_argument("hyp_id")
+    de.add_argument("--reason", default="exhausted")
+
     return p
 
 
-def _run_daemon(args: argparse.Namespace) -> Any:
-    import logging
-
-    from .gateway import run_daemon
-
-    logging.basicConfig(level=getattr(logging, str(args.log_level).upper(), logging.INFO), stream=sys.stderr,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    cfg = get_config()
-    _emit({"ok": True, "event": "daemon_starting", "socket_path": cfg.socket_path,
-           "proxy": None if args.no_proxy else f"{cfg.browser_proxy_host}:{cfg.browser_proxy_port}"})
-    asyncio.run(run_daemon(cfg, uds=not args.no_uds, proxy=not args.no_proxy))
-    return {"event": "daemon_stopped"}
-
-
-def dispatch(args: argparse.Namespace, cl: HbClient) -> Any:
+def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None = None) -> dict[str, Any]:
+    config = cfg or get_config()
     cmd = args.cmd
-    sub = getattr(args, "sub", None)
     if cmd == "daemon":
-        return _run_daemon(args)
+        return _run_daemon(args.socket, args.allow_local_scope, config)
     if cmd == "status":
-        return cl.status()
-    if cmd == "ping":
-        return cl.ping()
-    if cmd == "panic":
-        return cl.panic(args.reason)
-    if cmd == "unpanic":
-        return cl.unpanic()
-    if cmd == "rpc":
-        params = json.loads(args.params)
-        if not isinstance(params, dict):
-            raise HbError("--params must be a JSON object", None, "usage")
-        return cl.call(args.method, **params)
-    if cmd == "scope":
-        if sub == "check":
-            return cl.scope_check(args.url, args.target, method=args.method, resolve=not args.no_resolve,
-                                  program=args.program, host_header=args.host_header)
-        if sub == "load":
-            return cl.scope_load(_load_struct(args.file), args.program, platform=args.platform, handle=args.handle)
-        if sub == "approve":
-            return cl.scope_approve(args.program, scope_hash=args.scope_hash, approved_by=args.approved_by)
+        return _host_status(config, cl)
+    if cmd == "slice":
+        if args.sub == "run":
+            return _host_slice_run(
+                Path(args.repo_root),
+                program_handle=args.program,
+                target_id=args.target_id,
+                surface_type=args.surface,
+                max_slices=args.max_slices,
+                dry_run=args.dry_run,
+                cfg=config,
+            )
+        if args.sub == "show":
+            return cl.call("slice", action="show", hyp_id=args.hyp_id)
+        return cl.call("slice", action="list")
     if cmd == "fetch":
-        json_body = json.loads(args.json_body) if args.json_body else None
-        return cl.fetch(args.url, args.target, method=args.method, actor=args.actor, headers=_kv_list(args.header, ":"),
-                        data=args.data, json_body=json_body, timeout_s=args.timeout, impersonate=args.impersonate,
-                        preview=not args.no_preview)
-    if cmd == "session":
-        if sub == "list":
-            return cl.session_list(args.target, args.reveal)
-        if sub == "get":
-            return cl.session_get(args.actor, args.target, args.reveal)
-        if sub == "set":
-            return cl.session_set(args.actor, args.target, cookies=_kv_list(args.cookie, "=") or None,
-                                  headers=_kv_list(args.header, ":") or None, jwt_raw=args.jwt, expires_at=args.expires,
-                                  merge=not args.replace)
-        if sub == "delete":
-            return cl.session_delete(args.actor, args.target)
-    if cmd == "fact":
-        if sub == "add":
-            return cl.fact_add(args.target, args.kind, args.summary, commit=args.commit, flow=args.flow, supersedes=args.supersedes)
-        if sub == "brief":
-            return cl.fact_brief(args.target, args.max_lines)
-        if sub == "search":
-            return cl.fact_search(args.query, args.target, include_superseded=args.all, limit=args.limit)
-    if cmd == "hyp":
-        if sub == "list":
-            return cl.hyp_list(args.target, args.status)
-        if sub == "add":
-            return cl.hyp_add(args.title, args.target, source=args.source, hyp_id=args.hyp_id, domain_skill=args.domain_skill,
-                              endpoint_or_commit=args.endpoint_or_commit, boundary=args.boundary,
-                              precommitted_bar=args.precommitted_bar, code_ref=args.code_ref, created_by_model=args.created_by_model)
-        if sub == "close":
-            dead = None
-            if args.dead_end_sig:
-                dead = {"signature_hash": args.dead_end_sig, "surface_class": args.surface, "conditions_tested": args.conditions}
-            return cl.hyp_close(args.hyp_id, args.status, proof_flow_id=args.flow, code_ref=args.code_ref, dead_end=dead)
-    if cmd == "obs":
-        if sub == "list":
-            return cl.obs_list(args.target, host=args.host, method=args.method, status=args.status,
-                               actor_profile=args.actor, since=args.since, limit=args.limit)
-        if sub == "get":
-            return cl.obs_get(args.flow_id, body=args.body, max_bytes=args.max_bytes)
-    if cmd == "obj":
-        if sub == "add":
-            return cl.obj_add(args.actor, args.entity_type, args.field_name, args.value, args.target,
-                              parent_org_id=args.parent_org_id, read_verify_flow_id=args.read_verify_flow_id,
-                              canary_token=args.canary_token)
-        if sub == "list":
-            return cl.obj_list(args.target, args.actor, args.entity_type)
-    if cmd == "claim":
-        if sub == "submit":
-            return cl.claim_submit(args.target, title=args.title, hyp_id=args.hyp_id, severity_est=args.severity_est,
-                                   cvss_vector=args.cvss_vector, cwe=args.cwe, root_cause_hash=args.root_cause_hash,
-                                   precommitted_bar=args.precommitted_bar, repro_cmd=args.repro_cmd,
-                                   flow_ids=args.flow_ids or None, negative_control_flow_ids=args.negative_control_flow_ids or None,
-                                   code_refs=args.code_refs or None, notes=args.notes)
-        if sub == "list":
-            return cl.claim_list(args.target, args.human_status)
-        if sub == "get":
-            return cl.claim_get(args.claim_id)
-    if cmd == "pack":
-        if args.local:
-            from .pack import pack_claim
-            from .store import HuntStore
-
-            cfg = get_config()
-            with HuntStore(cfg.db_path) as store:  # type: ignore[arg-type]
-                return pack_claim(store, cfg, args.claim_id, args.out).to_dict()
-        return cl.pack(args.claim_id, args.out)
-    if cmd == "intake":
-        return _delegate("intake", ("cli",), args.args, cl)
+        return cl.call(
+            "fetch",
+            url=args.url,
+            method=args.method,
+            actor=args.actor,
+            headers=_parse_headers(args.header) or None,
+            body=args.body,
+        )
+    if cmd == "replay":
+        muts = json.loads(args.mutations_json) if args.mutations_json else None
+        if args.set:
+            set_dict: dict[str, Any] = {}
+            for item in args.set:
+                if "=" not in item:
+                    raise HbError(f"invalid --set {item!r}; expected key=value")
+                k, v = item.split("=", 1)
+                set_dict[k.strip()] = v
+            if muts is None:
+                muts = [set_dict]
+            elif isinstance(muts, list):
+                muts = [*muts, set_dict]
+        return cl.call(
+            "replay", flow_id=args.flow_id, url=args.url, method=args.method, actor=args.actor, body=args.body, mutations=muts
+        )
+    if cmd == "sweep":
+        return cl.call(
+            "sweep", url=args.url, mode=args.mode, method=args.method, actor_owner=args.actor_owner, actor_probe=args.actor_probe
+        )
     if cmd == "browse":
-        return _delegate("browse", ("cli",), args.args, cl)
-    if cmd == "otp":
-        return _delegate("browse", ("otp_cli", "cli"), args.args, cl, prefix=("otp", "read"))
-    if cmd == "gate":
-        return _delegate("gate", ("cli",), args.args, cl)
-    if cmd == "ask-neon":
-        return _delegate("gate", ("ask_neon_cli", "cli"), args.args, cl, prefix=("ask-neon",))
-    raise HbError(f"unhandled command {cmd} {sub or ''}".strip(), None, "usage")
+        if args.second is not None:
+            actor_val = args.actor or args.first
+            action_val = args.second
+        else:
+            actor_val = args.actor or "user_a"
+            action_val = args.first
+        bargs = json.loads(args.args_json) if args.args_json else {}
+        if args.url:
+            bargs["url"] = args.url
+        if args.selector:
+            bargs["selector"] = args.selector
+        return cl.call("browse", action=action_val, actor=actor_val, args=bargs)
+    if cmd == "obs":
+        if args.sub == "get":
+            return cl.call("obs", action="get", flow_id=args.flow_id)
+        return cl.call("obs", action="list", limit=args.limit)
+    if cmd == "fact":
+        if args.sub == "brief":
+            return cl.call("fact", action="brief")
+        if args.sub == "add":
+            return cl.call(
+                "fact", action="add", fact_kind=args.fact_kind, summary=args.summary, commit_sha=args.commit, proof_flow_id=args.flow
+            )
+        return cl.call("fact", action="list", query=args.query)
+    if cmd == "obj":
+        if args.sub == "add":
+            return cl.call(
+                "obj",
+                action="add",
+                entity_type=args.entity_type,
+                field_name=args.field_name,
+                value=args.value,
+                actor=args.actor,
+                parent_org_id=args.org,
+                signup_email=args.signup_email,
+                researcher_handle=args.handle,
+            )
+        return cl.call("obj", action="list", actor=args.actor)
+    if cmd == "attempt":
+        probe_val = args.probe_opt if args.probe_opt is not None else args.probe
+        if not probe_val:
+            raise HbError("probe description is required (positional or --probe)")
+        return cl.call("attempt", hyp_id=args.hyp_id, probe=probe_val)
+    if cmd == "fast-pass-done":
+        return cl.call("fast_pass_done", hyp_id=args.hyp_id)
+    if cmd == "claim":
+        if args.sub == "submit":
+            return cl.call(
+                "claim",
+                action="submit",
+                hyp_id=args.hyp,
+                raw_bundle_dir=args.bundle,
+                severity_est=args.severity,
+                cvss_vector=args.cvss,
+                cwe=args.cwe,
+                root_cause_hash=args.root_cause_hash,
+                repro_cmd=args.repro,
+                neg_control_cmd=args.neg_control,
+                endpoint_or_symbol=args.endpoint,
+                precommitted_bar=args.bar,
+            )
+        if args.sub == "get":
+            return cl.call("claim", action="get", claim_id=args.claim_id)
+        if args.sub in ("approve", "stage-draft", "hold", "dismiss"):
+            return _host_claim_decision(args.claim_id, args.sub.replace("-", "_"), args.reason, config)
+    if cmd == "dead-end":
+        return cl.call("dead_end", hyp_id=args.hyp_id, reason=args.reason)
+    raise HbError(f"unsupported command {cmd!r}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    global _PRETTY
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    _PRETTY = bool(args.pretty)
+    args = parser.parse_args(argv)
+    cl = HbClient(socket_path=args.socket)
     try:
-        cl = HbClient(socket_path=args.sock, run_id=args.run_id)
-        result = dispatch(args, cl)
+        res = dispatch(args, cl)
+        sys.stdout.write(safe_json_dumps(res) + "\n")
+        return 0
     except HbError as exc:
-        _emit({"ok": False, "error": exc.to_dict()})
+        sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
         return 1
-    except KeyboardInterrupt:
-        _emit({"ok": False, "error": {"kind": "interrupted", "message": "interrupted"}})
-        return 130
-    except (OSError, ValueError) as exc:
-        _emit({"ok": False, "error": {"kind": type(exc).__name__, "message": str(exc)}})
+    except Exception as exc:  # pragma: no cover - defensive CLI JSON guarantee
+        sys.stdout.write(safe_json_dumps({"ok": False, "error": str(exc)}) + "\n")
         return 1
-    _emit({"ok": True, "result": result})
-    return 0
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
     raise SystemExit(main())

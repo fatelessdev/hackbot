@@ -1,24 +1,7 @@
-"""Deterministic claim bundle packager + secret/path redactor.
-
-``pack_claim`` produces::
-
-    <bundle_dir>/
-        report.md
-        claim.json
-        facts.json
-        negative_controls.json
-        repro.sh                      (if claims.repro_cmd)
-        flows/<flow_id>.json          (observation + request/response meta)
-        flows/<flow_id>.body.txt      (redacted body excerpt)
-        manifest.json                 (sha256 of every file + bundle_sha256)
-
-Every exported byte passes through :class:`Redactor` first. Output is
-deterministic for identical store contents (no wall-clock timestamps; sorted keys).
-"""
+"""Secret-redacting evidence bundle sealer and SHA-256 verifier."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -26,279 +9,147 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .config import HackbotConfig, ensure_private_dir
-from .models import PackResult
-from .store import HuntStore, NotFound
+from hackbot.util import sha256_dir
 
-BODY_EXCERPT_BYTES = 16 * 1024
-MIN_SECRET_LEN = 4
-REDACTED = "[REDACTED]"
-
-SENSITIVE_HEADER_RE = re.compile(
-    r"^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token"
-    r"|.*token.*|.*secret.*|.*session.*|.*auth.*|.*apikey.*|.*api_key.*|.*password.*)$",
-    re.IGNORECASE,
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)(bearer\s+)?[A-Za-z0-9\-._~+/]+=*"), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"), "[REDACTED_JWT]"),
+    (re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b"), "[REDACTED_HB_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
 )
 
-_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer " + REDACTED),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"), "[REDACTED_JWT]"),
-    (re.compile(r"/run/hackbot/[^\s\"'<>)]*"), "<hackbot-runtime>"),
-    (re.compile(r"/home/[^/\s\"'<>]+"), "/home/<user>"),
-    (re.compile(r"/Users/[^/\s\"'<>]+"), "/Users/<user>"),
-    (re.compile(r"(?i)[A-Z]:\\\\?Users\\\\?[^\\\s\"'<>]+"), r"C:\\Users\\<user>"),
-    (re.compile(r"(?i)[A-Z]:/Users/[^/\s\"'<>]+"), "C:/Users/<user>"),
-)
-
-
-class Redactor:
-    """Literal-secret + pattern redactor with an exact replacement counter."""
-
-    def __init__(self, secrets: list[str] | None = None, extra_paths: list[str] | None = None) -> None:
-        lits = {s for s in (secrets or []) if s and len(s) >= MIN_SECRET_LEN}
-        # longest first so substrings don't pre-empt full secrets
-        self._secrets = sorted(lits, key=lambda s: (-len(s), s))
-        self._paths = sorted({p for p in (extra_paths or []) if p and len(p) > 3}, key=lambda s: (-len(s), s))
-        self.count = 0
-
-    @classmethod
-    def for_target(cls, store: HuntStore, target_id: str, config: HackbotConfig | None = None) -> "Redactor":
-        secrets: list[str] = []
-        for s in store.list_sessions(target_id, limit=10_000):
-            for v in (s.get("cookies_json") or {}).values():
-                secrets.append(str(v))
-            for k, v in (s.get("headers_json") or {}).items():
-                if SENSITIVE_HEADER_RE.match(str(k)):
-                    val = str(v)
-                    secrets.append(val)
-                    if val.lower().startswith("bearer "):
-                        secrets.append(val[7:].strip())
-            if s.get("jwt_raw"):
-                secrets.append(str(s["jwt_raw"]))
-        paths: list[str] = []
-        if config is not None:
-            for p in (config.data_dir, config.artifacts_dir, config.db_path):
-                if p:
-                    paths.append(str(p))
-            paths.append(str(Path.home()))
-        return cls(secrets, paths)
-
-    def scrub(self, text: str) -> str:
-        if not text:
-            return text
-        for s in self._secrets:
-            n = text.count(s)
-            if n:
-                text = text.replace(s, REDACTED)
-                self.count += n
-        for p in self._paths:
-            n = text.count(p)
-            if n:
-                text = text.replace(p, "<local-path>")
-                self.count += n
-        for rx, repl in _PATTERNS:
-            text, n = rx.subn(repl, text)
-            self.count += n
-        return text
-
-    def scrub_obj(self, obj: Any) -> Any:
-        if isinstance(obj, str):
-            return self.scrub(obj)
-        if isinstance(obj, dict):
-            out: dict[str, Any] = {}
-            for k, v in obj.items():
-                if isinstance(k, str) and SENSITIVE_HEADER_RE.match(k) and isinstance(v, (str, int, float)) and str(v):
-                    out[k] = REDACTED
-                    self.count += 1
-                elif isinstance(k, str) and k.lower() == "cookies" and isinstance(v, dict):
-                    out[k] = {ck: REDACTED for ck in v}
-                    self.count += len(v)
-                else:
-                    out[k] = self.scrub_obj(v)
-            return out
-        if isinstance(obj, (list, tuple)):
-            return [self.scrub_obj(x) for x in obj]
-        return obj
-
-
-def _dump(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False, default=str) + "\n"
-
-
-def _sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-class _BundleWriter:
-    def __init__(self, root: Path, redactor: Redactor) -> None:
-        self.root = root
-        self.redactor = redactor
-        self.files: dict[str, str] = {}
-
-    def write_text(self, rel: str, text: str, *, already_redacted: bool = False) -> None:
-        if not already_redacted:
-            text = self.redactor.scrub(text)
-        data = text.encode("utf-8")
-        p = self.root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-        else:
-            p.write_bytes(data)
-        self.files[rel] = _sha(data)
-
-    def write_json(self, rel: str, obj: Any) -> None:
-        self.write_text(rel, _dump(self.redactor.scrub_obj(obj)), already_redacted=False)
-
-
-def _flow_ids_for_claim(store: HuntStore, claim: dict[str, Any]) -> tuple[list[str], list[str]]:
-    gate = claim.get("mech_gate_json") or {}
-    primary = list(dict.fromkeys(gate.get("flow_ids") or []))
-    negatives = list(dict.fromkeys(gate.get("negative_controls") or gate.get("negative_control_flow_ids") or []))
-    if claim.get("hyp_id"):
-        hyp = store.get_hypothesis(claim["hyp_id"])
-        if hyp and hyp.get("proof_flow_id") and hyp["proof_flow_id"] not in primary:
-            primary.append(hyp["proof_flow_id"])
-    return primary, [f for f in negatives if f not in primary]
-
-
-def _load_flow(config: HackbotConfig, obs: dict[str, Any]) -> tuple[dict[str, Any] | None, bytes | None]:
-    art = Path(config.artifacts_dir)  # type: ignore[arg-type]
-    meta = None
-    mp = art / f"{obs.get('target_id') or '_none'}/{obs['flow_id']}.meta.json"
-    if mp.is_file():
-        try:
-            meta = json.loads(mp.read_text(encoding="utf-8"))
-        except ValueError:
-            meta = None
-    body = None
-    if obs.get("body_ref"):
-        bp = art / obs["body_ref"]
-        if bp.is_file():
-            with bp.open("rb") as fh:
-                body = fh.read(BODY_EXCERPT_BYTES)
-    return meta, body
-
-
-def _render_report(claim: dict[str, Any], target: dict[str, Any], program: dict[str, Any], flows: list[dict[str, Any]],
-                   negatives: list[dict[str, Any]], facts: list[dict[str, Any]], hyp: dict[str, Any] | None) -> str:
-    L: list[str] = []
-    title = (hyp or {}).get("title") or f"Claim {claim['claim_id']}"
-    L.append(f"# {title}")
-    L.append("")
-    L.append("| Field | Value |")
-    L.append("|---|---|")
-    for k in ("claim_id", "target_id", "severity_est", "cvss_vector", "cwe", "root_cause_hash", "builder_family",
-              "mech_gate_status", "falsifier_verdict", "human_status", "created_at"):
-        L.append(f"| {k} | {claim.get(k) if claim.get(k) is not None else '-'} |")
-    L.append(f"| program | {program.get('platform', '?')}/{program.get('handle', '?')} ({target.get('program_id')}) |")
-    L.append(f"| approved_scope_hash | {program.get('approved_scope_hash') or '-'} |")
-    L.append("")
-    if claim.get("precommitted_bar"):
-        L += ["## Pre-committed bar", "", str(claim["precommitted_bar"]), ""]
-    if hyp:
-        L += ["## Hypothesis", "", f"- {hyp['hyp_id']}: {hyp['title']}",
-              f"- boundary: {hyp.get('boundary') or '-'}; endpoint/commit: {hyp.get('endpoint_or_commit') or '-'}", ""]
-    L += ["## Evidence flows", ""]
-    if flows:
-        L.append("| flow_id | ts | actor | method | path_shape | status | body_sha256 | unreliable |")
-        L.append("|---|---|---|---|---|---|---|---|")
-        for f in flows:
-            L.append(f"| {f['flow_id']} | {f['ts']} | {f.get('actor_profile') or '-'} | {f['method']} | `{f['path_shape']}` | "
-                     f"{f.get('status')} | {(f.get('body_hash') or '-')[:16]} | {bool(f.get('unreliable'))} |")
-    else:
-        L.append("_No linked flows._")
-    L += ["", "## Negative controls", ""]
-    if negatives:
-        for f in negatives:
-            L.append(f"- {f['flow_id']} {f['method']} `{f['path_shape']}` -> {f.get('status')} (actor {f.get('actor_profile') or '-'})")
-    else:
-        L.append("_None recorded._")
-    L += ["", "## Reproduction", ""]
-    if claim.get("repro_cmd"):
-        L += ["See `repro.sh`.", "", "```sh", str(claim["repro_cmd"]).rstrip(), "```"]
-    else:
-        L.append("_No repro command recorded._")
-    L += ["", "## Target facts", ""]
-    for fc in facts:
-        cite = []
-        if fc.get("commit_sha"):
-            cite.append(f"commit {fc['commit_sha']}")
-        if fc.get("proof_flow_id"):
-            cite.append(f"flow {fc['proof_flow_id']}")
-        L.append(f"- {fc['created_at'][:10]} ({fc['fact_kind']}) {fc['summary']}" + (f" [{'; '.join(cite)}]" if cite else ""))
-    if not facts:
-        L.append("_None._")
-    L += ["", "## Files", "", "Integrity hashes are in `manifest.json`.", ""]
-    return "\n".join(L)
-
-
-def pack_claim(store: HuntStore, config: HackbotConfig, claim_id: str, output_dir: str | os.PathLike[str] | None = None) -> PackResult:
-    claim = store.get_claim(claim_id)
-    if claim is None:
-        raise NotFound(f"claim {claim_id}")
-    target_id = claim["target_id"]
-    target = store.get_target(target_id) or {"target_id": target_id}
-    program = store.get_program(target.get("program_id") or "") or {}
-    hyp = store.get_hypothesis(claim["hyp_id"]) if claim.get("hyp_id") else None
-
-    root = Path(output_dir).expanduser() if output_dir else Path(config.data_dir) / "bundles" / claim_id
-    if root.exists():
-        # Only wipe directories that look like our own bundles.
-        if (root / "manifest.json").is_file() or not any(root.iterdir()):
-            shutil.rmtree(root)
-        else:
-            raise FileExistsError(f"{root} exists and is not a hackbot bundle; refusing to overwrite")
-    ensure_private_dir(root)
-
-    redactor = Redactor.for_target(store, target_id, config)
-    w = _BundleWriter(root, redactor)
-
-    primary_ids, negative_ids = _flow_ids_for_claim(store, claim)
-    flows: list[dict[str, Any]] = []
-    negatives: list[dict[str, Any]] = []
-    for group, ids in ((flows, primary_ids), (negatives, negative_ids)):
-        for fid in ids:
-            obs = store.get_observation(fid)
-            if obs is None or obs.get("target_id") != target_id:
-                continue
-            group.append(obs)
-            meta, body = _load_flow(config, obs)
-            w.write_json(f"flows/{fid}.json", {"observation": obs, "meta": meta,
-                                               "role": "negative_control" if group is negatives else "evidence"})
-            if body is not None:
-                w.write_text(f"flows/{fid}.body.txt", body.decode("utf-8", errors="replace"))
-
-    facts = store.list_facts(target_id, limit=200)
-    facts_sorted = sorted(facts, key=lambda f: (f["created_at"], f["fact_id"]))
-    w.write_json("facts.json", facts_sorted)
-    w.write_json("negative_controls.json", [{"flow_id": n["flow_id"], "method": n["method"], "path_shape": n["path_shape"],
-                                             "status": n.get("status"), "actor_profile": n.get("actor_profile")} for n in negatives])
-    claim_export = {k: v for k, v in claim.items() if k not in ("bundle_dir", "bundle_sha256")}
-    w.write_json("claim.json", claim_export)
-    if claim.get("repro_cmd"):
-        w.write_text("repro.sh", "#!/bin/sh\n# Reproduction for " + claim_id + "\nset -eu\n" + str(claim["repro_cmd"]).rstrip() + "\n")
-    w.write_text("report.md", _render_report(claim, target, program, flows, negatives, facts_sorted, hyp))
-
-    files_sorted = {k: w.files[k] for k in sorted(w.files)}
-    bundle_sha = _sha(json.dumps(files_sorted, sort_keys=True, separators=(",", ":")).encode())
-    manifest = {
-        "claim_id": claim_id,
-        "target_id": target_id,
-        "files": files_sorted,
-        "bundle_sha256": bundle_sha,
-        "redacted_count": redactor.count,
-        "algorithm": "sha256(canonical_json(files))",
+_SENSITIVE_KEYS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "password",
+        "passwd",
+        "app_password",
+        "otp_app_password",
+        "cap_token",
+        "token",
+        "secret",
+        "jwt_raw",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "private_key",
+        "client_secret",
+        "session_token",
     }
-    mbytes = _dump(manifest).encode("utf-8")
-    (root / "manifest.json").write_bytes(mbytes)
-    if os.name == "posix":
-        os.chmod(root / "manifest.json", 0o600)
-
-    store.update_claim(claim_id, bundle_dir=str(root), bundle_sha256=bundle_sha)
-    return PackResult(bundle_dir=str(root), bundle_sha256=bundle_sha, files=files_sorted, redacted_count=redactor.count)
+)
 
 
-__all__ = ["pack_claim", "Redactor", "PackResult"]
+def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
+    out = text
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    home = str(Path.home())
+    if home and len(home) > 3:
+        out = out.replace(home, "/home/operator")
+        user = os.environ.get("USERNAME") or os.environ.get("USER")
+        if user and len(user) > 2:
+            out = re.sub(rf"(?i)/home/{re.escape(user)}\b", "/home/operator", out)
+            out = re.sub(rf"(?i)C:\\Users\\{re.escape(user)}\b", r"C:\\Users\\operator", out)
+    for sec in extra_secrets or []:
+        if sec and len(sec) >= 6:
+            out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+def redact_data(obj: Any, *, extra_secrets: list[str] | None = None) -> Any:
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if str(k).strip().lower() in _SENSITIVE_KEYS:
+                cleaned[k] = "[REDACTED]"
+            else:
+                cleaned[k] = redact_data(v, extra_secrets=extra_secrets)
+        return cleaned
+    if isinstance(obj, list):
+        return [redact_data(x, extra_secrets=extra_secrets) for x in obj]
+    if isinstance(obj, str):
+        return redact_text(obj, extra_secrets=extra_secrets)
+    return obj
+
+
+def seal_bundle(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    extra_secrets: list[str] | None = None,
+) -> tuple[Path, str]:
+    """Copy *source_dir* into *dest_dir*, redact secrets from text/JSON files, and compute bundle_sha256."""
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    text_exts = {".txt", ".md", ".json", ".yaml", ".yml", ".py", ".rs", ".go", ".sol", ".ts", ".js", ".log", ".sh"}
+    for p in sorted(source_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(source_dir)
+        if rel.name == "manifest.json":
+            continue
+        target = dest_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if p.suffix.lower() in text_exts:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            if p.suffix.lower() == ".json":
+                try:
+                    parsed = json.loads(raw)
+                    sanitized = json.dumps(redact_data(parsed, extra_secrets=extra_secrets), indent=2)
+                except ValueError:
+                    sanitized = redact_text(raw, extra_secrets=extra_secrets)
+            else:
+                sanitized = redact_text(raw, extra_secrets=extra_secrets)
+            target.write_text(sanitized, encoding="utf-8")
+        else:
+            shutil.copy2(p, target)
+
+    if metadata is not None:
+        meta_path = dest_dir / "claim_metadata.json"
+        meta_path.write_text(
+            json.dumps(redact_data(metadata, extra_secrets=extra_secrets), indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    digest = sha256_dir(dest_dir)
+    manifest = {
+        "bundle_sha256": digest,
+        "files": [p.relative_to(dest_dir).as_posix() for p in sorted(dest_dir.rglob("*")) if p.is_file()],
+    }
+    (dest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    return dest_dir, digest
+
+
+def verify_bundle_sha256(bundle_dir: Path, expected_sha256: str) -> tuple[bool, str]:
+    """Recompute directory hash excluding manifest.json and verify integrity."""
+    if not bundle_dir.exists() or not bundle_dir.is_dir():
+        return False, "bundle directory missing"
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.exists():
+        return False, "manifest.json missing"
+    # Hash content files excluding manifest.json
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for p in sorted(bundle_dir.rglob("*")):
+            if p.is_file() and p.name != "manifest.json":
+                rel = p.relative_to(bundle_dir)
+                t = tmp / rel
+                t.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, t)
+        actual = sha256_dir(tmp)
+    if actual != expected_sha256:
+        return False, f"bundle_sha256 mismatch: expected={expected_sha256} actual={actual}"
+    return True, "ok"

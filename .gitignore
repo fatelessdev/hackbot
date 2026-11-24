@@ -1,4 +1,3 @@
-# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -6,33 +5,16 @@ __pycache__/
 .eggs/
 build/
 dist/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-
-# Environments
 .venv/
-venv/
-.env
-
-# Hackbot runtime state
+.pytest_cache/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
-*.sqlite*
-*.db
-*.db-*
-*.sock
-*.token
-var/
-artifacts/
+.env
+var/*
+!var/patterns/
+!var/patterns/*.yaml
+work/
 bundles/
-.private/
-
-# Editors / OS
-.idea/
-.vscode/
-.DS_Store
-Thumbs.db
+bounty-chrome/
+operator-token

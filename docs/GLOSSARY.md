@@ -1,157 +1,69 @@
-# Hackbot Domain Glossary (v5.1 Final)
+# Hackbot Domain Glossary — v6 Final
 
-Canonical vocabulary for the autonomous bug-bounty research system built atop Daemon (Zeron / `zgx`) and Droid. Terms inherited from `daemon-v2/GLOSSARY.md` (**Daemon**, **Droid**, **Workstream**, **Lead**, **Agent**, **Listener**, **Shared folder**, **Ledger**, **Automation**) and Matt Pocock's `software-factory` (**Task**, **Trigger**, **Run**, **Runner**) keep their upstream meanings and are not redefined here.
+> **Status:** **Hackbot v6 Final** (Frozen Specification — Unanimous 3-Way Consensus: Operator + `neon-v6` + `carbon-v6`)  
+> **Target Runtime:** Barebones Arch Linux (`/run/hackbot/hb.sock`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App  
+> **Terminology Policy:** Unified direct bug-bounty and security-testing prompts shared identically across `Opus 4.8` (clean Droid relay execution) and the Chinese models (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`), adjusted only if a live run actually hits a safety classifier.
 
-## Language
+---
 
-### Targets, Freshness, and Scope
+## Core Domain Entities
 
-**Program**:
-A bug-bounty or vulnerability-disclosure policy published by an organization on a platform or independently, defining eligible assets, payout bands, exclusions, and testing rules.
-_Avoid_: engagement, campaign, vendor (when referring to the policy)
+- **Program (`programs`)**: An authorized security assessment program imported via an `IntakeAdapter` (`hackerone`, `bugcrowd`, `intigriti`, `web3`, or `oss`). Tracks `signal_gated` status, `auto_signup_allowed`, raw-ISP rate ceiling (`max_rps`, default `0.8`), `shared_code_family`, `required_headers_json`, parsed `scope_json`, immutable `approved_scope_hash`, `approved_by`, and lifecycle `status`.
+- **Target (`targets`)**: A concrete scope asset or repository revision attached to a `Program`. Carries `campaign_mode` (`signal_bootstrap` vs. `bounty_ev`), `freshness_tier`, `surface_type` (`code`, `web`, `web3`), `exec_mode` (`fast_pass`, `fast_strike`, `conveyor`, `deep_hunt`, `deep_swarm`), `workstream_session_id`, expected-value `ev_score`, request budget (`budget_reqs`, `spent_reqs`), and TTL `kill_at`.
+- **Campaign Mode**:
+  - `signal_bootstrap`: Filters `programs.signal_gated = 0` and prioritizes fast-triaging, mid-tier or freshly updated `\$0` VDPs with strict Medium+ authorization/integrity impact to establish valid triaged-report history while platform Signal metrics compute.
+  - `bounty_ev`: Scores paid bug-bounty programs (`hackerone`, `bugcrowd`, `intigriti`, `web3`) by freshness, shared codebase leverage, and historical responsiveness.
+- **Run (`runs`)**: A single tracked agent invocation launched against a `Target`. Records `task_kind`, `resource_class` (`light_io`, `browser`, `heavy_compute`, `deep_swarm`), `harness` (`acp.daemon-droid`, `agy`, `opencode`), `model_id`, `model_family`, `chat_id`, `script_mode` (`on` | `off`), `allow_subagents`, `assigned_hyp_ids_json`, SHA-256 `cap_token_hash`, `token_scope` (`hunter` | `falsifier`), `scoped_claim_id`, `last_progress_at`, and `loop_strike_count`.
 
-**Asset**:
-A single attackable unit listed under a **Program**—in v1 focusing on open-source / hybrid web applications, APIs, client JavaScript/browser extensions, source repositories, and AI/MCP services (with mobile and native binary assets deferred to later extension packs).
-_Avoid_: endpoint, target (unqualified)
+## Surfaces, Intake & Execution Architecture
 
-**Target**:
-A qualified **Program** or cohesive subset of its **Assets** admitted into the hunting pipeline with an active budget, kill timer, and status.
-_Avoid_: ticket, project, repo
+- **IntakeAdapter**: Pluggable read/sync interface supporting HackerOne, Bugcrowd, Intigriti, and Web3/OSS program catalogs without external container stacks. Normalizes policy constraints, exclusion lists, safe-harbor headers, auto-signup permissions, and structured `scope_json`.
+- **SurfaceRunner**: Normalized execution contract unifying `code` (white-box OSS, services, protocols), `web` (live multi-account SaaS targets), and `web3` (smart contracts and protocol repos) under one `Hackbot Gateway`, one 9-table store, and one 3-Brake verification pipeline.
+- **Adversarial Slice (`hb slice v2`)**: Automated 2-Tier white-box/Web3 context distiller combining a repo-owner architecture brief (banning shallow config-toggle filler such as `0.0.0.0:10340`) with `500–2,500`-LOC slices containing cross-crate `consumer_stubs`, `var/twins/` sibling indexes, `comment_skeptic_targets` (`comment_claims_to_falsify`), `upstream_pin_exclusions` (`upstream_pins`), a Trace-the-Consumer pre-PoC filter, deterministic `tight_loop_cmd`, and both `glm-5.3` `2/2` (`Arc (S1, M2)`) mandatory invariant questions (*Selector Provenance* on write/wrap/init and *Guard-Clearance Contradiction* on error/retry/restart).
+- **Parameter Sweep (`hb sweep` & `hb replay --set`)**: Deterministic multi-actor request verification runner under `user_a`, `user_b`, and `admin` auth profiles. Includes `sweep_id_swap` mode to test horizontal/vertical object access boundaries across identifiers captured in `actor_objects` and batch parameterized `hb replay --set` checks.
+- **Workstream / Conveyor (`exec_mode`)**:
+  - `fast_pass`: Immediate `T+0` AI low-hanging-fruit sweep (~5–10 min TTL; exact fast model finalized after Eval #2) running alongside deterministic `hb sweep`. Findings feed Brake 1–3 asynchronously plus `1` bounded `<= 3`-min Twin check; **never marks a slice `dead_end` or closes it** — instead sets `fast_pass_done = 1`, writes exact `claims.dedup_fingerprint` + `attempt_hashes_json`, and returns the slice to `queued` so `conveyor` still checks it deeply afterward.
+  - `fast_strike`: Fresh `0–48h` parallel launch running `deep_swarm` (on `1–2` hardest slices), `fast_pass`, and `conveyor` **alongside each other** on disjoint temporary slice locks (`deep_swarm` never replaces `conveyor`).
+  - `conveyor`: Steady-state single-agent runner thoroughly inspecting **every non-swarm slice — including slices `fast_pass` already touched (`fast_pass_done = 1`)** whether `fast_pass` caught a shallow bug or missed — skipping only already-claimed `dedup_fingerprint`s and exact tested `attempt_hashes_json` probes (a single `hyp_id` can yield multiple distinct `claims`).
+  - `deep_hunt`: Extended structured investigation using larger context slices.
+  - `deep_swarm`: Multi-worker Lead+Subagent investigation (`<= 3` subagents) that **never starts from scratch** — always inherits Target Brief, prior `claims`, `dead_end` hashes, and `hb obs`/`hb slice`/`var/twins/` traces. Triggered at `T+0` on top `0–48h` high-EV drops (taking `1–2` hardest slices **alongside** `fast_pass` and `conveyor`, gated by `deep_swarm` semaphore default `1`, tuned live on Arch), by `POST_RUN_REVIEW` (`PROMOTE_WORKSTREAM`), or on Low/Med chainable discoveries.
+- **Solo-Conveyor Eval #2**: Phase 4 benchmark executing single-model runs across the full built `hackbot` skills, tools, and Gateway harness (`scriptMode` ON and OFF for `glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, and `Neon`) against `Arc (S1, M2)` and companion cases before assigning permanent per-model production roles.
 
-**Approved Scope**:
-The signed allowlist and explicit-deny specification governing every active byte permitted to leave the machine for a **Target**, signed by the **Executive Gate** when clear and unambiguous or by the human operator on genuine high-risk legal ambiguity.
-_Avoid_: raw scope, HuntDeck scope, CSV scope
+## Isolation, Gateway & Browser Mediation
 
-**Freshness Signal**:
-A newly observed change—a program launch, scope addition, reopening, bounty raise, private invite, security-relevant Git commit/release, or live JS/API route diff—creating a low-competition hunting window (0–48h for low-friction public surfaces; up to 2–14 days for friction-gated surfaces; 0h on fresh code/JS diffs).
-_Avoid_: alert, notification, event
+- **Hackbot Gateway (`hackbot.gateway`)**: Single-host trusted Python daemon listening exclusively on hardened Arch Linux `AF_UNIX` socket `/run/hackbot/hb.sock`. Enforces:
+  - Per-run capability tokens (`runs.cap_token_hash`) scoping agents strictly to `hunter` or `falsifier` (`scoped_claim_id`) permissions.
+  - Cryptographic `approved_scope_hash` validation against `programs.scope_json` and hardcoded CDN, cloud metadata/control-plane, and third-party SSO blocklists.
+  - Raw-ISP network seatbelts: `<= 0.8 RPS` per host, `<= 2.5 RPS` global across active runs, automatic 15-minute host freeze on HTTP `429`/WAF challenge blocks + Discord webhook notification, and zero Windows TCP daemon plumbing.
+- **Per-Session Sandbox (`sandboxProfile: "hackbot-airgap"`)**: Native `daemon-v2` session-scoped isolation profile (leaving standard `zgx` coding sessions completely untouched):
+  - **In-process file tools (`Read`, `Grep`, `Glob`, `Edit`)**: Enforces per-session `denyRead` (`~/.daemon` including `ipc-token`, `~/.local/share/hackbot` including `bounty-chrome` & `hunt.sqlite*`, `~/hackbot/var`, `~/.factory`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, credential dotfiles, and unrelated runs' directories) and `denyWrite` outside the active run workspace.
+  - **Default-Deny Tool Allowlist (`restrictToolIds`)**: Pure intersection at `resolveToolSelection.ts:539-548` with `mcpServers: {}`, organized in 3 conditional tiers from verified `@factory/droid-core` IDs: Base CLI (`read-cli`, `edit-cli`, `create-cli`, `apply-patch-cli`, `grep_tool_cli`, `glob-search-cli`, `ls-cli`, `execute-cli`, `script-cli`, `wait-for-script-cli`, `skill`, `todo_write`), Subagent tier (`task-cli`, `task-output-cli`, `task-stop-cli` when `allow_subagents` is enabled), and Workstream `mission-v2` tier (`spawn-agent`, `send-message`, `list-agents`, `interrupt-agent`, `create-listener`, `archive-agent`, `rename-agent` on Workstream Leads; `send-message` on child workers). Excludes session-search, automation, and user-prompt escape tools.
+  - **Command Execution (`Execute`)**: Spawns commands inside hardened Linux bubblewrap (`bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp`), stripping host secrets, `/proc/$PPID`, and direct raw network access while exposing `--bind /run/hackbot/hb.sock /run/hackbot/hb.sock`, the run workspace, and neutral `/opt/hb-cache/*` toolchain caches.
+- **Hybrid Browser A Broker (`hb browse`)**: Host-brokered Chromium automation inside `hackbot.gateway` wrapping `@opencode/browse`. Agents issue narrow commands (`hb browse <actor> goto|click|fill|dom|har ...`) over `/run/hackbot/hb.sock`; the host gateway drives CDP while retaining exclusive host ownership of `Fetch.enable` and `Network.getResponseBody` so TLS traffic is recorded directly into `observations` and raw CDP (`9222`) is never reachable inside `bwrap`.
+- **Test Session Store (`sessions`) & Actor Objects (`actor_objects`)**: Multi-actor cookie/header/JWT state store (`user_a`, `user_b`, `admin`) paired with normalized object identifiers created by each actor (`parent_org_id`, `read_verify_flow_id`, `canary_token`). Auto-signup uses your **real** researcher platform alias (`<handle>+usera@bugcrowdninja.com` / `@wearehackerone.com` — **never** a second Bugcrowd/H1 account) with `max 2` test accounts per target when `programs.auto_signup_allowed = 1`, reading OTPs via `imaplib` from a dedicated throwaway inbox (`hackbot-otp@gmail.com`) fed by **one personal-Gmail auto-forward rule** matching only `*@bugcrowdninja.com` / `*@wearehackerone.com`.
+- **Host Bounty Chrome (`~/.local/share/hackbot/bounty-chrome`)**: Dedicated non-personal Chromium profile on the host machine holding your **real** H1, Bugcrowd, and Intigriti sessions (never personal Chrome logins and never untrusted target testing), used exclusively for Brake 3 submission (`Stage Draft` or 10-minute Neon `FINAL_SUBMIT_GATE` auto-submit).
 
-**Campaign Mode**:
-The active acquisition objective governing **Intake** filtering—either **Signal Bootstrap** (prioritizing open-source / hybrid HackerOne and Bugcrowd programs and responsive VDPs with deterministic Medium-or-higher security impact and fresh diff regressions to avoid `Informative` or `Not Applicable` signal drag and duplicate waste until three clean `Resolved` reports reach Signal >= 3.0) or **Bounty EV** (dropping \$0 programs and optimizing strictly for unique payout).
-_Avoid_: hunt mode, filter preset
+## Knowledge, Memory & Verification (The 3 Brakes)
 
-**Intake**:
-The subsystem powered by pure-Python **`intake.py`** in Phases 1–2 (`bounty-targets-data` GitHub deltas, public HackerOne/Bugcrowd feeds, GHSA, and direct 5-minute CT/JS-`ETag`/Git watchers) with self-hosted **HuntDeck Docker (`512m`) returning in Phase 3** when private-invite scraping and full historical disclosed-report duplicate matching are needed; deterministically drops hard exclusions (anti-AI ToS, out-of-scope targets, credit-card/SMS/manual enterprise onboarding walls, CAPTCHA/anti-bot gates, stale barren surfaces, and ineligible payouts) and passes qualified candidate packets to the **Executive Gate**.
-_Avoid_: scraper, feed, poller
+- **Observation (`observations`)**: Deduplicated metadata row for an HTTP/GraphQL/browser transaction (`host`, `method`, `path_shape`, `status`, `body_hash`, `entities_json`, `scope_status`, `unreliable`) pointing to an archived flow payload on disk.
+- **Fact (`facts` & `facts_fts`)**: Append-only verified knowledge entry (`policy`, `waf`, `patched`, `sibling`, `architecture`, `auth`) indexed with SQLite FTS5, superseding outdated truths cleanly via `superseded_by`. Compiled into a **`<= 50`-line Target Brief** included in `Pointer Envelope` dispatches.
+- **Hypothesis (`hypotheses`)**: Structured investigative ticket generated from `slice`, `sweep`, `sweep_id_swap`, `twin_diff`, `recon`, `watcher`, `post_run_review`, or `pattern`. Encodes `endpoint_or_commit`, `boundary`, `slice_spec_json`, `precommitted_bar`, deduplicated `attempt_hashes_json`, `fast_pass_done` (`0`|`1`), and lifecycle state (`queued`, `running`, `claimed`, `dead_end`, `blocked`). Because `fast_pass` keeps slices `queued` (`fast_pass_done = 1`) and dedup keys live per finding on `claims.dedup_fingerprint`, one `hyp_id` can yield multiple distinct bugs.
+- **Program Twin (`var/twins/<program>/`)**: Flat per-program sidecar files (`routes.txt`, `graphql_ops.txt`, `flags.txt`, `sinks.txt`) extracted across releases and repositories to spot repeated authorization patterns across sibling endpoints.
+- **Pattern Library (`var/patterns/*.yaml`)**: Structured YAML verification templates capturing reusable boundary checks, preconditions, and negative controls.
+- **Claim (`claims`) & Evidence Bundle**: Immutable candidate finding authored by `workhorse`, `neon`, or `opus`, carrying `root_cause_hash`, unique `dedup_fingerprint`, `precommitted_bar`, deterministic `repro_cmd`, paired `neg_control_cmd`, and SHA-256 sealed `bundle_dir` (`bundle_sha256`).
+- **3 Brakes Verification Pipeline**:
+  1. **Brake 1 — Mechanical Pre-Gate (`gate.py`)**: Deterministic non-AI Python runner re-executing `repro_cmd` and `neg_control_cmd` (zero exemptions across all `surface_type` targets including `code` and `web3`), checking scope hash, enforcing `dedup_fingerprint` uniqueness, verifying `bundle_sha256`, and validating impact against `precommitted_bar`.
+  2. **Brake 2 — Clean-Room Blind Falsifier**: Isolated opposite-family reviewer (**structural invariant locked now: `falsifier_family != builder_family`** via configurable routing map in `config.py`; exact per-severity and per-bug-type judge assignments deferred until after Solo-Conveyor Eval #2) operating with `token_scope = "falsifier"` restricted to `scoped_claim_id` and sealed bundle files only (no Hunter logs/chats). Emits structured `STAGE`, `REJECT` (+ `ratchet_note`), or at most one bounded `NEEDS_CLARIFICATION` question (`clarification_q` / `clarification_a`).
+  3. **Brake 3 — 10-Minute Human-First -> Neon `FINAL_SUBMIT_GATE`**: Pushes verified findings to Zeron `Hackbot HQ` (`finding_chat_id`) & Discord and starts a 10-minute `auto_submit_after` timer. If you reply within 10 minutes, executes your decision (`approved`/`held`/`dismissed`). If you do not respond in 10 minutes, **`Neon` (`FINAL_SUBMIT_GATE`)** runs a final policy, scope, dedup, and writeup audit (`SUBMIT_APPROVED | HOLD | REJECT`); on `SUBMIT_APPROVED`, opens `bounty-chrome` (never personal Chrome), fills the real platform form, clicks Submit (`human_status = 'auto_submitted_neon'`), and sends the `submission_url` confirmation card. CAPTCHAs, anti-bot gates, 2FA, or expired logins are **never** bypassed (`human_status = 'captcha_paused'` + immediate phone/Discord ping with the draft open).
 
-### Execution and Decision Control
+## Control Plane, Monitoring & Data Store
 
-**Executive Gate**:
-The single frontier-model decision authority (`Gemini 4 Neon` via `agy`, with `Opus 4.8` via Zeron/Droid `custom:claude-plan-opus-4-8` as fallback) that owns scope sign-off, Target routing/promotion (`DROP`, **Fast-Strike Lane**, **Conveyor**, **Deep Hunt**), up-front **Adversarial Slice** & invariant generation (`hb slice`), automatic **Post-Run Neon Review**, and opposite-family **Clean-Room Falsifier** verification—approving clear items autonomously and escalating to the human only for genuine high-risk legal ambiguity (**Final Submission** stays unconditionally human-only).
-_Avoid_: advisor gate, promotion engine, rule evaluator
-
-**Post-Run Neon Review**:
-The automatic, lightweight (`<= 40`-line) post-run review by `Neon` triggered whenever a **Conveyor** run finishes on a fresh or high-value **Target** with **0 Claims passing Brake 1** (NOT merely 0 raw unverified claims). Inspects the `facts` Brief, probed boundaries, top anomalous 403/500/size-delta `observations.flow_id`s, and `dead_ends`/`blocked` rows to return `PROMOTE_WORKSTREAM` (launching a **Deep Hunt**), `DISPATCH_SLICE` (queuing one targeted follow-up slice), or `ARCHIVE`.
-_Avoid_: noisy post-mortem, manual rescue prompt
-
-**Adversarial Slice**:
-A focused **500–2,500 LOC (3–10 file)** micro-task (`hb slice`) isolated around a single trust-boundary crossing or destructive state-mutation backward path, constructed with bidirectional dataflow questions (checking both read/decrypt and write/wrap directions, plus internal fault/restart paths), an explicit comment-skeptic instruction to falsify developer `"safe because..."` assumptions, bug-bounty eligibility rules, upstream-pin guardrails, and executable **Tight Loops**. Built model-agnostically so Hackbot runs cleanly with any model in Phases 1–3 and can be benchmarked cleanly one model at a time in single-model Conveyor **Eval #2**.
-_Avoid_: whole-repo dump, passive summary, checklist row
-
-**Fast-Strike Lane**:
-The rapid, low-rate surgical semantic sweep (manifest diffs, API diffs, commit diffs, and automated non-CAPTCHA self-signup authorization probes) executed immediately on 0–48h **Freshness Signals** to claim clear, high-signal vulnerabilities ahead of slower deep analysis without noisy scanner sprays.
-_Avoid_: quick scan, spray pass, brute force
-
-**Conveyor**:
-The 24/7 autonomous pipeline of disposable, fresh-context Daemon RPC **Runs** (`Fast-Strike`, `Map`, `Sweep`, `Slice-Hunt`, `Chain`) executing atomic **Hypotheses** / **Adversarial Slices** with a role-agnostic **`workhorse_pool`** (or single model at a time during Phase 4 solo **Eval #2**) and concluding via `claimed`, `dead_end`, `blocked`, or **Post-Run Neon Review**.
-_Avoid_: dark factory, background mode, batch mode
-
-**Deep Hunt**:
-A multi-day collaborative investigation running as a live Droid **Workstream** (`Ledger` + `Shared Folders` + `SpawnAgent` multi-agent coordination), activated by the **Executive Gate** (directly or via **Post-Run Neon Review**) or operator `/promote` for any **Target**—whale or normal-EV—whose rich surface warrants disjoint multi-agent coordination (Lead + 1–3 Specialists).
-_Avoid_: whale mode, interactive mode, mission
-
-**Finding Chat**:
-A dedicated, non-blocking, read-only Zeron chat (`[FINDING][HIGH] <program>: <title>`) opened per verified **Finding**, presenting crisp GFM Markdown, CVSS/CWE, the Executed-vs-Traced honesty table, duplicate clearance, patch judgment, and clickable `file://` links to `submission.md` and the **Evidence Bundle**. Controlled via lightweight chat commands (`/stage <claim_id>`, `/reject <claim_id> <reason>`, `/more-proof <claim_id>`, `/promote <target_id>`, `/panic`, `/status`).
-_Avoid_: modal popup, blocking visual dialog, notification spam
-
-### Reconnaissance, Sweeping, and Hunting
-
-**Surface Map**:
-The structured inventory of a **Target**'s hosts, endpoints, auth models, trust boundaries, code entry points, and observed constraints.
-_Avoid_: recon notes, dossier, scan dump
-
-**Mechanical Sweep**:
-A deterministic, zero-LLM-turn probing pass (`hb sweep`) executed before open-ended exploration to replay captured multi-actor flows (`hb authz-matrix`), run a lean (~60-line) deterministic **captured-flow ID swap** (substituting `UserA`'s recorded IDs from `observations.entities_json` into `UserB`'s already-valid captured write requests when field names/types match), test verb/content-type overrides, `soft404`, CORS, unlock dark-launch frontend flags (`hb js unlock-flags`), index lightweight entity IDs (`observations.entities_json`), and compute manifest/sink deltas directly into queued **Hypotheses**.
-_Avoid_: blind crawl, checkbox matrix, JSON schema-guessing fuzzer
-
-**Target Brief**:
-The structured, dated, commit- and hash-cited history of durable **Target** facts (`facts` FTS5 SQLite table) automatically rendered into every run's `<= 50`-line opening context from one central store rather than manually edited prose files.
-_Avoid_: scratchpad, target wiki, memory dump
-
-**Dead End**:
-A permanently recorded proof (`hypotheses.status = 'dead_end'`) or recorded blocker (`hypotheses.status = 'blocked'`) preventing duplicate future work without forcing dummy requests against unresponsive endpoints.
-_Avoid_: closed ticket, failed run, skip note
-
-**Hypothesis**:
-A concrete, falsifiable, slice-, endpoint-, or commit-scoped security claim (`hypotheses` table with optional `slice_spec_json`) paired with a **Pre-Committed Bar** before testing and resolved before run exit (`claimed`, `dead_end`, or `blocked`).
-_Avoid_: idea, lead, candidate, generic checklist row
-
-**Pre-Committed Bar**:
-The binary pass/fail acceptance criterion and severity ladder locked *before* executing an exploit or decisive experiment, preventing post-hoc rationalization.
-_Avoid_: success metric, test expectation
-
-**Tight Loop**:
-A fast, deterministic, agent-runnable pass/fail command that goes red on the exact security defect being tested (local unit/integration container tests or live HTTP probes), constructed before deep theorizing.
-_Avoid_: repro script (unqualified), harness
-
-**Negative Control**:
-A paired execution proving that changing only the security-relevant variable (such as removing the bypass or switching to a valid control key/role) causes the exploit to fail as expected.
-_Avoid_: sanity check, baseline
-
-**Chain Pass**:
-A mandatory bounded attempt to combine a valid Low or Informational primitive with other observations on the same **Target** to achieve higher impact before closing it.
-_Avoid_: escalation pass, second pass
-
-**Variant Sweep**:
-An automated search across all approved **Assets** and sibling repositories for the same root-cause pattern whenever a real defect or public disclosure lands.
-_Avoid_: mass scan, template spray
-
-**Program Twin**:
-The persistent disk-backed canonical text inventory (`var/twins/<program>/` holding sorted `routes.txt`, `graphql_ops.txt`, `flags.txt`, `sinks.txt`) extracted via `webcrack` + `jsluice` + `ast-grep` across deployments and diffed via exact line set-difference (`new_lines - old_lines`)—immune to minifier symbol churn and zero SQLite AST bloat.
-_Avoid_: static snapshot, raw SQLite AST dump
-
-**Foreign-Key Grafting**:
-The two-tier cross-tenant reference attack combining (1) `hb sweep`'s lean (~60-line) deterministic **captured-flow ID swap** on already-valid captured write flows where field names/types match cleanly at 0 LLM turns, and (2) LLM-driven semantic substitution using `observations.entities_json` + `hb replay <flow_id> --actor user_b --set json.path=val` on complex nested write, clone, webhook, or export payloads, verified by exfiltration and cross-tenant mutation checks.
-_Avoid_: 0-turn JSON schema-guessing fuzzer, GET-only IDOR
-
-### Containment, Verification, and Offline Evolution
-
-**Gateway**:
-The host-side capability-socket egress gateway (`hackbot.gateway`) reachable via cross-platform **`HB_URL`** (`http://127.0.0.1:27777` during Windows dev; `unix:///run/hackbot/hb.sock` on barebones Arch Linux) and authenticated per run via **`HB_CAP_TOKEN`** validated against the **`runs`** SQLite table (`cap_token_hash`). Enforces **Approved Scope**, native `curl_cffi` `chrome131` TLS fingerprinting, rate and WAF circuit breakers, and mediates every active probe for sandboxed agents (running inside a direct 15-line `bwrap --unshare-net` launcher on Arch).
-_Avoid_: proxy (unqualified), firewall, global SRT bypass
-
-**Test Session Store**:
-The SQLite-backed store (`sessions` table) holding disposable test-account cookies, JWTs, and headers (`user_a`, `user_b`, `admin`) for active multi-actor probing, paired with `hb pack` export redaction. Personal Host Chrome logins (HackerOne, Bugcrowd, Gmail) and Daemon IPC tokens remain strictly outside the hunting sandbox; only trusted host-side helper actions (`hb otp read` and Brake 3 `Stage Draft` `browse handoff`) interact with Host Chrome via CDP (`@opencode/browse`).
-_Avoid_: opaque token substitution, personal credentials in sandbox
-
-**Claim**:
-A candidate vulnerability submitted by a hunter (`claims` table) along with its **Tight Loop**, **Negative Control**, pinned provenance, and raw evidence artifacts, prior to independent verification.
-_Avoid_: finding, bug, report
-
-**Evidence Bundle**:
-The immutable, hash-pinned directory of raw HTTP flow references (`var/flows/<id>.json`), pristine-tree git diffs, execution logs, and screenshots supporting a **Claim**.
-_Avoid_: proof folder, attachments, upload zip
-
-**Mechanical Gate**:
-The first quality brake (Brake 1): zero-token deterministic checks verifying live **Approved Scope**, artifact hashes, real Gateway `flow_id`s, verbatim code citations, clean-tree provenance, assigned **Hypothesis** closure, **Negative Control** presence, non-bare OAST impact proof, and known-duplicate clearance against live feeds/GHSA (plus HuntDeck in Phase 3+).
-_Avoid_: linter, pre-check, sanity script
-
-**Clean-Room Falsifier**:
-The second quality brake (Brake 2): a **single-step opposite-frontier-family verification Run** (**`Opus 4.8`** via Zeron's Droid harness `custom:claude-plan-opus-4-8` verifies **all High/Critical Claims AND any Claim directly authored by `Neon`**; **`Gemini 4 Neon`** verifies workhorse Low/Medium Claims) in an isolated temp workspace (`/tmp/hb-falsify-<claim_id>`) with read/replay-only `HB_CAP_TOKEN` scoped strictly to `<claim_id>` and `allowedSkills: ["bb-falsify"]`. Directly executes `repro_cmd` and the **Negative Control**, checks upstream/doc duplicates and *"judged by its patch"*, and outputs `STAGE`, `REJECT(ratchet_note)`, or at most one `NEEDS_CLARIFICATION(question)` turn back to the hunter.
-_Avoid_: same-family verifier, multi-step courtroom, silent weak-model veto
-
-**Finding**:
-A **Claim** that has survived both the **Mechanical Gate** and **Clean-Room Falsifier** and surfaced in its own read-only **Finding Chat** awaiting human final submission review.
-_Avoid_: claim, candidate, verified bug
-
-**Ratchet**:
-A permanent tightening of a **Mechanical Gate** check, **Mechanical Sweep** rule, **Adversarial Slice** extractor, or skill invariant derived from an offline post-mortem or human rejection so the same error cannot recur.
-_Avoid_: hotfix, prompt tweak
-
-## Relationships
-
-- **Intake** (`intake.py` in Phases 1–2; adding self-hosted **HuntDeck Docker (`512m`) in Phase 3** for private invites and full historical disclosed-report duplicate matching) prioritizes open-source / hybrid HackerOne and Bugcrowd targets, consumes **Freshness Signals** and disk-backed **Program Twin** line diffs, drops deterministic blockers, and passes qualified candidate packets to the **Executive Gate**.
-- The **Executive Gate** (`Neon` / `Opus 4.8` fallback) signs clean **Approved Scope** entries, partitions targets into focused **Adversarial Slices** (`hb slice`), conducts automatic **Post-Run Neon Reviews** when 0 claims pass **Brake 1**, and routes execution across disposable **Conveyor** RPC runs (built role-agnostically first with zero per-model role config) or live multi-agent Droid **Workstreams** (**Deep Hunt** with **Ledger** + **Shared Folders** + `SpawnAgent`) for rich surfaces.
-- **Mechanical Sweeps** (`hb sweep` + `hb authz-matrix` + lean deterministic **captured-flow ID swap** + `hb js unlock-flags`), LLM-driven **Foreign-Key Grafting** (`hb replay --set` over `observations.entities_json`), **Adversarial Slices** (`hb slice`), and `facts` **Target Briefs** feed atomic **Hypotheses** stored in a lean **7-table** `hunt.sqlite` (`WAL`) database (`targets`, **`runs`**, `sessions`, `observations`, `facts`, `hypotheses`, `claims`) alongside `var/logs/events.jsonl`.
-- Both **Conveyor** and **Deep Hunt** share the same `HB_URL` + `HB_CAP_TOKEN` (`runs.cap_token_hash`) **Gateway** (backed by direct `bwrap --unshare-net` on Arch), **Test Session Store**, and **Target Brief**, submitting **Claims** through **Mechanical Gate** (Brake 1) → single-step opposite-frontier-family **Clean-Room Falsifier** (Brake 2) → read-only GFM **Finding Chat** (Brake 3).
-- Trusted host-side agent automation drives Host Chrome via CDP (`@opencode/browse`) solely for optional signup `hb otp read` and human-approved `/stage` (`Stage Draft` + `browse handoff`), completely isolated from untrusted hunting agents; **Final Submission** stays unconditionally human-only, while **Eval #2** tests each candidate model **one at a time solo in Conveyor mode** inside the full Hackbot setup and compares directly against **Eval #1** before assigning any model roles or specialized routing in Phase 4.
+- **Pointer Envelope**: Minimal dispatch payload (`<= 50`-line Target Brief, assigned `hyp_ids`, exact `slice_spec_json`, `hb` CLI examples, and workspace path) keeping prompt bloat near zero and letting agents inspect exact evidence on demand.
+- **Post-Run Neon Review (`POST_RUN_REVIEW`)**: Automatic strategic review invoked cleanly via `agy` (`Neon`) whenever a fresh or high-EV Conveyor run ends with **`0` claims passing Brake 1**, auditing `claims`, `dead_end` hypotheses, `facts`, and `var/patterns/` to return `PROMOTE_WORKSTREAM` (escalate to `deep_swarm`), `DISPATCH_SLICE` (queue **1 sharper newly discovered slice** for 1 targeted Conveyor follow-up pass), or `ARCHIVE`.
+- **Hackbot HQ (`hackbot-hq`)**: Unified Operator cockpit built from two complementary layers (design rule: *take inspiration from clean Mission Control dashboards, do NOT copy blindly*):
+  - *Native Zeron Sidebar Section*: `SidebarSectionChange` registering `"Hackbot HQ"` so per-program finding and campaign threads group cleanly across Desktop `zgx` and the Zeron Mobile App without cluttering normal coding sessions.
+  - *Phase 3 UI-Only User Plugin (`~/.daemon/plugins/hackbot-hq`, `~150–180` lines)*: Lean Zeron plugin (`zeron-plugin.json`, `init.luau`, `zeron.luau`, created/ed25519-signed via Zeron's `create_plugin` MCP tool with `"commands": ["hb"]` and permissions `["pages.add", "navigate", "sessions.read", "commands"]`) rendering live runs, RPS/WAF state, `claims` verdicts, and submission actions. Drops custom `service.luau` account rotation completely because `apps/zgx/plugins-dev/account-rotate/service.luau:1-61` already handles idle `claude-code` rotation and `agy` manages its own Google quota.
+- **Watchdog**: Lightweight host supervision loop inspecting `runs.last_progress_at`, `loop_strike_count`, identical command repeats, and stall timers; injects corrective nudges, triggers stall-rotation across model families, and sends concise Discord alerts on WAF blocks, hung runs, or staged findings.
+- **Canonical 9+3 Data Store**:
+  - *9 SQLite Tables*: `programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` (+ `facts_fts`), `hypotheses`, `claims`.
+  - *3 Flat Sidecars*: `var/logs/events.jsonl` (structured gateway decisions, denials, telemetry), `var/twins/<program>/*.txt`, `var/patterns/*.yaml`.

@@ -1,8 +1,10 @@
 """Daemon Engine WebSocket IPC client (exact daemon-v2 wire contract) + ResourcePool.
 
-Transport: ``ws://<ipc_host>:<port>`` (default 27690, fallback 27654) with
-``Authorization: Bearer <token>`` read from ``~/.daemon/ipc-token``
-(Windows: ``%LOCALAPPDATA%\\Daemon\\ipc-token``; env ``ZERON_IPC_TOKEN`` overrides).
+Transport: ``ws://<ipc_host>:<port>`` (``ZERON_IPC_PORT``, default 27690 = Daemon's
+``daemon_identity::ENGINE_PORT``; then ``config.ipc_fallback_port``) with
+``Authorization: Bearer <token>`` read from ``{ZERON_DATA_DIR}/ipc-token`` (default
+``~/.daemon/ipc-token``; Windows ``%LOCALAPPDATA%\\Daemon\\ipc-token``; env
+``ZERON_IPC_TOKEN`` overrides).
 
 Framing (matches ``daemon-v2/crates/rpc/src/lib.rs`` — ``id`` is a ``u64``)::
 
@@ -18,7 +20,8 @@ Key daemon-v2 RPC methods used by Hackbot:
     * ``WatchChats`` / ``WatchSessions`` -> first-item snapshot + cancel
     * ``Mutate`` (``op: "createChat"``) -> creates chat with ``config.modelOptions``
       (``scriptMode`` + ``droidSession``), followed by ``op: "renameChat"`` for title
-    * ``QueueCommand`` (``command.type: "SendMessage"``) -> durable turn send
+    * ``QueueCommand`` (``command: {"kind": "run", "messageId", "request": RunRequest}``)
+      -> durable turn send (``SessionCommandPayload`` in ``crates/proto/src/rpc.rs``)
     * ``QueueMessage`` (``holdForTurnEnd: true``) -> queued send when chat has ``pendingInput``
 """
 
@@ -34,7 +37,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
-from .config import HackbotConfig, get_config
+from .config import (
+    DEFAULT_DROID_HARNESS as _CFG_DROID_HARNESS,
+    HACKBOT_HQ_SECTION,
+    HACKBOT_SANDBOX_PROFILE,
+    HackbotConfig,
+    get_config,
+    restrict_tool_ids_for,
+)
 
 log = logging.getLogger("hackbot.ipc")
 
@@ -46,15 +56,23 @@ M_WATCH_SESSIONS = "WatchSessions"
 M_MUTATE = "Mutate"
 M_QUEUE_COMMAND = "QueueCommand"
 M_QUEUE_MESSAGE = "QueueMessage"
+M_LAUNCH_DROID_WORKSTREAM = "LaunchDroidWorkstream"
+M_BIND_DROID_SESSION = "BindDroidSession"
 
-CMD_TYPE_SEND = "SendMessage"
+CMD_KIND_RUN = "run"
+DEFAULT_SANDBOX_LEVEL = "workspace-write"
+SANDBOX_LEVELS = ("read-only", "workspace-write", "danger-full-access")
 OP_CREATE_CHAT = "createChat"
 OP_RENAME_CHAT = "renameChat"
+OP_CHANGE_SIDEBAR_PIN = "changeSidebarPin"
 
-DEFAULT_DROID_HARNESS = "acp.daemon-droid"
+DEFAULT_DROID_HARNESS = _CFG_DROID_HARNESS
 FALSIFIER_SKILL = "bb-falsify"
 TOOL_EXECUTION_MODES = ("direct_only", "script_only")
 SCRIPT_MODES = ("on", "off")
+SANDBOX_PROFILE_AIRGAP = HACKBOT_SANDBOX_PROFILE
+HACKBOT_HQ_SECTION_ID = "sec_hackbot_hq"
+HACKBOT_HQ_SECTION_NAME = HACKBOT_HQ_SECTION
 
 
 class IpcError(Exception):
@@ -85,6 +103,12 @@ def build_droid_session(
     droid_shield_enabled: bool | None = None,
     restrict_tool_ids: list[str] | None = None,
     tool_execution_mode: str | None = None,
+    sandbox_profile: str | None = None,
+    allow_subagents_in_scripts: bool | None = None,
+    mcp_servers: list[dict[str, Any]] | None = None,
+    autonomy_level: str | None = None,
+    script_mode: str | bool | None = None,
+    hb_cap_token: str | None = None,
 ) -> dict[str, Any]:
     """Canonical camelCase droidSession object (omits unset keys)."""
     out: dict[str, Any] = {}
@@ -98,6 +122,19 @@ def build_droid_session(
         if tool_execution_mode not in TOOL_EXECUTION_MODES:
             raise ValueError(f"toolExecutionMode must be one of {TOOL_EXECUTION_MODES}")
         out["toolExecutionMode"] = tool_execution_mode
+    if sandbox_profile is not None:
+        out["sandboxProfile"] = str(sandbox_profile)
+    if allow_subagents_in_scripts is not None:
+        out["allowSubagentsInScripts"] = bool(allow_subagents_in_scripts)
+    if mcp_servers is not None:
+        # Droid's session/new takes an array (droid-sdk McpServerConfigSchema.array()).
+        out["mcpServers"] = list(mcp_servers)
+    if autonomy_level is not None:
+        out["autonomyLevel"] = str(autonomy_level)
+    if script_mode is not None:
+        out["scriptMode"] = _normalize_script_mode(script_mode)
+    if hb_cap_token:
+        out["hbCapToken"] = str(hb_cap_token)
     return out
 
 
@@ -109,6 +146,12 @@ def _normalize_droid_session(ds: dict[str, Any] | None) -> dict[str, Any] | None
         "droid_shield_enabled": "droidShieldEnabled",
         "restrict_tool_ids": "restrictToolIds",
         "tool_execution_mode": "toolExecutionMode",
+        "sandbox_profile": "sandboxProfile",
+        "allow_subagents_in_scripts": "allowSubagentsInScripts",
+        "mcp_servers": "mcpServers",
+        "autonomy_level": "autonomyLevel",
+        "script_mode": "scriptMode",
+        "hb_cap_token": "hbCapToken",
     }
     norm = {snake.get(k, k): v for k, v in ds.items()}
     mode = norm.get("toolExecutionMode")
@@ -123,6 +166,12 @@ def build_mcp_droid_session(
     droid_shield_enabled: bool | None = None,
     restrict_tool_ids: list[str] | None = None,
     tool_execution_mode: str | None = None,
+    sandbox_profile: str | None = None,
+    allow_subagents_in_scripts: bool | None = None,
+    mcp_servers: list[dict[str, Any]] | None = None,
+    autonomy_level: str | None = None,
+    script_mode: str | bool | None = None,
+    hb_cap_token: str | None = None,
 ) -> dict[str, Any]:
     """Payload fragment for the Zeron MCP ``create_chat`` tool: ``{"droid_session": {...}}``.
 
@@ -134,8 +183,141 @@ def build_mcp_droid_session(
             droid_shield_enabled=droid_shield_enabled,
             restrict_tool_ids=restrict_tool_ids,
             tool_execution_mode=tool_execution_mode,
+            sandbox_profile=sandbox_profile,
+            allow_subagents_in_scripts=allow_subagents_in_scripts,
+            mcp_servers=mcp_servers,
+            autonomy_level=autonomy_level,
+            script_mode=script_mode,
+            hb_cap_token=hb_cap_token,
         )
     }
+
+
+def build_airgap_droid_session(
+    *,
+    role: str = "conveyor",
+    allowed_skills: list[str] | None = None,
+    allow_subagents: bool = False,
+    allow_subagents_in_scripts: bool = False,
+    script_mode: str | bool = "off",
+    autonomy_level: str = "high",
+    droid_shield_enabled: bool = True,
+    hb_cap_token: str | None = None,
+) -> dict[str, Any]:
+    """Build hardened ``hackbot-airgap`` droidSession forcing default-deny 3-tier tools and zero MCP."""
+    sm = _normalize_script_mode(script_mode) or "off"
+    tools = restrict_tool_ids_for(role, allow_subagents=allow_subagents)
+    return build_droid_session(
+        allowed_skills=allowed_skills,
+        droid_shield_enabled=droid_shield_enabled,
+        restrict_tool_ids=tools,
+        sandbox_profile=SANDBOX_PROFILE_AIRGAP,
+        allow_subagents_in_scripts=bool(allow_subagents_in_scripts and sm == "on"),
+        mcp_servers=[],
+        autonomy_level=autonomy_level,
+        script_mode=sm,
+        hb_cap_token=hb_cap_token,
+    )
+
+
+def build_workstream_launch_options(
+    *,
+    role: str = "conveyor",
+    model_id: str,
+    reasoning_effort: str = "high",
+    script_mode: str | bool = "off",
+    allow_subagents: bool = False,
+    allow_subagents_in_scripts: bool = False,
+    autonomy_level: str = "high",
+    allowed_skills: list[str] | None = None,
+    hb_cap_token: str | None = None,
+) -> dict[str, Any]:
+    """Build explicit per-run parameters matching daemon-v2 ``workstream_launch.rs`` overrides."""
+    sm = _normalize_script_mode(script_mode) or "off"
+    tools = restrict_tool_ids_for(role, allow_subagents=allow_subagents)
+    ds = build_airgap_droid_session(
+        role=role,
+        allowed_skills=allowed_skills,
+        allow_subagents=allow_subagents,
+        allow_subagents_in_scripts=allow_subagents_in_scripts,
+        script_mode=sm,
+        autonomy_level=autonomy_level,
+        hb_cap_token=hb_cap_token,
+    )
+    return {
+        "autonomyLevel": autonomy_level,
+        "sandboxProfile": SANDBOX_PROFILE_AIRGAP,
+        "modelId": model_id,
+        "reasoningEffort": reasoning_effort,
+        "scriptMode": sm,
+        "allowSubagentsInScripts": bool(allow_subagents_in_scripts and sm == "on"),
+        "mcpServers": [],
+        "restrictToolIds": tools,
+        "droidSession": ds,
+    }
+
+
+def build_sidebar_section_create_params(
+    *,
+    section_id: str = HACKBOT_HQ_SECTION_ID,
+    name: str = HACKBOT_HQ_SECTION_NAME,
+) -> dict[str, Any]:
+    """Wire payload matching daemon-v2 ``SidebarPinChange::Section { change: Create { id, name } }``."""
+    return {
+        "op": OP_CHANGE_SIDEBAR_PIN,
+        "change": {
+            "action": "section",
+            "change": {"action": "create", "id": section_id, "name": name},
+        },
+    }
+
+
+def build_sidebar_section_assign_params(
+    session_id: str,
+    *,
+    section_id: str | None = HACKBOT_HQ_SECTION_ID,
+    after: str | None = None,
+    before: str | None = None,
+) -> dict[str, Any]:
+    """Wire payload matching daemon-v2 ``SidebarPinChange::Section { change: Assign { ... } }``."""
+    assign: dict[str, Any] = {
+        "action": "assign",
+        "sessionId": session_id,
+        "sectionId": section_id,
+    }
+    if after is not None:
+        assign["after"] = after
+    if before is not None:
+        assign["before"] = before
+    return {
+        "op": OP_CHANGE_SIDEBAR_PIN,
+        "change": {
+            "action": "section",
+            "change": assign,
+        },
+    }
+
+
+async def ensure_hackbot_hq_section(
+    ipc_client: Any,
+    *,
+    section_id: str = HACKBOT_HQ_SECTION_ID,
+    name: str = HACKBOT_HQ_SECTION_NAME,
+) -> Any:
+    """Create (idempotently) the native ``Hackbot HQ`` sidebar section on daemon-v2."""
+    params = build_sidebar_section_create_params(section_id=section_id, name=name)
+    return await ipc_client.request(M_MUTATE, params)
+
+
+async def assign_session_to_hackbot_hq(
+    ipc_client: Any,
+    session_id: str,
+    *,
+    section_id: str = HACKBOT_HQ_SECTION_ID,
+) -> Any:
+    """Place a Hackbot chat/workstream session under the native ``Hackbot HQ`` sidebar section."""
+    params = build_sidebar_section_assign_params(session_id, section_id=section_id)
+    return await ipc_client.request(M_MUTATE, params)
 
 
 def build_create_chat_params(
@@ -160,19 +342,22 @@ def build_create_chat_params(
 
     ``prompt`` and ``title`` are accepted for API compatibility (used by
     :meth:`DaemonIpcClient.create_chat` to dispatch ``renameChat`` and the
-    initial ``SendMessage`` via ``QueueCommand``), while ``createChat`` itself
-    carries ``config`` (including ``modelOptions.scriptMode`` and
-    ``modelOptions.droidSession``).
+    initial run via ``QueueCommand``), while ``createChat`` itself carries
+    ``config`` (daemon-v2 ``ChatConfig``: ``sandbox`` is a required
+    ``SandboxLevel``; ``modelOptions.scriptMode`` / ``modelOptions.droidSession``).
+    The ``hackbot-airgap`` profile belongs in ``droidSession.sandboxProfile``.
     """
-    del prompt, title  # title uses renameChat; prompt uses QueueCommand(SendMessage)
+    del prompt, title  # title uses renameChat; prompt uses QueueCommand(kind=run)
+    level = sandbox or DEFAULT_SANDBOX_LEVEL
+    if level not in SANDBOX_LEVELS:
+        raise ValueError(f"sandbox must be one of {SANDBOX_LEVELS} (SandboxLevel), got {level!r}")
     config: dict[str, Any] = {
         "harness": harness,
         "model": model,
+        "sandbox": level,
     }
     if reasoning:
         config["reasoning"] = reasoning
-    if sandbox:
-        config["sandbox"] = sandbox
     if access:
         config["access"] = access
 
@@ -205,13 +390,86 @@ def build_create_chat_params(
     return params
 
 
+def build_run_command_params(
+    chat_id: str,
+    prompt: str,
+    *,
+    config: dict[str, Any] | None = None,
+    cwd: str | None = None,
+    message_id: str | None = None,
+) -> dict[str, Any]:
+    """``QueueCommand`` params carrying ``SessionCommandPayload::Run`` (``kind: "run"``).
+
+    The ``RunRequest`` repeats the chat's ``ChatConfig`` (harness, model,
+    modelOptions incl. droidSession, sandbox, access) as zgx's ``run_request``
+    does, so a run that lands before the chat row still uses Hackbot's session.
+    """
+    cfg = config or {}
+    request: dict[str, Any] = {
+        "prompt": prompt,
+        "model": cfg.get("model"),
+        "reasoning": cfg.get("reasoning"),
+        "modelOptions": dict(cfg.get("modelOptions") or {}),
+        "cwd": cwd or "~",
+        "sandbox": cfg.get("sandbox") or DEFAULT_SANDBOX_LEVEL,
+        "autoApprove": False,
+        "resume": None,
+    }
+    if cfg.get("harness"):
+        request["harness"] = cfg["harness"]
+    if cfg.get("access"):
+        request["access"] = cfg["access"]
+    return {
+        "chatId": chat_id,
+        "command": {
+            "kind": CMD_KIND_RUN,
+            "messageId": message_id or str(uuid.uuid4()),
+            "request": request,
+        },
+    }
+
+
+def build_launch_workstream_params(
+    cwd: str,
+    title: str,
+    config: dict[str, Any],
+    launch_options: dict[str, Any],
+    *,
+    symbol: str | None = None,
+) -> dict[str, Any]:
+    """Build exact ``LaunchDroidWorkstream`` RPC params matching ``crates/engine/src/droid_session.rs``."""
+    params: dict[str, Any] = {
+        "cwd": cwd,
+        "title": title,
+        "config": dict(config),
+    }
+    if symbol:
+        params["symbol"] = symbol
+    for key in (
+        "autonomyLevel",
+        "modelId",
+        "reasoningEffort",
+        "scriptMode",
+        "allowSubagentsInScripts",
+        "sandboxProfile",
+        "restrictToolIds",
+        "mcpServers",
+        "droidSession",
+    ):
+        if key in launch_options and launch_options[key] is not None:
+            params[key] = launch_options[key]
+    return params
+
+
 def is_awaiting_input(chat_state: dict[str, Any] | None) -> bool:
     """True when the chat/session has a pending input request (``pendingInput``)."""
     if not chat_state:
         return False
     if isinstance(chat_state, dict):
         session = chat_state.get("session")
-        if isinstance(session, dict) and session.get("pendingInput"):
+        if isinstance(session, dict) and (
+            session.get("pendingInput") or session.get("status") == "awaitingInput"
+        ):
             return True
         chat = chat_state.get("chat", chat_state)
         if isinstance(chat, dict):
@@ -505,9 +763,82 @@ class DaemonIpcClient:
         if prompt:
             cmd_reply = await self.request(
                 M_QUEUE_COMMAND,
-                {"chatId": chat_id, "command": {"type": CMD_TYPE_SEND, "text": prompt}},
+                build_run_command_params(chat_id, prompt, config=params["config"], cwd=cwd),
             )
         return {"chatId": chat_id, "mutate": created, "initialCommand": cmd_reply}
+
+    async def launch_workstream(
+        self,
+        *,
+        project_id: str | None,
+        cwd: str,
+        title: str,
+        harness: str,
+        model: str,
+        reasoning: str | None,
+        prompt: str,
+        launch_options: dict[str, Any],
+        device_id: str | None = None,
+        sandbox: str | None = DEFAULT_SANDBOX_LEVEL,
+        access: str | None = None,
+        symbol: str | None = None,
+    ) -> dict[str, Any]:
+        """Launch a bounded ``mission-v2`` Workstream Lead via ``LaunchDroidWorkstream`` + ``BindDroidSession``."""
+        dev_id = device_id or await self.local_device_id()
+        chat_id = str(uuid.uuid4())
+        ds = launch_options.get("droidSession")
+        sm = launch_options.get("scriptMode")
+        create_params = build_create_chat_params(
+            project_id,
+            cwd,
+            harness,
+            model,
+            reasoning,
+            prompt,
+            ds,
+            kind="subagent",
+            title=title,
+            chat_id=chat_id,
+            device_id=dev_id,
+            script_mode=sm,
+            sandbox=sandbox,
+            access=access,
+        )
+        await self.request(M_MUTATE, create_params)
+        if title and title.strip():
+            await self.request(
+                M_MUTATE,
+                {"op": OP_RENAME_CHAT, "chatId": chat_id, "title": title.strip()},
+            )
+
+        ws_params = build_launch_workstream_params(
+            cwd,
+            title,
+            create_params["config"],
+            launch_options,
+            symbol=symbol,
+        )
+        lead = await self.request(M_LAUNCH_DROID_WORKSTREAM, ws_params)
+        session_id = str(lead.get("sessionId") or "")
+        lead_cwd = str(lead.get("cwd") or cwd)
+        if session_id:
+            await self.request(
+                M_BIND_DROID_SESSION,
+                {"chatId": chat_id, "sessionId": session_id, "cwd": lead_cwd},
+            )
+        cmd_reply: Any = None
+        if prompt:
+            cmd_reply = await self.request(
+                M_QUEUE_COMMAND,
+                build_run_command_params(chat_id, prompt, config=create_params["config"], cwd=lead_cwd),
+            )
+        return {
+            "chatId": chat_id,
+            "sessionId": session_id,
+            "cwd": lead_cwd,
+            "lead": lead,
+            "initialCommand": cmd_reply,
+        }
 
     async def send_message(self, chat_id: str, text: str, hold_for_turn_end: bool = False) -> dict[str, Any]:
         """Send *text*. If the chat is awaiting input (``pendingInput``) or
@@ -522,9 +853,10 @@ class DaemonIpcClient:
                 {"chatId": chat_id, "text": text, "holdForTurnEnd": True},
             )
             return {"method": M_QUEUE_MESSAGE, "result": res}
+        chat = (state or {}).get("chat") or {}
         res = await self.request(
             M_QUEUE_COMMAND,
-            {"chatId": chat_id, "command": {"type": CMD_TYPE_SEND, "text": text}},
+            build_run_command_params(chat_id, text, config=chat.get("config"), cwd=chat.get("cwd")),
         )
         return {"method": M_QUEUE_COMMAND, "result": res}
 
@@ -540,16 +872,21 @@ class DaemonIpcClient:
         project_id: str | None = None,
         harness: str = DEFAULT_DROID_HARNESS,
         restrict_tool_ids: list[str] | None = None,
+        hb_cap_token: str | None = None,
     ) -> dict[str, Any]:
-        """Detached falsifier chat: skills locked to bb-falsify, shield off, direct tools only."""
-        ds = build_droid_session(
+        """Detached falsifier chat: airgapped, skills locked to bb-falsify, shield off, direct tools only."""
+        ds = build_airgap_droid_session(
+            role="falsifier",
             allowed_skills=[FALSIFIER_SKILL],
+            allow_subagents=False,
+            script_mode="off",
             droid_shield_enabled=False,
-            restrict_tool_ids=restrict_tool_ids,
-            tool_execution_mode="direct_only",
+            hb_cap_token=hb_cap_token,
         )
+        if restrict_tool_ids:
+            ds["restrictToolIds"] = list(restrict_tool_ids)
         header = f"[FALSIFY claim={claim_id} target={target_id}]\n"
-        return await self.create_chat(
+        created = await self.create_chat(
             project_id,
             cwd,
             harness,
@@ -560,7 +897,13 @@ class DaemonIpcClient:
             kind="detached",
             title=f"falsify {claim_id}",
             script_mode="off",
+            sandbox=DEFAULT_SANDBOX_LEVEL,
         )
+        chat_id = str(created.get("chatId") or created.get("id") or "")
+        if chat_id:
+            await ensure_hackbot_hq_section(self)
+            await assign_session_to_hackbot_hq(self, chat_id)
+        return created
 
 
 # ---------------------------------------------------------------------------- resource pool
@@ -617,6 +960,7 @@ __all__ = [
     "build_droid_session",
     "build_mcp_droid_session",
     "build_create_chat_params",
+    "build_run_command_params",
     "is_awaiting_input",
     "read_ipc_token",
     "DEFAULT_DROID_HARNESS",

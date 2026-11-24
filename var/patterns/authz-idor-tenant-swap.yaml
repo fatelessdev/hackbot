@@ -1,0 +1,51 @@
+id: "authz-idor-tenant-swap"
+version: "1.0.0"
+title: "Multi-Actor Horizontal & Vertical IDOR / Cross-Tenant Object Access"
+surfaces:
+  - "web"
+cwe:
+  - "CWE-639"
+  - "CWE-863"
+  - "CWE-284"
+min_severity: "medium"
+invariant_axis: "authz_boundary"
+summary: >
+  Verifies horizontal (user_b -> user_a) and vertical (member -> admin) object
+  authorization boundaries across REST, GraphQL, batch, export, and webhook
+  endpoints using actor_objects and canary_token read-back confirmation.
+precondition_signatures:
+  - "Endpoint accepts an object identifier (UUID, integer ID, slug, cursor, GraphQL global node ID) owned by user_a"
+  - "Multi-tenant SaaS application scoping objects under parent_org_id or project_id"
+  - "Secondary routes (v1/legacy, mobile API, CSV/PDF export, GraphQL aliases/mutations, webhook config) exposing the same entity class"
+sink_indicators:
+  - "/api/"
+  - "/graphql"
+  - "sweep_id_swap"
+  - "parent_org_id"
+  - "export"
+  - "download"
+  - "webhook"
+match_regex:
+  - '(?i)(/api/v[0-9]+/|/graphql\b|/export\b|/download\b|/webhooks?\b)'
+  - '(?i)\b(params|query|args|input)\.(id|user_id|org_id|project_id|workspace_id|invoice_id|document_id)\b'
+  - '(?i)\b(findById|findOne|getById|deleteById|updateById)\s*\(\s*(req|params|input|args)\.'
+  - '(?i)\bnode\s*\(\s*id\s*:'
+mandatory_questions:
+  - "When user_b replays user_a's read, update, delete, or export request with user_a's actor_objects value, does the server leak private data or mutate user_a's object?"
+  - "For mutations, does an independent read-back under user_a confirm the canary_token actually changed (ruling out silent no-op 200 OK)?"
+  - "Do sibling endpoints in var/twins/<program>/routes.txt or graphql_ops.txt omit the ownership guard enforced on the primary endpoint?"
+comment_red_flags:
+  - "// UUIDs are unguessable (still broken authz if ID leaks or is enumerable/shared)"
+  - "// UI hides admin button"
+trace_the_consumer_checks:
+  - "Verify the accessed resource is genuinely private to user_a's tenant (not intentionally public profile/catalog data)"
+  - "Verify user_b cannot already legitimately access the object via shared workspace membership"
+  - "Verify all requests stayed within <= 0.8 RPS/host and used scoped test accounts (user_a/user_b/admin) only"
+false_positive_exclusions:
+  - "Intentionally public endpoints or public tenant metadata"
+  - "Blind HTTP 200 OK on mutation with zero verified state change on user_a read-back"
+  - "Testing against any non-test or real-user account"
+verification:
+  repro_template: "Run deterministic hb replay or hb sweep executing user_b's request against user_a's obj_id and printing the leaked private field or user_a read-back diff of canary_token (citing exact observation flow_ids)."
+  neg_control_template: "Run paired hb replay sending an unauthenticated/invalid token (expecting 401/403) OR authorized user_a baseline read-back proving the object is private and controlled."
+  precommitted_bar: "Medium+ cross-tenant private data exposure or unauthorized cross-actor state modification confirmed with canary_token read-back and paired negative control."

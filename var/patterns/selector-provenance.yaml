@@ -1,0 +1,58 @@
+id: "selector-provenance"
+version: "1.0.0"
+title: "Untrusted Selector, Key, ARN, or Target Provenance Substitution (glm-5.3 Q1)"
+surfaces:
+  - "code"
+  - "web"
+  - "web3"
+cwe:
+  - "CWE-639"
+  - "CWE-285"
+  - "CWE-345"
+min_severity: "high"
+invariant_axis: "selector_provenance"
+summary: >
+  Detects write, wrap, encrypt, sign, initialize, or delegate paths where a
+  privileged operation relies on a key ID, KMS ARN, tenant/org selector, signer
+  identity, or target contract address supplied by an untrusted or lower-privilege caller.
+precondition_signatures:
+  - "Enclave, signer, or HSM init/wrap/decrypt handler accepting caller-supplied KMS key ARN, key ID, or policy selector"
+  - "API/RPC mutation trusting a caller-supplied org_id, tenant_id, owner_id, or billing_account_id instead of deriving it from authenticated session context"
+  - "Smart contract router, bridge, or proxy forwarding caller-supplied target address, function selector, or token/pool address into a privileged call or accounting calculation"
+  - "First-time initialize() or setup() endpoint lacking caller authentication or one-time initialization binding"
+sink_indicators:
+  - "KmsKeyArns"
+  - "Initialize"
+  - "wrap_key"
+  - "encrypt"
+  - "sign"
+  - "delegatecall"
+  - "org_id"
+  - "tenant_id"
+  - "verifyingContract"
+match_regex:
+  - '\b(kms_key_arn|KmsKeyArns|key_arn|wrap_key|unwrap_key|generate_data_key)\b'
+  - '(?i)\b(fn|func|function|def)\s+(init|initialize|setup|configure|wrap|encrypt|sign)_[a-z0-9_]*\s*\('
+  - '\.delegatecall\s*\(|\bdelegate_call\s*\('
+  - '(?i)\b(req|request|body|input|params|payload)\.(org_id|tenant_id|account_id|owner_id|key_id|kms_key_id)\b'
+  - '\bverifyingContract\b|\bEIP712Domain\b'
+mandatory_questions:
+  - "Where do selector, key, KMS ARN, tenant, or target address values originate before write/wrap/encrypt/sign/init executes?"
+  - "Can an untrusted host, lower-privilege user, or external caller substitute their own selector or key without failing ownership/attestation verification?"
+  - "Is selector provenance bound cryptographically (attestation policy, pinned config, authenticated session claim) or merely passed as a request parameter?"
+comment_red_flags:
+  - "// host is trusted during init"
+  - "// KMS policy restricts decryption"
+  - "// validated by caller"
+  - "// only called by factory"
+trace_the_consumer_checks:
+  - "Trace the selector parameter backward from the sink across crate/service/contract boundaries to the outermost untrusted input"
+  - "Verify upstream_pins confirm the vulnerable selector path is live in the exact shipped version"
+  - "Confirm IAM policy, middleware, or modifier does not independently pin the selector to a hardcoded allowlist"
+false_positive_exclusions:
+  - "Selector is strictly pinned in immutable startup config or verified against a cryptographic allowlist before use"
+  - "Requires full root/admin compromise already outside the program's threat model"
+verification:
+  repro_template: "Run deterministic offline unit/Foundry test or hb replay passing an attacker-controlled selector/ARN/tenant_id and proving unauthorized key wrapping, cross-tenant mutation, or privileged execution."
+  neg_control_template: "Run paired deterministic test using the pinned/authorized selector (or enforcing provenance check) proving the attacker selector is rejected cleanly."
+  precommitted_bar: "High/Critical key compromise, cross-tenant write/takeover, or arbitrary privileged execution with deterministic repro + paired negative control."

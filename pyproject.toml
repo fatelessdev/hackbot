@@ -1,17 +1,17 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hackbot"
-version = "0.1.0"
-description = "Hackbot Phase 1 core: scoped capability gateway, hunt store, IPC client and evidence packager."
+version = "0.2.0"
+description = "Hackbot v6 Final autonomous vulnerability research & clean-room verification engine"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
-    "curl_cffi>=0.7",
-    "pyyaml>=6.0",
-    "websockets>=12.0",
+  "httpx>=0.27",
+  "pyyaml>=6.0",
+  "websockets>=12.0",
 ]
 
 [project.optional-dependencies]
@@ -21,9 +21,9 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 [project.scripts]
 hb = "hackbot.hb:main"
 
-[tool.setuptools]
-packages = ["hackbot"]
+[tool.setuptools.packages.find]
+include = ["hackbot*"]
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "-q"
