@@ -1,8 +1,8 @@
 ---
 name: "bb-fast-pass"
 description: "T+0 5-10 minute low-hanging bug-bounty sweep; sets fast_pass_done=1 and returns slices queued for Conveyor, never marking dead_end."
-version: "1.0.0"
-compatibility: "hackbot-v6"
+version: "1.1.0"
+compatibility: "hackbot-v6.1"
 enabled: true
 ---
 
@@ -15,10 +15,9 @@ You are executing the **`fast_pass`** lane at `T+0` inside `sandboxProfile: "hac
 1. **NEVER call `hb dead-end` and NEVER close a slice.** Whether you catch a bug or miss, `fast_pass` MUST log every tested probe via `hb attempt <hyp_id> --probe "<what was tested>"` (appending to `attempt_hashes_json`), finish with `hb fast-pass-done <hyp_id>` (setting `fast_pass_done = 1` while keeping `status = 'queued'`), and leave the hypothesis open so **`conveyor` ALWAYS re-inspects the exact same slice deeply afterward**.
 2. **One `hyp_id` can yield multiple distinct bugs.** Deduplication is enforced per finding via `claims.dedup_fingerprint`, not per slice. Catching a shallow bug here never precludes a deeper bug in the same files or endpoints.
 3. **Strict 5–10 minute timebox.** Do not descend into deep cross-crate refactoring or multi-hour reverse engineering—record what you noticed in `facts` (`hb fact add`) and let `conveyor` or `deep_swarm` own deep excavation.
-4. **Gateway-only I/O.** You have no direct internet inside `bwrap`. Use only `hb` CLI commands (`hb slice`, `hb fetch`, `hb replay`, `hb sweep`, `hb browse`, `hb obs`, `hb fact add|list|brief`, `hb obj add|list`, `hb attempt`, `hb fast-pass-done`, `hb claim`) over `HB_SOCKET` (`/run/hackbot/hb.sock`) following any exact examples in your `Pointer Envelope`.
+4. **Gateway-only target I/O, live `WebSearch` & no heavy host queues.** Direct internet is disabled inside `bwrap`. Use `hb` CLI commands (`hb slice`, `hb fetch`, `hb replay`, `hb sweep`, `hb browse`, `hb obs`, `hb fact add|list|brief`, `hb obj add|list`, `hb attempt`, `hb fast-pass-done`, `hb claim`) over `HB_SOCKET` (`/run/hackbot/hb.sock`) following any exact examples in your `Pointer Envelope`. `WebSearch` runs live on the host for quick public CVE/spec lookups only (**NEVER** put private target source, secrets, PII, or unpublished findings in search queries; `FetchUrl` is disabled). **Do NOT invoke slow `hb static` or `hb recon` inside the 5–10 minute `fast_pass` sprint** so you never hog the host `heavy_compute` or `recon_slot` semaphores.
 5. **Use Script Mode efficiently when `script_mode == "on"`.** Batch deterministic scans, AST/grep checks, or observation diffs inside one clean Python script rather than burning dozens of single-command turns.
-
-- **Report-Only (NEVER Patch Production Code):** Never fix or remediate discovered bugs in target production source files; write only isolated temporary repro/negative-control harnesses inside your workspace and report verified bugs via `hb claim submit`.
+6. **Report-Only (NEVER Patch Production Code):** Never fix or remediate discovered bugs in target production source files; write only isolated temporary repro/negative-control harnesses inside your workspace and report verified bugs via `hb claim submit`.
 
 ## 2. Start-of-Run Intake (First 60 Seconds)
 
@@ -46,9 +45,10 @@ Prioritize concrete **Medium+** security breaks that can be proven quickly:
 1. **Prove it with BOTH `repro_cmd` and `neg_control_cmd` (zero exemptions on `code`, `web`, and `web3`):**
    - `repro_cmd`: deterministic command proving unauthorized access, integrity break, or fund/data impact meeting `precommitted_bar`.
    - `neg_control_cmd`: paired negative control proving the authorized baseline or rejected invalid case behaves safely.
-2. **Submit immediately (`hb claim submit --hyp <hyp_id> --bundle <dir>`):** Submitting enters Brakes 1–3 asynchronously without halting hunting. Include exact `root_cause_hash`, `dedup_fingerprint`, `cvss_vector`, `cwe`, `precommitted_bar`, `repro_cmd`, `neg_control_cmd`, and sealed evidence files.
+2. **Submit immediately:** Submitting enters Brakes 1–3 asynchronously without halting hunting. Seal exact `root_cause_hash`, `dedup_fingerprint`, `cvss_vector`, `cwe`, `precommitted_bar`, `repro_cmd`, `neg_control_cmd`, and evidence files in `./bundle/`, then run:
+   `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"]`
 3. **Record durable facts (`hb fact add`):** Log the exact root cause, affected entrypoint, and `dedup_fingerprint` so `conveyor` skips only this exact finding.
-4. **Run exactly `1` bounded `<= 3`-minute Twin sibling check:** Search `var/twins/<program>/{routes,graphql_ops,flags,sinks}.txt` for direct copy-paste sibling endpoints/functions sharing the exact same missing check. Submit any proven sibling with its own unique `dedup_fingerprint`, then **stop**—do not chase unrelated branches.
+4. **Run exactly `1` bounded `<= 3`-minute Twin sibling check:** Search `var/twins/<program>/{hosts,routes,graphql_ops,flags,sinks}.txt` for direct copy-paste sibling endpoints/functions sharing the exact same missing check. Submit any proven sibling with its own unique `dedup_fingerprint`, then **stop**—do not chase unrelated branches.
 5. **Return the slice cleanly:** Run `hb attempt <hyp_id> --probe "<what was tested>"` for each probe and `hb fast-pass-done <hyp_id>` (`fast_pass_done = 1`, `status = 'queued'`) for `conveyor`.
 
 ### If You Find Nothing Within Timebox (Miss)

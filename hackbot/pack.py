@@ -6,10 +6,14 @@ import json
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
 from hackbot.util import sha256_dir
+
+MAX_BUNDLE_FILES = 100
+MAX_BUNDLE_BYTES = 32 * 1024 * 1024  # 32 MiB
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(authorization\s*[:=]\s*)(bearer\s+)?[A-Za-z0-9\-._~+/]+=*"), r"\1\2[REDACTED]"),
@@ -86,19 +90,46 @@ def seal_bundle(
     *,
     metadata: dict[str, Any] | None = None,
     extra_secrets: list[str] | None = None,
+    max_files: int = MAX_BUNDLE_FILES,
+    max_bytes: int = MAX_BUNDLE_BYTES,
 ) -> tuple[Path, str]:
     """Copy *source_dir* into *dest_dir*, redact secrets from text/JSON files, and compute bundle_sha256."""
+    if source_dir.is_symlink():
+        raise ValueError("symlinks are forbidden in evidence bundles")
+    if not source_dir.exists() or not source_dir.is_dir():
+        raise ValueError(f"bundle source directory missing: {source_dir}")
+
+    collected: list[tuple[Path, Path]] = []
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(source_dir, followlinks=False):
+        dir_root = Path(dirpath)
+        for d in dirnames:
+            if (dir_root / d).is_symlink():
+                raise ValueError("symlinks are forbidden in evidence bundles")
+        for fn in filenames:
+            p = dir_root / fn
+            if p.is_symlink():
+                raise ValueError("symlinks are forbidden in evidence bundles")
+            rel = p.relative_to(source_dir)
+            if rel.name == "manifest.json":
+                continue
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            total_bytes += st.st_size
+            collected.append((p, rel))
+            if len(collected) > max_files:
+                raise ValueError(f"evidence bundle exceeds {max_files} files")
+            if total_bytes > max_bytes:
+                raise ValueError(f"evidence bundle exceeds {max_bytes} bytes")
+    collected.sort(key=lambda item: item[1].as_posix())
+
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     text_exts = {".txt", ".md", ".json", ".yaml", ".yml", ".py", ".rs", ".go", ".sol", ".ts", ".js", ".log", ".sh"}
-    for p in sorted(source_dir.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(source_dir)
-        if rel.name == "manifest.json":
-            continue
+    for p, rel in collected:
         target = dest_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         if p.suffix.lower() in text_exts:

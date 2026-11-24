@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from hackbot.config import HackbotConfig, get_config
+from hackbot.config import SEMGREP_RULESETS, HackbotConfig, get_config
 from hackbot.util import safe_json_dumps
 
 
@@ -46,6 +46,14 @@ class HbClient:
         self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
 
+    def _timeout_for(self, op: str) -> float:
+        """Static/recon jobs may queue behind another job and then run up to their own limit."""
+        if op == "static":
+            return max(self.timeout_s, self.config.static_queue_timeout_seconds + self.config.static_timeout_seconds + 60.0)
+        if op == "recon":
+            return max(self.timeout_s, 2 * self.config.recon_timeout_seconds + 60.0)
+        return self.timeout_s
+
     def call(self, op: str, **params: Any) -> dict[str, Any]:
         req: dict[str, Any] = {"op": op}
         if self.cap_token:
@@ -62,7 +70,7 @@ class HbClient:
         raw_line = (json.dumps(req, ensure_ascii=True) + "\n").encode("utf-8")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(self.timeout_s)
+                sock.settimeout(self._timeout_for(op))
                 sock.connect(str(self.socket_path))
                 sock.sendall(raw_line)
                 buf = bytearray()
@@ -252,6 +260,26 @@ def dead_end(hyp_id: str, *, reason: str = "exhausted") -> dict[str, Any]:
     return _default_client().call("dead_end", hyp_id=hyp_id, reason=reason)
 
 
+def static_semgrep(subpath: str, *, ruleset: str = "default") -> dict[str, Any]:
+    return _default_client().call("static", tool="semgrep", subpath=subpath, ruleset=ruleset)
+
+
+def static_slither(subpath: str) -> dict[str, Any]:
+    return _default_client().call("static", tool="slither", subpath=subpath)
+
+
+def recon_subdomains(domain: str) -> dict[str, Any]:
+    return _default_client().call("recon", action="subdomains", domain=domain)
+
+
+def recon_probe(targets: list[str]) -> dict[str, Any]:
+    return _default_client().call("recon", action="probe", targets=list(targets))
+
+
+def recon_crawl(url: str, *, depth: int = 2) -> dict[str, Any]:
+    return _default_client().call("recon", action="crawl", url=url, depth=depth)
+
+
 # ---------------------------------------------------------------------------- host helpers
 def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
     """Return status over Unix socket when running, else directly from host HuntStore."""
@@ -408,6 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     ft.add_argument("--actor", default="user_a")
     ft.add_argument("-H", "--header", action="append", default=[])
     ft.add_argument("--body", default=None)
+    ft.add_argument("--no-follow", action="store_true", help="Return 3xx responses instead of following in-scope redirects")
 
     # replay
     rp = sub.add_parser("replay", help="Replay observation or run mutation batch")
@@ -507,6 +536,26 @@ def build_parser() -> argparse.ArgumentParser:
     de.add_argument("hyp_id")
     de.add_argument("--reason", default="exhausted")
 
+    # static (host-run, sandboxed, serialized)
+    sa = sub.add_parser("static", help="Run a host-sandboxed static analyzer over a workspace subpath")
+    sa_sub = sa.add_subparsers(dest="sub", required=True)
+    sa_sg = sa_sub.add_parser("semgrep", help="semgrep with an offline, allowlisted rule pack")
+    sa_sg.add_argument("subpath", help="Path relative to the run workspace")
+    sa_sg.add_argument("--ruleset", default="default", choices=sorted(SEMGREP_RULESETS))
+    sa_sl = sa_sub.add_parser("slither", help="slither (foundry framework, FFI disabled, offline)")
+    sa_sl.add_argument("subpath", help="Foundry project path relative to the run workspace")
+
+    # recon (host-run, scope-checked, rate-capped)
+    rc = sub.add_parser("recon", help="Scope-checked, rate-capped recon through the gateway")
+    rc_sub = rc.add_subparsers(dest="sub", required=True)
+    rc_sd = rc_sub.add_parser("subdomains", help="Passive subdomain discovery (subfinder)")
+    rc_sd.add_argument("domain")
+    rc_pr = rc_sub.add_parser("probe", help="HTTP liveness probe (pd-httpx)")
+    rc_pr.add_argument("targets", nargs="+", help="Hosts or http(s) URLs")
+    rc_cr = rc_sub.add_parser("crawl", help="Standard-mode crawl of one URL (katana)")
+    rc_cr.add_argument("url")
+    rc_cr.add_argument("--depth", type=int, default=2, choices=range(1, 4), metavar="{1,2,3}")
+
     return p
 
 
@@ -539,6 +588,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             actor=args.actor,
             headers=_parse_headers(args.header) or None,
             body=args.body,
+            follow_redirects=False if args.no_follow else None,
         )
     if cmd == "replay":
         muts = json.loads(args.mutations_json) if args.mutations_json else None
@@ -628,6 +678,18 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             return _host_claim_decision(args.claim_id, args.sub.replace("-", "_"), args.reason, config)
     if cmd == "dead-end":
         return cl.call("dead_end", hyp_id=args.hyp_id, reason=args.reason)
+    if cmd == "static":
+        if args.sub == "semgrep":
+            return cl.call("static", tool="semgrep", subpath=args.subpath, ruleset=args.ruleset)
+        return cl.call("static", tool="slither", subpath=args.subpath)
+    if cmd == "recon":
+        if args.sub == "subdomains":
+            return cl.call("recon", action="subdomains", domain=args.domain)
+        if args.sub == "probe":
+            if len(args.targets) > config.recon_max_probe_targets:
+                raise HbError(f"at most {config.recon_max_probe_targets} probe targets per call")
+            return cl.call("recon", action="probe", targets=list(args.targets))
+        return cl.call("recon", action="crawl", url=args.url, depth=args.depth)
     raise HbError(f"unsupported command {cmd!r}")
 
 

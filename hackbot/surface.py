@@ -25,7 +25,7 @@ def neutral_cache_env(cap_token: str, cfg: HackbotConfig | None = None) -> dict[
     """Strict minimal environment allowlist passed inside hardened bwrap."""
     c = cfg or get_config()
     return {
-        "PATH": "/opt/hb-cache/cargo/bin:/opt/hb-cache/foundry/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": "/opt/hb-cache/cargo/bin:/opt/hb-cache/foundry/bin:/opt/hb-cache/gobin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/tmp",
         "HB_SOCKET": str(c.gateway_socket_path),
         "HB_CAP_TOKEN": cap_token,

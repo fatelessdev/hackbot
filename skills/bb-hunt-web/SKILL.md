@@ -1,8 +1,8 @@
 ---
 name: "bb-hunt-web"
-description: "Live multi-account Web SaaS and API bug hunting via hb browse, hb sweep/sweep_id_swap, hb replay --set, actor_objects, and raw-ISP seatbelts."
-version: "1.0.0"
-compatibility: "hackbot-v6"
+description: "Live multi-account Web SaaS and API bug hunting via hb browse, hb fetch (curl_cffi), hb recon, WebSearch, hb sweep/sweep_id_swap, hb replay --set, actor_objects, and raw-ISP seatbelts."
+version: "1.1.0"
+compatibility: "hackbot-v6.1"
 enabled: true
 ---
 
@@ -10,17 +10,22 @@ enabled: true
 
 You are hunting real authorization, multi-tenant, business-logic, and API bugs on live scoped web targets (`surface_type = "web"`) inside `sandboxProfile: "hackbot-airgap"`.
 
-## 1. Gateway-Only Networking, Hybrid Browser A & Raw-ISP Seatbelts
+## 1. Gateway-Only Networking, `curl_cffi`, `hb recon`, `WebSearch` & Raw-ISP Seatbelts
 
 - **No direct internet & no raw CDP:** Inside `bwrap`, direct sockets fail and host CDP port `9222` is unreachable. Never attempt raw `curl`/`requests` to targets or `127.0.0.1:9222`.
+- **`WebSearch` (live, host-side) vs. `FetchUrl` (disabled):** Use `WebSearch` for public framework, CVE, OAuth/OIDC, or API specification lookups only. **NEVER** paste private target auth tokens, session cookies, PII, or unpublished vulnerabilities into search queries. `FetchUrl` is intentionally disabled — ALL target HTTP MUST flow through `hb`.
 - **All web interaction flows through `hb` over `/run/hackbot/hb.sock`:**
   - `hb browse <actor> goto|click|fill|dom|har ...` — host `browse.py` drives `@opencode/browse` while holding exclusive `Fetch.enable` and `Network.getResponseBody`, automatically recording decrypted HTTPS traffic into `observations`.
-  - `hb fetch <url> --actor <actor>` — send a scoped, rate-limited HTTP/GraphQL request for newly discovered routes (e.g. from `var/twins/<program>/routes.txt` or `graphql_ops.txt`) that do not yet have a captured `flow_id` for `hb replay`.
-  - `hb obs list` / `hb obs get <flow_id> --body` — inspect captured HTTP, REST, and GraphQL flows.
+  - `hb fetch <url> --actor <actor> [--no-follow]` — scoped HTTP/GraphQL request over `curl_cffi` (Chrome TLS/HTTP2 fingerprint) with per-hop scope, DNS/SSRF, credential-strip-on-host-change, and rate-limit checks. If a redirect hop is rate-limited, Gateway returns the `3xx` with `redirect_deferred` so you can follow it after the delay instead of failing.
+  - `hb recon` (host-mediated ProjectDiscovery tools, strictly scope-checked, private-IP/CIDR denied, rate-capped at `-rlm 48` at 0.8 RPS, serialized 1-at-a-time via `recon_slot` with host leasing that pauses concurrent `hb fetch` on leased hosts, and instant WAF cooldown abort on 429/challenge):
+    - `hb recon subdomains <domain>` — passive-only `subfinder` (no active brute-force), merging in-scope hosts into `var/twins/<program>/hosts.txt`.
+    - `hb recon probe <targets...>` (max 25 targets per call) — `pd-httpx` (`-follow-host-redirects`), recording `observations` and live hosts into `var/twins/<program>/hosts.txt`.
+    - `hb recon crawl <url> [--depth 1..3]` — standard non-headless `katana` (`-fs fqdn`, `-dr`), recording `observations` and discovered paths into `var/twins/<program>/routes.txt`.
+  - `hb obs list` / `hb obs get <flow_id>` — inspect captured HTTP, REST, and GraphQL flows.
   - `hb sweep ...` (including `sweep_id_swap`) — deterministic multi-actor access testing using `actor_objects`.
   - `hb replay --set ...` — controlled batch parameter/header/body replays through Gateway policy checks.
   - `hb fact add|list|brief`, `hb obj add|list`, `hb attempt <hyp_id> --probe "<what was tested>"`, `hb claim submit`, `hb dead-end`.
-- **Raw-ISP Seatbelts (`<= 0.8 RPS/host`, `<= 2.5 RPS` global):** Never write brute-force loops, high-rate fuzzers, or directory wordlists. Every request must have a clear hypothesis. If Gateway returns a **15-minute WAF freeze** (`429`/challenge block), stop sending requests to that host immediately, log a `waf` fact (`hb fact add`), and analyze captured `observations`/JS/DOM offline.
+- **Raw-ISP Seatbelts (`<= 0.8 RPS/host`, `<= 2.5 RPS` global):** Never write brute-force loops, high-rate fuzzers, or directory wordlists. Run bounded `hb recon` only when the surface map is sparse or new hosts/routes are needed (never spam recon loops). Every request must have a clear hypothesis. If Gateway returns a **15-minute WAF freeze** (`429`/challenge block), stop sending requests to that host immediately, log a `waf` fact (`hb fact add`), and analyze captured `observations`/JS/DOM offline.
 - **Hard Exclusions:** Never target third-party CDNs, cloud metadata/control planes, third-party SSO providers, or real victims' accounts/data.
 
 ## 2. Multi-Actor Accounts, Real Platform Aliases & `actor_objects`
@@ -31,7 +36,7 @@ You are hunting real authorization, multi-tenant, business-logic, and API bugs o
 
 ## 3. Systematic High-EV Web Bug-Hunting Playbook
 
-Read `target_brief_lines`, existing `facts`, `observations`, `attempt_hashes_json`, and `var/twins/<program>/{routes,graphql_ops,flags,sinks}.txt` before sending requests. If `fast_pass_done == 1`, skip only already-claimed `dedup_fingerprint`s and exact tested probe hashes, and look deeper.
+Read `target_brief_lines`, existing `facts`, `observations`, `attempt_hashes_json`, and `var/twins/<program>/{hosts,routes,graphql_ops,flags,sinks}.txt` before sending requests. If the surface map is sparse, run a targeted `hb recon subdomains` / `hb recon probe` / `hb recon crawl --depth 2` pass once to populate `hosts.txt` and `routes.txt`. If `fast_pass_done == 1`, skip only already-claimed `dedup_fingerprint`s and exact tested probe hashes, and look deeper.
 
 ### A. Horizontal & Vertical Authorization (`sweep_id_swap`)
 - Run `hb sweep` (`sweep_id_swap`) replaying `user_a`'s state-reading and state-mutating endpoints under `user_b` (different org/tenant) and lower-privilege roles.
@@ -50,11 +55,18 @@ Read `target_brief_lines`, existing `facts`, `observations`, `attempt_hashes_jso
 - Pursue **Medium+** impact meeting `precommitted_bar`: cross-tenant IDOR/BOLA, broken function-level authorization (BFLA), privilege escalation, account takeover (OAuth/SSO/reset/token flaws), SSRF reaching internal services, stored XSS in privileged contexts, SQLi/SSTI/command injection, or financial/billing integrity bypasses.
 - Reject self-XSS, clickjacking, missing CSP/HSTS headers, logout CSRF, email enumeration without takeover, and scanner-style noise.
 
-## 4. Zero-Exemption Repro + Negative Control & Submission
+## 4. Zero-Exemption Repro + Negative Control & Submission (Standalone vs. Workstream Child)
 
 Every claim MUST pass Brake 1 (`gate.py`) deterministically:
 
-1. **`repro_cmd`**: deterministic `hb replay` or `hb browse` script/command reproducing the unauthorized cross-actor read/write/escalation and printing verifiable proof (diff of `canary_token` or unauthorized data, referencing captured `flow_id`s).
+1. **`repro_cmd`**: deterministic `hb replay`, `hb fetch`, or `hb browse` script/command reproducing the unauthorized cross-actor read/write/escalation and printing verifiable proof (diff of `canary_token` or unauthorized data, referencing captured `flow_id`s).
 2. **`neg_control_cmd`**: paired deterministic command proving the same endpoint rejects an unauthenticated/invalid request OR behaves properly on `user_a`'s own authorized baseline—confirming the target isn't intentionally public data.
-3. **Bundle & Submit:** Include `flow_id` references (redacted by `pack.py` on host), exact HTTP/GraphQL diffs, `root_cause_hash`, unique `dedup_fingerprint`, honest CVSS/CWE, `repro_cmd`, and `neg_control_cmd`. Submit via `hb claim submit --hyp <hyp_id> --bundle <bundle_dir>` and log facts via `hb fact add`.
-4. **Clean `hb dead-end`:** If all boundaries and multi-actor paths on the slice are cleanly enforced, record verified middleware/auth facts (`hb fact add`), log tested probes via `hb attempt <hyp_id> --probe "<what was tested>"`, and close via `hb dead-end <hyp_id> ...`.
+3. **Standalone `conveyor` runs:**
+   - **Bundle & Submit:** Prepare `./bundle/` with `flow_id` references (redacted by `pack.py` on host), exact HTTP/GraphQL diffs, `root_cause_hash`, unique `dedup_fingerprint`, honest CVSS/CWE, `repro_cmd`, and `neg_control_cmd`. Submit via:
+     `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"]`
+     and log durable facts via `hb fact add`.
+   - **Clean `hb dead-end`:** If all boundaries and multi-actor paths on the slice are cleanly enforced, record verified middleware/auth facts (`hb fact add`), log tested probes via `hb attempt <hyp_id> --probe "<what was tested>"`, and close via `hb dead-end <hyp_id> --reason "<reason>"`.
+4. **Workstream Child Agents (`bb-deep-swarm` workers):**
+   - Under `isolation: "shared"`: write your PoC/bundle under a per-worker relative subdir (`./bundles/<worker_slug>/`) inside `work_dir/<run_id>` and report `flow_id`s, paths, and tested dead ends via `SendMessage`.
+   - Under `isolation: "clean-clone"` or `"worktree"`: because `hackbot-airgap` jails the Lead strictly to `work_dir/<run_id>`, **inline the complete self-contained PoC + negative-control file contents (or minimal diff), `flow_id`s, and exact `repro_cmd` / `neg_control_cmd` inside your `SendMessage` report** so the Lead can materialize, verify, and seal `./bundle/` inside `work_dir/<run_id>`.
+   - In both modes, **ONLY the Workstream Lead calls `hb claim submit` and `hb dead-end`** after independent verification.

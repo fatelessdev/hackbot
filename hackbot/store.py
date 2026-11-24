@@ -26,6 +26,8 @@ from hackbot.models import (
 )
 from hackbot.util import safe_json_dumps, safe_json_loads, utc_now_iso
 
+TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
+
 SCHEMA_SQL = """
 -- 1. Authorized programs imported by IntakeAdapter
 CREATE TABLE IF NOT EXISTS programs (
@@ -815,7 +817,7 @@ class HuntStore:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 
     def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
-        if kind not in ("routes", "graphql_ops", "flags", "sinks"):
+        if kind not in TWIN_KINDS:
             raise ValueError(f"invalid twin kind: {kind!r}")
         pdir = self.config.twins_dir / program_handle
         pdir.mkdir(parents=True, exist_ok=True)
@@ -829,6 +831,10 @@ class HuntStore:
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+        """Union *lines* into an existing twin sidecar instead of replacing it."""
+        return self.write_twin_sidecar(program_handle, kind, self.read_twin_sidecar(program_handle, kind) + list(lines))
 
     def load_patterns(self) -> list[PatternRule]:
         pdir = self.config.patterns_dir

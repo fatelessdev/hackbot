@@ -6,7 +6,12 @@ PLUGIN_DST="${ZERON_DATA_DIR:-$HOME/.daemon}/plugins/hackbot-hq"
 
 echo "[hackbot-arch] Installing required Arch packages..."
 sudo pacman -S --needed --noconfirm \
-  python python-pip sqlite lsof bubblewrap zram-generator chromium git ripgrep
+  python python-pip sqlite lsof bubblewrap zram-generator chromium git ripgrep \
+  go curl unzip base-devel util-linux
+# rustup conflicts with the distro `rust` package; keep an existing rust install as-is.
+if ! pacman -Qq rust >/dev/null 2>&1; then
+  sudo pacman -S --needed --noconfirm rustup
+fi
 
 echo "[hackbot-arch] Configuring zram (8 GB target on 16 GB host)..."
 sudo install -Dm644 "${REPO_ROOT}/deploy/arch/zram-generator.conf" /etc/systemd/zram-generator.conf
@@ -33,6 +38,94 @@ echo "[hackbot-arch] Creating Python virtualenv and installing hackbot[browser].
 python -m venv "${REPO_ROOT}/.venv"
 "${REPO_ROOT}/.venv/bin/pip" install --upgrade pip
 "${REPO_ROOT}/.venv/bin/pip" install -e "${REPO_ROOT}[browser]"
+
+# ---------------------------------------------------------------------------
+# Host toolchain for gateway-mediated `hb static` / `hb recon`.
+# Binaries live in /opt/hb-tools (read-only bound into bwrap); caches are
+# exposed under neutral /opt/hb-cache/* paths so sandboxes never see $HOME.
+# ---------------------------------------------------------------------------
+HB_TOOLS=/opt/hb-tools
+HB_CACHE=/opt/hb-cache
+HB_SOLC_VERSIONS="${HB_SOLC_VERSIONS:-0.8.28 0.8.26 0.8.24 0.8.20 0.8.19 0.7.6 0.6.12}"
+HB_PD_VERSION="${HB_PD_VERSION:-latest}"
+
+echo "[hackbot-arch] Creating ${HB_TOOLS} and ${HB_CACHE}..."
+sudo install -d -m 0755 -o "${USER}" -g "$(id -gn)" "${HB_TOOLS}" "${HB_TOOLS}/bin" "${HB_CACHE}"
+
+echo "[hackbot-arch] Installing Rust stable via rustup..."
+if command -v rustup >/dev/null 2>&1; then
+  rustup toolchain list | grep -q '^stable' || rustup toolchain install stable --profile minimal
+  rustup default stable >/dev/null
+fi
+
+echo "[hackbot-arch] Installing Foundry (forge/cast/anvil)..."
+if [ ! -x "$HOME/.foundry/bin/foundryup" ]; then
+  foundry_installer="$(mktemp)"
+  curl -fsSL https://foundry.paradigm.xyz -o "${foundry_installer}"
+  FOUNDRY_DIR="$HOME/.foundry" bash "${foundry_installer}"
+  rm -f "${foundry_installer}"
+fi
+if [ ! -x "$HOME/.foundry/bin/forge" ]; then
+  FOUNDRY_DIR="$HOME/.foundry" "$HOME/.foundry/bin/foundryup"
+fi
+
+echo "[hackbot-arch] Installing semgrep, slither-analyzer, solc-select into ${HB_TOOLS}/venv..."
+[ -x "${HB_TOOLS}/venv/bin/python" ] || python -m venv "${HB_TOOLS}/venv"
+"${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade pip
+"${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade semgrep slither-analyzer solc-select
+for tool in semgrep slither solc-select solc crytic-compile; do
+  if [ -x "${HB_TOOLS}/venv/bin/${tool}" ]; then
+    ln -sfn "${HB_TOOLS}/venv/bin/${tool}" "${HB_TOOLS}/bin/${tool}"
+  fi
+done
+
+echo "[hackbot-arch] Staging offline semgrep rules at ${HB_CACHE}/semgrep-rules..."
+if [ -d "${HB_CACHE}/semgrep-rules/.git" ]; then
+  git -C "${HB_CACHE}/semgrep-rules" pull --ff-only --quiet || echo "[hackbot-arch] semgrep-rules update skipped"
+else
+  git clone --depth 1 --quiet https://github.com/semgrep/semgrep-rules "${HB_CACHE}/semgrep-rules"
+fi
+
+echo "[hackbot-arch] Pre-fetching solc builds for offline forge (${HB_SOLC_VERSIONS})..."
+solc_tmp="$(mktemp -d)"
+mkdir -p "${solc_tmp}/src"
+printf '[profile.default]\nsrc = "src"\noffline = false\n' > "${solc_tmp}/foundry.toml"
+for ver in ${HB_SOLC_VERSIONS}; do
+  if [ -x "$HOME/.svm/${ver}/solc-${ver}" ]; then continue; fi
+  printf '// SPDX-License-Identifier: UNLICENSED\npragma solidity %s;\ncontract HbProbe {}\n' "${ver}" > "${solc_tmp}/src/HbProbe.sol"
+  (cd "${solc_tmp}" && "$HOME/.foundry/bin/forge" build --use "${ver}" --force >/dev/null 2>&1) \
+    || echo "[hackbot-arch] solc ${ver} pre-fetch failed (continuing)"
+done
+rm -rf "${solc_tmp}"
+
+echo "[hackbot-arch] Installing ProjectDiscovery subfinder, httpx (as pd-httpx), katana..."
+install -d "$HOME/go/pkg/mod" "$HOME/go/bin"
+if [ ! -x "${HB_TOOLS}/bin/subfinder" ] || [ "${HB_PD_UPGRADE:-0}" = 1 ]; then
+  GOBIN="${HB_TOOLS}/bin" go install "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@${HB_PD_VERSION}"
+fi
+if [ ! -x "${HB_TOOLS}/bin/pd-httpx" ] || [ "${HB_PD_UPGRADE:-0}" = 1 ]; then
+  # Renamed so it never shadows the Python httpx CLI.
+  GOBIN="${HB_TOOLS}/bin" go install "github.com/projectdiscovery/httpx/cmd/httpx@${HB_PD_VERSION}"
+  mv -f "${HB_TOOLS}/bin/httpx" "${HB_TOOLS}/bin/pd-httpx"
+fi
+if [ ! -x "${HB_TOOLS}/bin/katana" ] || [ "${HB_PD_UPGRADE:-0}" = 1 ]; then
+  CGO_ENABLED=1 GOBIN="${HB_TOOLS}/bin" go install "github.com/projectdiscovery/katana/cmd/katana@${HB_PD_VERSION}"
+fi
+
+echo "[hackbot-arch] Linking neutral cache mounts under ${HB_CACHE}..."
+install -d "$HOME/.svm"
+for pair in \
+  "rustup:$HOME/.rustup" \
+  "cargo:$HOME/.cargo" \
+  "gomod:$HOME/go/pkg/mod" \
+  "gobin:$HOME/go/bin" \
+  "foundry:$HOME/.foundry" \
+  "solc:$HOME/.svm"; do
+  name="${pair%%:*}"
+  src="${pair#*:}"
+  [ -e "${src}" ] || install -d "${src}"
+  ln -sfn "${src}" "${HB_CACHE}/${name}"
+done
 
 echo "[hackbot-arch] Exporting DROID_EXECUTABLE for daemon-v2..."
 export DROID_EXECUTABLE="${DROID_EXECUTABLE:-$HOME/.local/bin/droid}"
@@ -64,4 +157,6 @@ echo "[hackbot-arch] Linking Hackbot skills into ~/.factory/skills..."
 install -d -m 0700 "$HOME/.factory/skills"
 ln -sfn "${REPO_ROOT}/skills"/bb-* "$HOME/.factory/skills/"
 
+echo "[hackbot-arch] Host tools: $(ls "${HB_TOOLS}/bin" | tr '\n' ' ')"
+echo "[hackbot-arch] Optional: put subfinder API keys in $HOME/.config/hackbot/subfinder-provider-config.yaml (bound read-only into recon sandboxes)."
 echo "[hackbot-arch] Done. Verify socket with: ls -l /run/hackbot/hb.sock && ${REPO_ROOT}/.venv/bin/hb status --json"

@@ -134,8 +134,8 @@ def test_gateway_auth_fast_pass_claims_rate_limit_and_waf(store: HuntStore, tmp_
     assert hyp is not None and hyp["fast_pass_done"] == 1 and hyp["status"] == "queued"
 
     # Two distinct claims on same hyp_id succeed; duplicate dedup_fingerprint fails
-    b1 = tmp_path / "b1"
-    b1.mkdir()
+    b1 = tmp_cfg.work_dir / "run_fp1" / "bundle"
+    b1.mkdir(parents=True)
     (b1 / "repro.txt").write_text("ok", encoding="utf-8")
     r_c1 = gw.handle_rpc(
         {
@@ -143,7 +143,7 @@ def test_gateway_auth_fast_pass_claims_rate_limit_and_waf(store: HuntStore, tmp_
             "op": "claim",
             "action": "submit",
             "hyp_id": "hyp_gw_1",
-            "raw_bundle_dir": str(b1),
+            "raw_bundle_dir": "./bundle",
             "severity_est": "medium",
             "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
             "cwe": "CWE-639",
@@ -156,13 +156,16 @@ def test_gateway_auth_fast_pass_claims_rate_limit_and_waf(store: HuntStore, tmp_
     assert store.get_hypothesis("hyp_gw_1")["status"] == "queued"  # fast_pass still leaves queued
 
     conv_tok = _seed_run(store, run_id="run_conv1", task_kind="conveyor")
+    b2 = tmp_cfg.work_dir / "run_conv1" / "bundle"
+    b2.mkdir(parents=True)
+    (b2 / "repro.txt").write_text("ok2", encoding="utf-8")
     r_c2 = gw.handle_rpc(
         {
             "token": conv_tok,
             "op": "claim",
             "action": "submit",
             "hyp_id": "hyp_gw_1",
-            "raw_bundle_dir": str(b1),
+            "raw_bundle_dir": str(b2),
             "severity_est": "high",
             "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
             "cwe": "CWE-285",
@@ -180,7 +183,7 @@ def test_gateway_auth_fast_pass_claims_rate_limit_and_waf(store: HuntStore, tmp_
             "op": "claim",
             "action": "submit",
             "hyp_id": "hyp_gw_1",
-            "raw_bundle_dir": str(b1),
+            "raw_bundle_dir": str(b2),
             "severity_est": "high",
             "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
             "cwe": "CWE-285",
@@ -300,3 +303,87 @@ def test_gateway_browse_blocks_private_dns_resolution(store: HuntStore, tmp_cfg:
     )
     resp = gw.handle_rpc({"token": tok, "op": "browse", "action": "goto", "args": {"url": "https://api.example.com/admin"}})
     assert resp["ok"] is False and "blocked private/metadata IP" in resp["error"]
+
+
+def test_claim_submit_confines_bundle_to_run_workspace(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    _seed_gw_env(store)
+    tok = _seed_run(store, run_id="run_bconf", target_id="tgt_gw", task_kind="conveyor")
+    ws = tmp_cfg.work_dir / "run_bconf"
+    ws.mkdir(parents=True)
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"},
+        notifier=lambda t, d: None,
+    )
+    for bad in (".", "../outside_secret", str(outside), "~/bundle"):
+        res = gw.handle_rpc(
+            {
+                "token": tok,
+                "op": "claim",
+                "action": "submit",
+                "hyp_id": "hyp_gw_1",
+                "raw_bundle_dir": bad,
+                "severity_est": "medium",
+                "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+                "cwe": "CWE-639",
+                "root_cause_hash": "rc_bconf_bad",
+                "repro_cmd": "echo ok",
+                "neg_control_cmd": "false",
+            }
+        )
+        assert res["ok"] is False and "bundle path denied" in res["error"], (bad, res)
+
+    bundle = ws / "bundle"
+    bundle.mkdir()
+    (bundle / "repro.txt").write_text("poc", encoding="utf-8")
+    ok_res = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "claim",
+            "action": "submit",
+            "hyp_id": "hyp_gw_1",
+            "raw_bundle_dir": "./bundle",
+            "severity_est": "medium",
+            "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+            "cwe": "CWE-639",
+            "root_cause_hash": "rc_bconf_ok",
+            "repro_cmd": "echo ok",
+            "neg_control_cmd": "false",
+        }
+    )
+    assert ok_res["ok"] is True, ok_res
+
+
+def test_seal_bundle_rejects_symlinks_and_caps(tmp_path: Path) -> None:
+    src_many = tmp_path / "many"
+    src_many.mkdir()
+    for idx in range(3):
+        (src_many / f"f{idx}.txt").write_text("ok", encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds 2 files"):
+        seal_bundle(src_many, tmp_path / "out_many", max_files=2)
+
+    src_big = tmp_path / "big"
+    src_big.mkdir()
+    (src_big / "big.txt").write_text("x" * 32, encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds 10 bytes"):
+        seal_bundle(src_big, tmp_path / "out_big", max_bytes=10)
+
+    ext = tmp_path / "host_secret.txt"
+    ext.write_text("top-secret", encoding="utf-8")
+    src_link = tmp_path / "with_link"
+    src_link.mkdir()
+    (src_link / "ok.txt").write_text("poc", encoding="utf-8")
+    dest_link = tmp_path / "out_link"
+    try:
+        (src_link / "poc.txt").symlink_to(ext)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(ValueError, match="symlinks are forbidden"):
+            seal_bundle(src_link, dest_link)
+        assert not (dest_link / "poc.txt").exists()

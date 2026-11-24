@@ -20,7 +20,7 @@ from hackbot.ipc import (
 )
 from hackbot.models import Fact, Hypothesis, PointerEnvelope, Run
 from hackbot.slicer import TargetSlicer
-from hackbot.store import HuntStore
+from hackbot.store import TWIN_KINDS, HuntStore
 from hackbot.util import generate_cap_token, new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 
@@ -135,7 +135,7 @@ class LaneScheduler:
         prog = self.store.get_program(str(tgt["program_id"])) if tgt else None
         twins: dict[str, list[str]] = {}
         if prog:
-            for kind in ("routes", "graphql_ops", "flags", "sinks"):
+            for kind in TWIN_KINDS:
                 lines = self.store.read_twin_sidecar(str(prog["handle"]), kind)
                 if lines:
                     twins[kind] = lines[:25]

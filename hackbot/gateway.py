@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import gzip
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import time
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import urlparse
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Awaitable, Callable, TypeVar
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
+try:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+except ImportError:  # pragma: no cover - depends on the host install
+    CurlAsyncSession = None  # type: ignore[assignment,misc]
+
+from hackbot import hostexec
 from hackbot.browse import BrowserABroker, BountyChromeSubmitter
 from hackbot.config import HackbotConfig, get_config
 from hackbot.models import ActorObject, Claim, Fact, Observation
@@ -44,6 +52,27 @@ _WAF_SIGNATURES = (
     "too many requests",
     "access denied",
 )
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+_ASYNC_OPS = frozenset({"static", "recon"})
+CURL_IMPERSONATE = "chrome"
+
+_T = TypeVar("_T")
+
+
+def is_waf_response(status: int, body: str) -> bool:
+    lower = body.lower()
+    return status == 429 or (status in (403, 503) and any(sig in lower for sig in _WAF_SIGNATURES))
+
+
+def run_coro_blocking(coro: Awaitable[_T]) -> _T:
+    """Run *coro* to completion from sync code, even when called on a running event loop's thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)  # type: ignore[arg-type]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()  # type: ignore[arg-type]
 
 
 @dataclass(slots=True)
@@ -78,6 +107,26 @@ class RateAndWafGuard:
         )
         self._hosts: dict[str, _TokenBucket] = {}
         self._frozen_until: dict[str, float] = {}
+        self._leases: dict[str, int] = {}
+
+    def frozen_remaining(self, host: str) -> float:
+        until = self._frozen_until.get(host.lower())
+        if until is None:
+            return 0.0
+        return max(0.0, round(until - self.clock(), 2))
+
+    def lease(self, hosts: list[str]) -> None:
+        """Reserve *hosts* for a rate-capped recon subprocess; direct requests wait until release."""
+        for h in hosts:
+            self._leases[h.lower()] = self._leases.get(h.lower(), 0) + 1
+
+    def release(self, hosts: list[str]) -> None:
+        for h in hosts:
+            left = self._leases.get(h.lower(), 0) - 1
+            if left > 0:
+                self._leases[h.lower()] = left
+            else:
+                self._leases.pop(h.lower(), None)
 
     def check_and_consume(self, host: str, program_max_rps: float) -> tuple[bool, str, float]:
         now = self.clock()
@@ -87,6 +136,8 @@ class RateAndWafGuard:
             return False, "waf_frozen", round(frozen_at - now, 2)
         if frozen_at is not None and now >= frozen_at:
             del self._frozen_until[h]
+        if self._leases.get(h):
+            return False, "recon_in_progress", 1.0
 
         eff_rps = self.config.effective_host_rps(program_max_rps)
         bucket = self._hosts.get(h)
@@ -119,6 +170,80 @@ class RateAndWafGuard:
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
 NotifierFn = Callable[[str, dict[str, Any]], None]
+
+
+def _headers_to_dict(headers: Any) -> dict[str, str]:
+    try:
+        return {str(k): str(v) for k, v in headers.items()}
+    except AttributeError:
+        return {}
+
+
+def header_get(headers: dict[str, Any], name: str) -> str | None:
+    low = name.lower()
+    for k, v in (headers or {}).items():
+        if str(k).lower() == low:
+            return str(v)
+    return None
+
+
+async def async_http_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: str | None,
+    *,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Send exactly one request (never follows redirects).
+
+    Uses ``curl_cffi`` with a Chrome TLS/HTTP2 fingerprint when installed and
+    falls back to ``httpx.AsyncClient`` otherwise. Proxy environment variables
+    are ignored by both.
+    """
+    data = body.encode("utf-8") if body is not None else None
+    if CurlAsyncSession is not None:
+        async with CurlAsyncSession(
+            impersonate=CURL_IMPERSONATE,
+            verify=True,
+            allow_redirects=False,
+            timeout=timeout_s,
+            trust_env=False,
+        ) as session:
+            resp = await session.request(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                allow_redirects=False,
+                verify=True,
+                impersonate=CURL_IMPERSONATE,
+                timeout=timeout_s,
+            )
+        transport = "curl_cffi"
+    else:
+        async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+            resp = await client.request(method, url, headers=headers, content=data)
+        transport = "httpx"
+    hdrs = _headers_to_dict(resp.headers)
+    return {
+        "status": int(resp.status_code),
+        "headers": hdrs,
+        "body": resp.text,
+        "content_type": header_get(hdrs, "content-type"),
+        "transport": transport,
+    }
+
+
+def default_http_transport(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: str | None,
+    *,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    return run_coro_blocking(async_http_request(method, url, headers, body, timeout_s=timeout_s))
 
 
 def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
@@ -177,6 +302,7 @@ class GatewayHandler:
         clock: Callable[[], float] | None = None,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        subprocess_runner: hostexec.SubprocessRunner | None = None,
     ) -> None:
         self.store = store
         self.config = config or store.config
@@ -185,28 +311,26 @@ class GatewayHandler:
         self.sweeper = ParameterSweeper(store)
         self.slicer = TargetSlicer(store, self.config)
         self.guard = RateAndWafGuard(self.config, clock=clock)
-        self.http_transport = http_transport or self._default_httpx_transport
+        self.http_transport = http_transport or self._default_http_transport
         self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self.on_claim_submitted: Callable[[str], None] | None = None
+        self._native_exec = subprocess_runner is None
+        self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
+        # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
+        self.heavy_compute = asyncio.Semaphore(1)
+        # One recon subprocess at a time so per-process -rlm caps are also the per-host cap.
+        self.recon_slot = asyncio.Semaphore(1)
 
-    def _default_httpx_transport(
+    def _default_http_transport(
         self,
         method: str,
         url: str,
         headers: dict[str, str],
         body: str | None,
     ) -> dict[str, Any]:
-        if not self.allow_local_fixture_scope:
-            verify_resolved_host_public(url, resolver=self.dns_resolver)
-        resp = httpx.request(method, url, headers=headers, content=body, timeout=15.0, follow_redirects=False)
-        return {
-            "status": resp.status_code,
-            "headers": dict(resp.headers),
-            "body": resp.text,
-            "content_type": resp.headers.get("content-type"),
-        }
+        return default_http_transport(method, url, headers, body, timeout_s=self.config.http_timeout_seconds)
 
     def _authenticate(self, raw_token: str | None) -> tuple[dict[str, Any] | None, str | None]:
         if not raw_token:
@@ -232,27 +356,56 @@ class GatewayHandler:
         )
         return dict(p), dict(t), checker
 
-    def handle_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _preflight(self, payload: Any) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
+        """Return ``(op, run, early_response)``; *early_response* ends the request when set."""
         if not isinstance(payload, dict):
-            return {"ok": False, "error": "request must be a JSON object"}
+            return "", None, {"ok": False, "error": "request must be a JSON object"}
         op = str(payload.get("op", "")).strip()
         if op == "status" and not payload.get("token"):
             # Host / hackbot-hq Mission Control status summary
-            return self._op_status(payload)
+            return op, None, self._op_status(payload)
 
         run, auth_err = self._authenticate(payload.get("token"))
         if auth_err or run is None:
             self.store.append_event("auth_denied", {"op": op, "error": auth_err})
-            return {"ok": False, "error": auth_err or "unauthorized"}
+            return op, None, {"ok": False, "error": auth_err or "unauthorized"}
 
         scope_role = str(run["token_scope"])
         if scope_role == "falsifier":
             if op not in ("status", "obs", "claim"):
                 self.store.append_event("falsifier_scope_denied", {"run_id": run["run_id"], "op": op})
-                return {"ok": False, "error": f"falsifier token forbidden for op={op!r}"}
+                return op, run, {"ok": False, "error": f"falsifier token forbidden for op={op!r}"}
             if op == "claim" and str(payload.get("action", "get")) != "get":
-                return {"ok": False, "error": "falsifier token can only read scoped claim"}
+                return op, run, {"ok": False, "error": "falsifier token can only read scoped claim"}
+        return op, run, None
 
+    def handle_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
+        op, run, early = self._preflight(payload)
+        if early is not None or run is None:
+            return early or {"ok": False, "error": "unauthorized"}
+        if op in _ASYNC_OPS:
+            return run_coro_blocking(self._dispatch_async(run, op, payload))
+        return self._dispatch_sync(run, op, payload)
+
+    async def handle_rpc_async(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Event-loop entry point: long-running subprocess ops never block other connections."""
+        op, run, early = self._preflight(payload)
+        if early is not None or run is None:
+            return early or {"ok": False, "error": "unauthorized"}
+        if op in _ASYNC_OPS:
+            return await self._dispatch_async(run, op, payload)
+        return self._dispatch_sync(run, op, payload)
+
+    async def _dispatch_async(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if op == "static":
+                return await self._op_static(run, payload)
+            return await self._op_recon(run, payload)
+        except Exception as exc:
+            self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
+            return {"ok": False, "error": str(exc)}
+
+    def _dispatch_sync(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             if op == "status":
                 return self._op_status(payload)
@@ -330,6 +483,8 @@ class GatewayHandler:
         url: str,
         body: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        *,
+        follow_redirects: bool = True,
     ) -> dict[str, Any]:
         prog, tgt, checker = self._scope_checker_for_target(target_id)
         if int(tgt["spent_reqs"]) >= int(tgt["budget_reqs"]):
@@ -357,34 +512,75 @@ class GatewayHandler:
         if extra_headers:
             headers.update(extra_headers)
 
-        self.store.increment_spent_reqs(target_id, 1)
-        resp = self.http_transport(method.upper(), url, headers, body)
-        status = int(resp.get("status", 0))
+        # Every hop (including the first) is DNS-checked; every redirect hop is
+        # re-checked against scope, the rate/WAF guard, and the request budget.
+        chain: list[dict[str, Any]] = []
+        deferred: dict[str, Any] | None = None
+        cur_url, cur_method, cur_body = url, method.upper(), body
+        hop_host = host
+        while True:
+            if not self.allow_local_fixture_scope:
+                try:
+                    verify_resolved_host_public(cur_url, resolver=self.dns_resolver)
+                except OSError as exc:
+                    self.store.append_event("ssrf_denied", {"target_id": target_id, "url": cur_url, "error": str(exc)})
+                    return {"ok": False, "error": f"ssrf denied: {exc}", "redirect_chain": chain}
+            self.store.increment_spent_reqs(target_id, 1)
+            resp = self.http_transport(cur_method, cur_url, headers, cur_body)
+            status = int(resp.get("status", 0))
+            if is_waf_response(status, str(resp.get("body", ""))) or not follow_redirects or status not in _REDIRECT_STATUSES:
+                break
+            location = header_get(resp.get("headers") or {}, "location")
+            if not location:
+                break
+            next_url = urljoin(cur_url, location)
+            if len(chain) >= self.config.max_redirect_hops:
+                chain.append({"url": cur_url, "status": status, "location": next_url})
+                return {"ok": False, "error": f"redirect limit {self.config.max_redirect_hops} exceeded", "redirect_chain": chain}
+            next_dec = checker.check_url(next_url)
+            if not next_dec.allowed:
+                chain.append({"url": cur_url, "status": status, "location": next_url})
+                self.store.append_event("scope_denied", {"target_id": target_id, "url": next_url, "reason": next_dec.reason, "via": "redirect"})
+                return {"ok": False, "error": f"redirect scope denied: {next_dec.reason}", "status": status, "redirect_chain": chain}
+            next_host = urlparse(next_url).hostname or ""
+            # A rate-limited or over-budget hop is not followed now; the 3xx is
+            # returned with the pending Location so the agent can fetch it later.
+            ok, rl_reason, retry_s = self.guard.check_and_consume(next_host, float(prog["max_rps"]))
+            cur_tgt = self.store.get_target(target_id)
+            if ok and cur_tgt is not None and int(cur_tgt["spent_reqs"]) >= int(cur_tgt["budget_reqs"]):
+                ok, rl_reason, retry_s = False, "target request budget exhausted", 0.0
+            if not ok:
+                deferred = {"location": next_url, "reason": rl_reason, "retry_after_s": retry_s}
+                break
+            chain.append({"url": cur_url, "status": status, "location": next_url})
+            if next_host.lower() != hop_host.lower():
+                headers = {k: v for k, v in headers.items() if k.lower() not in _CREDENTIAL_HEADERS}
+            if status == 303 or (status in (301, 302) and cur_method == "POST"):
+                cur_method, cur_body = "GET", None
+            cur_url, hop_host = next_url, next_host
+
         resp_body = str(resp.get("body", ""))
-        lower_body = resp_body.lower()
-        is_waf = status == 429 or (
-            status in (403, 503) and any(sig in lower_body for sig in _WAF_SIGNATURES)
-        )
+        is_waf = is_waf_response(status, resp_body)
         if is_waf:
-            self.guard.trigger_waf_freeze(host)
-            self.store.insert_fact(
-                Fact(
-                    fact_id=new_ulid("fact_"),
-                    program_id=str(prog["program_id"]),
-                    target_id=target_id,
-                    fact_kind="waf",
-                    summary=f"HTTP {status} rate/WAF block on {host}; host frozen for {self.config.waf_freeze_seconds}s",
-                    created_at=utc_now_iso(),
-                )
-            )
-            self.store.append_event("waf_freeze", {"host": host, "status": status, "target_id": target_id})
-            self.notifier("Hackbot WAF Cooldown Triggered", {"host": host, "status": status, "freeze_s": self.config.waf_freeze_seconds})
+            self._record_waf_freeze(prog, target_id, hop_host, status)
 
         flow_id = new_ulid("flow_")
         self.config.flows_dir.mkdir(parents=True, exist_ok=True)
         flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
         with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-            gz.write(json.dumps({"url": url, "method": method.upper(), "actor": actor, **resp}, ensure_ascii=True))
+            gz.write(
+                json.dumps(
+                    {
+                        "url": url,
+                        "method": method.upper(),
+                        "actor": actor,
+                        **resp,
+                        "final_url": cur_url,
+                        "redirect_chain": chain,
+                    },
+                    ensure_ascii=True,
+                )
+            )
 
         obs = Observation(
             flow_id=flow_id,
@@ -410,7 +606,28 @@ class GatewayHandler:
             "status": status,
             "body": resp_body[:8192],
             "headers": resp.get("headers", {}),
+            "final_url": cur_url,
+            "redirect_chain": chain,
+            **({"redirect_deferred": deferred} if deferred else {}),
         }
+
+    def _record_waf_freeze(self, prog: dict[str, Any], target_id: str, host: str, status: int, *, source: str = "http") -> None:
+        self.guard.trigger_waf_freeze(host)
+        self.store.insert_fact(
+            Fact(
+                fact_id=new_ulid("fact_"),
+                program_id=str(prog["program_id"]),
+                target_id=target_id,
+                fact_kind="waf",
+                summary=f"HTTP {status} rate/WAF block on {host} ({source}); host frozen for {self.config.waf_freeze_seconds}s",
+                created_at=utc_now_iso(),
+            )
+        )
+        self.store.append_event("waf_freeze", {"host": host, "status": status, "target_id": target_id, "source": source})
+        self.notifier(
+            "Hackbot WAF Cooldown Triggered",
+            {"host": host, "status": status, "freeze_s": self.config.waf_freeze_seconds, "source": source},
+        )
 
     def _op_fetch(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         return self._execute_scoped_http(
@@ -421,6 +638,7 @@ class GatewayHandler:
             str(payload["url"]),
             body=payload.get("body"),
             extra_headers=payload.get("headers"),
+            follow_redirects=bool(payload.get("follow_redirects", True)),
         )
 
     def _op_replay(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -595,6 +813,57 @@ class GatewayHandler:
         self.store.mark_fast_pass_done(hyp_id)
         return {"ok": True, "hyp_id": hyp_id, "fast_pass_done": 1, "status": "queued"}
 
+    def _resolve_bundle_dir(self, run: dict[str, Any], raw_bundle_val: Any) -> Path:
+        if not isinstance(raw_bundle_val, str) or not raw_bundle_val.strip():
+            raise ValueError("raw_bundle_dir must be a non-empty path inside the run workspace")
+        raw = raw_bundle_val.strip()
+        if "\x00" in raw:
+            raise ValueError("bundle path contains a NUL byte")
+        if raw.startswith("~"):
+            raise ValueError("bundle path may not use '~'")
+
+        run_cwd = self._run_workspace(run).resolve(strict=True)
+        is_rel = not raw.startswith(("/", "\\")) and not PureWindowsPath(raw).drive and not Path(raw).is_absolute()
+        if is_rel:
+            target = hostexec.resolve_workspace_subpath(run_cwd, raw)
+            cur = run_cwd
+            for part in PurePosixPath(raw.replace("\\", "/")).parts:
+                if part in ("", "."):
+                    continue
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError("symlinks are forbidden in bundle paths")
+        else:
+            if ".." in PurePosixPath(raw.replace("\\", "/")).parts:
+                raise ValueError("bundle path may not contain '..' traversal")
+            p = Path(raw)
+            if p.is_symlink():
+                raise ValueError("symlinks are forbidden in bundle paths")
+            target = p.resolve(strict=True)
+            if not target.is_relative_to(run_cwd):
+                raise ValueError("bundle path resolves outside the run workspace")
+            rel_parts: tuple[str, ...] = ()
+            cur = run_cwd
+            try:
+                rel_parts = p.relative_to(run_cwd).parts
+            except ValueError:
+                unres_root = self._run_workspace(run)
+                try:
+                    rel_parts = p.relative_to(unres_root).parts
+                    cur = unres_root
+                except ValueError:
+                    rel_parts = ()
+            for part in rel_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError("symlinks are forbidden in bundle paths")
+
+        if target == run_cwd:
+            raise ValueError("bundle directory must be a subdirectory inside the run workspace, not the workspace root")
+        if not target.is_dir():
+            raise ValueError("bundle path must be an existing directory")
+        return target
+
     def _op_claim(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "submit"))
         if action == "get":
@@ -622,21 +891,31 @@ class GatewayHandler:
         if self.store.has_dedup_fingerprint(dedup_fp):
             return {"ok": False, "error": f"duplicate claim blocked (dedup_fingerprint={dedup_fp})"}
 
+        try:
+            raw_bundle = self._resolve_bundle_dir(run, payload.get("raw_bundle_dir"))
+        except (ValueError, OSError) as exc:
+            self.store.append_event("claim_bundle_denied", {"run_id": run["run_id"], "error": str(exc)})
+            return {"ok": False, "error": f"bundle path denied: {exc}"}
+
         claim_id = new_ulid("clm_")
-        raw_bundle = Path(str(payload["raw_bundle_dir"]))
         sealed_dest = self.config.bundles_dir / claim_id
-        _, digest = seal_bundle(
-            raw_bundle,
-            sealed_dest,
-            metadata={
-                "claim_id": claim_id,
-                "target_id": tid,
-                "hyp_id": hyp_id,
-                "severity_est": payload["severity_est"],
-                "cwe": cwe,
-                "endpoint_or_symbol": endpoint,
-            },
-        )
+        try:
+            _, digest = seal_bundle(
+                raw_bundle,
+                sealed_dest,
+                metadata={
+                    "claim_id": claim_id,
+                    "target_id": tid,
+                    "hyp_id": hyp_id,
+                    "severity_est": payload["severity_est"],
+                    "cwe": cwe,
+                    "endpoint_or_symbol": endpoint,
+                },
+            )
+        except ValueError as exc:
+            shutil.rmtree(sealed_dest, ignore_errors=True)
+            self.store.append_event("claim_bundle_denied", {"run_id": run["run_id"], "error": str(exc)})
+            return {"ok": False, "error": f"bundle seal denied: {exc}"}
         authored_by = str(payload.get("authored_by") or ("neon" if run["model_family"] == "google" else "opus" if run["model_family"] == "anthropic" else "workhorse"))
         claim = Claim(
             claim_id=claim_id,
@@ -678,6 +957,425 @@ class GatewayHandler:
         self.store.mark_hypothesis_status(hyp_id, "dead_end", blocker_reason=reason)
         return {"ok": True, "hyp_id": hyp_id, "status": "dead_end"}
 
+    # ------------------------------------------------------------------ hb static
+    def _run_workspace(self, run: dict[str, Any]) -> Path:
+        return self.config.work_dir / str(run["run_id"])
+
+    @staticmethod
+    def _unexpected_args(payload: dict[str, Any], allowed: set[str]) -> dict[str, Any] | None:
+        extra = sorted(set(payload) - allowed - {"op", "token"})
+        if extra:
+            return {"ok": False, "error": f"unsupported arguments: {extra}"}
+        return None
+
+    def _native_exec_error(self) -> dict[str, Any] | None:
+        if self._native_exec and os.name != "posix":
+            return {"ok": False, "error": "host tool execution requires the Arch/Linux gateway (bwrap + prlimit)"}
+        return None
+
+    async def _op_static(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        tool = str(payload.get("tool", ""))
+        if tool not in hostexec.STATIC_TOOLS:
+            return {"ok": False, "error": f"unsupported static tool {tool!r}; allowed: {list(hostexec.STATIC_TOOLS)}"}
+        if err := self._unexpected_args(payload, {"tool", "subpath"} | ({"ruleset"} if tool == "semgrep" else set())):
+            return err
+        if err := self._native_exec_error():
+            return err
+
+        run_cwd = self._run_workspace(run)
+        try:
+            target = hostexec.resolve_workspace_subpath(run_cwd, payload.get("subpath", "."))
+        except (ValueError, OSError) as exc:
+            self.store.append_event("static_denied", {"run_id": run["run_id"], "subpath": str(payload.get("subpath"))[:300], "error": str(exc)})
+            return {"ok": False, "error": f"subpath denied: {exc}"}
+        root = run_cwd.resolve()
+
+        config_paths: list[str] | None = None
+        ruleset: str | None = None
+        if tool == "semgrep":
+            ruleset = str(payload.get("ruleset") or "default")
+            try:
+                config_paths = hostexec.resolve_semgrep_ruleset(ruleset, self.config.semgrep_rules_dir)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        try:
+            await asyncio.wait_for(self.heavy_compute.acquire(), timeout=self.config.static_queue_timeout_seconds)
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "heavy_compute queue timeout; another static analysis is still running"}
+        scratch: Path | None = None
+        try:
+            scratch_mount: Path | None = None
+            if tool == "slither":
+                scratch_mount = target if target.is_dir() else target.parent
+                scratch = await asyncio.to_thread(
+                    hostexec.make_scratch_copy, scratch_mount, self.config.var_dir / "static-scratch"
+                )
+            argv, _env = hostexec.build_static_argv(
+                self.config,
+                tool,
+                run_cwd=root,
+                target=target,
+                config_paths=config_paths,
+                scratch=scratch,
+                scratch_mount=scratch_mount,
+            )
+            self.store.append_event("static_start", {"run_id": run["run_id"], "tool": tool, "ruleset": ruleset})
+            res = await self.subprocess_runner(
+                argv, env=hostexec.host_launch_env(), timeout_s=float(self.config.static_timeout_seconds)
+            )
+        finally:
+            self.heavy_compute.release()
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+
+        parse = hostexec.parse_semgrep_output if tool == "semgrep" else hostexec.parse_slither_output
+        parsed = parse(res.stdout, path_root=root, max_findings=self.config.static_max_findings)
+        out: dict[str, Any] = {
+            "ok": not res.timed_out and "parse_error" not in parsed,
+            "tool": tool,
+            "subpath": str(target.relative_to(root)).replace("\\", "/") or ".",
+            "exit_code": res.returncode,
+            "timed_out": res.timed_out,
+            **parsed,
+            "stderr_tail": res.stderr.decode("utf-8", errors="replace")[-2000:],
+        }
+        if ruleset:
+            out["ruleset"] = ruleset
+        if res.timed_out:
+            out["error"] = f"{tool} exceeded {self.config.static_timeout_seconds}s"
+        elif "parse_error" in parsed:
+            out["error"] = parsed["parse_error"]
+        self.store.append_event(
+            "static_done",
+            {"run_id": run["run_id"], "tool": tool, "findings": len(out.get("findings", [])), "exit_code": res.returncode},
+        )
+        return hostexec.bound_json_payload(out, self.config.static_max_output_bytes)
+
+    # ------------------------------------------------------------------ hb recon
+    async def _op_recon(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action", ""))
+        allowed = {"subdomains": {"domain"}, "probe": {"targets"}, "crawl": {"url", "depth"}}
+        if action not in allowed:
+            return {"ok": False, "error": f"unsupported recon action {action!r}; allowed: {list(hostexec.RECON_ACTIONS)}"}
+        if err := self._unexpected_args(payload, {"action"} | allowed[action]):
+            return err
+        if err := self._native_exec_error():
+            return err
+        tid = str(run["target_id"])
+        prog, tgt, checker = self._scope_checker_for_target(tid)
+        if int(tgt["spent_reqs"]) >= int(tgt["budget_reqs"]):
+            return {"ok": False, "error": "target request budget exhausted"}
+
+        try:
+            await asyncio.wait_for(self.recon_slot.acquire(), timeout=self.config.recon_timeout_seconds)
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "recon queue timeout; another recon job is still running"}
+        try:
+            if action == "subdomains":
+                return await self._recon_subdomains(prog, checker, payload)
+            if action == "probe":
+                return await self._recon_probe(prog, tid, checker, payload)
+            return await self._recon_crawl(prog, tid, checker, payload)
+        finally:
+            self.recon_slot.release()
+
+    def _recon_headers(self, prog: dict[str, Any]) -> list[tuple[str, str]]:
+        required = safe_json_loads(prog.get("required_headers_json"), {}) or {}
+        return hostexec.sanitize_recon_headers(required if isinstance(required, dict) else {}, self.config.recon_user_agent)
+
+    def _admit_live_target(self, checker: ScopeChecker, url: str) -> str | None:
+        """Scope + resolved-IP + WAF-freeze admission for a target a recon tool will contact."""
+        dec = checker.check_url(url)
+        if not dec.allowed:
+            return f"scope denied: {dec.reason}"
+        if not self.allow_local_fixture_scope:
+            try:
+                verify_resolved_host_public(url, resolver=self.dns_resolver)
+            except OSError as exc:
+                return f"ssrf denied: {exc}"
+        host = urlparse(url).hostname or ""
+        remaining = self.guard.frozen_remaining(host)
+        if remaining > 0:
+            return f"waf_frozen ({remaining}s remaining)"
+        return None
+
+    async def _run_recon_tool(
+        self,
+        tool_argv: list[str],
+        on_line: hostexec.LineCallback,
+        *,
+        extra_ro_binds: list[tuple[str, str]] | None = None,
+    ) -> hostexec.ProcResult:
+        argv, _env = hostexec.wrap_recon_argv(self.config, tool_argv, extra_ro_binds=extra_ro_binds or [])
+        return await self.subprocess_runner(
+            argv,
+            env=hostexec.host_launch_env(),
+            timeout_s=float(self.config.recon_timeout_seconds),
+            on_stdout_line=on_line,
+        )
+
+    async def _recon_subdomains(self, prog: dict[str, Any], checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            domain = hostexec.normalize_hostname(payload.get("domain"))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        dec = checker.check_url(f"https://{domain}/")
+        if not dec.allowed and not checker.check_url(f"https://sub.{domain}/").allowed:
+            self.store.append_event("scope_denied", {"domain": domain, "reason": dec.reason, "via": "recon_subdomains"})
+            return {"ok": False, "error": f"scope denied: {dec.reason}"}
+
+        hosts: set[str] = set()
+        dropped = 0
+        max_rows = self.config.recon_max_rows
+
+        def on_line(line: str) -> bool:
+            nonlocal dropped
+            row = hostexec.parse_json_line(line)
+            raw_host = row.get("host") if row else line
+            try:
+                host = hostexec.normalize_hostname(raw_host)
+            except ValueError:
+                return True
+            if checker.check_url(f"https://{host}/").allowed:
+                hosts.add(host)
+            else:
+                dropped += 1
+            return len(hosts) < max_rows
+
+        binds: list[tuple[str, str]] = []
+        provider = None
+        if self.config.subfinder_provider_config.is_file():
+            provider = "/tmp/subfinder-provider-config.yaml"
+            binds.append((str(self.config.subfinder_provider_config), provider))
+        res = await self._run_recon_tool(
+            hostexec.build_subfinder_argv(self.config, domain, provider_config=provider), on_line, extra_ro_binds=binds
+        )
+        found = sorted(hosts)
+        if found:
+            self.store.merge_twin_sidecar(str(prog["handle"]), "hosts", found)
+        self.store.append_event("recon_subdomains", {"domain": domain, "hosts": len(found), "dropped": dropped})
+        return {
+            "ok": not res.timed_out or bool(found),
+            "action": "subdomains",
+            "domain": domain,
+            "hosts": found,
+            "count": len(found),
+            "out_of_scope_dropped": dropped,
+            "truncated": res.stopped_early,
+            "timed_out": res.timed_out,
+        }
+
+    def _persist_recon_observation(self, target_id: str, tool: str, url: str, method: str, status: int, row: dict[str, Any], *, unreliable: bool) -> str:
+        flow_id = new_ulid("flow_")
+        self.config.flows_dir.mkdir(parents=True, exist_ok=True)
+        flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
+        row_json = json.dumps(row, ensure_ascii=True, default=str)
+        with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
+            gz.write(json.dumps({"url": url, "method": method, "actor": "recon", "status": status, "source": tool, "row": row}, ensure_ascii=True, default=str))
+        resp_headers = (row.get("response") or {}).get("headers") or {}
+        content_type = row.get("content_type") or header_get(resp_headers, "content-type") or header_get(resp_headers, "content_type")
+        self.store.insert_observation(
+            Observation(
+                flow_id=flow_id,
+                ts=utc_now_iso(),
+                target_id=target_id,
+                actor_profile="recon",
+                host=urlparse(url).hostname or "",
+                method=method,
+                path_shape=canonical_path_shape(url),
+                status=status,
+                content_type=str(content_type) if content_type else None,
+                body_hash=sha256_text(row_json),
+                body_len=int(row.get("content_length") or 0) if str(row.get("content_length") or "0").isdigit() else 0,
+                flow_file_ref=str(flow_path),
+                scope_status="in_scope",
+                unreliable=1 if unreliable else 0,
+            )
+        )
+        return flow_id
+
+    def _finish_recon_waf(self, prog: dict[str, Any], tid: str, waf_hits: dict[str, int], tool: str) -> None:
+        for host, status in waf_hits.items():
+            self._record_waf_freeze(prog, tid, host, status, source=f"recon:{tool}")
+
+    async def _recon_probe(self, prog: dict[str, Any], tid: str, checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
+        targets = payload.get("targets")
+        if not isinstance(targets, list) or not targets:
+            return {"ok": False, "error": "targets must be a non-empty list"}
+        if len(targets) > self.config.recon_max_probe_targets:
+            return {"ok": False, "error": f"at most {self.config.recon_max_probe_targets} probe targets per call"}
+        admitted: list[tuple[str, str]] = []
+        rejected: list[dict[str, str]] = []
+        for t in targets:
+            try:
+                arg, url = hostexec.normalize_recon_target(t)
+            except ValueError as exc:
+                rejected.append({"target": str(t)[:200], "reason": str(exc)})
+                continue
+            if reason := self._admit_live_target(checker, url):
+                rejected.append({"target": str(t)[:200], "reason": reason})
+                continue
+            admitted.append((arg, url))
+        if not admitted:
+            return {"ok": False, "error": "no probe targets passed scope/SSRF/WAF admission", "rejected": rejected}
+
+        rate = hostexec.recon_rate_args(self.config.effective_host_rps(float(prog["max_rps"])))
+        hosts = sorted({urlparse(u).hostname or "" for _, u in admitted})
+        rows: list[tuple[str, int, dict[str, Any]]] = []
+        waf_hits: dict[str, int] = {}
+        dropped = 0
+        max_rows = self.config.recon_max_rows
+
+        def on_line(line: str) -> bool:
+            nonlocal dropped
+            row = hostexec.parse_json_line(line)
+            if row is None:
+                return True
+            url = str(row.get("url") or "")
+            status = int(row.get("status_code") or 0) if str(row.get("status_code") or "0").isdigit() else 0
+            host = urlparse(url).hostname or (hosts[0] if len(hosts) == 1 else "")
+            if is_waf_response(status, json.dumps(row, default=str)):
+                waf_hits[host] = status
+                rows.append((url, status, row))
+                return False
+            if not url or not checker.check_url(url).allowed:
+                dropped += 1
+                return True
+            rows.append((url, status, row))
+            return len(rows) < max_rows
+
+        self.guard.lease(hosts)
+        try:
+            res = await self._run_recon_tool(
+                hostexec.build_pd_httpx_argv(self.config, [a for a, _ in admitted], rate, self._recon_headers(prog)), on_line
+            )
+        finally:
+            self.guard.release(hosts)
+        if not waf_hits and b"429" in res.stderr and b"too many requests" in res.stderr.lower():
+            waf_hits.update({h: 429 for h in hosts})
+        self.store.increment_spent_reqs(tid, max(len(rows), len(admitted)))
+
+        results = []
+        for url, status, row in rows:
+            flow_id = self._persist_recon_observation(tid, "pd-httpx", url, "GET", status, row, unreliable=bool(waf_hits))
+            results.append(
+                {
+                    "flow_id": flow_id,
+                    "url": url,
+                    "status_code": status,
+                    "title": str(row.get("title") or "")[:200],
+                    "webserver": str(row.get("webserver") or "")[:100],
+                    "content_type": str(row.get("content_type") or "")[:100],
+                    "location": str(row.get("location") or "")[:300],
+                }
+            )
+        live = sorted({urlparse(u).hostname or "" for u, s, _ in rows if s and not waf_hits} - {""})
+        if live:
+            self.store.merge_twin_sidecar(str(prog["handle"]), "hosts", live)
+        self._finish_recon_waf(prog, tid, waf_hits, "pd-httpx")
+        self.store.append_event("recon_probe", {"target_id": tid, "rows": len(results), "waf_hosts": sorted(waf_hits)})
+        return {
+            "ok": not waf_hits,
+            "error": "waf_frozen" if waf_hits else None,
+            "action": "probe",
+            "results": results,
+            "rejected": rejected,
+            "out_of_scope_dropped": dropped,
+            "waf_hosts": sorted(waf_hits),
+            "truncated": res.stopped_early and not waf_hits,
+            "timed_out": res.timed_out,
+            "rate_limit_minute": rate.rate_limit_minute,
+        }
+
+    async def _recon_crawl(self, prog: dict[str, Any], tid: str, checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            _, url = hostexec.normalize_recon_target(payload.get("url"), require_url=True)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        try:
+            depth = int(payload.get("depth", 2))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "depth must be an integer"}
+        if not 1 <= depth <= self.config.recon_max_crawl_depth:
+            return {"ok": False, "error": f"depth must be between 1 and {self.config.recon_max_crawl_depth}"}
+        if reason := self._admit_live_target(checker, url):
+            return {"ok": False, "error": reason}
+
+        host = urlparse(url).hostname or ""
+        rate = hostexec.recon_rate_args(self.config.effective_host_rps(float(prog["max_rps"])))
+        seen: set[str] = set()
+        rows: list[tuple[str, str, int, dict[str, Any]]] = []
+        waf_hits: dict[str, int] = {}
+        dropped = 0
+        max_rows = self.config.recon_max_rows
+
+        def on_line(line: str) -> bool:
+            nonlocal dropped
+            row = hostexec.parse_json_line(line)
+            if row is None:
+                return True
+            req = row.get("request") if isinstance(row.get("request"), dict) else {}
+            resp = row.get("response") if isinstance(row.get("response"), dict) else {}
+            endpoint = str(req.get("endpoint") or "")
+            method = str(req.get("method") or "GET").upper()[:10]
+            status = int(resp.get("status_code") or 0) if str(resp.get("status_code") or "0").isdigit() else 0
+            if is_waf_response(status, json.dumps(resp, default=str)):
+                waf_hits[urlparse(endpoint).hostname or host] = status
+                return False
+            if not endpoint or endpoint in seen:
+                return True
+            if not checker.check_url(endpoint).allowed:
+                dropped += 1
+                return True
+            seen.add(endpoint)
+            rows.append((endpoint, method, status, {"request": {k: req.get(k) for k in ("method", "endpoint", "tag", "attribute", "source")}, "response": {"status_code": status, "headers": resp.get("headers") or {}}}))
+            return len(rows) < max_rows
+
+        self.guard.lease([host])
+        try:
+            res = await self._run_recon_tool(
+                hostexec.build_katana_argv(
+                    self.config,
+                    url,
+                    depth,
+                    rate,
+                    self._recon_headers(prog),
+                    blocked_paths=checker.blocked_paths,
+                    crawl_seconds=self.config.recon_timeout_seconds - 30,
+                ),
+                on_line,
+            )
+        finally:
+            self.guard.release([host])
+        if not waf_hits and b"429" in res.stderr and b"too many requests" in res.stderr.lower():
+            waf_hits[host] = 429
+        self.store.increment_spent_reqs(tid, max(1, len(rows)))
+
+        results = []
+        routes: list[str] = []
+        for endpoint, method, status, row in rows:
+            flow_id = self._persist_recon_observation(tid, "katana", endpoint, method, status, row, unreliable=bool(waf_hits))
+            results.append({"flow_id": flow_id, "url": endpoint, "method": method, "status_code": status})
+            routes.append(f"{urlparse(endpoint).hostname}{canonical_path_shape(endpoint)}")
+        if routes:
+            self.store.merge_twin_sidecar(str(prog["handle"]), "routes", routes)
+        self._finish_recon_waf(prog, tid, waf_hits, "katana")
+        self.store.append_event("recon_crawl", {"target_id": tid, "url": url, "rows": len(results), "waf_hosts": sorted(waf_hits)})
+        return {
+            "ok": not waf_hits,
+            "error": "waf_frozen" if waf_hits else None,
+            "action": "crawl",
+            "url": url,
+            "depth": depth,
+            "results": results,
+            "out_of_scope_dropped": dropped,
+            "waf_hosts": sorted(waf_hits),
+            "truncated": res.stopped_early and not waf_hits,
+            "timed_out": res.timed_out,
+            "rate_limit_minute": rate.rate_limit_minute,
+        }
+
 
 class GatewayServer:
     """Arch Linux AF_UNIX daemon hosting GatewayHandler strictly on /run/hackbot/hb.sock (0600)."""
@@ -696,7 +1394,7 @@ class GatewayServer:
                     resp = {"ok": False, "error": "malformed json request"}
                 else:
                     try:
-                        resp = self.handler.handle_rpc(req)
+                        resp = await self.handler.handle_rpc_async(req)
                     except Exception as exc:
                         resp = {"ok": False, "error": f"gateway error: {exc}"}
                 writer.write((json.dumps(resp, ensure_ascii=True) + "\n").encode("utf-8"))

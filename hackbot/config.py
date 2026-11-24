@@ -19,7 +19,11 @@ BASE_CLI_TOOLS: tuple[str, ...] = (
     "wait-for-script-cli",
     "skill",
     "todo_write",
+    "web_search",
 )
+
+# Unscoped URL fetching bypasses the gateway's scope/SSRF/rate checks; workers use `hb fetch`.
+EXCLUDED_TOOLS: tuple[str, ...] = ("fetch-url",)
 
 SUBAGENT_TOOLS: tuple[str, ...] = (
     "task-cli",
@@ -32,7 +36,6 @@ WORKSTREAM_LEAD_TOOLS: tuple[str, ...] = (
     "send-message",
     "list-agents",
     "interrupt-agent",
-    "create-listener",
     "archive-agent",
     "rename-agent",
 )
@@ -49,8 +52,41 @@ BLOCKED_TOOLS: tuple[str, ...] = (
 )
 
 HACKBOT_SANDBOX_PROFILE = "hackbot-airgap"
+HACKBOT_WORKSTREAM_PROFILE = "hackbot-hq"
 DEFAULT_DROID_HARNESS = "acp.daemon-droid"
 HACKBOT_HQ_SECTION = "Hackbot HQ"
+
+HB_CACHE_ROOT = "/opt/hb-cache"
+HB_TOOLS_BIN = "/opt/hb-tools/bin"
+
+# Named offline semgrep rule packs -> directories relative to semgrep_rules_dir.
+# Only these names are accepted by `hb static semgrep --ruleset`.
+SEMGREP_RULESETS: dict[str, tuple[str, ...]] = {
+    "default": ("python", "javascript", "typescript", "go", "java", "rust", "generic/secrets"),
+    "python": ("python",),
+    "javascript": ("javascript",),
+    "typescript": ("typescript",),
+    "go": ("go",),
+    "java": ("java",),
+    "rust": ("rust",),
+    "c": ("c",),
+    "php": ("php",),
+    "ruby": ("ruby",),
+    "solidity": ("solidity",),
+    "secrets": ("generic/secrets",),
+}
+
+# Targets that ProjectDiscovery tools must never connect to (passed as -deny / -exclude).
+RECON_DENY_CIDRS: tuple[str, ...] = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
 
 BWRAP_DENY_READ_PATHS: tuple[str, ...] = (
     "~/.daemon",
@@ -68,6 +104,7 @@ NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
     ("~/.cargo", "/opt/hb-cache/cargo", "CARGO_HOME"),
     ("~/go/pkg/mod", "/opt/hb-cache/gomod", "GOMODCACHE"),
     ("~/.foundry", "/opt/hb-cache/foundry", "FOUNDRY_DIR"),
+    ("~/go/bin", "/opt/hb-cache/gobin", "GOBIN"),
 )
 
 
@@ -90,7 +127,7 @@ def restrict_tool_ids_for(
         for t in WORKSTREAM_CHILD_TOOLS:
             if t not in tools:
                 tools.append(t)
-    return tools
+    return [t for t in tools if t not in EXCLUDED_TOOLS]
 
 
 DAEMON_ENGINE_PORT = 27690
@@ -211,6 +248,47 @@ class HackbotConfig:
     stall_timeout_seconds: int = 300
     max_loop_strikes: int = 3
     signal_bootstrap_target_vdps: int = 3
+
+    # Scoped HTTP transport
+    http_timeout_seconds: float = 15.0
+    max_redirect_hops: int = 5
+
+    # Host-mediated static analysis (`hb static`)
+    hb_cache_root: Path = field(default_factory=lambda: Path(os.environ.get("HACKBOT_CACHE_ROOT", HB_CACHE_ROOT)))
+    hb_tools_root: Path = field(default_factory=lambda: Path(os.environ.get("HACKBOT_TOOLS_ROOT", "/opt/hb-tools")))
+    semgrep_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_SEMGREP_BIN", f"{HB_TOOLS_BIN}/semgrep"))
+    slither_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_SLITHER_BIN", f"{HB_TOOLS_BIN}/slither"))
+    bwrap_bin: str = "bwrap"
+    prlimit_bin: str = "prlimit"
+    static_memory_limit_bytes: int = 3 * 1024 * 1024 * 1024
+    static_timeout_seconds: int = 900
+    static_queue_timeout_seconds: int = 1800
+    static_max_findings: int = 300
+    static_max_output_bytes: int = 256 * 1024
+
+    # Host-mediated recon (`hb recon`)
+    subfinder_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_SUBFINDER_BIN", f"{HB_TOOLS_BIN}/subfinder"))
+    pd_httpx_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_PD_HTTPX_BIN", f"{HB_TOOLS_BIN}/pd-httpx"))
+    katana_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_KATANA_BIN", f"{HB_TOOLS_BIN}/katana"))
+    subfinder_provider_config: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get(
+                "HACKBOT_SUBFINDER_PROVIDER_CONFIG",
+                str(Path.home() / ".config" / "hackbot" / "subfinder-provider-config.yaml"),
+            )
+        )
+    )
+    recon_user_agent: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_RECON_UA", "Mozilla/5.0 (compatible; hackbot-research)")
+    )
+    recon_timeout_seconds: int = 600
+    recon_max_rows: int = 500
+    recon_max_probe_targets: int = 25
+    recon_max_crawl_depth: int = 3
+
+    @property
+    def semgrep_rules_dir(self) -> Path:
+        return self.hb_cache_root / "semgrep-rules"
 
     @property
     def db_path(self) -> Path:

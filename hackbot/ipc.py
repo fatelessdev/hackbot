@@ -41,6 +41,7 @@ from .config import (
     DEFAULT_DROID_HARNESS as _CFG_DROID_HARNESS,
     HACKBOT_HQ_SECTION,
     HACKBOT_SANDBOX_PROFILE,
+    HACKBOT_WORKSTREAM_PROFILE,
     HackbotConfig,
     get_config,
     restrict_tool_ids_for,
@@ -71,6 +72,9 @@ FALSIFIER_SKILL = "bb-falsify"
 TOOL_EXECUTION_MODES = ("direct_only", "script_only")
 SCRIPT_MODES = ("on", "off")
 SANDBOX_PROFILE_AIRGAP = HACKBOT_SANDBOX_PROFILE
+WORKSTREAM_PROFILE_HQ = HACKBOT_WORKSTREAM_PROFILE
+MISSION_MODE_V2 = "v2"
+CAP_TOKEN_KEY = "hbCapToken"
 HACKBOT_HQ_SECTION_ID = "sec_hackbot_hq"
 HACKBOT_HQ_SECTION_NAME = HACKBOT_HQ_SECTION
 
@@ -109,9 +113,15 @@ def build_droid_session(
     autonomy_level: str | None = None,
     script_mode: str | bool | None = None,
     hb_cap_token: str | None = None,
+    workstream_profile: str | None = None,
+    disable_builtin_skills: bool | None = None,
 ) -> dict[str, Any]:
     """Canonical camelCase droidSession object (omits unset keys)."""
     out: dict[str, Any] = {}
+    if workstream_profile is not None:
+        out["workstreamProfile"] = str(workstream_profile)
+    if disable_builtin_skills is not None:
+        out["disableBuiltinSkills"] = bool(disable_builtin_skills)
     if allowed_skills is not None:
         out["allowedSkills"] = list(allowed_skills)
     if droid_shield_enabled is not None:
@@ -151,13 +161,39 @@ def _normalize_droid_session(ds: dict[str, Any] | None) -> dict[str, Any] | None
         "mcp_servers": "mcpServers",
         "autonomy_level": "autonomyLevel",
         "script_mode": "scriptMode",
-        "hb_cap_token": "hbCapToken",
+        "hb_cap_token": CAP_TOKEN_KEY,
+        "workstream_profile": "workstreamProfile",
+        "disable_builtin_skills": "disableBuiltinSkills",
     }
     norm = {snake.get(k, k): v for k, v in ds.items()}
     mode = norm.get("toolExecutionMode")
     if mode is not None and mode not in TOOL_EXECUTION_MODES:
         raise ValueError(f"toolExecutionMode must be one of {TOOL_EXECUTION_MODES}")
     return norm
+
+
+def split_cap_token(ds: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Return ``(droidSession without hbCapToken, token)``.
+
+    ``createChat`` config is a Loro-synced ``ChatConfig`` replicated to every
+    paired device, so the capability token may only travel in per-run payloads.
+    """
+    norm = _normalize_droid_session(ds)
+    if norm is None:
+        return None, None
+    token = norm.pop(CAP_TOKEN_KEY, None)
+    return norm, (str(token) if token else None)
+
+
+def with_run_cap_token(config: dict[str, Any] | None, token: str | None) -> dict[str, Any]:
+    """Copy of *config* whose ``modelOptions.droidSession`` carries *token* (for a single run)."""
+    cfg = dict(config or {})
+    if not token:
+        return cfg
+    model_options = dict(cfg.get("modelOptions") or {})
+    model_options["droidSession"] = {**dict(model_options.get("droidSession") or {}), CAP_TOKEN_KEY: token}
+    cfg["modelOptions"] = model_options
+    return cfg
 
 
 def build_mcp_droid_session(
@@ -217,6 +253,8 @@ def build_airgap_droid_session(
         autonomy_level=autonomy_level,
         script_mode=sm,
         hb_cap_token=hb_cap_token,
+        workstream_profile=WORKSTREAM_PROFILE_HQ,
+        disable_builtin_skills=True,
     )
 
 
@@ -253,6 +291,8 @@ def build_workstream_launch_options(
         "allowSubagentsInScripts": bool(allow_subagents_in_scripts and sm == "on"),
         "mcpServers": [],
         "restrictToolIds": tools,
+        "workstreamProfile": WORKSTREAM_PROFILE_HQ,
+        "disableBuiltinSkills": True,
         "droidSession": ds,
     }
 
@@ -337,6 +377,7 @@ def build_create_chat_params(
     script_mode: str | bool | None = None,
     sandbox: str | None = None,
     access: str | None = None,
+    mission_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build a daemon-v2 ``Mutate`` (``op: "createChat"``) payload.
 
@@ -346,6 +387,7 @@ def build_create_chat_params(
     ``config`` (daemon-v2 ``ChatConfig``: ``sandbox`` is a required
     ``SandboxLevel``; ``modelOptions.scriptMode`` / ``modelOptions.droidSession``).
     The ``hackbot-airgap`` profile belongs in ``droidSession.sandboxProfile``.
+    ``hbCapToken`` is always stripped: this config is synced chat state.
     """
     del prompt, title  # title uses renameChat; prompt uses QueueCommand(kind=run)
     level = sandbox or DEFAULT_SANDBOX_LEVEL
@@ -362,7 +404,7 @@ def build_create_chat_params(
         config["access"] = access
 
     model_options: dict[str, Any] = {}
-    ds = _normalize_droid_session(droid_session)
+    ds, _token = split_cap_token(droid_session)
     if ds:
         model_options["droidSession"] = ds
         if script_mode is None and ds.get("toolExecutionMode"):
@@ -370,6 +412,8 @@ def build_create_chat_params(
     sm = _normalize_script_mode(script_mode)
     if sm is not None:
         model_options["scriptMode"] = sm
+    if mission_mode:
+        model_options["missionMode"] = str(mission_mode)
     if model_options:
         config["modelOptions"] = model_options
 
@@ -454,6 +498,8 @@ def build_launch_workstream_params(
         "sandboxProfile",
         "restrictToolIds",
         "mcpServers",
+        "workstreamProfile",
+        "disableBuiltinSkills",
         "droidSession",
     ):
         if key in launch_options and launch_options[key] is not None:
@@ -733,9 +779,13 @@ class DaemonIpcClient:
     ) -> dict[str, Any]:
         """Create a chat via ``Mutate(op="createChat")``, optionally rename it,
         and dispatch *prompt* via ``QueueCommand``.
+
+        A ``hbCapToken`` inside *droid_session* rides only the per-run
+        ``QueueCommand``; the synced ``createChat`` config never carries it.
         """
         dev_id = device_id or await self.local_device_id()
         chat_id = str(uuid.uuid4())
+        _, cap_token = split_cap_token(droid_session)
         params = build_create_chat_params(
             project_id,
             cwd,
@@ -763,7 +813,9 @@ class DaemonIpcClient:
         if prompt:
             cmd_reply = await self.request(
                 M_QUEUE_COMMAND,
-                build_run_command_params(chat_id, prompt, config=params["config"], cwd=cwd),
+                build_run_command_params(
+                    chat_id, prompt, config=with_run_cap_token(params["config"], cap_token), cwd=cwd
+                ),
             )
         return {"chatId": chat_id, "mutate": created, "initialCommand": cmd_reply}
 
@@ -783,10 +835,16 @@ class DaemonIpcClient:
         access: str | None = None,
         symbol: str | None = None,
     ) -> dict[str, Any]:
-        """Launch a bounded ``mission-v2`` Workstream Lead via ``LaunchDroidWorkstream`` + ``BindDroidSession``."""
+        """Launch a bounded ``mission-v2`` Workstream Lead via ``LaunchDroidWorkstream`` + ``BindDroidSession``.
+
+        The lead chat's synced config gets ``modelOptions.missionMode = "v2"`` (so
+        chat-based lead detection recognizes it) and never ``hbCapToken``; the
+        token is sent only in the per-run ``LaunchDroidWorkstream`` and
+        ``QueueCommand`` payloads.
+        """
         dev_id = device_id or await self.local_device_id()
         chat_id = str(uuid.uuid4())
-        ds = launch_options.get("droidSession")
+        ds, cap_token = split_cap_token(launch_options.get("droidSession"))
         sm = launch_options.get("scriptMode")
         create_params = build_create_chat_params(
             project_id,
@@ -803,6 +861,7 @@ class DaemonIpcClient:
             script_mode=sm,
             sandbox=sandbox,
             access=access,
+            mission_mode=MISSION_MODE_V2,
         )
         await self.request(M_MUTATE, create_params)
         if title and title.strip():
@@ -811,11 +870,12 @@ class DaemonIpcClient:
                 {"op": OP_RENAME_CHAT, "chatId": chat_id, "title": title.strip()},
             )
 
+        run_droid_session = {**(ds or {}), **({CAP_TOKEN_KEY: cap_token} if cap_token else {})}
         ws_params = build_launch_workstream_params(
             cwd,
             title,
             create_params["config"],
-            launch_options,
+            {**launch_options, "droidSession": run_droid_session or None},
             symbol=symbol,
         )
         lead = await self.request(M_LAUNCH_DROID_WORKSTREAM, ws_params)
@@ -830,7 +890,9 @@ class DaemonIpcClient:
         if prompt:
             cmd_reply = await self.request(
                 M_QUEUE_COMMAND,
-                build_run_command_params(chat_id, prompt, config=create_params["config"], cwd=lead_cwd),
+                build_run_command_params(
+                    chat_id, prompt, config=with_run_cap_token(create_params["config"], cap_token), cwd=lead_cwd
+                ),
             )
         return {
             "chatId": chat_id,
@@ -840,10 +902,20 @@ class DaemonIpcClient:
             "initialCommand": cmd_reply,
         }
 
-    async def send_message(self, chat_id: str, text: str, hold_for_turn_end: bool = False) -> dict[str, Any]:
+    async def send_message(
+        self,
+        chat_id: str,
+        text: str,
+        hold_for_turn_end: bool = False,
+        *,
+        hb_cap_token: str | None = None,
+    ) -> dict[str, Any]:
         """Send *text*. If the chat is awaiting input (``pendingInput``) or
         ``hold_for_turn_end`` is requested, route through ``QueueMessage`` so the
-        pending question is never implicitly answered."""
+        pending question is never implicitly answered.
+
+        The synced chat config never holds ``hbCapToken``; pass *hb_cap_token*
+        to attach it to this run's ``RunRequest``."""
         state: dict[str, Any] | None = None
         with contextlib.suppress(IpcError, asyncio.TimeoutError):
             state = await self.get_chat(chat_id)
@@ -856,7 +928,9 @@ class DaemonIpcClient:
         chat = (state or {}).get("chat") or {}
         res = await self.request(
             M_QUEUE_COMMAND,
-            build_run_command_params(chat_id, text, config=chat.get("config"), cwd=chat.get("cwd")),
+            build_run_command_params(
+                chat_id, text, config=with_run_cap_token(chat.get("config"), hb_cap_token), cwd=chat.get("cwd")
+            ),
         )
         return {"method": M_QUEUE_COMMAND, "result": res}
 

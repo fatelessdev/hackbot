@@ -141,7 +141,7 @@ def test_ipc_launch_workstream_calls_launch_bind_and_run(tmp_cfg: HackbotConfig)
 
 
 def test_ipc_spawn_detached_falsifier_is_airgapped_with_token_and_hq_section(tmp_cfg: HackbotConfig) -> None:
-    """Detached falsifier uses hackbot-airgap, mcpServers=[], hbCapToken, non-empty allowlist, and Hackbot HQ."""
+    """Detached falsifier uses hackbot-airgap, mcpServers=[], per-run hbCapToken, non-empty allowlist, and Hackbot HQ."""
     ipc = RecordingIpc(tmp_cfg, chats=[], sessions=[])
     res = asyncio.run(
         ipc.spawn_detached_falsifier(
@@ -159,7 +159,9 @@ def test_ipc_spawn_detached_falsifier_is_airgapped_with_token_and_hq_section(tmp
     ds = create["config"]["modelOptions"]["droidSession"]
     assert ds["sandboxProfile"] == "hackbot-airgap"
     assert ds["mcpServers"] == []
-    assert ds["hbCapToken"] == "hb_fal_secret"
+    assert "hbCapToken" not in ds
+    (run,) = [p for m, p in ipc.sent if m == M_QUEUE_COMMAND]
+    assert run["command"]["request"]["modelOptions"]["droidSession"]["hbCapToken"] == "hb_fal_secret"
     assert set(BASE_CLI_TOOLS).issubset(ds["restrictToolIds"])
     assert "spawn-agent" not in ds["restrictToolIds"]
     pin_calls = [p for m, p in ipc.sent if m == M_MUTATE and p.get("op") == OP_CHANGE_SIDEBAR_PIN]
