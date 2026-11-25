@@ -76,7 +76,7 @@ def build_bwrap_argv(
 
     sock_str = str(c.gateway_socket_path)
     # RW bind required: Linux connect() on AF_UNIX requires W_OK on socket inode (--ro-bind triggers EROFS)
-    argv.extend(["--bind", sock_str, sock_str])
+    argv.extend(["--bind-try", sock_str, sock_str])
     cwd_str = str(run_cwd.resolve())
     argv.extend(["--bind", cwd_str, cwd_str, "--chdir", cwd_str])
 

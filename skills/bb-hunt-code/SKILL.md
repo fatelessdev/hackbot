@@ -71,7 +71,7 @@ Every submitted claim MUST pass Brake 1 (`gate.py`) with **zero exemptions on `c
 
 - **Standalone `conveyor` runs:** Call `hb claim submit` / `hb dead-end` directly:
   - **On a Proven Bug:** Prepare a clean evidence bundle directory (`./bundle/`) containing exact `code_refs` (`path#Lstart-Lend`), minimal repro diff/test patch, `repro_cmd`, `neg_control_cmd`, `root_cause_hash`, unique `dedup_fingerprint`, honest `severity_est` + `cvss_vector` + `cwe`, `precommitted_bar`, and concise impact summary, then submit via:
-    `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"]`
+    `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"] --title "<what the bug does, a short plain statement>" --summary "<one or two plain sentences: who can do what, and the harm>"`
     Record durable architecture/bug facts with `hb fact add`.
   - **On Exhaustion:** Only after checking Q1, Q2, `comment_claims_to_falsify`, and `cross_crate_consumers` with zero exploitable paths, record verified guards via `hb fact add`, log each tested probe via `hb attempt <hyp_id> --probe "<what was tested>"`, and close cleanly via `hb dead-end <hyp_id> --reason "<reason>"`.
 - **Workstream Child Agents (`bb-deep-swarm` workers):**

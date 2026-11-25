@@ -26,4 +26,4 @@ python -m hackbot slice run C:\Users\dashi\Documents\BB\blindtest-flash\repos\ar
 
 ## Arch Linux Deployment (`deploy/arch/`)
 
-Review and run `bash deploy/arch/install-arch.sh` on Arch Linux to install system dependencies (`python`, `sqlite`, `lsof`, `bubblewrap`, `zram-generator`, `chromium`), configure `zram` + `hackbot-heavy.slice`, export `DROID_EXECUTABLE`, stage `~/.daemon/plugins/hackbot-hq`, and enable `hackbot-gateway.service`.
+Review and run `bash deploy/arch/install-arch.sh` on Arch Linux to install system dependencies (`python`, `sqlite`, `lsof`, `bubblewrap`, `chromium`), install `hackbot-heavy.slice`, export `DROID_EXECUTABLE`, stage `~/.daemon/plugins/hackbot-hq`, and enable `hackbot-gateway.service`.

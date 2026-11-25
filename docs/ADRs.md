@@ -9,7 +9,7 @@
 
 - **Status:** Accepted (`v6 Final`)
 - **Context:**
-  - Production execution targets a barebones Arch Linux laptop (`16 GB` RAM + `zram` + `16 GB` swap) with direct raw home ISP connectivity until initial bounties fund dedicated VPN infrastructure.
+  - Production execution targets a barebones Arch Linux laptop (`16 GB` RAM) with direct raw home ISP connectivity until initial bounties fund dedicated VPN infrastructure.
   - Platform signal metrics on HackerOne are currently recalculating, creating temporary visibility constraints on signal-gated paid programs, while public non-gated VDPs, Intigriti, Bugcrowd, Web3/Immunefi, and OSS repositories remain immediately accessible.
   - External Docker-heavy intake stacks add operational fragility without a working container deployment on host.
 - **Decision:**
@@ -95,7 +95,7 @@
 - **Status:** Accepted (`v6 Final`)
 - **Context:**
   - Invoking heavy reasoning mid-loop from worker prompts hurts throughput and burns quota unnecessarily. Separate secondary reasoning providers with shared pools add complexity without measurable benefit over `Neon` via `agy`.
-  - Launching `T+0` immediate deep investigations (`MiMo` / swarm workers) provides strong speed on fresh targets, while Arch memory safety (`16 GB` RAM + `zram` + `16 GB` swap) warrants empirical measurement under real load.
+  - Launching `T+0` immediate deep investigations (`MiMo` / swarm workers) provides strong speed on fresh targets, while Arch memory safety (`16 GB` RAM) warrants empirical measurement under real load.
 - **Decision:**
   1. Trigger **`POST_RUN_REVIEW`** automatically cleanly to **`Neon` via `agy`** whenever a fresh or high-EV Conveyor run completes with **`0` claims passing Brake 1**, returning `PROMOTE_WORKSTREAM`, `DISPATCH_SLICE` (queue **1 sharper newly discovered slice** for 1 targeted Conveyor follow-up pass), or `ARCHIVE` (retiring worker-initiated ask-neon RPCs and redundant secondary overseers).
   2. Run a host **Watchdog** monitoring `runs.last_progress_at` and `loop_strike_count` to catch stalled or looping agents, auto-nudge once, and trigger **2-Family Racing / Stall-Rotation** across distinct model families when runs stagnate (plus clean backoff/retry + Discord alert if `agy` hits Google quota limits).
@@ -133,3 +133,17 @@
   3. **Single-Sprint Windows Code Build -> Staged Arch Activation + Phase 4 Solo-Conveyor Eval #2**: Multi-agent builders may implement Phases 1–3 code (including `hackbot-hq`) in one fast Windows build sprint (+ 10s offline checks) while keeping `scriptMode` and `allowSubagentsInScripts` configurable per run, then activate and verify Phases 1 -> 2 -> 3 -> 4 cleanly on Arch. Phase 4 runs **Solo-Conveyor Eval #2** (`glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, `Neon` with both `scriptMode` ON and OFF on the full `hackbot` skills/tools/`Conveyor` stack against `Arc (S1, M2)` and companion targets), compares against Eval #1 baselines, and finalizes permanent per-model production roles from data.
 - **Consequences:**
   - Clean UI ergonomics on desktop and mobile, reliable idle subscription management, and evidence-backed model assignments before sustained paid hunting.
+
+---
+
+## ADR-0009: Neon's Final Look, What Happens When It Disagrees, and Who Files (2026-11-25)
+
+- **Status:** Accepted (Operator). Changes ADR-0007's Brake 3 where they differ.
+- **Context:** ADR-0007 ran `FINAL_SUBMIT_GATE` only after ten silent minutes, and closed a finding Neon held or rejected (`held` / `dismissed`). Hackbot HQ's agreed design shows a disagreement to the Operator instead, and a finding that reproduced in the sandbox shouldn't disappear on one model's word.
+- **Decision:**
+  1. **Every agreed finding gets Neon's look**, whatever its severity, as soon as Brake 2 stages it, not at ten minutes.
+  2. **If Neon holds or rejects, the finding stays the Operator's.** It stays `pending` with Neon's note and shows as "two models split". Nothing is closed, and no fact is written, until the Operator decides.
+  3. **Auto-submit** is a switch in Hackbot HQ, off until the Operator turns it on (on for this machine since 2026-11-25). On, a finding Neon approved is filed once `auto_submit_after` passes with no Operator answer, only on HackerOne, Bugcrowd or Intigriti. Pause, Hold or the switch stops it. Filing is tried once, and "filed" is said only when the platform took it.
+  4. **An agent files it, not a script.** An agent drives `bounty-chrome` through a browser MCP and fills each platform's form itself, so a changed form doesn't break it (replaces the scripted CDP fill of ADR-0004 and spec section 2.1). **Not built yet: Stage 2.**
+- **Still holds for that agent:** only the dedicated `bounty-chrome` profile; a CAPTCHA, anti-bot check, 2FA or expired login stops it at once (`captcha_paused`) and is never worked around.
+- **To settle in Stage 2 (proposed, not decided):** it gets one finding's saved report and one program's form and no hunt tools; it can't leave the platform's site; its "filed" counts only after Hackbot itself reads the new report's address.

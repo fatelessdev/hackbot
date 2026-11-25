@@ -43,6 +43,7 @@ from .config import (
     HACKBOT_SANDBOX_PROFILE,
     HACKBOT_WORKSTREAM_PROFILE,
     HackbotConfig,
+    daemon_route,
     get_config,
     restrict_tool_ids_for,
 )
@@ -783,6 +784,7 @@ class DaemonIpcClient:
         A ``hbCapToken`` inside *droid_session* rides only the per-run
         ``QueueCommand``; the synced ``createChat`` config never carries it.
         """
+        harness, model, reasoning = daemon_route(harness, model, reasoning)
         dev_id = device_id or await self.local_device_id()
         chat_id = str(uuid.uuid4())
         _, cap_token = split_cap_token(droid_session)

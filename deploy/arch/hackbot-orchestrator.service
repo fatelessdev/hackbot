@@ -1,0 +1,16 @@
+[Unit]
+Description=Hackbot's loop: hunts what Hackbot HQ says, checks and reviews leads
+After=hackbot-gateway.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=HB_SOCKET=/run/hackbot/hb.sock
+EnvironmentFile=-%h/.config/hackbot/env
+ExecStart=%h/hackbot/.venv/bin/hb orchestrator --hq
+Restart=on-failure
+RestartSec=10s
+Slice=hackbot-heavy.slice
+
+[Install]
+WantedBy=default.target

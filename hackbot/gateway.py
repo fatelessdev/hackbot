@@ -439,18 +439,13 @@ class GatewayHandler:
             return {"ok": False, "error": str(exc)}
 
     def _op_status(self, payload: dict[str, Any]) -> dict[str, Any]:
-        targets = [dict(r) for r in self.store.list_targets()]
-        runs = [dict(r) for r in self.store.list_runs()]
-        claims = [dict(r) for r in self.store.list_claims()]
+        """Host counters only. Anything holding the socket may ask, a blind reviewer's sandbox included:
+        targets, runs and claims are read by the host from the database (``hb status``, ``hb hq``)."""
         return {
             "ok": True,
             "vpn_mode": self.config.vpn_mode,
             "deep_swarm_max": self.config.deep_swarm_max,
             "frozen_hosts": self.guard.frozen_hosts(),
-            "targets": targets,
-            "active_runs": [r for r in runs if r["status"] in ("queued", "running")],
-            "claims": claims,
-            "bootstrap_vdps_cleared": self.store.count_triaged_bootstrap_vdps(),
         }
 
     def _op_slice(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -937,6 +932,7 @@ class GatewayHandler:
             created_at=utc_now_iso(),
         )
         self.store.insert_claim(claim)
+        self.store.set_claim_words(claim_id, str(payload.get("title") or ""), str(payload.get("summary") or ""))
         # On fast_pass, NEVER permanently mark dead_end; claim is recorded and slice remains conveyor-eligible unless full kill
         if run["task_kind"] != "fast_pass":
             self.store.mark_hypothesis_status(hyp_id, "claimed")

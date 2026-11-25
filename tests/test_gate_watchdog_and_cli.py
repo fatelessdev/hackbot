@@ -14,7 +14,7 @@ from tests.conftest import make_program, make_target
 from hackbot.browse import BountyChromeSubmitter
 from hackbot.config import HackbotConfig
 from hackbot.gate import VerificationPipeline
-from hackbot.models import Claim, CleanRoomFalsifyDecision, Hypothesis, PostRunReviewDecision, Run
+from hackbot.models import Claim, CleanRoomFalsifyDecision, FinalSubmitGateDecision, Hypothesis, PostRunReviewDecision, Run
 from hackbot.pack import seal_bundle
 from hackbot.store import HuntStore
 from hackbot.util import generate_cap_token, safe_json_dumps, utc_now_iso
@@ -98,7 +98,8 @@ def _seed_claim_case(
     (raw_dir / "proof.txt").write_text("evidence", encoding="utf-8")
     sealed_dir, digest = seal_bundle(raw_dir, tmp_path / "sealed" / claim_id, metadata={"claim_id": claim_id})
 
-    py = sys.executable.replace("\\", "/")
+    # Brake 1 runs sandboxed on Linux, where the test venv isn't mounted
+    py = "/usr/bin/python3" if os.name == "posix" else sys.executable.replace("\\", "/")
     r_cmd = repro_cmd if repro_cmd is not None else f'{py} -c "import sys; sys.exit(0)"'
     n_cmd = neg_cmd if neg_cmd is not None else f'{py} -c "import sys; sys.exit(1)"'
     store.insert_claim(
@@ -227,7 +228,25 @@ def test_gate_brake1_brake2_opposite_family_and_brake3(store: HuntStore, tmp_cfg
     past_due = utc_now_iso(offset_seconds=-120)
     store.conn.execute("UPDATE claims SET auto_submit_after=? WHERE claim_id='clm_ok'", (past_due,))
     store.conn.commit()
+    # No reviewer connected: hold, never submit
+    submits_before = len(driver.calls)
     wd = Watchdog(store, pipe, config=tmp_cfg, notifier=lambda t, d: alerts.append((t, d)))
+    assert wd.sweep_expired_submit_timers()[0]["human_status"] == "held"
+    assert len(driver.calls) == submits_before
+    store.conn.execute("UPDATE claims SET human_status='pending' WHERE claim_id='clm_ok'")
+    store.conn.commit()
+
+    report = tmp_path / "final_report.md"
+    report.write_text("# Finding", encoding="utf-8")
+    pipe.final_submit_gate_invoker = lambda claim, prog: FinalSubmitGateDecision(
+        claim_id=claim["claim_id"],
+        program_handle=prog["handle"],
+        verdict="SUBMIT_APPROVED",
+        policy_exclusion_check="pass",
+        dedup_check="clear",
+        polished_title="Finding",
+        polished_markdown_path=str(report),
+    )
     swept = wd.sweep_expired_submit_timers()
     assert len(swept) == 1
     assert swept[0]["human_status"] == "auto_submitted_neon"

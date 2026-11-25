@@ -32,7 +32,7 @@
    - **Dedicated `bounty-chrome` (`~/.local/share/hackbot/bounty-chrome`):** Clean Chrome profile where Operator logs into **real** HackerOne, Bugcrowd, and Intigriti accounts ONCE — zero personal Gmail, zero banking, zero untrusted target testing. **NEVER touch real personal Chrome via CDP.**
    - **Throwaway OTP Inbox + Single Gmail Filter (No Second Bugcrowd/H1 Account):** Operator never creates a throwaway/second Bugcrowd or H1 researcher account. Auto-signup (`max 2` test accounts/target, `auto_signup_allowed = 1` default unless policy bans) uses real handle aliases (`<handle>+usera@bugcrowdninja.com` / `@wearehackerone.com`). Personal Gmail forwards **only** `to:(*@bugcrowdninja.com OR *@wearehackerone.com)` -> one dedicated throwaway OTP Gmail (`hackbot-otp@gmail.com` + App Password read by `imaplib`; CDP Gmail optional fallback).
 6. **Raw Home-ISP Seatbelts Until Bounty #1:** `<= 0.8 RPS/host`, `<= 2.5 RPS` global, automatic 15-minute host freeze on `429`/WAF challenge + Discord ping, hardcoded CDN/cloud/SSO blocklist. Mullvad WireGuard (`\$5/mo`) is funded from Bounty #1 (raises `max_rps` ceiling up to `<= 10.0` in DDL cleanly).
-7. **`T+0` `deep_swarm` Concurrency:** Allowed immediately at `T+0` on top fresh `0–48h` paid targets under configurable `deep_swarm` semaphore (initial default `1`, `<= 3` subagents, auto-yielding on `heavy_compute` builds), explicitly slated to benchmark live RAM + `8 GB zram` + `16 GB` swap on Arch Linux before scaling upward.
+7. **`T+0` `deep_swarm` Concurrency:** Allowed immediately at `T+0` on top fresh `0–48h` paid targets under configurable `deep_swarm` semaphore (initial default `1`, `<= 3` subagents, auto-yielding on `heavy_compute` builds), explicitly slated to benchmark live RAM + swap on Arch Linux before scaling upward.
 8. **`Opus 4.8` & Unified Direct Prompts:** Operator trust override — `Opus 4.8` runs directly via Droid relay (`docs/claude-plan-relay.md:33, 59-63`, stripping Claude Code system prompt with `--tools ""`) using the **exact same direct bug-bounty / security-testing prompts as the Chinese models** (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`); omit speculative classifier-fallback machinery unless a live run actually triggers a classifier.
 9. **Brake 3 `10-Min Human-First -> Neon FINAL_SUBMIT_GATE -> bounty-chrome Auto-Submit`:** Operator trust override — after passing Brakes 1 & 2, findings ping `Hackbot HQ` & Discord and start a 10-minute timer (`claims.auto_submit_after`). If silent at 10 minutes, `Neon` (`FINAL_SUBMIT_GATE`) runs a final policy/scope/dedup/writeup audit (`SUBMIT_APPROVED | HOLD | REJECT`). `SUBMIT_APPROVED` opens `bounty-chrome`, fills & submits the form (`human_status = 'auto_submitted_neon'`, storing `submission_url`), and sends confirmation. **Never bypass CAPTCHAs, anti-bot gates, 2FA, or expired logins** (`human_status = 'captcha_paused'` + immediate phone/Discord ping).
 10. **Hackbot HQ & Existing Zeron Quota Handling:**
@@ -46,7 +46,7 @@
 
 | Decision Area | Locked Now (`v6 Final`) | Deferred Until Later (`Arch` / Bounty #1) | Deferred Until After Eval #2 |
 | :--- | :--- | :--- | :--- |
-| **Runtime & Isolation** | Arch `/run/hackbot/hb.sock`, Option A `"hackbot-airgap"`, hardened `bwrap`, 3-tier `restrictToolIds` | Live RAM / `zram` / `16 GB` swap benchmark tuning `deep_swarm` semaphore | `scriptMode` ON/OFF & `allowSubagentsInScripts` defaults per model |
+| **Runtime & Isolation** | Arch `/run/hackbot/hb.sock`, Option A `"hackbot-airgap"`, hardened `bwrap`, 3-tier `restrictToolIds` | Live RAM and swap benchmark tuning `deep_swarm` semaphore | `scriptMode` ON/OFF & `allowSubagentsInScripts` defaults per model |
 | **Traffic, Browser & Auth** | `Browser A` vs `bounty-chrome`, `0.8 RPS/host`, 15m WAF freeze, real alias + throwaway OTP filter | Buy Mullvad VPN (`\$5/mo`) from Bounty #1 & raise RPS limit | — |
 | **Workflow & Hunting** | 4-Lane pipeline (`fast_pass` -> `conveyor` -> trace-inheriting `deep_swarm`), `hb slice v2`, `IntakeAdapter` | Add extra bounty platforms beyond H1, Bugcrowd, Intigriti, Web3/OSS | Exact model assignments for `fast_pass`, `conveyor`, `deep_swarm` Lead/Subagents |
 | **3 Brakes & Verification** | Deterministic Brake 1 (`gate.py`), structural `falsifier_family != builder_family`, 10m Neon `FINAL_SUBMIT_GATE` + CAPTCHA pause | First 3 `\$0` VDP calibration reports (`signal_bootstrap` -> `bounty_ev`) | Exact Brake-2 judge model per severity & bug class (`code`/`web`/`web3`) |
@@ -85,6 +85,17 @@
 
 ---
 
+## Where It Stands on Arch (2026-11-25)
+
+| Stage | Done | Left |
+|---|---|---|
+| **1. Core, airgap, source code** | Daemon and Hackbot built and installed; gateway, sandbox, offline toolchains; unattended loop (`hb orchestrator --hq`); Brakes 1 and 2 run live on made-up findings; Neon's final look run live on one | The smoke hunt on `Arc (S1, M2)`; automatic `POST_RUN_REVIEW` (the code exists, nothing calls Neon for it yet); Discord alerts (no webhook set) |
+| **2. Live web, filing** | Code for `hb browse`, sweep, OTP and scope, tested offline only | Platform sign-ins in `bounty-chrome`; OTP inbox; the filing agent (ADR-0009); live web runs (the loop refuses web targets); first 3 VDPs |
+| **3. Hackbot HQ, memory** | The page, side tab, sidebar count, auto-submit switch, Zeron `account-rotate` | RAM and swap benchmark with real swarms, then raise `deep_swarm_max`; the chip on agents' chats |
+| **4. Eval #2** | Candidate models reachable from Droid | The whole evaluation (Operator: later), then lock the roles |
+
+---
+
 ## 6. Single-Sprint Windows Build & Arch Cutover Runbook
 
 1. **Windows Build Sprint (`Phases 1–3` Code Together):**
@@ -95,7 +106,7 @@
    - Install `lsof`, `bubblewrap`; export `DROID_EXECUTABLE`; create `hackbot-otp@gmail.com` + App Password + 1-filter forward; log into real H1/Bugcrowd/Intigriti once in `~/.local/share/hackbot/bounty-chrome`; start `hackbot.gateway` on `0600` `/run/hackbot/hb.sock`.
    - Stage 1: Verify Arch sandbox (`EROFS`/`/proc/$PPID`/secret blocks), `gate.py`, and code/`Arc (S1, M2)` pipeline.
    - Stage 2: Verify `hb browse`, `hb sweep`, alias OTP, `bounty-chrome` autofill/submit, and land first 3 `\$0` VDPs (`signal_bootstrap` -> `bounty_ev`).
-   - Stage 3: Verify `hackbot-hq` Mission Control UI + built-in `account-rotate`, benchmark real Arch RAM/`zram`/`16 GB` swap headroom, and tune `deep_swarm` concurrency upward.
+   - Stage 3: Verify `hackbot-hq` Mission Control UI + built-in `account-rotate`, benchmark real Arch RAM and swap headroom, and tune `deep_swarm` concurrency upward.
    - Stage 4: Run **Solo-Conveyor Eval #2** (`glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, `Neon`; `scriptMode` ON & OFF + `allowSubagentsInScripts`) -> lock hunter roles AND Brake-2 severity/bug-type judge roles from real measurements -> fund Mullvad (`\$5/mo`) from Bounty #1.
 
 ---

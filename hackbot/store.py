@@ -251,6 +251,11 @@ class HuntStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(claims)")}
+        # title, summary: what the finding says, in plain words. submit_note: why it wasn't filed.
+        for column in ("title", "summary", "submit_note"):
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE claims ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -721,6 +726,14 @@ class HuntStore:
             """,
             asdict(c),
         )
+        self.conn.commit()
+
+    def set_submit_note(self, claim_id: str, note: str) -> None:
+        self.conn.execute("UPDATE claims SET submit_note=? WHERE claim_id=?", (note, claim_id))
+        self.conn.commit()
+
+    def set_claim_words(self, claim_id: str, title: str, summary: str) -> None:
+        self.conn.execute("UPDATE claims SET title=?, summary=? WHERE claim_id=?", (" ".join(title.split())[:120], " ".join(summary.split())[:600], claim_id))
         self.conn.commit()
 
     def get_claim(self, claim_id: str) -> sqlite3.Row | None:

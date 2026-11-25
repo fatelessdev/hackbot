@@ -1,0 +1,271 @@
+--!strict
+-- The small pieces every Hackbot HQ view draws with: its words, the strip
+-- (one segment a slice, or a lead), the page's column, its rows. On Zeron's
+-- design system throughout; every value is a token.
+
+local Text = require("@ds/text")
+local Icon = require("@ds/icon")
+local Settings = require("@ds/settings")
+local status = require("@ds/status")
+
+local M = {}
+
+-- Three hues, and greys: working, needs you, stuck.
+M.YOU, M.STUCK, M.WORKING = "$zeron.tone.info.ink", "$zeron.tone.warning.ink", "$zeron.switch.on"
+
+M.LANE = { quick = "Quick", deep = "Deep", swarm = "Swarm", review = "Review", other = "Agent" } :: { [string]: string }
+M.SEVERITY = { low = "Low", medium = "Medium", high = "High", critical = "Critical" } :: { [string]: string }
+-- A slice's state in words, in the order its legend lists them.
+M.STATES = {
+	{ key = "you", one = "for you" },
+	{ key = "swarm", one = "swarm" },
+	{ key = "deep", one = "deep" },
+	{ key = "quick", one = "quick" },
+	{ key = "stuck", one = "stuck" },
+	{ key = "done", one = "ruled out" },
+	{ key = "skim", one = "only skimmed" },
+	{ key = "none", one = "not started" },
+}
+
+function M.state_words(key: string): string
+	for _, s in M.STATES do
+		if s.key == key then
+			return s.one
+		end
+	end
+	return key
+end
+
+-- "now", "4m", "2h", "3d".
+function M.ago(seconds: any): string
+	local s = tonumber(seconds)
+	if s == nil then
+		return ""
+	elseif s < 60 then
+		return "now"
+	elseif s < 3600 then
+		return `{s // 60}m`
+	elseif s < 86400 then
+		return `{s // 3600}h`
+	end
+	return `{s // 86400}d`
+end
+
+function M.count(n: number, one: string, many: string?): string
+	return `{n} {if n == 1 then one else many or one .. "s"}`
+end
+
+function M.join(list: { string }): string
+	return table.concat(list, " · ")
+end
+
+function M.caption(t: any, tone: any?): Node
+	return Text { t, style = "caption", tone = tone or "tertiary", truncate = true, min_w = 0 }
+end
+
+function M.ring(size: number?): Node
+	return status.StatusIcon { kind = "working", size = size or 14 }
+end
+
+function M.glyph(name: any, tone: any?, size: number?): Node
+	return ui.div { shrink = 0, color = tone or "$text.tertiary", Icon { name = name, size = size or 14 } }
+end
+
+function M.name_text(t: any): Node
+	return ui.text { t, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", wrap = true, min_w = 0 }
+end
+
+-- A segment: hollow is skimmed, solid is read properly; grey done, violet
+-- running; a running swarm twice as tall. `h` is a plain segment's height.
+local function segment(state: string, h: number, dim: () -> boolean, props: { [string]: any }): Node
+	local hollow = state == "quick" or state == "skim"
+	local fill = ({ you = M.YOU, swarm = M.WORKING, deep = M.WORKING, checking = M.WORKING, stuck = M.STUCK, agreed = M.YOU, done = "$text.disabled", stopped = "$text.disabled", none = "$zeron.secondary.bg" } :: { [string]: string })[state]
+	return ui.column {
+		grow = 1,
+		basis = 0,
+		min_w = 0,
+		h = "100%",
+		justify = "center",
+		cursor = if props.on_click then "pointer" else nil,
+		on_hover = props.on_hover,
+		on_click = props.on_click,
+		opacity = function(): number
+			return if dim() then 0.35 elseif state == "none" then 0.6 else 1
+		end,
+		ui.div {
+			w_full = true,
+			h = if state == "swarm" then h * 2 else h,
+			rounded = "$radius.sm",
+			bg = if hollow then "#00000000" else fill,
+			border = if hollow then 1 else 0,
+			border_color = if state == "quick" then M.WORKING else "$border.strong",
+		},
+	}
+end
+
+-- The strip: `items` (a function) gives `{ id, name, state }`s. Hovered, a
+-- segment names itself in the line under it, which is always there (nothing
+-- moves); `rest` is what that line says otherwise. Keyed by each segment's
+-- identity and state: a reading that changes nothing makes nothing again.
+M.Strip = ui.component(function(props: { items: () -> { any }, rest: (() -> string)?, over: State<any>?, h: number?, only: (() -> string?)?, on_pick: ((id: string) -> ())?, quiet: boolean? }): Node
+	local mine = ui.use_state(nil :: any)
+	local over = props.over or mine
+	local h = props.h or 6
+	local list = ui.computed(props.items)
+	return ui.column {
+		w_full = true,
+		gap = "$zeron.space.tight",
+		ui.row {
+			w_full = true,
+			h = h * 2,
+			gap = "$zeron.space.hair",
+			items = "center",
+			ui.each(list, function(item: any): Node
+				return segment(item.state, h, function(): boolean
+					local f = if props.only then props.only() else nil
+					return f ~= nil and f ~= item.state
+				end, {
+					on_hover = if item.name
+						then function(inside: boolean)
+							if inside then
+								over:set(item)
+							elseif over:peek() == item then
+								over:set(nil)
+							end
+						end
+						else nil,
+					on_click = if props.on_pick and item.id
+						then function()
+							(props.on_pick :: any)(item.id)
+						end
+						else nil,
+				})
+			end, {
+				key = function(item: any): any
+					return `{item.id}|{item.state}`
+				end,
+				direction = "row",
+				w_full = true,
+				h_full = true,
+				gap = "$zeron.space.hair",
+			}),
+		},
+		if props.quiet then nil else M.caption(function(): string
+			local o = over:get()
+			return if o then `{o.name} · {M.state_words(o.state)}` elseif props.rest then props.rest() else ""
+		end),
+	}
+end)
+
+-- The page's column: scrolling, at a reading width, its gutter tightening
+-- in a narrow pane; its width kept in `width`.
+function M.page(width: State<number>, ...: Node): Node
+	local function gutter(): string
+		return if width:get() < 640 then "$space.4" else "$space.6"
+	end
+	return ui.column {
+		w_full = true,
+		h_full = true,
+		on_resize = function(sz: any)
+			local v = if type(sz) == "table" then (sz.w or sz.width) else sz
+			if type(v) == "number" and v > 0 and math.floor(v) ~= width:peek() then
+				width:set(math.floor(v))
+			end
+		end,
+		ui.scroll {
+			w_full = true,
+			h_full = true,
+			fade = { 16, 16 },
+			fade_overflow = true,
+			ui.column {
+				w_full = true,
+				items = "center",
+				px = gutter,
+				pt = gutter,
+				pb = "$space.6",
+				ui.column { w_full = true, max_w = ui.raw(860, "a reading column"), gap = "$space.6", ... },
+			},
+		},
+	}
+end
+
+-- Words that can be pressed: no box of their own.
+function M.link(props: { id: string?, label: string, on_click: () -> (), [number]: Node }): Node
+	local p: { [any]: any } = {
+		id = props.id,
+		role = "button",
+		label = props.label,
+		focusable = true,
+		self = "start",
+		shrink = 0,
+		gap = "$zeron.space.tight",
+		items = "center",
+		cursor = "pointer",
+		color = "$text.tertiary",
+		hover = { color = "$text.secondary" },
+		focus = { outline = 1, outline_offset = 2, outline_color = "$focus.ring" },
+		on_click = props.on_click,
+	}
+	for i, c in ipairs(props :: any) do
+		p[i] = c
+	end
+	return ui.row(p)
+end
+
+-- A line of what happened.
+function M.event(e: any, open: (() -> ())?): Node
+	return ui.row {
+		w_full = true,
+		gap = "$space.3",
+		items = "center",
+		h = 28,
+		px = Settings.inset(),
+		rounded = "$radius.md",
+		hover = if open then { bg = "$hover" } else nil,
+		cursor = if open then "pointer" else nil,
+		on_click = open,
+		if e.icon == "working" then M.ring() else M.glyph(e.icon),
+		Text { e.title, style = "caption", truncate = true, min_w = 0, shrink = 0 },
+		Text { e.under or "", style = "caption", tone = "tertiary", truncate = true, grow = 1, min_w = 0 },
+		M.caption(M.ago(e.at)),
+	}
+end
+
+-- What opens under a thing to take some words: a box, Send and Cancel.
+M.Ask = ui.component(function(props: { open: State<boolean>, placeholder: string, send: string, busy: () -> boolean, on_send: (text: string) -> () }): Node
+	local TextArea = require("@ds/text_area")
+	local Button = require("@ds/button")
+	local text = ui.use_state("")
+	return ui.show(function(): boolean
+		return props.open:get()
+	end, ui.column {
+		w_full = true,
+		gap = "$space.2",
+		TextArea { value = text, placeholder = props.placeholder, rows = 2, w_full = true },
+		ui.row {
+			gap = "$space.2",
+			Button {
+				props.send,
+				tone = "secondary",
+				size = "sm",
+				busy = props.busy,
+				on_click = function()
+					if string.match(text:peek(), "%S") then
+						props.on_send(text:peek())
+						text:set("")
+					end
+				end,
+			},
+			Button {
+				"Cancel",
+				tone = "ghost",
+				size = "sm",
+				on_click = function()
+					props.open:set(false)
+				end,
+			},
+		},
+	})
+end)
+
+return M

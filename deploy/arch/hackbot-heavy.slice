@@ -1,5 +1,5 @@
 [Slice]
-Description=Hackbot v6 Heavy Compute & Deep Swarm Memory Cap (16 GB RAM + 8 GB zram + 16 GB swap)
+Description=Hackbot v6 Heavy Compute & Deep Swarm Memory Cap (16 GB RAM)
 MemoryAccounting=true
 MemoryHigh=11G
 MemoryMax=13G

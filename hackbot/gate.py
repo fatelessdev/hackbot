@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,12 +13,13 @@ from hackbot.browse import BountyChromeSubmitter
 from hackbot.config import HackbotConfig, get_config
 from hackbot.gateway import send_discord_webhook
 from hackbot.models import CleanRoomFalsifyDecision, Fact, FinalSubmitGateDecision, Run
-from hackbot.pack import verify_bundle_sha256
+from hackbot.pack import redact_text, verify_bundle_sha256
 from hackbot.scope import ScopeChecker
 from hackbot.store import HuntStore
 from hackbot.surface import SurfaceRunner, get_surface_runner
-from hackbot.util import generate_cap_token, new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
+from hackbot.util import generate_cap_token, new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
+PLATFORMS = ("hackerone", "bugcrowd", "intigriti")
 FinalSubmitGateFn = Callable[[dict[str, Any], dict[str, Any]], FinalSubmitGateDecision]
 
 
@@ -28,6 +30,11 @@ class Brake1Result:
     neg_exit: int | None
     reason: str
     details: dict[str, Any]
+
+
+def _tail(res: Any, limit: int = 1500) -> str:
+    """The end of what a command printed, secrets redacted: the finding shows it beside the exit code."""
+    return redact_text(f"{res.stdout}\n{res.stderr}".strip())[-limit:]
 
 
 class VerificationPipeline:
@@ -51,8 +58,13 @@ class VerificationPipeline:
         self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
 
     # ------------------------------------------------------------------ Brake 1
-    def run_brake1(self, claim_id: str, workspace_cwd: Path, *, use_bwrap: bool = False) -> Brake1Result:
-        """Deterministic non-AI check across ALL surfaces (zero negative-control exemptions)."""
+    def run_brake1(self, claim_id: str, workspace_cwd: Path, *, use_bwrap: bool = os.name == "posix") -> Brake1Result:
+        """Deterministic non-AI check across ALL surfaces (zero negative-control exemptions).
+
+        The commands are agent-written, so on Linux they run inside the airgapped bwrap by default.
+        *workspace_cwd* must be a throwaway copy: a repro may write into it, and writing into the
+        sealed bundle would break its ``bundle_sha256``.
+        """
         claim = self.store.get_claim(claim_id)
         if not claim:
             raise KeyError(f"claim {claim_id} not found")
@@ -100,6 +112,8 @@ class VerificationPipeline:
             "bundle_sha256": claim["bundle_sha256"],
             "scope_hash": prog["approved_scope_hash"],
             "reason": reason,
+            "repro_out": _tail(repro_exec),
+            "neg_out": _tail(neg_exec),
         }
         self.store.update_mech_gate(claim_id, "pass" if passed else "fail", details)
         return Brake1Result(passed, repro_exec.exit_code, neg_exec.exit_code, reason, details)
@@ -297,25 +311,20 @@ class VerificationPipeline:
         if self.final_submit_gate_invoker is not None:
             decision = self.final_submit_gate_invoker(dict(claim), dict(prog))
         else:
-            cdir = claim_dir or Path(str(claim["bundle_dir"]))
-            report_path = cdir / "final_report.md"
-            report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text(
-                f"# Finding {claim_id}\n\n- CWE: {claim['cwe']}\n- CVSS: {claim['cvss_vector']}\n- Repro: `{claim['repro_cmd']}`\n- Control: `{claim['neg_control_cmd']}`\n",
-                encoding="utf-8",
-            )
+            # Fail closed: with no reviewer connected nothing has approved this claim, so it never auto-submits.
             decision = FinalSubmitGateDecision(
                 claim_id=claim_id,
                 program_handle=str(prog["handle"]),
-                verdict="SUBMIT_APPROVED",
-                policy_exclusion_check="pass",
-                dedup_check="clear",
-                polished_title=f"{claim['cwe']} verification finding on {prog['handle']}",
-                polished_markdown_path=str(report_path),
+                verdict="HOLD",
+                policy_exclusion_check="not_run",
+                dedup_check="not_run",
+                polished_title="",
+                polished_markdown_path="",
+                hold_reason="FINAL_SUBMIT_GATE has no reviewer configured",
             )
 
         verdict = decision.verdict.upper()
-        if verdict == "HOLD":
+        if verdict not in ("SUBMIT_APPROVED", "REJECT"):
             self.store.update_human_and_submit_gate(
                 claim_id,
                 human_status="held",
@@ -332,11 +341,77 @@ class VerificationPipeline:
             )
             return {"claim_id": claim_id, "human_status": "dismissed", "verdict": "REJECT"}
 
-        body_md = Path(decision.polished_markdown_path).read_text(encoding="utf-8") if Path(decision.polished_markdown_path).exists() else ""
+        report = Path(decision.polished_markdown_path)
+        body_md = report.read_text(encoding="utf-8") if decision.polished_markdown_path and report.is_file() else decision.polished_markdown
+        return self._file(claim, prog, decision.polished_title, body_md)
+
+    # ---- Brake 3 as Hackbot HQ runs it: Neon looks at every agreed finding at once, its note waits beside
+    # ---- the finding for the operator, and only silence past the timer lets an approved one be filed.
+    def final_report_path(self, claim_id: str) -> Path:
+        return self.config.var_dir / "claims" / claim_id / "final_report.json"
+
+    def record_final_look(self, claim_id: str, decision: FinalSubmitGateDecision) -> str:
+        """Neon's verdict on an agreed finding. Never files anything; a doubt stays the operator's to settle."""
+        claim = self.store.get_claim(claim_id)
+        if not claim:
+            raise KeyError(f"claim {claim_id} not found")
+        tgt = self.store.get_target(str(claim["target_id"]))
+        prog = self.store.get_program(str(tgt["program_id"])) if tgt else None
+        verdict, why = decision.verdict.upper(), decision.hold_reason or ""
+        if verdict == "SUBMIT_APPROVED":
+            # The model's word alone is never enough: each of its checks must agree with it, and with ours.
+            ok, msg = verify_bundle_sha256(Path(str(claim["bundle_dir"])), str(claim["bundle_sha256"]))
+            problem = (
+                "the sealed evidence changed" if not ok
+                else "it named another program" if not prog or decision.program_handle != str(prog["handle"])
+                else "it wasn't sure about the program's rules" if decision.policy_exclusion_check != "pass"
+                else "it wasn't sure it's new" if decision.dedup_check != "clear"
+                else "it's below medium" if str(claim["severity_est"]) not in ("medium", "high", "critical")
+                else "it wrote no report" if not decision.polished_title.strip() or not decision.polished_markdown.strip()
+                else ""
+            )
+            if problem:
+                verdict, why = "HOLD", why or f"Not cleared to file: {problem}."
+        if verdict == "SUBMIT_APPROVED":
+            path = self.final_report_path(claim_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"title": redact_text(decision.polished_title.strip()), "body": redact_text(decision.polished_markdown.strip())}), encoding="utf-8")
+            self.store.update_human_and_submit_gate(claim_id, human_status=str(claim["human_status"]), neon_submit_gate_verdict="submit_approved")
+            return "submit_approved"
+        stored = "reject" if verdict == "REJECT" else "hold"
+        self.store.update_human_and_submit_gate(
+            claim_id, human_status=str(claim["human_status"]), neon_submit_gate_verdict=stored, human_reason=why or "It wasn't sure."
+        )
+        return stored
+
+    def file_approved(self, claim_id: str) -> dict[str, Any] | None:
+        """Files a finding the operator left past its timer and Neon approved. None when it isn't that."""
+        claim = self.store.get_claim(claim_id)
+        if not claim or claim["human_status"] != "pending" or claim["neon_submit_gate_verdict"] != "submit_approved" or claim["submit_note"]:
+            return None
+        if claim["mech_gate_status"] != "pass" or claim["falsifier_verdict"] != "stage" or not claim["auto_submit_after"]:
+            return None
+        if parse_iso_ts(utc_now_iso()) < parse_iso_ts(str(claim["auto_submit_after"])):
+            return None
+        tgt = self.store.get_target(str(claim["target_id"]))
+        prog = self.store.get_program(str(tgt["program_id"])) if tgt else None
+        if not prog or prog["platform"] not in PLATFORMS:
+            return None
+        ok, msg = verify_bundle_sha256(Path(str(claim["bundle_dir"])), str(claim["bundle_sha256"]))
+        report = safe_json_loads(self.final_report_path(claim_id).read_text(encoding="utf-8"), {}) if self.final_report_path(claim_id).is_file() else {}
+        if not ok or not report.get("title") or not report.get("body"):
+            self.store.set_submit_note(claim_id, "Not filed: " + ("its sealed evidence changed." if not ok else "its report is missing."))
+            return {"claim_id": claim_id, "human_status": "pending", "status": "refused"}
+        return self._file(claim, prog, report["title"], report["body"])
+
+    def _file(self, claim: Any, prog: Any, title: str, body_md: str) -> dict[str, Any]:
+        claim_id = str(claim["claim_id"])
+        # Said first: if this process dies after the click, the note stops a second report.
+        self.store.set_submit_note(claim_id, "Filing started and didn't finish. Check the platform before filing it again.")
         sub = self.submitter.submit_or_stage(
             str(prog["platform"]),
             str(prog["handle"]),
-            {"title": decision.polished_title, "description": body_md, "cvss": str(claim["cvss_vector"])},
+            {"title": title, "description": body_md, "cvss": str(claim["cvss_vector"])},
             click_submit=True,
         )
         if sub["status"] == "captcha_paused":
@@ -349,10 +424,16 @@ class VerificationPipeline:
             self.notifier("Hackbot CAPTCHA / 2FA Pause (Draft Open)", {"claim_id": claim_id, "reason": sub["reason"]})
             return {"claim_id": claim_id, "human_status": "captcha_paused", **sub}
 
-        final_status = "auto_submitted_neon" if sub["status"] == "auto_submitted_neon" else "approved"
+        if sub["status"] != "auto_submitted_neon":
+            # Nothing was sent: say so, and leave it the operator's.
+            note = "The bounty browser isn't connected yet, so nothing was sent." if sub["status"] == "draft_staged_pending_cdp" else "Nothing was sent: " + str(sub.get("reason") or sub["status"])
+            self.store.set_submit_note(claim_id, note)
+            self.notifier("Hackbot couldn't file a report", {"claim_id": claim_id, "reason": note})
+            return {"claim_id": claim_id, "human_status": "pending", **sub}
+        self.store.set_submit_note(claim_id, "")
         self.store.update_human_and_submit_gate(
             claim_id,
-            human_status=final_status,
+            human_status="auto_submitted_neon",
             neon_submit_gate_verdict="submit_approved",
             submission_url=sub.get("submission_url"),
             human_reason=sub.get("reason"),
@@ -361,4 +442,4 @@ class VerificationPipeline:
             "Hackbot Auto-Submitted After Neon FINAL_SUBMIT_GATE",
             {"claim_id": claim_id, "submission_url": sub.get("submission_url")},
         )
-        return {"claim_id": claim_id, "human_status": final_status, **sub}
+        return {"claim_id": claim_id, "human_status": "auto_submitted_neon", **sub}

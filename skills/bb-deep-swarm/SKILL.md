@@ -72,5 +72,5 @@ Never rubber-stamp a subagent's finding! Before calling `hb claim submit`, the L
 2. **Zero-Exemption Repro + Negative Control:** Re-run BOTH `repro_cmd` and `neg_control_cmd` yourself in the workspace inside `bwrap` (`cargo test` / `go test` / `pytest` / `forge test` / `hb replay`) and verify real impact meets `precommitted_bar`.
 3. **Sibling Sweep:** Check `var/twins/<program>/` for identical unguarded siblings before closing out.
 4. **Seal & Record:** Submit via:
-   `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"]`
+   `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"] --title "<what the bug does, a short plain statement>" --summary "<one or two plain sentences: who can do what, and the harm>"`
    with unique `dedup_fingerprint`, persist durable architectural discoveries via `hb fact add`, log tested probes via `hb attempt <hyp_id> --probe "<what was tested>"`, call `hb dead-end <hyp_id> --reason "<reason>"` only on genuinely exhausted assigned hypotheses, and **archive all subagents (`ArchiveAgent`)** before exit.

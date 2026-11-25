@@ -252,6 +252,7 @@ class FinalSubmitGateDecision:
     polished_markdown_path: str
     target_browser_profile: str = "bounty-chrome"
     hold_reason: str | None = None
+    polished_markdown: str = ""
 
 
 @dataclass(slots=True)

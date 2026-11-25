@@ -63,7 +63,7 @@ Every claim MUST pass Brake 1 (`gate.py`) deterministically:
 2. **`neg_control_cmd`**: paired deterministic command proving the same endpoint rejects an unauthenticated/invalid request OR behaves properly on `user_a`'s own authorized baseline—confirming the target isn't intentionally public data.
 3. **Standalone `conveyor` runs:**
    - **Bundle & Submit:** Prepare `./bundle/` with `flow_id` references (redacted by `pack.py` on host), exact HTTP/GraphQL diffs, `root_cause_hash`, unique `dedup_fingerprint`, honest CVSS/CWE, `repro_cmd`, and `neg_control_cmd`. Submit via:
-     `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"]`
+     `hb claim submit --hyp <hyp_id> --bundle <bundle_dir> --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> --root-cause-hash <hash> --repro "<cmd>" --neg-control "<cmd>" [--endpoint <sym>] [--bar "<bar>"] --title "<what the bug does, a short plain statement>" --summary "<one or two plain sentences: who can do what, and the harm>"`
      and log durable facts via `hb fact add`.
    - **Clean `hb dead-end`:** If all boundaries and multi-actor paths on the slice are cleanly enforced, record verified middleware/auth facts (`hb fact add`), log tested probes via `hb attempt <hyp_id> --probe "<what was tested>"`, and close via `hb dead-end <hyp_id> --reason "<reason>"`.
 4. **Workstream Child Agents (`bb-deep-swarm` workers):**

@@ -249,7 +249,7 @@ CREATE TABLE IF NOT EXISTS claims (
 2. **`deep_swarm` (Never Starts From Scratch):**
    - Always receives Target Brief, prior `claims`, `dead_end` + `attempt_hashes_json`, and `observations`/`hb slice`/`var/twins/` traces.
    - Triggers strictly via: (1) `T+0` immediate parallel on `1–2` hardest slices of top `0–48h` paid drops alongside `fast_pass` & `conveyor`, (2) `POST_RUN_REVIEW` when a fresh/high-EV Conveyor run ends with **`0` claims passing Brake 1** (`PROMOTE_WORKSTREAM` -> `deep_swarm`; `DISPATCH_SLICE` -> **1 sharper slice** queued for 1 Conveyor pass; `ARCHIVE` -> park target), or (3) optional paid Low/Med chain escalation.
-3. **Brake 3 (`10-Min Human-First -> Neon FINAL_SUBMIT_GATE -> Auto-Submit`):**
+3. **Brake 3 (`10-Min Human-First -> Neon FINAL_SUBMIT_GATE -> Auto-Submit`)** (ADR-0009 is newer: Neon looks at once, a HOLD or REJECT stays with the Operator, an agent files through a browser MCP)**:**
    - Passed claim pings `Hackbot HQ` & Discord and sets `auto_submit_after = created_at + 10 min`.
    - Reply `< 10 min` -> apply Operator choice (`approved` / `held` / `dismissed`).
    - No reply at `10 min` -> run `Neon` `FINAL_SUBMIT_GATE` (`SUBMIT_APPROVED | HOLD | REJECT`). `SUBMIT_APPROVED` fills & submits the live form inside **`bounty-chrome`** (`human_status = 'auto_submitted_neon'`, persists `submission_url`, pings Discord/phone). CAPTCHA / 2FA / expired login -> immediate stop (`human_status = 'captcha_paused'`) + phone/Discord alert with draft open.
@@ -391,11 +391,13 @@ CREATE TABLE IF NOT EXISTS claims (
   "policy_exclusion_check": "pass",
   "dedup_check": "clear",
   "polished_title": "Missing ownership verification on project transfer endpoint",
-  "polished_markdown_path": "/home/operator/hackbot/var/claims/clm_01J/final_report.md",
+  "polished_markdown": "## Summary\n...",
   "target_browser_profile": "bounty-chrome",
   "hold_reason": null
 }
 ```
+
+*As built (2026-11-25):* Neon looks at **every** `stage` claim at once, through Daemon (`agy` is Daemon's `antigravity`; `config.daemon_route`), from its prompt alone and with every tool call refused; the host re-checks its answer and saves the report (`gate.py` `record_final_look`). `HOLD` and `REJECT` leave the claim `pending` with Neon's note ("two models split" in Hackbot HQ) instead of closing it. An approved claim is filed (`file_approved`) once `auto_submit_after` passes with no Operator answer, only while Hackbot HQ's auto-submit is on and hunting isn't paused, and only for a HackerOne, Bugcrowd or Intigriti program. The `bounty-chrome` driver isn't written yet (Stage 2): until it is, the claim stays the Operator's and says nothing was sent.
 
 *Valid `verdict` values:* `"SUBMIT_APPROVED"`, `"HOLD"`, `"REJECT"`. Only `SUBMIT_APPROVED` submits in `bounty-chrome`; any CAPTCHA, anti-bot prompt, 2FA, or expired session sets `human_status = 'captcha_paused'` immediately without bypass attempts.
 
@@ -452,7 +454,7 @@ CREATE TABLE IF NOT EXISTS claims (
 2. **Arch Live Integration Suite:**
    - Socket permissions (`0600` `/run/hackbot/hb.sock`), token scoping (`falsifier` denied other claims), hardened `bwrap` escape tests (confirming `/proc/$PPID`, `~/.ssh`, env secrets, raw DNS/TCP blocked), `<= 0.8 RPS/host` + `15-min` `429`/WAF freeze trigger, Hybrid Browser A `Fetch.enable` payload capture, `imaplib` OTP test, and `bounty-chrome` CDP `Stage Draft` verification.
 3. **Arch Memory & Swap Benchmark:**
-   - Benchmark live `16 GB` RAM + `8 GB zram` + `16 GB` swap headroom under `deep_swarm = 1` (`<= 3` subagents) plus concurrent `heavy_compute` build yields; increase `deep_swarm` concurrency threshold only after empirical verification.
+   - Benchmark live `16 GB` RAM and swap headroom under `deep_swarm = 1` (`<= 3` subagents) plus concurrent `heavy_compute` build yields; increase `deep_swarm` concurrency threshold only after empirical verification.
 4. **Phase 4 Solo-Conveyor Eval #2 Matrix (Role-Agnostic Until Proven):**
    - Evaluate `glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, and `Neon` individually across the real `hackbot` Gateway, `hb slice v2`, skills, and `Conveyor` harness with **`scriptMode` `on` and `off`** (plus `allowSubagentsInScripts`) on `Arc (S1, M2)` and companion cases, then assign permanent production roles from measured precision/latency/token ratios.
 
@@ -472,5 +474,5 @@ CREATE TABLE IF NOT EXISTS claims (
 - **Windows Build Sprint (Phases 1–3 Code):** Multi-agent builders implement all Python host modules, `daemon-v2` `"hackbot-airgap"` / `workstream_launch.rs` diffs, and the lean UI-only `~/.daemon/plugins/hackbot-hq` Luau plugin (`zeron-plugin.json`, `init.luau`, `zeron.luau`) in one fast build sprint, validated via 10s offline Windows checks (`pytest`, Cargo/TypeScript checks, 1 `hb slice` dry-run on `Arc (S1, M2)`).
 - **Stage 1 (Phase 1 Arch Bring-Up):** Verify `hackbot.gateway` (`hb.sock`), `9+3` SQLite store, `IntakeAdapter`, `SurfaceRunner` (`code`/`web3`), `daemon-v2` airgap, `hb slice v2`, 3-Brake pipeline (`gate.py`, clean-room Falsifier, 10-min `FINAL_SUBMIT_GATE`), Watchdog + `POST_RUN_REVIEW`, native `SidebarSectionChange` `"Hackbot HQ"`, and Discord alerts live on Arch.
 - **Stage 2 (Phase 2 Arch Bring-Up):** Activate Hybrid Browser A `@opencode/browse` broker (`hb browse`), `hb sweep` (`sweep_id_swap`), `hb replay --set`, `imaplib` throwaway OTP reader + H1/Bugcrowd alias filter, `bounty-chrome` CDP autofill/submit, and live SaaS (`web`) runs starting with 3 fast-triaging `\$0` VDPs under `signal_bootstrap` -> `bounty_ev`.
-- **Stage 3 (Phase 3 Arch Bring-Up):** Activate `hackbot-hq` user plugin (`~/.daemon/plugins/hackbot-hq` alongside built-in `account-rotate`) and run live Arch RAM / `zram` / `16 GB` swap `deep_swarm` benchmarks to tune concurrency upward.
+- **Stage 3 (Phase 3 Arch Bring-Up):** Activate `hackbot-hq` user plugin (`~/.daemon/plugins/hackbot-hq` alongside built-in `account-rotate`) and run live Arch RAM and swap `deep_swarm` benchmarks to tune concurrency upward.
 - **Stage 4 (Phase 4 Evaluation):** Run Solo-Conveyor Eval #2 (`scriptMode` ON & OFF across all candidate models) -> lock permanent hunter AND Brake-2 per-severity / per-bug-type judge roles -> fund Mullvad WireGuard (`\$5/mo`) from Bounty #1.

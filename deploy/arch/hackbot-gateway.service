@@ -14,7 +14,7 @@ Environment=HACKBOT_WORK_DIR=%h/hackbot/work
 Environment=DROID_EXECUTABLE=%h/.local/bin/droid
 EnvironmentFile=-%h/.config/hackbot/env
 ExecStartPre=/usr/bin/mkdir -p %h/.local/share/hackbot/bounty-chrome %h/hackbot/var/logs %h/hackbot/var/twins %h/hackbot/var/flows %h/hackbot/work
-ExecStart=%h/hackbot/.venv/bin/hb daemon --socket /run/hackbot/hb.sock
+ExecStart=%h/hackbot/.venv/bin/hb --socket /run/hackbot/hb.sock daemon
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal

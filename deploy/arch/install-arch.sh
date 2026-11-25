@@ -6,17 +6,12 @@ PLUGIN_DST="${ZERON_DATA_DIR:-$HOME/.daemon}/plugins/hackbot-hq"
 
 echo "[hackbot-arch] Installing required Arch packages..."
 sudo pacman -S --needed --noconfirm \
-  python python-pip sqlite lsof bubblewrap zram-generator chromium git ripgrep \
+  python python-pip sqlite lsof bubblewrap chromium git ripgrep \
   go curl unzip base-devel util-linux
 # rustup conflicts with the distro `rust` package; keep an existing rust install as-is.
 if ! pacman -Qq rust >/dev/null 2>&1; then
   sudo pacman -S --needed --noconfirm rustup
 fi
-
-echo "[hackbot-arch] Configuring zram (8 GB target on 16 GB host)..."
-sudo install -Dm644 "${REPO_ROOT}/deploy/arch/zram-generator.conf" /etc/systemd/zram-generator.conf
-sudo systemctl daemon-reload
-sudo systemctl start systemd-zram-setup@zram0.service || true
 
 echo "[hackbot-arch] Creating 0700 state and /run/hackbot directories..."
 install -d -m 0700 \
@@ -68,6 +63,10 @@ fi
 if [ ! -x "$HOME/.foundry/bin/forge" ]; then
   FOUNDRY_DIR="$HOME/.foundry" "$HOME/.foundry/bin/foundryup"
 fi
+# foundryup links bin/* absolutely into $HOME, which sandboxes never see: make them relative.
+for link in "$HOME/.foundry/bin"/*; do
+  if [ -L "${link}" ]; then ln -sfnr "$(readlink -f "${link}")" "${link}"; fi
+done
 
 echo "[hackbot-arch] Installing semgrep, slither-analyzer, solc-select into ${HB_TOOLS}/venv..."
 [ -x "${HB_TOOLS}/venv/bin/python" ] || python -m venv "${HB_TOOLS}/venv"
@@ -87,6 +86,8 @@ else
 fi
 
 echo "[hackbot-arch] Pre-fetching solc builds for offline forge (${HB_SOLC_VERSIONS})..."
+# svm uses ~/.svm only if it exists, else ~/.local/share/svm: create it before forge runs.
+install -d "$HOME/.svm"
 solc_tmp="$(mktemp -d)"
 mkdir -p "${solc_tmp}/src"
 printf '[profile.default]\nsrc = "src"\noffline = false\n' > "${solc_tmp}/foundry.toml"
@@ -112,8 +113,21 @@ if [ ! -x "${HB_TOOLS}/bin/katana" ] || [ "${HB_PD_UPGRADE:-0}" = 1 ]; then
   CGO_ENABLED=1 GOBIN="${HB_TOOLS}/bin" go install "github.com/projectdiscovery/katana/cmd/katana@${HB_PD_VERSION}"
 fi
 
+echo "[hackbot-arch] Installing hb for airgapped sessions and the host shell..."
+# Sandboxes mount ~/go/bin as /opt/hb-cache/gobin (on their PATH) but not this checkout, so
+# they get hb as one stdlib-only file. Rerun this script after changing hackbot/*.py.
+hb_tmp="$(mktemp -d)"
+mkdir "${hb_tmp}/app"
+cp -r "${REPO_ROOT}/hackbot" "${hb_tmp}/app/hackbot"
+find "${hb_tmp}/app" -name __pycache__ -prune -exec rm -rf {} +
+printf 'from hackbot.hb import main\nraise SystemExit(main())\n' > "${hb_tmp}/app/__main__.py"
+python -m zipapp "${hb_tmp}/app" -p '/usr/bin/python3 -I' -c -o "$HOME/go/bin/hb"
+rm -rf "${hb_tmp}"
+# The hackbot-hq plugin runs hb by name from the login shell's PATH.
+install -d "$HOME/.local/bin"
+ln -sfn "${REPO_ROOT}/.venv/bin/hb" "$HOME/.local/bin/hb"
+
 echo "[hackbot-arch] Linking neutral cache mounts under ${HB_CACHE}..."
-install -d "$HOME/.svm"
 for pair in \
   "rustup:$HOME/.rustup" \
   "cargo:$HOME/.cargo" \
@@ -143,15 +157,34 @@ unit_tmp="$(mktemp)"
 sed "s#%h/hackbot/.venv#${REPO_ROOT}/.venv#g" "${REPO_ROOT}/deploy/arch/hackbot-gateway.service" > "${unit_tmp}"
 install -Dm644 "${unit_tmp}" "$HOME/.config/systemd/user/hackbot-gateway.service"
 rm -f "${unit_tmp}"
+# Hackbot's loop: installed, not started. Hackbot HQ starts it, and nothing hunts until it says so.
+unit_tmp="$(mktemp)"
+sed "s#%h/hackbot/.venv#${REPO_ROOT}/.venv#g" "${REPO_ROOT}/deploy/arch/hackbot-orchestrator.service" > "${unit_tmp}"
+install -Dm644 "${unit_tmp}" "$HOME/.config/systemd/user/hackbot-orchestrator.service"
+rm -f "${unit_tmp}"
 systemctl --user daemon-reload
 systemctl --user enable --now hackbot-gateway.service || true
 
 echo "[hackbot-arch] Staging lean UI-only plugin at ${PLUGIN_DST}..."
 install -d -m 0700 "${PLUGIN_DST}"
-install -Dm644 "${REPO_ROOT}/plugin/hackbot-hq/zeron-plugin.json" "${PLUGIN_DST}/zeron-plugin.json"
-install -Dm644 "${REPO_ROOT}/plugin/hackbot-hq/init.luau" "${PLUGIN_DST}/init.luau"
-install -Dm644 "${REPO_ROOT}/plugin/hackbot-hq/zeron.luau" "${PLUGIN_DST}/zeron.luau"
-echo "[hackbot-arch] Note: sign plugin with Zeron create_plugin / zeron plugin sign if Zeron strict signing is active."
+install -m644 "${REPO_ROOT}"/plugin/hackbot-hq/*.luau "${PLUGIN_DST}/"
+# A signature you put there ("It's mine" in Daemon) is kept; Daemon signs the new files again itself.
+/usr/bin/python3 -I - "${REPO_ROOT}/plugin/hackbot-hq/zeron-plugin.json" "${PLUGIN_DST}/zeron-plugin.json" <<'PY'
+import json, os, pathlib, sys
+src, dst = map(pathlib.Path, sys.argv[1:])
+new = json.loads(src.read_text(encoding="utf-8"))
+try:
+    old = json.loads(dst.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    old = {}
+if {k: v for k, v in old.items() if k not in ("signature", "author")} != new:
+    new.update({k: old[k] for k in ("author", "signature") if k in old})
+    tmp = dst.with_name(".zeron-plugin.json.new")
+    tmp.write_text(json.dumps(new, indent=2) + "\n", encoding="utf-8")
+    tmp.chmod(0o644)
+    os.replace(tmp, dst)
+PY
+echo "[hackbot-arch] First install: allow Hackbot HQ in Daemon with \"It's mine...\" then \"Sign as mine\", so updates don't ask again."
 
 echo "[hackbot-arch] Linking Hackbot skills into ~/.factory/skills..."
 install -d -m 0700 "$HOME/.factory/skills"

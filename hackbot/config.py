@@ -54,6 +54,18 @@ BLOCKED_TOOLS: tuple[str, ...] = (
 HACKBOT_SANDBOX_PROFILE = "hackbot-airgap"
 HACKBOT_WORKSTREAM_PROFILE = "hackbot-hq"
 DEFAULT_DROID_HARNESS = "acp.daemon-droid"
+# The database and the spec say ``agy``; Daemon's id for the same agent, and the effort it takes apart from the model.
+DAEMON_HARNESS = {"agy": "antigravity"}
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def daemon_route(harness: str, model: str, effort: str | None = None) -> tuple[str, str, str | None]:
+    """``("agy", "gemini-4-neon-xhigh")`` as Daemon takes it: ``("antigravity", "gemini-4-neon", "xhigh")``."""
+    name = DAEMON_HARNESS.get(harness)
+    if name is None:
+        return harness, model, effort
+    base, _, tail = model.rpartition("-")
+    return (name, base, tail) if tail in EFFORTS else (name, model, effort)
 HACKBOT_HQ_SECTION = "Hackbot HQ"
 
 HB_CACHE_ROOT = "/opt/hb-cache"
@@ -152,6 +164,11 @@ def _daemon_ipc_port() -> int:
         return DAEMON_ENGINE_PORT
 
 
+def _brake2_from_env() -> tuple[str, str, str] | None:
+    parts = [p.strip() for p in os.environ.get("HACKBOT_BRAKE2", "").split("|")]
+    return (parts[0], parts[1], parts[2]) if len(parts) == 3 and all(parts) else None
+
+
 @dataclass(slots=True)
 class HackbotConfig:
     """Central v6 Final configuration for Arch host Gateway, DB, Brakes, and UI."""
@@ -218,10 +235,10 @@ class HackbotConfig:
     )
 
     # Brake 2 opposite-family routing map (per-severity/type specifics deferred until Eval #2)
-    brake2_default_for_non_anthropic: tuple[str, str, str] = (
-        "custom:claude-plan-opus-4-8",
-        "anthropic",
-        DEFAULT_DROID_HARNESS,
+    # HACKBOT_BRAKE2="model|family|harness" replaces it.
+    brake2_default_for_non_anthropic: tuple[str, str, str] = field(
+        default_factory=lambda: _brake2_from_env()
+        or ("custom:claude-plan-opus-4-8", "anthropic", DEFAULT_DROID_HARNESS)
     )
     brake2_default_for_anthropic: tuple[str, str, str] = (
         "gemini-4-neon-xhigh",

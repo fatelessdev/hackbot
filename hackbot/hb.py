@@ -281,19 +281,91 @@ def recon_crawl(url: str, *, depth: int = 2) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------- host helpers
-def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
-    """Return status over Unix socket when running, else directly from host HuntStore."""
-    if hasattr(socket, "AF_UNIX") and client.socket_path.exists():
+def _gateway_counters(client: HbClient) -> dict[str, Any]:
+    """The running gateway's counters, or nothing when it isn't up."""
+    if not hasattr(socket, "AF_UNIX") or not client.socket_path.exists():
+        return {}
+    try:
         return client.call("status")
+    except HbError:
+        return {}
+
+
+def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
+    """The gateway's counters and, on the host, the hunt database's targets, runs and claims."""
+    if client.cap_token:  # a worker: what the gateway tells it, nothing more
+        return client.call("status")
+    from hackbot.store import HuntStore
+
+    counters = _gateway_counters(client)
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        return {
+            "ok": True,
+            "vpn_mode": cfg.vpn_mode,
+            "deep_swarm_max": cfg.deep_swarm_max,
+            "frozen_hosts": counters.get("frozen_hosts", {}),
+            "targets": [dict(r) for r in store.list_targets()],
+            "active_runs": [
+                {k: r[k] for k in r.keys() if k != "cap_token_hash"} for r in store.list_runs() if r["status"] in ("queued", "running")
+            ],
+            "claims": [dict(r) for r in store.list_claims()],
+            "bootstrap_vdps_cleared": store.count_triaged_bootstrap_vdps(),
+        }
+    finally:
+        store.close()
+
+
+def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
+    """Hackbot HQ's readings and the person's actions. Host only: refused to anything holding a worker token."""
     if client.cap_token:
-        raise HbError(f"worker token present but gateway socket unavailable at {client.socket_path}")
-    from hackbot.gateway import GatewayHandler
+        raise HbError("hb hq is the operator's: not available to agents")
+    from hackbot import hq
     from hackbot.store import HuntStore
 
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
-        return GatewayHandler(store, config=cfg).handle_rpc({"op": "status"})
+        what = args.sub
+        if what == "show":
+            counters = _gateway_counters(client)
+            return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
+        if what == "target":
+            return hq.target_detail(store, args.id)
+        if what == "finding":
+            return hq.finding_detail(store, args.id)
+        if what == "log":
+            return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
+        if what in ("pause", "resume"):
+            return hq.set_paused(cfg, what == "pause")
+        if what in ("hunt", "rest"):
+            return hq.set_hunting(store, cfg, args.id, what == "hunt")
+        if what == "limit":
+            return hq.set_limit(cfg, args.n)
+        if what == "autosubmit":
+            return hq.set_auto_submit(store, cfg, args.to == "on")
+        if what == "note":
+            return hq.add_note(store, args.id, args.text)
+        if what == "forget":
+            return hq.forget(store, args.id)
+        if what == "answer":
+            return hq.answer(store, cfg, args.id, args.text)
+        if what in ("approve", "hold", "dismiss"):
+            return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None))
+        if what in ("restart", "skip"):
+            return hq.stop_run(store, args.id, skip=what == "skip")
+        if what == "open":
+            return hq.open_path(store, cfg, args.id)
+        if what == "start":
+            return hq.start_loop()
+        if what == "ask":
+            return asyncio.run(hq.ask(store, cfg, args.id))
+        if what == "add":
+            return hq.add_target(store, cfg, Path(args.repo), args.name or "")
+        raise HbError(f"unknown: {what}")
+    except (KeyError, ValueError) as exc:
+        raise HbError(str(exc.args[0]) if exc.args else str(exc)) from exc
     finally:
         store.close()
 
@@ -392,6 +464,35 @@ def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotCo
     return {"ok": True, "stopped": True}
 
 
+def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str, Any]:
+    from hackbot.ipc import DaemonIpcClient
+    from hackbot.orchestrator import Orchestrator
+    from hackbot.store import HuntStore
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    targets = [t for t in args.target if store.get_target(t)]
+    if unknown := sorted(set(args.target) - set(targets)):
+        store.close()
+        raise HbError(f"unknown target(s): {unknown}")
+
+    async def go() -> None:
+        async with DaemonIpcClient(cfg) as ipc:
+            orch = Orchestrator(store, ipc, config=cfg, target_ids=targets, max_parallel=args.max_parallel, follow_hq=args.hq)
+            if args.once:
+                await orch.tick()
+            else:
+                await orch.run_forever(args.interval)
+
+    try:
+        asyncio.run(go())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.close()
+    return {"ok": True, "targets": targets}
+
+
 # ---------------------------------------------------------------------------- parser
 def _parse_headers(items: Sequence[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -411,6 +512,32 @@ def build_parser() -> argparse.ArgumentParser:
     # daemon & status
     dm = sub.add_parser("daemon", help="Start host Capability Gateway daemon")
     dm.add_argument("--allow-local-scope", action="store_true")
+
+    orc = sub.add_parser("orchestrator", help="Run hunts on named source targets; verify and review claims")
+    orc.add_argument("--target", action="append", default=[], help="Target id to hunt (repeatable); none only verifies and reviews")
+    orc.add_argument("--hq", action="store_true", help="Follow Hackbot HQ: its targets, its limit, its Pause")
+    orc.add_argument("--max-parallel", type=int, default=1)
+    orc.add_argument("--interval", type=float, default=10.0)
+    orc.add_argument("--once", action="store_true", help="One pass, then exit")
+
+    hqp = sub.add_parser("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
+    hq_sub = hqp.add_subparsers(dest="sub", required=True)
+    for name in ("show", "log", "pause", "resume", "start"):
+        hq_sub.add_parser(name)
+    for name in ("target", "finding", "hunt", "rest", "forget", "approve", "hold", "restart", "skip", "open", "ask"):
+        hq_sub.add_parser(name).add_argument("id")
+    for name in ("note", "answer"):
+        q = hq_sub.add_parser(name)
+        q.add_argument("id")
+        q.add_argument("text")
+    dm_hq = hq_sub.add_parser("dismiss")
+    dm_hq.add_argument("id")
+    dm_hq.add_argument("--reason", default=None)
+    hq_sub.add_parser("limit").add_argument("n", type=int)
+    hq_sub.add_parser("autosubmit", help="File what Neon approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
+    ad = hq_sub.add_parser("add")
+    ad.add_argument("repo")
+    ad.add_argument("--name", default=None)
 
     st = sub.add_parser("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
@@ -522,6 +649,8 @@ def build_parser() -> argparse.ArgumentParser:
     cl_s.add_argument("--neg-control", required=True)
     cl_s.add_argument("--endpoint", default=None)
     cl_s.add_argument("--bar", default=None)
+    cl_s.add_argument("--title", default=None, help="What the bug does, as a short plain statement")
+    cl_s.add_argument("--summary", default=None, help="One or two plain sentences: who can do what, and the harm")
 
     cl_g = cl_sub.add_parser("get")
     cl_g.add_argument("claim_id")
@@ -564,6 +693,10 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     cmd = args.cmd
     if cmd == "daemon":
         return _run_daemon(args.socket, args.allow_local_scope, config)
+    if cmd == "hq":
+        return _host_hq(args, config, cl)
+    if cmd == "orchestrator":
+        return _run_orchestrator(args, config)
     if cmd == "status":
         return _host_status(config, cl)
     if cmd == "slice":
@@ -671,6 +804,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 neg_control_cmd=args.neg_control,
                 endpoint_or_symbol=args.endpoint,
                 precommitted_bar=args.bar,
+                title=args.title,
+                summary=args.summary,
             )
         if args.sub == "get":
             return cl.call("claim", action="get", claim_id=args.claim_id)
@@ -693,7 +828,19 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     raise HbError(f"unsupported command {cmd!r}")
 
 
+def _load_operator_env() -> None:
+    """``~/.config/hackbot/env`` for the operator's own hb, as the services read it. Never in an agent's sandbox."""
+    path = Path.home() / ".config" / "hackbot" / "env"
+    if os.environ.get("HB_CAP_TOKEN") or not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, eq, value = line.strip().partition("=")
+        if eq and key.startswith("HACKBOT_"):
+            os.environ.setdefault(key, value.strip())
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _load_operator_env()
     parser = build_parser()
     args = parser.parse_args(argv)
     cl = HbClient(socket_path=args.socket)

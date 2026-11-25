@@ -1,7 +1,7 @@
 # Hackbot Master Architecture — v6 Final
 
 > **Status:** **Hackbot v6 Final** (Frozen Specification — Unanimous 3-Way Consensus: Operator + `neon-v6` + `carbon-v6`)  
-> **Target Runtime:** Barebones Arch Linux (`16 GB` RAM + `8 GB zram` + `16 GB` swap), `/run/hackbot/hb.sock` (`0600`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App  
+> **Target Runtime:** Barebones Arch Linux (`16 GB` RAM + the distro's own swap settings), `/run/hackbot/hb.sock` (`0600`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App  
 > **Terminology Policy:** Unified direct bug-bounty and security-testing prompts shared identically across `Opus 4.8` (clean Droid relay execution) and the Chinese models (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`), adjusted only if a live run actually hits a safety classifier.
 
 ---
@@ -67,7 +67,7 @@ stateDiagram-v2
     StagedForHuman --> SubmittedManual: Operator replies < 10m -> Fill & User Clicks
     StagedForHuman --> HumanDismissed: Operator declines / holds
     StagedForHuman --> NeonFinalGate: No Operator Reply at 10m -> Neon FINAL_SUBMIT_GATE
-    NeonFinalGate --> HumanDismissed: HOLD or REJECT
+    NeonFinalGate --> StagedForHuman: HOLD or REJECT (two models split, ADR-0009)
     NeonFinalGate --> CaptchaPaused: CAPTCHA / 2FA / Login Expired -> Ping Phone
     NeonFinalGate --> AutoSubmittedNeon: SUBMIT_APPROVED -> Fill & Submit in bounty-chrome
 ```
@@ -165,7 +165,7 @@ Multi-agent builders can implement **Phases 1–3 code (including UI-only `hackb
 
 1. **Stage 1 (Phase 1 Scope) — Core Arch Gateway, `daemon-v2` Airgap, `9+3` Store & White-Box (`code`/`web3`):** Build Gateway (`hb.sock`), `sandboxProfile: "hackbot-airgap"`, `workstream_launch.rs` fixes, `IntakeAdapter`, `hb slice v2`, 3-Brake pipeline (`gate.py`, clean-room Falsifier, 10-min `FINAL_SUBMIT_GATE`), Watchdog + `POST_RUN_REVIEW`, and native `SidebarSectionChange` `"Hackbot HQ"` + Discord alerts; run 10s offline Windows sanity checks (`pytest`, Rust/TS checks, 1 `hb slice` dry-run on `Arc (S1, M2)`), then verify live on Arch.
 2. **Stage 2 (Phase 2 Scope) — Live Multi-Actor Web SaaS (`web`) & Initial 3-VDP Calibration:** Activate Hybrid Browser A `@opencode/browse` broker (`hb browse` with host `Fetch.enable`), `hb sweep` (`sweep_id_swap`), `hb replay --set`, `imaplib` throwaway OTP reader + H1/Bugcrowd alias filter, `bounty-chrome` CDP autofill/submit, and execute initial 3 fast-triaging `\$0` VDPs under `signal_bootstrap` alongside `bounty_ev` scoring.
-3. **Stage 3 (Phase 3 Scope) — `hackbot-hq` UI Plugin & Arch Concurrency Tuning:** Activate `hackbot-hq` (`init.luau` Mission Control alongside Zeron's built-in `account-rotate`), and run live Arch RAM / `zram` / `16 GB` swap benchmarks to calibrate the `deep_swarm` semaphore upward.
+3. **Stage 3 (Phase 3 Scope) — `hackbot-hq` UI Plugin & Arch Concurrency Tuning:** Activate `hackbot-hq` (`init.luau` Mission Control alongside Zeron's built-in `account-rotate`), and run live Arch RAM and swap benchmarks to calibrate the `deep_swarm` semaphore upward.
 4. **Stage 4 (Phase 4 Scope) — Solo-Conveyor Eval #2 (`scriptMode` ON & OFF) & Role Lock:** Benchmark role-agnostic single-model Conveyor runs (`glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, `Neon`) with `scriptMode` ON and OFF (plus `allowSubagentsInScripts`) against Eval #1 (`Arc (S1, M2)` + companion cases), then lock permanent per-model hunter AND Brake-2 severity/bug-type judge roles from data, and fund Mullvad (`\$5/mo`) from Bounty #1.
 
 ---
@@ -174,7 +174,7 @@ Multi-agent builders can implement **Phases 1–3 code (including UI-only `hackb
 
 | Decision Area | Locked Now (`v6 Final`) | Deferred Until Later (`Arch` / Bounty #1) | Deferred Until After Eval #2 |
 | :--- | :--- | :--- | :--- |
-| **Runtime & Isolation** | Arch `/run/hackbot/hb.sock`, Option A `"hackbot-airgap"`, hardened `bwrap --unshare-all`, 3-tier `restrictToolIds` | Live RAM / `zram` / `16 GB` swap benchmark tuning `deep_swarm` concurrency above `1` | `scriptMode` ON/OFF & `allowSubagentsInScripts` defaults per model |
+| **Runtime & Isolation** | Arch `/run/hackbot/hb.sock`, Option A `"hackbot-airgap"`, hardened `bwrap --unshare-all`, 3-tier `restrictToolIds` | Live RAM and swap benchmark tuning `deep_swarm` concurrency above `1` | `scriptMode` ON/OFF & `allowSubagentsInScripts` defaults per model |
 | **Traffic, Browser & Auth** | `Browser A` vs `bounty-chrome`, `0.8 RPS/host`, 15m WAF freeze, real alias + throwaway OTP Gmail filter | Buy Mullvad VPN (`\$5/mo`) from Bounty #1 & raise RPS limit | — |
 | **Workflow & Hunting** | 4-Lane pipeline (`fast_pass` -> `conveyor` -> trace-inheriting `deep_swarm`), `hb slice v2`, `IntakeAdapter` | Add more bounty platforms beyond H1, Bugcrowd, Intigriti, Web3/OSS | Exact model assignments for `fast_pass`, `conveyor`, `deep_swarm` Lead/Subagents |
 | **3 Brakes & Verification** | Deterministic Brake 1 (`gate.py`), structural `falsifier_family != builder_family`, 10m Neon `FINAL_SUBMIT_GATE` + CAPTCHA pause | First 3 `\$0` VDP calibration reports (`signal_bootstrap` -> `bounty_ev`) | Exact Brake-2 judge model per severity (`Low/Med` vs `High/Crit`) and bug class (`code` vs `web` vs `web3`) |

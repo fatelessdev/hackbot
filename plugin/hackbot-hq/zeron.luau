@@ -121,6 +121,8 @@
 --                                                            ("panel.tabs")
 --   zeron.page { id, title, icon?, build = function(page) return <node> end }
 --       a page of your own, listed in the sidebar           ("pages.add")
+--       (Daemon: `badge`, a function of `{ n, tone = "info" | "warning" }`
+--       or nil, followed: a count on its sidebar row, none at 0.)
 --       (Daemon: a built-in plugin's page with `settings = "Daemon"` is
 --       listed in Settings under that heading instead: hook S1.)
 --       (What a place gives, `page` and `tab` among it, is read-only: hand
@@ -559,16 +561,19 @@ return function(id: string): any
 	-- (`title` a string, or a function of one: `zeron.t("page.title")`, its
 	-- sidebar entry then following the language, as it changes, by being
 	-- listed again under the same id.)
-	function M.page(page: { id: string, title: string | () -> string, icon: string?, build: (page: any) -> Node })
+	function M.page(page: { id: string, title: string | () -> string, icon: string?, badge: (() -> any)?, build: (page: any) -> Node })
 		pages[page.id] = page.build
-		if type(page.title) == "function" then
-			local title = page.title :: () -> string
+		if type(page.title) == "function" or page.badge then
 			local said: string? = nil
 			ui.effect(function()
-				local now = title()
-				if now ~= said then
-					said = now
-					ui.invoke(`{prefix}.add_page`, { id = page.id, title = now, icon = page.icon, settings = page.settings })
+				local now = if type(page.title) == "function" then (page.title :: () -> string)() else page.title :: string
+				local b = if page.badge then (page.badge :: () -> any)() else nil
+				local n = if type(b) == "table" then tonumber(b.n) or 0 else 0
+				local tone = if type(b) == "table" then b.tone else nil
+				local key = `{now}|{n}|{tone or ""}`
+				if key ~= said then
+					said = key
+					ui.invoke(`{prefix}.add_page`, { id = page.id, title = now, icon = page.icon, settings = page.settings, count = n, count_tone = tone })
 				end
 			end)
 		else
