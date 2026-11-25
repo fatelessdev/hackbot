@@ -69,7 +69,6 @@ OP_RENAME_CHAT = "renameChat"
 OP_CHANGE_SIDEBAR_PIN = "changeSidebarPin"
 
 DEFAULT_DROID_HARNESS = _CFG_DROID_HARNESS
-FALSIFIER_SKILL = "bb-falsify"
 TOOL_EXECUTION_MODES = ("direct_only", "script_only")
 SCRIPT_MODES = ("on", "off")
 SANDBOX_PROFILE_AIRGAP = HACKBOT_SANDBOX_PROFILE
@@ -236,7 +235,7 @@ def build_mcp_droid_session(
 
 def build_airgap_droid_session(
     *,
-    role: str = "conveyor",
+    role: str = "agent",
     allowed_skills: list[str] | None = None,
     allow_subagents: bool = False,
     allow_subagents_in_scripts: bool = False,
@@ -267,7 +266,7 @@ def build_airgap_droid_session(
 
 def build_workstream_launch_options(
     *,
-    role: str = "conveyor",
+    role: str = "agent",
     model_id: str,
     reasoning_effort: str = "high",
     script_mode: str | bool = "off",
@@ -387,6 +386,7 @@ def build_create_chat_params(
     sandbox: str | None = None,
     access: str | None = None,
     mission_mode: str | None = None,
+    extra_model_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a daemon-v2 ``Mutate`` (``op: "createChat"``) payload.
 
@@ -423,6 +423,9 @@ def build_create_chat_params(
         model_options["scriptMode"] = sm
     if mission_mode:
         model_options["missionMode"] = str(mission_mode)
+    for key, value in (extra_model_options or {}).items():
+        if key != "droidSession":
+            model_options[key] = value
     if model_options:
         config["modelOptions"] = model_options
 
@@ -787,6 +790,7 @@ class DaemonIpcClient:
         script_mode: str | bool | None = None,
         sandbox: str | None = None,
         access: str | None = None,
+        extra_model_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create a chat via ``Mutate(op="createChat")``, optionally rename it,
         and dispatch *prompt* via ``QueueCommand``.
@@ -814,6 +818,7 @@ class DaemonIpcClient:
             script_mode=script_mode,
             sandbox=sandbox,
             access=access,
+            extra_model_options=extra_model_options,
         )
         created = await self.request(M_MUTATE, params)
         if title and title.strip():
@@ -846,6 +851,7 @@ class DaemonIpcClient:
         sandbox: str | None = DEFAULT_SANDBOX_LEVEL,
         access: str | None = None,
         symbol: str | None = None,
+        extra_model_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch a bounded ``mission-v2`` Workstream Lead via ``LaunchDroidWorkstream`` + ``BindDroidSession``.
 
@@ -874,6 +880,7 @@ class DaemonIpcClient:
             sandbox=sandbox,
             access=access,
             mission_mode=MISSION_MODE_V2,
+            extra_model_options=extra_model_options,
         )
         await self.request(M_MUTATE, create_params)
         if title and title.strip():
@@ -946,52 +953,14 @@ class DaemonIpcClient:
         )
         return {"method": M_QUEUE_COMMAND, "result": res}
 
-    async def spawn_detached_falsifier(
-        self,
-        claim_id: str,
-        target_id: str,
-        cwd: str,
-        model: str,
-        reasoning: str | None,
-        prompt: str,
-        *,
-        project_id: str | None = None,
-        harness: str = DEFAULT_DROID_HARNESS,
-        restrict_tool_ids: list[str] | None = None,
-        hb_cap_token: str | None = None,
-        hb_sandbox: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Detached falsifier chat: airgapped, skills locked to bb-falsify, shield off, direct tools only."""
-        ds = build_airgap_droid_session(
-            role="falsifier",
-            allowed_skills=[FALSIFIER_SKILL],
-            allow_subagents=False,
-            script_mode="off",
-            droid_shield_enabled=False,
-            hb_cap_token=hb_cap_token,
-            hb_sandbox=hb_sandbox,
-        )
-        if restrict_tool_ids:
-            ds["restrictToolIds"] = list(restrict_tool_ids)
-        header = f"[FALSIFY claim={claim_id} target={target_id}]\n"
-        created = await self.create_chat(
-            project_id,
-            cwd,
-            harness,
-            model,
-            reasoning,
-            header + prompt,
-            droid_session=ds,
-            kind="detached",
-            title=f"falsify {claim_id}",
-            script_mode="off",
-            sandbox=DEFAULT_SANDBOX_LEVEL,
-        )
-        chat_id = str(created.get("chatId") or created.get("id") or "")
-        if chat_id:
-            await ensure_hackbot_hq_section(self)
-            await assign_session_to_hackbot_hq(self, chat_id)
-        return created
+    async def queue_message(self, chat_id: str, text: str) -> Any:
+        """A message for the chat's queue: it starts a turn on an idle chat and waits for the end of a running one
+        (daemon-v2 ``queue_message_with_config``), so it never cuts into what the agent is doing."""
+        return await self.request(M_QUEUE_MESSAGE, {"chatId": chat_id, "text": text, "holdForTurnEnd": True})
+
+    async def command(self, chat_id: str, command: dict[str, Any]) -> Any:
+        """``QueueCommand`` with a bare command (``{"kind": "interrupt"}``, ``{"kind": "steer", "prompt": ...}``)."""
+        return await self.request(M_QUEUE_COMMAND, {"chatId": chat_id, "command": command})
 
 
 # ---------------------------------------------------------------------------- resource pool
@@ -1005,7 +974,6 @@ __all__ = [
     "is_awaiting_input",
     "read_ipc_token",
     "DEFAULT_DROID_HARNESS",
-    "FALSIFIER_SKILL",
     "SCRIPT_MODES",
     "TOOL_EXECUTION_MODES",
 ]

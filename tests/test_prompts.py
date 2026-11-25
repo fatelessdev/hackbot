@@ -1,0 +1,43 @@
+"""First messages come from docs/hackbot-agent-prompts.md: every placeholder Hackbot owns is filled, and what is
+left is command syntax for the agent (or the subagent's area, which the scout lead fills)."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from hackbot import prompts
+from hackbot.config import HackbotConfig
+
+AGENT_SYNTAX = {"<N>", "<command>", "<candidate>", "<question>", "<answer>", "<ask id>", "<area>"}
+TARGET = {"source_path": "/t/src", "shared_folder": "/t/shared", "target_id": "tgt_x", "surface_type": "code"}
+EARLIER = {"candidates_path": "/t/shared/earlier-run.json", "commit_shas": {"": "abc123"}}
+
+
+def message(cfg: HackbotConfig, role: str, **kw) -> tuple[str, dict]:
+    text = prompts.first_message(cfg, role=role, run_id="run1", target=TARGET, brief=["Rust lending protocol"],
+                                 work_path=Path("/t/work/prover"), **kw)
+    body, envelope = text.split("Pointer Envelope:\n```json\n")
+    return body, json.loads(envelope.removesuffix("\n```"))
+
+
+def test_every_role_gets_its_prompt_filled(tmp_cfg: HackbotConfig) -> None:
+    for role in ("scout_lead", "prover", "checker", "tiebreaker"):
+        body, env = message(tmp_cfg, role, earlier_run=EARLIER)
+        left = set(re.findall(r"<[^<>\n]{1,60}>", body))
+        assert left <= AGENT_SYNTAX, (role, left - AGENT_SYNTAX)
+        assert "Rust lending protocol" in body and env["role"] == role and env["target_path"] == "/t/src"
+    lead, env = message(tmp_cfg, "scout_lead", earlier_run=EARLIER)
+    assert "/t/shared/earlier-run.json" in lead and env["earlier_run"] == EARLIER
+    assert "Give each subagent this prompt" in lead and "/t/shared" in lead.split("Give each subagent this prompt")[1]
+    first, _ = message(tmp_cfg, "scout_lead")
+    assert "earlier-run" not in first and "On this rerun" not in first
+
+
+def test_agy_gets_its_skills_inline(tmp_cfg: HackbotConfig) -> None:
+    body, _ = message(tmp_cfg, "checker", inline_skills=True)
+    for name in prompts.skills_for("checker"):
+        assert f'<skill name="{name}">' in body and prompts.skill_text(tmp_cfg, name).strip()[:200] in body
+    plain, _ = message(tmp_cfg, "checker")
+    assert "<skill name=" not in plain

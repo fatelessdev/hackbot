@@ -1,4 +1,4 @@
-"""Trusted host Capability Gateway (AF_UNIX /run/hackbot/hb.sock + in-process RPC core)."""
+"""Trusted host Capability Gateway (AF_UNIX /run/hackbot/hb.sock + in-process RPC core), Hackbot v7."""
 
 from __future__ import annotations
 
@@ -28,16 +28,13 @@ except ImportError:  # pragma: no cover - depends on the host install
 from hackbot import hostexec
 from hackbot.browse import BrowserABroker, BountyChromeSubmitter
 from hackbot.config import HackbotConfig, get_config
-from hackbot.models import FACT_KINDS, ActorObject, Claim, Fact, Observation, with_floor
-from hackbot.pack import seal_bundle
+from hackbot.hbops import ROLE_OPS, V7Ops
+from hackbot.models import FACT_KINDS, ActorObject, Fact, Observation
 from hackbot.scope import ScopeChecker, _is_private_or_metadata_ip, validate_researcher_alias
-from hackbot.slicer import TargetSlicer
 from hackbot.store import HuntStore
 from hackbot.sweep import ParameterSweeper
 from hackbot.util import (
     canonical_path_shape,
-    compute_attempt_hash,
-    compute_dedup_fingerprint,
     hash_cap_token,
     new_ulid,
     safe_json_dumps,
@@ -65,7 +62,7 @@ _WAF_SIGNATURES = (
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
-_ASYNC_OPS = frozenset({"static", "recon"})
+_ASYNC_OPS = frozenset({"static", "recon", "ask", "build_acquire", "build_release"})
 CURL_IMPERSONATE = "chrome"
 
 _T = TypeVar("_T")
@@ -320,14 +317,8 @@ def verify_resolved_host_public(
             raise PermissionError(f"DNS resolved to unparseable IP address: {ip_raw}") from None
 
 
-BLIND_CLAIM_FIELDS = (
-    "claim_id", "severity_est", "cvss_vector", "cwe", "precommitted_bar", "repro_cmd", "neg_control_cmd",
-    "bundle_sha256", "mech_gate_status", "mech_gate_json", "falsifier_verdict", "clarification_q", "clarification_a",
-)
-
-
-class GatewayHandler:
-    """Stateless/in-process RPC dispatcher serving both AF_UNIX daemon and offline tests."""
+class GatewayHandler(V7Ops):
+    """In-process RPC dispatcher serving both the AF_UNIX daemon and offline tests."""
 
     def __init__(
         self,
@@ -351,19 +342,18 @@ class GatewayHandler:
         self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")
         self.submitter = submitter or BountyChromeSubmitter(self.config)
         self.sweeper = ParameterSweeper(store)
-        self.slicer = TargetSlicer(store, self.config)
         self.guard = RateAndWafGuard(self.config, clock=clock)
         self.http_transport = http_transport or self._default_http_transport
         self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
-        self.on_claim_submitted: Callable[[str], None] | None = None
         self._native_exec = subprocess_runner is None
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
         self.heavy_compute = asyncio.Semaphore(1)
         # One recon subprocess at a time so per-process -rlm caps are also the per-host cap.
         self.recon_slot = asyncio.Semaphore(1)
+        self.init_v7()
 
     def _default_http_transport(
         self,
@@ -411,18 +401,14 @@ class GatewayHandler:
         if auth_err or run is None:
             self.store.append_event("auth_denied", {"op": op, "error": auth_err})
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
-
-        scope_role = str(run["token_scope"])
-        if run["task_kind"] == "brake1_verify" and op not in ("status", "fetch", "replay", "sweep", "browse", "obs"):
-            # Brake 1 re-runs the hunter's commands: they may reach the target, never file, close or teach anything.
-            self.store.append_event("brake1_scope_denied", {"run_id": run["run_id"], "op": op})
-            return op, run, {"ok": False, "error": f"a Brake 1 check can't use op={op!r}"}
-        if scope_role == "falsifier":
-            if op not in ("status", "obs", "claim"):
-                self.store.append_event("falsifier_scope_denied", {"run_id": run["run_id"], "op": op})
-                return op, run, {"ok": False, "error": f"falsifier token forbidden for op={op!r}"}
-            if op == "claim" and str(payload.get("action", "get")) != "get":
-                return op, run, {"ok": False, "error": "falsifier token can only read scoped claim"}
+        # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
+        sid = payload.get("session_id")
+        title = payload.get("session_title")
+        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), str(sid) if sid else None, str(title) if title else None))
+        if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
+            self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
+            return op, run, {"ok": False, "error": f"op {op!r} isn't open to the {run['role']} role"}
+        self.store.touch_run(str(run["run_id"]))
         return op, run, None
 
     def handle_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -433,20 +419,29 @@ class GatewayHandler:
             return run_coro_blocking(self._dispatch_async(run, op, payload))
         return self._dispatch_sync(run, op, payload)
 
-    async def handle_rpc_async(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Event-loop entry point: long-running subprocess ops never block other connections."""
+    async def handle_rpc_async(self, payload: dict[str, Any], conn: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Event-loop entry point: long-running subprocess ops never block other connections. *conn* is the socket
+        connection's own state (its peer and the build it holds), kept by GatewayServer."""
         op, run, early = self._preflight(payload)
         if early is not None or run is None:
             return early or {"ok": False, "error": "unauthorized"}
         if op in _ASYNC_OPS:
-            return await self._dispatch_async(run, op, payload)
+            return await self._dispatch_async(run, op, payload, conn)
         # Off the event loop: a slow fetch never stalls another agent's call or a running scan.
         return await asyncio.get_running_loop().run_in_executor(self._sync_worker, self._dispatch_sync, run, op, payload)
 
-    async def _dispatch_async(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _dispatch_async(
+        self, run: dict[str, Any], op: str, payload: dict[str, Any], conn: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         try:
             if op == "static":
                 return await self._op_static(run, payload)
+            if op == "ask":
+                return await self._op_ask(run, payload)
+            if op == "build_acquire":
+                return await self._op_build_acquire(run, payload, conn)
+            if op == "build_release":
+                return await self._op_build_release(run, payload, conn)
             return await self._op_recon(run, payload)
         except Exception as exc:
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
@@ -456,8 +451,8 @@ class GatewayHandler:
         try:
             if op == "status":
                 return self._op_status(payload)
-            if op == "slice":
-                return self._op_slice(run, payload)
+            if op in self.V7_SYNC_OPS:
+                return getattr(self, f"_op_{op}")(run, payload)
             if op == "fetch":
                 return self._op_fetch(run, payload)
             if op == "replay":
@@ -472,14 +467,6 @@ class GatewayHandler:
                 return self._op_fact(run, payload)
             if op == "obj":
                 return self._op_obj(run, payload)
-            if op == "attempt":
-                return self._op_attempt(run, payload)
-            if op == "fast_pass_done":
-                return self._op_fast_pass_done(run, payload)
-            if op == "claim":
-                return self._op_claim(run, payload)
-            if op == "dead_end":
-                return self._op_dead_end(run, payload)
             return {"ok": False, "error": f"unknown op {op!r}"}
         except Exception as exc:
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
@@ -487,34 +474,12 @@ class GatewayHandler:
 
     def _op_status(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Host counters only. Anything holding the socket may ask, a blind reviewer's sandbox included:
-        targets, runs and claims are read by the host from the database (``hb status``, ``hb hq``)."""
+        targets, runs and candidates are read by the host from the database (``hb status``, ``hb hq``)."""
         return {
             "ok": True,
             "vpn_mode": self.config.vpn_mode,
-            "deep_swarm_max": self.config.deep_swarm_max,
             "frozen_hosts": self.guard.frozen_hosts(),
         }
-
-    def _op_slice(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        action = str(payload.get("action", "list"))
-        if action == "show":
-            hyp_id = str(payload.get("hyp_id", ""))
-            h = self.store.get_hypothesis(hyp_id)
-            if not h:
-                for cand in self.store.list_hypotheses(str(run["target_id"])):
-                    spec = safe_json_loads(cand["slice_spec_json"], {})
-                    if isinstance(spec, dict) and spec.get("slice_id") == hyp_id:
-                        h = cand
-                        break
-            if not h:
-                return {"ok": False, "error": f"hypothesis {hyp_id} not found"}
-            if h["target_id"] != run["target_id"]:
-                return {"ok": False, "error": "cross-target slice access denied"}
-            d = dict(h)
-            d["slice_spec"] = safe_json_loads(h["slice_spec_json"], {})
-            return {"ok": True, "hypothesis": d}
-        rows = self.store.list_hypotheses(str(run["target_id"]))
-        return {"ok": True, "hypotheses": [dict(r) for r in rows]}
 
     def _execute_scoped_http(
         self,
@@ -529,9 +494,6 @@ class GatewayHandler:
         follow_redirects: bool = True,
     ) -> dict[str, Any]:
         prog, tgt, checker = self._scope_checker_for_target(target_id)
-        if int(tgt["spent_reqs"]) >= int(tgt["budget_reqs"]):
-            return {"ok": False, "error": "target request budget exhausted"}
-
         dec = checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": target_id, "url": url, "reason": dec.reason})
@@ -573,7 +535,6 @@ class GatewayHandler:
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": cur_url, "error": str(exc)})
                     return {"ok": False, "error": f"ssrf denied: {exc}", "redirect_chain": chain}
-            self.store.increment_spent_reqs(target_id, 1)
             resp = self.http_transport(cur_method, cur_url, headers, cur_body)
             status = int(resp.get("status", 0))
             if is_waf_response(status, str(resp.get("body", ""))) or not follow_redirects or status not in _REDIRECT_STATUSES:
@@ -591,12 +552,9 @@ class GatewayHandler:
                 self.store.append_event("scope_denied", {"target_id": target_id, "url": next_url, "reason": next_dec.reason, "via": "redirect"})
                 return {"ok": False, "error": f"redirect scope denied: {next_dec.reason}", "status": status, "redirect_chain": chain}
             next_host = urlparse(next_url).hostname or ""
-            # A rate-limited or over-budget hop is not followed now; the 3xx is
+            # A rate-limited hop is not followed now; the 3xx is
             # returned with the pending Location so the agent can fetch it later.
             ok, rl_reason, retry_s = self.guard.check_and_consume(next_host, float(prog["max_rps"]))
-            cur_tgt = self.store.get_target(target_id)
-            if ok and cur_tgt is not None and int(cur_tgt["spent_reqs"]) >= int(cur_tgt["budget_reqs"]):
-                ok, rl_reason, retry_s = False, "target request budget exhausted", 0.0
             if not ok:
                 deferred = {"location": next_url, "reason": rl_reason, "retry_after_s": retry_s}
                 break
@@ -741,8 +699,6 @@ class GatewayHandler:
     def _op_browse(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         prog, tgt, checker = self._scope_checker_for_target(tid)
-        if int(tgt["spent_reqs"]) >= int(tgt["budget_reqs"]):
-            return {"ok": False, "error": "target request budget exhausted"}
         args = dict(payload.get("args") or {})
         if args.get("url"):
             url_str = str(args["url"])
@@ -756,14 +712,13 @@ class GatewayHandler:
             ok, rl_reason, retry_s = self.guard.check_and_consume(host, float(prog["max_rps"]))
             if not ok:
                 return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
-        self.store.increment_spent_reqs(tid, 1)
         return self.browser.run_action(
             tid,
             str(payload.get("actor", "user_a")),
             str(payload.get("action", "goto")),
             args,
             checker,
-            workspace_dir=self._run_workspace(run),
+            workspace_dir=self._writable_dir(run),
         )
 
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -774,15 +729,7 @@ class GatewayHandler:
             row = self.store.get_observation(fid)
             if not row or row["target_id"] != tid:
                 return {"ok": False, "error": f"flow {fid} not found"}
-            if run["token_scope"] == "falsifier" and run["scoped_claim_id"]:
-                claim = self.store.get_claim(str(run["scoped_claim_id"]))
-                hyp = self.store.get_hypothesis(str(claim["hyp_id"])) if claim else None
-                allowed_fid = str(hyp["proof_flow_id"] or "") if hyp else ""
-                if fid != allowed_fid:  # no proof flow: nothing to read
-                    return {"ok": False, "error": "falsifier flow access limited to scoped claim proof"}
             return {"ok": True, "observation": dict(row)}
-        if run["token_scope"] == "falsifier":
-            return {"ok": False, "error": "falsifier token must read specific proof flow_id via obs get"}
         return {"ok": True, "observations": [dict(r) for r in self.store.list_observations(tid, limit=int(payload.get("limit", 50)))]}
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -848,203 +795,23 @@ class GatewayHandler:
         rows = self.store.list_actor_objects(tid, actor=payload.get("actor"))
         return {"ok": True, "actor_objects": [dict(r) for r in rows]}
 
-    def _foreign_hyp_error(self, run: dict[str, Any], hyp_id: str) -> dict[str, Any] | None:
-        """A run's capability token reaches only its own target's hypotheses."""
-        hyp = self.store.get_hypothesis(hyp_id)
-        if not hyp or hyp["target_id"] != run["target_id"]:
-            return {"ok": False, "error": f"invalid hyp_id {hyp_id}"}
-        return None
-
-    def _op_attempt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        hyp_id = str(payload["hyp_id"])
-        if err := self._foreign_hyp_error(run, hyp_id):
-            return err
-        probe = str(payload["probe"])
-        h_val = compute_attempt_hash(hyp_id, probe)
-        hashes = self.store.append_attempt_hash(hyp_id, h_val)
-        return {"ok": True, "hyp_id": hyp_id, "probe_hash": h_val, "total_hashes": len(hashes)}
-
-    def _op_fast_pass_done(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        if str(run["task_kind"]) != "fast_pass":
-            return {"ok": False, "error": "only a fast_pass run hands its slice on; close yours with hb dead-end or a claim"}
-        hyp_id = str(payload["hyp_id"])
-        if err := self._foreign_hyp_error(run, hyp_id):
-            return err
-        self.store.mark_fast_pass_done(hyp_id)
-        return {"ok": True, "hyp_id": hyp_id, "fast_pass_done": 1, "status": "queued"}
-
-    def _resolve_bundle_dir(self, run: dict[str, Any], raw_bundle_val: Any) -> Path:
-        if not isinstance(raw_bundle_val, str) or not raw_bundle_val.strip():
-            raise ValueError("raw_bundle_dir must be a non-empty path inside the run workspace")
-        raw = raw_bundle_val.strip()
-        if "\x00" in raw:
-            raise ValueError("bundle path contains a NUL byte")
-        if raw.startswith("~"):
-            raise ValueError("bundle path may not use '~'")
-
-        run_cwd = self._run_workspace(run).resolve(strict=True)
-        is_rel = not raw.startswith(("/", "\\")) and not PureWindowsPath(raw).drive and not Path(raw).is_absolute()
-        if is_rel:
-            target = hostexec.resolve_workspace_subpath(run_cwd, raw)
-            cur = run_cwd
-            for part in PurePosixPath(raw.replace("\\", "/")).parts:
-                if part in ("", "."):
-                    continue
-                cur = cur / part
-                if cur.is_symlink():
-                    raise ValueError("symlinks are forbidden in bundle paths")
-        else:
-            if ".." in PurePosixPath(raw.replace("\\", "/")).parts:
-                raise ValueError("bundle path may not contain '..' traversal")
-            p = Path(raw)
-            if p.is_symlink():
-                raise ValueError("symlinks are forbidden in bundle paths")
-            target = p.resolve(strict=True)
-            if not target.is_relative_to(run_cwd):
-                raise ValueError("bundle path resolves outside the run workspace")
-            rel_parts: tuple[str, ...] = ()
-            cur = run_cwd
-            try:
-                rel_parts = p.relative_to(run_cwd).parts
-            except ValueError:
-                unres_root = self._run_workspace(run)
-                try:
-                    rel_parts = p.relative_to(unres_root).parts
-                    cur = unres_root
-                except ValueError:
-                    rel_parts = ()
-            for part in rel_parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    raise ValueError("symlinks are forbidden in bundle paths")
-
-        if target == run_cwd:
-            raise ValueError("bundle directory must be a subdirectory inside the run workspace, not the workspace root")
-        if not target.is_dir():
-            raise ValueError("bundle path must be an existing directory")
-        return target
-
-    def _op_claim(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        action = str(payload.get("action", "submit"))
-        if action == "get":
-            cid = str(payload["claim_id"])
-            if run["token_scope"] == "falsifier" and str(run["scoped_claim_id"]) != cid:
-                return {"ok": False, "error": "falsifier token locked to scoped_claim_id"}
-            row = self.store.get_claim(cid)
-            if not row or (run["token_scope"] != "falsifier" and row["target_id"] != run["target_id"]):
-                return {"ok": False, "error": f"claim {cid} not found"}
-            if run["token_scope"] == "falsifier":  # blind: never who built it
-                return {"ok": True, "claim": {k: row[k] for k in BLIND_CLAIM_FIELDS}}
-            return {"ok": True, "claim": dict(row)}
-
-        tid = str(run["target_id"])
-        t = self.store.get_target(tid)
-        if not t:
-            return {"ok": False, "error": "target not found"}
-        hyp_id = str(payload["hyp_id"])
-        hyp = self.store.get_hypothesis(hyp_id)
-        if not hyp or hyp["target_id"] != tid:
-            return {"ok": False, "error": f"invalid hyp_id {hyp_id}"}
-
-        refused = self._unrunnable_commands(str(payload.get("repro_cmd") or ""), str(payload.get("neg_control_cmd") or ""))
-        if refused:
-            self.store.append_event("claim_commands_refused", {"run_id": run["run_id"], "error": refused})
-            return {"ok": False, "error": refused}
-
-        cwe = str(payload["cwe"])
-        root_cause_hash = str(payload["root_cause_hash"])
-        endpoint = str(payload.get("endpoint_or_symbol") or hyp["endpoint_or_commit"])
-        dedup_fp = compute_dedup_fingerprint(str(t["program_id"]), root_cause_hash, endpoint, cwe)
-        if self.store.has_dedup_fingerprint(dedup_fp):
-            return {"ok": False, "error": f"duplicate claim blocked (dedup_fingerprint={dedup_fp})"}
-
-        try:
-            raw_bundle = self._resolve_bundle_dir(run, payload.get("raw_bundle_dir"))
-        except (ValueError, OSError) as exc:
-            self.store.append_event("claim_bundle_denied", {"run_id": run["run_id"], "error": str(exc)})
-            return {"ok": False, "error": f"bundle path denied: {exc}"}
-
-        claim_id = new_ulid("clm_")
-        sealed_dest = self.config.bundles_dir / claim_id
-        try:
-            _, digest = seal_bundle(
-                raw_bundle,
-                sealed_dest,
-                metadata={
-                    "claim_id": claim_id,
-                    "target_id": tid,
-                    "hyp_id": hyp_id,
-                    "severity_est": payload["severity_est"],
-                    "cwe": cwe,
-                    "endpoint_or_symbol": endpoint,
-                },
-            )
-        except ValueError as exc:
-            shutil.rmtree(sealed_dest, ignore_errors=True)
-            self.store.append_event("claim_bundle_denied", {"run_id": run["run_id"], "error": str(exc)})
-            return {"ok": False, "error": f"bundle seal denied: {exc}"}
-        authored_by = str(payload.get("authored_by") or ("neon" if run["model_family"] == "google" else "opus" if run["model_family"] == "anthropic" else "workhorse"))
-        claim = Claim(
-            claim_id=claim_id,
-            target_id=tid,
-            hyp_id=hyp_id,
-            builder_run_id=str(run["run_id"]),
-            builder_family=str(run["model_family"]),
-            authored_by=authored_by,
-            severity_est=str(payload["severity_est"]),
-            cvss_vector=str(payload["cvss_vector"]),
-            cwe=cwe,
-            root_cause_hash=root_cause_hash,
-            dedup_fingerprint=dedup_fp,
-            precommitted_bar=with_floor(str(payload.get("precommitted_bar") or hyp["precommitted_bar"]), str(t["campaign_mode"])),
-            repro_cmd=str(payload["repro_cmd"]),
-            neg_control_cmd=str(payload["neg_control_cmd"]),
-            bundle_dir=str(sealed_dest),
-            bundle_sha256=digest,
-            created_at=utc_now_iso(),
-        )
-        self.store.insert_claim(claim)
-        self.store.set_claim_words(claim_id, str(payload.get("title") or ""), str(payload.get("summary") or ""))
-        # On fast_pass, NEVER permanently mark dead_end; claim is recorded and slice remains conveyor-eligible unless full kill
-        if run["task_kind"] != "fast_pass":
-            self.store.mark_hypothesis_status(hyp_id, "claimed")
-        else:
-            self.store.mark_fast_pass_done(hyp_id)
-
-        if self.on_claim_submitted is not None:
-            self.on_claim_submitted(claim_id)
-        return {"ok": True, "claim_id": claim_id, "bundle_sha256": digest, "dedup_fingerprint": dedup_fp}
-
-    def _op_dead_end(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        if str(run["task_kind"]) == "fast_pass":
-            return {"ok": False, "error": "fast_pass runs may NEVER mark a slice dead_end; call fast_pass_done instead"}
-        hyp_id = str(payload["hyp_id"])
-        if err := self._foreign_hyp_error(run, hyp_id):
-            return err
-        reason = str(payload.get("reason", "exhausted"))
-        self.store.mark_hypothesis_status(hyp_id, "dead_end", blocker_reason=reason)
-        return {"ok": True, "hyp_id": hyp_id, "status": "dead_end"}
-
     # ------------------------------------------------------------------ hb static
-    def _unrunnable_commands(self, repro: str, neg: str) -> str:
-        """Why Brake 1 couldn't run these, or "". It runs them from the top of a fresh copy, so a path into any
-        run folder (or a swarm's clean clone) doesn't exist there; refused now, before the slice spends a strike."""
-        if not repro.strip() or not neg.strip():
-            return "repro_cmd and neg_control_cmd can't be empty"
-        if repro.strip() == neg.strip():
-            return "repro_cmd and neg_control_cmd are the same command; the control must run the same check where the bug doesn't happen"
-        roots = {str(self.config.work_dir), str(self.config.work_dir.resolve()), str(Path.home() / ".cache" / "droid-clean-clones")}
-        for name, cmd in (("repro_cmd", repro), ("neg_control_cmd", neg)):
-            if any(r in cmd for r in roots):
-                return f"{name} names a run folder by its full path; Brake 1 runs it from the top of a fresh copy, so use paths relative to your run folder"
-        return ""
-
     def _run_workspace(self, run: dict[str, Any]) -> Path:
-        return self.config.work_dir / str(run["run_id"])
+        """What the caller works on: agents 2, 3 and 4 their work folder, scouts the read-only target."""
+        if str(run["role"]) in ("prover", "checker", "tiebreaker"):
+            return self.work_path(str(run["target_id"]), str(run["role"]))
+        return Path(str(self.store.get_target(str(run["target_id"]))["source_path"]))
+
+    def _writable_dir(self, run: dict[str, Any]) -> Path:
+        """Where the caller's files go: agents 2, 3 and 4 their work folder, scouts the shared folder (no role
+        writes the target)."""
+        if str(run["role"]) in ("prover", "checker", "tiebreaker"):
+            return self.work_path(str(run["target_id"]), str(run["role"]))
+        return Path(str(self.store.get_target(str(run["target_id"]))["shared_folder"]))
 
     @staticmethod
     def _unexpected_args(payload: dict[str, Any], allowed: set[str]) -> dict[str, Any] | None:
-        extra = sorted(set(payload) - allowed - {"op", "token"})
+        extra = sorted(set(payload) - allowed - {"op", "token", "session_id", "session_title"})
         if extra:
             return {"ok": False, "error": f"unsupported arguments: {extra}"}
         return None
@@ -1145,9 +912,6 @@ class GatewayHandler:
             return err
         tid = str(run["target_id"])
         prog, tgt, checker = self._scope_checker_for_target(tid)
-        if int(tgt["spent_reqs"]) >= int(tgt["budget_reqs"]):
-            return {"ok": False, "error": "target request budget exhausted"}
-
         try:
             await asyncio.wait_for(self.recon_slot.acquire(), timeout=self.config.recon_timeout_seconds)
         except asyncio.TimeoutError:
@@ -1286,9 +1050,6 @@ class GatewayHandler:
             return {"ok": False, "error": "targets must be a non-empty list"}
         if len(targets) > self.config.recon_max_probe_targets:
             return {"ok": False, "error": f"at most {self.config.recon_max_probe_targets} probe targets per call"}
-        tgt_now = self.store.get_target(tid)
-        if len(targets) > int(tgt_now["budget_reqs"]) - int(tgt_now["spent_reqs"]):
-            return {"ok": False, "error": "more probe targets than the target's request budget has left"}
         admitted: list[tuple[str, str]] = []
         rejected: list[dict[str, str]] = []
         for t in targets:
@@ -1338,7 +1099,6 @@ class GatewayHandler:
             self.guard.release(hosts)
         if not waf_hits and b"429" in res.stderr and b"too many requests" in res.stderr.lower():
             waf_hits.update({h: 429 for h in hosts})
-        self.store.increment_spent_reqs(tid, max(len(rows), len(admitted)))
 
         results = []
         for url, status, row in rows:
@@ -1392,9 +1152,7 @@ class GatewayHandler:
         rows: list[tuple[str, str, int, dict[str, Any]]] = []
         waf_hits: dict[str, int] = {}
         dropped = 0
-        # Each row is a request katana made: the crawl stops where the target's budget does.
-        left = int(self.store.get_target(tid)["budget_reqs"]) - int(self.store.get_target(tid)["spent_reqs"])
-        max_rows = max(1, min(self.config.recon_max_rows, left))
+        max_rows = max(1, self.config.recon_max_rows)
 
         def on_line(line: str) -> bool:
             nonlocal dropped
@@ -1437,7 +1195,6 @@ class GatewayHandler:
             self.guard.release([host])
         if not waf_hits and b"429" in res.stderr and b"too many requests" in res.stderr.lower():
             waf_hits[host] = 429
-        self.store.increment_spent_reqs(tid, max(1, len(rows)))
 
         results = []
         routes: list[str] = []
@@ -1473,6 +1230,7 @@ class GatewayServer:
         self._server: asyncio.AbstractServer | None = None
 
     async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        conn: dict[str, Any] = {"socket": writer.get_extra_info("socket")}
         try:
             while line := await reader.readline():
                 try:
@@ -1481,12 +1239,16 @@ class GatewayServer:
                     resp = {"ok": False, "error": "malformed json request"}
                 else:
                     try:
-                        resp = await self.handler.handle_rpc_async(req)
+                        resp = await self.handler.handle_rpc_async(req, conn)
                     except Exception as exc:
                         resp = {"ok": False, "error": f"gateway error: {exc}"}
                 writer.write((json.dumps(resp, ensure_ascii=True) + "\n").encode("utf-8"))
                 await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
         finally:
+            # hb build died (or its sandbox was killed) before build_release: record it from the cached cgroup.
+            self.handler.connection_closed(conn)
             writer.close()
 
     async def start(self) -> None:

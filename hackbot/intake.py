@@ -78,7 +78,7 @@ def _parse_targets_common(program: Program, raw: dict[str, Any], cfg: HackbotCon
             "target_id": raw.get("target_id") or new_ulid("tgt_"),
             "surface_type": raw.get("surface_type", "web" if program.platform in ("hackerone", "bugcrowd", "intigriti") else "code"),
             "freshness_tier": raw.get("freshness_tier", "normal"),
-            "exec_mode": raw.get("exec_mode", "conveyor"),
+            "source_path": raw.get("source_path", ""),
             "ev_score": raw.get("ev_score", 0.0),
             "is_vdp": raw.get("is_vdp", False),
         }
@@ -87,19 +87,19 @@ def _parse_targets_common(program: Program, raw: dict[str, Any], cfg: HackbotCon
     for item in raw_targets:
         is_vdp = bool(item.get("is_vdp", raw.get("is_vdp", False)))
         campaign_mode = str(item.get("campaign_mode") or ("signal_bootstrap" if is_vdp else "bounty_ev"))
+        tid = str(item.get("target_id") or new_ulid("tgt_"))
         out.append(
             Target(
-                target_id=str(item.get("target_id") or new_ulid("tgt_")),
+                target_id=tid,
                 program_id=program.program_id,
                 campaign_mode=campaign_mode,
                 freshness_tier=str(item.get("freshness_tier", "normal")),
                 surface_type=str(item.get("surface_type", "code")),
-                exec_mode=str(item.get("exec_mode", "fast_pass" if item.get("freshness_tier") == "fresh_0_48h" else "conveyor")),
+                # A live target (Stage 2) has no folder; the orchestrator pauses it rather than start it.
+                source_path=str(item.get("source_path") or ""),
+                shared_folder=str(cfg.work_dir / tid / "shared"),
                 status=str(item.get("status", "queued")),
                 ev_score=float(item.get("ev_score", 1.0 if is_vdp else 5.0)),
-                budget_reqs=int(item.get("budget_reqs", cfg.default_target_budget_reqs)),
-                spent_reqs=int(item.get("spent_reqs", 0)),
-                kill_at=item.get("kill_at"),
                 updated_at=now,
             )
         )
@@ -184,7 +184,7 @@ class IntakeRegistry:
             SELECT t.*, p.handle, p.platform, p.signal_gated, p.shared_code_family
             FROM targets t
             JOIN programs p ON p.program_id = t.program_id
-            WHERE t.status IN ('queued','running')
+            WHERE t.status IN ('queued','scouting','verifying')
               AND p.status = 'active'
               AND (? = 0 OR p.signal_gated = 0)
             ORDER BY

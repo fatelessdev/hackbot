@@ -1,7 +1,7 @@
 """Fills a source target's git submodules where the target lives, once, when it's added.
 
-Brake 1 verifies from a clean copy of the target without `.git` (`orchestrator._COPY_IGNORE`), so a submodule a
-hunter filled in its own folder would be empty there (arc-node's `forge-std`). A target folder can hold several
+Agents read the target read-only and build in copies of it (`workcopy.refresh`), so a submodule nobody filled in
+the target itself would be empty everywhere (arc-node's `forge-std`). A target folder can hold several
 repositories, so every directory with a `.gitmodules` is filled, not only the top. Hooks and `ext::` transports
 are off: the target's own git config never runs a command (ADR-0011).
 """
@@ -14,10 +14,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from hackbot.slicer import _SKIP_DIRS
 
 Runner = Callable[[list[str], Path], "tuple[int, str]"]
 _ARGV = ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "submodule", "update", "--init", "--recursive"]
+_SKIP_DIRS = {".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv", "venv", "vendor", ".cargo", ".pytest_cache"}
 
 
 def _run(argv: list[str], cwd: Path) -> tuple[int, str]:

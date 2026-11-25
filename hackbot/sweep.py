@@ -7,9 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from hackbot.models import Hypothesis, with_floor
 from hackbot.store import HuntStore
-from hackbot.util import canonical_path_shape, new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 HttpCallFn = Callable[[str, str, str, dict[str, Any] | None], dict[str, Any]]
 
@@ -23,7 +21,8 @@ class SweepFinding:
     actor_probe: str
     status: int
     canary_hit: bool
-    hyp_id: str | None = None
+    suspicious: bool = False
+    flow_id: str | None = None
     error: str | None = None
 
 
@@ -42,13 +41,10 @@ class ParameterSweeper:
         method: str = "GET",
         actor_owner: str = "user_a",
         actor_probe: str = "user_b",
-        queue_hypotheses: bool = True,
     ) -> list[SweepFinding]:
+        """Hits are only reported: the scout decides whether one is worth `hb candidate add`."""
         objs = self.store.list_actor_objects(target_id, actor=actor_owner)
-        tgt = self.store.get_target(target_id)
-        mode = str(tgt["campaign_mode"]) if tgt else ""
         results: list[SweepFinding] = []
-        now = utc_now_iso()
         for row in objs:
             val = str(row["value"])
             field_name = str(row["field_name"])
@@ -60,7 +56,7 @@ class ParameterSweeper:
             reply = http_caller(actor_probe, method, url, None)
             if reply.get("ok") is False:
                 stop = str(reply.get("error", ""))
-                results.append(SweepFinding(target_id=target_id, obj_id=str(row["obj_id"]), url=url, actor_owner=actor_owner, actor_probe=actor_probe, status=0, canary_hit=False, hyp_id=None, error=stop))
+                results.append(SweepFinding(target_id=target_id, obj_id=str(row["obj_id"]), url=url, actor_owner=actor_owner, actor_probe=actor_probe, status=0, canary_hit=False, error=stop))
                 if any(k in stop for k in ("waf_frozen", "rate_limit", "budget")):
                     break  # the gateway said stop: a sweep doesn't keep knocking
                 continue
@@ -69,38 +65,6 @@ class ParameterSweeper:
             canary = str(row["canary_token"] or "")
             canary_hit = bool(canary and canary in body)
             suspicious = (200 <= status < 300) and (canary_hit or len(body.strip()) > 2)
-            hyp_id: str | None = None
-            if suspicious and queue_hypotheses:
-                hyp_id = new_ulid("hyp_")
-                slice_spec = {
-                    "kind": "sweep_id_swap",
-                    "url": url,
-                    "method": method,
-                    "owner_actor": actor_owner,
-                    "probe_actor": actor_probe,
-                    "field_name": field_name,
-                    "obj_id": row["obj_id"],
-                    "probe_status": status,
-                    "canary_hit": canary_hit,
-                }
-                self.store.insert_hypothesis(
-                    Hypothesis(
-                        hyp_id=hyp_id,
-                        target_id=target_id,
-                        source="sweep_id_swap",
-                        domain_skill="bb-hunt-web",
-                        endpoint_or_commit=f"{method} {canonical_path_shape(url)}",
-                        boundary=f"Cross-actor {actor_probe} read/write of {actor_owner} {row['entity_type']}",
-                        title=f"ID-swap candidate on {canonical_path_shape(url)} ({field_name})",
-                        slice_spec_json=safe_json_dumps(slice_spec),
-                        precommitted_bar=with_floor("Verified cross-tenant/cross-actor data exposure or state change with clean negative control", mode),
-                        attempt_hashes_json="[]",
-                        fast_pass_done=0,
-                        status="queued",
-                        proof_flow_id=reply.get("flow_id"),
-                        updated_at=now,
-                    )
-                )
             results.append(
                 SweepFinding(
                     target_id=target_id,
@@ -110,7 +74,8 @@ class ParameterSweeper:
                     actor_probe=actor_probe,
                     status=status,
                     canary_hit=canary_hit,
-                    hyp_id=hyp_id,
+                    suspicious=suspicious,
+                    flow_id=reply.get("flow_id"),
                 )
             )
         return results

@@ -121,21 +121,21 @@ NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
 
 
 def restrict_tool_ids_for(
-    role: str = "conveyor",
+    role: str = "agent",
     *,
     allow_subagents: bool = False,
 ) -> list[str]:
     """Return the exact @factory/droid-core positive restrictToolIds allowlist."""
     tools = list(BASE_CLI_TOOLS)
-    if allow_subagents or role in ("deep_swarm_lead", "workstream_lead"):
+    if allow_subagents or role == "workstream_lead":
         for t in SUBAGENT_TOOLS:
             if t not in tools:
                 tools.append(t)
-    if role in ("deep_swarm_lead", "workstream_lead"):
+    if role == "workstream_lead":
         for t in WORKSTREAM_LEAD_TOOLS:
             if t not in tools:
                 tools.append(t)
-    elif role in ("deep_swarm_child", "workstream_child"):
+    elif role == "workstream_child":
         for t in WORKSTREAM_CHILD_TOOLS:
             if t not in tools:
                 tools.append(t)
@@ -164,14 +164,28 @@ def _daemon_ipc_port() -> int:
         return DAEMON_ENGINE_PORT
 
 
-def _brake2_from_env() -> tuple[str, str, str] | None:
-    parts = [p.strip() for p in os.environ.get("HACKBOT_BRAKE2", "").split("|")]
-    return (parts[0], parts[1], parts[2]) if len(parts) == 3 and all(parts) else None
+def _role_from_env(role: str, default: tuple[str, str]) -> tuple[str, str]:
+    """`HACKBOT_<ROLE>="harness|model"` replaces a role's default."""
+    parts = [p.strip() for p in os.environ.get(f"HACKBOT_{role}", "").split("|")]
+    return (parts[0], parts[1]) if len(parts) == 2 and all(parts) else default
+
+
+V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
+
+
+def check_role_models(cfg: "HackbotConfig") -> None:
+    """Spec §1: the five roles on a target run on five different models (checked at start)."""
+    seen: dict[str, str] = {}
+    for role in V7_ROLES:
+        model = getattr(cfg, role)[1]
+        if model in seen:
+            raise ValueError(f"{role} and {seen[model]} both use {model}; every role needs its own model")
+        seen[model] = role
 
 
 @dataclass(slots=True)
 class HackbotConfig:
-    """Central v6 Final configuration for Arch host Gateway, DB, Brakes, and UI."""
+    """Hackbot v7's configuration: host paths, rate limits, each role's model, Neon, the gateway's tools."""
 
     repo_root: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
@@ -190,6 +204,12 @@ class HackbotConfig:
     work_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_WORK_DIR", str(Path.home() / "hackbot" / "work")))
     )
+    # Droid's transcripts (`<cwd-slug>/<session>.jsonl`): the coverage hook reads the scout's reads from them.
+    droid_sessions_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("HACKBOT_DROID_SESSIONS_DIR", str(Path.home() / ".factory" / "sessions")))
+    )
+    # A scout subagent whose transcript changed this recently still counts as working at the lead's stop.
+    subagent_quiet_seconds: int = 180
     bounty_chrome_dir: Path = field(
         default_factory=lambda: Path(
             os.environ.get("HACKBOT_BOUNTY_CHROME_DIR", str(Path.home() / ".local" / "share" / "hackbot" / "bounty-chrome"))
@@ -209,57 +229,31 @@ class HackbotConfig:
     max_rps_vpn_ceiling: float = 10.0
     waf_freeze_seconds: int = 900
     max_auto_signup_accounts: int = 2
-    default_target_budget_reqs: int = 5000
 
-    # Resource pools & 4-lane defaults
-    max_light_io: int = 4
-    max_browser: int = 2
-    max_heavy_compute: int = 1
-    deep_swarm_max: int = field(default_factory=lambda: int(os.environ.get("HACKBOT_DEEP_SWARM_MAX", "1")))
-    max_subagents_per_swarm: int = 3
-    fast_pass_ttl_seconds: int = 600
-    twin_followup_seconds: int = 180
-
-    # Role-agnostic until Phase 4 Solo-Conveyor Eval #2
-    default_harness: str = DEFAULT_DROID_HARNESS
     # Script mode is measured on and off in Eval #2 before a default is locked (V6 spec 5.4).
     default_script_mode: str = field(
         default_factory=lambda: "on" if os.environ.get("HACKBOT_SCRIPT_MODE", "off").strip().lower() == "on" else "off"
     )
     allow_subagents_in_scripts: bool = False
-    default_workhorse_model: str = field(
-        default_factory=lambda: os.environ.get("HACKBOT_WORKHORSE_MODEL", "custom:opencode-go-glm-5.3")
-    )
-    default_fast_pass_model: str = field(
-        default_factory=lambda: os.environ.get("HACKBOT_FAST_PASS_MODEL", "custom:opencode-go-muse-spark-1.3-contributor")
-    )
-    default_deep_swarm_model: str = field(
-        default_factory=lambda: os.environ.get("HACKBOT_DEEP_SWARM_MODEL", "custom:opencode-go-mimo-v2.6-flash")
-    )
 
-    # Brake 2 opposite-family routing map (per-severity/type specifics deferred until Eval #2)
-    # HACKBOT_BRAKE2="model|family|harness" replaces it.
-    brake2_default_for_non_anthropic: tuple[str, str, str] = field(
-        default_factory=lambda: _brake2_from_env()
-        or ("custom:claude-plan-opus-4-8", "anthropic", DEFAULT_DROID_HARNESS)
+    # v7 roles (spec §1 config.py): each (harness, model). The five that work on a target must all differ.
+    scout_lead: tuple[str, str] = field(default_factory=lambda: _role_from_env("SCOUT_LEAD", (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor")))
+    scout_sub: tuple[str, str] = field(default_factory=lambda: _role_from_env("SCOUT_SUB", (DEFAULT_DROID_HARNESS, "custom:opencode-go-mimo-v2.6-flash")))
+    prover: tuple[str, str] = field(default_factory=lambda: _role_from_env("PROVER", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
+    checker: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHECKER", ("agy", "gemini-4-neon-xhigh")))
+    tiebreaker: tuple[str, str] = field(default_factory=lambda: _role_from_env("TIEBREAKER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    role_reasoning: str = "high"
+    # A silent agent is replaced by the first of these no live role on its target uses.
+    replacement_models: tuple[tuple[str, str], ...] = (
+        (DEFAULT_DROID_HARNESS, "custom:opencode-go-glm-5.3"),
+        (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8"),
+        (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash"),
+        (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor"),
     )
-    brake2_default_for_anthropic: tuple[str, str, str] = (
-        "gemini-4-neon-xhigh",
-        "google",  # the family, as infer_model_family names Gemini's
-        "agy",
-    )
-    brake2_overrides: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    # The scout lead idle (turn over, not ended) with no subagent transcript moving this long is told to check on them.
+    lead_quiet_seconds: int = 900
 
-    # Stall rotation: a stuck hunter's slice goes to the next of these, by Droid's own ids, whose family has a
-    # Brake 2 reviewer of another family. HACKBOT_ROTATION="model,model" replaces it.
-    rotation_models: tuple[str, ...] = field(
-        default_factory=lambda: tuple(m.strip() for m in os.environ.get("HACKBOT_ROTATION", "").split(",") if m.strip())
-        or ("custom:opencode-go-glm-5.3", "custom:opencode-go-deepseek-v4.1-flash", "custom:opencode-go-mimo-v2.6-flash", "custom:opencode-go-muse-spark-1.3-contributor")
-    )
-
-    # Neon orchestration gates
-    post_run_review_model: str = "gemini-4-neon-xhigh"
-    post_run_review_harness: str = "agy"
+    # Neon's final look on each report
     final_submit_gate_model: str = "gemini-4-neon-xhigh"
     final_submit_gate_harness: str = "agy"
     auto_submit_timeout_minutes: int = 10
@@ -272,17 +266,10 @@ class HackbotConfig:
     discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
     researcher_handle: str = field(default_factory=lambda: os.environ.get("HACKBOT_RESEARCHER_HANDLE", ""))
 
-    # Watchdog bounds
+    # An agent quiet this long in a turn is nudged, then replaced (orchestrator.py).
     stall_timeout_seconds: int = 300
-    # Brake 1 stops a command that has written nothing and used under 0.2 CPU-seconds for this long (stuck);
-    # the ceiling is a last resort however busy it is (DEPS-CONSENSUS-v2 point 7). An honest slow build finishes.
-    # A hunter's build CPU counts as progress for at most this long after its last Droid turn (ADR-0011).
+    # A running `hb build` counts as its agent's progress for at most this long.
     build_cpu_progress_s: float = 3600.0
-    brake1_idle_s_code: float = 180.0
-    brake1_ceiling_s_code: float = 3600.0
-    brake1_idle_s_web: float = 60.0
-    brake1_ceiling_s_web: float = 300.0
-    max_loop_strikes: int = 3
     signal_bootstrap_target_vdps: int = 3
 
     # Scoped HTTP transport
@@ -350,10 +337,6 @@ class HackbotConfig:
     def flows_dir(self) -> Path:
         return self.var_dir / "flows"
 
-    @property
-    def bundles_dir(self) -> Path:
-        return self.data_dir / "bundles"
-
     def ensure_dirs(self) -> None:
         for d in (
             self.data_dir,
@@ -361,7 +344,6 @@ class HackbotConfig:
             self.var_dir / "logs",
             self.twins_dir,
             self.flows_dir,
-            self.bundles_dir,
             self.work_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -373,28 +355,6 @@ class HackbotConfig:
     def effective_host_rps(self, program_max_rps: float) -> float:
         ceiling = self.max_rps_vpn_ceiling if self.vpn_mode else self.max_rps_per_host
         return max(0.05, min(float(program_max_rps), ceiling))
-
-    def select_brake2_verifier(
-        self,
-        builder_family: str,
-        *,
-        severity_est: str | None = None,
-        surface_type: str | None = None,
-    ) -> tuple[str, str, str]:
-        """Always enforce falsifier_family != builder_family; configurable for post-Eval #2 rules."""
-        bf = builder_family.strip().lower()
-        for key in (
-            f"{bf}:{severity_est or ''}:{surface_type or ''}".lower(),
-            f"{bf}:{severity_est or ''}".lower(),
-            bf,
-        ):
-            if key in self.brake2_overrides:
-                cand = self.brake2_overrides[key]
-                if cand[1].lower() != bf:
-                    return cand
-        if bf == "anthropic":
-            return self.brake2_default_for_anthropic
-        return self.brake2_default_for_non_anthropic
 
 
 _DEFAULT_CONFIG: HackbotConfig | None = None

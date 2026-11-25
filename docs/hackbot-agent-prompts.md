@@ -76,7 +76,7 @@ The second time the lead stops with zero active subagents, Hackbot lets it end a
 >
 > If you need context, ask the scout with `hb ask <candidate> "<question>"`; if the scout has finished, it says so at once. Asking never replaces checking the code.
 >
-> Never change product code. Keep build steps and notes in `<shared folder>`; re-read it, `hb candidate list` and `hb scope` after your context is compacted.
+> Never change product code. Run the target's code (builds, tests, scripts, installs, binaries it produced) only through `hb build -- <command>`: it runs the command sandboxed, on the same toolchains as agent 2's; anything else runs unconfined on the Operator's machine. Write only in `<work path>` and `<shared folder>`, never in `<target path>`. Keep build steps and notes in `<shared folder>`; re-read it, `hb candidate list` and `hb scope` after your context is compacted.
 
 ## 6. Agent 4 — Tie-breaker
 

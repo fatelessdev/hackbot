@@ -87,6 +87,31 @@ def _hostnames(entries: list[str]) -> set[str]:
     return out
 
 
+BUILD_SLICE = "hackbot-builds.slice"
+
+
+def work_path(cfg: "HackbotConfig", target_id: str, role: str) -> Path:
+    """Agent 2, 3 or 4's fixed work folder for a target (spec §3.6); its parent holds agent 3's `.hb-token`."""
+    return cfg.work_dir / f"{target_id}-{role}" / "target"
+
+
+def role_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    """Daemon's `hbSandbox` for a v7 role (spec §3.11): the target read-only for everyone; scouts write only the shared
+    folder and have no network; agents 2, 3 and 4 also write their work folder, get the network on source targets,
+    run each command in its own scope under `hackbot-builds.slice` and keep a warm Cargo build folder per role."""
+    tgt = store.get_target(target_id)
+    if tgt is None:
+        raise KeyError(f"target {target_id} not found")
+    agent = role in ("prover", "checker", "tiebreaker")
+    out = run_sandbox(cfg, store, target_id, hunter=agent)
+    out["readOnlyRoots"] = [str(tgt["source_path"])]
+    out["writableRoots"] = [str(work_path(cfg, target_id, role)), str(tgt["shared_folder"])] if agent else [str(tgt["shared_folder"])]
+    if agent:
+        out["cgroupSlice"] = BUILD_SLICE
+        out["cargoTargetDir"] = str(Path(str(out["cacheDir"])) / "targets" / role)
+    return out
+
+
 def run_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, hunter: bool) -> dict[str, object]:
     """Daemon's `hbSandbox` for one run (ADR-0011). Network only for hunters on `code`/`web3` targets; every run gets its
     program's cache and the read-only tools folder; a program that also lists live hosts gets a hosts file pointing

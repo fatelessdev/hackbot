@@ -81,7 +81,7 @@ def test_ipc_endpoint_follows_daemon_environment(monkeypatch: Any, tmp_path: Any
 
 
 def test_ipc_launch_workstream_calls_launch_bind_and_run(tmp_cfg: HackbotConfig) -> None:
-    """deep_swarm launch sends createChat -> renameChat -> LaunchDroidWorkstream -> BindDroidSession -> QueueCommand(run)."""
+    """The scout lead's launch sends createChat -> renameChat -> LaunchDroidWorkstream -> BindDroidSession -> QueueCommand(run)."""
 
     class WorkstreamRecordingIpc(RecordingIpc):
         async def request(self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> Any:
@@ -98,11 +98,11 @@ def test_ipc_launch_workstream_calls_launch_bind_and_run(tmp_cfg: HackbotConfig)
             return {}
 
     opts = build_workstream_launch_options(
-        role="deep_swarm_lead",
+        role="workstream_lead",
         model_id="custom:mimo-v2-6-flash",
         script_mode="off",
         allow_subagents=True,
-        allowed_skills=["bb-deep-swarm"],
+        allowed_skills=["bb-scout"],
         hb_cap_token="hb_ws_secret_tok",
     )
     ipc = WorkstreamRecordingIpc(tmp_cfg, chats=[], sessions=[])
@@ -110,7 +110,7 @@ def test_ipc_launch_workstream_calls_launch_bind_and_run(tmp_cfg: HackbotConfig)
         ipc.launch_workstream(
             project_id=None,
             cwd="/work/ws1",
-            title="[Hackbot] deep_swarm tgt_drop",
+            title="[Hackbot] Scout tgt_drop",
             harness="acp.daemon-droid",
             model="custom:mimo-v2-6-flash",
             reasoning="high",
@@ -138,31 +138,3 @@ def test_ipc_launch_workstream_calls_launch_bind_and_run(tmp_cfg: HackbotConfig)
     assert bind_params == {"chatId": res["chatId"], "sessionId": "ds_lead_1", "cwd": "/work/ws1"}
     run_params = next(p for m, p in ipc.sent if m == M_QUEUE_COMMAND)
     assert run_params["command"]["kind"] == "run" and run_params["chatId"] == res["chatId"]
-
-
-def test_ipc_spawn_detached_falsifier_is_airgapped_with_token_and_hq_section(tmp_cfg: HackbotConfig) -> None:
-    """Detached falsifier uses hackbot-airgap, mcpServers=[], per-run hbCapToken, non-empty allowlist, and Hackbot HQ."""
-    ipc = RecordingIpc(tmp_cfg, chats=[], sessions=[])
-    res = asyncio.run(
-        ipc.spawn_detached_falsifier(
-            "clm_99",
-            "tgt_99",
-            "/work/falsify",
-            "custom:claude-plan-opus-4-8",
-            "high",
-            "verify packet",
-            hb_cap_token="hb_fal_secret",
-        )
-    )
-    (create,) = [p for m, p in ipc.sent if m == M_MUTATE and p.get("op") == "createChat"]
-    assert create["config"]["sandbox"] in SANDBOX_LEVELS
-    ds = create["config"]["modelOptions"]["droidSession"]
-    assert ds["sandboxProfile"] == "hackbot-airgap"
-    assert ds["mcpServers"] == []
-    assert "hbCapToken" not in ds
-    (run,) = [p for m, p in ipc.sent if m == M_QUEUE_COMMAND]
-    assert run["command"]["request"]["modelOptions"]["droidSession"]["hbCapToken"] == "hb_fal_secret"
-    assert set(BASE_CLI_TOOLS).issubset(ds["restrictToolIds"])
-    assert "spawn-agent" not in ds["restrictToolIds"]
-    pin_calls = [p for m, p in ipc.sent if m == M_MUTATE and p.get("op") == OP_CHANGE_SIDEBAR_PIN]
-    assert len(pin_calls) == 2 and pin_calls[1]["change"]["change"]["sessionId"] == res["chatId"]

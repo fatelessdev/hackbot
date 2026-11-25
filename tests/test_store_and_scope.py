@@ -6,31 +6,22 @@ import pytest
 
 from hackbot.config import HackbotConfig
 from hackbot.intake import IntakeRegistry
-from hackbot.models import Claim, Fact, Hypothesis, Run
+from hackbot.models import Fact
 from hackbot.scope import ScopeChecker, validate_researcher_alias
 from hackbot.store import HuntStore
-from hackbot.util import compute_scope_hash, generate_cap_token, new_ulid, utc_now_iso
+from hackbot.util import compute_scope_hash, new_ulid, utc_now_iso
+from tests.seed import seed_run
 
 
-def test_store_9_tables_and_fts5_triggers(store: HuntStore) -> None:
+def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
     tables = {
         row[0]
         for row in store.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
     }
-    expected_9 = {
-        "programs",
-        "targets",
-        "runs",
-        "sessions",
-        "observations",
-        "actor_objects",
-        "facts",
-        "hypotheses",
-        "claims",
-    }
-    assert expected_9.issubset(tables)
+    expected = {"programs", "targets", "runs", "sessions", "observations", "actor_objects", "facts", "candidates", "verdicts", "reports", "asks"}
+    assert expected <= tables and not {"hypotheses", "claims"} & tables
     assert "facts_fts" in tables
 
     # Seed program and target via Intake
@@ -149,12 +140,9 @@ def test_intake_signal_bootstrap_filters_signal_gated(store: HuntStore, tmp_cfg:
     selected = reg.select_next_targets()
     assert [t["target_id"] for t in selected] == ["tgt_vdp"]
 
-    # After >= 3 triaged bootstrap VDPs, signal_gated programs unlock
-    now = utc_now_iso()
+    # After >= 3 filed bootstrap VDPs, signal_gated programs unlock
     for i in range(3):
         tid = f"tgt_boot_{i}"
-        hid = f"hyp_boot_{i}"
-        rid = f"run_boot_{i}"
         reg.ingest_records(
             [
                 {
@@ -163,70 +151,14 @@ def test_intake_signal_bootstrap_filters_signal_gated(store: HuntStore, tmp_cfg:
                     "handle": f"boot-{i}",
                     "signal_gated": 0,
                     "scope": {"include": [f"b{i}.test"]},
-                    "targets": [
-                        {
-                            "target_id": tid,
-                            "campaign_mode": "signal_bootstrap",
-                            "status": "triaged",
-                        }
-                    ],
+                    "targets": [{"target_id": tid, "campaign_mode": "signal_bootstrap", "status": "done"}],
                 }
             ]
         )
-        _, tok_hash = generate_cap_token()
-        store.insert_run(
-            Run(
-                run_id=rid,
-                target_id=tid,
-                task_kind="conveyor",
-                resource_class="light_io",
-                harness="acp.daemon-droid",
-                model_id="custom:glm-5-3",
-                model_family="zhipu",
-                script_mode="off",
-                cap_token_hash=tok_hash,
-                token_scope="hunter",
-                last_progress_at=now,
-                started_at=now,
-                status="completed",
-            )
-        )
-        store.insert_hypothesis(
-            Hypothesis(
-                hyp_id=hid,
-                target_id=tid,
-                source="slice",
-                domain_skill="bb-hunt-web",
-                endpoint_or_commit=f"/v1/b{i}",
-                boundary="authz",
-                title=f"Boot {i}",
-                slice_spec_json="{}",
-                precommitted_bar="Medium+",
-                status="claimed",
-                updated_at=now,
-            )
-        )
-        store.insert_claim(
-            Claim(
-                claim_id=f"clm_boot_{i}",
-                target_id=tid,
-                hyp_id=hid,
-                builder_run_id=rid,
-                builder_family="zhipu",
-                authored_by="workhorse",
-                severity_est="medium",
-                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
-                cwe="CWE-639",
-                root_cause_hash=f"rc_b_{i}",
-                dedup_fingerprint=f"fp_b_{i}",
-                precommitted_bar="Medium+",
-                repro_cmd="echo ok",
-                neg_control_cmd="false",
-                bundle_dir=str(tmp_cfg.bundles_dir / f"clm_boot_{i}"),
-                bundle_sha256="abc",
-                human_status="approved",
-                created_at=now,
-            )
-        )
+        rid = f"run_boot_{i}"
+        seed_run(store, run_id=rid, target_id=tid, role="checker")
+        cid = store.add_candidate(target_id=tid, reporter=store.get_run(rid), title=f"Boot {i}", locations=["a:1"], shipped_version="v1", attacker_story="s")
+        rep_id = store.add_report(cand_id=cid, written_by="checker", title="t", markdown="m", self_proved=False, auto_submit_after=utc_now_iso())
+        store.set_operator_status(rep_id, "approved")
     unlocked = reg.select_next_targets()
     assert "tgt_gated" in [t["target_id"] for t in unlocked]

@@ -1,10 +1,11 @@
-"""Canonical 9-table + FTS5 SQLite store and 3 flat sidecars for Hackbot v6 Final."""
+"""SQLite WAL store for Hackbot v7 (`hackbot-implementation-spec.md` §2), `facts_fts`, the target brief and sidecars."""
 
 from __future__ import annotations
 
 import json
 import re
 import sqlite3
+from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -12,24 +13,19 @@ from typing import Any
 import yaml
 
 from hackbot.config import HackbotConfig, get_config
-from hackbot.models import (
-    ActorObject,
-    Claim,
-    Fact,
-    Hypothesis,
-    Observation,
-    PatternRule,
-    Program,
-    Run,
-    SessionRecord,
-    Target,
-)
-from hackbot.util import safe_json_dumps, safe_json_loads, utc_now_iso
+from hackbot.models import ActorObject, Fact, Observation, PatternRule, Program, Run, SessionRecord, Target
+from hackbot.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
+SCHEMA_VERSION = 7
+# v6 tables that v7 replaces; dropped on first open when they hold nothing.
+V6_TABLES: tuple[str, ...] = ("claims", "hypotheses", "runs", "targets")
+
+ROLES: tuple[str, ...] = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
+VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker")
+FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "unproved")
 
 SCHEMA_SQL = """
--- 1. Authorized programs imported by IntakeAdapter
 CREATE TABLE IF NOT EXISTS programs (
     program_id TEXT PRIMARY KEY,
     platform TEXT NOT NULL CHECK (platform IN ('hackerone','bugcrowd','intigriti','web3','oss')),
@@ -46,47 +42,44 @@ CREATE TABLE IF NOT EXISTS programs (
     updated_at TEXT NOT NULL
 );
 
--- 2. Scoped targets & active campaign execution state
 CREATE TABLE IF NOT EXISTS targets (
     target_id TEXT PRIMARY KEY,
     program_id TEXT NOT NULL REFERENCES programs(program_id),
     campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
     freshness_tier TEXT NOT NULL DEFAULT 'normal',
-    surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3')),
-    exec_mode TEXT NOT NULL CHECK (exec_mode IN ('fast_pass','fast_strike','conveyor','deep_hunt','deep_swarm')),
-    workstream_session_id TEXT,
-    status TEXT NOT NULL DEFAULT 'queued',
     ev_score REAL NOT NULL DEFAULT 0.0,
-    budget_reqs INTEGER NOT NULL DEFAULT 5000,
-    spent_reqs INTEGER NOT NULL DEFAULT 0,
-    kill_at TEXT,
+    surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3')),
+    source_path TEXT NOT NULL,
+    commit_shas_json TEXT NOT NULL DEFAULT '{}',
+    shared_folder TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','scouting','verifying','done','paused')),
+    scout_ended_at TEXT,
+    coverage_gaps_json TEXT,
     updated_at TEXT NOT NULL
 );
 
--- 3. Individual tracked agent invocations + capability token hashes
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    task_kind TEXT NOT NULL,
-    resource_class TEXT NOT NULL CHECK (resource_class IN ('light_io','browser','heavy_compute','deep_swarm')),
-    harness TEXT NOT NULL CHECK (harness IN ('acp.daemon-droid','agy','opencode')),
+    role TEXT NOT NULL CHECK (role IN ('scout_lead','scout_sub','prover','checker','tiebreaker')),
+    harness TEXT NOT NULL,
     model_id TEXT NOT NULL,
     model_family TEXT NOT NULL,
     chat_id TEXT,
+    session_id TEXT,
+    session_title TEXT,
+    parent_run_id TEXT REFERENCES runs(run_id),
     script_mode TEXT NOT NULL CHECK (script_mode IN ('on','off')),
-    allow_subagents INTEGER NOT NULL DEFAULT 0 CHECK (allow_subagents IN (0,1)),
-    assigned_hyp_ids_json TEXT NOT NULL DEFAULT '[]',
-    cap_token_hash TEXT NOT NULL UNIQUE,
-    token_scope TEXT NOT NULL CHECK (token_scope IN ('hunter','falsifier')),
-    scoped_claim_id TEXT,
-    status TEXT NOT NULL DEFAULT 'queued',
+    cap_token_hash TEXT UNIQUE,
+    current_cand_id INTEGER,
+    verdicts_seen_at TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
-    loop_strike_count INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     ended_at TEXT
 );
 
--- 4. Multi-actor authentication sessions (user_a, user_b, admin)
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
@@ -99,7 +92,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     UNIQUE (target_id, actor_profile)
 );
 
--- 5. Observed HTTP/GraphQL/UI transactions captured on host
 CREATE TABLE IF NOT EXISTS observations (
     flow_id TEXT PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -118,7 +110,6 @@ CREATE TABLE IF NOT EXISTS observations (
     unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
 );
 
--- 6. Actor-owned identifiers for horizontal/vertical authorization checks
 CREATE TABLE IF NOT EXISTS actor_objects (
     obj_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
@@ -132,7 +123,6 @@ CREATE TABLE IF NOT EXISTS actor_objects (
     created_at TEXT NOT NULL
 );
 
--- 7. Append-only target knowledge + FTS5 brief engine
 CREATE TABLE IF NOT EXISTS facts (
     fact_id TEXT PRIMARY KEY,
     program_id TEXT NOT NULL REFERENCES programs(program_id),
@@ -172,73 +162,94 @@ CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
     VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
 END;
 
--- 8. Queued/active investigative hypotheses
-CREATE TABLE IF NOT EXISTS hypotheses (
-    hyp_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS candidates (
+    cand_id INTEGER PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    source TEXT NOT NULL CHECK (source IN ('slice','sweep','sweep_id_swap','twin_diff','recon','watcher','post_run_review','pattern')),
-    domain_skill TEXT NOT NULL,
-    endpoint_or_commit TEXT NOT NULL,
-    boundary TEXT NOT NULL,
+    reporter_run_id TEXT NOT NULL REFERENCES runs(run_id),
+    reporter_session_id TEXT NOT NULL,
+    reporter_title TEXT NOT NULL,
     title TEXT NOT NULL,
-    slice_spec_json TEXT NOT NULL,
-    precommitted_bar TEXT NOT NULL,
-    attempt_hashes_json TEXT NOT NULL DEFAULT '[]',
-    fast_pass_done INTEGER NOT NULL DEFAULT 0 CHECK (fast_pass_done IN (0,1)),
-    assigned_run_id TEXT REFERENCES runs(run_id),
-    status TEXT NOT NULL CHECK (status IN ('queued','running','claimed','dead_end','blocked')),
-    blocker_reason TEXT,
-    proof_flow_id TEXT REFERENCES observations(flow_id),
-    code_ref TEXT,
+    locations_json TEXT NOT NULL,
+    shipped_version TEXT NOT NULL,
+    repo_commits_json TEXT NOT NULL DEFAULT '{}',
+    attacker_story TEXT NOT NULL,
+    already_checked TEXT NOT NULL DEFAULT '',
+    new_evidence TEXT NOT NULL DEFAULT '',
+    chain_of_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+        'queued','proving','checking','tiebreak',
+        'closed','reported','unproved')),
+    final_by TEXT CHECK (final_by IN ('checker','tiebreaker')),
+    created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
--- 9. Candidate findings verified by the 3-Brake pipeline
-CREATE TABLE IF NOT EXISTS claims (
-    claim_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    hyp_id TEXT NOT NULL REFERENCES hypotheses(hyp_id),
-    builder_run_id TEXT NOT NULL REFERENCES runs(run_id),
-    builder_family TEXT NOT NULL,
-    authored_by TEXT NOT NULL CHECK (authored_by IN ('workhorse','neon','opus')),
-    severity_est TEXT NOT NULL CHECK (severity_est IN ('low','medium','high','critical')),
-    cvss_vector TEXT NOT NULL,
-    cwe TEXT NOT NULL,
-    root_cause_hash TEXT NOT NULL,
-    dedup_fingerprint TEXT NOT NULL UNIQUE,
-    precommitted_bar TEXT NOT NULL,
-    repro_cmd TEXT NOT NULL,
-    neg_control_cmd TEXT NOT NULL,
-    bundle_dir TEXT NOT NULL,
-    bundle_sha256 TEXT NOT NULL,
-    mech_gate_status TEXT NOT NULL DEFAULT 'pending',
-    mech_gate_json TEXT NOT NULL DEFAULT '{}',
-    falsifier_model TEXT,
-    falsifier_verdict TEXT NOT NULL DEFAULT 'pending'
-        CHECK (falsifier_verdict IN ('pending','needs_clarification','stage','reject')),
-    clarification_q TEXT,
-    clarification_a TEXT,
-    ratchet_note TEXT,
-    finding_chat_id TEXT,
-    auto_submit_after TEXT,
-    neon_submit_gate_verdict TEXT
-        CHECK (neon_submit_gate_verdict IS NULL OR neon_submit_gate_verdict IN ('submit_approved','hold','reject')),
-    submission_url TEXT,
-    human_status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (human_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
-    human_reason TEXT,
+CREATE TABLE IF NOT EXISTS verdicts (
+    verdict_id TEXT PRIMARY KEY,
+    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    role TEXT NOT NULL CHECK (role IN ('prover','checker','tiebreaker')),
+    verdict TEXT NOT NULL CHECK (verdict IN ('drop','proved','unproved')),
+    reason TEXT NOT NULL,
+    drop_rule TEXT CHECK (drop_rule IS NULL OR drop_rule IN
+        ('bar','drop-list','scope','policy','fixed','intended','guard-holds','duplicate')),
+    duplicate_of INTEGER REFERENCES candidates(cand_id),
+    exploit_cmd TEXT,
+    exploit_cwd TEXT,
+    control_cmd TEXT,
+    control_cwd TEXT,
+    exploit_output_path TEXT,
+    control_output_path TEXT,
+    change_set_dir TEXT,
+    proof_author TEXT CHECK (proof_author IN ('prover','checker','tiebreaker')),
+    severity TEXT CHECK (severity IN ('low','medium','high','critical')),
+    cvss_vector TEXT,
+    cwe TEXT,
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_targets_mode_status ON targets(campaign_mode, status);
-CREATE INDEX IF NOT EXISTS idx_hyp_target_status ON hypotheses(target_id, status, fast_pass_done);
+CREATE TABLE IF NOT EXISTS reports (
+    report_id TEXT PRIMARY KEY,
+    cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
+    written_by TEXT NOT NULL CHECK (written_by IN ('checker','tiebreaker')),
+    self_proved INTEGER NOT NULL DEFAULT 0 CHECK (self_proved IN (0,1)),
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    neon_verdict TEXT CHECK (neon_verdict IN ('SUBMIT_APPROVED','HOLD','REJECT')),
+    neon_note TEXT,
+    polished_title TEXT,
+    polished_markdown TEXT,
+    auto_submit_after TEXT,
+    operator_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (operator_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
+    submission_url TEXT,
+    submit_note TEXT,
+    operator_note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS asks (
+    ask_id TEXT PRIMARY KEY,
+    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
+    from_run_id TEXT NOT NULL REFERENCES runs(run_id),
+    question TEXT NOT NULL,
+    answer TEXT,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','scout_ended','timed_out')),
+    created_at TEXT NOT NULL,
+    answered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
+CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
+CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor_profile);
-CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(mech_gate_status, falsifier_verdict, human_status);
+CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
+CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 """
 
 
 class HuntStore:
-    """Thread-safe / single-host SQLite store + flat sidecar manager."""
+    """Single-host SQLite store plus the flat sidecars."""
 
     def __init__(self, db_path: Path | str | None = None, *, config: HackbotConfig | None = None) -> None:
         self.config = config or get_config()
@@ -249,17 +260,40 @@ class HuntStore:
         self.conn.row_factory = sqlite3.Row
         if str(self.db_path) != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
+        self._drop_v6_tables()
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
-        have = {r[1] for r in self.conn.execute("PRAGMA table_info(claims)")}
-        # title, summary: what the finding says, in plain words. submit_note: why it wasn't filed.
-        for column in ("title", "summary", "submit_note"):
-            if column not in have:
-                self.conn.execute(f"ALTER TABLE claims ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        self.conn.commit()
+
+    def _drop_v6_tables(self) -> None:
+        """v7 replaces v6's targets, runs, hypotheses and claims outright; refuse rather than drop real v6 data."""
+        if int(self.conn.execute("PRAGMA user_version").fetchone()[0]) >= SCHEMA_VERSION:
+            return
+        have = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not ({"claims", "hypotheses"} & have):
+            return
+        full = [t for t in V6_TABLES if t in have and self.conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone()]
+        if full:
+            raise RuntimeError(f"{self.db_path} holds v6 data in {', '.join(full)}; move it aside before running v7")
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        for t in ("observations", "actor_objects", "sessions", "facts"):
+            # Their foreign keys name v6's targets; recreated empty below when they hold nothing.
+            if t in have and not self.conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone():
+                self.conn.execute(f"DROP TABLE {t}")
+        for t in V6_TABLES:
+            if t in have:
+                self.conn.execute(f"DROP TABLE {t}")
         self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
+
+    def _one(self, sql: str, args: tuple | list = ()) -> sqlite3.Row | None:
+        return self.conn.execute(sql, args).fetchone()
+
+    def _all(self, sql: str, args: tuple | list = ()) -> list[sqlite3.Row]:
+        return self.conn.execute(sql, args).fetchall()
 
     # ----------------------------------------------------------------- programs
     def upsert_program(self, p: Program) -> None:
@@ -293,7 +327,7 @@ class HuntStore:
         self.conn.commit()
 
     def get_program(self, program_id: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM programs WHERE program_id=?", (program_id,)).fetchone()
+        return self._one("SELECT * FROM programs WHERE program_id=?", (program_id,))
 
     def list_programs(self, *, signal_gated: int | None = None, platform: str | None = None) -> list[sqlite3.Row]:
         sql = "SELECT * FROM programs WHERE 1=1"
@@ -304,33 +338,32 @@ class HuntStore:
         if platform is not None:
             sql += " AND platform=?"
             args.append(platform)
-        sql += " ORDER BY updated_at DESC"
-        return self.conn.execute(sql, args).fetchall()
+        return self._all(sql + " ORDER BY updated_at DESC", args)
 
     # ------------------------------------------------------------------ targets
     def upsert_target(self, t: Target) -> None:
         self.conn.execute(
             """
             INSERT INTO targets(
-                target_id, program_id, campaign_mode, freshness_tier, surface_type,
-                exec_mode, workstream_session_id, status, ev_score, budget_reqs,
-                spent_reqs, kill_at, updated_at
+                target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+                source_path, commit_shas_json, shared_folder, status, scout_ended_at,
+                coverage_gaps_json, updated_at
             ) VALUES (
-                :target_id, :program_id, :campaign_mode, :freshness_tier, :surface_type,
-                :exec_mode, :workstream_session_id, :status, :ev_score, :budget_reqs,
-                :spent_reqs, :kill_at, :updated_at
+                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
+                :source_path, :commit_shas_json, :shared_folder, :status, :scout_ended_at,
+                :coverage_gaps_json, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
                 freshness_tier=excluded.freshness_tier,
-                surface_type=excluded.surface_type,
-                exec_mode=excluded.exec_mode,
-                workstream_session_id=excluded.workstream_session_id,
-                status=excluded.status,
                 ev_score=excluded.ev_score,
-                budget_reqs=excluded.budget_reqs,
-                spent_reqs=excluded.spent_reqs,
-                kill_at=excluded.kill_at,
+                surface_type=excluded.surface_type,
+                source_path=excluded.source_path,
+                commit_shas_json=excluded.commit_shas_json,
+                shared_folder=excluded.shared_folder,
+                status=excluded.status,
+                scout_ended_at=excluded.scout_ended_at,
+                coverage_gaps_json=excluded.coverage_gaps_json,
                 updated_at=excluded.updated_at
             """,
             asdict(t),
@@ -338,7 +371,7 @@ class HuntStore:
         self.conn.commit()
 
     def get_target(self, target_id: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM targets WHERE target_id=?", (target_id,)).fetchone()
+        return self._one("SELECT * FROM targets WHERE target_id=?", (target_id,))
 
     def list_targets(self, *, status: str | None = None, campaign_mode: str | None = None) -> list[sqlite3.Row]:
         sql = "SELECT * FROM targets WHERE 1=1"
@@ -349,27 +382,42 @@ class HuntStore:
         if campaign_mode is not None:
             sql += " AND campaign_mode=?"
             args.append(campaign_mode)
-        sql += " ORDER BY ev_score DESC, updated_at DESC"
-        return self.conn.execute(sql, args).fetchall()
+        return self._all(sql + " ORDER BY ev_score DESC, updated_at DESC", args)
 
-    def increment_spent_reqs(self, target_id: str, count: int = 1) -> int:
+    def set_target_status(self, target_id: str, status: str) -> None:
+        self.conn.execute("UPDATE targets SET status=?, updated_at=? WHERE target_id=?", (status, utc_now_iso(), target_id))
+        self.conn.commit()
+
+    def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
+        now = utc_now_iso()
         self.conn.execute(
-            "UPDATE targets SET spent_reqs = spent_reqs + ?, updated_at=? WHERE target_id=?",
-            (count, utc_now_iso(), target_id),
+            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), coverage_gaps_json=?, updated_at=? WHERE target_id=?",
+            (now, safe_json_dumps(coverage_gaps), now, target_id),
         )
         self.conn.commit()
-        row = self.get_target(target_id)
-        return int(row["spent_reqs"]) if row else 0
+
+    def begin_scout(self, target_id: str, commit_shas: dict[str, str]) -> None:
+        """A new run over the target (the first or a rerun): the commits it hunts, and no scout end or gaps yet."""
+        self.conn.execute(
+            "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+            (safe_json_dumps(commit_shas), utc_now_iso(), target_id),
+        )
+        self.conn.commit()
+
+    def commit_shas(self, target_id: str) -> dict[str, str]:
+        t = self.get_target(target_id)
+        return dict(safe_json_loads(t["commit_shas_json"], {})) if t else {}
 
     def count_triaged_bootstrap_vdps(self) -> int:
-        row = self.conn.execute(
+        row = self._one(
             """
-            SELECT COUNT(*) AS cnt FROM claims c
+            SELECT COUNT(*) AS cnt FROM reports r
+            JOIN candidates c ON c.cand_id = r.cand_id
             JOIN targets t ON t.target_id = c.target_id
             WHERE t.campaign_mode = 'signal_bootstrap'
-              AND c.human_status IN ('approved','auto_submitted_neon')
+              AND r.operator_status IN ('approved','auto_submitted_neon')
             """
-        ).fetchone()
+        )
         return int(row["cnt"]) if row else 0
 
     # --------------------------------------------------------------------- runs
@@ -377,15 +425,13 @@ class HuntStore:
         self.conn.execute(
             """
             INSERT INTO runs(
-                run_id, target_id, task_kind, resource_class, harness, model_id,
-                model_family, chat_id, script_mode, allow_subagents, assigned_hyp_ids_json,
-                cap_token_hash, token_scope, scoped_claim_id, status, last_progress_at,
-                loop_strike_count, started_at, ended_at
+                run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
+                session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
+                verdicts_seen_at, status, last_progress_at, started_at, ended_at
             ) VALUES (
-                :run_id, :target_id, :task_kind, :resource_class, :harness, :model_id,
-                :model_family, :chat_id, :script_mode, :allow_subagents, :assigned_hyp_ids_json,
-                :cap_token_hash, :token_scope, :scoped_claim_id, :status, :last_progress_at,
-                :loop_strike_count, :started_at, :ended_at
+                :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
+                :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
+                :verdicts_seen_at, :status, :last_progress_at, :started_at, :ended_at
             )
             """,
             asdict(r),
@@ -393,54 +439,311 @@ class HuntStore:
         self.conn.commit()
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
 
     def get_run_by_token_hash(self, token_hash: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM runs WHERE cap_token_hash=?", (token_hash,)).fetchone()
+        return self._one("SELECT * FROM runs WHERE cap_token_hash=?", (token_hash,))
 
-    def list_runs(self, *, status: str | None = None, target_id: str | None = None) -> list[sqlite3.Row]:
+    def list_runs(
+        self, *, status: str | None = None, target_id: str | None = None, role: str | None = None
+    ) -> list[sqlite3.Row]:
         sql = "SELECT * FROM runs WHERE 1=1"
         args: list[Any] = []
+        for col, val in (("status", status), ("target_id", target_id), ("role", role)):
+            if val is not None:
+                sql += f" AND {col}=?"
+                args.append(val)
+        return self._all(sql + " ORDER BY started_at DESC", args)
+
+    def live_run(self, target_id: str, role: str) -> sqlite3.Row | None:
+        """The role's current session on the target (a replaced one is `rotated`, an ended one `ended`)."""
+        return self._one(
+            "SELECT * FROM runs WHERE target_id=? AND role=? AND status='running' ORDER BY started_at DESC LIMIT 1",
+            (target_id, role),
+        )
+
+    def caller_run(self, token_run: sqlite3.Row, session_id: str | None, session_title: str | None) -> sqlite3.Row:
+        """Who called: the token's own run, or for a scout lead's token from another session, that scout subagent
+        (registered once under the lead). Nothing the caller passes as a flag decides it (spec §3.2)."""
+        if token_run["role"] != "scout_lead" or not session_id or session_id == token_run["session_id"]:
+            return token_run
+        row = self._one(
+            "SELECT * FROM runs WHERE parent_run_id=? AND session_id=?", (token_run["run_id"], session_id)
+        )
+        if row is not None:
+            if session_title and session_title != row["session_title"]:
+                self.conn.execute("UPDATE runs SET session_title=? WHERE run_id=?", (session_title, row["run_id"]))
+                self.conn.commit()
+                row = self.get_run(row["run_id"])
+            return row
+        now = utc_now_iso()
+        sub = Run(
+            run_id=new_ulid("run_"),
+            target_id=token_run["target_id"],
+            role="scout_sub",
+            harness=token_run["harness"],
+            model_id="",  # the lead chose it; Daemon doesn't tell Hackbot
+            model_family="",
+            script_mode=token_run["script_mode"],
+            session_id=session_id,
+            session_title=session_title or session_id,
+            parent_run_id=token_run["run_id"],
+            last_progress_at=now,
+            started_at=now,
+        )
+        self.insert_run(sub)
+        return self.get_run(sub.run_id)  # type: ignore[return-value]
+
+    def set_run_session(self, run_id: str, *, chat_id: str | None = None, session_id: str | None = None, session_title: str | None = None) -> None:
+        self.conn.execute(
+            "UPDATE runs SET chat_id=COALESCE(?,chat_id), session_id=COALESCE(?,session_id), session_title=COALESCE(?,session_title) WHERE run_id=?",
+            (chat_id, session_id, session_title, run_id),
+        )
+        self.conn.commit()
+
+    def set_cap_token_hash(self, run_id: str, token_hash: str) -> None:
+        self.conn.execute("UPDATE runs SET cap_token_hash=? WHERE run_id=?", (token_hash, run_id))
+        self.conn.commit()
+
+    def set_current_cand(self, run_id: str, cand_id: int | None) -> None:
+        now = utc_now_iso()
+        self.conn.execute("UPDATE runs SET current_cand_id=?, last_progress_at=? WHERE run_id=?", (cand_id, now, run_id))
+        self.conn.commit()
+
+    def touch_run(self, run_id: str) -> None:
+        self.conn.execute("UPDATE runs SET last_progress_at=? WHERE run_id=?", (utc_now_iso(), run_id))
+        self.conn.commit()
+
+    def update_run_status(self, run_id: str, status: str, *, ended: bool = False) -> None:
+        now = utc_now_iso()
+        self.conn.execute(
+            "UPDATE runs SET status=?, last_progress_at=?, ended_at=CASE WHEN ? THEN COALESCE(ended_at, ?) ELSE ended_at END WHERE run_id=?",
+            (status, now, int(ended), now, run_id),
+        )
+        self.conn.commit()
+
+    # --------------------------------------------------------------- candidates
+    def add_candidate(
+        self,
+        *,
+        target_id: str,
+        reporter: sqlite3.Row,
+        title: str,
+        locations: list[str],
+        shipped_version: str,
+        attacker_story: str,
+        already_checked: str = "",
+        new_evidence: str = "",
+        chain_of: list[int] | None = None,
+    ) -> int:
+        now = utc_now_iso()
+        cur = self.conn.execute(
+            """
+            INSERT INTO candidates(
+                target_id, reporter_run_id, reporter_session_id, reporter_title, title, locations_json,
+                shipped_version, repo_commits_json, attacker_story, already_checked, new_evidence,
+                chain_of_json, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                target_id,
+                reporter["run_id"],
+                reporter["session_id"] or "",
+                reporter["session_title"] or reporter["role"],
+                title,
+                safe_json_dumps(list(locations)),
+                shipped_version,
+                safe_json_dumps(self.commit_shas(target_id)),
+                attacker_story,
+                already_checked,
+                new_evidence,
+                safe_json_dumps(list(chain_of or [])),
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def get_candidate(self, cand_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM candidates WHERE cand_id=?", (int(cand_id),))
+
+    def list_candidates(
+        self,
+        target_id: str,
+        *,
+        status: str | None = None,
+        reporter_run_id: str | None = None,
+        exclude_target_run: bool = False,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM candidates WHERE target_id=?"
+        args: list[Any] = [target_id]
         if status is not None:
             sql += " AND status=?"
             args.append(status)
-        if target_id is not None:
-            sql += " AND target_id=?"
-            args.append(target_id)
-        sql += " ORDER BY started_at DESC"
-        return self.conn.execute(sql, args).fetchall()
+        if reporter_run_id is not None:
+            sql += " AND reporter_run_id=?"
+            args.append(reporter_run_id)
+        return self._all(sql + " ORDER BY cand_id ASC", args)
 
-    def update_run_status(
-        self,
-        run_id: str,
-        status: str,
-        *,
-        ended_at: str | None = None,
-        bump_strike: bool = False,
-        clear_strikes: bool = False,
-    ) -> None:
-        now = utc_now_iso()
-        if clear_strikes:  # it moved again: what came before wasn't a loop
-            self.conn.execute("UPDATE runs SET loop_strike_count=0 WHERE run_id=?", (run_id,))
-        if bump_strike:
-            self.conn.execute(
-                "UPDATE runs SET status=?, loop_strike_count=loop_strike_count+1, ended_at=COALESCE(?,ended_at) WHERE run_id=?",
-                (status, ended_at, run_id),
-            )
-        else:
-            self.conn.execute(
-                "UPDATE runs SET status=?, last_progress_at=?, ended_at=COALESCE(?,ended_at) WHERE run_id=?",
-                (status, now, ended_at, run_id),
-            )
+    def set_candidate_status(self, cand_id: int, status: str, *, final_by: str | None = None) -> None:
+        self.conn.execute(
+            "UPDATE candidates SET status=?, final_by=COALESCE(?, final_by), updated_at=? WHERE cand_id=?",
+            (status, final_by, utc_now_iso(), int(cand_id)),
+        )
         self.conn.commit()
 
-    def families_rotated_off(self, hyp_id: str) -> set[str]:
-        """Model families whose run on this slice was replaced: its next run is another's."""
-        rows = self.conn.execute(
-            "SELECT DISTINCT model_family FROM runs WHERE status='rotated' AND EXISTS (SELECT 1 FROM json_each(runs.assigned_hyp_ids_json) WHERE value=?)",
-            (hyp_id,),
+    def next_queued(self, target_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
+
+    def open_candidates(self, target_id: str) -> int:
+        row = self._one(
+            "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','unproved')",
+            (target_id,),
         )
-        return {str(r["model_family"]).lower() for r in rows}
+        return int(row["c"]) if row else 0
+
+    # ----------------------------------------------------------------- verdicts
+    def add_verdict(self, *, cand_id: int, run: sqlite3.Row, verdict: str, reason: str, **fields: Any) -> str:
+        allowed = {
+            "drop_rule", "duplicate_of", "exploit_cmd", "exploit_cwd", "control_cmd", "control_cwd",
+            "exploit_output_path", "control_output_path", "change_set_dir", "proof_author", "severity",
+            "cvss_vector", "cwe",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown verdict fields: {sorted(unknown)}")
+        vid = new_ulid("vrd_")
+        cols = ["verdict_id", "cand_id", "run_id", "role", "verdict", "reason", "created_at", *fields]
+        # Microseconds: a scout's feedback cursor (`verdicts_seen_at`) compares verdict times with `>`, and two
+        # verdicts within one second must not hide each other.
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        vals = [vid, int(cand_id), run["run_id"], run["role"], verdict, reason, now, *fields.values()]
+        self.conn.execute(f"INSERT INTO verdicts({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
+        self.conn.commit()
+        return vid
+
+    def list_verdicts(self, cand_id: int) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM verdicts WHERE cand_id=? ORDER BY created_at ASC, rowid ASC", (int(cand_id),))
+
+    def latest_verdict(self, cand_id: int, role: str) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT * FROM verdicts WHERE cand_id=? AND role=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (int(cand_id), role),
+        )
+
+    def verdict_feedback(self, run: sqlite3.Row) -> list[sqlite3.Row]:
+        """Verdicts on this session's own candidates since its last `hb candidate add`, oldest first; moves its cursor."""
+        rows = self._all(
+            """
+            SELECT v.*, c.title AS cand_title FROM verdicts v JOIN candidates c ON c.cand_id = v.cand_id
+            WHERE c.reporter_run_id=? AND (? IS NULL OR v.created_at > ?)
+            ORDER BY v.created_at ASC, v.rowid ASC
+            """,
+            (run["run_id"], run["verdicts_seen_at"], run["verdicts_seen_at"]),
+        )
+        if rows:
+            self.conn.execute("UPDATE runs SET verdicts_seen_at=? WHERE run_id=?", (rows[-1]["created_at"], run["run_id"]))
+            self.conn.commit()
+        return rows
+
+    # ------------------------------------------------------------------ reports
+    def add_report(
+        self, *, cand_id: int, written_by: str, title: str, markdown: str, self_proved: bool, auto_submit_after: str
+    ) -> str:
+        rid = new_ulid("rep_")
+        self.conn.execute(
+            """
+            INSERT INTO reports(report_id, cand_id, written_by, self_proved, title, markdown, auto_submit_after, created_at)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (rid, int(cand_id), written_by, int(bool(self_proved)), title, markdown, auto_submit_after, utc_now_iso()),
+        )
+        self.conn.commit()
+        return rid
+
+    def get_report(self, report_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM reports WHERE report_id=?", (report_id,))
+
+    def report_for(self, cand_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM reports WHERE cand_id=?", (int(cand_id),))
+
+    def list_reports(self, *, target_id: str | None = None, operator_status: str | None = None) -> list[sqlite3.Row]:
+        sql = "SELECT r.*, c.target_id FROM reports r JOIN candidates c ON c.cand_id = r.cand_id WHERE 1=1"
+        args: list[Any] = []
+        if target_id is not None:
+            sql += " AND c.target_id=?"
+            args.append(target_id)
+        if operator_status is not None:
+            sql += " AND r.operator_status=?"
+            args.append(operator_status)
+        return self._all(sql + " ORDER BY r.created_at DESC", args)
+
+    def set_final_look(
+        self, report_id: str, *, verdict: str, note: str | None, polished_title: str | None, polished_markdown: str | None
+    ) -> None:
+        self.conn.execute(
+            "UPDATE reports SET neon_verdict=?, neon_note=?, polished_title=?, polished_markdown=? WHERE report_id=?",
+            (verdict, note, polished_title, polished_markdown, report_id),
+        )
+        self.conn.commit()
+
+    def set_operator_status(
+        self,
+        report_id: str,
+        status: str,
+        *,
+        note: str | None = None,
+        submission_url: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE reports SET operator_status=?, operator_note=COALESCE(?, operator_note),
+                submission_url=COALESCE(?, submission_url) WHERE report_id=?
+            """,
+            (status, note, submission_url, report_id),
+        )
+        self.conn.commit()
+
+    def set_submit_note(self, report_id: str, note: str) -> None:
+        self.conn.execute("UPDATE reports SET submit_note=? WHERE report_id=?", (note, report_id))
+        self.conn.commit()
+
+    # --------------------------------------------------------------------- asks
+    def add_ask(self, *, cand_id: int, from_run_id: str, question: str, status: str = "open") -> str:
+        aid = new_ulid("ask_")
+        self.conn.execute(
+            "INSERT INTO asks(ask_id, cand_id, from_run_id, question, status, created_at) VALUES (?,?,?,?,?,?)",
+            (aid, int(cand_id), from_run_id, question, status, utc_now_iso()),
+        )
+        self.conn.commit()
+        return aid
+
+    def get_ask(self, ask_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM asks WHERE ask_id=?", (ask_id,))
+
+    def answer_ask(self, ask_id: str, answer: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE asks SET answer=?, status='answered', answered_at=? WHERE ask_id=? AND status='open'",
+            (answer, utc_now_iso(), ask_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def set_ask_status(self, ask_id: str, status: str) -> None:
+        self.conn.execute("UPDATE asks SET status=? WHERE ask_id=? AND status='open'", (status, ask_id))
+        self.conn.commit()
+
+    def answered_since(self, target_id: str, since: str | None) -> bool:
+        """Whether the scout lead answered an `hb ask` after *since* (the coverage hook doesn't count that turn)."""
+        row = self._one(
+            """
+            SELECT 1 FROM asks a JOIN candidates c ON c.cand_id = a.cand_id
+            WHERE c.target_id=? AND a.answered_at IS NOT NULL AND (? IS NULL OR a.answered_at > ?) LIMIT 1
+            """,
+            (target_id, since, since),
+        )
+        return row is not None
 
     # ------------------------------------------------- sessions & actor_objects
     def upsert_session(self, s: SessionRecord) -> None:
@@ -463,13 +766,10 @@ class HuntStore:
         self.conn.commit()
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
-        return self.conn.execute(
-            "SELECT * FROM sessions WHERE target_id=? AND actor_profile=?",
-            (target_id, actor_profile),
-        ).fetchone()
+        return self._one("SELECT * FROM sessions WHERE target_id=? AND actor_profile=?", (target_id, actor_profile))
 
     def count_target_sessions(self, target_id: str) -> int:
-        row = self.conn.execute("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,)).fetchone()
+        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
         return int(row["cnt"]) if row else 0
 
     def insert_observation(self, obs: Observation) -> None:
@@ -490,13 +790,10 @@ class HuntStore:
         self.conn.commit()
 
     def get_observation(self, flow_id: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM observations WHERE flow_id=?", (flow_id,)).fetchone()
+        return self._one("SELECT * FROM observations WHERE flow_id=?", (flow_id,))
 
     def list_observations(self, target_id: str, *, limit: int = 100) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT * FROM observations WHERE target_id=? ORDER BY ts DESC LIMIT ?",
-            (target_id, limit),
-        ).fetchall()
+        return self._all("SELECT * FROM observations WHERE target_id=? ORDER BY ts DESC LIMIT ?", (target_id, limit))
 
     def insert_actor_object(self, obj: ActorObject) -> None:
         self.conn.execute(
@@ -515,14 +812,10 @@ class HuntStore:
 
     def list_actor_objects(self, target_id: str, *, actor: str | None = None) -> list[sqlite3.Row]:
         if actor is not None:
-            return self.conn.execute(
-                "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC",
-                (target_id, actor),
-            ).fetchall()
-        return self.conn.execute(
-            "SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC",
-            (target_id,),
-        ).fetchall()
+            return self._all(
+                "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
+            )
+        return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
 
     # ------------------------------------------------------------ facts & brief
     def insert_fact(self, fact: Fact) -> None:
@@ -555,7 +848,7 @@ class HuntStore:
                 args.append(program_id)
             sql += " ORDER BY created_at DESC LIMIT ?"
             args.append(limit)
-            return self.conn.execute(sql, args).fetchall()
+            return self._all(sql, args)
 
         tokens: list[str] = []
         for tok in q.split():
@@ -580,13 +873,13 @@ class HuntStore:
         sql += " ORDER BY bm25(facts_fts), f.created_at DESC LIMIT ?"
         args.append(limit)
         try:
-            return self.conn.execute(sql, args).fetchall()
+            return self._all(sql, args)
         except sqlite3.OperationalError:
             fallback_args = ['"' + q.replace('"', '""') + '"', *args[1:]]
-            return self.conn.execute(sql, fallback_args).fetchall()
+            return self._all(sql, fallback_args)
 
     def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
-        """Compile active facts + twin summary + prior claims/dead-ends into <= 50 lines."""
+        """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
         if not t:
             return []
@@ -595,9 +888,12 @@ class HuntStore:
         if p:
             lines.append(
                 f"PROGRAM: {p['handle']} (platform={p['platform']}, signal_gated={p['signal_gated']}, "
-                f"surface={t['surface_type']}, mode={t['exec_mode']}, campaign={t['campaign_mode']})"
+                f"surface={t['surface_type']}, campaign={t['campaign_mode']})"
             )
-        rows = self.conn.execute(
+        shas = safe_json_loads(t["commit_shas_json"], {})
+        if shas:
+            lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
+        rows = self._all(
             """
             SELECT fact_kind, summary FROM facts
             WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
@@ -607,246 +903,21 @@ class HuntStore:
             LIMIT 30
             """,
             (t["program_id"], target_id),
-        ).fetchall()
+        )
         for r in rows:
-            if len(lines) >= max_lines - 6:
+            if len(lines) >= max_lines - 4:
                 break
             lines.append(f"{r['fact_kind'].upper()}: {' '.join(str(r['summary']).split())[:180]}")
-
-        claims_cnt = self.conn.execute("SELECT COUNT(*) AS c FROM claims WHERE target_id=?", (target_id,)).fetchone()["c"]
-        dead_cnt = self.conn.execute(
-            "SELECT COUNT(*) AS c FROM hypotheses WHERE target_id=? AND status='dead_end'",
-            (target_id,),
-        ).fetchone()["c"]
         if p:
             key = self.twin_key(str(p["handle"]))
             counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
             lines.append(f"TWIN: var/twins/{key}/ ({', '.join(counts)}); patterns in var/patterns/")
-        lines.append(f"STATE: existing_claims={claims_cnt}, dead_ends={dead_cnt}")
+        by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM candidates WHERE target_id=? GROUP BY status", (target_id,))}
+        if by_status:
+            lines.append("CANDIDATES: " + ", ".join(f"{k}={v}" for k, v in sorted(by_status.items())))
         return lines[:max_lines]
 
-    # --------------------------------------------------------------- hypotheses
-    def insert_hypothesis(self, h: Hypothesis) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO hypotheses(
-                hyp_id, target_id, source, domain_skill, endpoint_or_commit, boundary,
-                title, slice_spec_json, precommitted_bar, attempt_hashes_json,
-                fast_pass_done, assigned_run_id, status, blocker_reason, proof_flow_id,
-                code_ref, updated_at
-            ) VALUES (
-                :hyp_id, :target_id, :source, :domain_skill, :endpoint_or_commit, :boundary,
-                :title, :slice_spec_json, :precommitted_bar, :attempt_hashes_json,
-                :fast_pass_done, :assigned_run_id, :status, :blocker_reason, :proof_flow_id,
-                :code_ref, :updated_at
-            )
-            """,
-            asdict(h),
-        )
-        self.conn.commit()
-
-    def get_hypothesis(self, hyp_id: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM hypotheses WHERE hyp_id=?", (hyp_id,)).fetchone()
-
-    def list_hypotheses(
-        self,
-        target_id: str,
-        *,
-        status: str | None = None,
-        fast_pass_done: int | None = None,
-    ) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM hypotheses WHERE target_id=?"
-        args: list[Any] = [target_id]
-        if status is not None:
-            sql += " AND status=?"
-            args.append(status)
-        if fast_pass_done is not None:
-            sql += " AND fast_pass_done=?"
-            args.append(int(fast_pass_done))
-        sql += " ORDER BY updated_at ASC"
-        return self.conn.execute(sql, args).fetchall()
-
-    def assign_hypotheses(self, hyp_ids: list[str], run_id: str) -> None:
-        now = utc_now_iso()
-        for hid in hyp_ids:
-            self.conn.execute(
-                "UPDATE hypotheses SET assigned_run_id=?, status='running', updated_at=? WHERE hyp_id=?",
-                (run_id, now, hid),
-            )
-        self.conn.commit()
-
-    def append_attempt_hash(self, hyp_id: str, probe_hash: str) -> list[str]:
-        row = self.get_hypothesis(hyp_id)
-        if row is None:
-            raise KeyError(f"hypothesis {hyp_id} not found")
-        hashes: list[str] = list(safe_json_loads(row["attempt_hashes_json"], []))
-        if probe_hash not in hashes:
-            hashes.append(probe_hash)
-            self.conn.execute(
-                "UPDATE hypotheses SET attempt_hashes_json=?, updated_at=? WHERE hyp_id=?",
-                (safe_json_dumps(hashes), utc_now_iso(), hyp_id),
-            )
-            self.conn.commit()
-        return hashes
-
-    def mark_fast_pass_done(self, hyp_id: str) -> None:
-        """Mark fast_pass_done=1 and NEVER mark dead_end — always return slice to 'queued' for Conveyor."""
-        self.conn.execute(
-            """
-            UPDATE hypotheses
-            SET fast_pass_done=1,
-                status=CASE WHEN status='dead_end' THEN 'queued' ELSE 'queued' END,
-                assigned_run_id=NULL,
-                updated_at=?
-            WHERE hyp_id=?
-            """,
-            (utc_now_iso(), hyp_id),
-        )
-        self.conn.commit()
-
-    def mark_hypothesis_status(
-        self,
-        hyp_id: str,
-        status: str,
-        *,
-        blocker_reason: str | None = None,
-    ) -> None:
-        self.conn.execute(
-            "UPDATE hypotheses SET status=?, blocker_reason=COALESCE(?,blocker_reason), updated_at=? WHERE hyp_id=?",
-            (status, blocker_reason, utc_now_iso(), hyp_id),
-        )
-        self.conn.commit()
-
-    # ------------------------------------------------------------------- claims
-    def insert_claim(self, c: Claim) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO claims(
-                claim_id, target_id, hyp_id, builder_run_id, builder_family, authored_by,
-                severity_est, cvss_vector, cwe, root_cause_hash, dedup_fingerprint,
-                precommitted_bar, repro_cmd, neg_control_cmd, bundle_dir, bundle_sha256,
-                mech_gate_status, mech_gate_json, falsifier_model, falsifier_verdict,
-                clarification_q, clarification_a, ratchet_note, finding_chat_id,
-                auto_submit_after, neon_submit_gate_verdict, submission_url,
-                human_status, human_reason, created_at
-            ) VALUES (
-                :claim_id, :target_id, :hyp_id, :builder_run_id, :builder_family, :authored_by,
-                :severity_est, :cvss_vector, :cwe, :root_cause_hash, :dedup_fingerprint,
-                :precommitted_bar, :repro_cmd, :neg_control_cmd, :bundle_dir, :bundle_sha256,
-                :mech_gate_status, :mech_gate_json, :falsifier_model, :falsifier_verdict,
-                :clarification_q, :clarification_a, :ratchet_note, :finding_chat_id,
-                :auto_submit_after, :neon_submit_gate_verdict, :submission_url,
-                :human_status, :human_reason, :created_at
-            )
-            """,
-            asdict(c),
-        )
-        self.conn.commit()
-
-    def set_submit_note(self, claim_id: str, note: str) -> None:
-        self.conn.execute("UPDATE claims SET submit_note=? WHERE claim_id=?", (note, claim_id))
-        self.conn.commit()
-
-    def set_claim_rating(self, claim_id: str, severity: str, cvss: str, note: str) -> None:
-        """Brake 2's own severity and CVSS, when it gave valid ones, and its proof note."""
-        if severity in ("low", "medium", "high", "critical"):
-            self.conn.execute("UPDATE claims SET severity_est=? WHERE claim_id=?", (severity, claim_id))
-        if cvss.startswith("CVSS:"):
-            self.conn.execute("UPDATE claims SET cvss_vector=? WHERE claim_id=?", (cvss, claim_id))
-        if note.strip():
-            self.conn.execute("UPDATE claims SET ratchet_note=? WHERE claim_id=?", (note.strip()[:1000], claim_id))
-        self.conn.commit()
-
-    def set_claim_words(self, claim_id: str, title: str, summary: str) -> None:
-        self.conn.execute("UPDATE claims SET title=?, summary=? WHERE claim_id=?", (" ".join(title.split())[:120], " ".join(summary.split())[:600], claim_id))
-        self.conn.commit()
-
-    def get_claim(self, claim_id: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
-
-    def list_claims(self, *, target_id: str | None = None, human_status: str | None = None) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM claims WHERE 1=1"
-        args: list[Any] = []
-        if target_id is not None:
-            sql += " AND target_id=?"
-            args.append(target_id)
-        if human_status is not None:
-            sql += " AND human_status=?"
-            args.append(human_status)
-        sql += " ORDER BY created_at DESC"
-        return self.conn.execute(sql, args).fetchall()
-
-    def has_dedup_fingerprint(self, fp: str) -> bool:
-        row = self.conn.execute("SELECT 1 FROM claims WHERE dedup_fingerprint=?", (fp,)).fetchone()
-        return row is not None
-
-    def update_mech_gate(self, claim_id: str, status: str, details: dict[str, Any]) -> None:
-        self.conn.execute(
-            "UPDATE claims SET mech_gate_status=?, mech_gate_json=? WHERE claim_id=?",
-            (status, safe_json_dumps(details), claim_id),
-        )
-        self.conn.commit()
-
-    def update_falsifier(
-        self,
-        claim_id: str,
-        *,
-        model: str,
-        verdict: str,
-        clarification_q: str | None = None,
-        clarification_a: str | None = None,
-        ratchet_note: str | None = None,
-        auto_submit_after: str | None = None,
-        finding_chat_id: str | None = None,
-    ) -> None:
-        self.conn.execute(
-            """
-            UPDATE claims SET
-                falsifier_model=?,
-                falsifier_verdict=?,
-                clarification_q=COALESCE(?, clarification_q),
-                clarification_a=COALESCE(?, clarification_a),
-                ratchet_note=COALESCE(?, ratchet_note),
-                auto_submit_after=COALESCE(?, auto_submit_after),
-                finding_chat_id=COALESCE(?, finding_chat_id)
-            WHERE claim_id=?
-            """,
-            (
-                model,
-                verdict,
-                clarification_q,
-                clarification_a,
-                ratchet_note,
-                auto_submit_after,
-                finding_chat_id,
-                claim_id,
-            ),
-        )
-        self.conn.commit()
-
-    def update_human_and_submit_gate(
-        self,
-        claim_id: str,
-        *,
-        human_status: str,
-        human_reason: str | None = None,
-        neon_submit_gate_verdict: str | None = None,
-        submission_url: str | None = None,
-    ) -> None:
-        self.conn.execute(
-            """
-            UPDATE claims SET
-                human_status=?,
-                human_reason=COALESCE(?, human_reason),
-                neon_submit_gate_verdict=COALESCE(?, neon_submit_gate_verdict),
-                submission_url=COALESCE(?, submission_url)
-            WHERE claim_id=?
-            """,
-            (human_status, human_reason, neon_submit_gate_verdict, submission_url, claim_id),
-        )
-        self.conn.commit()
-
-    # --------------------------------------------------------- 3 flat sidecars
+    # --------------------------------------------------------------- sidecars
     def append_event(self, event_kind: str, payload: dict[str, Any]) -> None:
         path = self.config.events_log_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,9 +925,13 @@ class HuntStore:
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 
+    def candidate_dir(self, cand_id: int) -> Path:
+        """`var/candidates/<cand_id>/`: change sets, build output, reports, Neon's answer."""
+        return self.config.var_dir / "candidates" / str(int(cand_id))
+
     def twin_key(self, program_handle: str) -> str:
         """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
-        row = self.conn.execute("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,)).fetchone()
+        row = self._one("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,))
         key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
         return re.sub(r"[^A-Za-z0-9._-]", "_", key).lstrip(".") or "_"
 
@@ -895,7 +970,6 @@ class HuntStore:
                     regexes.append(re.compile(str(pat)))
                 except re.error:
                     continue
-            # The shipped patterns say `surfaces`, `id` and `title`.
             surfaces = list(raw.get("surface_types") or raw.get("surfaces") or [])
             if not surfaces and raw.get("surface_type"):
                 surfaces = [str(raw["surface_type"])]
@@ -904,14 +978,14 @@ class HuntStore:
                     pattern_id=str(raw.get("pattern_id") or raw.get("id") or yml.stem),
                     name=str(raw.get("name") or raw.get("title") or yml.stem),
                     surface_types=[str(s) for s in surfaces],
-                    domain_skill=str(raw.get("domain_skill", "bb-hunt-code")),
+                    domain_skill=str(raw.get("domain_skill", "bb-scout")),
                     severity_default=str(raw.get("severity_default", "medium")),
                     sink_indicators=[str(x) for x in (raw.get("sink_indicators") or [])],
                     match_regex=[str(x) for x in (raw.get("match_regex") or [])],
                     compiled_regexes=regexes,
                     selector_provenance_q=str(raw.get("selector_provenance_q", "")),
                     guard_clearance_q=str(raw.get("guard_clearance_q", "")),
-                    precommitted_bar=str(raw.get("precommitted_bar", "Medium+ deterministic repro + negative control")),
+                    precommitted_bar=str(raw.get("precommitted_bar", "")),
                     raw=raw,
                 )
             )

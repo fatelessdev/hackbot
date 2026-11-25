@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from tests.conftest import make_program, make_target
-from tests.test_gateway_and_pack import _seed_run
+from tests.seed import seed_run as _seed_run
 
 from hackbot import gateway, hostexec
 from hackbot.config import RECON_DENY_CIDRS, HackbotConfig
@@ -32,7 +32,7 @@ def _seed_target(store: HuntStore, *, max_rps: float = 0.8, required_headers: di
     prog = make_program("prg_t2", handle="acme-t2", max_rps=max_rps)
     prog.required_headers_json = json.dumps(required_headers or {"X-Bug-Bounty": "hb-researcher"})
     store.upsert_program(prog)
-    store.upsert_target(make_target("tgt_t2", "prg_t2", surface_type="web", status="running"))
+    store.upsert_target(make_target("tgt_t2", "prg_t2", surface_type="web", status="scouting"))
 
 
 class FakeRunner:
@@ -238,7 +238,9 @@ def test_redirect_hop_limit_and_no_follow(store: HuntStore, tmp_cfg: HackbotConf
 def static_env(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> tuple[str, Path]:
     _seed_target(store)
     tok = _seed_run(store, run_id="run_st1", target_id="tgt_t2")
-    ws = tmp_cfg.work_dir / "run_st1"
+    ws = tmp_cfg.work_dir / "run_st1"  # a scout's `hb static` reads the target itself
+    store.conn.execute("UPDATE targets SET source_path=? WHERE target_id='tgt_t2'", (str(ws),))
+    store.conn.commit()
     (ws / "src").mkdir(parents=True)
     (ws / "src" / "app.py").write_text("eval(input())\n", encoding="utf-8")
     (ws / "contracts" / "src").mkdir(parents=True)
@@ -399,13 +401,13 @@ def test_static_and_recon_refuse_native_exec_off_linux(store: HuntStore, tmp_cfg
         assert res["ok"] is False and "bwrap" in res["error"]
 
 
-def test_falsifier_token_cannot_run_static_or_recon(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+def test_only_the_scout_runs_recon_and_nothing_runs_without_a_token(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _seed_target(store)
-    tok = _seed_run(store, run_id="run_fz", target_id="tgt_t2", token_scope="falsifier")
     runner = FakeRunner()
     gw = _handler(store, tmp_cfg, runner)
-    for req in ({"op": "static", "tool": "semgrep", "subpath": "."}, {"op": "recon", "action": "probe", "targets": ["api.example.com"]}):
-        assert gw.handle_rpc({"token": tok, **req})["ok"] is False
+    for role in ("prover", "checker", "tiebreaker"):
+        tok = _seed_run(store, run_id=f"run_{role}", target_id="tgt_t2", role=role)
+        assert gw.handle_rpc({"token": tok, "op": "recon", "action": "probe", "targets": ["api.example.com"]})["ok"] is False
     assert gw.handle_rpc({"op": "static", "tool": "semgrep", "subpath": "."})["ok"] is False  # no token
     assert runner.calls == []
 
@@ -638,7 +640,7 @@ def test_recon_subdomains_allows_wildcard_scope_with_excluded_apex(store: HuntSt
         scope_obj={"include": ["*.example.com"], "exclude": ["example.com"], "blocked_paths": []},
     )
     store.upsert_program(prog)
-    store.upsert_target(make_target("tgt_wc", "prg_wc", surface_type="web", status="running"))
+    store.upsert_target(make_target("tgt_wc", "prg_wc", surface_type="web", status="scouting"))
     tok = _seed_run(store, run_id="run_wc", target_id="tgt_wc")
     runner = FakeRunner(["example.com", "api.example.com", "other.test"])
     res = _handler(store, tmp_cfg, runner).handle_rpc({"token": tok, "op": "recon", "action": "subdomains", "domain": "example.com"})

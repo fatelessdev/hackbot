@@ -26,7 +26,7 @@ from hackbot.ipc import (
     build_workstream_launch_options,
 )
 
-LANES = ("fast_pass", "conveyor", "deep_swarm_lead", "deep_swarm_child", "falsifier")
+LANES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
 
 
 class WorkstreamIpc(RecordingIpc):
@@ -46,7 +46,7 @@ def _create_chat_payloads(ipc: RecordingIpc) -> list[dict[str, Any]]:
 @pytest.mark.parametrize("role", LANES)
 def test_create_chat_never_syncs_cap_token_but_run_carries_it(tmp_cfg: HackbotConfig, role: str) -> None:
     token = f"hb_tok_{role}"
-    ds = build_airgap_droid_session(role=role, allowed_skills=["bb-hunt-code"], hb_cap_token=token)
+    ds = build_airgap_droid_session(role=role, allowed_skills=["bb-scout"], hb_cap_token=token)
     assert ds["hbCapToken"] == token  # the builder still produces it for per-run use
     ipc = RecordingIpc(tmp_cfg, chats=[], sessions=[])
     asyncio.run(ipc.create_chat(None, "/work/r1", "acp.daemon-droid", "custom:glm-5-3", "high", "hunt", droid_session=ds, title="t"))
@@ -73,7 +73,7 @@ def test_launch_workstream_token_only_in_per_run_payloads_and_mission_mode_v2(tm
         role="deep_swarm_lead",
         model_id="custom:mimo-v2-6-flash",
         allow_subagents=True,
-        allowed_skills=["bb-deep-swarm"],
+        allowed_skills=["bb-scout"],
         hb_cap_token="hb_ws_tok",
     )
     ipc = WorkstreamIpc(tmp_cfg, chats=[], sessions=[])
