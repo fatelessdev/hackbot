@@ -1,181 +1,230 @@
-# Hackbot Master Architecture — v6 Final
+# Hackbot Master Architecture — v7
 
-> **Status:** **Hackbot v6 Final** (Frozen Specification — Unanimous 3-Way Consensus: Operator + `neon-v6` + `carbon-v6`)  
-> **Target Runtime:** Barebones Arch Linux (`16 GB` RAM + the distro's own swap settings), `/run/hackbot/hb.sock` (`0600`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App  
-> **Terminology Policy:** Unified direct bug-bounty and security-testing prompts shared identically across `Opus 4.8` (clean Droid relay execution) and the Chinese models (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`), adjusted only if a live run actually hits a safety classifier.
+> **Status:** **Hackbot v7.** Replaces v6.1's hunting and verification design (slicing, quick pass, Conveyor, deep swarm, post-run review, Brakes 1 and 2) with one whole-target scout and a prover, checker and tie-breaker (ADR-0012). Neon's final look and the 10-minute auto-submit (ADR-0009) stay. Everything else carries over from v6.1 unless a section says so. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`). Earlier versions: `docs/spec-history/`.
+> **Target Runtime:** Barebones Arch Linux (about 15 GB RAM, 15 GB swap, 12 cores, btrfs `/home` on this machine), `/run/hackbot/hb.sock` (`0600`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App.
+> **Models:** the scout, agent 2, agent 3 and agent 4 each run on a different model; the scout lead chooses its subagents' models. Which model gets which role is chosen later (§8).
+> **Prompts:** the exact wording of every agent prompt, the coverage hook's message and the report format is in `hackbot-agent-prompts.md`.
 
 ---
 
 ## 1. System Topology & Control Flow
 
-Hackbot separates **orchestration & privileged host I/O** (trusted host Python control plane + `hackbot.gateway`) from **sandboxes where model agents reason and verify** (`daemon-v2` sessions under `sandboxProfile: "hackbot-airgap"`). All out-of-sandbox network, browser, storage, and drafting operations traverse `/run/hackbot/hb.sock` under per-run capability tokens (`runs.cap_token_hash`).
+Hackbot separates **orchestration and privileged host I/O** (the trusted host Python control plane plus `hackbot.gateway`) from **the sandboxes where model agents work** (`daemon-v2` sessions under `sandboxProfile: "hackbot-airgap"`). Everything an agent does outside its sandbox (live-target traffic, browser, the store, builds' admission) goes through `/run/hackbot/hb.sock` under a per-run capability token (`runs.cap_token_hash`).
 
 ```mermaid
 flowchart TB
-    OP["Operator: Zeron Desktop (zgx), Mobile App, Discord"] --> HQ["Hackbot HQ: SidebarSectionChange + Phase 3 hackbot-hq Plugin"]
-    HQ --> CTRL["Host Control Plane (IntakeAdapter, Scheduler, Watchdog)"]
-    INTAKE["Intake Feeds (H1, Bugcrowd, Intigriti, Web3, OSS)"] --> CTRL
-    CTRL --> DB[("SQLite 9 Tables + facts_fts + 3 Flat Sidecars")]
-    CTRL -->|"Pointer Envelope + Target Brief (<= 50 lines)"| DAEMON["Zeron daemon-v2 (workstream_launch.rs + sandboxProfile: hackbot-airgap)"]
-    DAEMON -->|"bwrap --unshare-all + Default-Deny restrictToolIds"| AGENT["Model Session (Hunter / Deep Swarm / Clean-Room Falsifier)"]
-    AGENT -->|"AF_UNIX /run/hackbot/hb.sock + HB_CAP_TOKEN"| GW["hackbot.gateway (Scope + <= 0.8 RPS + WAF Freeze)"]
-    GW -->|"hb slice v2 / hb sweep / hb replay"| TGT_CODE["SurfaceRunner Phase 1: Code, OSS & Web3 (cargo, go, pytest, forge)"]
-    GW -->|"hb browse actor (Host CDP Fetch.enable)"| BROWSER["Host @opencode/browse (Phase 2 Multi-Actor SaaS)"]
-    AGENT -->|"Claim + Evidence Bundle"| B1["Brake 1: Mechanical Gate (gate.py - Repro + Neg Control)"]
-    B1 -->|"Pass + bundle_sha256"| B2["Brake 2: Opposite-Family Clean-Room Falsifier (Opus 4.8 / Neon)"]
-    B2 -->|"STAGE / 1x NEEDS_CLARIFICATION"| HQ
-    HQ -->|"Human Click OR 10m Neon FINAL_SUBMIT_GATE"| CHROME["Dedicated Host Bounty Chrome (bounty-chrome CDP Fill / Submit)"]
+    OP["Operator: Zeron Desktop (zgx), Mobile App, Discord"] --> HQ["Hackbot HQ"]
+    HQ --> CTRL["Host control plane (intake, orchestrator, pipeline, watchdog, build runner)"]
+    INTAKE["Intake (H1, Bugcrowd, Intigriti, Web3, OSS, local folders)"] --> CTRL
+    CTRL --> DB[("SQLite store + facts_fts + sidecars")]
+    CTRL -->|"Pointer Envelope"| DAEMON["Zeron daemon-v2 (sandboxProfile: hackbot-airgap)"]
+    DAEMON --> SCOUT["Scout lead + scout subagents (one workstream, read-only target)"]
+    SCOUT -->|"hb candidate add"| Q[("Candidate queue")]
+    Q --> P["Agent 2: Prover (own work copy)"]
+    P --> C["Agent 3: Checker (own work copy)"]
+    C -->|"disagreement, or nobody could prove it"| T["Agent 4: Tie-breaker"]
+    C -->|"confirmed: report"| HQ
+    T -->|"confirmed: report"| HQ
+    C -.->|"hb ask (agents 3 and 4)"| SCOUT
+    Q -.->|"verdicts printed back on hb candidate add"| SCOUT
+    HQ --> NEON["Neon's final look (ADR-0009)"]
+    NEON -->|"approved, 10 min without an Operator answer, auto-submit on"| PLATFORM["Bounty platform (filing agent, Stage 2)"]
+    HQ -->|"Operator files"| PLATFORM
 ```
 
-### 4-Lane Execution & Escalation State Machine (Every IF / THEN Gate)
+### 1.1 The hunting pipeline
 
 ```mermaid
 flowchart TD
-    S0["Stage 0 Prep (Deterministic): intake, scope, hb slice v2, hb sweep"] -->|"New target ready"| CHK_FRESH{"Fresh 0-48h High-EV Drop?"}
-    CHK_FRESH -->|"Yes (> 3 slices)"| PAR["T+0 3-Way Split: deep_swarm (1-2 hardest) + fast_pass (quick) + Conveyor (other slices)"]
-    PAR -->|"fast_pass sets fast_pass_done=1 & returns slice"| CONV["Conveyor Thoroughly Re-Checks ALL Non-Swarm Slices (incl. fast_pass_done=1)"]
-    CHK_FRESH -->|"Standard target (or <= 3 slices)"| FP["Run fast_pass AI Pass (5-10m TTL; Never Closes Slice)"]
-    FP -->|"Catches Bug"| FP_HIT["Push to 3 Brakes + Lock dedup_fingerprint + Run 1x <= 3m Twin Check"]
-    FP -->|"Sets fast_pass_done=1 (miss or hit)"| CONV
-    FP_HIT --> CONV
-    CONV --> REV_CHK{"Conveyor Done: 0 Claims Passed Brake 1?"}
-    CONV --> REV_CHK{"Conveyor Done: 0 Claims Passed Brake 1?"}
-    REV_CHK -->|"Yes (Fresh / High-EV)"| NEON_REV["POST_RUN_REVIEW (Neon via agy) Reads All Traces"]
-    NEON_REV -->|"PROMOTE_WORKSTREAM"| SWARM["deep_swarm Lead + <= 3 Subagents (Inherits Brief, Claims, Dead-Ends, Observations)"]
-    NEON_REV -->|"DISPATCH_SLICE"| CONV_1["Queue 1 Sharper Slice for Targeted Conveyor Follow-Up"]
-    NEON_REV -->|"ARCHIVE"| DONE["Park Target"]
-    REV_CHK -->|"Claims Found & Chainable Low/Med?"| CHAIN{"Optional Paid Chain Escalation?"}
-    CHAIN -->|"Yes"| SWARM
-    CHAIN -->|"No"| DONE
+    ADD["Target added (local folder or intake)"] --> SCOUT["Scout lead starts; splits the target among subagents"]
+    SCOUT -->|"each security problem, the moment it is seen"| CAND["hb candidate add -> queue"]
+    SCOUT -->|"lead stops with no subagent working"| HOOK{"Coverage hook: unread files or lines?"}
+    HOOK -->|"yes, first time"| BACK["Refuse once, send the grouped unread list"] --> SCOUT
+    HOOK -->|"no, or second stop"| SDONE["Scout ends; what is still unread + reasons go to HQ"]
+    CAND --> A2["Agent 2 takes the next candidate"]
+    A2 -->|"drop + reason / proved / unproved"| A3["Agent 3 checks the verdict"]
+    A3 --> ROUTE{"Routing table (§1.2)"}
+    ROUTE -->|"both drop"| CLOSED["Closed (reason visible to the scout)"]
+    ROUTE -->|"both proved"| REP["Agent 3 writes the report -> HQ"]
+    ROUTE -->|"A2 unproved, A3 proved"| REP
+    ROUTE -->|"disagree, or both unproved"| A4["Agent 4 decides (final)"]
+    A4 --> FIN{"Real?"}
+    FIN -->|"real and proved"| REP4["Agent 4 writes the report -> HQ"]
+    FIN -->|"real, nobody could prove it"| UNP["HQ, marked UNPROVED"]
+    FIN -->|"not real"| CLOSED
+    REP --> NEON["Neon's final look"]
+    REP4 --> NEON
+    SDONE --> END{"Scout ended AND every candidate final?"}
+    CLOSED --> END
+    NEON --> END
+    UNP --> END
+    END -->|"yes"| DONE["Run ends"]
 ```
 
-### Claim Verification Lifecycle (The 3 Brakes + 10-Min `FINAL_SUBMIT_GATE`)
+Everything streams: agent 2 starts on the first candidate while the scout is still reading, and agents 2, 3 and 4 keep going after the scout stops. There are no batches, no lists handed over at the end, no slices and no promotion between modes.
 
-```mermaid
-stateDiagram-v2
-    [*] --> QueuedHypothesis: Intake / slice / sweep / post_run_review
-    QueuedHypothesis --> RunningHunter: Pointer Envelope + hunter token
-    RunningHunter --> DeadEnd: Attempt hashes exhausted / no repro
-    RunningHunter --> ClaimSubmitted: Precommitted bar met + Bundle sealed
-    ClaimSubmitted --> Brake1Failed: gate.py failure (repro, neg_control, scope, dedup)
-    Brake1Failed --> RunningHunter: Return actionable failure note
-    ClaimSubmitted --> Brake2BlindReview: scope=falsifier locked to scoped_claim_id
-    Brake2BlindReview --> NeedsClarification: <= 1 bounded clarification_q
-    NeedsClarification --> Brake2BlindReview: clarification_a attached
-    Brake2BlindReview --> RejectedByFalsifier: REJECT + ratchet_note
-    Brake2BlindReview --> StagedForHuman: STAGE -> Hackbot HQ + Start 10m Timer
-    StagedForHuman --> SubmittedManual: Operator replies < 10m -> Fill & User Clicks
-    StagedForHuman --> HumanDismissed: Operator declines / holds
-    StagedForHuman --> NeonFinalGate: No Operator Reply at 10m -> Neon FINAL_SUBMIT_GATE
-    NeonFinalGate --> StagedForHuman: HOLD or REJECT (two models split, ADR-0009)
-    NeonFinalGate --> CaptchaPaused: CAPTCHA / 2FA / Login Expired -> Ping Phone
-    NeonFinalGate --> AutoSubmittedNeon: SUBMIT_APPROVED -> Fill & Submit in bounty-chrome
-```
+### 1.2 Routing a candidate after agent 3
+
+| Agent 2 said | Agent 3 says | Result |
+|---|---|---|
+| proved | proved (reran it and agrees) | Agent 3 writes the report; HQ |
+| proved | drop or unproved | Agent 4 |
+| drop | drop | Closed |
+| drop | proved or unproved | Agent 4 |
+| unproved | proved (agent 3's own proof) | Agent 3 writes the report; HQ, shown as "agent 3 proved this itself" (agent 3 is told agent 2 couldn't prove it and to take extra care) |
+| unproved | unproved | Agent 4 tries |
+| unproved | drop | Agent 4 |
+
+Agent 4's call is final: real and proved goes to HQ as a report; real but still unproved goes to HQ marked `UNPROVED` with what each agent tried; not real is closed. No candidate is shown in HQ as proved unless both its tests were run by an agent other than the scout, after the last change to the tests.
 
 ---
 
 ## 2. Arch-Native Runtime, Intake & Campaign Modes
 
-- **Barebones Arch Linux Production Target:** `hackbot.gateway` listens exclusively on `0600` `AF_UNIX` socket `/run/hackbot/hb.sock`. Zero Windows daemon or loopback TCP plumbing is carried in production modules. Before formatting and switching to Arch, fast non-destructive offline checks (`pytest`, `daemon-v2` Rust/TypeScript builds & checks, and one offline `hb slice` dry-run on `Arc (S1, M2)`) validate core logic on Windows without touching host runtime assumptions.
-- **Arch Service Environment:**
-  - `apps/zgx/src/daemon_identity.rs:35, 88-90` defines `ENGINE_PORT = 27690` and returns `None` for `packaged_droid` outside Windows, so systemd/launcher units MUST export `DROID_EXECUTABLE`.
-  - `crates/harness/src/droid/daemon_process.rs:46` invokes `lsof -ti tcp:{port} -sTCP:LISTEN`, making `lsof` a required Arch host package alongside `bubblewrap` (`bwrap`).
-- **Pluggable `IntakeAdapter`:** Normalizes `hackerone`, `bugcrowd`, `intigriti`, `web3` (Immunefi/contracts), and `oss` program feeds into `programs` and `targets` directly in Python/SQLite—zero Docker container stacks needed.
-- **Two-Stage `campaign_mode` & Signal 3.0 Protection:**
-  - **`signal_bootstrap`:** Filters `programs.signal_gated = 0` while platform Signal calculates, targeting 3 fast-triaging mid-tier or freshly updated `\$0` VDPs with strict Medium+ authorization or data-integrity impact.
-  - **`bounty_ev`:** Ranks paid targets (`hackerone`, `bugcrowd`, `intigriti`, `web3`) by `freshness_tier`, `shared_code_family` twin leverage, and payout responsiveness.
+Unchanged from v6.1:
+
+- **Barebones Arch Linux Production Target:** `hackbot.gateway` listens only on the `0600` `AF_UNIX` socket `/run/hackbot/hb.sock`.
+- **Arch Service Environment:** `apps/zgx/src/daemon_identity.rs:35, 88-90` returns `None` for `packaged_droid` outside Windows, so systemd/launcher units MUST export `DROID_EXECUTABLE`; `crates/harness/src/droid/daemon_process.rs:46` needs `lsof`; `bubblewrap` is required.
+- **Pluggable `IntakeAdapter`:** normalizes `hackerone`, `bugcrowd`, `intigriti`, `web3` and `oss` program feeds into `programs` and `targets` (built, not yet called: only local folders can be added, ADR-0010).
+- **Two-Stage `campaign_mode`:**
+  - **`signal_bootstrap`:** `programs.signal_gated = 0`, fast-triaging `$0` VDPs, Medium+ bar.
+  - **`bounty_ev`:** paid targets ranked by freshness, `shared_code_family` twin leverage and payout responsiveness. Its bar is the program's own minimum severity, Low+ by default.
 
 $$\text{Signal} = \frac{7 \times \text{Resolved} + 0 \times \text{Informative} + (-5) \times \text{N/A}}{\text{Resolved} + \text{Informative} + \text{N/A}}$$
 
-  Note: `Duplicate` is excluded from Signal computation while still consuming triage and trial capacity. Because `N/A` heavily penalizes Signal (`-5`), **both** `signal_bootstrap` VDPs and paid targets flow through identical 3-Brake gating.
+  `Duplicate` is excluded from Signal but still costs triage. Because `N/A` costs `-5`, both campaign modes go through the same verification pipeline (§1.1).
 
 ---
 
-## 3. Shared `SurfaceRunner` Across Phases 1 & 2
+## 3. Surfaces
 
-- **Phase 1 — White-Box Code, OSS & Web3 (`code`, `web3`):** Runs offline test, replay, and symbolic/unit harness commands (`cargo test`, `go test`, `pytest`, `forge test`) inside network-isolated `bwrap` workspaces seeded with read-only package caches mounted under neutral `/opt/hb-cache/*` paths (`~/.rustup`, `~/.cargo`, `~/go/pkg/mod`, `~/.foundry`).
-- **Phase 2 — Live Multi-Account Web SaaS (`web`):** Drives live multi-actor browser and HTTP workflows (`user_a`, `user_b`, `admin`) over `hb browse`, `hb sweep`, and `hb replay --set` through `hackbot.gateway`.
-- **Single Core Contract:** Both `code`/`web3` and `web` targets share one `programs`/`targets`/`runs` lifecycle, one `9+3` SQLite data model, one Gateway policy boundary, and one non-exempt 3-Brake pipeline.
-
----
-
-## 4. Per-Session Sandbox (`daemon-v2` 1:1 Specification)
-
-To isolate autonomous security sessions cleanly without impairing normal software engineering in `zgx` (Option A, `0` extra RAM), `daemon-v2` implements an opt-in session profile:
-
-1. **Per-Session `"hackbot-airgap"` Overlays (`run.ts:628-638` bypass):** Because `droid/src/entrypoints/daemon/run.ts:628-638` initializes `SandboxService` process-wide from global settings, sessions flagged `sandboxProfile: "hackbot-airgap"` apply session-scoped `denyRead` (`~/.daemon` including `ipc-token`, `~/.local/share/hackbot` including `bounty-chrome` & `hunt.sqlite*`, `~/hackbot/var`, `~/.factory`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, credential dotfiles, and unrelated runs' directories) and `denyWrite` (everything outside the run's assigned workspace) directly to in-process `Read`, `Grep`, `Glob`, and `Edit` executors.
-2. **Default-Deny Positive Tool Allowlist (`restrictToolIds`) & `mcpServers: {}`:** `streamingJsonRpcExecRunner.ts:3605-3640` fails open when both `disabledToolIds` and `restrictToolIds` are empty (`line 3618`), and `resolveToolSelection.ts:539-548` enforces `restrictToolIds` as a **pure intersection**. Hackbot forces `mcpServers: {}` and populates `restrictToolIds` cleanly in 3 conditional tiers from verified `@factory/droid-core` IDs:
-   - *Base CLI (12 IDs):* `["read-cli", "edit-cli", "create-cli", "apply-patch-cli", "grep_tool_cli", "glob-search-cli", "ls-cli", "execute-cli", "script-cli", "wait-for-script-cli", "skill", "todo_write"]` (`readCli.ts:19`, `editCli.ts:23`, `createCli.ts:16`, `applyPatchCli.ts:17`, `grepSearchCli.ts:11`, `globSearchCli.ts:33`, `lsCli.ts:15`, `constants.ts:55, 75-92`, `skillCli.ts:15`, `todoWrite.ts:22`).
-   - *Subagent tier (`runs.allow_subagents = 1`):* appends `["task-cli", "task-output-cli", "task-stop-cli"]` (`taskCli.ts:116`, `taskOutputCli.ts:29`, `taskStopCli.ts:16`).
-   - *Workstream (`mission-v2`) tier:* appends `["spawn-agent", "send-message", "list-agents", "interrupt-agent", "create-listener", "archive-agent", "rename-agent"]` (`spawnAgent.ts:15`, `sendMessage.ts:11`, `listAgents.ts:11`, `interruptAgent.ts:14`, `createListener.ts:14`, `archiveAgent.ts:11`, `renameAgent.ts:11`) on Workstream Leads, and `["send-message"]` on Workstream child workers.
-   - Excluded by omission: `search_sessions_cli` (`sandboxPreCheck.ts:1110`), automation tools, `propose-workstream`, and interactive `ask-user`.
-3. **Hardened Bubblewrap (`Execute` Isolation):** Every spawned command runs inside:
-   - `bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp`
-   - Neutral read-only toolchain/package cache mounts (`--ro-bind ~/.rustup /opt/hb-cache/rustup --ro-bind ~/.cargo /opt/hb-cache/cargo --ro-bind ~/go/pkg/mod /opt/hb-cache/gomod --ro-bind ~/.foundry /opt/hb-cache/foundry`), `--bind <run_cwd>`, and `--bind /run/hackbot/hb.sock /run/hackbot/hb.sock` (read-write bind is mandatory because Linux `connect()` on `AF_UNIX` requires `W_OK` on the socket inode—read-only bind fails with `EROFS`).
-   - Strict environment allowlist passing **only** `PATH`, `HOME=/tmp`, `HB_SOCKET=/run/hackbot/hb.sock`, `HB_CAP_TOKEN`, `RUSTUP_HOME=/opt/hb-cache/rustup`, `CARGO_HOME=/opt/hb-cache/cargo`, `CARGO_NET_OFFLINE=true`, `GOMODCACHE=/opt/hb-cache/gomod`, `GOCACHE=/tmp/go-cache`, `GOPROXY=off`, `FOUNDRY_DIR=/opt/hb-cache/foundry`, and `FOUNDRY_OFFLINE=true` (preventing broken `HOME=/tmp` lookups and hiding the host username).
-4. **Workstream Launch & Proxy Hygiene:** Extend `crates/harness/src/droid/workstream_launch.rs:94-113` so launched sessions honor explicit `autonomyLevel`, `DROID_SESSION_OPTION`, `modelId`, `reasoningEffort`, `scriptMode`, and `allowSubagentsInScripts` instead of falling back to global `Off`. Configure `DroidSandboxManager.ts:70-97, 803-817, 1279-1286` and `SandboxPermissionPrompt.ts:673` cleanly so headless runs never stall 60s waiting on interactive domain prompts.
+- **`code` and `web3` (now):** the pipeline in §1.1. The scout only reads. Agents 2, 3 and 4 build and run the real code (`cargo test`, `go test`, `pytest`, `forge test`, ...) in their work copies, with internet for dependencies and a per-program cache (§6.4, `hackbot-implementation-spec.md` §3.7, §3.11).
+- **`web` (Stage 2, not built): the same pipeline.** A web scout lead splits the live site among subagents (by area, API, role) and they explore it through `hb browse` and `hb fetch` as the program's test accounts, reporting each security problem with `hb candidate add` without trying to exploit it. Agent 2 proves it with the two accounts (`hb sweep`, `hb replay --set`, an exploit request and a negative-control request); agents 3 and 4 check and replay it. What changes for `web`: the scout's tools, a coverage list of endpoints and pages (from recon and `observations`) instead of files, no work copies or builds, and the gateway's rate limits shared by every role. `bb-hunt-web` is rewritten for this at Stage 2.
+- **One core:** every surface shares `programs`/`targets`/`runs`, the store, the gateway's policy boundary, agents 2, 3 and 4, Neon's final look and HQ.
 
 ---
 
-## 5. Hybrid Browser A Broker, Raw-ISP Seatbelts, OTP & Dedicated Bounty Chrome
+## 4. Per-Session Sandbox (`daemon-v2`)
 
-- **Hybrid Browser A Broker (`hb browse <actor> <cmd...>`):**
-  - Instead of tunneling raw `CONNECT` traffic (`gateway.py:1049-1078`) or exposing Chromium DevTools port `9222` inside `bwrap` (which breaks under `--unshare-all` and exposes `Network.getAllCookies` / `Fetch.disable`), sandboxed workers invoke `hb browse <actor> <cmd...>` over `/run/hackbot/hb.sock`.
-  - Host `hackbot.gateway` translates actions onto `@opencode/browse` via host Chromium CDP while keeping **exclusive host ownership of `Fetch.enable` and `Network.getResponseBody`**, capturing decrypted HTTPS request/response payloads straight into `observations` and gzipped flow files.
-- **Raw-ISP Seatbelts & Auto-Signup (`hackbot.gateway`):**
-  - Validated per-run `HB_CAP_TOKEN` mapped to `runs.cap_token_hash` (`hunter` vs. `falsifier` locked to `scoped_claim_id`).
-  - Scope gate checking immutable `programs.approved_scope_hash`, required safe-harbor headers, and hardcoded wildcard blocks for CDNs, cloud metadata/control planes, and third-party SSO providers.
-  - Rate caps: `<= 0.8 RPS` per host (`max_rps`), `<= 2.5 RPS` global across all concurrent runs; automatic 15-minute host freeze on HTTP `429` or WAF challenge signatures + instant Discord ping.
-  - Auto-signup gated by `programs.auto_signup_allowed` with a hard ceiling of **`max 2` test accounts per target** using your **real** researcher handle alias (`<handle>+usera@bugcrowdninja.com` / `@wearehackerone.com`, never creating second/throwaway Bugcrowd or H1 accounts). Mullvad WireGuard (`\$5/mo`) is budgeted directly from Bounty #1.
-- **OTP & Two-Browser Isolation:**
-  - **`imaplib` Throwaway OTP Inbox + 1-Filter Forward:** Fetches verification links/codes from a dedicated throwaway OTP Gmail (`hackbot-otp@gmail.com` via App Password, `<= 40` lines). A single filter on your personal Gmail forwards **only** `to:(*@bugcrowdninja.com OR *@wearehackerone.com)` emails into `hackbot-otp@gmail.com` — keeping personal Gmail completely isolated while preserving real platform attribution and safe harbor (CDP Gmail stays optional backup).
-  - **Test Browser vs. `bounty-chrome`:** Untrusted site testing uses ephemeral Browser A sessions (`hb browse`, zero H1/Bugcrowd logins). Dedicated **`bounty-chrome` (`~/.local/share/hackbot/bounty-chrome`)** holds ONLY your real H1, Bugcrowd, and Intigriti sessions for Brake 3 drafting & `FINAL_SUBMIT_GATE` submission — never touching personal Chrome.
+Unchanged from v6.1 except where marked **v7**.
 
----
-
-## 6. Structured Slicing, Orchestration & Memory (`9+3`)
-
-- **Context Slicing (`hb slice v2`) & Swarms (`hb sweep`, `hb replay --set`):**
-  - Implements a 2-Tier `hb slice v2` pipeline: Tier 1 generates a concise repo-owner architecture brief banning shallow config-toggle filler (such as `0.0.0.0:10340` defaults), and Tier 2 builds `500–2,500`-LOC trust-boundary slices carrying cross-crate `consumer_stubs`, `var/twins/<program>/{routes,graphql_ops,flags,sinks}.txt`, `var/patterns/*.yaml`, `comment_skeptic_targets`, `upstream_pin_exclusions`, a Trace-the-Consumer pre-PoC filter, deterministic `tight_loop_cmd`, and both `glm-5.3` `2/2` (`Arc (S1, M2)`) mandatory invariant questions (*Selector Provenance* and *Guard-Clearance Contradiction*).
-  - `hb sweep` executes systematic multi-actor checks (`user_a`/`user_b`/`admin`, including `sweep_id_swap` driven by `actor_objects`) and `hb replay --set` tests batch inputs deterministically through Gateway seatbelts.
-- **Watchdog, 4-Lane Scheduling, `POST_RUN_REVIEW` & Trace-Inheriting `deep_swarm`:**
-  - **Watchdog:** Monitors `runs.last_progress_at` and `loop_strike_count`; intervenes on stalls or repetitive loops, triggering **2-Family Racing / Stall-Rotation** to a distinct model family when progress halts, plus clean retry/backoff + Discord notice if `agy` exhausts Google quota.
-  - **`fast_pass` -> `conveyor` Scheduling (Deep Coverage on Every Slice):** Every target runs deterministic `Stage 0` (`intake`, `scope`, `hb slice v2`, `hb sweep`) plus an immediate `T+0` `fast_pass` AI sweep (~5–10 min TTL) for low-hanging fruit. **`fast_pass` NEVER marks a `hyp_id` as exhausted (`dead_end`)** — whether it finds a bug or misses, it sets `fast_pass_done = 1`, records exact `claims.dedup_fingerprint` + tested `attempt_hashes_json`, and leaves the slice `'queued'` (after `1` bounded `<= 3`-min Twin sibling check on a hit). On fresh `0–48h` high-EV drops (`> 3` slices), `deep_swarm` takes `1–2` hardest cross-crate slices at `T+0` **alongside** `fast_pass` and `conveyor` (never replacing `conveyor`); on standard targets, `conveyor` starts right after `fast_pass`. In all modes, **`conveyor` thoroughly inspects ALL non-swarm slices — including every `fast_pass_done = 1` slice** — so deeper bugs in the same slice are never skipped.
-  - **`POST_RUN_REVIEW`:** Automatically triggers `Neon` via `agy` whenever a fresh or high-EV Conveyor run ends with **`0` claims passing Brake 1**, returning `PROMOTE_WORKSTREAM` (escalate to `deep_swarm`), `DISPATCH_SLICE` (queue **1 sharper newly discovered slice** for 1 targeted Conveyor follow-up pass), or `ARCHIVE`.
-  - **`deep_swarm` (Never Starts From Scratch, Never Replaces Conveyor):** Every Lead+Subagent (`<= 3` subagents) team inherits the live `<= 50`-line Target Brief, existing `claims`, `dead_end` hashes, and `observations`/`hb slice`/`var/twins/` traces. Triggered at `T+0` on `1–2` hardest slices of top `0–48h` paid drops alongside `conveyor`, by `POST_RUN_REVIEW` (`PROMOTE_WORKSTREAM`), or optionally on chainable Low/Med finds; bounded by a configurable `deep_swarm` semaphore (initial default `1`, yielding automatically on `heavy_compute` builds, benchmarked live on Arch before scaling up).
-- **Canonical `9+3` Data Layer & `Pointer Envelope`:**
-  - **9 SQLite Tables:** `programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` (+ `facts_fts`), `hypotheses`, `claims` (enforcing `claims.dedup_fingerprint UNIQUE` and `hypotheses.attempt_hashes_json`).
-  - **3 Flat Sidecars:** `var/logs/events.jsonl`, `var/twins/<program>/*.txt`, `var/patterns/*.yaml`.
-  - **Target Brief:** FTS5 query compiling active `facts` into a compact `<= 50`-line brief inside every `Pointer Envelope` dispatch.
+1. **Per-session `"hackbot-airgap"` overlays (`run.ts:628-638` bypass):** session-scoped `denyRead` (`~/.daemon` including `ipc-token`, `~/.local/share/hackbot` including `bounty-chrome` and `hunt.sqlite*`, `~/hackbot/var`, `~/.factory`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, credential dotfiles, other runs' folders) and `denyWrite` on the in-process file tools.
+2. **v7: real paths, read-only target.** The in-process file tools (`Read`, `Edit`, `Create`, `ApplyPatch`, `Grep`, `Glob`, `LS`) run in Droid's process on host paths, while `Execute` runs in bubblewrap; so every folder an agent uses is bound inside bubblewrap at its **own host path**, and the file tools and commands see the same paths. Each session gets `hbSandbox.readOnlyRoots` (readable by file tools, `--ro-bind` in bubblewrap) and `writableRoots` (writable in both); file tools refuse writes outside `writableRoots`.
+   - Scout lead and subagents: target folder read-only; the target's shared folder writable; working directory the target folder.
+   - Agents 2, 3 and 4: target folder read-only; their own work copy and the shared folder writable; working directory the work copy (§6.3).
+   Every prompt also says never to change product code (`hackbot-agent-prompts.md`).
+3. **Default-deny tool allowlist (`restrictToolIds`) and `mcpServers: {}`:** the base tier includes `web_search` (not `fetch-url`); the workstream lead tier leaves out `create-listener` (`factory-deviations.md` row 232). **v7:** the scout lead gets the base and workstream lead tiers (no `task-cli` tier); scout subagents get the base tier plus `send-message`; agents 2, 3 and 4 get the base tier.
+4. **Hardened bubblewrap (`Execute`):** `bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp`, host tools read-only at `/opt/hb-tools`, the program cache at `/opt/hb-cache` (read-only for the scout, writable for agents 2, 3 and 4), `--bind /run/hackbot/hb.sock`, the strict environment allowlist (`hackbot-implementation-spec.md` §4). **v7 network:** the scout's commands run without network (it doesn't build; web search runs in Droid, outside the sandbox). Agents 2, 3 and 4 get normal internet (`--share-net`) for dependencies and tools, and the program's live hosts resolve nowhere (ADR-0011). **v7:** each `Execute` of agents 2, 3 and 4 runs in its own transient systemd scope (§6.4).
+5. **Workstream launch and proxy hygiene:** `workstream_launch.rs:94-113` honors explicit `autonomyLevel`, `DROID_SESSION_OPTION`, `modelId`, `reasoningEffort`, `scriptMode` and `allowSubagentsInScripts`; headless runs never stall on interactive domain prompts.
+6. **v7: Droid's own Hackbot instructions.** The `hackbot-hq` workstream profile (`droid/src/services/mission-v2/profile.ts`) still tells every session to prove with a reproduction and a negative control, that it has no network, to keep `./bundle/`, to split the target into slices and to submit with `hb claim submit`. It is rewritten for v7 so Droid's system prompt agrees with the prompts and skills (`hackbot-implementation-spec.md` §4).
 
 ---
 
-## 7. Hardened 3 Brakes, `Hackbot HQ` & 4-Phase Rollout
+## 5. Browser, Raw-ISP Seatbelts, OTP & Bounty Chrome (Stage 2)
 
-- **Brake 1 (`gate.py`):** Deterministic non-AI Python runner re-executing `repro_cmd` and paired `neg_control_cmd` with **zero exemptions** across `code`, `web`, and `web3`; verifies scope hash, `dedup_fingerprint` uniqueness, `bundle_sha256`, and `precommitted_bar`.
-- **Brake 2 (Clean-Room Blind Falsifier — Judge Matrix Deferred to Eval #2):** Structural invariant locked now: **`falsifier_family != builder_family`** via configurable routing map in `config.py` (with `claims.authored_by IN ('workhorse','neon','opus')`). Exact per-severity and per-bug-type judge assignments wait until after **Phase 4 Solo-Conveyor Eval #2**. Runs operate under `token_scope = "falsifier"` isolated strictly to `scoped_claim_id` and sealed bundle files, emitting `STAGE`, `REJECT` (+ `ratchet_note`), or at most `1` bounded `NEEDS_CLARIFICATION` question (`clarification_q` -> `clarification_a`). Confirmed in `docs/claude-plan-relay.md:33, 59-63`, Droid strips Claude Code's system prompt with `--tools ""`, so `Opus 4.8` uses the exact same direct bug-bounty / security-testing prompts as the Chinese models without speculative classifier-fallback machinery (prone to change only if a live run actually hits a safety classifier).
-- **Brake 3 (`10-Min Human-First -> Neon FINAL_SUBMIT_GATE -> bounty-chrome Auto-Submit`):** Posts verified candidates to `finding_chat_id` under `"Hackbot HQ"` + Discord and starts a 10-minute `auto_submit_after` timer. If Operator responds within 10 minutes, their action wins; if silent at 10 minutes, **`Neon` (`FINAL_SUBMIT_GATE`)** runs a final policy/scope/dedup/writeup audit (`SUBMIT_APPROVED | HOLD | REJECT`). On `SUBMIT_APPROVED` (honoring Operator override), Hackbot opens the real platform form inside **`bounty-chrome`**, fills fields, and submits (`human_status = 'auto_submitted_neon'`, recording `submission_url`); any CAPTCHA, anti-bot check, 2FA, or expired login immediately pauses (`human_status = 'captcha_paused'`) and alerts phone/Discord with the filled draft open.
-- **`Hackbot HQ` UI Layer:**
-  - **Phase 1:** Native `SidebarSectionChange` registering `"Hackbot HQ"` across Desktop `zgx` and Zeron Mobile App (+ Discord webhook notifications).
-  - **Phase 3 Lean UI-Only `hackbot-hq` User Plugin (`~150–180` lines):** Standalone Zeron user plugin at **`~/.daemon/plugins/hackbot-hq`** (`ZERON_DATA_DIR/plugins/hackbot-hq`, per `apps/zgx/src/daemon_identity.rs:76` and `crates/engine/src/plugins/mod.rs:497`), containing ONLY `zeron-plugin.json`, `init.luau`, and `zeron.luau` (`apps/zgx/docs/plugins.md:3, 14, 38-71`), created/ed25519-signed via Zeron's `create_plugin` MCP tool (`"commands": ["hb"]` + `["pages.add", "navigate", "sessions.read", "commands"]`). Design rule: **take visual inspiration from clean Mission Control dashboards, do NOT copy blindly** — every panel renders live `hb` state (`targets`, runs, RPS/WAF, `claims`, `Stage Draft` / `auto_submitted_neon`). Custom `service.luau` rotation is dropped because Zeron's built-in `apps/zgx/plugins-dev/account-rotate/service.luau:1-61` handles idle `claude-code` rotation and `agy` manages Google natively.
+Unchanged from v6.1; none of it is built yet (ADR-0010), and it only matters for `web` targets and filing.
 
-### Single-Sprint Code Build & 4-Stage Arch Verification Order
-
-Multi-agent builders can implement **Phases 1–3 code (including UI-only `hackbot-hq`) in one fast Windows build sprint** (+ 10s offline checks), while using Stages 1 -> 2 -> 3 -> 4 strictly as the **Arch bring-up, VDP calibration, RAM benchmark, and Solo Eval #2 verification order**:
-
-1. **Stage 1 (Phase 1 Scope) — Core Arch Gateway, `daemon-v2` Airgap, `9+3` Store & White-Box (`code`/`web3`):** Build Gateway (`hb.sock`), `sandboxProfile: "hackbot-airgap"`, `workstream_launch.rs` fixes, `IntakeAdapter`, `hb slice v2`, 3-Brake pipeline (`gate.py`, clean-room Falsifier, 10-min `FINAL_SUBMIT_GATE`), Watchdog + `POST_RUN_REVIEW`, and native `SidebarSectionChange` `"Hackbot HQ"` + Discord alerts; run 10s offline Windows sanity checks (`pytest`, Rust/TS checks, 1 `hb slice` dry-run on `Arc (S1, M2)`), then verify live on Arch.
-2. **Stage 2 (Phase 2 Scope) — Live Multi-Actor Web SaaS (`web`) & Initial 3-VDP Calibration:** Activate Hybrid Browser A `@opencode/browse` broker (`hb browse` with host `Fetch.enable`), `hb sweep` (`sweep_id_swap`), `hb replay --set`, `imaplib` throwaway OTP reader + H1/Bugcrowd alias filter, `bounty-chrome` CDP autofill/submit, and execute initial 3 fast-triaging `\$0` VDPs under `signal_bootstrap` alongside `bounty_ev` scoring.
-3. **Stage 3 (Phase 3 Scope) — `hackbot-hq` UI Plugin & Arch Concurrency Tuning:** Activate `hackbot-hq` (`init.luau` Mission Control alongside Zeron's built-in `account-rotate`), and run live Arch RAM and swap benchmarks to calibrate the `deep_swarm` semaphore upward.
-4. **Stage 4 (Phase 4 Scope) — Solo-Conveyor Eval #2 (`scriptMode` ON & OFF) & Role Lock:** Benchmark role-agnostic single-model Conveyor runs (`glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, `Neon`) with `scriptMode` ON and OFF (plus `allowSubagentsInScripts`) against Eval #1 (`Arc (S1, M2)` + companion cases), then lock permanent per-model hunter AND Brake-2 severity/bug-type judge roles from data, and fund Mullvad (`\$5/mo`) from Bounty #1.
+- **Hybrid Browser A broker (`hb browse <actor> <cmd...>`):** the host gateway drives `@opencode/browse` over CDP and keeps exclusive ownership of `Fetch.enable` and `Network.getResponseBody`; guests never see port `9222`.
+- **Raw-ISP seatbelts:** per-run `HB_CAP_TOKEN`; scope gate on `programs.approved_scope_hash`, required headers, blocked CDNs, cloud metadata and third-party SSO; `<= 0.8 RPS` per host, `<= 2.5 RPS` global, shared by every role on a target; 15-minute host freeze on `429` or a WAF challenge; auto-signup only where allowed, at most 2 test accounts per target, on the Operator's real researcher alias.
+- **OTP and two browsers:** `imaplib` throwaway OTP inbox fed by one forwarding filter; untrusted testing in ephemeral Browser A sessions; the dedicated `bounty-chrome` profile holds only the Operator's platform logins.
 
 ---
 
-## 8. Decision Boundary Matrix (Locked vs. Later vs. Post-Eval #2)
+## 6. Hunting Pipeline, Memory & Supervision
 
-| Decision Area | Locked Now (`v6 Final`) | Deferred Until Later (`Arch` / Bounty #1) | Deferred Until After Eval #2 |
-| :--- | :--- | :--- | :--- |
-| **Runtime & Isolation** | Arch `/run/hackbot/hb.sock`, Option A `"hackbot-airgap"`, hardened `bwrap --unshare-all`, 3-tier `restrictToolIds` | Live RAM and swap benchmark tuning `deep_swarm` concurrency above `1` | `scriptMode` ON/OFF & `allowSubagentsInScripts` defaults per model |
-| **Traffic, Browser & Auth** | `Browser A` vs `bounty-chrome`, `0.8 RPS/host`, 15m WAF freeze, real alias + throwaway OTP Gmail filter | Buy Mullvad VPN (`\$5/mo`) from Bounty #1 & raise RPS limit | — |
-| **Workflow & Hunting** | 4-Lane pipeline (`fast_pass` -> `conveyor` -> trace-inheriting `deep_swarm`), `hb slice v2`, `IntakeAdapter` | Add more bounty platforms beyond H1, Bugcrowd, Intigriti, Web3/OSS | Exact model assignments for `fast_pass`, `conveyor`, `deep_swarm` Lead/Subagents |
-| **3 Brakes & Verification** | Deterministic Brake 1 (`gate.py`), structural `falsifier_family != builder_family`, 10m Neon `FINAL_SUBMIT_GATE` + CAPTCHA pause | First 3 `\$0` VDP calibration reports (`signal_bootstrap` -> `bounty_ev`) | Exact Brake-2 judge model per severity (`Low/Med` vs `High/Crit`) and bug class (`code` vs `web` vs `web3`) |
-| **Hackbot HQ UI & Quota** | `SidebarSectionChange` + Discord + UI-only `hackbot-hq` (`~150–180` lines, inspiration-not-clone) + built-in Zeron `account-rotate` | — | — |
+### 6.1 Scout (agent 1)
+
+- **One mode.** A target gets one scout: a workstream lead plus as many subagents as the lead judges the target needs. The lead first reads the manifests, lockfiles and tags so it knows what ships, then splits the work along the target's own components (packages, modules, services, contracts, repositories) and keeps talking with its subagents both ways. Subagents share the lead's folder (`isolation: "shared"`) and cannot spawn subagents.
+- **Report, don't prove.** Every scout reports each security problem the moment it sees it, with `hb candidate add`, and keeps reading. It never compiles, runs tests or writes exploit code, and it applies no bounty bar and no drop list; its only floor is "a concrete security problem with an attacker path". `hb candidate add` stamps which agent filed it (§6.6).
+- **Chaining is part of the job.** When anyone finds a bug or a partial primitive, the team tries to chain it with other candidates and sweeps other areas for the same pattern; a chain is its own candidate naming the ones it builds on. Before stopping, the lead runs a cross-area pass over all its subagents' findings for chains and for components that assume different things about each other.
+- **Habits** (a checklist, not the whole audit): distrust comments that claim safety; check the code that actually ships and diff it against any newer upstream copy; who chooses each selector; does every path (errors, retries, restarts, recovery) keep the guard; follow each value to its consumer, and compare shared schemas between components.
+- **Domain skills by progressive disclosure.** The core skill is lean; when the target or an area needs it, the agent loads a domain skill (`bb-domain-web3` now; others such as mobile later), and the lead tells subagents on such areas to load it. Agents 2, 3 and 4 load the same domain skills for proof patterns (§7.4).
+- **Verdicts come back.** Each `hb candidate add` also prints the verdicts on that agent's own earlier candidates since its last call, so scouts learn without having to remember to check. `hb candidate list` shows everything.
+
+### 6.2 Coverage hook (scout lead only)
+
+Droid runs a session's `Stop` hook at the end of every turn, so the hook first checks whether any of the lead's subagents is still working; if one is, the lead is only waiting, and the hook lets the turn end without counting it. When the lead stops with no subagent working, the hook (`decision: "block"`) compares what was read with what exists:
+
+- **What exists:** every text file git tracks, from `git ls-files` in each git repository under the target folder (a target folder may hold several repositories; submodules and binary files are left out; a folder that isn't a git repository is walked for text files).
+- **What was read:** the line ranges the `Read` tool actually returned, across the transcripts of the lead and every one of its subagents. A `Read` without `offset`/`limit` on a file over 200 lines returns only an outline, which counts as nothing; `grep`, shell commands and scripts don't count.
+- **First such stop with anything unread:** the hook refuses once and sends the unread list, grouped by folder where a whole folder is untouched, with the wording in `hackbot-agent-prompts.md` §3.
+- **Second such stop:** the hook lets it end, and logs whatever is still unread together with the scout's reasons to HQ for transcript review. No budgets, coverage percentages, stall counters or language-specific rules.
+- Agents 2, 3 and 4 have no coverage hook.
+
+### 6.3 Work copies
+
+- Agents 2, 3 and 4 each have one fixed work folder per target (`~/hackbot/work/<target_id>-<role>/target`). Before each candidate, Hackbot replaces it with a fresh copy of the target (`cp -a --reflink=auto`: instant and space-free on btrfs, a normal copy elsewhere); for agent 3 and agent 4 it then applies the proving agent's change set. The path never changes, so build caches keyed on absolute paths keep working, and the agent's session never needs new settings.
+- Each role keeps a warm Rust build folder (`CARGO_TARGET_DIR=/opt/hb-cache/targets/<role>`) outside the work copy, so only the first Rust candidate pays the cold build (about 15 minutes on Arc) and roles never share a build folder.
+- When an agent records `proved`, Hackbot saves the change set of its work copy against the original, one patch per repository, new files included and ignored build output left out, and checks it applies to a clean copy. The original target is never touched.
+- Change sets and test output stay with the candidate; work folders are deleted when the target is done.
+
+### 6.4 Build runner (memory-aware, parallel when memory allows)
+
+- Agents 2, 3 and 4 run every build and test command through `hb build`, and each of their commands runs in its own cgroup, so Hackbot records each command's peak memory per target and command.
+- A new build starts only if the expected peaks of the running builds plus the new one fit in available memory, minus a reserve for Daemon and the agents (default 3 GB). A command Hackbot has never measured runs alone the first time; after that, small builds (a Go test, a Foundry test) run side by side and a large Rust link runs on its own.
+- Each build gets a memory cap from its expected peak and a small swap cap when other builds run beside it, so a build that grows past its cap is stopped quickly inside its own cgroup instead of swapping for minutes or taking Daemon down; it is then retried alone.
+- This applies across targets too: two targets hunted at once share the same runner.
+
+### 6.5 Shared folder, memory across compaction, reruns
+
+- **Shared folder:** one plain host folder per target (`~/hackbot/work/<target_id>/shared/`), writable for every role on that target. Scouts keep audit notes there; agents 2, 3 and 4 keep build steps, environment notes and scope notes, and re-read it, `hb candidate list` and `hb scope` after their context is compacted. They share files, never conversations. (Droid's workstream shared space can't be used: it lives under `~/.factory`, which the sandbox blocks, and agents 2–4 aren't in the scout's workstream.)
+- **Long-lived agents:** one agent 2, one agent 3 and, from its first use, one agent 4 per target, each keeping its context across candidates.
+- **Reruns** (new commits, or another model): a new scout gets the earlier run's candidates, verdicts and reasons, with the commit of each repository they were judged on. It skips candidates already proved on the same commits and re-checks a dropped one when its files changed since.
+
+### 6.6 Supervision, identity and data
+
+- **Watchdog:** watches `runs.last_progress_at` only while an agent has a turn or a candidate in hand (agents waiting for the queue are idle, not stuck); nudges a quiet agent once, then replaces it with a model no other role on that candidate uses. Build CPU and waiting for build admission count as progress.
+- **Who filed a candidate:** Droid gives scout subagents their lead's capability token, so Daemon also passes each session's id and title into the sandbox, and `hb` sends them with every call; that is how candidates, verdict feedback and `hb ask` reach the right subagent.
+- **Restarts:** if the orchestrator restarts, it gives each live long-lived session a fresh token before sending it the next candidate.
+- **Store:** `programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` (+ `facts_fts`), `candidates`, `verdicts`, `reports`, `asks` (`hackbot-implementation-spec.md` §2). Sidecars: `var/logs/events.jsonl`, `var/twins/<program>/*.txt`, `var/patterns/*.yaml`, `var/build-profiles.json`, `var/candidates/<cand_id>/`.
+- **Target brief:** `facts` compiled into a `<= 50`-line brief in every Pointer Envelope.
+
+---
+
+## 7. Verification, Reports, Filing & Hackbot HQ
+
+### 7.1 Agent 2 — Prover
+
+Takes candidates one at a time in arrival order. Checks duplicates, the program's scope and bar (`hb scope`), and the code that actually ships, then gives exactly one verdict: **drop** (with the rule and evidence), **proved** (an exploit test on the real code plus a negative control, both passing, each running at least one test, run after the last edit; tests only, never product code), or **unproved** (what it tried and what blocked it; never turned into a drop).
+
+### 7.2 Agent 3 — Checker
+
+Checks **every** verdict of agent 2, including scope drops. It reads the program's scope and policy, checks duplicates, searches public advisories, issues and upstream fixes, re-reads the code itself, and for a proof reads the change set, confirms only test code changed, and reruns both tests in its own copy. For a wrong drop it tries to prove the bug. For a candidate agent 2 couldn't prove, it is told so and asked to take extra care; it may prove it itself and approve its own proof. It then follows the routing table (§1.2).
+
+### 7.3 Agent 4 — Tie-breaker
+
+Started when agents 2 and 3 disagree, or both believe a candidate is real but neither could prove it. Reads both arguments and all evidence, repeats the scope, duplicate and known-issue checks, reruns any proof in its own copy, tries a different approach when nobody proved it, and makes the final call.
+
+### 7.4 Skills
+
+| Skill | Used by | From |
+|---|---|---|
+| `bb-scout` | Scout lead and subagents | `bb-hunt-code` (hunting habits), `bb-deep-swarm` (lead and subagent coordination, chaining) |
+| `bb-domain-web3` (more domains later, e.g. mobile) | Scout, agents 2, 3 and 4, loaded only when the target or candidate needs it | `bb-hunt-web3` (bug classes, deployment wiring, Foundry proof notes) |
+| `bb-prove` | Agent 2 | `bb-hunt-code` (bar, drop list, proof and negative-control rules) |
+| `bb-check` | Agents 3 and 4 (with an agent 4 section); self-contained, repeating agent 2's bar, drop list and test-only rule because agents 3 and 4 don't load `bb-prove` | `bb-falsify` (attack the proof), `bb-final-submit-gate` (scope, policy, duplicates, writing the report) |
+| `bb-hunt-web` | Web scout and agents on `web` targets (Stage 2, rewritten then) | kept for now |
+
+Deleted: `bb-fast-pass` and `bb-post-run-review` (no job left); `bb-hunt-code`, `bb-hunt-web3`, `bb-deep-swarm` and `bb-falsify` once their content has moved as above. `bb-final-submit-gate` stays for Neon's final look (§7.5), trimmed to it.
+
+### 7.5 Reports, Neon's final look and filing (ADR-0009)
+
+- The agent whose verdict confirms a bug (3 or 4) writes the report (format in `hackbot-agent-prompts.md` §7), outside its work copy, and may ask the scout lead for context with `hb ask`; the lead may ask the subagent that filed it. If the scout has ended, `hb ask` says so at once.
+- Reports land in HQ and Discord with their proof (change set, commands, both outputs). `UNPROVED` candidates land in HQ marked as such, with what every agent tried; they never go to Neon or get filed automatically.
+- **Neon's final look:** every report gets it at once, from the report, the proof and the program's scope and policy alone (no tools), checking policy, scope, duplicates and the write-up (`SUBMIT_APPROVED`, `HOLD`, `REJECT`). A hold or reject leaves the report with the Operator, shown as "two models split"; nothing is closed on Neon's word.
+- **Auto-submit:** a switch in HQ (on for this machine since 2026-11-25). With it on, a report Neon approved is filed once 10 minutes pass with no answer from the Operator, only on HackerOne, Bugcrowd or Intigriti; Pause, Hold or the switch stops it. An agent files it through the `bounty-chrome` profile (not built yet: Stage 2; until then the report stays with the Operator and HQ says nothing was sent). A CAPTCHA, anti-bot check, 2FA or expired login stops it at once (`captcha_paused`) and is never worked around.
+- **Hackbot HQ UI** (as built, ADR-0010): targets, the scout's progress and coverage gaps, the candidate queue with every verdict and reason, reports (with "agent 3 proved this itself" where it applies) and Neon's verdict, `UNPROVED` items. Native `SidebarSectionChange` + the `hackbot-hq` plugin + Discord.
+
+---
+
+## 8. Decision Boundary Matrix
+
+| Area | Locked in v7 | Chosen later | Decided from real runs |
+|---|---|---|---|
+| Hunting | One scout (lead + subagents), streaming candidates, coverage hook refusing once, no slices or modes | — | Anything the transcripts show going wrong |
+| Verification | Agents 2, 3, 4 as separate long-lived agents; routing table §1.2; both unproved goes to agent 4, then HQ as `UNPROVED`; tests only, never product code; target read-only | — | — |
+| Builds | Fixed work folder per role, refreshed per candidate; warm per-role Rust build folder; per-repository change sets with new files; memory-aware build runner | — | The memory reserve, caps and swap caps |
+| Surfaces | `code` and `web3` now; `web` on the same pipeline at Stage 2 | `web` details at Stage 2 | — |
+| Filing | Reports land in HQ; Neon's final look at once; auto-submit after 10 minutes when on (ADR-0009) | — | — |
+| Models | Every role a different model | Which model per role | Measured on the Arc runs |
+| Runtime, sandbox, gateway, browser | As v6.1 and ADR-0011, with §4's v7 changes | — | — |

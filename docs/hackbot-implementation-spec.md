@@ -1,478 +1,361 @@
-# Hackbot Implementation Specification — v6 Final
+# Hackbot Implementation Specification — v7
 
-> **Status:** **Hackbot v6 Final** (Frozen Specification — Unanimous 3-Way Consensus: Operator + `neon-v6` + `carbon-v6`)  
-> **Target Runtime:** Barebones Arch Linux (`/run/hackbot/hb.sock`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App  
-> **Terminology Policy:** Unified direct bug-bounty and security-testing prompts shared identically across `Opus 4.8` (clean Droid relay execution) and the Chinese models (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`), adjusted only if a live run actually hits a safety classifier.
+> **Status:** **Hackbot v7.** Replaces v6.1's slicing, quick pass, Conveyor, deep swarm, post-run review and Brakes 1 and 2 with one scout and agents 2, 3 and 4 (ADR-0012, `hackbot-master-architecture.md` §1). Neon's final look and the 10-minute auto-submit stay (ADR-0009). Sections marked *unchanged* carry over from v6.1 word for word except for renamed references; the full v6.1 text is in `docs/spec-history/v6.1-r3-uncommitted/`. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`); its Daemon findings (M1–M8) are folded in below.
+> **Target Runtime:** Barebones Arch Linux (`/run/hackbot/hb.sock`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App.
+> **Prompts:** `hackbot-agent-prompts.md`. **Skills:** `skills/bb-scout`, `bb-domain-web3`, `bb-prove`, `bb-check`, `bb-final-submit-gate` (Neon), `bb-hunt-web` (Stage 2).
 
 ---
 
-## 1. Python Module Map (Target v6 Package Layout)
+## 1. Python Module Map
 
-All host orchestration resides under `hackbot/hackbot/`:
+All host code lives under `hackbot/hackbot/`. **v7** marks what changes.
 
 | Module | Responsibility |
 | :--- | :--- |
-| `config.py` | Arch paths (`/run/hackbot/hb.sock`, `~/hackbot/var/`, `~/.local/share/hackbot/bounty-chrome`), rate limits (`0.8 RPS/host`, `2.5 RPS` global), `deep_swarm` semaphore default (`1`, `<= 3` subagents), model registry, and `imaplib` settings. |
-| `models.py` | Typed dataclasses & enums matching the 9 SQLite tables, `Pointer Envelope`, `hb slice v2`, `hb browse` broker messages, `POST_RUN_REVIEW`, and `CLEAN_ROOM_FALSIFY`. |
-| `store.py` | SQLite WAL manager initializing the 9 canonical tables, `facts_fts` FTS5 index + triggers, `<= 50`-line Target Brief builder, and the 3 flat sidecar writers (`var/logs/events.jsonl`, `var/twins/`, `var/patterns/*.yaml`). |
-| `intake.py` | Pluggable `IntakeAdapter` (`hackerone`, `bugcrowd`, `intigriti`, `web3`, `oss`), scope normalizer, and `campaign_mode` ranker (`signal_bootstrap` with `signal_gated = 0` for 3 fast-triaging `\$0` VDPs vs. `bounty_ev`). |
-| `surface.py` | Unified `SurfaceRunner` abstraction dispatching Phase 1 `code`/`web3` offline harnesses (`cargo`, `go`, `pytest`, `forge test`) and Phase 2 `web` multi-actor workflows through shared Gateway/storage/Brakes. |
-| `scope.py` | Cryptographic `approved_scope_hash` enforcement, required header injection, hardcoded CDN/cloud metadata/SSO wildcard exclusions, and `auto_signup_allowed` guard (`max 2` test accounts/target). |
-| `gateway.py` | Trusted host daemon binding strictly to `0600` `AF_UNIX` socket `/run/hackbot/hb.sock`: per-run `cap_token_hash` verification (`hunter` vs. `falsifier` locked to `scoped_claim_id`), host/global token-bucket rate limiter, 15-minute WAF freeze + Discord alert, HTTP/GraphQL replay logging, and Hybrid Browser A RPC dispatch. |
-| `browse.py` | Host-side `@opencode/browse` CDP controller owning exclusive `Fetch.enable` and `Network.getResponseBody` capture into `observations` + gzipped flow files, primary `imaplib` App Password OTP verification (+ CDP Gmail backup), and dedicated `bounty-chrome` CDP `Stage Draft` helper. |
-| `slicer.py` | 2-Tier `hb slice v2` analyzer: builds repo-owner architecture brief (banning shallow config-toggle filler like `0.0.0.0:10340`) + `500–2,500`-LOC slices with `consumer_stubs`, `var/twins/` indexes, `var/patterns/*.yaml`, `comment_claims_to_falsify`, `upstream_pins`, Trace-the-Consumer filter, `tight_loop_cmd`, and both `glm-5.3` invariants (*Selector Provenance* + *Guard-Clearance Contradiction*). |
-| `sweep.py` | `hb sweep` multi-actor verification engine (`user_a`/`user_b`/`admin`, `sweep_id_swap` using `actor_objects`) and `hb replay --set` batch runner routed strictly through `gateway.py`. |
-| `ipc.py` | Live `daemon-v2` WebSocket JSON-RPC client (`acp.daemon-droid` harness, `ipc.py:54`) managing chat/workstream session lifecycle and `SidebarSectionChange` notifications. |
-| `pack.py` | Secret-redacting evidence bundle sealer computing deterministic `bundle_sha256` manifests for Brake 1 & Clean-Room Brake 2 verification. |
-| `util.py` | Shared ULID generators, SHA-256 content/scope/attempt-hash helpers, and deterministic path canonicalizers. |
-| `runner.py` | `daemon-v2` Workstream / Conveyor session driver emitting `Pointer Envelope` dispatches, configuring `sandboxProfile: "hackbot-airgap"`, `scriptMode`, `allowSubagentsInScripts`, `modelId`, `reasoningEffort`, and native `SidebarSectionChange` (`"Hackbot HQ"`). |
-| `watchdog.py` | Background supervisor monitoring `runs.last_progress_at` and `loop_strike_count`, triggering 2-Family Racing / Stall-Rotation, managing the `deep_swarm` semaphore (yielding on `heavy_compute`), scheduling automatic `POST_RUN_REVIEW` via `agy` (`Neon`) when `0` claims pass Brake 1, and emitting Discord notifications. |
-| `gate.py` | Brake 1 deterministic mechanical verifier (`repro_cmd`, zero-exemption `neg_control_cmd`, scope check, `dedup_fingerprint`, `bundle_sha256`), Brake 2 isolated opposite-family Clean-Room Blind Falsifier runner, and Brake 3 `Stage Draft` gatekeeper. |
-| `hb.py` | Unprivileged guest CLI inside `bwrap` (`hb slice`, `hb replay`, `hb sweep`, `hb browse`, `hb obs`, `hb claim`, `hb dead-end`) communicating solely via `HB_SOCKET` (`/run/hackbot/hb.sock`) + `HB_CAP_TOKEN`. |
+| `config.py` | Arch paths, rate limits (`0.8 RPS/host`, `2.5 RPS` global), the model for each role (scout lead, agents 2, 3, 4: all different models, checked at start; scout subagents' models are the lead's choice), Neon's route, the build runner's memory reserve (default 3 GB) and swap caps, `imaplib` settings. **v7:** the `deep_swarm` semaphore, quick-pass and Conveyor settings are removed. |
+| `models.py` | Typed dataclasses and enums for the tables in §2, the Pointer Envelope (§3.1), `hb candidate add` (§3.2), verdicts (§3.4), Neon's final look (§3.9) and `hb browse` messages. **v7:** slice, `POST_RUN_REVIEW` and `CLEAN_ROOM_FALSIFY` types removed. |
+| `store.py` | SQLite WAL store for §2, `facts_fts`, the `<= 50`-line target brief, the sidecars. |
+| `intake.py` | **v7 (small):** `IntakeAdapter`, scope normalizer and `campaign_mode` ranker, writing the v7 `targets` columns (`exec_mode`, budgets and `kill_at` gone; `ev_score` kept for ranking). |
+| `surface.py` | **v7:** every surface runs the same pipeline (§2.1); it picks the scout's tools and the coverage source by `surface_type` (files for `code`/`web3`; endpoints and pages for `web`, Stage 2, refused until then). |
+| `scope.py` | *Unchanged:* `approved_scope_hash`, required headers, CDN/metadata/SSO blocklists, `auto_signup_allowed`. **v7:** also serves `hb scope` (the program's scope, exclusions, policy text and reporting bar) to every agent. |
+| `gateway.py` | *Unchanged* socket, token check, rate limits, WAF freeze, replay logging and browser RPC. **v7:** token roles are `scout_lead`, `prover`, `checker`, `tiebreaker` (§2 `runs.role`); a scout subagent uses its lead's token and is told apart by the Daemon-set `HB_SESSION_ID`/`HB_SESSION_TITLE` (§4.4). Serves `hb candidate`, `hb verdict`, `hb ask`/`hb answer`, `hb scope` and `hb build` admission and release; `build_acquire` and `ask` are handled asynchronously so they don't block the event loop. |
+| `browse.py` | *Unchanged* (Stage 2). |
+| `coverage.py` | **v7, new (replaces `slicer.py`):** the scout lead's stop hook (§3.5): checks for working subagents, lists each repository's tracked text files, finds the lead's and subagents' transcripts, works out which line ranges `Read` actually returned, and builds the grouped unread list. |
+| `workcopy.py` | **v7, new:** refreshes each role's fixed work folder from the target, applies saved change sets, captures per-repository change sets with a dry-run apply, the test-only check, and removes work folders when the target is done (§3.6). |
+| `buildrunner.py` | **v7, new:** memory-aware admission for `hb build`, per-command memory record, memory and swap caps (§3.7). |
+| `pipeline.py` | **v7, new (replaces the scheduler parts of `orchestrator.py` and `runner.py`):** the queue and the routing table (§2.1): sends each candidate to agent 2, each verdict to agent 3, disagreements and double `unproved` to agent 4, reports to Neon; ends the run. |
+| `orchestrator.py` | **v7:** the host service's main loop driving `pipeline.py`, `watchdog.py`, `gate.py` and `hq.py` (v6.1 lanes and Brake scheduling removed). On restart it gives each live long-lived session a fresh capability token (updating `runs.cap_token_hash`) before sending it anything. |
+| `sweep.py` | *Unchanged* (Stage 2): `hb sweep`, `sweep_id_swap`, `hb replay --set`. |
+| `ipc.py` | *Unchanged:* `daemon-v2` WebSocket JSON-RPC client. **v7:** also sends a message into a running or idle session (`QueueCommand`/`QueueMessage`: how candidates, verdicts and `hb ask` questions reach agents) and sets the scout lead's per-session stop hook and each session's `hbSandbox` (§4). |
+| `runner.py` | **v7:** starts the scout lead's workstream and the long-lived agent 2, 3 and 4 sessions for a target with their prompts, skills, models, tool tiers, `hbSandbox` roots and shared folder. |
+| `watchdog.py` | **v7:** watches `runs.last_progress_at` only while an agent has a turn or a candidate in hand (an agent waiting for the queue is idle, not stuck); nudges once, then replaces a silent agent with a model no other role on that candidate uses; counts build CPU and waiting for `hb build` admission as progress. `POST_RUN_REVIEW`, the swarm semaphore and loop strikes are removed. |
+| `gate.py` | **v7:** Brake 1 removed. Keeps Neon's final look (`record_final_look`, §3.9) and filing (`file_approved`, ADR-0009), now on `reports`. |
+| `hq.py` | Hackbot HQ state: targets, scout progress and coverage gaps, the queue and every verdict, reports with Neon's verdict and the auto-submit timer, `UNPROVED` items, the auto-submit switch. |
+| `pack.py` | **v7:** removed (no sealed bundles; change sets and outputs are stored per candidate by `workcopy.py` and the gateway). |
+| `util.py`, `cache.py`, `submodules.py`, `hostexec.py` | *Unchanged.* **v7:** `cache.py` also sets `CARGO_TARGET_DIR=/opt/hb-cache/targets/<role>` for agents 2, 3 and 4. |
+| `hb.py` | Guest CLI inside `bwrap`: **v7** commands `hb candidate add|list|show`, `hb verdict`, `hb ask`, `hb answer`, `hb scope`, `hb build`, `hb fact brief`, `hb static`; Stage 2 `hb browse`, `hb replay`, `hb sweep`, `hb obs`. Removed: `hb slice`, `hb claim`, `hb dead-end`, `hb attempt`. Sends `HB_SESSION_ID`/`HB_SESSION_TITLE` from its environment with every call (never from flags). Socket time-out per call: `build_acquire` at least 1800 s, `ask` 660 s, `static`/`recon` as v6.1, others 300 s. |
 
 ---
 
-## 2. Canonical 9+3 Data Store (Exact SQLite DDL & Sidecars)
+## 2. Data Store (SQLite DDL & Sidecars)
 
-### SQLite Schema (`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`)
+`programs`, `sessions`, `observations`, `actor_objects`, `facts` and `facts_fts` (with its triggers) are *unchanged* from v6.1. **v7** changes `targets` and `runs`, and replaces `hypotheses` and `claims` with `candidates`, `verdicts`, `reports` and `asks`.
 
 ```sql
--- 1. Authorized programs imported by IntakeAdapter
-CREATE TABLE IF NOT EXISTS programs (
-    program_id TEXT PRIMARY KEY,
-    platform TEXT NOT NULL CHECK (platform IN ('hackerone','bugcrowd','intigriti','web3','oss')),
-    handle TEXT NOT NULL,
-    signal_gated INTEGER NOT NULL DEFAULT 0 CHECK (signal_gated IN (0,1)),
-    auto_signup_allowed INTEGER NOT NULL DEFAULT 1 CHECK (auto_signup_allowed IN (0,1)),
-    max_rps REAL NOT NULL DEFAULT 0.8 CHECK (max_rps > 0 AND max_rps <= 10.0),
-    shared_code_family TEXT,
-    required_headers_json TEXT NOT NULL DEFAULT '{}',
-    scope_json TEXT NOT NULL,
-    approved_scope_hash TEXT NOT NULL,
-    approved_by TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
-    updated_at TEXT NOT NULL
-);
-
--- 2. Scoped targets & active campaign execution state
+-- 2. Targets (v7: exec_mode, budgets and kill_at removed; one scout per target)
 CREATE TABLE IF NOT EXISTS targets (
     target_id TEXT PRIMARY KEY,
     program_id TEXT NOT NULL REFERENCES programs(program_id),
     campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
     freshness_tier TEXT NOT NULL DEFAULT 'normal',
-    surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3')),
-    exec_mode TEXT NOT NULL CHECK (exec_mode IN ('fast_pass','fast_strike','conveyor','deep_hunt','deep_swarm')),
-    workstream_session_id TEXT,
-    status TEXT NOT NULL DEFAULT 'queued',
     ev_score REAL NOT NULL DEFAULT 0.0,
-    budget_reqs INTEGER NOT NULL DEFAULT 5000,
-    spent_reqs INTEGER NOT NULL DEFAULT 0,
-    kill_at TEXT,
+    surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3')),
+    source_path TEXT NOT NULL,              -- the target folder, read-only for every role
+    commit_shas_json TEXT NOT NULL DEFAULT '{}',  -- repo (relative path) -> HEAD when the run started
+    shared_folder TEXT NOT NULL,            -- ~/hackbot/work/<target_id>/shared, writable for every role
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','scouting','verifying','done','paused')),
+    scout_ended_at TEXT,
+    coverage_gaps_json TEXT,                -- what stayed unread at the second stop, with the scout's reasons
     updated_at TEXT NOT NULL
 );
 
--- 3. Individual tracked agent invocations + capability token hashes
+-- 3. One row per agent session (v7: role replaces token_scope/resource_class/assigned_hyp_ids)
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    task_kind TEXT NOT NULL,
-    resource_class TEXT NOT NULL CHECK (resource_class IN ('light_io','browser','heavy_compute','deep_swarm')),
-    harness TEXT NOT NULL CHECK (harness IN ('acp.daemon-droid','agy','opencode')),
+    role TEXT NOT NULL CHECK (role IN ('scout_lead','scout_sub','prover','checker','tiebreaker')),
+    harness TEXT NOT NULL,
     model_id TEXT NOT NULL,
-    model_family TEXT NOT NULL,
+    model_family TEXT NOT NULL,             -- recorded for the eval; no rule depends on it
     chat_id TEXT,
+    session_id TEXT,                        -- Droid session id (HB_SESSION_ID)
+    session_title TEXT,
+    parent_run_id TEXT REFERENCES runs(run_id),   -- scout subagents point to the lead
     script_mode TEXT NOT NULL CHECK (script_mode IN ('on','off')),
-    allow_subagents INTEGER NOT NULL DEFAULT 0 CHECK (allow_subagents IN (0,1)),
-    assigned_hyp_ids_json TEXT NOT NULL DEFAULT '[]',
-    cap_token_hash TEXT NOT NULL UNIQUE,
-    token_scope TEXT NOT NULL CHECK (token_scope IN ('hunter','falsifier')),
-    scoped_claim_id TEXT,
-    status TEXT NOT NULL DEFAULT 'queued',
+    cap_token_hash TEXT UNIQUE,             -- NULL for scout_sub: it uses its lead's token
+    current_cand_id INTEGER,                -- the candidate agent 2, 3 or 4 holds now
+    verdicts_seen_at TEXT,                  -- feedback cursor for hb candidate add
+    status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
-    loop_strike_count INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     ended_at TEXT
 );
 
--- 4. Multi-actor authentication sessions (user_a, user_b, admin)
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
+-- 8. What scouts report
+CREATE TABLE IF NOT EXISTS candidates (
+    cand_id INTEGER PRIMARY KEY,            -- short numbers: "candidate 7"
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    actor_profile TEXT NOT NULL CHECK (actor_profile IN ('user_a','user_b','admin')),
-    cookies_json TEXT NOT NULL DEFAULT '{}',
-    headers_json TEXT NOT NULL DEFAULT '{}',
-    jwt_raw TEXT,
-    expires_at TEXT,
-    updated_at TEXT NOT NULL,
-    UNIQUE (target_id, actor_profile)
-);
-
--- 5. Observed HTTP/GraphQL/UI transactions captured on host
-CREATE TABLE IF NOT EXISTS observations (
-    flow_id TEXT PRIMARY KEY,
-    ts TEXT NOT NULL,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    actor_profile TEXT NOT NULL,
-    host TEXT NOT NULL,
-    method TEXT NOT NULL,
-    path_shape TEXT NOT NULL,
-    status INTEGER NOT NULL,
-    content_type TEXT,
-    body_hash TEXT NOT NULL,
-    body_len INTEGER NOT NULL,
-    flow_file_ref TEXT NOT NULL,
-    entities_json TEXT NOT NULL DEFAULT '{}',
-    scope_status TEXT NOT NULL,
-    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
-);
-
--- 6. Actor-owned identifiers for horizontal/vertical authorization checks
-CREATE TABLE IF NOT EXISTS actor_objects (
-    obj_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    actor TEXT NOT NULL,
-    entity_type TEXT NOT NULL,
-    field_name TEXT NOT NULL,
-    value TEXT NOT NULL,
-    parent_org_id TEXT,
-    read_verify_flow_id TEXT REFERENCES observations(flow_id),
-    canary_token TEXT,
-    created_at TEXT NOT NULL
-);
-
--- 7. Append-only target knowledge + FTS5 brief engine
-CREATE TABLE IF NOT EXISTS facts (
-    fact_id TEXT PRIMARY KEY,
-    program_id TEXT NOT NULL REFERENCES programs(program_id),
-    target_id TEXT REFERENCES targets(target_id),
-    commit_sha TEXT,
-    fact_kind TEXT NOT NULL CHECK (fact_kind IN ('policy','waf','patched','sibling','architecture','auth')),
-    summary TEXT NOT NULL,
-    proof_flow_id TEXT REFERENCES observations(flow_id),
-    superseded_by TEXT REFERENCES facts(fact_id),
-    created_at TEXT NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
-    fact_id UNINDEXED,
-    program_id UNINDEXED,
-    target_id UNINDEXED,
-    fact_kind,
-    summary,
-    content='facts',
-    content_rowid='rowid'
-);
-
-CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
-    INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
-    VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
-END;
-
-CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
-    INSERT INTO facts_fts(facts_fts, rowid, fact_id, program_id, target_id, fact_kind, summary)
-    VALUES ('delete', old.rowid, old.fact_id, old.program_id, old.target_id, old.fact_kind, old.summary);
-END;
-
-CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
-    INSERT INTO facts_fts(facts_fts, rowid, fact_id, program_id, target_id, fact_kind, summary)
-    VALUES ('delete', old.rowid, old.fact_id, old.program_id, old.target_id, old.fact_kind, old.summary);
-    INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
-    VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
-END;
-
--- 8. Queued/active investigative hypotheses
-CREATE TABLE IF NOT EXISTS hypotheses (
-    hyp_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    source TEXT NOT NULL CHECK (source IN ('slice','sweep','sweep_id_swap','twin_diff','recon','watcher','post_run_review','pattern')),
-    domain_skill TEXT NOT NULL,
-    endpoint_or_commit TEXT NOT NULL,
-    boundary TEXT NOT NULL,
+    reporter_run_id TEXT NOT NULL REFERENCES runs(run_id),  -- stamped by the gateway
+    reporter_session_id TEXT NOT NULL,
+    reporter_title TEXT NOT NULL,           -- the subagent's name, for hb ask
     title TEXT NOT NULL,
-    slice_spec_json TEXT NOT NULL,
-    precommitted_bar TEXT NOT NULL,
-    attempt_hashes_json TEXT NOT NULL DEFAULT '[]',
-    fast_pass_done INTEGER NOT NULL DEFAULT 0 CHECK (fast_pass_done IN (0,1)),
-    assigned_run_id TEXT REFERENCES runs(run_id),
-    status TEXT NOT NULL CHECK (status IN ('queued','running','claimed','dead_end','blocked')),
-    blocker_reason TEXT,
-    proof_flow_id TEXT REFERENCES observations(flow_id),
-    code_ref TEXT,
+    locations_json TEXT NOT NULL,           -- ["repo/path.rs:120-140", ...]
+    shipped_version TEXT NOT NULL,          -- commit, tag or pinned version the code is from
+    repo_commits_json TEXT NOT NULL DEFAULT '{}',  -- host-stamped from targets.commit_shas_json
+    attacker_story TEXT NOT NULL,
+    already_checked TEXT NOT NULL DEFAULT '',
+    new_evidence TEXT NOT NULL DEFAULT '',
+    chain_of_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+        'queued','proving','checking','tiebreak',
+        'closed','reported','unproved')),
+    final_by TEXT CHECK (final_by IN ('checker','tiebreaker')),
+    created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
--- 9. Candidate findings verified by the 3-Brake pipeline
-CREATE TABLE IF NOT EXISTS claims (
-    claim_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    hyp_id TEXT NOT NULL REFERENCES hypotheses(hyp_id),
-    builder_run_id TEXT NOT NULL REFERENCES runs(run_id),
-    builder_family TEXT NOT NULL,
-    authored_by TEXT NOT NULL CHECK (authored_by IN ('workhorse','neon','opus')),
-    severity_est TEXT NOT NULL CHECK (severity_est IN ('low','medium','high','critical')),
-    cvss_vector TEXT NOT NULL,
-    cwe TEXT NOT NULL,
-    root_cause_hash TEXT NOT NULL,
-    dedup_fingerprint TEXT NOT NULL UNIQUE,
-    precommitted_bar TEXT NOT NULL,
-    repro_cmd TEXT NOT NULL,
-    neg_control_cmd TEXT NOT NULL,
-    bundle_dir TEXT NOT NULL,
-    bundle_sha256 TEXT NOT NULL,
-    mech_gate_status TEXT NOT NULL DEFAULT 'pending',
-    mech_gate_json TEXT NOT NULL DEFAULT '{}',
-    falsifier_model TEXT,
-    falsifier_verdict TEXT NOT NULL DEFAULT 'pending'
-        CHECK (falsifier_verdict IN ('pending','needs_clarification','stage','reject')),
-    clarification_q TEXT,
-    clarification_a TEXT,
-    ratchet_note TEXT,
-    finding_chat_id TEXT,
-    auto_submit_after TEXT,
-    neon_submit_gate_verdict TEXT
-        CHECK (neon_submit_gate_verdict IS NULL OR neon_submit_gate_verdict IN ('submit_approved','hold','reject')),
-    submission_url TEXT,
-    human_status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (human_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
-    human_reason TEXT,
+-- 9. Every verdict of agents 2, 3 and 4
+CREATE TABLE IF NOT EXISTS verdicts (
+    verdict_id TEXT PRIMARY KEY,
+    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    role TEXT NOT NULL CHECK (role IN ('prover','checker','tiebreaker')),
+    verdict TEXT NOT NULL CHECK (verdict IN ('drop','proved','unproved')),
+    reason TEXT NOT NULL,
+    drop_rule TEXT CHECK (drop_rule IS NULL OR drop_rule IN
+        ('bar','drop-list','scope','policy','fixed','intended','guard-holds','duplicate')),
+    duplicate_of INTEGER REFERENCES candidates(cand_id),
+    exploit_cmd TEXT,
+    exploit_cwd TEXT,                       -- relative to the work folder
+    control_cmd TEXT,
+    control_cwd TEXT,
+    exploit_output_path TEXT,
+    control_output_path TEXT,
+    change_set_dir TEXT,                    -- one patch per repository
+    proof_author TEXT CHECK (proof_author IN ('prover','checker','tiebreaker')),
+    severity TEXT CHECK (severity IN ('low','medium','high','critical')),
+    cvss_vector TEXT,
+    cwe TEXT,
     created_at TEXT NOT NULL
+);
+
+-- 10. Reports written by agent 3 or 4, with Neon's final look and filing (ADR-0009)
+CREATE TABLE IF NOT EXISTS reports (
+    report_id TEXT PRIMARY KEY,
+    cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
+    written_by TEXT NOT NULL CHECK (written_by IN ('checker','tiebreaker')),
+    self_proved INTEGER NOT NULL DEFAULT 0 CHECK (self_proved IN (0,1)),  -- agent 3 proved what agent 2 couldn't
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    neon_verdict TEXT CHECK (neon_verdict IN ('SUBMIT_APPROVED','HOLD','REJECT')),
+    neon_note TEXT,
+    polished_title TEXT,
+    polished_markdown TEXT,
+    auto_submit_after TEXT,                 -- created_at + 10 min
+    operator_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (operator_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
+    submission_url TEXT,
+    submit_note TEXT,                       -- why a filing stopped
+    operator_note TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- 11. Questions to the scout (hb ask)
+CREATE TABLE IF NOT EXISTS asks (
+    ask_id TEXT PRIMARY KEY,
+    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
+    from_run_id TEXT NOT NULL REFERENCES runs(run_id),
+    question TEXT NOT NULL,
+    answer TEXT,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','scout_ended','timed_out')),
+    created_at TEXT NOT NULL,
+    answered_at TEXT
 );
 ```
 
-### 2.1 Exact Scheduler & Brake-3 IF/THEN State Machine Rules
+`facts` keeps `fact_kind IN ('policy','waf','patched','sibling','architecture','auth')`; a closed candidate's reason is not copied into `facts` (it stays on the candidate, where reruns read it).
 
-1. **`Stage 0` -> `fast_pass` -> `conveyor` & `deep_swarm` (Deep Coverage on Every Slice):**
-   - Every accepted target runs deterministic `Stage 0` (`intake`, `scope`, `hb slice v2`, `hb sweep`), queuing initial `hypotheses`.
-   - **`fast_pass` Never Closes a Slice (`fast_pass_done = 1`):** Launches at `T+0` (~5–10 min TTL; fast model chosen after Eval #2) to grab quick wins, **never marking a `hyp_id` as `dead_end`**. Whether `fast_pass` catches a bug or misses, it records tested `attempt_hashes_json`, sets `fast_pass_done = 1`, and returns `status = 'queued'` so **`conveyor` STILL deeply inspects that same slice afterward** (a single `hyp_id` can yield multiple distinct `claims` with unique `dedup_fingerprint`s, skipping only exact claimed fingerprints and already-tested probe hashes).
-   - **Fresh `0–48h` High-EV Paid Drops (`> 3` slices) Run All 3 Lanes Alongside Each Other:** `deep_swarm` takes the `1–2` hardest cross-crate slices (`assigned_hyp_ids_json` lock, bounded by `deep_swarm` semaphore default `1`, tuned live on Arch) **alongside** `fast_pass` (quick slices) and `conveyor` (remaining disjoint slices, then re-inspecting `fast_pass_done = 1` slices as they return to `queued`). `deep_swarm` **never replaces `conveyor`**. Standard targets (`or <= 3` slices) run `fast_pass` -> thorough `conveyor` across **all** slices -> `deep_swarm` only on escalation.
-   - **IF `fast_pass` finds a candidate:** The candidate enters Brakes 1–3 asynchronously without stopping hunting, writes `dedup_fingerprint` + `facts`, runs **`1` bounded `<= 3`-min Twin sibling check** (`var/twins/`), and leaves the slice `'queued'` (`fast_pass_done = 1`) for `conveyor` to check for deeper bugs. If Brake 1/2 rejects the `fast_pass` claim, its failure/ratchet note writes to `facts` so `conveyor` fixes a true root cause or skips that exact dead end.
-2. **`deep_swarm` (Never Starts From Scratch):**
-   - Always receives Target Brief, prior `claims`, `dead_end` + `attempt_hashes_json`, and `observations`/`hb slice`/`var/twins/` traces.
-   - Triggers strictly via: (1) `T+0` immediate parallel on `1–2` hardest slices of top `0–48h` paid drops alongside `fast_pass` & `conveyor`, (2) `POST_RUN_REVIEW` when a fresh/high-EV Conveyor run ends with **`0` claims passing Brake 1** (`PROMOTE_WORKSTREAM` -> `deep_swarm`; `DISPATCH_SLICE` -> **1 sharper slice** queued for 1 Conveyor pass; `ARCHIVE` -> park target), or (3) optional paid Low/Med chain escalation.
-3. **Brake 3 (`10-Min Human-First -> Neon FINAL_SUBMIT_GATE -> Auto-Submit`)** (ADR-0009 is newer: Neon looks at once, a HOLD or REJECT stays with the Operator, an agent files through a browser MCP)**:**
-   - Passed claim pings `Hackbot HQ` & Discord and sets `auto_submit_after = created_at + 10 min`.
-   - Reply `< 10 min` -> apply Operator choice (`approved` / `held` / `dismissed`).
-   - No reply at `10 min` -> run `Neon` `FINAL_SUBMIT_GATE` (`SUBMIT_APPROVED | HOLD | REJECT`). `SUBMIT_APPROVED` fills & submits the live form inside **`bounty-chrome`** (`human_status = 'auto_submitted_neon'`, persists `submission_url`, pings Discord/phone). CAPTCHA / 2FA / expired login -> immediate stop (`human_status = 'captcha_paused'`) + phone/Discord alert with draft open.
+### 2.1 Pipeline rules (`pipeline.py`)
 
-### 3 Flat Sidecars
+1. **Start.** Adding a target records each repository's `HEAD` in `targets.commit_shas_json`, fills submodules (ADR-0011), creates the shared folder and the role work folders, and starts the scout lead plus agents 2 and 3 for the target. Agent 4 starts the first time a candidate needs it.
+2. **Queue.** Candidates are handled in the order they were added. Before handing a candidate to agent 2, 3 or 4, Hackbot refreshes that role's work folder (§3.6) and sets `runs.current_cand_id`. Agent 2 gets the next one as soon as it has recorded its verdict on the previous one; agent 3 gets each agent 2 verdict as soon as it is recorded; agent 4 gets each candidate routed to it. Each agent works on one candidate at a time; the three work on different candidates at once. If an agent's turn ends without `hb verdict` on its current candidate, Hackbot nudges it once with the exact `hb verdict` syntax before the watchdog may replace it.
+3. **Routing after agent 3** (matching master architecture §1.2):
+   - Both `drop` → `closed`. Both `proved` → `reported` (agent 3's report).
+   - Agent 2 `unproved`, agent 3 `proved` → `reported`, `reports.self_proved = 1`.
+   - Anything else, including both `unproved` → `tiebreak`.
+4. **Agent 4** is final: `proved` → `reported` (agent 4's report), `unproved` → `unproved` (to HQ with what each agent tried), `drop` → `closed`.
+5. **A report is required** when `proved` by agent 3 or 4 makes the candidate final: `hb verdict` refuses it without `--report`. `hb verdict <N> proved` from any role refuses: missing or identical `--exploit`/`--control` commands; commands with no passing `hb build` run for this candidate and role; a work folder changed since those runs; a change set that fails the dry-run apply or touches product code (§3.6, the refusal names the file and line).
+6. **Neon and filing.** A new report goes at once to Neon's final look (§3.9) and gets `auto_submit_after = created_at + 10 min`. `HOLD` or `REJECT` leaves it `pending` with Neon's note ("two models split"). With HQ's auto-submit on and hunting not paused, a `SUBMIT_APPROVED` report with no Operator answer by `auto_submit_after`, on a HackerOne, Bugcrowd or Intigriti program, is filed (`file_approved`); until the filing agent exists (Stage 2) it stays `pending` and HQ says nothing was sent. `UNPROVED` candidates never go to Neon or get filed.
+7. **Scout end.** The scout lead's session ends after the coverage hook lets it (§3.5). `hb ask` then answers at once that the scout has finished.
+8. **Run end.** The target is `done` when the scout has ended and every candidate is `closed`, `reported` or `unproved`; agents 2, 3 and 4 are then ended and the work folders deleted.
+9. **Reruns.** A rerun records the new `targets.commit_shas_json` and passes the earlier candidates, verdicts, reasons and their per-repository commits in the scout prompt. `hb candidate add` compares with earlier candidates on the same target whose locations overlap in file and line range: if one is `reported` and every repository holding those locations is on the same commit, it refuses; if one was `closed` and none of those files changed between its `repo_commits_json` and the current commit (`git diff <old>..<new> -- <file>`), it requires `--new-evidence "<what's new>"`; if any of those files changed, it accepts.
 
-1. `var/logs/events.jsonl`: Append-only structured Gateway logs (rate-limit throttles, 15-min WAF freezes, scope denials, token rejections, watchdog nudges, model fallbacks).
-2. `var/twins/<program>/{routes,graphql_ops,flags,sinks}.txt`: Line-oriented sibling pattern indexes shared across targets/releases under the same `shared_code_family`.
-3. `var/patterns/*.yaml`: Reusable defensive verification checks linking bug classes, precondition signatures, and standard negative controls.
+### Sidecars
+
+1. `var/logs/events.jsonl`: gateway decisions, watchdog nudges, hook refusals, build admissions and memory peaks.
+2. `var/twins/<program>/*.txt`, `var/patterns/*.yaml`: kept as reading aids for the scout (`hb fact brief` lists them); nothing depends on them.
+3. **v7:** `var/build-profiles.json`: peak memory per (target, normalized command).
+4. **v7:** `var/candidates/<cand_id>/`: per-role change sets (`<role>-patches/<repo>.patch`), build output, reports, Neon's answer.
 
 ---
 
-## 3. Exact JSON Contracts
+## 3. Contracts
 
-### 3.1 `Pointer Envelope` (Host -> Worker Session)
+### 3.1 Pointer Envelope (host → each agent's first message)
 
 ```json
 {
   "run_id": "run_01J...",
-  "target_id": "tgt_arc_s1",
+  "role": "prover",
+  "target_id": "tgt_arc",
   "surface_type": "code",
-  "workspace_dir": "/home/operator/hackbot/work/run_01J",
-  "script_mode": "on",
-  "allow_subagents": false,
-  "target_brief_lines": [
-    "PROGRAM: arc-oss (signal_gated=0, surface=code, mode=conveyor)",
-    "AUTH: capability check expected at handler entrypoints",
-    "TWIN: var/twins/arc-oss/sinks.txt lists 14 state mutators"
-  ],
-  "assigned_hyp_ids": ["hyp_01J..."],
-  "slice_spec": {
-    "slice_id": "slice_arc_04",
-    "entry_symbol": "transfer_balance",
-    "files": ["src/ledger/transfer.rs#L40-L118"],
-    "twins_ref": "var/twins/arc-oss/sinks.txt"
-  },
-  "hb_cli_examples": [
-    "hb slice show slice_arc_04",
-    "hb claim submit --hyp hyp_01J... --bundle ./bundle"
-  ]
+  "target_path": "/home/fate1ess/hackbot/targets/arc",
+  "work_path": "/home/fate1ess/hackbot/work/tgt_arc-prover/target",
+  "shared_folder": "/home/fate1ess/hackbot/work/tgt_arc/shared",
+  "script_mode": "off",
+  "target_brief_lines": ["PROGRAM: arc-oss (oss, Low+)", "REPOS: arc-node@6e76402, arc-remote-signer@a95f05b, ..."],
+  "earlier_run": {"commit_shas": {"arc-node": "6e76402"}, "candidates_path": "/home/fate1ess/hackbot/work/tgt_arc/shared/earlier-run.json"},
+  "hb_cli_examples": ["hb scope", "hb candidate list", "cd arc-node && hb build -- cargo test -p arc-signer exploit_", "hb verdict 7 drop --rule guard-holds --reason \"...\""]
 }
 ```
 
-### 3.2 `hb slice v2` Artifact Schema
+All paths are real host paths, bound at the same path inside bubblewrap, so file tools and commands agree. The scout gets `target_path` (read-only) and `shared_folder`; agents 2, 3 and 4 get `work_path` (refreshed for each candidate, same path every time), `target_path` (read-only, for comparison) and `shared_folder`.
 
-```json
-{
-  "slice_id": "slice_arc_04",
-  "tier": 2,
-  "surface_type": "code",
-  "entry_points": ["src/ledger/transfer.rs::transfer_balance"],
-  "auth_guards": ["require_signer", "check_account_owner"],
-  "state_mutations": ["debit_sender", "credit_receiver"],
-  "cross_crate_consumers": ["src/api/rpc_transfer.rs::handle_transfer"],
-  "twin_matches": ["src/ledger/batch_transfer.rs::batch_debit"],
-  "pattern_refs": ["var/patterns/state-invariant-gap.yaml"],
-  "selector_provenance_q": "Where do selector/account keys originate before write/wrap/init mutations?",
-  "guard_clearance_q": "Do any error, retry, or restart branches clear or skip the primary invariant guard?",
-  "comment_claims_to_falsify": ["// caller already validated distinct IDs"],
-  "upstream_pins": ["crates/core/Cargo.toml#pin-ledger-v2"],
-  "trace_the_consumer_check": "Confirmed handle_transfer forwards unvalidated receiver_id into debit_sender",
-  "tight_loop_cmd": "cargo test -p arc-ledger test_self_transfer -- --nocapture",
-  "bounded_ranges": [
-    {"path": "src/ledger/transfer.rs", "start_line": 40, "end_line": 118}
-  ]
-}
+### 3.2 `hb candidate add`
+
+```
+hb candidate add --title "<one line>" \
+  --at <repo/path:line[-line]> [--at ...] \
+  --version "<commit, tag or pinned version>" \
+  --story "<who the attacker is, what they control, what breaks>" \
+  [--checked "<what you already checked>"] [--chain-of 3,5] [--new-evidence "<...>"]
 ```
 
-### 3.3 `hb browse` Host Broker RPC (`AF_UNIX /run/hackbot/hb.sock`)
+Reply: the new candidate number, then one line per verdict on this agent's own earlier candidates since its last call (`candidate 3: dropped by agent 2 (config default: TLS is opt-in, docs/ops.md:40); agent 3 agrees`). `hb candidate list [--mine] [--status S]` shows all candidates with their verdicts and reasons; `hb candidate show N` shows one in full. The gateway stamps the reporter from the caller's token plus the Daemon-set `HB_SESSION_ID`/`HB_SESSION_TITLE`: a call on the lead's token from another session is a scout subagent, registered once as a `scout_sub` run under the lead. No flag can set the reporter. Each session keeps its own feedback cursor (`runs.verdicts_seen_at`).
 
-```json
-{
-  "token": "<HB_CAP_TOKEN>",
-  "op": "browse",
-  "target_id": "tgt_acme_web",
-  "actor": "user_a",
-  "action": "goto",
-  "args": {"url": "https://app.example.test/projects/123", "wait_until": "networkidle"},
-  "response": {
-    "ok": true,
-    "flow_ids": ["flow_01J9A", "flow_01J9B"],
-    "dom_excerpt_path": "/tmp/dom_flow_01J9B.txt",
-    "status": 200
-  }
-}
+### 3.3 `hb browse` host broker RPC
+
+*Unchanged from v6.1* (Stage 2).
+
+### 3.4 `hb verdict`
+
+```
+hb verdict <N> drop --rule <bar|drop-list|scope|policy|fixed|intended|guard-holds|duplicate> \
+  --reason "<evidence, file:line>" [--duplicate-of M]
+hb verdict <N> proved --exploit "<cmd>" --control "<cmd>" \
+  --severity <low|medium|high|critical> --cvss <vector> --cwe <CWE-NNN> \
+  --reason "<why this is real>" [--report <shared_folder>/report-<N>.md]
+hb verdict <N> unproved --reason "<why it is real; what was tried; what blocked>"
 ```
 
-*Note:* Host `browse.py` owns Chromium DevTools `Fetch.enable` and `Network.getResponseBody` exclusively; guest code inside `bwrap` never sees host CDP port `9222`.
+`<N>` must be the caller's current candidate. For `proved`, Hackbot runs nothing itself: it checks that `--exploit` and `--control` are different commands whose latest `hb build` runs for this candidate and role exited 0 and match the work folder's current state (each `hb build` records a hash of the change set), then saves the per-repository change set (§3.6), the commands, their relative working folders and their captured output. On a mismatch it lists the recent passing `hb build` commands for this candidate so the agent can copy the exact string. Agent 3's and agent 4's `proved` also record whose proof it is (`proof_author`): rerunning the earlier proof or writing their own. `--report` must be in `shared_folder` (`<shared_folder>/report-<N>.md`), never in the work folder and never in `/tmp`: each `Execute` gets its own empty `/tmp` that is gone when the command ends.
 
-### 3.4 `POST_RUN_REVIEW` Contract (`Neon` via `agy`)
+### 3.5 Coverage hook (scout lead's stop hook)
 
-```json
-{
-  "target_id": "tgt_arc_s1",
-  "trigger": "zero_claims_passed_brake1",
-  "completed_runs": ["run_01J..."],
-  "claims_summary": [{"claim_id": "clm_...", "mech_gate_status": "fail", "falsifier_verdict": "pending"}],
-  "dead_ends": [{"hyp_id": "hyp_...", "reason": "Guard enforced in middleware#L88"}],
-  "new_facts": [{"fact_kind": "architecture", "summary": "Batch routes bypass v1 middleware"}],
-  "proposed_hypotheses": [
-    {
-      "source": "post_run_review",
-      "domain_skill": "authz-boundary",
-      "endpoint_or_commit": "src/ledger/batch_transfer.rs",
-      "boundary": "Missing duplicate-account check on batch_debit",
-      "precommitted_bar": "Medium+ balance integrity mismatch with deterministic unit repro + negative control"
-    }
-  ],
-  "target_action": "PROMOTE_WORKSTREAM"
-}
-```
+- Set only on the scout lead's session, as a per-session Droid `Stop` hook (not subject to the global `hooksDisabled` setting or the folder-trust check, §4.1) running `hb coverage-hook` on the host, not in the sandbox. It answers `{"decision": "block", "reason": "<prompt §3 text>"}` or allows the stop.
+- **Subagents first.** Droid runs `Stop` at the end of every turn. If any subagent of the lead is still working (Daemon's session state), or the turn was the lead answering an `hb ask`, the hook allows the turn to end without counting a stop and without ending the scout. The coverage check runs only when the lead stops with no subagent working.
+- **Files that exist:** for every git repository under `targets.source_path` (any folder with `.git`, nested ones included), `git ls-files` at the recorded commit; submodule entries (mode `160000`) and binary files (git's own detection) are left out. A folder under the target that is in no repository is walked for its text files.
+- **What was read:** every successful `Read` call (`tool_use` paired with its `tool_result`) in the lead's transcript and in every child transcript in Droid's sessions folder whose `session_start.callingSessionId`, or whose settings file's `missionId`, is the lead's session. A `Read` without `offset`/`limit` whose result is an outline (lines carrying non-consecutive `N→` numbers) counts nothing. For a real read, the range is `[start, start + returned_lines - 1]`, with `start` from `offset` (default 1; a negative offset counts back from the file's end) and `returned_lines` the lines actually returned (or the explicit `N→` numbers when `line_numbers` was on). Paths are made relative to the target folder. Reads inside a script (`script_mode: "on"`) aren't in the transcript one by one, so they don't count; whether scouts run with script mode on is decided from real runs, and with it on the scout prompt says to audit with direct `Read` calls.
+- **List:** a folder with no line read is listed once as `dir/ (N files, M lines)`; other files are listed with their unread ranges. The list is cut at 400 lines with "and N more files under ...".
+- **First counted stop with unread lines:** block, record the list. **Second counted stop, or nothing unread:** allow, set `targets.scout_ended_at`, and record what is still unread with the lead's last message (its reasons) in `targets.coverage_gaps_json` for HQ.
 
-*Valid `target_action` values:* `"PROMOTE_WORKSTREAM"`, `"DISPATCH_SLICE"`, `"ARCHIVE"`.
+### 3.6 Work copies and change sets
 
-### 3.5 `CLEAN_ROOM_FALSIFY` Contract (Brake 2 — `Opus 4.8` / `Neon`)
+- **Work folders:** agents 2, 3 and 4 each own one fixed folder per target, `~/hackbot/work/<target_id>-<role>/target`, bound at the same path in bubblewrap. Before each candidate, while the agent is idle, Hackbot replaces it: `rm -rf <folder> && cp -a --reflink=auto <source_path> <folder>`. `.git` comes along, so `git` works in the copy. Each role's Rust build output lives in `CARGO_TARGET_DIR=/opt/hb-cache/targets/<role>`, outside the work folder, so it stays warm across candidates, is never part of a change set, and no two roles share one.
+- **Change set:** in each git repository of the work folder, `git add -A -N` then `git diff --binary <recorded commit>`, saved as `var/candidates/<cand_id>/<role>-patches/<repo>.patch` (one patch per repository, paths relative to it). New files are included; folders ignored by the repository's own `.gitignore` (`target/`, `node_modules/`, `.venv/`, ...) are not. Before accepting `proved`, Hackbot dry-runs `git apply --check` of each patch on a clean copy at the recorded commit. A target with no `.git` gets a baseline commit in a snapshot when it is added.
+- **Applying:** before sending a candidate to agent 3 (or 4), Hackbot applies the proving agent's patches to that role's freshly refreshed folder with `git -C <repo> apply`.
+- **Test-only check (host, on `hb verdict <N> proved`):** every changed or new file must be a test path (`tests/`, `test/`, `*_test.go`, `*.t.sol`, `test_*.py`, `*_test.py`, `*.test.ts`, `__tests__/`, `spec/`, ...); or, for a Rust source file, every added or changed line must sit inside a `#[cfg(test)]` item, judged on the whole file, not the diff hunk; or, for a manifest, only `[dev-dependencies]` or `[[test]]` blocks changed, with the matching `Cargo.lock` or `go.sum` update allowed when only test dependencies changed. Anything else is refused with the file and line. This is a backstop; agent 3 still reads the change set.
+- **Deleting:** work folders are removed when the target is `done`; change sets and outputs stay in `var/candidates/<cand_id>/`.
 
-```json
-{
-  "claim_id": "clm_01J...",
-  "token_scope": "falsifier",
-  "verdict": "NEEDS_CLARIFICATION",
-  "clarification_q": "Confirm whether repro_cmd runs cleanly against default fixture state without pre-seeded cache.",
-  "ratchet_note": null,
-  "severity_est": "high",
-  "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:N",
-  "verified_repro_diff": "exit_code=0 under repro_cmd; exit_code=1 under neg_control_cmd"
-}
-```
+### 3.7 Build runner (`hb build`)
 
-*Rules:* Lock structural opposite-family invariant **`falsifier_family != builder_family`** via a configurable routing map in `config.py` (with `claims.authored_by IN ('workhorse','neon','opus')` and a provisional opposite-family default in Phases 1–3; **`Opus 4.8`** via Droid relay per `docs/claude-plan-relay.md:33, 59-63` stub prompt + `--tools ""`, using the exact same direct bug-bounty / security-testing prompts as the Chinese models unless a live run hits a classifier). Exact per-severity and per-bug-type judge assignments wait until after **Phase 4 Solo-Conveyor Eval #2**. At most **`1`** `NEEDS_CLARIFICATION` cycle is permitted per `claim_id` (`clarification_q` filled once -> `clarification_a` provided by host/builder -> next pass MUST return `STAGE` or `REJECT`). Falsifier runs have `token_scope = "falsifier"` and `scoped_claim_id`, barring access to Hunter workspaces, SQLite logs, and other claims.
+- Agents 2, 3 and 4 run every build and test command as `hb build -- <command>`, with `cd` before it (`cd arc-node && hb build -- cargo test ...`); an unquoted `&&`, `;` or `|` after `hb build --` would run outside it, so prompts and skills forbid it and `hb build` warns when its arguments look split.
+- **Each `Execute` of agents 2, 3 and 4 runs in its own transient systemd scope** under `hackbot-builds.slice` (Daemon's `hbSandbox.cgroupSlice`, §4.3). The gateway finds the caller's scope from the socket's peer PID (`SO_PEERCRED` → `/proc/<pid>/cgroup`; verified through `bwrap --unshare-all` on this machine), sets the scope's `MemoryMax` and `MemorySwapMax` on admission, and reads `memory.peak` and `memory.events` before the scope ends.
+- **Flow:** `hb build` calls `build_acquire` (waits up to 1800 s or more), runs the command with the child's `oom_score_adj` raised to +500 so the kernel kills the compiler, not `hb build`, captures stdout and stderr (capped) and the working folder relative to the work folder, and calls `build_release` with the exit code, working folder and output. The gateway writes them to `var/candidates/<cand_id>/` (the candidate is the role's current one) and records the change-set hash; the sandbox can't write `var/` itself. If the socket closes before `build_release`, the gateway reads the cached cgroup and records the run as killed.
+- **Admission:** expected peak = the recorded peak for this (target, command with paths and test names removed), plus 25%. A command is admitted when the expected peaks of running commands plus this one fit in `MemAvailable` minus the reserve (default 3 GB). A command never measured is admitted only when nothing else is building, and gets `MemoryMax` = available minus reserve.
+- **Swap:** with other builds running, `MemorySwapMax` is small (default 1 GB) so a build past its cap stops in seconds instead of swapping for minutes; alone it may use more (default 4 GB).
+- **Over its cap:** the kernel stops the command inside its own scope; `hb build` says so, the profile is raised to the observed peak, and the retry is admitted alone.
+- **Safety net:** `hackbot-builds.slice` itself has `MemoryMax` = total RAM minus the reserve, so a command run without `hb build` can't take Daemon down.
+- **Waiting** for admission counts as progress for the watchdog.
 
-### 3.6 `FINAL_SUBMIT_GATE` Contract (`Neon` via `agy` at 10-Min Timeout)
+### 3.8 `hb ask` / `hb answer`
+
+- `hb ask <N> "<question>"` (agents 3 and 4): if the scout lead's session has ended, returns at once: "the scout has finished; check the candidate record and the code yourself". Otherwise Hackbot sends the lead a message ("Agent 3 asks about candidate 7, filed by `<reporter_title>`: ... Answer with `hb answer <ask id> "..."`"), queued if the lead is mid-turn, and waits up to 10 minutes (`hb.py` time-out 660 s; the gateway handles it asynchronously); on time-out it returns that no answer came. The lead may ask the subagent that filed it.
+- `hb answer <ask id> "<text>"` (scout lead only). Answering doesn't count as a coverage-hook stop (§3.5).
+
+### 3.9 Neon's final look (`FINAL_SUBMIT_GATE`, ADR-0009)
+
+*As v6.1 §3.6 as built*, on `reports` instead of `claims`: Neon (Daemon's `antigravity` route, every tool call refused) gets the report, the change set, both commands and outputs, and the program's scope and policy in its prompt, and answers:
 
 ```json
 {
-  "claim_id": "clm_01J...",
-  "program_handle": "acme-cloud",
+  "report_id": "rep_01J...",
+  "program_handle": "arc-oss",
   "verdict": "SUBMIT_APPROVED",
   "policy_exclusion_check": "pass",
   "dedup_check": "clear",
-  "polished_title": "Missing ownership verification on project transfer endpoint",
+  "polished_title": "...",
   "polished_markdown": "## Summary\n...",
   "target_browser_profile": "bounty-chrome",
   "hold_reason": null
 }
 ```
 
-*As built (2026-11-25):* Neon looks at **every** `stage` claim at once, through Daemon (`agy` is Daemon's `antigravity`; `config.daemon_route`), from its prompt alone and with every tool call refused; the host re-checks its answer and saves the report (`gate.py` `record_final_look`). `HOLD` and `REJECT` leave the claim `pending` with Neon's note ("two models split" in Hackbot HQ) instead of closing it. An approved claim is filed (`file_approved`) once `auto_submit_after` passes with no Operator answer, only while Hackbot HQ's auto-submit is on and hunting isn't paused, and only for a HackerOne, Bugcrowd or Intigriti program. The `bounty-chrome` driver isn't written yet (Stage 2): until it is, the claim stays the Operator's and says nothing was sent.
+The host re-checks the answer and saves it (`gate.py` `record_final_look`) into `reports.neon_verdict`, `neon_note`, `polished_title`, `polished_markdown`. Filing follows §2.1 point 6; a CAPTCHA, anti-bot check, 2FA or expired login sets `operator_status = 'captcha_paused'` at once and is never worked around.
 
-*Valid `verdict` values:* `"SUBMIT_APPROVED"`, `"HOLD"`, `"REJECT"`. Only `SUBMIT_APPROVED` submits in `bounty-chrome`; any CAPTCHA, anti-bot prompt, 2FA, or expired session sets `human_status = 'captcha_paused'` immediately without bypass attempts.
+### 3.10 Contracts removed in v7
 
----
+`hb slice v2` (old §3.2), `POST_RUN_REVIEW` (§3.4), `CLEAN_ROOM_FALSIFY` (§3.5). Their text is in `docs/spec-history/v6.1-r3-uncommitted/hackbot-implementation-spec.md`.
 
-## 4. Verified `daemon-v2` 1:1 Implementation Requirements
+### 3.11 Sandboxes and the program cache (ADR-0011, v7 changes marked)
 
-1. **`crates/harness/src/droid/workstream_launch.rs:94-113`:**
-   - Currently queries global `daemon.get_default_settings` (`Off` fallback) and forwards session metadata without per-run `DROID_SESSION_OPTION`, `modelId`, or `reasoningEffort`.
-   - **Required change:** Accept explicit per-run parameters on launch: `autonomyLevel`, `sandboxProfile`, `modelId`, `reasoningEffort`, `scriptMode`, `allowSubagentsInScripts`, `DROID_SESSION_OPTION`, and `restrictToolIds` / `mcpServers`.
-2. **Opt-In Per-Session `sandboxProfile: "hackbot-airgap"` (`droid/src/entrypoints/daemon/run.ts:628-638`):**
-   - `run.ts:628-638` initializes `SandboxService` once process-wide. Do NOT restrict global settings (which breaks normal `zgx` coding).
-   - Add per-session `"hackbot-airgap"` profile enforcement inside tool execution:
-     - In-process `Read`/`Grep`/`Glob`/`Edit` enforce per-session `denyRead` (`~/.daemon` including `ipc-token`, `~/.local/share/hackbot` including `bounty-chrome` & `hunt.sqlite*`, `~/hackbot/var`, `~/.factory`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, credential dotfiles, unrelated run dirs) and `denyWrite` outside assigned workspace.
-     - Force `mcpServers: {}`.
-3. **Default-Deny 3-Tier Tool Allowlist (`streamingJsonRpcExecRunner.ts:3605-3640` & `resolveToolSelection.ts:539-548`):**
-   - `streamingJsonRpcExecRunner.ts:3618` fails open when both `disabledToolIds` and `restrictToolIds` are empty, and `resolveToolSelection.ts:539-548` enforces `restrictToolIds` as a **pure intersection**.
-   - Populate positive allowlist `restrictToolIds` cleanly in 3 conditional tiers:
-     - *Base CLI (12 IDs, verified in `@factory/droid-core`):* `["read-cli", "edit-cli", "create-cli", "apply-patch-cli", "grep_tool_cli", "glob-search-cli", "ls-cli", "execute-cli", "script-cli", "wait-for-script-cli", "skill", "todo_write"]` (`readCli.ts:19`, `editCli.ts:23`, `createCli.ts:16`, `applyPatchCli.ts:17`, `grepSearchCli.ts:11`, `globSearchCli.ts:33`, `lsCli.ts:15`, `constants.ts:55, 75-92`, `skillCli.ts:15`, `todoWrite.ts:22`).
-     - *Subagent tier (`allow_subagents == 1`):* append `["task-cli", "task-output-cli", "task-stop-cli"]` (`taskCli.ts:116`, `taskOutputCli.ts:29`, `taskStopCli.ts:16`).
-     - *Workstream (`mission-v2`) tier:* append `["spawn-agent", "send-message", "list-agents", "interrupt-agent", "create-listener", "archive-agent", "rename-agent"]` (`spawnAgent.ts:15`, `sendMessage.ts:11`, `listAgents.ts:11`, `interruptAgent.ts:14`, `createListener.ts:14`, `archiveAgent.ts:11`, `renameAgent.ts:11`) on Workstream Leads, and `["send-message"]` on Workstream child workers.
-     - Excluded: `search_sessions_cli` (`sandboxPreCheck.ts:1110`), automation tools, `propose-workstream`, `ask-user`.
-4. **Hardened Bubblewrap (`Execute`) + Neutral Toolchain Caches + SRT Non-Blocking Timeout:**
-   - Wrap subprocess execution under `"hackbot-airgap"` with:
-     `bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp`
-     plus neutral cache mounts (`--ro-bind ~/.rustup /opt/hb-cache/rustup --ro-bind ~/.cargo /opt/hb-cache/cargo --ro-bind ~/go/pkg/mod /opt/hb-cache/gomod --ro-bind ~/.foundry /opt/hb-cache/foundry`), `--bind <run_cwd>`, and `--bind /run/hackbot/hb.sock /run/hackbot/hb.sock` (`--ro-bind` fails `connect()` with `EROFS` because `AF_UNIX` requires `W_OK` on the socket inode).
-   - Export strict env allowlist ONLY: `PATH`, `HOME=/tmp`, `HB_SOCKET=/run/hackbot/hb.sock`, `HB_CAP_TOKEN`, `RUSTUP_HOME=/opt/hb-cache/rustup`, `CARGO_HOME=/opt/hb-cache/cargo`, `CARGO_NET_OFFLINE=true`, `GOMODCACHE=/opt/hb-cache/gomod`, `GOCACHE=/tmp/go-cache`, `GOPROXY=off`, `FOUNDRY_DIR=/opt/hb-cache/foundry`, `FOUNDRY_OFFLINE=true` (preventing broken `/tmp/.cargo` / `/tmp/.foundry` lookups while hiding the host Linux username).
-   - Ensure `DroidSandboxManager.ts:70-97, 803-817, 1279-1286` and `SandboxPermissionPrompt.ts:673` never block headless daemon sessions on interactive `DOMAIN_PROMPT_TIMEOUT_MS` prompts.
-5. **Native `SidebarSectionChange` + Arch Startup Environment:**
-   - Emit native `SidebarSectionChange` placing all Hackbot target/finding threads under `"Hackbot HQ"`, preserving separation from coding sessions across both Desktop `zgx` and the Zeron Mobile App.
-   - Arch systemd / startup unit MUST export `DROID_EXECUTABLE` (`apps/zgx/src/daemon_identity.rs:35, 88-90` sets `ENGINE_PORT = 27690` and returns `None` outside Windows) and Arch system packages MUST include `lsof` (`crates/harness/src/droid/daemon_process.rs:46`) and `bubblewrap`.
+1. **Network by role.** **v7:** agents 2, 3 and 4 on `code`/`web3` targets run with normal internet (`--share-net`) and the program cache writable at `/opt/hb-cache`. The scout's commands run without network and with the cache read-only (it doesn't build; web search runs in Droid). On `web` targets (Stage 2) no role's commands get network; live traffic goes only through `hb` and the gateway.
+2. **Nothing of the Operator's home.** *Unchanged.*
+3. **Live hosts of a source program** resolve to `0.0.0.0`/`::` in every role's sandbox. *Unchanged.*
+4. **Submodules** filled once when the target is added. *Unchanged.*
+5. **v7: the target is read-only.** `targets.source_path` is in every session's `hbSandbox.readOnlyRoots` (`--ro-bind` in bubblewrap, and write-refused by the file tools). Scouts write only in `shared_folder`; agents 2, 3 and 4 only in their work folder and `shared_folder`. (Each `Execute` also has its own `/tmp`, emptied when the command ends.)
+6. **v7: scout subagents** inherit their lead's sandbox.
 
 ---
 
-## 5. Phase 3 Lean UI-Only `hackbot-hq` Zeron User Plugin Spec
+## 4. Verified `daemon-v2` Requirements
 
-- **Design Rule:** *Take inspiration from clean Mission Control dashboards — do NOT copy blindly.* Build ONLY panels mapped to live `hb` operational state (zero decorative clutter or duplicate plugins).
-- **Location & Manifest:** **`~/.daemon/plugins/hackbot-hq`** (`ZERON_DATA_DIR/plugins/hackbot-hq`, verified in `apps/zgx/src/daemon_identity.rs:76` and `crates/engine/src/plugins/mod.rs:497`), `~150–180` lines total across `zeron-plugin.json`, `init.luau` (entry file), and `zeron.luau` (`apps/zgx/docs/plugins.md:3, 14, 38-71`). Created and ed25519-signed via Zeron's `create_plugin` MCP tool with `"commands": ["hb"]` and ONLY `["pages.add", "navigate", "sessions.read", "commands"]`.
-- **`init.luau` (`zeron.page` Mission Control):**
-  - Renders live `targets` & `campaign_mode`, active `runs` (`fast_pass`, `conveyor`, `deep_swarm`, `script_mode`, loop/stall status), RPS & 15-min WAF cooldown banners, `claims` verdicts (`STAGE`, `10m timer`, `auto_submitted_neon`, `captcha_paused`), and `Approve` / `Hold` / `Stage Draft` actions.
-- **No Custom Account Rotation Code (`service.luau` Dropped):**
-  - Zeron already provides `apps/zgx/plugins-dev/account-rotate/service.luau:1-61` (`usage.threshold` at `10%` + `zeron.switch_account({ when_idle = true })`, `apps/zgx/docs/plugins.md:459-526`) for `"claude-code"`, while `agy` manages its own Google accounts (`watchdog.py` handles retry/backoff + Discord quota notices cleanly). Removing duplicate rotation code keeps `hackbot-hq` strictly focused on UI monitoring and control.
+*Unchanged from v6.1* (workstream launch parameters, per-session `"hackbot-airgap"`, the 3-tier `restrictToolIds`, hardened `bwrap`, `SidebarSectionChange`, `DROID_EXECUTABLE`, `lsof`, `bubblewrap`), with these **v7** additions, each checked against Daemon's code by Neon:
 
----
-
-## 6. Verification Plan, Seams & Explicit Out of Scope
-
-### Testing & Verification Seams
-
-1. **Pre-Arch Windows 10-Second Offline Checks (Non-Destructive):**
-   - `pytest` unit suite (9-table DDL, `facts_fts` triggers, `Pointer Envelope`, `scope.py` hash/blocklists, `dedup_fingerprint` collisions, `hb slice v2` AST tests, `gate.py` mock repro/neg-control parity).
-   - `daemon-v2` Rust (`cargo check`) and TypeScript (`tsc --noEmit`) checks for `"hackbot-airgap"`, `restrictToolIds`, and `workstream_launch.rs`.
-   - 1 offline `hb slice` dry-run against `Arc (S1, M2)`.
-2. **Arch Live Integration Suite:**
-   - Socket permissions (`0600` `/run/hackbot/hb.sock`), token scoping (`falsifier` denied other claims), hardened `bwrap` escape tests (confirming `/proc/$PPID`, `~/.ssh`, env secrets, raw DNS/TCP blocked), `<= 0.8 RPS/host` + `15-min` `429`/WAF freeze trigger, Hybrid Browser A `Fetch.enable` payload capture, `imaplib` OTP test, and `bounty-chrome` CDP `Stage Draft` verification.
-3. **Arch Memory & Swap Benchmark:**
-   - Benchmark live `16 GB` RAM and swap headroom under `deep_swarm = 1` (`<= 3` subagents) plus concurrent `heavy_compute` build yields; increase `deep_swarm` concurrency threshold only after empirical verification.
-4. **Phase 4 Solo-Conveyor Eval #2 Matrix (Role-Agnostic Until Proven):**
-   - Evaluate `glm-5.3`, `DeepSeek V4.1 Flash`, `Muse Spark 1.3`, `MiMo V2.6 Flash`, `Opus 4.8`, and `Neon` individually across the real `hackbot` Gateway, `hb slice v2`, skills, and `Conveyor` harness with **`scriptMode` `on` and `off`** (plus `allowSubagentsInScripts`) on `Arc (S1, M2)` and companion cases, then assign permanent production roles from measured precision/latency/token ratios.
-
-### Explicit Out of Scope
-
-- Windows production daemon hosting or loopback proxy fallback in runtime modules.
-- Containerized third-party hunt dashboards or MITM TLS-intercepting HTTP proxies.
-- Exposing raw Chromium DevTools ports inside sandboxed workers, opening personal Chrome via CDP, or creating second/throwaway Bugcrowd or HackerOne researcher accounts.
-- Exemption flags bypassing paired negative-control verification on any target surface (`code`, `web`, or `web3`).
-- Unverified or un-gated auto-submission bypassing Brake 1 (`gate.py`), Brake 2 (`falsifier_family != builder_family`), or Neon's 10-minute `FINAL_SUBMIT_GATE`, as well as bypassing CAPTCHAs, anti-bot challenges, or 2FA prompts (`captcha_paused` alerts human instead).
-- Speculative model-specific classifier fallback routing prior to observing a real failure in live runs, or duplicating Zeron's built-in `account-rotate` plugin inside `hackbot-hq`.
+1. **Per-session `Stop` hook:** `initialize_session` (`SessionSettingsSchema`) accepts hooks for one session, run on the host, merged in `HookService.getMatchingHookCommands()` and exempt from the global `hooksDisabled` setting and the folder-trust check for `hackbot-airgap` sessions; `decision: "block"` is already honored (`AgentLoop.ts`).
+2. **Send into a running or idle session:** `QueueCommand`/`QueueMessage` (already in `daemon-v2`); each turn carries the run's capability token (`with_run_cap_token`), re-minted by the orchestrator after a restart.
+3. **`hbSandbox` v7 fields** (set at `initialize_session`; nothing changes mid-session):
+   - `readOnlyRoots`: readable by `Read`, `Grep`, `Glob`, `LS`; refused for `Edit`, `Create`, `ApplyPatch` ("read-only target"); `--ro-bind p p` in bubblewrap.
+   - `writableRoots`: readable and writable in both; `--bind p p`.
+   - `airgapPathDenial` (`hackbotAirgapPolicy.ts`) takes the operation and these roots instead of allowing only `cwd`; the home deny list and blocked names still apply.
+   - `cgroupSlice`: each `Execute` is wrapped in `systemd-run --user --scope --slice=<slice> -q -- bwrap ...`.
+   - `cargoTargetDir`: sets `CARGO_TARGET_DIR`.
+   - When `readOnlyRoots` or `writableRoots` is set, `buildAirgapBwrapArgv` binds only those roots and drops its unconditional `--bind cwd cwd` (`hackbotAirgapPolicy.ts:369`); otherwise a read-only `cwd` (the scout's target folder) would be bound writable again, since a later `--bind` overrides an earlier `--ro-bind`.
+4. **Session identity in the sandbox:** `hackbotAirgap.ts` (`wrapAirgapShellCommand`, `airgapWorkerDescriptor`) sets `HB_SESSION_ID` and `HB_SESSION_TITLE` from the session, because `spawn-agent.ts` gives subagents the lead's `hbCapToken`.
+5. **`workstreamProfile: "hackbot-hq"` (`droid/src/services/mission-v2/profile.ts`) rewritten for v7:** a neutral identity that doesn't demand proofs; the network line follows `hbSandbox.allowNetwork`; no `./bundle/`, slices, `repro_cmd`/`neg_control_cmd` or `hb claim submit`; lead and subagent guidance for whole-target components, `hb candidate add`, no building or proving; the shared folder named.
+6. **Transcripts readable by the host:** the lead's and its children's `.jsonl` and `.settings.json` under `~/.factory/sessions/`, linked by `callingSessionId`/`missionId`, for `coverage.py`.
 
 ---
 
-## 7. Single-Sprint Code Build & 4-Stage Arch Verification Checklist
+## 5. Hackbot HQ plugin
 
-- **Windows Build Sprint (Phases 1–3 Code):** Multi-agent builders implement all Python host modules, `daemon-v2` `"hackbot-airgap"` / `workstream_launch.rs` diffs, and the lean UI-only `~/.daemon/plugins/hackbot-hq` Luau plugin (`zeron-plugin.json`, `init.luau`, `zeron.luau`) in one fast build sprint, validated via 10s offline Windows checks (`pytest`, Cargo/TypeScript checks, 1 `hb slice` dry-run on `Arc (S1, M2)`).
-- **Stage 1 (Phase 1 Arch Bring-Up):** Verify `hackbot.gateway` (`hb.sock`), `9+3` SQLite store, `IntakeAdapter`, `SurfaceRunner` (`code`/`web3`), `daemon-v2` airgap, `hb slice v2`, 3-Brake pipeline (`gate.py`, clean-room Falsifier, 10-min `FINAL_SUBMIT_GATE`), Watchdog + `POST_RUN_REVIEW`, native `SidebarSectionChange` `"Hackbot HQ"`, and Discord alerts live on Arch.
-- **Stage 2 (Phase 2 Arch Bring-Up):** Activate Hybrid Browser A `@opencode/browse` broker (`hb browse`), `hb sweep` (`sweep_id_swap`), `hb replay --set`, `imaplib` throwaway OTP reader + H1/Bugcrowd alias filter, `bounty-chrome` CDP autofill/submit, and live SaaS (`web`) runs starting with 3 fast-triaging `\$0` VDPs under `signal_bootstrap` -> `bounty_ev`.
-- **Stage 3 (Phase 3 Arch Bring-Up):** Activate `hackbot-hq` user plugin (`~/.daemon/plugins/hackbot-hq` alongside built-in `account-rotate`) and run live Arch RAM and swap `deep_swarm` benchmarks to tune concurrency upward.
-- **Stage 4 (Phase 4 Evaluation):** Run Solo-Conveyor Eval #2 (`scriptMode` ON & OFF across all candidate models) -> lock permanent hunter AND Brake-2 per-severity / per-bug-type judge roles -> fund Mullvad WireGuard (`\$5/mo`) from Bounty #1.
+*Unchanged from v6.1 and ADR-0010*, with **v7** panels: per target, the scout's state and, after it ends, the files left unread with its reasons; the candidate queue with every verdict and reason (agent 2, 3, 4); reports (with "agent 3 proved this itself" when `self_proved`), Neon's verdict ("two models split" on a hold or reject) and the auto-submit timer; `UNPROVED` items with what every agent tried. Actions on a report: Approve & copy, Hold, Not a bug, Submitted (with URL). The auto-submit switch stays.
+
+---
+
+## 6. Verification Plan & Out of Scope
+
+### Tests
+
+1. **Offline (`pytest`):** the new tables; the routing table (every row of master architecture §1.2, including both `unproved` → agent 4); `hb candidate add` printing verdicts since the caller's last call, per session, and stamping a subagent from `HB_SESSION_ID`; rerun matching on overlapping locations and per-repository commits; the coverage hook on a folder with several repositories, a submodule, an outline read, an offset read, a subagent's reads found by `callingSessionId`, and a stop while a subagent works (not counted); per-repository change sets with a new untracked test file and ignored build output, and the dry-run apply; the test-only check (a Go `_test.go`, a Foundry `.t.sol`, a Rust `#[cfg(test)]` item opened far above the hunk, `Cargo.lock` with a dev-dependency, and a refused product change); `hb verdict proved` refusing identical commands and a work folder changed after the passing runs; build admission and swap caps with fake memory numbers; `hb ask` after the scout ended; Neon's final look and the auto-submit timer on `reports` (the v6.1 tests, moved).
+2. **Arch live:** socket permissions; the target can't be written from any role (file tool and `Execute`); file tools and commands see the same work-folder paths; the scout has no network; agents 2–4 fetch dependencies but can't resolve the program's live hosts; a build past its cap is stopped in its own scope without touching Daemon or `hb build`; the per-session stop hook fires with global hooks disabled.
+3. **Arc smoke test:** seed the queue with run E's five candidates (`BB/spec-audit/docs/plain-skill-run.md`) and run agents 2 → 3 → 4 only. Checks change-set capture, refreshed work folders, the warm Rust build folder, the test-only rule on Rust, parallel builds, the routing and Neon's final look.
+4. **Arc full run:** same Arc snapshot as Eval #2 runs A–E, a fresh store, Low+ bar. Read the transcripts: what the scout read and missed, which known bugs were found (F1–F7, N3, L34, pol_round), whether chaining happened, whether any false positive reached HQ, time, tokens, memory.
+
+### Out of scope
+
+*Unchanged from v6.1*, except: "bypassing Brakes 1–3" now reads "a report reaching HQ without agent 3 or 4 rerunning its proof in a fresh copy, or filed without Neon's approval"; bypassing CAPTCHAs, anti-bot checks or 2FA stays out of scope.
+
+---
+
+## 7. Build Order
+
+1. Daemon: `profile.ts` for v7, `hbSandbox` `readOnlyRoots`/`writableRoots`/`cgroupSlice`/`cargoTargetDir`, `HB_SESSION_ID`/`HB_SESSION_TITLE`, the per-session stop hook.
+2. Store, `hb candidate`/`hb verdict`/`hb scope`, `pipeline.py` routing, with offline tests.
+3. `workcopy.py`, `buildrunner.py`, `hb build` with its time-outs, the shared folder.
+4. `coverage.py`; `hb ask`/`hb answer`.
+5. Neon's final look and filing moved to `reports`.
+6. The four new skills, `bb-final-submit-gate` trimmed to Neon's final look on `reports` (two passing tests; no `claim_id`, Brake 1 or Brake 2 checks), and the prompts; remove the slicer, quick pass, Conveyor, deep swarm, post-run review, Brakes 1 and 2 and `pack.py`, and their tests.
+7. Hackbot HQ panels.
+8. Arc smoke test, then the full run.

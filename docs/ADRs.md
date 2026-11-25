@@ -1,6 +1,6 @@
-# Hackbot Architecture Decision Records — v6 Final
+# Hackbot Architecture Decision Records — v6 Final, amended by v7 (ADR-0012)
 
-> **Status:** **Hackbot v6 Final** (Frozen Specification — Unanimous 3-Way Consensus: Operator + `neon-v6` + `carbon-v6`)  
+> **Status:** **Hackbot v7** (v6 Final, amended by ADR-0011 and ADR-0012; superseded v6 decisions are marked on their status lines).  
 > **Terminology Policy:** Unified direct bug-bounty and security-testing prompts shared identically across `Opus 4.8` and the Chinese models (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`), adjusted only if a live run actually hits a safety classifier.
 
 ---
@@ -24,7 +24,7 @@
 
 ## ADR-0002: Canonical 9 SQLite Tables + 3 Flat Sidecars, `Pointer Envelope`, and `<= 50`-Line `facts_fts` Target Brief
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); **amended by ADR-0012** (v7): `hypotheses` and `claims` are replaced by `candidates`, `verdicts`, `reports` and `asks` (11 tables plus the sidecars); the Pointer Envelope and the `<= 50`-line `facts_fts` target brief stay.
 - **Context:**
   - Overly sparse schemas omitted first-class `programs` metadata (`signal_gated`, `auto_signup_allowed`, `max_rps`, `approved_scope_hash`) and multi-actor entity tracking (`actor_objects`), while bloated schemas duplicated telemetry across overlapping tables.
   - Injecting verbose request/response histories into agent prompts wastes context budget and induces tool loops.
@@ -39,7 +39,7 @@
 
 ## ADR-0003: Per-Session `sandboxProfile: "hackbot-airgap"` Inside `daemon-v2`, Hardened `bwrap`, `workstream_launch.rs` Fixes, and Arch Startup Environment
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); amended by ADR-0011 (2026-11-25) and **ADR-0012** (v7): the scout runs offline with a read-only target; agents 2, 3 and 4 get the network, a work folder per role, the target's shared folder and a cgroup scope per command; file tools and commands see the same real paths (`readOnlyRoots`/`writableRoots`); the rest of the airgap stands.
 - **Context:**
   - Wrapping the outer `droid daemon` process fails for both architectural and isolation reasons: in-process file tools (`Read`, `Grep`, `Glob`, `Edit`) execute inside the long-lived daemon process, whereas `Execute` spawns subprocesses. Meanwhile, `droid/src/entrypoints/daemon/run.ts:628-638` initializes `SandboxService` once process-wide from global settings—applying global restrictions would break normal `zgx` software engineering sessions.
   - Furthermore, `streamingJsonRpcExecRunner.ts:3605-3640` fails open when both `disabledToolIds` and `restrictToolIds` are empty (`line 3618`), and a minimal denylist leaves `search_sessions_cli`, `automation-*-cli`, and `ask-user` exposed.
@@ -59,7 +59,7 @@
 
 ## ADR-0004: Hybrid Browser A Broker (`hb browse`), Raw-ISP Seatbelts, Dedicated Host Bounty Chrome, and `imaplib` OTP
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); amended by ADR-0011 (2026-11-25): `web` hunters stay offline and source hunters get a hosts file for a program's live hosts, so live traffic still only goes through the gateway.
 - **Context:**
   - Tunneling browser traffic purely through HTTP `CONNECT` inside a proxy (`gateway.py:1049-1078`) cannot inspect encrypted HTTPS request/response payloads without complex MITM cert injection.
   - Meanwhile, Chromium inside `bwrap` cannot reach direct network targets cleanly if network namespaces are unshared, and exposing raw Chromium DevTools (`9222`) into `bwrap` would allow arbitrary cookie dumps or network interception tampering (`Network.getAllCookies` / `Fetch.disable`).
@@ -79,7 +79,7 @@
 
 ## ADR-0005: Structured Context Slicing (`hb slice v2`), Parameter Sweep (`hb sweep`), and Program Twins
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); **slicing superseded by ADR-0012** (v7). `hb sweep`, `hb replay --set` and the twins stay for Stage 2 `web` targets.
 - **Context:**
   - Baseline Eval #1 demonstrated that structured invariant and boundary extraction (`glm-5.3` `2/2` on `Arc (S1, M2)`) solves complex authorization and accounting defects in minutes, whereas unfocused repository scans burn tokens and miss multi-file interactions.
 - **Decision:**
@@ -92,7 +92,7 @@
 
 ## ADR-0006: `Neon` Strategic Oversight (`agy`), Watchdog Loop Breaker, 2-Family Racing, and Benchmark-Driven `deep_swarm`
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); **superseded by ADR-0012** (v7) except the watchdog's nudge-then-replace, which stays.
 - **Context:**
   - Invoking heavy reasoning mid-loop from worker prompts hurts throughput and burns quota unnecessarily. Separate secondary reasoning providers with shared pools add complexity without measurable benefit over `Neon` via `agy`.
   - Launching `T+0` immediate deep investigations (`MiMo` / swarm workers) provides strong speed on fresh targets, while Arch memory safety (`16 GB` RAM) warrants empirical measurement under real load.
@@ -107,7 +107,7 @@
 
 ## ADR-0007: Hardened 3-Brake Pipeline (Zero Exemptions, Opposite-Family Blind Falsifier, Clean `Opus 4.8` & Unified Prompts)
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); **Brakes 1 and 2 superseded by ADR-0012** (v7); Brake 3 is amended by ADR-0009, still in force. Point 3 (the same direct prompts for every model) stays.
 - **Context:**
   - Permitting exemptions from negative-control verification invites false positives on refactored or misconfigured targets.
   - Conversely, blocking every ambiguity without structured clarification wastes valid borderline investigations, while adversarial phrasing inside prompts degrades clarity across security-audit models.
@@ -123,7 +123,7 @@
 
 ## ADR-0008: `Hackbot HQ` (`SidebarSectionChange` + Phase 3 Plugin + Claude Switcher) & Phase 4 Solo-Conveyor Eval #2
 
-- **Status:** Accepted (`v6 Final`)
+- **Status:** Accepted (`v6 Final`); **amended by ADR-0010 and ADR-0012** (v7): HQ shows the scout's coverage gaps, the candidate queue with every verdict, reports with Neon's verdict, and `UNPROVED` items; the Phase 4 Solo-Conveyor Eval #2 is replaced by ADR-0012's Arc smoke test and full run.
 - **Context:**
   - High-volume bounty automation easily clutters Zeron coding threads, whereas heavy modal queues block asynchronous work. Multiple Claude Pro subscriptions also benefit from idle rotation without interrupting active turns.
   - Per-model role specialization prior to testing models inside the real built `hackbot` toolset risks locking in biases measured on bare evaluation prompts (`BASELINES.md`) instead of real gateway/slice workflows.
@@ -138,7 +138,7 @@
 
 ## ADR-0009: Neon's Final Look, What Happens When It Disagrees, and Who Files (2026-11-25)
 
-- **Status:** Accepted (Operator). Changes ADR-0007's Brake 3 where they differ.
+- **Status:** Accepted (Operator). Changes ADR-0007's Brake 3 where they differ. **Still in force under ADR-0012** (v7): Neon's final look now runs on each report agent 3 or 4 writes ("as soon as Brake 2 stages it" below reads "as soon as the report is written"), and "finding" reads "report".
 - **Context:** ADR-0007 ran `FINAL_SUBMIT_GATE` only after ten silent minutes, and closed a finding Neon held or rejected (`held` / `dismissed`). Hackbot HQ's agreed design shows a disagreement to the Operator instead, and a finding that reproduced in the sandbox shouldn't disappear on one model's word.
 - **Decision:**
   1. **Every agreed finding gets Neon's look**, whatever its severity, as soon as Brake 2 stages it, not at ten minutes.
@@ -157,7 +157,9 @@
 
 ### Fixed after the audit (each pinned by `tests/test_spec_audit.py`, failing before and passing after)
 
-Brake 1: offline Foundry got no compilers (`~/.svm` now at `/tmp/.svm`, also in the hunters' sandbox, Daemon row 240); a real short-lived token that reaches the target and nothing else; the control in its own copy; shell operators. Brake 2: a reviewer could read any traffic and see who built a claim; a reviewer outside Droid ran outside the sandbox; its packet lacked scope, policy and pins; its own severity, CVSS and proof note were dropped. Scheduler: the resource pools and `kill_at` were unused, a promotion stayed a swarm forever, a stuck lead with working agents was killed, a hunter could share its reviewer's family, rotation could loop forever. Gateway: the memory slice, replay bodies, header spoofing, redirect bookkeeping, WAF false positives, global rate drained by host refusals, recon past exclusions, budget and global rate, DNS rebinding and CGNAT, blocking the event loop. Twins and patterns now reach each run's folder and the brief; `shared_code_family` keys them; GraphQL and flag twins; the slicer finds functions in every language it reads, by their own lines. Smaller: `fast-pass-done` for quick passes only, Approve & copy copies Neon's report, every text file in a bundle is redacted, a second clarification question, an answered question getting its review, quoted env values, reconnects, `LIKE` wildcards, the page's CAPTCHA, hold and pause states, a way to try again, and the revoked ADR-0007 filing path removed.
+Brake 1: offline Foundry got no compilers (`~/.svm` now at `/tmp/.svm`, also in the hunters' sandbox, Daemon row 240); a real short-lived token that reaches the target and nothing else; the control in its own copy. (This line also said "shell operators"; that was wrong. How Brake 1 runs commands is now in the specs themselves, per ADR-0011.) Brake 2: a reviewer could read any traffic and see who built a claim; a reviewer outside Droid ran outside the sandbox; its packet lacked scope, policy and pins; its own severity, CVSS and proof note were dropped. Scheduler: the resource pools and `kill_at` were unused, a promotion stayed a swarm forever, a stuck lead with working agents was killed, a hunter could share its reviewer's family, rotation could loop forever. Gateway: the memory slice, replay bodies, header spoofing, redirect bookkeeping, WAF false positives, global rate drained by host refusals, recon past exclusions, budget and global rate, DNS rebinding and CGNAT, blocking the event loop. Twins and patterns now reach each run's folder and the brief; `shared_code_family` keys them; GraphQL and flag twins; the slicer finds functions in every language it reads, by their own lines. Smaller: `fast-pass-done` for quick passes only, Approve & copy copies Neon's report, every text file in a bundle is redacted, a second clarification question, an answered question getting its review, quoted env values, reconnects, `LIKE` wildcards, the page's CAPTCHA, hold and pause states, a way to try again, and the revoked ADR-0007 filing path removed.
+
+Found preparing Eval #2 on Arc (pinned by `tests/test_slicer_reach.py`): Stage 0 counted only snake_case checks and state changes, so no Go file (and no camelCase code) became a slice, and Arc's signer got none; a target folder holding several repositories now gives each its turn, as one hunter per repository first found S1 and M2; the patterns' own `surfaces`, `id` and `title` are read, so web patterns no longer score source code. These are general fixes, not tuned to Arc: no weight was changed. The hunt skills never said how Brake 1 judges a claim (`repro_cmd` exits 0, `neg_control_cmd` non-zero, spec 3.2's `verified_repro_diff`); Muse's first claim failed for that alone. All five now say so, with the runner traps (`should_panic`, `pytest.raises`, `vm.expectRevert`, bare `hb fetch` exiting 0 on a 403); Neon and Carbon approved it in the second round (`BB/spec-audit/out-*/skills-4.md`). Agreed by Neon, Carbon and Claude (`BB/spec-audit/DEPS-CONSENSUS*.md`); the rest of that plan is ADR-0011.
 
 ### Kept differences, and why
 
@@ -182,6 +184,7 @@ Brake 1: offline Foundry got no compilers (`~/.svm` now at `/tmp/.svm`, also in 
 | Stall rotation | Nudged once at 5 quiet minutes, replaced at 15 by a family Brake 2 can still judge; a quiet reviewer pauses reviews, never swapped; a slice no family can take is handed on or left for the Operator | Never switch a reviewer quietly (governance rule) | Claude |
 | A stopped claim returns to its hunter | Its reason becomes a fact and the slice is hunted again, once; after two, it stays closed | Nobody to return it to once the run has ended | Claude |
 | Live web targets | The loop refuses them until Stage 2 | Browser A and its sessions aren't built | Claude |
+| `scriptMode` decided by Eval #2 | `HACKBOT_SCRIPT_MODE` (default off) until Eval #2 locks it | The eval runs each model with it on and off | Claude |
 | Not in any spec | `hb hq ask`, operator notes and forgetting them, a dismissal's reason kept as a fact, `~/.config/hackbot/env` read by the host's `hb`, `hb` as a zipapp for the sandbox, recon tools inside their own bwrap, size and output caps, a slice blocked after two runs without a claim or dead end, plain words for common CWEs | Each supports a spec'd behaviour or the page | Claude |
 
 ### Not built
@@ -197,3 +200,35 @@ Brake 1: offline Foundry got no compilers (`~/.svm` now at `/tmp/.svm`, also in 
 | Discord alerts | The code works; no webhook is set |
 | Memory cap | The gateway and loop are in `hackbot-heavy.slice`; agents and their builds run under Daemon, outside it |
 | DNS pinning | Only on the `curl_cffi` transport; the `httpx` fallback (used only when `curl_cffi` is missing) resolves twice |
+
+## ADR-0011: Source Hunters Get the Network; One Cache per Program; How Brake 1 Runs (2026-11-25)
+
+- **Status:** Accepted. Agreed by the Operator, Neon (xhigh), Carbon (high) and Claude (Opus 5.5) over six rounds (`BB/spec-audit/DEPS-*.md`; final `DEPS-CONSENSUS-v3.1.md`, both `CONSENSUS: SIGN`). **Amended by ADR-0012** (v7): the network and the writable program cache go to agents 2, 3 and 4, not the scout; Brake 1 is removed, so its part here no longer applies.
+- **Why:** In Eval #2's smoke hunt on Arc, hunters couldn't build the target (its crates were never in the offline cache) and wrote Python models of the Rust code instead; Brake 1 ran commands without a shell, from the hunter's own folder, with a fixed 120-second limit. Four rounds of setup machinery followed, all to keep hunters offline. The Operator's yardstick ended it: performance and autonomy first; a protection stays only if it guards against platform bans, credential theft or a false report, at the cost it really has. Cutting hunters' network on vendor source code guarded against none of those.
+- **Decision:** `hackbot-implementation-spec.md` §3.7 and §4.4; Brake 1's rules in `hackbot-master-architecture.md` and `GLOSSARY.md`. Hunters on `code`/`web3` targets get normal internet and a writable cache per program; `web` hunters, Brake 1 and Brake 2 stay offline; live targets only through the gateway; agents never see the Operator's home; a program's live hosts resolve nowhere in source hunters' sandboxes. Daemon carries this as the `hbSandbox` session setting (`factory-deviations.md` row 241). Dropped: target setup before hunting, a registry proxy, a setup token, a build gate.
+- **Changes:** ADR-0003 (the hunter airgap: source hunters now have the network) and ADR-0004's raw-ISP seatbelts (they now rest on the gateway, `web` hunters staying offline, and the hosts file).
+- **Deferred:** reusing a warm build across runs (an overlay or `sccache`), decided from Arc's measured build times.
+
+---
+
+## ADR-0012: One Scout, Then Prover, Checker and Tie-breaker (v7, 2026-11-25)
+
+- **Status:** Accepted (Operator's design, reviewed three times by Neon: `BB/spec-audit/out-neon/scout.md`, `workflow-final.md`, `v7-review.md`, approved with changes, all applied). Supersedes ADR-0005's slicing, ADR-0006 except the watchdog, and ADR-0007's Brakes 1 and 2; keeps ADR-0009. Spec: `hackbot-master-architecture.md` §1, §6, §7; `hackbot-implementation-spec.md` §2–§3; `hackbot-agent-prompts.md`.
+- **Why (Eval #2 on Arc, same snapshot, five runs):**
+  - Run B, the built pipeline (quick pass over 30 slices, then Conveyor over 17): 133 minutes, 54.7M tokens, one candidate, nothing worth reporting. Of the seven known bugs, only F1 was inside a slice; F4 and F7 were in a slice's file but outside its lines. Its dismissals were right; slicing hid the bugs from it.
+  - Runs A, D and E (one session each, whole target, 5–7 minutes, 3–9M tokens) each found more than B. E (plain Muse with the `bb-hunt-code` skill, no slices) gave the best list: F6, F1, F2, F3 and a new L34 stall. C (one session that built and tested) was the only run that proved a bug.
+  - So: whole-target reading finds; building and running proves; one agent doing both is slow and lets it judge its own work. Splitting the target into slices, quick passes and promotions between modes cost the most and found the least.
+- **Decision:**
+  1. **One scout per target:** a workstream lead and the subagents it chooses, splitting along the target's own components and talking both ways. It reads the whole target, reports every concrete security problem the moment it sees it (`hb candidate add`), and chains findings. It never builds, proves or applies a bounty bar. The target is read-only for every agent.
+  2. **Coverage hook on the scout lead only:** the first time it stops with tracked text files or lines unread by `Read`, it is refused once with the grouped list; it may leave unread only non-shipped or out-of-scope files, naming each with a reason. The second stop ends it. No budgets, coverage percentages or language-specific rules.
+  3. **Agent 2 (prover)** takes candidates in order and drops (with the rule and evidence), proves (an exploit test and a negative control, both passing, on the real code, tests only) or marks it unproved. Each of agents 2, 3 and 4 has one fixed work folder per target, refreshed from the target for each candidate, at the same real path for file tools and commands, with its own warm Rust build folder (`/opt/hb-cache/targets/<role>`).
+  4. **Agent 3 (checker)** checks every verdict, scope drops included: scope, policy, duplicates, known issues, the shipped version, the code; reruns proofs in its own refreshed folder with the change set applied. When agent 2 couldn't prove a candidate, agent 3 is told so, takes extra care, may prove it itself and approve it (Operator's decision; Neon proposed sending these to agent 4).
+  5. **Agent 4 (tie-breaker)** when agents 2 and 3 disagree, or both say real but unproved; it tries a different approach and its call is final. Still unproved after agent 4: HQ marked `UNPROVED`.
+  6. Agents 2, 3 and 4 are separate, long-lived per target, each on a different model (a different model is enough; no family rule); models per role are chosen later. Agent 3 or 4 writes the report and may ask the scout (`hb ask`).
+  7. **Builds run in parallel when memory allows:** each command in its own cgroup with its peak recorded; admitted when the expected peaks fit; a never-measured command runs alone.
+  8. **Reports land in Hackbot HQ and get Neon's final look at once (ADR-0009):** a hold or reject stays with the Operator; with auto-submit on, a report Neon approved is filed after 10 minutes with no Operator answer (the filing agent is Stage 2).
+  9. **`web` targets (Stage 2) use the same pipeline:** a web scout lead and subagents explore and report, agents 2, 3 and 4 prove and check through the gateway; the coverage list is endpoints and pages instead of files.
+- **Removed:** `hb slice` and the slicer, quick pass, Conveyor, deep swarm and promotion, `POST_RUN_REVIEW`, Brake 1, Brake 2's blind falsifier, sealed bundles (`pack.py`). Skills `bb-fast-pass`, `bb-post-run-review` dropped; `bb-hunt-code`, `bb-hunt-web3`, `bb-deep-swarm`, `bb-falsify` folded into `bb-scout`, `bb-domain-web3`, `bb-prove`, `bb-check`; `bb-final-submit-gate` trimmed to Neon's final look. Also not carried over (Operator): the web-search privacy rule and secret redaction of reports.
+- **Kept:** intake, campaign modes, the gateway and its seatbelts, ADR-0011's sandboxes and program cache, the browser plans (Stage 2), Hackbot HQ, the watchdog's nudge-then-replace (now only for agents holding a turn or candidate), Neon's final look and auto-submit (ADR-0009).
+- **Daemon changes this needs** (Neon, checked in the code): `profile.ts` rewritten for v7; `hbSandbox` `readOnlyRoots`, `writableRoots`, `cgroupSlice`, `cargoTargetDir`; `HB_SESSION_ID`/`HB_SESSION_TITLE` in the sandbox (subagents share the lead's token); a per-session stop hook outside the global hook settings (`hackbot-implementation-spec.md` §4).
+- **Decided from real runs, not now:** model per role, the memory reserve, anything the transcripts show going wrong. First an Arc smoke test seeded with run E's five candidates, then a full Arc run.
