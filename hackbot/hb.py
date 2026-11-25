@@ -337,6 +337,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.finding_detail(store, args.id)
         if what == "log":
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
+        if what == "retry":
+            return hq.retry(cfg)
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
@@ -522,7 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     hqp = sub.add_parser("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start"):
+    for name in ("show", "log", "pause", "resume", "start", "retry"):
         hq_sub.add_parser(name)
     for name in ("target", "finding", "hunt", "rest", "forget", "approve", "hold", "restart", "skip", "open", "ask"):
         hq_sub.add_parser(name).add_argument("id")
@@ -624,7 +626,8 @@ def build_parser() -> argparse.ArgumentParser:
     oj_a.add_argument("--actor", default="user_a")
     oj_a.add_argument("--org", default=None)
     oj_a.add_argument("--signup-email", default=None)
-    oj_a.add_argument("--handle", default=None)
+    oj_a.add_argument("--canary", default=None, help="A unique marker this actor planted in the object")
+    oj_a.add_argument("--flow", default=None, help="The flow_id where this actor read the object back")
 
     # attempt & fast-pass-done
     at = sub.add_parser("attempt", help="Record deduplication probe hash")
@@ -779,7 +782,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 actor=args.actor,
                 parent_org_id=args.org,
                 signup_email=args.signup_email,
-                researcher_handle=args.handle,
+                canary_token=args.canary,
+                read_verify_flow_id=args.flow,
             )
         return cl.call("obj", action="list", actor=args.actor)
     if cmd == "attempt":
@@ -836,7 +840,10 @@ def _load_operator_env() -> None:
     for line in path.read_text(encoding="utf-8").splitlines():
         key, eq, value = line.strip().partition("=")
         if eq and key.startswith("HACKBOT_"):
-            os.environ.setdefault(key, value.strip())
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]  # as systemd's EnvironmentFile reads it
+            os.environ.setdefault(key, value)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

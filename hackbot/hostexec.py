@@ -590,6 +590,7 @@ def build_katana_argv(
     headers: list[tuple[str, str]],
     *,
     blocked_paths: Iterable[str] = (),
+    excluded: Iterable[str] = (),
     crawl_seconds: int,
 ) -> list[str]:
     # Standard (non-headless) engine only. Redirects are not followed (-dr); Location
@@ -629,7 +630,18 @@ def build_katana_argv(
     ]
     for bp in blocked_paths:
         argv += ["-cos", glob_to_re2(bp)]
+    for ex in excluded:
+        argv += ["-cos", exclude_to_re2(ex)]
     return argv
+
+
+def exclude_to_re2(entry: str) -> str:
+    """A scope exclusion as katana's out-of-scope regex: a host glob (any scheme and path), or a URL glob."""
+    e = entry.strip()
+    if "://" in e:
+        return "^" + glob_to_re2(e).lstrip("^")
+    host = glob_to_re2(e.split("/", 1)[0].lower()).lstrip("^").rstrip("$")
+    return f"^[a-z]+://{host}(:[0-9]+)?(/|$)"
 
 
 def recon_sandbox_env() -> dict[str, str]:

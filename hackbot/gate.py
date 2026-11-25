@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -20,7 +21,7 @@ from hackbot.surface import SurfaceRunner, get_surface_runner
 from hackbot.util import generate_cap_token, new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 PLATFORMS = ("hackerone", "bugcrowd", "intigriti")
-FinalSubmitGateFn = Callable[[dict[str, Any], dict[str, Any]], FinalSubmitGateDecision]
+BRAKE1_KIND = "brake1_verify"
 
 
 @dataclass(slots=True)
@@ -47,14 +48,12 @@ class VerificationPipeline:
         config: HackbotConfig | None = None,
         submitter: BountyChromeSubmitter | None = None,
         surface_runner_factory: Callable[[str], SurfaceRunner] | None = None,
-        final_submit_gate_invoker: FinalSubmitGateFn | None = None,
         notifier: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.config = config or store.config
         self.submitter = submitter or BountyChromeSubmitter(self.config)
         self.surface_runner_factory = surface_runner_factory or (lambda s: get_surface_runner(s, self.config))
-        self.final_submit_gate_invoker = final_submit_gate_invoker
         self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
 
     # ------------------------------------------------------------------ Brake 1
@@ -97,8 +96,26 @@ class VerificationPipeline:
         runner = self.surface_runner_factory(str(tgt["surface_type"]))
         repro_argv = shlex.split(repro_cmd, posix=(runner is not None))
         neg_argv = shlex.split(neg_cmd, posix=(runner is not None))
-        repro_exec = runner.run_verification_cmd(repro_argv, workspace_cwd, cap_token="brake1_host", use_bwrap=use_bwrap)
-        neg_exec = runner.run_verification_cmd(neg_argv, workspace_cwd, cap_token="brake1_host", use_bwrap=use_bwrap)
+        # A token of its own, alive only while the two commands run: it reaches the target, and does nothing else.
+        raw_token, token_hash = generate_cap_token()
+        now = utc_now_iso()
+        self.store.insert_run(
+            Run(run_id=new_ulid("run_"), target_id=str(claim["target_id"]), task_kind=BRAKE1_KIND, resource_class="heavy_compute",
+                harness="acp.daemon-droid", model_id="none", model_family="none", script_mode="off", cap_token_hash=token_hash,
+                token_scope="hunter", scoped_claim_id=claim_id, status="running", last_progress_at=now, started_at=now)
+        )
+        verify_run = self.store.get_run_by_token_hash(token_hash)
+        # The control runs in its own copy, made before the repro can change anything: a file the repro leaves behind
+        # can't make the control fail for the wrong reason.
+        neg_cwd = workspace_cwd.parent / f"{workspace_cwd.name}_control"
+        shutil.rmtree(neg_cwd, ignore_errors=True)
+        shutil.copytree(workspace_cwd, neg_cwd, symlinks=True)
+        try:
+            repro_exec = runner.run_verification_cmd(repro_argv, workspace_cwd, cap_token=raw_token, use_bwrap=use_bwrap)
+            neg_exec = runner.run_verification_cmd(neg_argv, neg_cwd, cap_token=raw_token, use_bwrap=use_bwrap)
+        finally:
+            self.store.update_run_status(str(verify_run["run_id"]), "completed", ended_at=utc_now_iso())
+            shutil.rmtree(neg_cwd, ignore_errors=True)
 
         passed = repro_exec.exit_code == 0 and neg_exec.exit_code != 0
         reason = (
@@ -170,8 +187,33 @@ class VerificationPipeline:
             "bundle_sha256": claim["bundle_sha256"],
             "mech_gate": safe_json_loads(claim["mech_gate_json"], {}),
             "clarification_a": claim["clarification_a"],
+            **self._policy_context(claim),
         }
         return run, raw_token, blind_packet
+
+    def _policy_context(self, claim: Any) -> dict[str, Any]:
+        """What bb-falsify's first check needs: the program's scope and rules, and the slice's pinned versions."""
+        tgt = self.store.get_target(str(claim["target_id"]))
+        prog = self.store.get_program(str(tgt["program_id"])) if tgt else None
+        hyp = self.store.get_hypothesis(str(claim["hyp_id"]))
+        if not tgt or not prog:
+            return {}
+        policy = [
+            str(r["summary"])[:300]
+            for r in self.store.conn.execute(
+                "SELECT summary FROM facts WHERE program_id=? AND fact_kind IN ('policy','patched') AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 30",
+                (prog["program_id"],),
+            )
+        ]
+        return {
+            "program_handle": prog["handle"],
+            "platform": prog["platform"],
+            "scope": safe_json_loads(prog["scope_json"], {}),
+            "surface": tgt["surface_type"],
+            "policy_facts": policy,
+            "upstream_pins": safe_json_loads(hyp["slice_spec_json"], {}).get("upstream_pins", []) if hyp else [],
+            "endpoint_or_commit": hyp["endpoint_or_commit"] if hyp else "",
+        }
 
     def record_falsifier_verdict(
         self,
@@ -187,7 +229,8 @@ class VerificationPipeline:
         verdict = decision.verdict.upper()
         if verdict == "NEEDS_CLARIFICATION":
             if claim["clarification_q"]:
-                raise ValueError("at most 1 NEEDS_CLARIFICATION round-trip permitted per claim")
+                # Spec 3.5: the second pass must STAGE or REJECT. Another question is no verdict.
+                return "no_verdict"
             self.store.update_falsifier(
                 claim_id,
                 model=model_id,
@@ -197,6 +240,8 @@ class VerificationPipeline:
             return "needs_clarification"
 
         if verdict == "STAGE":
+            # The reviewer's own rating replaces the builder's (bb-falsify step 5), and its proof note is kept.
+            self.store.set_claim_rating(claim_id, decision.severity_est, decision.cvss_vector, decision.verified_repro_diff)
             auto_after = utc_now_iso(offset_seconds=self.config.auto_submit_timeout_minutes * 60)
             self.store.update_falsifier(
                 claim_id,
@@ -242,6 +287,11 @@ class VerificationPipeline:
         claim = self.store.get_claim(claim_id)
         if not claim:
             raise KeyError(f"claim {claim_id} not found")
+        # Reviews before the answer don't count against the one after it.
+        self.store.conn.execute(
+            "UPDATE runs SET status='answered' WHERE task_kind='brake2_falsify' AND scoped_claim_id=? AND status IN ('completed','ended')",
+            (claim_id,),
+        )
         self.store.update_falsifier(
             claim_id,
             model=str(claim["falsifier_model"] or ""),
@@ -267,6 +317,8 @@ class VerificationPipeline:
             raise ValueError(f"unsupported operator action {action!r} (approve, stage_draft, hold, dismiss)")
         if claim["human_status"] == "auto_submitted_neon":
             raise ValueError(f"claim {claim_id} was already auto-submitted; operator decisions no longer apply")
+        if act not in ("hold", "held", "dismiss", "dismissed") and (claim["mech_gate_status"] != "pass" or claim["falsifier_verdict"] != "stage"):
+            raise ValueError(f"claim {claim_id} hasn't passed both brakes (Brake 1 {claim['mech_gate_status']}, Brake 2 {claim['falsifier_verdict']})")
         if act in ("hold", "held"):
             self.store.update_human_and_submit_gate(claim_id, human_status="held", human_reason=reason or "Operator held")
             return {"claim_id": claim_id, "human_status": "held"}
@@ -295,55 +347,6 @@ class VerificationPipeline:
             submission_url=sub.get("submission_url"),
         )
         return {"claim_id": claim_id, "human_status": "approved", **sub}
-
-    def run_final_submit_gate(self, claim_id: str, *, claim_dir: Path | None = None) -> dict[str, Any]:
-        """At 10-minute silence: run Neon FINAL_SUBMIT_GATE -> SUBMIT_APPROVED auto-submits in bounty-chrome."""
-        claim = self.store.get_claim(claim_id)
-        if not claim:
-            raise KeyError(f"claim {claim_id} not found")
-        if claim["human_status"] != "pending":
-            return {"claim_id": claim_id, "skipped": f"human_status={claim['human_status']}"}
-        tgt = self.store.get_target(str(claim["target_id"]))
-        prog = self.store.get_program(str(tgt["program_id"])) if tgt else None
-        if not tgt or not prog:
-            raise KeyError("program/target missing")
-
-        if self.final_submit_gate_invoker is not None:
-            decision = self.final_submit_gate_invoker(dict(claim), dict(prog))
-        else:
-            # Fail closed: with no reviewer connected nothing has approved this claim, so it never auto-submits.
-            decision = FinalSubmitGateDecision(
-                claim_id=claim_id,
-                program_handle=str(prog["handle"]),
-                verdict="HOLD",
-                policy_exclusion_check="not_run",
-                dedup_check="not_run",
-                polished_title="",
-                polished_markdown_path="",
-                hold_reason="FINAL_SUBMIT_GATE has no reviewer configured",
-            )
-
-        verdict = decision.verdict.upper()
-        if verdict not in ("SUBMIT_APPROVED", "REJECT"):
-            self.store.update_human_and_submit_gate(
-                claim_id,
-                human_status="held",
-                neon_submit_gate_verdict="hold",
-                human_reason=decision.hold_reason or "Neon FINAL_SUBMIT_GATE held finding",
-            )
-            return {"claim_id": claim_id, "human_status": "held", "verdict": "HOLD"}
-        if verdict == "REJECT":
-            self.store.update_human_and_submit_gate(
-                claim_id,
-                human_status="dismissed",
-                neon_submit_gate_verdict="reject",
-                human_reason=decision.hold_reason or "Neon FINAL_SUBMIT_GATE rejected finding",
-            )
-            return {"claim_id": claim_id, "human_status": "dismissed", "verdict": "REJECT"}
-
-        report = Path(decision.polished_markdown_path)
-        body_md = report.read_text(encoding="utf-8") if decision.polished_markdown_path and report.is_file() else decision.polished_markdown
-        return self._file(claim, prog, decision.polished_title, body_md)
 
     # ---- Brake 3 as Hackbot HQ runs it: Neon looks at every agreed finding at once, its note waits beside
     # ---- the finding for the operator, and only silence past the timer lets an approved one be filed.

@@ -13,7 +13,10 @@ from hackbot.models import Fact, Hypothesis, PatternRule, SliceArtifact
 from hackbot.store import HuntStore
 from hackbot.util import new_ulid, safe_json_dumps, utc_now_iso
 
-_CODE_EXTS = {".rs", ".go", ".py", ".sol", ".ts", ".js", ".tsx"}
+_CODE_EXTS = {
+    ".rs", ".go", ".py", ".sol", ".vy", ".move", ".cairo", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".php", ".rb", ".cs", ".swift", ".graphql", ".gql",
+}
 _SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -30,9 +33,37 @@ _SKIP_DIRS = {
 _SHALLOW_CONFIG_RE = re.compile(
     r"(?i)(?:0\.0\.0\.0:\d+|127\.0\.0\.1:\d+|localhost:\d+|default_listen|bind_addr|log_level)"
 )
+# A function's name where it's defined: Rust, Go (receivers too), Python, Ruby, PHP, Solidity, JS/TS (exported,
+# async, arrow consts, class methods), Kotlin; C, C++, Java and C# by their `type name(args) {` shape.
 _FN_DEF_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+(?:async\s+)?fn|async\s+fn|fn|func|def|async\s+def|function)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"^[ \t]*(?:"
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)"
+    r"|func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)"
+    r"|(?:async\s+)?def\s+(?:self\.)?([A-Za-z_]\w*[?!]?)"
+    r"|(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|static\s+)*(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)"
+    r"|(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+    r"|(?:(?:public|private|protected|internal|override|suspend|open)\s+)*fun\s+([A-Za-z_]\w*)"
+    r"|(?:(?:public|private|protected|static|async|readonly|override)\s+)+([A-Za-z_$][\w$]*)\s*\([^;{]*\)\s*(?::\s*[^={;]+)?\{"
+    r"|(?:[A-Za-z_][\w:<>,\s*&]*?[\s*&])([A-Za-z_]\w*)\s*\([^;{)]*\)\s*(?:const\s*)?(?:throws\s+[\w.,\s]+)?\{"
+    r")",
+    re.MULTILINE,
 )
+_NOT_A_FUNCTION = {"if", "for", "while", "switch", "catch", "return", "else", "do", "sizeof", "new"}
+_GRAPHQL_RE = re.compile(r"(?:\b(?:type|extend\s+type)\s+(Query|Mutation|Subscription)\b|@(Query|Mutation|Subscription)\(|\b(query|mutation|subscription)\s+([A-Za-z_]\w*))")
+_FLAG_RE = re.compile(
+    r"""(?:feature[_-]?flag|is_?enabled|isFeatureEnabled|flag_enabled|unleash|launchdarkly|growthbook|toggle)\s*\(?\s*["']([A-Za-z0-9_.:-]{3,80})["']""",
+    re.IGNORECASE,
+)
+
+
+def fn_names(text: str) -> list[tuple[int, str]]:
+    """(line, name) of each function defined in *text*."""
+    out: list[tuple[int, str]] = []
+    for m in _FN_DEF_RE.finditer(text):
+        name = next((g for g in m.groups() if g), "")
+        if name and name not in _NOT_A_FUNCTION:
+            out.append((text.count("\n", 0, m.start()) + 1, name))
+    return out
 _GUARD_RE = re.compile(
     r"\b(require_[A-Za-z0-9_]*|check_[A-Za-z0-9_]*|verify_[A-Za-z0-9_]*|assert_[A-Za-z0-9_]*|only[A-Z][A-Za-z0-9_]*|authorize[A-Za-z0-9_]*|ensure_[A-Za-z0-9_]*|validate_[A-Za-z0-9_]*)\b"
 )
@@ -43,6 +74,36 @@ _COMMENT_CLAIM_RE = re.compile(
     r"(?://|#)\s*.*?\b(already\s+validated|assumed|safe|trusted|impossible|guaranteed|caller\s+ensures|verified\s+above|cannot\s+happen|invariant)\b.*",
     re.IGNORECASE,
 )
+
+
+def _entry_points(defs: list[tuple[int, str]], rel: str, text: str) -> list[str]:
+    """The functions that change state first, then the rest, at most 8."""
+    lines = text.splitlines()
+    bounds = [(start, (defs[i + 1][0] - 1) if i + 1 < len(defs) else len(lines), name) for i, (start, name) in enumerate(defs)]
+    mutating = [n for s, e, n in bounds if _MUTATE_RE.search("\n".join(lines[s - 1 : e]))]
+    rest = [n for _s, _e, n in bounds if n not in mutating]
+    return [f"{rel}::{n}" for n in dict.fromkeys(mutating + rest)][:8]
+
+
+def _function_ranges(rel: str, text: str, entries: list[str], cap: int) -> list[dict[str, Any]]:
+    """Each entry point's own lines, not the whole file."""
+    lines = text.splitlines()
+    defs = fn_names(text)
+    wanted = {e.split("::", 1)[1] for e in entries}
+    out: list[dict[str, Any]] = []
+    for i, (start, name) in enumerate(defs):
+        if name in wanted:
+            end = (defs[i + 1][0] - 1) if i + 1 < len(defs) else len(lines)
+            out.append({"path": rel, "start_line": start, "end_line": max(start, min(end, start + cap))})
+    return out or [{"path": rel, "start_line": 1, "end_line": min(len(lines), cap)}]
+
+
+def _caller_of(text: str, sym_rx: re.Pattern[str]) -> str:
+    """The function in *text* whose body first mentions a symbol."""
+    defs = fn_names(text)
+    at = text.count("\n", 0, m.start()) + 1 if (m := sym_rx.search(text)) else 0
+    inside = [name for line, name in defs if line <= at]
+    return inside[-1] if inside else ""
 
 
 @dataclass(slots=True)
@@ -137,6 +198,8 @@ class TargetSlicer:
         excluded: list[str] = []
         sinks: list[str] = []
         routes: list[str] = []
+        graphql: list[str] = []
+        flags: list[str] = []
         for p in src_files:
             rel = p.relative_to(repo_root).as_posix()
             try:
@@ -150,20 +213,26 @@ class TargetSlicer:
                 continue
             for m in _MUTATE_RE.finditer(text):
                 sinks.append(f"{rel}::{m.group(1)}")
-            for fn_m in _FN_DEF_RE.finditer(text):
-                name = fn_m.group(1)
+            if p.suffix in (".graphql", ".gql") or "gql`" in text or "graphql(" in text or "@Query(" in text or "@Mutation(" in text:
+                for m in _GRAPHQL_RE.finditer(text):
+                    graphql.append(f"{rel}::{m.group(4) or m.group(1) or m.group(2) or m.group(3)}")
+            for m in _FLAG_RE.finditer(text):
+                flags.append(f"{rel}::{m.group(1)}")
+            for _line, name in fn_names(text):
                 if any(k in name.lower() for k in ("handle", "route", "rpc", "post", "transfer", "execute", "approve")):
                     routes.append(f"{rel}::{name}")
 
         if self.store is not None:
             self.store.write_twin_sidecar(program_handle, "sinks", sinks[:500])
             self.store.write_twin_sidecar(program_handle, "routes", routes[:500])
+            self.store.write_twin_sidecar(program_handle, "graphql_ops", graphql[:500])
+            self.store.write_twin_sidecar(program_handle, "flags", flags[:500])
 
         lines_out = [
             f"TIER1 BRIEF ({program_handle}): files={len(src_files)}, loc={total_loc}, manifests={len(manifests)}",
             f"EXCLUDED SHALLOW CONFIGS: {len(excluded)} files filtered",
             f"UPSTREAM PINS: {len(pins)} external pins detected",
-            f"TWINS EXTRACTED: sinks={len(set(sinks))}, routes={len(set(routes))}",
+            f"TWINS EXTRACTED: sinks={len(set(sinks))}, routes={len(set(routes))}, graphql_ops={len(set(graphql))}, flags={len(set(flags))}",
         ]
         return RepoOwnerBrief(
             program_handle=program_handle,
@@ -208,18 +277,15 @@ class TargetSlicer:
             guards = sorted(set(_GUARD_RE.findall(text)))[:12]
             mutations = sorted(set(_MUTATE_RE.findall(text)))[:12]
             comments = [m.group(0).strip()[:140] for m in _COMMENT_CLAIM_RE.finditer(text)][:6]
-            entries: list[str] = []
-            for line in text.splitlines():
-                fm = _FN_DEF_RE.match(line)
-                if fm:
-                    entries.append(f"{rel}::{fm.group(1)}")
+            defs = fn_names(text)
+            entries = [f"{rel}::{name}" for _line, name in defs]
             pat_hits: list[str] = []
             for r in applicable_rules:
                 if any(rx.search(text) for rx in r.compiled_regexes):
                     pat_hits.append(f"var/patterns/{r.pattern_id}.yaml")
             score = len(pat_hits) * 4 + len(mutations) * 2 + len(guards) + len(comments) * 2
             if entries and (mutations or pat_hits):
-                candidates.append((score, p, rel, entries[:8], guards, mutations, comments, pat_hits))
+                candidates.append((score, p, rel, _entry_points(defs, rel, text), guards, mutations, comments, pat_hits))
 
         candidates.sort(key=lambda item: (-item[0], item[2]))
         slices: list[SliceArtifact] = []
@@ -233,9 +299,8 @@ class TargetSlicer:
             text = all_texts[p]
             lines = text.splitlines()
             loc_acc = len(lines)
-            bounded_ranges: list[dict[str, Any]] = [
-                {"path": rel, "start_line": 1, "end_line": min(len(lines), target_max_loc)}
-            ]
+            bounded_ranges = _function_ranges(rel, text, entries, target_max_loc)
+            loc_acc = sum(r["end_line"] - r["start_line"] + 1 for r in bounded_ranges)
             used_files.add(p)
 
             # Expand slice up to 500-2500 LOC with cross-crate/consumer callers mentioning our symbols
@@ -243,12 +308,14 @@ class TargetSlicer:
             cross_consumers: list[str] = []
             if sym_names:
                 sym_rx = re.compile(r"\b(" + "|".join(re.escape(s) for s in sym_names) + r")\b")
-                for _sc2, p2, rel2, entries2, *_rest in candidates:
-                    if p2 == p or rel2 == rel:
+                # Consumers anywhere in the repository, not only files that mutate state themselves.
+                for p2, t2 in all_texts.items():
+                    rel2 = p2.relative_to(repo_root).as_posix()
+                    if p2 == p:
                         continue
-                    t2 = all_texts[p2]
                     if sym_rx.search(t2):
-                        c_target = entries2[0] if entries2 else rel2
+                        caller = _caller_of(t2, sym_rx)
+                        c_target = f"{rel2}::{caller}" if caller else rel2
                         if c_target not in cross_consumers:
                             cross_consumers.append(c_target)
                         if loc_acc < target_min_loc and p2 not in used_files:
@@ -266,11 +333,13 @@ class TargetSlicer:
                 if c_rel != rel and any(m in all_texts[_cp] for m in mutations[:2])
             ][:4]
 
+            # A static index can't confirm a path: it names the one to confirm before any PoC.
             trace_note = (
-                f"Consumer path checked via {cross_consumers[0]} -> {mutations[0]}"
+                f"Confirm before a PoC: does {cross_consumers[0]} pass caller-controlled input into {mutations[0]} unchecked?"
                 if cross_consumers and mutations
-                else f"Entrypoints {entries[0]} reach state mutators without consumer skip verification"
+                else f"No caller of {entries[0]} found in the repository: confirm it is reachable before a PoC."
             )
+            rule = next((r for r in applicable_rules if f"var/patterns/{r.pattern_id}.yaml" in pat_hits and (r.selector_provenance_q or r.guard_clearance_q)), None)
             slices.append(
                 SliceArtifact(
                     slice_id=f"slice_{program_handle}_{idx:02d}",
@@ -282,10 +351,10 @@ class TargetSlicer:
                     cross_crate_consumers=cross_consumers,
                     twin_matches=twin_matches,
                     pattern_refs=pat_hits or ["var/patterns/state-invariant-gap.yaml"],
-                    selector_provenance_q=(
+                    selector_provenance_q=(rule.selector_provenance_q if rule and rule.selector_provenance_q else
                         "Where do selector, account, or authority IDs originate before write/wrap/init mutations?"
                     ),
-                    guard_clearance_q=(
+                    guard_clearance_q=(rule.guard_clearance_q if rule and rule.guard_clearance_q else
                         "Do any error, retry, fallback, or restart branches clear or skip the primary invariant guard?"
                     ),
                     comment_claims_to_falsify=comments or ["Verify all inline trust assumptions around auth/state"],

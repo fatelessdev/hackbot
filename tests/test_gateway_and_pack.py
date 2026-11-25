@@ -211,7 +211,10 @@ def test_gateway_auth_fast_pass_claims_rate_limit_and_waf(store: HuntStore, tmp_
     assert gw.handle_rpc({"token": conv_tok, "op": "fact", "action": "add", "fact_kind": "auth", "summary": "Orders API returns owner field"})["ok"] is True
     assert gw.handle_rpc({"token": conv_tok, "op": "fact", "action": "list"})["ok"] is True
     assert gw.handle_rpc({"token": conv_tok, "op": "obj", "action": "add", "entity_type": "order", "field_name": "order_id", "value": "ord_99", "signup_email": "bad@gmail.com", "researcher_handle": "dashi"})["ok"] is False
-    assert gw.handle_rpc({"token": conv_tok, "op": "obj", "action": "add", "entity_type": "order", "field_name": "order_id", "value": "ord_99", "signup_email": "dashi+u1@bugcrowdninja.com", "researcher_handle": "dashi"})["ok"] is True
+    # The handle is the Operator's: an agent naming its own is ignored.
+    assert gw.handle_rpc({"token": conv_tok, "op": "obj", "action": "add", "entity_type": "order", "field_name": "order_id", "value": "ord_99", "signup_email": "dashi+u1@bugcrowdninja.com", "researcher_handle": "dashi"})["ok"] is False
+    tmp_cfg.researcher_handle = "dashi"
+    assert gw.handle_rpc({"token": conv_tok, "op": "obj", "action": "add", "entity_type": "order", "field_name": "order_id", "value": "ord_99", "signup_email": "dashi+u1@bugcrowdninja.com"})["ok"] is True
     assert gw.handle_rpc({"token": conv_tok, "op": "attempt", "hyp_id": "hyp_gw_1", "probe": "swap-order-id"})["ok"] is True
 
     now_clock[0] += 5.0

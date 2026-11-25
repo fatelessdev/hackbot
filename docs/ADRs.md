@@ -144,6 +144,56 @@
   1. **Every agreed finding gets Neon's look**, whatever its severity, as soon as Brake 2 stages it, not at ten minutes.
   2. **If Neon holds or rejects, the finding stays the Operator's.** It stays `pending` with Neon's note and shows as "two models split". Nothing is closed, and no fact is written, until the Operator decides.
   3. **Auto-submit** is a switch in Hackbot HQ, off until the Operator turns it on (on for this machine since 2026-11-25). On, a finding Neon approved is filed once `auto_submit_after` passes with no Operator answer, only on HackerOne, Bugcrowd or Intigriti. Pause, Hold or the switch stops it. Filing is tried once, and "filed" is said only when the platform took it.
-  4. **An agent files it, not a script.** An agent drives `bounty-chrome` through a browser MCP and fills each platform's form itself, so a changed form doesn't break it (replaces the scripted CDP fill of ADR-0004 and spec section 2.1). **Not built yet: Stage 2.**
+  4. **An agent files it, not a script.** An agent drives the Operator's browser profile, signed in to HackerOne, Bugcrowd and Intigriti, through OpenCode Browse (`@opencode/browse`, CDP) and fills each platform's form itself, so a changed form doesn't break it. This is v5.1's locked decision ("Host Chrome via CDP, not brittle form scripts", `BB/HANDOFF.md` section 2) restated, and replaces the scripted fill of spec section 2.1. **Not built yet: Stage 2.**
 - **Still holds for that agent:** only the dedicated `bounty-chrome` profile; a CAPTCHA, anti-bot check, 2FA or expired login stops it at once (`captcha_paused`) and is never worked around.
 - **To settle in Stage 2 (proposed, not decided):** it gets one finding's saved report and one program's form and no hunt tools; it can't leave the platform's site; its "filed" counts only after Hackbot itself reads the new report's address.
+
+---
+
+## ADR-0010: Where the Build Differs From the Specs (audited 2026-11-25)
+
+- **Status:** Record. Every doc in `docs/` and `BB/HANDOFF.md` read in full and checked against the code by Claude, then audited by Neon (xhigh, `BB/spec-audit/out-neon/audit.md`: "NOT 1:1"). Each of Neon's findings was checked against the code; what was real was fixed back to the spec unless a reason below keeps it.
+- **Matches exactly:** the 9 tables' DDL; the Pointer Envelope, `POST_RUN_REVIEW`, `CLEAN_ROOM_FALSIFY` and `FINAL_SUBMIT_GATE` contracts (ADR-0009 for the last); Brake 1's bwrap line and its environment allowlist; the airgap tool tiers; V6.1 section 3's Daemon items (Daemon's deviations are rows 229 to 240 of `factory-deviations.md`).
+
+### Fixed after the audit (each pinned by `tests/test_spec_audit.py`, failing before and passing after)
+
+Brake 1: offline Foundry got no compilers (`~/.svm` now at `/tmp/.svm`, also in the hunters' sandbox, Daemon row 240); a real short-lived token that reaches the target and nothing else; the control in its own copy; shell operators. Brake 2: a reviewer could read any traffic and see who built a claim; a reviewer outside Droid ran outside the sandbox; its packet lacked scope, policy and pins; its own severity, CVSS and proof note were dropped. Scheduler: the resource pools and `kill_at` were unused, a promotion stayed a swarm forever, a stuck lead with working agents was killed, a hunter could share its reviewer's family, rotation could loop forever. Gateway: the memory slice, replay bodies, header spoofing, redirect bookkeeping, WAF false positives, global rate drained by host refusals, recon past exclusions, budget and global rate, DNS rebinding and CGNAT, blocking the event loop. Twins and patterns now reach each run's folder and the brief; `shared_code_family` keys them; GraphQL and flag twins; the slicer finds functions in every language it reads, by their own lines. Smaller: `fast-pass-done` for quick passes only, Approve & copy copies Neon's report, every text file in a bundle is redacted, a second clarification question, an answered question getting its review, quoted env values, reconnects, `LIKE` wildcards, the page's CAPTCHA, hold and pause states, a way to try again, and the revoked ADR-0007 filing path removed.
+
+### Kept differences, and why
+
+| Spec | Built | Why | By |
+|---|---|---|---|
+| Hackbot HQ plugin of 150 to 180 lines, 3 files, 4 permissions; `Stage Draft` (ADR-0008, spec 5) | Six Luau files plus `panel.tabs`, `clipboard`; Approve & copy, Hold, Not a bug; a sidebar count | The redesign the Operator asked for, agreed with Neon (`docs/ui-proposal/AGREED.md`) | Operator, Neon |
+| A single host runtime | `hb orchestrator` (its own service) steered by `hb hq` through `var/hq.json`; a heartbeat in `var/hq_heartbeat.json`; Neon's reports in `var/claims/<id>/final_report.json` | The Stage 1 brief asked for an `hb orchestrator`; the page needs settings it can change and a sign of life | Operator |
+| 8 GB zram in the installer | The distribution's own swap | Pond's own settings stay untouched | Operator |
+| Roles open until Eval #2 | DeepSeek V4.1 Flash hunts, Muse 1.3 reviews (`~/.config/hackbot/env`) | Changeable at any time | Operator |
+| Brake 3 | ADR-0009 | | Operator |
+| A clarification answered by host or builder (spec 3.5) | The Operator answers it in Hackbot HQ | The builder's run has ended and its token is revoked by then; agreed in the HQ design | Operator, Neon |
+| `finding_chat_id` | The Brake 2 reviewer's chat | It holds the reasoning the Operator reads | Claude |
+| `agy` run directly | Through Daemon (`antigravity`), supervised, every request refused; any reviewer outside Droid gets the evidence in its message and nothing else | Only Droid runs inside Hackbot's sandbox | Claude |
+| `polished_markdown_path` | `polished_markdown`, text, saved by the host | Neon has no tools | Claude, with ADR-0009 |
+| `POST_RUN_REVIEW` after a Conveyor run | Once the whole target is done, at most twice; proposed places must exist; a parked target stays in sight | One slice ending empty says little about the target | Claude |
+| `max_heavy_compute = 1` and the fresh-drop three-lane start | Pools enforced; a swarm holds the build slot, so on source targets the three lanes take turns | Measured: one swarm's builds took 9 of 16 GB (BUILD-HANDOFF) | Claude, Operator ("one swarm is fine") |
+| Brake 2 copies the builder's ratings | The reviewer's own severity and CVSS replace them; its proof note is kept | bb-falsify step 5 asks it to recompute them | Claude |
+| Brake 1 checks impact against `precommitted_bar` | Brake 1 is mechanical; impact is judged by Brake 2 and Neon | No program can measure impact; ADR-0007 calls Brake 1 non-AI | Claude |
+| `hb slice v2` from ASTs | Regular expressions over 20 languages, function by function; Trace-the-Consumer is named as the question to answer before a PoC | Offline, no parser for each language; a static index can't confirm a path | Claude |
+| 9 tables exactly | `claims` also has `title`, `summary`, `submit_note` | Plain words for Hackbot HQ, and why a filing stopped | Claude |
+| Twins: routes, graphql_ops, flags, sinks | Also `hosts.txt` from recon | Recon finds hosts; the web skill reads them | Claude |
+| Stall rotation | Nudged once at 5 quiet minutes, replaced at 15 by a family Brake 2 can still judge; a quiet reviewer pauses reviews, never swapped; a slice no family can take is handed on or left for the Operator | Never switch a reviewer quietly (governance rule) | Claude |
+| A stopped claim returns to its hunter | Its reason becomes a fact and the slice is hunted again, once; after two, it stays closed | Nobody to return it to once the run has ended | Claude |
+| Live web targets | The loop refuses them until Stage 2 | Browser A and its sessions aren't built | Claude |
+| Not in any spec | `hb hq ask`, operator notes and forgetting them, a dismissal's reason kept as a fact, `~/.config/hackbot/env` read by the host's `hb`, `hb` as a zipapp for the sandbox, recon tools inside their own bwrap, size and output caps, a slice blocked after two runs without a claim or dead end, plain words for common CWEs | Each supports a spec'd behaviour or the page | Claude |
+
+### Not built
+
+| Spec | State |
+|---|---|
+| Intake for HackerOne, Bugcrowd, Intigriti, Web3 (`IntakeAdapter`) | Code and tests exist; nothing calls it, so only local folders can be added |
+| `hb browse` (Browser A) | Only `SimulatedBrowserDriver` |
+| OTP reader; test sessions and their expiry; at most 2 test accounts a target | The reader is never called; signup belongs with Browser A. The researcher handle now comes from `HACKBOT_RESEARCHER_HANDLE`, never an agent |
+| Filing (ADR-0009) | The OpenCode Browse agent; the browser is connected |
+| `deep_swarm` at most 3 subagents | Told to the lead; nothing counts them |
+| Low/Med chain escalation (optional) | Not built |
+| Discord alerts | The code works; no webhook is set |
+| Memory cap | The gateway and loop are in `hackbot-heavy.slice`; agents and their builds run under Daemon, outside it |
+| DNS pinning | Only on the `curl_cffi` transport; the `httpx` fallback (used only when `curl_cffi` is missing) resolves twice |

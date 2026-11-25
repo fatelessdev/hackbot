@@ -33,9 +33,9 @@ import json
 import logging
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, Callable
 
 from .config import (
     DEFAULT_DROID_HARNESS as _CFG_DROID_HARNESS,
@@ -693,6 +693,8 @@ class DaemonIpcClient:
                     fut.set_exception(IpcError(f"IPC connection lost: {exc}"))
             self._pending.clear()
             self._stream_first.clear()
+        finally:
+            self._ws = None  # the next request connects again
 
     async def request(self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> Any:
         """Unary daemon-v2 RPC call: ``{id: u64, method, params}`` -> ``{id, ok | err}``."""
@@ -983,56 +985,9 @@ class DaemonIpcClient:
 
 
 # ---------------------------------------------------------------------------- resource pool
-RESOURCE_CLASSES = ("light_io", "browser", "heavy_compute")
-
-
-@dataclass
-class ResourcePool:
-    """Async semaphore coordinator for run resource classes."""
-
-    light_io: int = 4
-    browser: int = 2
-    heavy_compute: int = 1
-    _sems: dict[str, asyncio.Semaphore] = field(default_factory=dict, init=False, repr=False)
-    _in_use: dict[str, int] = field(default_factory=dict, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        for name in RESOURCE_CLASSES:
-            self._sems[name] = asyncio.Semaphore(int(getattr(self, name)))
-            self._in_use[name] = 0
-
-    @classmethod
-    def from_config(cls, config: HackbotConfig | None = None) -> "ResourcePool":
-        c = config or get_config()
-        return cls(light_io=c.max_light_io, browser=c.max_browser, heavy_compute=c.max_heavy_compute)
-
-    @contextlib.asynccontextmanager
-    async def slot(self, resource_class: str = "light_io", timeout_s: float | None = None) -> AsyncIterator[None]:
-        if resource_class not in self._sems:
-            raise ValueError(f"unknown resource class {resource_class!r}; expected {RESOURCE_CLASSES}")
-        sem = self._sems[resource_class]
-        if timeout_s is None:
-            await sem.acquire()
-        else:
-            await asyncio.wait_for(sem.acquire(), timeout=timeout_s)
-        self._in_use[resource_class] += 1
-        try:
-            yield
-        finally:
-            self._in_use[resource_class] -= 1
-            sem.release()
-
-    def available(self, resource_class: str) -> int:
-        return int(getattr(self, resource_class)) - self._in_use[resource_class]
-
-    def snapshot(self) -> dict[str, dict[str, int]]:
-        return {n: {"limit": int(getattr(self, n)), "in_use": self._in_use[n]} for n in RESOURCE_CLASSES}
-
-
 __all__ = [
     "DaemonIpcClient",
     "IpcError",
-    "ResourcePool",
     "build_droid_session",
     "build_mcp_droid_session",
     "build_create_chat_params",

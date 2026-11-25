@@ -160,9 +160,9 @@ return function(zeron: any, hb: any, P: any): any
 						local why = read().loop.reviews_paused
 						return if why ~= "" then "Paused" else "Ready", if why ~= "" then "warning" else "neutral"
 					end),
-					part("Neon's last look", function(): string
+					part("Neon", function(): string
 						local why = read().loop.finals_paused
-						return if why ~= nil and why ~= "" then why else "Every agreed finding: the rules, duplicates and the report"
+						return if why ~= nil and why ~= "" then why else "Every agreed finding, and every target that comes back empty"
 					end, function(): (string, string)
 						local why = read().loop.finals_paused
 						local off = why ~= nil and why ~= ""

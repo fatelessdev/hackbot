@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -19,6 +20,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 try:
+    from curl_cffi import CurlOpt
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
 except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
@@ -44,13 +46,22 @@ from hackbot.util import (
     utc_now_iso,
 )
 
+# What a WAF or rate limiter answers with, not who hosts the site: a plain 403 from an app behind Cloudflare isn't one.
 _WAF_SIGNATURES = (
-    "cloudflare",
-    "attention required",
-    "cf-ray",
+    "attention required! | cloudflare",
+    "cf-chl",
+    "challenge-platform",
+    "cf-mitigated",
+    "just a moment...",
+    "/cdn-cgi/challenge",
+    "incapsula incident",
+    "request unsuccessful. incapsula",
+    "sucuri website firewall",
+    "the requested url was rejected",
+    "akamai ghost",
+    "awswaf",
     "rate limit exceeded",
     "too many requests",
-    "access denied",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
@@ -108,6 +119,7 @@ class RateAndWafGuard:
         self._hosts: dict[str, _TokenBucket] = {}
         self._frozen_until: dict[str, float] = {}
         self._leases: dict[str, int] = {}
+        self._lock = threading.RLock()
 
     def frozen_remaining(self, host: str) -> float:
         until = self._frozen_until.get(host.lower())
@@ -129,6 +141,10 @@ class RateAndWafGuard:
                 self._leases.pop(h.lower(), None)
 
     def check_and_consume(self, host: str, program_max_rps: float) -> tuple[bool, str, float]:
+        with self._lock:
+            return self._check_and_consume(host, program_max_rps)
+
+    def _check_and_consume(self, host: str, program_max_rps: float) -> tuple[bool, str, float]:
         now = self.clock()
         h = host.lower()
         frozen_at = self._frozen_until.get(h)
@@ -150,18 +166,21 @@ class RateAndWafGuard:
             )
             self._hosts[h] = bucket
 
-        ok_g, wait_g = self._global.consume(now)
-        if not ok_g:
-            return False, "global_rate_limit", round(wait_g, 2)
+        # The host's own limit first: a request it refuses costs the global budget nothing.
         ok_h, wait_h = bucket.consume(now)
         if not ok_h:
             return False, "host_rate_limit", round(wait_h, 2)
+        ok_g, wait_g = self._global.consume(now)
+        if not ok_g:
+            bucket.tokens += 1.0  # not sent after all
+            return False, "global_rate_limit", round(wait_g, 2)
         return True, "ok", 0.0
 
     def trigger_waf_freeze(self, host: str) -> float:
-        until = self.clock() + self.config.waf_freeze_seconds
-        self._frozen_until[host.lower()] = until
-        return until
+        with self._lock:
+            until = self.clock() + self.config.waf_freeze_seconds
+            self._frozen_until[host.lower()] = until
+            return until
 
     def frozen_hosts(self) -> dict[str, float]:
         now = self.clock()
@@ -187,6 +206,12 @@ def header_get(headers: dict[str, Any], name: str) -> str | None:
     return None
 
 
+async def resolve_for_pin(host: str, port: int) -> list[str]:
+    """The addresses a request will be pinned to (tests replace this)."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [str(i[4][0]).split("%", 1)[0] for i in infos]
+
+
 async def async_http_request(
     method: str,
     url: str,
@@ -203,12 +228,20 @@ async def async_http_request(
     """
     data = body.encode("utf-8") if body is not None else None
     if CurlAsyncSession is not None:
+        # Resolved once, checked, then pinned: no second lookup can answer with another address (DNS rebinding).
+        parsed = urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        ips = await resolve_for_pin(str(parsed.hostname), port)
+        if not ips or any(_is_private_or_metadata_ip(ip) for ip in ips):
+            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+        pin = f"{parsed.hostname}:{port}:{ips[0] if ':' not in ips[0] else '[' + ips[0] + ']'}"
         async with CurlAsyncSession(
             impersonate=CURL_IMPERSONATE,
             verify=True,
             allow_redirects=False,
             timeout=timeout_s,
             trust_env=False,
+            curl_options={CurlOpt.RESOLVE: [pin]},
         ) as session:
             resp = await session.request(
                 method,
@@ -287,6 +320,12 @@ def verify_resolved_host_public(
             raise PermissionError(f"DNS resolved to unparseable IP address: {ip_raw}") from None
 
 
+BLIND_CLAIM_FIELDS = (
+    "claim_id", "severity_est", "cvss_vector", "cwe", "precommitted_bar", "repro_cmd", "neg_control_cmd",
+    "bundle_sha256", "mech_gate_status", "mech_gate_json", "falsifier_verdict", "clarification_q", "clarification_a",
+)
+
+
 class GatewayHandler:
     """Stateless/in-process RPC dispatcher serving both AF_UNIX daemon and offline tests."""
 
@@ -307,6 +346,9 @@ class GatewayHandler:
         self.store = store
         self.config = config or store.config
         self.browser = browser or BrowserABroker(store, config=self.config)
+        # A few at once: one slow target never holds up another agent's call. Each store write is one statement and its
+        # commit (SQLite is serialized), and the rate guard takes its own lock.
+        self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")
         self.submitter = submitter or BountyChromeSubmitter(self.config)
         self.sweeper = ParameterSweeper(store)
         self.slicer = TargetSlicer(store, self.config)
@@ -371,6 +413,10 @@ class GatewayHandler:
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
 
         scope_role = str(run["token_scope"])
+        if run["task_kind"] == "brake1_verify" and op not in ("status", "fetch", "replay", "sweep", "browse", "obs"):
+            # Brake 1 re-runs the hunter's commands: they may reach the target, never file, close or teach anything.
+            self.store.append_event("brake1_scope_denied", {"run_id": run["run_id"], "op": op})
+            return op, run, {"ok": False, "error": f"a Brake 1 check can't use op={op!r}"}
         if scope_role == "falsifier":
             if op not in ("status", "obs", "claim"):
                 self.store.append_event("falsifier_scope_denied", {"run_id": run["run_id"], "op": op})
@@ -394,7 +440,8 @@ class GatewayHandler:
             return early or {"ok": False, "error": "unauthorized"}
         if op in _ASYNC_OPS:
             return await self._dispatch_async(run, op, payload)
-        return self._dispatch_sync(run, op, payload)
+        # Off the event loop: a slow fetch never stalls another agent's call or a running scan.
+        return await asyncio.get_running_loop().run_in_executor(self._sync_worker, self._dispatch_sync, run, op, payload)
 
     async def _dispatch_async(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -505,7 +552,13 @@ class GatewayHandler:
             if sess["jwt_raw"] and "Authorization" not in headers:
                 headers["Authorization"] = f"Bearer {sess['jwt_raw']}"
         if extra_headers:
-            headers.update(extra_headers)
+            # Case-blind, and never over the program's required headers (its safe-harbor marks).
+            required = {k.lower() for k in safe_json_loads(prog.get("required_headers_json"), {})}
+            for k, v in extra_headers.items():
+                if k.lower() in required:
+                    continue
+                headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
+                headers[k] = v
 
         # Every hop (including the first) is DNS-checked; every redirect hop is
         # re-checked against scope, the rate/WAF guard, and the request budget.
@@ -569,6 +622,8 @@ class GatewayHandler:
                         "url": url,
                         "method": method.upper(),
                         "actor": actor,
+                        "request_body": body,
+                        "request_headers": {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS},
                         **resp,
                         "final_url": cur_url,
                         "redirect_chain": chain,
@@ -582,9 +637,9 @@ class GatewayHandler:
             ts=utc_now_iso(),
             target_id=target_id,
             actor_profile=actor,
-            host=host,
+            host=hop_host,  # where the response came from, after any redirects
             method=method.upper(),
-            path_shape=canonical_path_shape(url),
+            path_shape=canonical_path_shape(cur_url),
             status=status,
             content_type=resp.get("content_type"),
             body_hash=sha256_text(resp_body),
@@ -657,12 +712,12 @@ class GatewayHandler:
                 method,
                 actor,
                 muts,
-                lambda a, m, u, b: self._execute_scoped_http(run, str(run["target_id"]), a, m, u, json.dumps(b) if b is not None else None),
+                lambda a, m, u, b: self._execute_scoped_http(run, str(run["target_id"]), a, m, u, json.dumps(b) if b is not None else None, raw.get("request_headers") or None),
                 base_body=base_body,
             )
             return {"ok": True, "results": res}
-        body_override = payload.get("body")
-        return self._execute_scoped_http(run, str(run["target_id"]), actor, method, url, body=body_override)
+        body = payload.get("body") if payload.get("body") is not None else raw.get("request_body")
+        return self._execute_scoped_http(run, str(run["target_id"]), actor, method, url, body=body, extra_headers=raw.get("request_headers") or None)
 
     def _op_sweep(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
@@ -691,6 +746,10 @@ class GatewayHandler:
         args = dict(payload.get("args") or {})
         if args.get("url"):
             url_str = str(args["url"])
+            dec = checker.check_url(url_str)
+            if not dec.allowed:
+                self.store.append_event("scope_denied", {"target_id": tid, "url": url_str, "reason": dec.reason, "via": "browse"})
+                return {"ok": False, "error": f"scope denied: {dec.reason}"}
             if not self.allow_local_fixture_scope:
                 verify_resolved_host_public(url_str, resolver=self.dns_resolver)
             host = urlparse(url_str).hostname or ""
@@ -704,6 +763,7 @@ class GatewayHandler:
             str(payload.get("action", "goto")),
             args,
             checker,
+            workspace_dir=self._run_workspace(run),
         )
 
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -718,7 +778,7 @@ class GatewayHandler:
                 claim = self.store.get_claim(str(run["scoped_claim_id"]))
                 hyp = self.store.get_hypothesis(str(claim["hyp_id"])) if claim else None
                 allowed_fid = str(hyp["proof_flow_id"] or "") if hyp else ""
-                if allowed_fid and fid != allowed_fid:
+                if fid != allowed_fid:  # no proof flow: nothing to read
                     return {"ok": False, "error": "falsifier flow access limited to scoped claim proof"}
             return {"ok": True, "observation": dict(row)}
         if run["token_scope"] == "falsifier":
@@ -761,11 +821,8 @@ class GatewayHandler:
                         return {"ok": False, "error": "program disallows automated signup"}
                     if self.store.count_target_sessions(tid) >= self.config.max_auto_signup_accounts:
                         return {"ok": False, "error": f"max {self.config.max_auto_signup_accounts} test accounts reached"}
-                    ok_alias, msg = validate_researcher_alias(
-                        str(email),
-                        str(p["platform"]),
-                        str(payload.get("researcher_handle", "")),
-                    )
+                    # The handle is the Operator's (HACKBOT_RESEARCHER_HANDLE), never the agent's word.
+                    ok_alias, msg = validate_researcher_alias(str(email), str(p["platform"]), self.config.researcher_handle)
                     if not ok_alias:
                         return {"ok": False, "error": msg}
             obj = ActorObject(
@@ -802,6 +859,8 @@ class GatewayHandler:
         return {"ok": True, "hyp_id": hyp_id, "probe_hash": h_val, "total_hashes": len(hashes)}
 
     def _op_fast_pass_done(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        if str(run["task_kind"]) != "fast_pass":
+            return {"ok": False, "error": "only a fast_pass run hands its slice on; close yours with hb dead-end or a claim"}
         hyp_id = str(payload["hyp_id"])
         if err := self._foreign_hyp_error(run, hyp_id):
             return err
@@ -868,6 +927,8 @@ class GatewayHandler:
             row = self.store.get_claim(cid)
             if not row or (run["token_scope"] != "falsifier" and row["target_id"] != run["target_id"]):
                 return {"ok": False, "error": f"claim {cid} not found"}
+            if run["token_scope"] == "falsifier":  # blind: never who built it
+                return {"ok": True, "claim": {k: row[k] for k in BLIND_CLAIM_FIELDS}}
             return {"ok": True, "claim": dict(row)}
 
         tid = str(run["target_id"])
@@ -1201,6 +1262,9 @@ class GatewayHandler:
             return {"ok": False, "error": "targets must be a non-empty list"}
         if len(targets) > self.config.recon_max_probe_targets:
             return {"ok": False, "error": f"at most {self.config.recon_max_probe_targets} probe targets per call"}
+        tgt_now = self.store.get_target(tid)
+        if len(targets) > int(tgt_now["budget_reqs"]) - int(tgt_now["spent_reqs"]):
+            return {"ok": False, "error": "more probe targets than the target's request budget has left"}
         admitted: list[tuple[str, str]] = []
         rejected: list[dict[str, str]] = []
         for t in targets:
@@ -1216,7 +1280,7 @@ class GatewayHandler:
         if not admitted:
             return {"ok": False, "error": "no probe targets passed scope/SSRF/WAF admission", "rejected": rejected}
 
-        rate = hostexec.recon_rate_args(self.config.effective_host_rps(float(prog["max_rps"])))
+        rate = hostexec.recon_rate_args(self.config.recon_rps(float(prog["max_rps"])))
         hosts = sorted({urlparse(u).hostname or "" for _, u in admitted})
         rows: list[tuple[str, int, dict[str, Any]]] = []
         waf_hits: dict[str, int] = {}
@@ -1299,12 +1363,14 @@ class GatewayHandler:
             return {"ok": False, "error": reason}
 
         host = urlparse(url).hostname or ""
-        rate = hostexec.recon_rate_args(self.config.effective_host_rps(float(prog["max_rps"])))
+        rate = hostexec.recon_rate_args(self.config.recon_rps(float(prog["max_rps"])))
         seen: set[str] = set()
         rows: list[tuple[str, str, int, dict[str, Any]]] = []
         waf_hits: dict[str, int] = {}
         dropped = 0
-        max_rows = self.config.recon_max_rows
+        # Each row is a request katana made: the crawl stops where the target's budget does.
+        left = int(self.store.get_target(tid)["budget_reqs"]) - int(self.store.get_target(tid)["spent_reqs"])
+        max_rows = max(1, min(self.config.recon_max_rows, left))
 
         def on_line(line: str) -> bool:
             nonlocal dropped
@@ -1338,6 +1404,7 @@ class GatewayHandler:
                     rate,
                     self._recon_headers(prog),
                     blocked_paths=checker.blocked_paths,
+                    excluded=checker.exclude,
                     crawl_seconds=self.config.recon_timeout_seconds - 30,
                 ),
                 on_line,

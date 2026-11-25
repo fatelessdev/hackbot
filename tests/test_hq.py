@@ -89,7 +89,7 @@ def test_a_split_stays_a_split_once_decided(store: HuntStore, tmp_cfg: HackbotCo
 
 
 def test_a_new_install_hunts_nothing_until_told(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
-    assert hq.read_settings(tmp_cfg) == {"paused": True, "hunting": [], "max_parallel": 1, "auto_submit": False}
+    assert hq.read_settings(tmp_cfg) == {"paused": True, "hunting": [], "max_parallel": 1, "auto_submit": False, "retry": 0}
     repo = tmp_path / "ledger"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "lib.rs").write_text("pub fn transfer(from: u8, to: u8, n: i64) -> i64 {\n    n\n}\n", encoding="utf-8")

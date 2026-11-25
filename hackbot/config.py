@@ -225,13 +225,13 @@ class HackbotConfig:
     default_script_mode: str = "off"
     allow_subagents_in_scripts: bool = False
     default_workhorse_model: str = field(
-        default_factory=lambda: os.environ.get("HACKBOT_WORKHORSE_MODEL", "custom:glm-5-3")
+        default_factory=lambda: os.environ.get("HACKBOT_WORKHORSE_MODEL", "custom:opencode-go-glm-5.3")
     )
     default_fast_pass_model: str = field(
-        default_factory=lambda: os.environ.get("HACKBOT_FAST_PASS_MODEL", "custom:muse-spark-1-3")
+        default_factory=lambda: os.environ.get("HACKBOT_FAST_PASS_MODEL", "custom:opencode-go-muse-spark-1.3-contributor")
     )
     default_deep_swarm_model: str = field(
-        default_factory=lambda: os.environ.get("HACKBOT_DEEP_SWARM_MODEL", "custom:mimo-v2-6-flash")
+        default_factory=lambda: os.environ.get("HACKBOT_DEEP_SWARM_MODEL", "custom:opencode-go-mimo-v2.6-flash")
     )
 
     # Brake 2 opposite-family routing map (per-severity/type specifics deferred until Eval #2)
@@ -242,10 +242,17 @@ class HackbotConfig:
     )
     brake2_default_for_anthropic: tuple[str, str, str] = (
         "gemini-4-neon-xhigh",
-        "agy",
+        "google",  # the family, as infer_model_family names Gemini's
         "agy",
     )
     brake2_overrides: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+
+    # Stall rotation: a stuck hunter's slice goes to the next of these, by Droid's own ids, whose family has a
+    # Brake 2 reviewer of another family. HACKBOT_ROTATION="model,model" replaces it.
+    rotation_models: tuple[str, ...] = field(
+        default_factory=lambda: tuple(m.strip() for m in os.environ.get("HACKBOT_ROTATION", "").split(",") if m.strip())
+        or ("custom:opencode-go-glm-5.3", "custom:opencode-go-deepseek-v4.1-flash", "custom:opencode-go-mimo-v2.6-flash", "custom:opencode-go-muse-spark-1.3-contributor")
+    )
 
     # Neon orchestration gates
     post_run_review_model: str = "gemini-4-neon-xhigh"
@@ -260,6 +267,7 @@ class HackbotConfig:
     otp_imap_user: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_EMAIL", "hackbot-otp@gmail.com"))
     otp_imap_app_password: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_APP_PASSWORD", ""))
     discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
+    researcher_handle: str = field(default_factory=lambda: os.environ.get("HACKBOT_RESEARCHER_HANDLE", ""))
 
     # Watchdog bounds
     stall_timeout_seconds: int = 300
@@ -346,6 +354,10 @@ class HackbotConfig:
             self.work_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
+
+    def recon_rps(self, program_max_rps: float) -> float:
+        """One recon process is all the traffic it makes: never above the global cap either."""
+        return min(self.effective_host_rps(program_max_rps), self.max_rps_global)
 
     def effective_host_rps(self, program_max_rps: float) -> float:
         ceiling = self.max_rps_vpn_ceiling if self.vpn_mode else self.max_rps_per_host

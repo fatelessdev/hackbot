@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from hackbot.config import HackbotConfig, get_config, restrict_tool_ids_for
 from hackbot.ipc import (
@@ -18,7 +18,7 @@ from hackbot.ipc import (
     build_workstream_launch_options,
     ensure_hackbot_hq_section,
 )
-from hackbot.models import Fact, Hypothesis, PointerEnvelope, Run
+from hackbot.models import PointerEnvelope, Run
 from hackbot.slicer import TargetSlicer
 from hackbot.store import TWIN_KINDS, HuntStore
 from hackbot.util import generate_cap_token, new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
@@ -42,6 +42,25 @@ def infer_model_family(model_id: str) -> str:
     return "unknown"
 
 
+def next_model(config: HackbotConfig, tried: set[str]) -> tuple[str, str] | None:
+    """The first rotation model of an untried family that Brake 2 can still judge with another family's reviewer."""
+    for model in config.rotation_models:
+        family = infer_model_family(model)
+        if family not in tried and config.select_brake2_verifier(family)[1].lower() != family:
+            return model, family
+    return None
+
+
+def slice_hardness(hyp: dict[str, Any]) -> int:
+    """How far a slice reaches: its consumers in other crates first, then what it changes and the claims to disprove."""
+    spec = safe_json_loads(hyp.get("slice_spec_json"), {})
+
+    def n(key: str) -> int:
+        return len(spec[key]) if isinstance(spec.get(key), list) else 0
+
+    return 10 * n("cross_crate_consumers") + 3 * n("state_mutations") + n("comment_claims_to_falsify") + n("twin_matches")
+
+
 def build_pointer_envelope(
     run_id: str,
     target: dict[str, Any],
@@ -52,6 +71,7 @@ def build_pointer_envelope(
     slice_spec: dict[str, Any] | None = None,
     script_mode: str = "off",
     allow_subagents: bool = False,
+    lane: str = "conveyor",
 ) -> PointerEnvelope:
     """Build exact §3.1 Pointer Envelope JSON payload (no full raw code/artifacts)."""
     hyp_ids = [str(h["hyp_id"]) for h in hypotheses]
@@ -71,7 +91,7 @@ def build_pointer_envelope(
         hb_cli_examples=[
             f"hb slice show {first_hyp}",
             f"hb attempt {first_hyp} <probe_description>",
-            f"hb fast-pass-done {first_hyp}",
+            *([f"hb fast-pass-done {first_hyp}"] if lane == "fast_pass" else [f"hb dead-end {first_hyp} --reason <why>"]),
             f"hb claim submit --hyp {first_hyp} --bundle ./bundle",
         ],
     )
@@ -129,6 +149,18 @@ class LaneScheduler:
         ).fetchone()
         return int(rows[0]) if rows else 0
 
+    def _give_twins(self, tgt: dict[str, Any], run_ws: Path) -> None:
+        """var/twins and var/patterns sit outside the sandbox: each run gets its program's copy at the paths the skills name."""
+        prog = self.store.get_program(str(tgt["program_id"]))
+        if not prog:
+            return
+        key = self.store.twin_key(str(prog["handle"]))
+        src = self.config.twins_dir / key
+        if src.is_dir():
+            shutil.copytree(src, run_ws / "var" / "twins" / key, dirs_exist_ok=True)
+        if self.config.patterns_dir.is_dir():
+            shutil.copytree(self.config.patterns_dir, run_ws / "var" / "patterns", dirs_exist_ok=True)
+
     def build_deep_swarm_context(self, target_id: str, hyp_ids: list[str]) -> dict[str, Any]:
         """Compile inherited traces so deep_swarm NEVER starts from scratch."""
         tgt = self.store.get_target(target_id)
@@ -185,7 +217,22 @@ class LaneScheduler:
         script_mode: str | None = None,
         lock_hypotheses: bool = True,
         extra_context: dict[str, Any] | None = None,
-    ) -> PlannedRunDispatch:
+    ) -> PlannedRunDispatch | None:
+        tried = {f for h in hyps for f in self.store.families_rotated_off(str(h["hyp_id"]))}
+        family = infer_model_family(model_id)
+        if family in tried or self.config.select_brake2_verifier(family)[1].lower() == family:
+            # It stalled here before, or Brake 2's reviewer is of its family and couldn't judge its claims.
+            picked = next_model(self.config, tried | {family})
+            if picked is None:
+                # Every family that could hunt it stalled here: a quick pass hands the slice on, any other run leaves it
+                # for the Operator (Hackbot HQ shows it stuck), rather than trying the same models again forever.
+                for h in hyps:
+                    if task_kind == "fast_pass":
+                        self.store.mark_fast_pass_done(str(h["hyp_id"]))
+                    else:
+                        self.store.mark_hypothesis_status(str(h["hyp_id"]), "blocked", blocker_reason="every model family stalled on it")
+                return None
+            model_id = picked[0]
         run_id = new_ulid("run_")
         raw_token, token_hash = generate_cap_token()
         now = utc_now_iso()
@@ -219,6 +266,7 @@ class LaneScheduler:
                             ignore=shutil.ignore_patterns(".git", "target", "node_modules", ".venv", "__pycache__"),
                         )
 
+        self._give_twins(tgt, run_ws)
         run = Run(
             run_id=run_id,
             target_id=str(tgt["target_id"]),
@@ -249,6 +297,7 @@ class LaneScheduler:
             hypotheses=hyps,
             script_mode=sm,
             allow_subagents=allow_subagents,
+            lane=task_kind,
         )
         launch_opts = build_workstream_launch_options(
             role=role,
@@ -275,8 +324,13 @@ class LaneScheduler:
         target_id: str,
         *,
         script_mode: str | None = None,
+        may_start: Callable[[str], bool] | None = None,
     ) -> list[PlannedRunDispatch]:
-        """Decide which lanes to spawn right now according to frozen §2.1 IF/THEN rules."""
+        """Decide which lanes to spawn right now according to frozen §2.1 IF/THEN rules.
+
+        *may_start(resource_class)* says whether a run of that class can start now; a lane that can't
+        is not planned, so no slice is locked for a run that waits."""
+        allowed = may_start or (lambda _rc: True)
         tgt_row = self.store.get_target(target_id)
         if not tgt_row:
             raise KeyError(f"target {target_id} not found")
@@ -305,9 +359,10 @@ class LaneScheduler:
         can_swarm_now = (
             self._active_deep_swarm_count() < self.config.deep_swarm_max
             and self._active_heavy_compute_count() == 0
+            and allowed("deep_swarm")
         )
         if can_swarm_now and (is_fresh_drop or tgt["exec_mode"] == "deep_swarm"):
-            hard_slices = queued[: min(2, len(queued))]
+            hard_slices = sorted(queued, key=slice_hardness, reverse=True)[:2]
             h_ids = [str(h["hyp_id"]) for h in hard_slices]
             used_hyp_ids.update(h_ids)
             ctx = self.build_deep_swarm_context(target_id, h_ids)
@@ -331,7 +386,8 @@ class LaneScheduler:
         unfast = [h for h in remaining if int(h["fast_pass_done"]) == 0]
 
         # Lane A (fast_pass): quick pass on slices with fast_pass_done == 0; NEVER locks out conveyor permanently or calls dead_end
-        if unfast:
+        fast_class = "light_io" if tgt["surface_type"] == "web" else "heavy_compute"
+        if unfast and allowed(fast_class):
             fast_slice = [unfast[0]]
             used_hyp_ids.add(str(fast_slice[0]["hyp_id"]))
             dispatches.append(
@@ -359,7 +415,7 @@ class LaneScheduler:
             if h["hyp_id"] not in used_hyp_ids
             and (is_fresh_drop or int(h["fast_pass_done"]) == 1)
         ]
-        if conveyor_pool:
+        if conveyor_pool and allowed("browser" if tgt["surface_type"] == "web" else "heavy_compute"):
             pick = [conveyor_pool[0]]
             dispatches.append(
                 self._create_dispatch(
@@ -376,48 +432,7 @@ class LaneScheduler:
                 )
             )
 
-        return dispatches
-
-    def record_fast_pass_finding(
-        self,
-        target_id: str,
-        hyp_id: str,
-        claim_id: str,
-        *,
-        twin_note: str | None = None,
-        rejected_ratchet_reason: str | None = None,
-    ) -> None:
-        """Apply §2.1 Rule 1 when fast_pass finds or loses a candidate:
-        - Never close hyp_id (fast_pass_done=1, status='queued')
-        - Record sibling Twin cue + any Brake 1/2 ratchet failure note into facts for Conveyor
-        """
-        self.store.mark_fast_pass_done(hyp_id)
-        tgt = self.store.get_target(target_id)
-        if not tgt:
-            return
-        prog_id = str(tgt["program_id"])
-        if twin_note:
-            self.store.insert_fact(
-                Fact(
-                    fact_id=new_ulid("fact_"),
-                    program_id=prog_id,
-                    target_id=target_id,
-                    fact_kind="sibling",
-                    summary=f"fast_pass twin follow-up (claim {claim_id}, <=180s): {twin_note}",
-                    created_at=utc_now_iso(),
-                )
-            )
-        if rejected_ratchet_reason:
-            self.store.insert_fact(
-                Fact(
-                    fact_id=new_ulid("fact_"),
-                    program_id=prog_id,
-                    target_id=target_id,
-                    fact_kind="architecture",
-                    summary=f"fast_pass claim {claim_id} rejected (ratchet for conveyor): {rejected_ratchet_reason}",
-                    created_at=utc_now_iso(),
-                )
-            )
+        return [d for d in dispatches if d is not None]
 
     async def launch_via_ipc(
         self,

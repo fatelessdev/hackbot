@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import ipaddress
 import json
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from hackbot.util import compute_scope_hash
 
@@ -47,10 +48,37 @@ def _host_matches(host: str, pattern: str) -> bool:
     return fnmatch.fnmatch(h, p)
 
 
+def _normal_path(raw: str) -> str:
+    """Lower case, decoded, one slash at a time: /LOGOUT, //logout and /%6Cogout are all /logout."""
+    p = unquote(raw or "/").lower()
+    p = re.sub(r"/{2,}", "/", p)
+    return p if p.startswith("/") else "/" + p
+
+
+def _entry_matches(host: str, path: str, entry: str) -> bool:
+    """A scope entry: a host glob, or a URL whose host and path (a prefix, or a glob) both have to match."""
+    e = entry.strip()
+    if "://" in e:
+        p = urlparse(e)
+        e_host, e_path = (p.hostname or "").lower(), _normal_path(p.path) if p.path not in ("", "/") else ""
+    else:
+        e_host, _, rest = e.partition("/")
+        e_path = _normal_path(rest) if rest else ""
+    if not e_host or not _host_matches(host, e_host.lower()):
+        return False
+    if not e_path:
+        return True
+    if any(c in e_path for c in "*?["):
+        return fnmatch.fnmatchcase(path, e_path)
+    return path == e_path.rstrip("/") or path.startswith(e_path.rstrip("/") + "/")
+
+
 def _is_private_or_metadata_ip(host: str) -> bool:
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+        # Anything not on the public internet, CGNAT (100.64/10) and IPv4-mapped forms included.
+        mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+        return not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global)
     except ValueError:
         return False
 
@@ -121,18 +149,17 @@ class ScopeChecker:
             if _host_matches(host, pat):
                 return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
 
+        path = _normal_path(parsed.path)
         for ex in self.exclude:
-            if _host_matches(host, ex) or fnmatch.fnmatch(url.lower(), ex.lower()):
+            if _entry_matches(host, path, ex):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
-        path = parsed.path or "/"
         for bp in self.blocked_paths:
-            if fnmatch.fnmatch(path, bp):
+            if fnmatch.fnmatchcase(path, _normal_path(bp).rstrip("/") or "/") or fnmatch.fnmatchcase(path, bp.lower()):
                 return ScopeDecision(False, f"blocked sensitive path pattern: {bp}", bp)
 
         for inc in self.include:
-            inc_host = urlparse(inc).hostname if "://" in inc else inc.split("/", 1)[0]
-            if inc_host and _host_matches(host, inc_host):
+            if _entry_matches(host, path, inc):
                 return ScopeDecision(True, "in_scope", inc)
 
         return ScopeDecision(False, f"host {host!r} is outside approved scope")

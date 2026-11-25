@@ -73,6 +73,9 @@ def build_bwrap_argv(
         host_path = h / rel
         if host_path.exists():
             argv.extend(["--ro-bind", str(host_path), opt_mount])
+    # Offline forge reads its pre-fetched solc builds from $HOME/.svm (HOME=/tmp here).
+    if (h / ".svm").is_dir():
+        argv.extend(["--ro-bind", str(h / ".svm"), "/tmp/.svm"])
 
     sock_str = str(c.gateway_socket_path)
     # RW bind required: Linux connect() on AF_UNIX requires W_OK on socket inode (--ro-bind triggers EROFS)

@@ -564,6 +564,14 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			return "Hackbot's loop isn't running|Nothing new starts until it does."
 		elseif d.loop.reviews_paused ~= "" then
 			return `Reviews are paused|{d.loop.reviews_paused}`
+		elseif (d.loop.finals_paused or "") ~= "" then
+			return `Neon is paused|{d.loop.finals_paused}`
+		elseif not d.settings.paused then
+			for _, t in d.targets do
+				if t.hunting and t.paused ~= "" and string.sub(t.paused, 1, 6) ~= "Parked" then
+					return `{t.name} stopped|{t.paused}`
+				end
+			end
 		end
 		return ""
 	end
@@ -626,11 +634,13 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				ui.presence(held, function(h: string): Node
 					local title, body = string.match(h, "^(.-)|(.*)$")
 					local stopped = string.sub(h, 1, 9) == "Hackbot's"
+					local cooling = string.find(h, "is cooling down", 1, true) ~= nil
 					return if title
 						then Banner {
 							tone = "warning",
 							title = title,
 							body = body,
+							-- The loop off: start it. A pause it made: try again. A host cooling down: wait.
 							action = if stopped
 								then {
 									label = "Start it",
@@ -638,7 +648,13 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 										act("start", { "hq", "start" })
 									end,
 								}
-								else nil,
+								elseif cooling then nil
+								else {
+									label = "Try again",
+									on_click = function()
+										act("retry", { "hq", "retry" })
+									end,
+								},
 						}
 						else ui.div {}
 				end, { w_full = true }),

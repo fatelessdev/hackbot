@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -23,6 +24,7 @@ class SweepFinding:
     status: int
     canary_hit: bool
     hyp_id: str | None = None
+    error: str | None = None
 
 
 class ParameterSweeper:
@@ -48,8 +50,18 @@ class ParameterSweeper:
         for row in objs:
             val = str(row["value"])
             field_name = str(row["field_name"])
+            if f"{{{field_name}}}" not in endpoint_template and "{id}" not in endpoint_template:
+                continue  # this object's field has no place in this URL
             url = endpoint_template.replace(f"{{{field_name}}}", val).replace("{id}", val)
+            if re.search(r"\{[A-Za-z_]\w*\}", url):
+                continue  # another placeholder is still unfilled: never send a literal {name}
             reply = http_caller(actor_probe, method, url, None)
+            if reply.get("ok") is False:
+                stop = str(reply.get("error", ""))
+                results.append(SweepFinding(target_id=target_id, obj_id=str(row["obj_id"]), url=url, actor_owner=actor_owner, actor_probe=actor_probe, status=0, canary_hit=False, hyp_id=None, error=stop))
+                if any(k in stop for k in ("waf_frozen", "rate_limit", "budget")):
+                    break  # the gateway said stop: a sweep doesn't keep knocking
+                continue
             status = int(reply.get("status", 0))
             body = str(reply.get("body", ""))
             canary = str(row["canary_token"] or "")
@@ -117,6 +129,11 @@ class ParameterSweeper:
             payload = dict(base_body or {})
             payload.update(mut)
             res = http_caller(actor, method, base_url, payload)
+            if res.get("ok") is False:
+                outcomes.append({"index": idx, "actor": actor, "mutation": mut, "error": res.get("error")})
+                if any(k in str(res.get("error", "")) for k in ("waf_frozen", "rate_limit", "budget")):
+                    break
+                continue
             outcomes.append(
                 {
                     "index": idx,
@@ -141,6 +158,9 @@ class ParameterSweeper:
         matrix: dict[str, dict[str, Any]] = {}
         for act in actors:
             rep = http_caller(act, method, url, None)
+            if rep.get("ok") is False:
+                matrix[act] = {"error": rep.get("error")}
+                continue
             body = str(rep.get("body", ""))
             matrix[act] = {
                 "status": int(rep.get("status", 0)),

@@ -156,7 +156,7 @@ def test_gate_brake1_brake2_opposite_family_and_brake3(store: HuntStore, tmp_cfg
     store.conn.execute("UPDATE claims SET mech_gate_status='pass' WHERE claim_id='clm_no_neg'")
     store.conn.commit()
     fal_run_2, _, _ = pipe.prepare_clean_room_falsifier("clm_no_neg")
-    assert fal_run_2.model_family == "agy" and fal_run_2.model_family != "anthropic"
+    assert (fal_run_2.model_family, fal_run_2.harness) == ("google", "agy")  # Neon: Google's family, through agy
 
     # At most 1 NEEDS_CLARIFICATION allowed
     v1 = pipe.record_falsifier_verdict(
@@ -174,7 +174,8 @@ def test_gate_brake1_brake2_opposite_family_and_brake3(store: HuntStore, tmp_cfg
         ),
     )
     assert v1 == "needs_clarification"
-    with pytest.raises(ValueError, match="at most 1 NEEDS_CLARIFICATION"):
+    # A second question is no verdict (spec 3.5: the second pass must STAGE or REJECT), and changes nothing.
+    assert (
         pipe.record_falsifier_verdict(
             "clm_ok",
             fal_run_1.model_id,
@@ -189,6 +190,9 @@ def test_gate_brake1_brake2_opposite_family_and_brake3(store: HuntStore, tmp_cfg
                 verified_repro_diff="",
             ),
         )
+        == "no_verdict"
+    )
+    assert store.get_claim("clm_ok")["clarification_q"] != "Second question blocked"
 
     pipe.attach_clarification_answer("clm_ok", "Confirmed against empty DB fixture.")
     v2 = pipe.record_falsifier_verdict(
@@ -224,33 +228,18 @@ def test_gate_brake1_brake2_opposite_family_and_brake3(store: HuntStore, tmp_cfg
     )
     assert any("Negative control" in r["summary"] for r in store.search_facts("Negative"))
 
-    # Brake 3: simulate 10m timeout -> Watchdog sweep -> Neon FINAL_SUBMIT_GATE -> auto_submitted_neon
-    past_due = utc_now_iso(offset_seconds=-120)
-    store.conn.execute("UPDATE claims SET auto_submit_after=? WHERE claim_id='clm_ok'", (past_due,))
+    # Brake 3 (ADR-0009): Neon's approval is saved; silence past the timer files it, once
+    store.conn.execute("UPDATE claims SET auto_submit_after=?, severity_est='high' WHERE claim_id='clm_ok'", (utc_now_iso(offset_seconds=-120),))
     store.conn.commit()
-    # No reviewer connected: hold, never submit
-    submits_before = len(driver.calls)
-    wd = Watchdog(store, pipe, config=tmp_cfg, notifier=lambda t, d: alerts.append((t, d)))
-    assert wd.sweep_expired_submit_timers()[0]["human_status"] == "held"
-    assert len(driver.calls) == submits_before
-    store.conn.execute("UPDATE claims SET human_status='pending' WHERE claim_id='clm_ok'")
-    store.conn.commit()
-
-    report = tmp_path / "final_report.md"
-    report.write_text("# Finding", encoding="utf-8")
-    pipe.final_submit_gate_invoker = lambda claim, prog: FinalSubmitGateDecision(
-        claim_id=claim["claim_id"],
-        program_handle=prog["handle"],
-        verdict="SUBMIT_APPROVED",
-        policy_exclusion_check="pass",
-        dedup_check="clear",
-        polished_title="Finding",
-        polished_markdown_path=str(report),
+    approved = FinalSubmitGateDecision(
+        claim_id="clm_ok", program_handle="acme-sec", verdict="SUBMIT_APPROVED", policy_exclusion_check="pass",
+        dedup_check="clear", polished_title="Finding", polished_markdown_path="", polished_markdown="## Summary\nIt is.",
     )
-    swept = wd.sweep_expired_submit_timers()
-    assert len(swept) == 1
-    assert swept[0]["human_status"] == "auto_submitted_neon"
-    assert "987654" in swept[0]["submission_url"]
+    assert pipe.record_final_look("clm_ok", approved) == "submit_approved"
+    assert store.get_claim("clm_ok")["human_status"] == "pending"
+    filed = pipe.file_approved("clm_ok")
+    assert filed["human_status"] == "auto_submitted_neon" and "987654" in filed["submission_url"]
+    assert pipe.file_approved("clm_ok") is None
 
     # CAPTCHA wall sets captcha_paused immediately without bypass
     _seed_claim_case(store, tmp_path, claim_id="clm_cap")
@@ -260,6 +249,10 @@ def test_gate_brake1_brake2_opposite_family_and_brake3(store: HuntStore, tmp_cfg
         submitter=BountyChromeSubmitter(tmp_cfg, driver=FakeBountyDriver(captcha=True)),
         notifier=lambda t, d: alerts.append((t, d)),
     )
+    with pytest.raises(ValueError, match="hasn't passed both brakes"):  # nothing unchecked is approved
+        cap_pipe.apply_human_decision("clm_cap", "approve")
+    store.conn.execute("UPDATE claims SET mech_gate_status='pass', falsifier_verdict='stage' WHERE claim_id='clm_cap'")
+    store.conn.commit()
     cap_res = cap_pipe.apply_human_decision("clm_cap", "approve")
     assert cap_res["status"] == "captcha_paused"
     assert store.get_claim("clm_cap")["human_status"] == "captcha_paused"
@@ -361,7 +354,7 @@ def test_watchdog_stall_rotation_agy_backoff_and_post_run_review(store: HuntStor
         )
     )
     rot = wd.check_stalled_runs()
-    assert rot and rot[0]["action"] == "rotate" and rot[0]["next_family"] != "zhipu"
+    assert rot and rot[0]["action"] == "rotate" and rot[0]["next_family"] not in ("", "zhipu")
     assert wd.record_agy_quota_failure("429 quota exceeded") == 60
     assert wd.record_agy_quota_failure("429 quota exceeded") == 120
 

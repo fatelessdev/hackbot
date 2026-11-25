@@ -100,6 +100,11 @@ def fake_curl(monkeypatch: pytest.MonkeyPatch) -> type[FakeCurlSession]:
     FakeCurlSession.instances = []
     FakeCurlSession.routes = {}
     monkeypatch.setattr(gateway, "CurlAsyncSession", FakeCurlSession)
+
+    async def public(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(gateway, "resolve_for_pin", public)
     return FakeCurlSession
 
 

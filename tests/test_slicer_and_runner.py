@@ -149,13 +149,7 @@ def test_4lane_scheduler_0_48h_split_fast_pass_conveyor_and_deep_swarm(store: Hu
 
     # fast_pass leaves slice 'queued' with fast_pass_done=1 so conveyor inspects it afterward
     fp_hyp = fp_dispatch.pointer_envelope.assigned_hyp_ids[0]
-    sched.record_fast_pass_finding(
-        "tgt_drop",
-        fp_hyp,
-        "clm_fp_1",
-        twin_note="Check sibling batch_debit",
-        rejected_ratchet_reason="Missing negative control",
-    )
+    store.mark_fast_pass_done(fp_hyp)
     row = store.get_hypothesis(fp_hyp)
     assert row is not None and row["fast_pass_done"] == 1 and row["status"] == "queued"
 

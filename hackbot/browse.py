@@ -124,8 +124,10 @@ class BrowserABroker:
         action: str,
         args: dict[str, Any],
         scope_checker: ScopeChecker,
+        *,
+        workspace_dir: Path | str | None = None,
     ) -> dict[str, Any]:
-        if action == "goto" and args.get("url"):
+        if args.get("url"):
             dec = scope_checker.check_url(str(args["url"]))
             if not dec.allowed:
                 return {"ok": False, "error": f"scope denied: {dec.reason}"}
@@ -173,7 +175,9 @@ class BrowserABroker:
             flow_ids.append(flow_id)
 
         excerpt_name = f"dom_{flow_ids[-1] if flow_ids else new_ulid('dom_')}.txt"
-        excerpt_path = self.config.var_dir / "logs" / excerpt_name
+        # Inside the run's own folder (the sandbox can't see ~/hackbot/var), and in the answer.
+        base = Path(workspace_dir) if workspace_dir else self.config.var_dir / "logs"
+        excerpt_path = base / ".hb" / excerpt_name if workspace_dir else base / excerpt_name
         excerpt_path.parent.mkdir(parents=True, exist_ok=True)
         dom_text = str(raw.get("dom_text", ""))[:8192]
         excerpt_path.write_text(dom_text, encoding="utf-8")
@@ -182,6 +186,7 @@ class BrowserABroker:
             "ok": bool(raw.get("ok", True)),
             "flow_ids": flow_ids,
             "dom_excerpt_path": str(excerpt_path),
+            "dom_excerpt": dom_text[:2000],
             "status": int(raw.get("captured_flows", [{}])[-1].get("status", 200)) if raw.get("captured_flows") else 200,
         }
 

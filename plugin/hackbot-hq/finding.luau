@@ -168,7 +168,7 @@ return function(zeron: any, hb: any, P: any): any
 		end
 
 		local function foot(f: any): Node
-			local open = f.stage == "agreed" and (f.human == "pending" or f.human == "held")
+			local open = f.stage == "agreed" and (f.human == "pending" or f.human == "held" or f.human == "captcha_paused")
 			local function said(): string
 				local now = d:get()
 				return if now then now.filing.words else ""
@@ -249,7 +249,7 @@ return function(zeron: any, hb: any, P: any): any
 			h_full = true,
 			ui.presence(function(): string
 				local f = d:get()
-				return if f then `{f.stage}|{f.human}|{f.split}|{f.filing.state}` elseif err:get() then "failed" else "loading"
+				return if f then `{f.stage}|{f.human}|{f.split}|{f.filing.state}|{if f.final then f.final.verdict else ""}` elseif err:get() then "failed" else "loading"
 			end, function(kind: string): Node
 				if kind == "loading" then
 					return ui.column { w_full = true, py = "$space.8", items = "center", label = "Finding", status.Spinner { size = 16 } }

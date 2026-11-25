@@ -89,10 +89,12 @@
 
 | Stage | Done | Left |
 |---|---|---|
-| **1. Core, airgap, source code** | Daemon and Hackbot built and installed; gateway, sandbox, offline toolchains; unattended loop (`hb orchestrator --hq`); Brakes 1 and 2 run live on made-up findings; Neon's final look run live on one | The smoke hunt on `Arc (S1, M2)`; automatic `POST_RUN_REVIEW` (the code exists, nothing calls Neon for it yet); Discord alerts (no webhook set) |
-| **2. Live web, filing** | Code for `hb browse`, sweep, OTP and scope, tested offline only | Platform sign-ins in `bounty-chrome`; OTP inbox; the filing agent (ADR-0009); live web runs (the loop refuses web targets); first 3 VDPs |
-| **3. Hackbot HQ, memory** | The page, side tab, sidebar count, auto-submit switch, Zeron `account-rotate` | RAM and swap benchmark with real swarms, then raise `deep_swarm_max`; the chip on agents' chats |
+| **1. Core, airgap, source code** | Daemon and Hackbot built and installed; gateway, sandbox, offline toolchains (Foundry proven offline in Brake 1); unattended loop; Brakes 1 and 2, Neon's final look and `POST_RUN_REVIEW` each run live on made-up code; stall rotation; resource pools; Neon's audit fixed (ADR-0010) | The smoke hunt on `Arc (S1, M2)`; Discord alerts (no webhook set) |
+| **2. Live web, filing** | Sweep, replay, scope, rate limits, recon tested offline; OpenCode Browse connected for filing | Intake command; Browser A's real driver; OTP; test sessions; the filing agent (ADR-0009); the loop refuses web targets; first 3 VDPs |
+| **3. Hackbot HQ, memory** | The page, side tab, sidebar count, auto-submit switch; the Workstream pieces of V6.1 section 3.3 (H tile, composer link, Profile tab); Zeron `account-rotate` | One swarm measured 2026-11-25 (lead and 3 agents on DeepSeek, three Rust builds at once in the airgap, 12 minutes): Droid 1.2 GB at most, builds 9.0 GB, at worst 3.3 GB RAM free, swap up from 2.0 to 6.9 GB, full memory stall 6% at worst, no guard stop. Each build stopped at its last crate (files left out of the copy), so final linking was not measured. `deep_swarm_max` stays 1: the builds cost the memory, nothing limits how many run, and two swarms were not tried. Beyond the spec: a chip on solo hunters' chats |
 | **4. Eval #2** | Candidate models reachable from Droid | The whole evaluation (Operator: later), then lock the roles |
+
+`POST_RUN_REVIEW` as built: once per whole target (every slice looked at, nothing running), at most twice; only places that exist in the code are hunted; a parked target stays in Hackbot HQ and Start brings it back. A target the Operator adds counts as high-EV (`hq.OPERATOR_EV`). Skill edits since 396ed7f were reviewed by Neon xhigh and Carbon high (2026-11-25): the hunt skills' `--title/--summary` approved by both; `bb-final-submit-gate` changed as both asked.
 
 ---
 

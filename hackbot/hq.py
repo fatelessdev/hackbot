@@ -21,9 +21,10 @@ from hackbot.store import HuntStore
 from hackbot.util import compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
 
 NOTE = "NOTE FROM THE OPERATOR: "
-LANES = {"fast_pass": "quick", "conveyor": "deep", "deep_swarm": "swarm", "brake2_falsify": "review", "final_submit_gate": "review"}
+LANES = {"fast_pass": "quick", "conveyor": "deep", "deep_swarm": "swarm", "brake2_falsify": "review", "final_submit_gate": "review", "post_run_review": "review"}
 SURFACES = {"code": "source code", "web3": "smart contracts", "web": "live web"}
 MAX_PARALLEL = 8
+OPERATOR_EV = 5.0  # the person picked it: worth Neon's review when it comes back empty
 KINDS = {  # the common weaknesses, in words
     "CWE-22": "Reaches files it shouldn't", "CWE-78": "Runs a command it shouldn't", "CWE-79": "Runs someone's script",
     "CWE-89": "Changes a database query", "CWE-190": "A number overflows", "CWE-285": "Missing permission check",
@@ -51,6 +52,7 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
         "hunting": [str(t) for t in saved.get("hunting", [])],
         "max_parallel": max(1, min(MAX_PARALLEL, int(saved.get("max_parallel", 1)))),
         "auto_submit": bool(saved.get("auto_submit", False)),  # files nothing until the person says so
+        "retry": int(saved.get("retry", 0)),  # bumped by "Try again": the loop clears what it paused
     }
 
 
@@ -107,7 +109,8 @@ def claim_stage(c: Any) -> str:
 def slice_state(h: Any, claims: list[Any], running: list[Any]) -> str:
     """``you`` ``stuck`` ``swarm`` ``deep`` ``quick`` ``done`` ``skim`` ``none``: one per slice, the most pressing."""
     stages = [claim_stage(c) for c in claims]
-    if "agreed" in stages or "question" in stages:
+    # Waiting for the person: not one they've put on hold.
+    if any(claim_stage(c) in ("agreed", "question") and c["human_status"] in ("pending", "captcha_paused") for c in claims):
         return "you"
     mine = [r for r in running if h["hyp_id"] in _hyps(r)]
     if h["status"] == "blocked" or any(int(r["loop_strike_count"]) > 0 for r in mine):
@@ -141,6 +144,8 @@ def model_name(model: Any) -> str:
     words = str(model or "").split("/")[-1].removeprefix("custom:").removeprefix("opencode-go-").removeprefix("claude-plan-").removesuffix("-contributor")
     if words != words.lower():
         return words
+    if "neon" in words:
+        return "Neon"
     known = {"deepseek": "DeepSeek", "glm": "GLM", "mimo": "MiMo", "gpt": "GPT", "opencode": "OpenCode"}
     out = " ".join(known.get(w, w[:1].upper() + w[1:]) for w in words.split("-") if w)
     out = re.sub(r"(?<=\d) (?=\d)", ".", out)
@@ -240,6 +245,11 @@ def activity(store: HuntStore, cfg: HackbotConfig, *, limit: int = 3) -> list[di
             }.get(str(e.get("verdict")), {"icon": "chat-round-line", "title": "Reviewer has a question"})
         elif kind == "final_look":
             item |= {"icon": "shield-check", "title": "Neon agreed"} if e.get("verdict") == "submit_approved" else {"icon": "info-circle", "title": "Neon wasn't sure"}
+        elif kind == "post_run_review":
+            item |= {
+                "PROMOTE_WORKSTREAM": {"icon": "working", "title": "Neon asked for a swarm"},
+                "DISPATCH_SLICE": {"icon": "working", "title": "Neon found one more place to look"},
+            }.get(str(e.get("action")), {"icon": "check", "title": "Neon parked it: nothing left to try"})
         elif kind == "filed":
             item |= {"icon": "check", "title": "Filed a report"}
         elif kind in ("not_filed", "file_error"):
@@ -288,10 +298,10 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "about": SURFACES.get(str(t["surface_type"]), str(t["surface_type"])),
         "hunting": tid in settings["hunting"],
         "started": bool(mine) or any(s["state"] not in ("none",) for s in strip),
-        "paused": paused,
+        "paused": paused or ("Parked: Neon found nothing left to try" if t["status"] == "archived" else ""),
         "strip": strip,
         "lanes": {k: lanes.count(k) for k in ("quick", "deep", "swarm", "review") if lanes.count(k)},
-        "for_you": sum(1 for c in claims if claim_stage(c) == "agreed" and c["human_status"] == "pending"),
+        "for_you": sum(1 for c in claims if claim_stage(c) == "agreed" and c["human_status"] in ("pending", "captcha_paused")),
         "questions": sum(1 for c in claims if claim_stage(c) == "question"),
         "age": _age(t["updated_at"]),
         "spent": int(t["spent_reqs"]),
@@ -325,7 +335,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
         "agents": agents,
         "waiting": waiting,
-        "targets": [_target_row(store, t, running, settings, hb) for t in store.list_targets() if t["status"] != "archived"],
+        "targets": [_target_row(store, t, running, settings, hb) for t in store.list_targets()],
         "week": week(store),
         "activity": activity(store, cfg),
     }
@@ -423,6 +433,9 @@ def set_paused(cfg: HackbotConfig, paused: bool) -> dict[str, Any]:
 def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) -> dict[str, Any]:
     if not store.get_target(target_id):
         raise KeyError(f"target {target_id} not found")
+    if on:  # Start brings a parked target back
+        store.conn.execute("UPDATE targets SET status='queued' WHERE target_id=? AND status='archived'", (target_id,))
+        store.conn.commit()
     now = [t for t in read_settings(cfg)["hunting"] if t != target_id]
     return {"ok": True, "settings": write_settings(cfg, hunting=[*now, target_id] if on else now)}
 
@@ -430,6 +443,11 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
 def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str, Any]:
     _mark(store, "You turned auto-submit on" if on else "You turned auto-submit off")
     return {"ok": True, "settings": write_settings(cfg, auto_submit=on)}
+
+
+def retry(cfg: HackbotConfig) -> dict[str, Any]:
+    """Try again what the loop paused (a target's failed run, reviews, Neon) without pausing everything first."""
+    return {"ok": True, "settings": write_settings(cfg, retry=read_settings(cfg)["retry"] + 1)}
 
 
 def set_limit(cfg: HackbotConfig, n: int) -> dict[str, Any]:
@@ -475,7 +493,10 @@ def decide(store: HuntStore, cfg: HackbotConfig, claim_id: str, action: str, rea
             raise ValueError("only a finding that passed both checks can be approved")
         store.update_human_and_submit_gate(claim_id, human_status="approved", human_reason=reason or noted or "Approved in Hackbot HQ")
         _mark(store, "You approved a finding", claim_id=claim_id)
-        return {"ok": True, "report": report_markdown(store, claim_id)}
+        saved = cfg.var_dir / "claims" / claim_id / "final_report.json"
+        neon = safe_json_loads(saved.read_text(encoding="utf-8"), {}) if saved.is_file() else {}
+        report = f"# {neon['title']}\n\n{neon['body']}\n" if neon.get("title") and neon.get("body") else report_markdown(store, claim_id)
+        return {"ok": True, "report": report}
     VerificationPipeline(store, config=cfg).apply_human_decision(claim_id, action, reason=reason or noted)
     if action == "dismiss" and reason and reason.strip():
         t = store.get_target(str(c["target_id"]))
@@ -528,6 +549,7 @@ async def ask(store: HuntStore, cfg: HackbotConfig, claim_id: str) -> dict[str, 
     if harness != DEFAULT_DROID_HARNESS:
         raise ValueError("asking needs a reviewer that runs in Hackbot's sandbox")
     cwd = cfg.work_dir / f"ask_{claim_id}"
+    shutil.rmtree(cwd, ignore_errors=True)  # one at a time per finding, never piling up
     shutil.copytree(Path(str(c["bundle_dir"])), cwd / "bundle", dirs_exist_ok=True)
     d = finding_detail(store, claim_id)
     (cwd / "finding.json").write_text(json.dumps({k: d[k] for k in ("title", "summary", "severity", "cwe", "where", "repro", "control", "reviewer", "final", "split")}, indent=1), encoding="utf-8")
@@ -539,7 +561,6 @@ async def ask(store: HuntStore, cfg: HackbotConfig, claim_id: str) -> dict[str, 
 
 def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> dict[str, Any]:
     """A local source repository as a target: sliced, and not hunted until the person starts it."""
-    from hackbot.slicer import TargetSlicer
 
     repo = repo.expanduser().resolve()
     name = "-".join(name.split()) or repo.name
@@ -552,7 +573,9 @@ def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> d
     now = utc_now_iso()
     web3 = (repo / "foundry.toml").is_file()
     store.upsert_program(Program(program_id=pid, platform="oss", handle=name, scope_json=json.dumps(scope, sort_keys=True), approved_scope_hash=compute_scope_hash(scope), approved_by="operator", updated_at=now))
-    store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", exec_mode="conveyor", updated_at=now))
-    _brief, hyps = TargetSlicer(store, cfg).slice_and_queue(tid, repo, max_slices=30)
+    store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", exec_mode="conveyor", ev_score=OPERATOR_EV, updated_at=now))
+    from hackbot.runner import LaneScheduler
+
+    hyps = LaneScheduler(store, config=cfg).stage0_prepare(tid, repo_root=repo, max_slices=30)
     _mark(store, "You added a target", target_id=tid)
     return {"ok": True, "target": tid, "slices": len(hyps)}

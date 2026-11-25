@@ -253,3 +253,223 @@ def test_live_web_targets_are_refused(store: HuntStore, tmp_cfg: HackbotConfig) 
 @pytest.mark.parametrize("text", ['{"claim_id":"other","verdict":"STAGE"}', '{"claim_id":"c","verdict":"MAYBE"}', "{broken", ""])
 def test_only_a_verdict_on_this_claim_counts(text: str) -> None:
     assert parse_falsifier_decision(text, "c") is None
+
+
+# ---------------------------------------------------------------- Neon's review of a target that came back empty
+def _empty(store: HuntStore, cfg: HackbotConfig, tmp_path: Path, **answer: Any) -> tuple[Orchestrator, FakeDaemon, Path]:
+    """A worth-it target whose one slice a deep pass ended without a claim, and Neon answering *answer*."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.rs").write_text("fn a() {}\n", encoding="utf-8")
+    _seed_claim_case(store, tmp_path, claim_id="clm_no", builder_family="deepseek")
+    store.conn.execute("UPDATE claims SET mech_gate_status='fail'")
+    store.conn.execute("UPDATE hypotheses SET status='dead_end', blocker_reason='guarded', slice_spec_json=?", (json.dumps({"repo_root": str(repo)}),))
+    store.conn.execute("UPDATE targets SET freshness_tier='normal', ev_score=?, surface_type='code'", (hq.OPERATOR_EV,))
+    store.conn.commit()
+    hq.write_settings(cfg, paused=False, hunting=["tgt_gate"])
+    daemon = FakeDaemon(lambda c: says(""))
+    daemon.final = lambda subject: says(json.dumps({"target_id": subject, "new_facts": [{"fact_kind": "auth", "summary": "Every route checks the owner"}], **answer}))
+    orch = _orch(store, cfg, daemon, [], follow_hq=True)
+    orch.scheduler.plan_dispatches = lambda _t, **_: []  # type: ignore[method-assign]
+    return orch, daemon, repo
+
+
+def _proposed(store: HuntStore) -> list[Any]:
+    return [h for h in store.list_hypotheses("tgt_gate") if h["source"] == "post_run_review"]
+
+
+PLACE = {"endpoint_or_commit": "src/a.rs::a", "boundary": "owner check", "domain_skill": "nonsense"}
+
+
+@pytest.mark.parametrize(("action", "places", "mode", "kept"), [("DISPATCH_SLICE", 3, "conveyor", 1), ("PROMOTE_WORKSTREAM", 3, "deep_swarm", 2)])
+def test_neon_reviews_an_empty_target_and_its_slices_can_be_hunted(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, action: str, places: int, mode: str, kept: int) -> None:
+    orch, daemon, repo = _empty(store, tmp_cfg, tmp_path, target_action=action, proposed_hypotheses=[PLACE] * places)
+    _ticks(orch, 2)
+    got = _proposed(store)
+    assert len(got) == kept and store.get_target("tgt_gate")["exec_mode"] == mode
+    assert all(json.loads(h["slice_spec_json"])["repo_root"] == str(repo) and h["domain_skill"] == "bb-hunt-code" for h in got)
+    assert any("checks the owner" in r["summary"] for r in store.search_facts("owner"))
+    _ticks(orch, 3)
+    assert len(daemon.looks) == 1  # its slices wait to be hunted: no second review
+
+
+def test_a_review_waits_for_the_whole_target_and_has_a_last_word(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, daemon, _repo = _empty(store, tmp_cfg, tmp_path, target_action="DISPATCH_SLICE", proposed_hypotheses=[PLACE])
+    for sql in ("UPDATE hypotheses SET status='queued'", "UPDATE hypotheses SET status='dead_end'; UPDATE claims SET mech_gate_status='pending', human_status='pending'"):
+        store.conn.executescript(sql)
+        orch.verify_claims = lambda: None  # type: ignore[method-assign]
+        _ticks(orch, 1)
+        assert not daemon.looks
+    store.conn.executescript("UPDATE claims SET mech_gate_status='fail'")
+    for _ in range(6):
+        _ticks(orch, 2)
+        store.conn.executescript("UPDATE hypotheses SET status='dead_end'")
+    assert len(daemon.looks) == 2
+
+
+@pytest.mark.parametrize("answer", [{"target_action": "DISPATCH_SLICE", "proposed_hypotheses": [{**PLACE, "endpoint_or_commit": w}]} for w in ("src/missing.rs", "../../etc/passwd", "/etc/passwd", "")] + [{"target_action": "PROMOTE_WORKSTREAM", "proposed_hypotheses": []}, {"target_action": "DELETE"}])
+def test_a_review_naming_nothing_real_changes_nothing(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, answer: dict[str, Any]) -> None:
+    orch, _daemon, _repo = _empty(store, tmp_cfg, tmp_path, **answer)
+    before = dict(store.get_target("tgt_gate"))
+    _ticks(orch, 3)
+    assert not _proposed(store) and dict(store.get_target("tgt_gate")) == before
+
+
+def test_a_parked_target_stays_in_sight_and_start_brings_it_back(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, _daemon, _repo = _empty(store, tmp_cfg, tmp_path, target_action="ARCHIVE", proposed_hypotheses=[PLACE])
+    _ticks(orch, 2)
+    (t,) = hq.snapshot(store, tmp_cfg)["targets"]
+    assert not t["hunting"] and t["paused"].startswith("Parked") and not _proposed(store)
+    hq.set_hunting(store, tmp_cfg, "tgt_gate", True)
+    (t,) = hq.snapshot(store, tmp_cfg)["targets"]
+    assert t["hunting"] and t["paused"] == ""
+
+
+def test_a_target_that_found_something_is_not_reviewed(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, daemon, _repo = _empty(store, tmp_cfg, tmp_path, target_action="ARCHIVE")
+    store.conn.executescript("UPDATE claims SET mech_gate_status='pass', falsifier_verdict='reject'")
+    _ticks(orch, 2)
+    assert not daemon.looks
+
+
+# ---------------------------------------------------------------- stuck agents
+class Quiet(FakeDaemon):
+    """Daemon with one chat that stays working, last heard from *quiet* seconds ago."""
+
+    def __init__(self) -> None:
+        super().__init__(lambda c: says(""))
+        self.quiet, self.sent = 0, []
+
+    async def list_sessions(self) -> list[dict[str, Any]]:
+        return [{"chatId": "c1", "status": "working", "updatedAt": utc_now_iso(offset_seconds=-self.quiet)}]
+
+    async def request(self, method: str, params: dict[str, Any]) -> Any:
+        self.sent.append(params["command"]["kind"])
+
+
+def _running(store: HuntStore, cfg: HackbotConfig, tmp_path: Path, kind: str, scope: str) -> tuple[Orchestrator, Quiet]:
+    _seed_claim_case(store, tmp_path, claim_id="clm_x", builder_family="deepseek")
+    store.conn.execute("UPDATE claims SET mech_gate_status='pass', falsifier_verdict='pending'")
+    store.conn.execute("UPDATE hypotheses SET status='running', assigned_run_id='run_clm_x'")
+    store.conn.execute("UPDATE runs SET status='running', chat_id='c1', task_kind=?, token_scope=?, assigned_hyp_ids_json=?, scoped_claim_id='clm_x'", (kind, scope, '["hyp_clm_x"]'))
+    store.conn.commit()
+    daemon = Quiet()
+    return _orch(store, cfg, daemon, []), daemon
+
+
+def _quiet(store: HuntStore, orch: Orchestrator, daemon: Quiet, seconds: int) -> Any:
+    daemon.quiet = seconds
+    store.conn.execute("UPDATE runs SET last_progress_at=? WHERE run_id='run_clm_x'", (utc_now_iso(offset_seconds=-seconds),))
+    store.conn.commit()
+    _ticks(orch, 4)
+    return store.get_run("run_clm_x")
+
+
+def test_a_quiet_hunter_is_nudged_once_then_replaced_by_another_family(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, daemon = _running(store, tmp_cfg, tmp_path, "conveyor", "hunter")
+    assert _quiet(store, orch, daemon, 200)["status"] == "running" and daemon.sent == []
+    assert _quiet(store, orch, daemon, 400)["status"] == "running" and daemon.sent == ["steer"]
+    assert _quiet(store, orch, daemon, 700)["status"] == "running" and daemon.sent == ["steer"]
+    assert _quiet(store, orch, daemon, 1000)["status"] == "rotated"
+    _ticks(orch, 2)
+    assert daemon.sent == ["steer", "interrupt"]  # the replaced agent is stopped, once
+    tgt = dict(store.get_target("tgt_gate"))
+    nxt = orch.scheduler._create_dispatch(tgt, task_kind="conveyor", resource_class="heavy_compute", role="conveyor", skill_name="bb-hunt-code", model_id="custom:opencode-go-deepseek-v4.1-flash", hyps=[dict(store.get_hypothesis("hyp_clm_x"))], allow_subagents=False)
+    assert nxt.run.model_family not in ("deepseek", tmp_cfg.select_brake2_verifier(nxt.run.model_family)[1])
+
+
+def test_a_hunter_that_moves_again_starts_over_its_strikes(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, daemon = _running(store, tmp_cfg, tmp_path, "conveyor", "hunter")
+    _quiet(store, orch, daemon, 400)
+    orch._nudged.clear()
+    daemon.quiet = 0
+    _ticks(orch, 1)
+    assert store.get_run("run_clm_x")["loop_strike_count"] == 0
+
+
+@pytest.mark.parametrize("kind", ["brake2_falsify", "final_submit_gate"])
+def test_a_long_review_is_not_lost_and_a_dead_one_pauses_its_kind(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, kind: str) -> None:
+    orch, daemon = _running(store, tmp_cfg, tmp_path, kind, "falsifier")
+    for minutes in range(1, 30):  # half an hour of work, always moving
+        store.conn.execute("UPDATE runs SET last_progress_at=?", (utc_now_iso(offset_seconds=-320),))
+        store.conn.commit()
+        daemon.quiet = 1
+        _ticks(orch, 1)
+    assert store.get_run("run_clm_x")["status"] == "running"
+    assert _quiet(store, orch, daemon, 1000)["status"] == "errored"
+    assert "stopped answering" in (orch.finals_paused if kind == "final_submit_gate" else orch.reviews_paused)
+    assert "interrupt" in daemon.sent and "steer" not in daemon.sent
+
+
+def test_rotation_never_picks_the_reviewers_own_family(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    tmp_cfg.brake2_default_for_non_anthropic = ("custom:opencode-go-muse-spark-1.3-contributor", "muse", "acp.daemon-droid")
+    from hackbot.runner import next_model
+
+    seen: set[str] = set()
+    while got := next_model(tmp_cfg, seen):
+        seen.add(got[1])
+    assert seen == {"zhipu", "deepseek", "xiaomi"}
+
+
+# ---------------------------------------------------------------- what the specs promise of the loop
+def test_a_stopped_claim_tells_the_hunters_why_and_reopens_its_slice_once(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    for n, cid in enumerate(("clm_a", "clm_b")):
+        _seed_claim_case(store, tmp_path, claim_id=cid, builder_family="deepseek")
+        store.conn.execute("UPDATE claims SET hyp_id='hyp_clm_a', mech_gate_status='fail' WHERE claim_id=?", (cid,))
+        store.conn.execute("UPDATE hypotheses SET status='claimed' WHERE hyp_id='hyp_clm_a'")
+        orch = _orch(store, tmp_cfg, FakeDaemon(lambda c: says("")), [])
+        orch._return_slice(store.get_claim(cid), f"Brake 1 stopped a claim here: exit {n}")
+        assert store.get_hypothesis("hyp_clm_a")["status"] == ("queued" if n == 0 else "claimed")
+    assert len(store.search_facts("stopped")) == 2
+
+
+def test_a_slice_with_a_live_claim_stays_closed(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    for cid in ("clm_a", "clm_b"):
+        _seed_claim_case(store, tmp_path, claim_id=cid, builder_family="deepseek")
+    store.conn.executescript("UPDATE claims SET hyp_id='hyp_clm_a'; UPDATE claims SET mech_gate_status='fail' WHERE claim_id='clm_a'; UPDATE claims SET mech_gate_status='pass' WHERE claim_id='clm_b'; UPDATE hypotheses SET status='claimed'")
+    _orch(store, tmp_cfg, FakeDaemon(lambda c: says("")), [])._return_slice(store.get_claim("clm_a"), "x")
+    assert store.get_hypothesis("hyp_clm_a")["status"] == "claimed"
+
+
+def test_a_quick_pass_out_of_time_is_stopped_and_hands_its_slice_on(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, daemon = _running(store, tmp_cfg, tmp_path, "fast_pass", "hunter")
+    store.conn.execute("UPDATE hypotheses SET status='queued', fast_pass_done=0")
+    store.conn.execute("UPDATE runs SET started_at=?", (utc_now_iso(offset_seconds=-(tmp_cfg.fast_pass_ttl_seconds + 5)),))
+    store.conn.commit()
+    daemon.quiet = 1
+    _ticks(orch, 1)
+    h = store.get_hypothesis("hyp_clm_x")
+    assert daemon.sent == ["interrupt"] and store.get_run("run_clm_x")["status"] == "completed"
+    assert (h["status"], h["fast_pass_done"]) == ("queued", 1)
+
+
+def test_a_claim_no_other_family_can_review_waits_without_stopping_the_loop(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    _seed_claim_case(store, tmp_path, claim_id="clm_m", builder_family="muse")
+    store.conn.execute("UPDATE claims SET mech_gate_status='pass'")
+    store.conn.commit()
+    tmp_cfg.brake2_default_for_non_anthropic = ("custom:opencode-go-muse-spark-1.3-contributor", "muse", "acp.daemon-droid")
+    notes: list[str] = []
+    daemon = FakeDaemon(lambda c: says(""))
+    _ticks(_orch(store, tmp_cfg, daemon, notes), 3)
+    assert notes.count("Hackbot has no reviewer of another family") == 1 and not daemon.reviews
+
+
+def test_neon_out_of_quota_tries_again_by_itself(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    orch, daemon, form = _agreed(store, tmp_cfg, tmp_path)
+    good, daemon.final = daemon.final, lambda cid: [{"kind": "error", "message": "429 quota"}]
+    _ticks(orch, 2)
+    assert orch.finals_paused == "429 quota" and orch.watchdog.agy_cooldown_until
+    daemon.final = good
+    _ticks(orch, 2)
+    assert len(daemon.looks) == 1  # not before its time
+    orch.watchdog.agy_cooldown_until = utc_now_iso(offset_seconds=-1)
+    _ticks(orch, 3)
+    assert len(form.sent) == 1 and orch.watchdog.agy_consecutive_failures == 0
+
+
+def test_a_swarm_takes_the_slices_that_reach_furthest(store: HuntStore) -> None:
+    from hackbot.runner import slice_hardness
+
+    flat = {"slice_spec_json": json.dumps({"state_mutations": ["a"], "cross_crate_consumers": []})}
+    wide = {"slice_spec_json": json.dumps({"state_mutations": [], "cross_crate_consumers": ["x::y"]})}
+    assert slice_hardness(wide) > slice_hardness(flat) > slice_hardness({"slice_spec_json": "{}"})

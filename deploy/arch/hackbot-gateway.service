@@ -17,6 +17,7 @@ ExecStartPre=/usr/bin/mkdir -p %h/.local/share/hackbot/bounty-chrome %h/hackbot/
 ExecStart=%h/hackbot/.venv/bin/hb --socket /run/hackbot/hb.sock daemon
 Restart=on-failure
 RestartSec=5s
+Slice=hackbot-heavy.slice
 StandardOutput=journal
 StandardError=journal
 

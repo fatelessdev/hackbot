@@ -132,8 +132,14 @@ def seal_bundle(
     for p, rel in collected:
         target = dest_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        if p.suffix.lower() in text_exts:
-            raw = p.read_text(encoding="utf-8", errors="replace")
+        raw_bytes = p.read_bytes()
+        try:
+            raw = raw_bytes.decode("utf-8")
+            is_text = b"\x00" not in raw_bytes
+        except UnicodeDecodeError:
+            raw, is_text = "", False
+        if is_text or p.suffix.lower() in text_exts:
+            raw = raw or raw_bytes.decode("utf-8", errors="replace")
             if p.suffix.lower() == ".json":
                 try:
                     parsed = json.loads(raw)

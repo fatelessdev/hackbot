@@ -417,8 +417,11 @@ class HuntStore:
         *,
         ended_at: str | None = None,
         bump_strike: bool = False,
+        clear_strikes: bool = False,
     ) -> None:
         now = utc_now_iso()
+        if clear_strikes:  # it moved again: what came before wasn't a loop
+            self.conn.execute("UPDATE runs SET loop_strike_count=0 WHERE run_id=?", (run_id,))
         if bump_strike:
             self.conn.execute(
                 "UPDATE runs SET status=?, loop_strike_count=loop_strike_count+1, ended_at=COALESCE(?,ended_at) WHERE run_id=?",
@@ -430,6 +433,14 @@ class HuntStore:
                 (status, now, ended_at, run_id),
             )
         self.conn.commit()
+
+    def families_rotated_off(self, hyp_id: str) -> set[str]:
+        """Model families whose run on this slice was replaced: its next run is another's."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT model_family FROM runs WHERE status='rotated' AND EXISTS (SELECT 1 FROM json_each(runs.assigned_hyp_ids_json) WHERE value=?)",
+            (hyp_id,),
+        )
+        return {str(r["model_family"]).lower() for r in rows}
 
     # ------------------------------------------------- sessions & actor_objects
     def upsert_session(self, s: SessionRecord) -> None:
@@ -607,6 +618,10 @@ class HuntStore:
             "SELECT COUNT(*) AS c FROM hypotheses WHERE target_id=? AND status='dead_end'",
             (target_id,),
         ).fetchone()["c"]
+        if p:
+            key = self.twin_key(str(p["handle"]))
+            counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
+            lines.append(f"TWIN: var/twins/{key}/ ({', '.join(counts)}); patterns in var/patterns/")
         lines.append(f"STATE: existing_claims={claims_cnt}, dead_ends={dead_cnt}")
         return lines[:max_lines]
 
@@ -732,6 +747,16 @@ class HuntStore:
         self.conn.execute("UPDATE claims SET submit_note=? WHERE claim_id=?", (note, claim_id))
         self.conn.commit()
 
+    def set_claim_rating(self, claim_id: str, severity: str, cvss: str, note: str) -> None:
+        """Brake 2's own severity and CVSS, when it gave valid ones, and its proof note."""
+        if severity in ("low", "medium", "high", "critical"):
+            self.conn.execute("UPDATE claims SET severity_est=? WHERE claim_id=?", (severity, claim_id))
+        if cvss.startswith("CVSS:"):
+            self.conn.execute("UPDATE claims SET cvss_vector=? WHERE claim_id=?", (cvss, claim_id))
+        if note.strip():
+            self.conn.execute("UPDATE claims SET ratchet_note=? WHERE claim_id=?", (note.strip()[:1000], claim_id))
+        self.conn.commit()
+
     def set_claim_words(self, claim_id: str, title: str, summary: str) -> None:
         self.conn.execute("UPDATE claims SET title=?, summary=? WHERE claim_id=?", (" ".join(title.split())[:120], " ".join(summary.split())[:600], claim_id))
         self.conn.commit()
@@ -829,10 +854,16 @@ class HuntStore:
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 
+    def twin_key(self, program_handle: str) -> str:
+        """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
+        row = self.conn.execute("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,)).fetchone()
+        key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
+        return re.sub(r"[^A-Za-z0-9._-]", "_", key).lstrip(".") or "_"
+
     def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:
             raise ValueError(f"invalid twin kind: {kind!r}")
-        pdir = self.config.twins_dir / program_handle
+        pdir = self.config.twins_dir / self.twin_key(program_handle)
         pdir.mkdir(parents=True, exist_ok=True)
         out = pdir / f"{kind}.txt"
         cleaned = sorted({line.strip() for line in lines if line.strip()})
@@ -840,7 +871,7 @@ class HuntStore:
         return out
 
     def read_twin_sidecar(self, program_handle: str, kind: str) -> list[str]:
-        out = self.config.twins_dir / program_handle / f"{kind}.txt"
+        out = self.config.twins_dir / self.twin_key(program_handle) / f"{kind}.txt"
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
