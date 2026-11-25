@@ -2,7 +2,7 @@
 
 > **Status:** **Hackbot v7.** Replaces v6.1's hunting and verification design (slicing, quick pass, Conveyor, deep swarm, post-run review, Brakes 1 and 2) with one whole-target scout and a prover, checker and tie-breaker (ADR-0012). Neon's final look and the 10-minute auto-submit (ADR-0009) stay. Everything else carries over from v6.1 unless a section says so. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`). Earlier versions: `docs/spec-history/`.
 > **Target Runtime:** Barebones Arch Linux (about 15 GB RAM, 15 GB swap, 12 cores, btrfs `/home` on this machine), `/run/hackbot/hb.sock` (`0600`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App.
-> **Models:** the scout, agent 2, agent 3 and agent 4 each run on a different model; the scout lead chooses its subagents' models. Which model gets which role is chosen later (§8).
+> **Models (Operator, 2026-11-25):** scout lead Muse Spark 1.3, scout subagents MiMo v2.6 Flash, agent 2 DeepSeek V4.1 Flash, agent 3 Neon (Gemini 4 Neon through Antigravity), agent 4 Opus 4.8 (Claude plan), Neon's final look Neon. Every role a different model; changeable in `~/.config/hackbot/env`.
 > **Prompts:** the exact wording of every agent prompt, the coverage hook's message and the report format is in `hackbot-agent-prompts.md`.
 
 ---
@@ -117,6 +117,7 @@ Unchanged from v6.1 except where marked **v7**.
 4. **Hardened bubblewrap (`Execute`):** `bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp`, host tools read-only at `/opt/hb-tools`, the program cache at `/opt/hb-cache` (read-only for the scout, writable for agents 2, 3 and 4), `--bind /run/hackbot/hb.sock`, the strict environment allowlist (`hackbot-implementation-spec.md` §4). **v7 network:** the scout's commands run without network (it doesn't build; web search runs in Droid, outside the sandbox). Agents 2, 3 and 4 get normal internet (`--share-net`) for dependencies and tools, and the program's live hosts resolve nowhere (ADR-0011). **v7:** each `Execute` of agents 2, 3 and 4 runs in its own transient systemd scope (§6.4).
 5. **Workstream launch and proxy hygiene:** `workstream_launch.rs:94-113` honors explicit `autonomyLevel`, `DROID_SESSION_OPTION`, `modelId`, `reasoningEffort`, `scriptMode` and `allowSubagentsInScripts`; headless runs never stall on interactive domain prompts.
 6. **v7: Droid's own Hackbot instructions.** The `hackbot-hq` workstream profile (`droid/src/services/mission-v2/profile.ts`) still tells every session to prove with a reproduction and a negative control, that it has no network, to keep `./bundle/`, to split the target into slices and to submit with `hb claim submit`. It is rewritten for v7 so Droid's system prompt agrees with the prompts and skills (`hackbot-implementation-spec.md` §4).
+7. **v7: Antigravity inside the sandbox (agent 3 = Neon).** Antigravity runs its own commands and file edits in its own process (it never hands them to Daemon), so its whole ACP process runs inside the `hackbot-airgap` bubblewrap with agent 3's roots, network and hosts file. Its Google sign-in has to be inside with it, beside the target's code that agent 3 builds and runs; planted code could read it and send it out. The Operator accepted that risk (2026-11-25) with no extra network limit. Neon also gives the final look on the reports it writes as agent 3.
 
 ---
 
@@ -226,5 +227,5 @@ Deleted: `bb-fast-pass` and `bb-post-run-review` (no job left); `bb-hunt-code`, 
 | Builds | Fixed work folder per role, refreshed per candidate; warm per-role Rust build folder; per-repository change sets with new files; memory-aware build runner | — | The memory reserve, caps and swap caps |
 | Surfaces | `code` and `web3` now; `web` on the same pipeline at Stage 2 | `web` details at Stage 2 | — |
 | Filing | Reports land in HQ; Neon's final look at once; auto-submit after 10 minutes when on (ADR-0009) | — | — |
-| Models | Every role a different model | Which model per role | Measured on the Arc runs |
+| Models | Every role a different model; the Operator's assignment in the header | — | Measured on the Arc runs |
 | Runtime, sandbox, gateway, browser | As v6.1 and ADR-0011, with §4's v7 changes | — | — |

@@ -12,7 +12,7 @@ All host code lives under `hackbot/hackbot/`. **v7** marks what changes.
 
 | Module | Responsibility |
 | :--- | :--- |
-| `config.py` | Arch paths, rate limits (`0.8 RPS/host`, `2.5 RPS` global), the model for each role (scout lead, agents 2, 3, 4: all different models, checked at start; scout subagents' models are the lead's choice), Neon's route, the build runner's memory reserve (default 3 GB) and swap caps, `imaplib` settings. **v7:** the `deep_swarm` semaphore, quick-pass and Conveyor settings are removed. |
+| `config.py` | Arch paths, rate limits (`0.8 RPS/host`, `2.5 RPS` global), the model and harness for each role (scout lead, scout subagents, agents 2, 3, 4, Neon's final look; all different models, checked at start; defaults Muse, MiMo, DeepSeek, Neon on `agy`, Opus 4.8, Neon), Neon's route, the build runner's memory reserve (default 3 GB) and swap caps, `imaplib` settings. **v7:** the `deep_swarm` semaphore, quick-pass and Conveyor settings are removed. |
 | `models.py` | Typed dataclasses and enums for the tables in §2, the Pointer Envelope (§3.1), `hb candidate add` (§3.2), verdicts (§3.4), Neon's final look (§3.9) and `hb browse` messages. **v7:** slice, `POST_RUN_REVIEW` and `CLEAN_ROOM_FALSIFY` types removed. |
 | `store.py` | SQLite WAL store for §2, `facts_fts`, the `<= 50`-line target brief, the sidecars. |
 | `intake.py` | **v7 (small):** `IntakeAdapter`, scope normalizer and `campaign_mode` ranker, writing the v7 `targets` columns (`exec_mode`, budgets and `kill_at` gone; `ev_score` kept for ranking). |
@@ -325,6 +325,7 @@ The host re-checks the answer and saves it (`gate.py` `record_final_look`) into 
 4. **Session identity in the sandbox:** `hackbotAirgap.ts` (`wrapAirgapShellCommand`, `airgapWorkerDescriptor`) sets `HB_SESSION_ID` and `HB_SESSION_TITLE` from the session, because `spawn-agent.ts` gives subagents the lead's `hbCapToken`.
 5. **`workstreamProfile: "hackbot-hq"` (`droid/src/services/mission-v2/profile.ts`) rewritten for v7:** a neutral identity that doesn't demand proofs; the network line follows `hbSandbox.allowNetwork`; no `./bundle/`, slices, `repro_cmd`/`neg_control_cmd` or `hb claim submit`; lead and subagent guidance for whole-target components, `hb candidate add`, no building or proving; the shared folder named.
 6. **Transcripts readable by the host:** the lead's and its children's `.jsonl` and `.settings.json` under `~/.factory/sessions/`, linked by `callingSessionId`/`missionId`, for `coverage.py`.
+7. **Antigravity in the airgap (agent 3 = Neon):** for a `hackbot-airgap` session on the `antigravity` harness, the engine starts `agy_acp_server` itself inside the same bubblewrap and transient scope a Droid command gets (`readOnlyRoots`, `writableRoots`, network, hosts file, `/opt/hb-tools`, `/opt/hb-cache`, `hb.sock`, `HB_CAP_TOKEN`, `HB_SESSION_ID`), with its Google sign-in folder bound in, because Antigravity runs its own tools (version 1.5.16 has no ACP terminal or file calls, and Daemon declines both). The build runner's per-command cgroup is replaced for this session by `hb build` starting each command in a child cgroup of the session's scope. Risk accepted by the Operator (2026-11-25): target code agent 3 runs can read the sign-in.
 
 ---
 
@@ -351,7 +352,7 @@ The host re-checks the answer and saves it (`gate.py` `record_final_look`) into 
 
 ## 7. Build Order
 
-1. Daemon: `profile.ts` for v7, `hbSandbox` `readOnlyRoots`/`writableRoots`/`cgroupSlice`/`cargoTargetDir`, `HB_SESSION_ID`/`HB_SESSION_TITLE`, the per-session stop hook.
+1. Daemon: `profile.ts` for v7, `hbSandbox` `readOnlyRoots`/`writableRoots`/`cgroupSlice`/`cargoTargetDir`, `HB_SESSION_ID`/`HB_SESSION_TITLE`, the per-session stop hook; then Antigravity inside the airgap for agent 3 (§4.7).
 2. Store, `hb candidate`/`hb verdict`/`hb scope`, `pipeline.py` routing, with offline tests.
 3. `workcopy.py`, `buildrunner.py`, `hb build` with its time-outs, the shared folder.
 4. `coverage.py`; `hb ask`/`hb answer`.
