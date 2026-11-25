@@ -1,6 +1,6 @@
 --!strict
 -- The small pieces every Hackbot HQ view draws with: its words, the strip
--- (one segment a slice, or a lead), the page's column, its rows. On Zeron's
+-- (one segment a candidate), the page's column, its rows. On Zeron's
 -- design system throughout; every value is a token.
 
 local Text = require("@ds/text")
@@ -13,19 +13,45 @@ local M = {}
 -- Three hues, and greys: working, needs you, stuck.
 M.YOU, M.STUCK, M.WORKING = "$zeron.tone.info.ink", "$zeron.tone.warning.ink", "$zeron.switch.on"
 
-M.LANE = { quick = "Quick", deep = "Deep", swarm = "Swarm", review = "Review", other = "Agent" } :: { [string]: string }
 M.SEVERITY = { low = "Low", medium = "Medium", high = "High", critical = "Critical" } :: { [string]: string }
--- A slice's state in words, in the order its legend lists them.
+-- A candidate's status in words, in the order its legend lists them.
 M.STATES = {
-	{ key = "you", one = "for you" },
-	{ key = "swarm", one = "swarm" },
-	{ key = "deep", one = "deep" },
-	{ key = "quick", one = "quick" },
-	{ key = "stuck", one = "stuck" },
-	{ key = "done", one = "ruled out" },
-	{ key = "skim", one = "only skimmed" },
-	{ key = "none", one = "not started" },
+	{ key = "reported", one = "reported" },
+	{ key = "tiebreak", one = "with agent 4" },
+	{ key = "checking", one = "with agent 3" },
+	{ key = "proving", one = "with agent 2" },
+	{ key = "queued", one = "waiting" },
+	{ key = "unproved", one = "unproved" },
+	{ key = "closed", one = "dropped" },
 }
+
+-- A target's queue counts as strip segments, in the legend's order, and in
+-- words: "5 candidates · 1 reported · 3 dropped".
+function M.queue_items(queue: any): { any }
+	local out: { any } = {}
+	for _, st in M.STATES do
+		for i = 1, (queue or {})[st.key] or 0 do
+			table.insert(out, { id = `{st.key}{i}`, state = st.key })
+		end
+	end
+	return out
+end
+
+function M.queue_words(queue: any): string
+	local total, out = 0, {} :: { string }
+	for _, st in M.STATES do
+		local n = (queue or {})[st.key] or 0
+		total += n
+		if n > 0 then
+			table.insert(out, `{n} {st.one}`)
+		end
+	end
+	if total == 0 then
+		return "No candidates yet"
+	end
+	table.insert(out, 1, M.count(total, "candidate"))
+	return M.join(out)
+end
 
 function M.state_words(key: string): string
 	for _, s in M.STATES do
@@ -75,11 +101,11 @@ function M.name_text(t: any): Node
 	return ui.text { t, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", wrap = true, min_w = 0 }
 end
 
--- A segment: hollow is skimmed, solid is read properly; grey done, violet
--- running; a running swarm twice as tall. `h` is a plain segment's height.
+-- A segment: violet while an agent has it, blue once reported, grey once
+-- dropped, hollow when nobody could prove it. `h` is its height.
 local function segment(state: string, h: number, dim: () -> boolean, props: { [string]: any }): Node
-	local hollow = state == "quick" or state == "skim"
-	local fill = ({ you = M.YOU, swarm = M.WORKING, deep = M.WORKING, checking = M.WORKING, stuck = M.STUCK, agreed = M.YOU, done = "$text.disabled", stopped = "$text.disabled", none = "$zeron.secondary.bg" } :: { [string]: string })[state]
+	local hollow = state == "unproved"
+	local fill = ({ reported = M.YOU, proving = M.WORKING, checking = M.WORKING, tiebreak = M.WORKING, closed = "$text.disabled", queued = "$zeron.secondary.bg" } :: { [string]: string })[state]
 	return ui.column {
 		grow = 1,
 		basis = 0,
@@ -90,15 +116,15 @@ local function segment(state: string, h: number, dim: () -> boolean, props: { [s
 		on_hover = props.on_hover,
 		on_click = props.on_click,
 		opacity = function(): number
-			return if dim() then 0.35 elseif state == "none" then 0.6 else 1
+			return if dim() then 0.35 elseif state == "queued" then 0.6 else 1
 		end,
 		ui.div {
 			w_full = true,
-			h = if state == "swarm" then h * 2 else h,
+			h = h,
 			rounded = "$radius.sm",
 			bg = if hollow then "#00000000" else fill,
 			border = if hollow then 1 else 0,
-			border_color = if state == "quick" then M.WORKING else "$border.strong",
+			border_color = M.STUCK,
 		},
 	}
 end

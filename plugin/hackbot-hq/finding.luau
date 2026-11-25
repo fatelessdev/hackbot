@@ -1,7 +1,8 @@
 --!strict
--- A finding: what it is, why to believe it, and the decision, pinned at its
--- foot so the proof is read first and the buttons never scroll away. A panel
--- tab beside the page where there's room, else the page itself.
+-- A candidate: what the scout said, each agent's verdict with its proof, the
+-- report and Neon's look at it, and the decision, pinned at its foot so the
+-- proof is read first and the buttons never scroll away. A panel tab beside
+-- the page where there's room, else the page itself.
 
 local Text = require("@ds/text")
 local Badge = require("@ds/badge").Badge
@@ -13,6 +14,9 @@ local status = require("@ds/status")
 return function(zeron: any, hb: any, P: any): any
 	local function mono(t: string, quiet: boolean?): Node
 		return Text { t, literal = true, style = "mono", tone = if quiet then "tertiary" else "primary", wrap = true }
+	end
+	local function words(t: string): Node
+		return Text { t, style = "caption", tone = "secondary", wrap = true }
 	end
 	local function proof(icon: any, ink: any, title: string, under: string, body: { Node }): Node
 		return ui.column {
@@ -32,21 +36,56 @@ return function(zeron: any, hb: any, P: any): any
 				else nil,
 		}
 	end
-	local function ran(run: any): { Node }
-		local out = { mono(run.cmd) }
-		if type(run.out) == "string" and run.out ~= "" then
-			table.insert(out, mono(string.sub(run.out, -600), true))
+	local function ran(label: string, run: any, into: { Node })
+		if type(run) ~= "table" or not run.cmd then
+			return
 		end
-		return out
+		table.insert(into, Text { label, style = "caption", tone = "primary", mt = "$space.2" })
+		table.insert(into, mono(run.cmd))
+		if type(run.out) == "string" and run.out ~= "" then
+			table.insert(into, mono(string.sub(run.out, -600), true))
+		end
+	end
+	local OK, QUIET = "$zeron.tone.success.ink", "$text.tertiary"
+
+	-- One agent's verdict: proved with its exploit and control, dropped by a
+	-- rule, or couldn't prove it.
+	local function verdict(v: any): Node
+		local under = P.join { v.model, P.ago(v.age) }
+		local body: { Node } = {}
+		if v.reason and v.reason ~= "" then
+			table.insert(body, words(v.reason))
+		end
+		if v.verdict == "proved" then
+			ran("Exploit", v.exploit, body)
+			ran("Control", v.control, body)
+			return proof("check-circle", OK, `{v.who} proved it`, under, body)
+		elseif v.verdict == "drop" then
+			local why = if v.duplicate_of then `a duplicate of candidate {v.duplicate_of}` elseif v.why ~= "" then v.why else (v.rule or "")
+			return proof("close-circle", QUIET, `{v.who} dropped it: {why}`, under, body)
+		end
+		return proof("info-circle", P.STUCK, `{v.who} couldn't prove it`, under, body)
 	end
 
-	return ui.component(function(props: { claim: string, changed: (() -> ())?, done: (() -> ())? }): Node
+	local function neon(r: any): Node?
+		if not r then
+			return nil
+		elseif not r.neon then
+			return proof("clock-circle", QUIET, "Neon is looking", "A last look at the rules, at duplicates and at the report", {})
+		elseif r.neon.verdict == "SUBMIT_APPROVED" then
+			return proof("shield-check", OK, "Neon agreed", "A last look at the rules, at duplicates and at the report", {})
+		end
+		return proof("info-circle", P.STUCK, if r.neon.verdict == "REJECT" then "Neon disagreed" else "Neon wasn't sure", "Two models split: you decide", if r.neon.note ~= "" then { words(r.neon.note) } else {})
+	end
+
+	return ui.component(function(props: { id: string, changed: (() -> ())?, done: (() -> ())? }): Node
 		local d = ui.use_state(nil :: any)
 		local err = ui.use_state(nil :: string?)
 		local busy = ui.use_state(nil :: string?)
 		local asking = ui.use_state(false)
+		local filing = ui.use_state(false)
 		local function load()
-			hb({ "hq", "finding", props.claim }, function(data: any, why: string?)
+			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
 				if data then
 					d:set(data)
 				end
@@ -82,24 +121,52 @@ return function(zeron: any, hb: any, P: any): any
 		end
 
 		local function body(f: any): Node
-			local checked = f.repro.exit == 0 and f.control.exit ~= nil and f.control.exit ~= 0
-			local ok, quiet = "$zeron.tone.success.ink", "$text.tertiary"
-			local review: Node
-			if f.split then
-				review = proof("info-circle", P.STUCK, "Two models split", "Reproduced in a sandbox, so the code really does this. They disagree on whether it counts.", {
-					Text { `Reviewer · {f.reviewer.model}`, style = "caption", tone = "primary" },
-					Text { f.reviewer.note, style = "caption", tone = "secondary", wrap = true, mb = "$space.2" },
-					Text { "Final look", style = "caption", tone = "primary" },
-					Text { if f.final then f.final.note else "", style = "caption", tone = "secondary", wrap = true },
-				})
-			elseif f.reviewer.verdict == "stage" then
-				review = proof("shield-check", ok, "A different model agreed", `{f.reviewer.model}, seeing only the evidence`, if f.reviewer.note ~= "" then { Text { f.reviewer.note, style = "caption", tone = "secondary", wrap = true } } else {})
-			elseif f.reviewer.verdict == "reject" then
-				review = proof("close-circle", quiet, "A different model disproved it", f.reviewer.model or "", { Text { f.reviewer.note, style = "caption", tone = "secondary", wrap = true } })
-			elseif f.reviewer.verdict == "needs_clarification" then
-				review = proof("chat-round-line", P.YOU, "The reviewer has a question", f.reviewer.model or "", { Text { f.reviewer.question or "", style = "caption", tone = "secondary", wrap = true } })
-			else
-				review = proof("clock-circle", quiet, "Not reviewed yet", "A different model will try to disprove it", {})
+			local r = f.report
+			local severity = if r then r.severity else ""
+			local proved: any = nil
+			for _, v in f.verdicts do
+				if v.verdict == "proved" then
+					proved = v
+					severity = if severity ~= "" then severity else (v.severity or "")
+				end
+			end
+			local steps: { Node } = {}
+			for _, v in f.verdicts do
+				table.insert(steps, verdict(v))
+			end
+			if #steps == 0 then
+				table.insert(steps, proof("clock-circle", QUIET, "No verdict yet", f.stage, {}))
+			end
+			local look = neon(r)
+			if look then
+				table.insert(steps, look)
+			end
+			local more: { Node } = {
+				Settings.Row { label = "Where", stacked = true, control = mono(table.concat(f.where, "\n")) },
+				Settings.Row { label = "Version", control = Text { f.version, style = "caption", tone = "secondary" } },
+			}
+			if proved and proved.cwe then
+				table.insert(more, Settings.Row { label = "Kind", description = if proved.kind ~= "" then proved.kind else nil, control = Text { proved.cwe, style = "caption", tone = "tertiary" } })
+			end
+			if proved and proved.cvss then
+				table.insert(more, Settings.Row { label = "CVSS", stacked = true, control = mono(proved.cvss, true) })
+			end
+			table.insert(more, Settings.Row {
+				label = "Its folder",
+				description = if proved and #proved.files > 0 then `{P.count(#proved.files, "change set")}, outputs and the report` else "Outputs and the report",
+				on_click = function()
+					act({ "hq", "open", tostring(f.id) }, function() end)
+				end,
+			})
+			for _, v in f.verdicts do
+				if type(v.chat) == "string" and v.chat ~= "" then
+					table.insert(more, Settings.Row {
+						label = `{v.who}'s chat`,
+						on_click = function()
+							zeron.open { session = v.chat }
+						end,
+					})
+				end
 			end
 			return ui.column {
 				w_full = true,
@@ -110,70 +177,45 @@ return function(zeron: any, hb: any, P: any): any
 					ui.row {
 						gap = "$space.2",
 						items = "center",
-						Badge { P.SEVERITY[f.severity] or f.severity, tone = if f.severity == "high" or f.severity == "critical" then "danger" else "neutral" },
-						P.caption(`{f.target} · {string.lower(P.LANE[f.lane] or "an agent")} pass · {P.ago(f.age)}`),
+						if severity ~= "" then Badge { P.SEVERITY[severity] or severity, tone = if severity == "high" or severity == "critical" then "danger" else "neutral" } else nil,
+						P.caption(P.join { f.target, `candidate {f.id}`, f.stage, P.ago(f.age) }),
 					},
-					ui.text { f.title, heading = 2, text_size = "$font.size.xl", line_height = "$font.line.xl", weight = "$font.weight.semibold", wrap = true },
-					if f.summary ~= "" then Text { f.summary, style = "body", tone = "secondary", wrap = true } else nil,
+					ui.text { if r then r.title else f.title, heading = 2, text_size = "$font.size.xl", line_height = "$font.line.xl", weight = "$font.weight.semibold", wrap = true },
+					if f.story ~= "" then Text { f.story, style = "body", tone = "secondary", wrap = true } else nil,
+					P.caption(`Found by {f.by}`),
 				},
-				Settings.Section {
-					title = "Why to believe it",
-					Settings.Group {
-						if checked
-							then proof("check-circle", ok, "It reproduces", "Run again in a sandbox, no AI", ran(f.repro))
-							else proof(if f.repro.exit == nil then "clock-circle" else "close-circle", quiet, if f.repro.exit == nil then "Not checked yet" else "It didn't hold up", if f.repro.exit == nil then "It will be run again in a sandbox" else "Run again in a sandbox, it didn't happen", ran(f.repro)),
-						if checked
-							then proof("check-circle", ok, "The control fails, as it should", "Proves the test doesn't always pass", ran(f.control))
-							else proof(if f.control.exit == nil then "clock-circle" else "close-circle", quiet, "The control", if f.control.exit == nil then "It must fail" elseif f.control.exit == 0 then "It should have failed, and it didn't" else "It failed, as it must", ran(f.control)),
-						review,
-						if not f.split and f.final and f.final.verdict == "submit_approved"
-							then proof("shield-check", ok, "Neon agreed too", "A last look at the rules, at duplicates and at the report", {})
-							else nil,
-					},
-				},
-				Settings.Section {
-					title = "More",
-					Settings.Group {
-						Settings.Row { label = "Where", stacked = true, control = mono(f.where) },
-						if f.kind ~= "" then Settings.Row { label = "Kind", description = f.kind, control = Text { f.cwe, style = "caption", tone = "tertiary" } } else Settings.Row { label = "Kind", control = Text { f.cwe, style = "caption", tone = "secondary" } },
-						Settings.Row {
-							label = "Evidence",
-							description = P.count(#f.files, "sealed file"),
-							on_click = function()
-								act({ "hq", "open", f.claim }, function() end)
-							end,
+				Settings.Section { title = "Why to believe it", Settings.Group(steps) },
+				if r
+					then Settings.Section {
+						title = "The report",
+						description = P.join {
+							`Written by {r.by}`,
+							if r.self_proved then "agent 2 couldn't prove it; agent 3 did" else nil,
+						} :: any,
+						Settings.Group {
+							ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
 						},
-						Settings.Row {
-							label = if f.split then "Ask about this split" else "Ask about this",
-							description = "A fresh chat with the reviewer's model, over the evidence alone",
-							on_click = function()
-								act({ "hq", "ask", f.claim }, function(data: any)
-									if type(data.chat) == "string" then
-										zeron.open { session = data.chat }
-									end
-								end)
-							end,
-						},
-						if f.chat
-							then Settings.Row {
-								label = "Finder's chat",
-								on_click = function()
-									zeron.open { session = f.chat }
-								end,
-							}
-							else nil,
-					},
-				},
+					}
+					else nil,
+				Settings.Section { title = "More", Settings.Group(more) },
 			}
 		end
 
 		local function foot(f: any): Node
-			local open = f.stage == "agreed" and (f.human == "pending" or f.human == "held" or f.human == "captcha_paused")
+			local r = f.report
+			if not r then
+				return ui.div {}
+			end
+			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
 			local function said(): string
 				local now = d:get()
-				return if now then now.filing.words else ""
+				return if now and now.report then now.report.filing.words else ""
 			end
-			local words = ({ approved = "You approved it. Nothing was submitted.", dismissed = "You said it's not a bug.", held = "On hold." } :: { [string]: string })[f.human]
+			local done = ({
+				approved = if r.url then `Filed: {r.url}` else "You approved it. Nothing was submitted.",
+				dismissed = "You said it's not a bug.",
+				held = "On hold.",
+			} :: { [string]: string })[r.operator]
 			return ui.column {
 				w_full = true,
 				shrink = 0,
@@ -187,13 +229,25 @@ return function(zeron: any, hb: any, P: any): any
 					send = "Dismiss",
 					busy = is_busy("dismiss"),
 					on_send = function(text: string)
-						act({ "hq", "dismiss", f.claim, "--reason", text }, function()
+						act({ "hq", "dismiss", tostring(f.id), "--reason", text }, function()
 							asking:set(false)
 							zeron.toast("Saved to what agents learned")
 						end)
 					end,
 				},
-				if words then P.caption(words) else nil,
+				P.Ask {
+					open = filing,
+					placeholder = "The report's URL on the platform",
+					send = "Save",
+					busy = is_busy("submitted"),
+					on_send = function(text: string)
+						act({ "hq", "submitted", tostring(f.id), "--url", (string.gsub(text, "%s", "")) }, function()
+							filing:set(false)
+							zeron.toast("Saved as filed")
+						end)
+					end,
+				},
+				if done then P.caption(done) else nil,
 				ui.show(function(): boolean
 					return said() ~= ""
 				end, P.caption(said)),
@@ -206,17 +260,17 @@ return function(zeron: any, hb: any, P: any): any
 						Button {
 							"Approve & copy",
 							id = "hackbot-hq-approve",
-							tone = if f.split then "secondary" else "primary",
+							tone = if r.split then "secondary" else "primary",
 							size = "sm",
 							busy = is_busy("approve"),
 							on_click = function()
-								act({ "hq", "approve", f.claim }, function(data: any)
+								act({ "hq", "approve", tostring(f.id) }, function(data: any)
 									local copied = pcall(ui.clipboard.write, data.report)
 									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
 								end)
 							end,
 						},
-						if f.human == "held"
+						if r.operator == "held"
 							then nil
 							else Button {
 								"Hold",
@@ -225,7 +279,7 @@ return function(zeron: any, hb: any, P: any): any
 								size = "sm",
 								busy = is_busy("hold"),
 								on_click = function()
-									act({ "hq", "hold", f.claim }, function()
+									act({ "hq", "hold", tostring(f.id) }, function()
 										zeron.toast("On hold")
 									end)
 								end,
@@ -233,10 +287,19 @@ return function(zeron: any, hb: any, P: any): any
 						Button {
 							"Not a bug…",
 							id = "hackbot-hq-notabug",
-							tone = if f.split then "secondary" else "ghost",
+							tone = if r.split then "secondary" else "ghost",
 							size = "sm",
 							on_click = function()
 								asking:set(not asking:peek())
+							end,
+						},
+						Button {
+							"I filed it…",
+							id = "hackbot-hq-filed",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								filing:set(not filing:peek())
 							end,
 						},
 					}
@@ -249,12 +312,16 @@ return function(zeron: any, hb: any, P: any): any
 			h_full = true,
 			ui.presence(function(): string
 				local f = d:get()
-				return if f then `{f.stage}|{f.human}|{f.split}|{f.filing.state}|{if f.final then f.final.verdict else ""}` elseif err:get() then "failed" else "loading"
+				if f then
+					local r = f.report
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{if r.neon then r.neon.verdict else ""}` else ""}`
+				end
+				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node
 				if kind == "loading" then
 					return ui.column { w_full = true, py = "$space.8", items = "center", label = "Finding", status.Spinner { size = 16 } }
 				elseif kind == "failed" then
-					return EmptyState { icon = "danger-triangle", title = "Can't read this finding", body = err:peek() or "", action = { label = "Try again", on_click = load } }
+					return EmptyState { icon = "danger-triangle", title = "Can't read this candidate", body = err:peek() or "", action = { label = "Try again", on_click = load } }
 				end
 				local f = d:peek()
 				return ui.column {

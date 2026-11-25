@@ -1,8 +1,10 @@
 --!strict
--- A target: its strip, whose legend filters its slices; each slice's passes,
--- each its own button; and what agents learned, with your notes.
+-- A target: its queue strip, whose legend filters its candidates; the
+-- scout's reading; each candidate with its verdicts; its agents; and what
+-- agents learned, with your notes.
 
 local Text = require("@ds/text")
+local Badge = require("@ds/badge").Badge
 local Button = require("@ds/button")
 local IconButton = require("@ds/icon_button").IconButton
 local Breadcrumbs = require("@ds/layout").Breadcrumbs
@@ -13,24 +15,15 @@ local TextField = require("@ds/text_field")
 local Tile = require("@ds/tile")
 local status = require("@ds/status")
 
+-- An agent this quiet is worth a look (Hackbot nudges, then replaces it, on its own).
+local QUIET = 600
+local WORKING = { proving = true, checking = true, tiebreak = true } :: { [string]: boolean }
+
 return function(zeron: any, hb: any, P: any): any
-	-- A pass: opens its agent's chat. Coloured only while it runs, is stuck,
-	-- or is why the slice is yours.
-	local function pass(p: any, finding: (claim: string) -> ()): Node
-		local ink = if p.stuck then P.STUCK elseif p.words == "split" then P.STUCK elseif p.lane == "review" and p.words == "agreed" then P.YOU elseif p.working then "$text.primary" else "$text.secondary"
-		local words = if p.stuck then `quiet for {P.ago(p.quiet)}` elseif p.working then P.ago(p["for"]) else p.words
-		local go: (() -> ())? = nil
-		if p.claim then
-			go = function()
-				finding(p.claim)
-			end
-		elseif type(p.chat) == "string" and p.chat ~= "" then
-			go = function()
-				zeron.open { session = p.chat }
-			end
-		end
-		return ui.button {
-			label = `{P.LANE[p.lane] or p.lane}: {words}`,
+	-- A verdict as a chip: "Agent 2: proved", coloured only when it proved.
+	local function chip(v: any): Node
+		local said = if v.verdict == "proved" then "proved" elseif v.verdict == "drop" then (if v.why ~= "" then v.why else "dropped") else "couldn't prove it"
+		return ui.row {
 			h = 24,
 			px = "$space.2",
 			gap = "$zeron.space.tight",
@@ -38,21 +31,16 @@ return function(zeron: any, hb: any, P: any): any
 			shrink = 0,
 			rounded = "$radius.md",
 			bg = "$zeron.secondary.bg",
-			hover = if go then { bg = "$zeron.secondary.hover" } else nil,
-			cursor = if go then "pointer" else nil,
-			on_click = go,
-			if p.working and not p.stuck then P.ring(12) else nil,
-			Text { P.LANE[p.lane] or p.lane, style = "caption", tone = "tertiary" },
-			ui.text { words, text_size = "$font.size.sm", line_height = "$font.line.sm", color = ink },
+			Text { v.who, style = "caption", tone = "tertiary" },
+			ui.text { said, text_size = "$font.size.sm", line_height = "$font.line.sm", color = if v.verdict == "proved" then P.YOU else "$text.secondary" },
 		}
 	end
 
-	return ui.component(function(props: { id: string, row: () -> any, width: State<number>, back: () -> (), finding: (claim: string) -> (), changed: () -> () }): Node
+	return ui.component(function(props: { id: string, row: () -> any, width: State<number>, back: () -> (), finding: (candidate: any) -> (), changed: () -> () }): Node
 		local d = ui.use_state(nil :: any)
 		local err = ui.use_state(nil :: string?)
-		local tab = ui.use_state("slices")
+		local tab = ui.use_state("candidates")
 		local only = ui.use_state(nil :: string?)
-		local opened = ui.use_state({} :: { [string]: boolean })
 		local note = ui.use_state("")
 		local busy = ui.use_state(false)
 		local over = ui.use_state(nil :: any)
@@ -93,164 +81,91 @@ return function(zeron: any, hb: any, P: any): any
 			return props.row() or {}
 		end
 
-		local function slice(s0: any, _i: number, now: any): Node
-			local function open(): boolean
-				return opened:get()[s0.id] == true
-			end
-			local function running(): any
-				for _, p in now:get().passes do
-					if p.working then
-						return p
-					end
-				end
-				return nil
-			end
-			local function actions(): Node
-				local function run(args: { string }, said: string): () -> ()
-					return function()
-						local p = running()
-						if p then
-							act({ "hq", args[1], p.run }, said)
-						end
-					end
-				end
-				return ui.row {
-					gap = "$space.2",
-					flex_wrap = true,
-					ui.show(function(): boolean
-						local p = running()
-						return p ~= nil and type(p.chat) == "string"
-					end, Button {
-						"Open chat",
-						tone = "secondary",
-						size = "xs",
-						on_click = function()
-							local p = running()
-							if p then
-								zeron.open { session = p.chat }
-							end
-						end,
-					}),
-					Button { "Start over", id = `hackbot-hq-restart-{s0.id}`, tone = "ghost", size = "xs", busy = is_busy, on_click = run({ "restart" }, "It will start over") },
-					Button { "Skip", id = `hackbot-hq-skip-{s0.id}`, tone = "ghost", size = "xs", busy = is_busy, on_click = run({ "skip" }, "Skipped") },
-				}
-			end
+		local function candidate(c0: any, _i: number, now: any): Node
 			return ui.column {
 				w_full = true,
-				ui.column {
+				gap = "$space.2",
+				px = "$space.4",
+				py = "$space.3",
+				cursor = "pointer",
+				hover = { bg = "$hover" },
+				on_click = function()
+					props.finding(c0.id)
+				end,
+				ui.row {
 					w_full = true,
-					gap = "$space.2",
-					px = "$space.4",
-					py = "$space.3",
-					cursor = "pointer",
-					hover = { bg = "$hover" },
-					on_click = function()
-						opened:set_key({ s0.id }, not open())
-					end,
+					gap = "$space.3",
+					items = "start",
+					ui.column {
+						grow = 1,
+						basis = 0,
+						min_w = 0,
+						gap = "$zeron.space.hair",
+						P.name_text(c0.title),
+						Text { P.join { table.concat(c0.where, ", "), `by {c0.by}` }, literal = true, style = "caption", tone = "tertiary", wrap = true },
+					},
 					ui.row {
-						w_full = true,
-						gap = "$space.3",
-						items = "start",
-						ui.column {
-							grow = 1,
-							basis = 0,
-							min_w = 0,
-							gap = "$zeron.space.hair",
-							P.name_text(s0.name),
-							Text { s0.ask, style = "caption", tone = "tertiary", wrap = true },
-						},
+						shrink = 0,
+						gap = "$zeron.space.tight",
+						items = "center",
+						ui.show(function(): boolean
+							return WORKING[now:get().status] == true
+						end, P.ring(12)),
 						ui.text {
 							function(): string
-								return P.state_words(now:get().state)
+								return now:get().stage
 							end,
 							text_size = "$font.size.sm",
 							line_height = "$font.line.md",
-							shrink = 0,
 							color = function(): string
-								local st = now:get().state
-								return if st == "you" then P.YOU elseif st == "stuck" then P.STUCK else "$text.tertiary"
+								local st = now:get().status
+								return if st == "reported" then P.YOU elseif st == "unproved" then P.STUCK else "$text.tertiary"
 							end,
 						},
 					},
-					ui.show(function(): boolean
-						return #now:get().passes > 0
-					end, ui.presence(function(): string
-						local key: { string } = {}
-						for _, p in now:get().passes do
-							table.insert(key, `{p.lane}:{p.words}:{p.working}:{p.stuck}:{p.run or p.claim}`)
-						end
-						return table.concat(key, "|")
-					end, function(): Node
-						local out: { Node } = {}
-						for _, p in now:peek().passes do
-							table.insert(out, pass(p, props.finding))
-						end
-						return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
-					end, { w_full = true })),
-					ui.show(function(): boolean
-						return now:get().state == "stuck" and running() ~= nil
-					end, actions()),
 				},
-				ui.show(open, ui.column {
-					w_full = true,
-					gap = "$space.2",
-					px = "$space.4",
-					pb = "$space.3",
-					Settings.Rule(),
-					Text { s0.where, literal = true, style = "mono", tone = "secondary", wrap = true },
-					ui.show(function(): boolean
-						return type(now:get().reason) == "string"
-					end, Text {
-						function(): string
-							return tostring(now:get().reason or "")
-						end,
-						style = "caption",
-						tone = "tertiary",
-						wrap = true,
-					}),
-					ui.show(function(): boolean
-						return now:get().claim ~= nil
-					end, Button {
-						"See the finding",
-						tone = "secondary",
-						size = "xs",
-						on_click = function()
-							local c = now:peek().claim
-							if c then
-								props.finding(c)
-							end
-						end,
-					}),
-					ui.show(function(): boolean
-						return running() ~= nil and now:get().state ~= "stuck"
-					end, actions()),
-				}),
+				ui.presence(function(): string
+					local key: { string } = {}
+					for _, v in now:get().verdicts do
+						table.insert(key, `{v.who}:{v.verdict}:{v.rule}`)
+					end
+					return table.concat(key, "|")
+				end, function(key: string): Node
+					if key == "" then
+						return ui.div {}
+					end
+					local out: { Node } = {}
+					for _, v in now:peek().verdicts do
+						table.insert(out, chip(v))
+					end
+					return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
+				end, { w_full = true }),
 			}
 		end
 
-		local slices = ui.computed(function(): { any }
+		local candidates = ui.computed(function(): { any }
 			local out: { any } = {}
-			for _, s in (d:get() or { slices = {} }).slices do
-				if only:get() == nil or s.state == only:get() then
-					table.insert(out, s)
+			for _, c in (d:get() or { candidates = {} }).candidates do
+				if only:get() == nil or c.status == only:get() then
+					table.insert(out, c)
 				end
 			end
 			return out
 		end)
 
-		-- The legend, which is the filter: every state there is any of.
+		-- The legend, which is the filter: every status there is any of.
 		local function legend(): Node
 			return ui.presence(function(): string
-				local n: { [string]: number } = {}
-				for _, s in row().strip or {} do
-					n[s.state] = (n[s.state] or 0) + 1
-				end
-				local out: { string } = { `all={#(row().strip or {})}` }
+				local q = row().queue or {}
+				local total, out = 0, {} :: { string }
 				for _, s in P.STATES do
-					if n[s.key] then
-						table.insert(out, `{s.key}={n[s.key]}`)
+					local n = q[s.key] or 0
+					total += n
+					if n > 0 then
+						table.insert(out, `{s.key}={n}`)
 					end
 				end
+				table.insert(out, 1, `all={total}`)
 				return table.concat(out, ",")
 			end, function(key: string): Node
 				local out: { Node } = {}
@@ -273,6 +188,76 @@ return function(zeron: any, hb: any, P: any): any
 				end
 				return ui.row { w_full = true, gap = "$space.3", flex_wrap = true, table.unpack(out) }
 			end, { w_full = true })
+		end
+
+		-- The scout: reading, or done with what it left unread and why.
+		local function scout(): Node
+			return ui.presence(function(): string
+				local x = d:get()
+				if not x then
+					return ""
+				end
+				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}`
+			end, function(key: string): Node
+				local x = d:peek()
+				if not x then
+					return ui.div {}
+				end
+				local s = x.scout
+				local rows: { Node } = {}
+				if s.ended == nil then
+					table.insert(rows, Settings.Row {
+						label = if x.status == "scouting" then "The scout is reading" else "The scout hasn't run",
+						description = if x.status == "scouting" then "It ends when it has read every file it should, or says why it can't" else "It starts when you press Start",
+						control = if x.status == "scouting" then P.ring(14) else nil,
+					})
+				else
+					table.insert(rows, Settings.Row {
+						label = "The scout finished",
+						description = if #s.unread == 0 then `Read everything, {P.ago(s.ended)} ago` else `{P.count(#s.unread, "file")} left unread`,
+					})
+					if #s.unread > 0 then
+						table.insert(rows, Settings.Row { label = "Unread", stacked = true, control = Text { table.concat(s.unread, "\n"), literal = true, style = "mono", tone = "secondary", wrap = true } })
+						if s.reasons ~= "" then
+							table.insert(rows, Settings.Row { label = "Why", stacked = true, control = Text { s.reasons, style = "caption", tone = "secondary", wrap = true } })
+						end
+					end
+				end
+				return Settings.Group(rows)
+			end, { w_full = true })
+		end
+
+		local agents = ui.computed(function(): { any }
+			return (d:get() or { agents = {} }).agents
+		end)
+		local function agent(a0: any, _i: number, now: any): Node
+			return Settings.Row {
+				label = function(): string
+					local a = now:get()
+					return P.join { a.role, if a.candidate then `candidate {a.candidate}` else a.doing }
+				end,
+				description = function(): string
+					local a = now:get()
+					if a.status ~= "running" then
+						return P.join { a.model, a.status }
+					end
+					return P.join { a.model, if (a.quiet or 0) >= QUIET then `quiet for {P.ago(a.quiet)}` else `for {P.ago(a["for"])}` }
+				end,
+				badge = ui.show(function(): boolean
+					local a = now:get()
+					return a.status == "running" and (a.quiet or 0) >= QUIET
+				end, Badge { "Quiet", tone = "warning" }),
+				control = if type(a0.chat) == "string"
+					then Button {
+						"Open chat",
+						tone = "secondary",
+						size = "sm",
+						on_click = function()
+							zeron.open { session = a0.chat }
+						end,
+					}
+					else nil,
+			}
 		end
 
 		local function fact(f: any): Node
@@ -332,7 +317,7 @@ return function(zeron: any, hb: any, P: any): any
 					end, Settings.Each(learned, fact, by)),
 					ui.show(function(): boolean
 						return #learned:get() == 0
-					end, Settings.Group { Settings.Row { label = "Nothing yet", description = "What agents find out, and why leads were stopped, shows here." } }),
+					end, Settings.Group { Settings.Row { label = "Nothing yet", description = "What agents find out, and why you dismissed reports, shows here." } }),
 				},
 			}
 		end
@@ -355,14 +340,7 @@ return function(zeron: any, hb: any, P: any): any
 						Text { row().name or props.id, style = "title", heading = 1, truncate = true, min_w = 0 },
 						P.caption(function(): string
 							local r = row()
-							local out = { r.about or "" }
-							if (r.spent or 0) > 0 then
-								table.insert(out, `{r.spent} of {r.budget} requests`)
-							end
-							if r.started and not r.hunting then
-								table.insert(out, if next(r.lanes) then "resting once its agents finish" else "resting")
-							end
-							return P.join(out)
+							return P.join { r.about or "", if r.paused and r.paused ~= "" then r.paused elseif r.status == "done" then "finished" else r.status or "" }
 						end),
 					},
 					ui.switch(function(): string
@@ -380,7 +358,7 @@ return function(zeron: any, hb: any, P: any): any
 						},
 						off = Button {
 							id = "hackbot-hq-target-start",
-							if row().started then "Resume" else "Start",
+							if row().status == "done" then "Run again" else "Start",
 							tone = "secondary",
 							size = "sm",
 							busy = is_busy,
@@ -395,44 +373,33 @@ return function(zeron: any, hb: any, P: any): any
 					gap = "$space.2",
 					P.Strip {
 						items = function(): { any }
-							return row().strip or {}
+							return P.queue_items(row().queue)
 						end,
 						over = over,
 						h = 10,
 						only = function(): string?
 							return only:get()
 						end,
-						on_pick = function(id: string)
-							tab:set("slices")
-							only:set(nil)
-							opened:set({ [id] = true })
+						on_pick = function()
+							tab:set("candidates")
 						end,
 						quiet = true,
 					},
-					-- One line for both: the legend, and the hovered slice's name.
-					ui.column {
-						w_full = true,
-						min_h = "$font.line.sm",
-						ui.switch(function(): string
-							return if over:get() then "over" else "legend"
-						end, {
-							legend = legend(),
-							over = P.caption(function(): string
-								local o = over:get()
-								return if o then `{o.name} · {P.state_words(o.state)}` else ""
-							end, "secondary"),
-						}),
-					},
+					ui.column { w_full = true, min_h = "$font.line.sm", legend() },
 				},
 			},
+			Settings.Section { title = "Scout", scout() },
 			ui.column {
 				w_full = true,
 				gap = "$space.4",
 				Tabs {
 					value = tab,
 					options = {
-						{ value = "slices", label = "Slices", count = function(): number
-							return #(row().strip or {})
+						{ value = "candidates", label = "Candidates", count = function(): number
+							return #(d:get() or { candidates = {} }).candidates
+						end },
+						{ value = "agents", label = "Agents", count = function(): number
+							return #agents:get()
 						end },
 						{ value = "learned", label = "Learned", count = function(): number
 							return #notes:get() + #learned:get()
@@ -444,15 +411,33 @@ return function(zeron: any, hb: any, P: any): any
 					return if d:get() == nil then (if err:get() then "failed" else "loading") else tab:get()
 				end, function(kind: string): Node
 					if kind == "loading" then
-						return ui.column { w_full = true, py = "$space.7", items = "center", label = "Slices", status.Spinner { size = 16 } }
+						return ui.column { w_full = true, py = "$space.7", items = "center", label = "Candidates", status.Spinner { size = 16 } }
 					elseif kind == "failed" then
 						return EmptyState { icon = "danger-triangle", title = "Can't read this target", body = err:peek() or "", size = "sm", action = { label = "Try again", on_click = load } }
 					elseif kind == "learned" then
 						return learned_tab()
+					elseif kind == "agents" then
+						return ui.column {
+							w_full = true,
+							Settings.Each(agents, agent, { key = function(a: any): any
+								return a.run_id
+							end }),
+							ui.show(function(): boolean
+								return #agents:get() == 0
+							end, Settings.Group { Settings.Row { label = "No agents yet", description = "The scout starts when you press Start." } }),
+						}
 					end
-					return Settings.Each(slices, slice, { key = function(s: any): any
-						return s.id
-					end })
+					return ui.column {
+						w_full = true,
+						Settings.Each(candidates, candidate, { key = function(c: any): any
+							return c.id
+						end }),
+						ui.show(function(): boolean
+							return #candidates:get() == 0
+						end, Settings.Group { Settings.Row { label = function(): string
+							return if only:get() then "None like that" else "No candidates yet"
+						end, description = "The scout lists what looks wrong as it reads." } }),
+					}
 				end, { w_full = true }),
 			}
 		)

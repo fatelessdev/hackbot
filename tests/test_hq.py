@@ -48,10 +48,12 @@ def test_hq_shows_the_queue_reports_and_what_waits_for_you(store: HuntStore, tmp
     by_id = {c["id"]: c for c in d["candidates"]}
     assert [v["who"] for v in by_id[ids["dropped"]]["verdicts"]] == ["Agent 2", "Agent 3"]
     assert by_id[ids["dropped"]]["verdicts"][0]["why"] == "a check stops it" and by_id[ids["unproved"]]["stage"] == "nobody could prove it"
+    assert by_id[ids["waiting"]]["by"] == "Scout"
 
     f = hq.finding_detail(store, int(store.get_report(rid)["cand_id"]), tmp_cfg)
     proof = f["verdicts"][-1]
     assert proof["exploit"]["cmd"] == "cargo test exploit" and proof["proof_by"] == "Agent 3" and proof["kind"] == "Missing permission check"
+    assert f["verdicts"][0]["proof_by"] == "Agent 2"
     assert f["report"]["split"] and f["report"]["neon"] == {"verdict": "HOLD", "note": "Needs a capture"} and not f["report"]["self_proved"]
 
 

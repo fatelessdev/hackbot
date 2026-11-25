@@ -1,7 +1,7 @@
 {
   "id": "hackbot-hq",
   "name": "Hackbot HQ",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "What Hackbot is hunting, what needs you, and how it is running",
   "entry": "init.luau",
   "permissions": [

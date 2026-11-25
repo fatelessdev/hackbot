@@ -1,5 +1,7 @@
 --!strict
 -- Hackbot HQ: what needs you, what Hackbot is hunting, and how it's going.
+-- A scout reads a target and lists candidates; agent 2 proves each, agent 3
+-- checks, agent 4 settles splits; a report goes to Neon and then to you.
 -- It reads `hb hq` and sends your few actions back through it; it holds
 -- nothing but the last reading. The agreed design is docs/ui-proposal/
 -- AGREED.md. Views: home, a target (target.luau), a finding (finding.luau,
@@ -51,14 +53,14 @@ local Running = require("./running")(zeron, hb, P)
 -- Bumped when a finding in a panel tab changes something: the page reads again.
 local changed = ui.state("hackbot_hq.changed", 0)
 
--- The one Finding tab's claim: another finding opened shows there in its place.
+-- The one Finding tab's candidate: another finding opened shows there in its place.
 local showing = ui.state("hackbot_hq.showing", nil :: string?)
 -- How many of those tabs are drawn: with one there, a finding goes to it,
 -- however narrow it has made the page.
 local beside = ui.state("hackbot_hq.beside", 0)
 
 zeron.tab("finding", function(tab: any): Node
-	local given = if type(tab.data) == "table" then tab.data.claim else nil
+	local given = if type(tab.data) == "table" and tab.data.candidate then tostring(tab.data.candidate) else nil
 	ui.effect(function()
 		beside:set(beside:peek() + 1)
 		ui.on_cleanup(function()
@@ -67,12 +69,12 @@ zeron.tab("finding", function(tab: any): Node
 	end)
 	return ui.presence(function(): string
 		return showing:get() or given or ""
-	end, function(claim: string): Node
-		if claim == "" then
+	end, function(id: string): Node
+		if id == "" then
 			return ui.div {}
 		end
 		return Finding {
-			claim = claim,
+			id = id,
 			changed = function()
 				changed:set(changed:peek() + 1)
 			end,
@@ -88,17 +90,17 @@ local function hue_of(name: string): string
 	return HUES[n % #HUES + 1]
 end
 
--- "2 quick · 1 deep · swarm · 1 in review".
+-- "Scout · 2 × Agent 2 · Agent 3".
 local function mix(agents: { any }): string
 	local n: { [string]: number } = {}
 	for _, a in agents do
-		n[a.lane] = (n[a.lane] or 0) + 1
+		n[a.role] = (n[a.role] or 0) + 1
 	end
 	local out: { string } = {}
-	for _, k in { "quick", "deep", "swarm", "review" } do
+	for _, k in { "Scout", "Agent 2", "Agent 3", "Agent 4" } do
 		local c = n[k]
 		if c then
-			table.insert(out, if k == "swarm" then (if c == 1 then "1 swarm" else `{c} swarms`) elseif k == "review" then `{c} in review` else `{c} {k}`)
+			table.insert(out, if c == 1 then k else `{c} × {k}`)
 		end
 	end
 	return P.join(out)
@@ -181,12 +183,13 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	local function home()
 		view:set({ kind = "home" })
 	end
-	local function open_finding(claim: string)
+	local function open_finding(candidate: any)
+		local id = tostring(candidate)
 		if panel and (width:peek() >= BESIDE or beside:peek() > 0) then
-			showing:set(claim)
-			panel.open_tab { kind = "finding", title = "Finding", icon = "shield-check", data = { claim = claim, key = "finding" } }
+			showing:set(id)
+			panel.open_tab { kind = "finding", title = "Finding", icon = "shield-check", data = { candidate = id, key = "finding" } }
 		else
-			view:set({ kind = "finding", id = claim, back = view:peek() })
+			view:set({ kind = "finding", id = id, back = view:peek() })
 		end
 	end
 	local function open_target(id: string)
@@ -201,8 +204,8 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		return id
 	end
 
-	-- Waiting for you: one row a thing. Only a finding every check agreed on
-	-- gets the primary button, and only the first (one per screen).
+	-- Waiting for you: one row a thing. Only a report Neon agreed on gets the
+	-- primary button, and only the first (one per screen).
 	local function filed(w: any, under: string): string
 		local f = w.filing
 		if type(f) == "table" and (f.state == "looking" or f.state == "due") and type(f["in"]) == "number" then
@@ -211,45 +214,24 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		return under
 	end
 	local function waiting_row(w0: any, _i: number, now: any): Node
-		local answering = ui.state(`hackbot_hq.answering.{w0.claim or w0.run}`, false)
 		local function first(): boolean
 			local head = (read().waiting or {})[1]
-			return head ~= nil and head.claim == w0.claim and w0.kind == "finding"
+			return head ~= nil and head.report == w0.report and w0.kind == "report"
 		end
 		local icon: any, ink: any = "shield-check", P.YOU
 		local title, under = w0.title, ""
 		local action: Node
-		if w0.kind == "stuck" then
+		if w0.kind == "paused" then
 			icon, ink = "danger-triangle", P.STUCK
-			title = `{w0.title} is stuck`
-			action = if type(w0.chat) == "string"
-				then Button {
-					"Open chat",
-					tone = "secondary",
-					size = "sm",
-					on_click = function()
-						zeron.open { session = w0.chat }
-					end,
-				}
-				else Button {
-					"Start over",
-					tone = "secondary",
-					size = "sm",
-					busy = is_busy(w0.run),
-					on_click = function()
-						act(w0.run, { "hq", "restart", w0.run })
-					end,
-				}
-		elseif w0.kind == "question" then
-			icon = "chat-round-line"
-			under = `{target_name(w0.target)} · the reviewer can't tell from the evidence`
+			title = `{target_name(w0.target)} stopped`
+			under = w0.title
 			action = Button {
-				"Answer",
-				id = "hackbot-hq-answer",
+				"Try again",
 				tone = "secondary",
 				size = "sm",
+				busy = is_busy("retry"),
 				on_click = function()
-					answering:set(not answering:peek())
+					act("retry", { "hq", "retry" })
 				end,
 			}
 		else
@@ -257,9 +239,9 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			if split or captcha then
 				icon, ink = if captcha then "danger-triangle" else "info-circle", P.STUCK
 			end
-			under = P.join { P.SEVERITY[w0.severity] or w0.severity, target_name(w0.target), if captcha then "finish it in the bounty browser" elseif split then "reproduced, but two models split" else "reproduced, and a second model agreed" }
+			under = P.join { P.SEVERITY[w0.severity] or w0.severity or "", target_name(w0.target), if captcha then "finish it in the bounty browser" elseif split then "proved, but Neon wasn't sure" else "proved and checked by a second model" }
 			local function go()
-				open_finding(w0.claim)
+				open_finding(w0.candidate)
 			end
 			action = ui.switch(function(): string
 				return if first() then "first" else "rest"
@@ -268,67 +250,55 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				rest = Button { "Review", tone = "secondary", size = "sm", on_click = go },
 			})
 		end
-		return ui.column {
+		return ui.row {
 			w_full = true,
+			items = "center",
 			gap = "$space.3",
 			px = "$space.4",
 			py = "$space.3",
-			ui.row {
-				w_full = true,
-				items = "center",
-				gap = "$space.3",
-				P.glyph(icon, ink),
-				ui.column {
-					grow = 1,
-					basis = 0,
-					min_w = 0,
-					gap = "$zeron.space.hair",
-					P.name_text(title),
-					Text {
-						function(): string
-							return if w0.kind == "stuck" then P.join { target_name(w0.target), w0.ask, `quiet for {P.ago(now:get().quiet)}` } else filed(now:get(), under)
-						end,
-						style = "caption",
-						tone = "tertiary",
-						wrap = true,
-					},
-				},
-				action,
-			},
-			if w0.kind == "question"
-				then P.Ask {
-					open = answering,
-					placeholder = "Tell the reviewer what you know",
-					send = "Send",
-					busy = is_busy(`answer:{w0.claim}`),
-					on_send = function(text: string)
-						act(`answer:{w0.claim}`, { "hq", "answer", w0.claim, text }, function()
-							answering:set(false)
-							zeron.toast("The reviewer will look again")
-						end)
+			P.glyph(icon, ink),
+			ui.column {
+				grow = 1,
+				basis = 0,
+				min_w = 0,
+				gap = "$zeron.space.hair",
+				P.name_text(title),
+				Text {
+					function(): string
+						return if w0.kind == "paused" then under else filed(now:get(), under)
 					end,
-				}
-				else nil,
+					style = "caption",
+					tone = "tertiary",
+					wrap = true,
+				},
+			},
+			action,
 		}
 	end
 
-	local function target_row(t0: any, _i: number, now: any): Node
-		local function doing(): string
-			local t = now:get()
-			if t.paused ~= "" then
-				return t.paused
-			end
-			local out: { string } = {}
-			for _, k in { "swarm", "deep", "quick", "review" } do
-				local n = t.lanes[k]
-				if n then
-					table.insert(out, if k == "swarm" then "swarm" elseif k == "review" then `{n} in review` else `{n} {k}`)
-				end
-			end
-			return if #out > 0 then P.join(out) elseif not t.hunting then "Resting" elseif read().settings.paused then "Paused" else "Waiting its turn"
+	-- What a target is doing, in words: why it stopped, its agents, or where it stands.
+	local function doing(t: any): string
+		if t.paused ~= "" then
+			return t.paused
 		end
+		local q, out = t.queue, {} :: { string }
+		if t.status == "scouting" then
+			table.insert(out, "The scout is reading")
+		end
+		for _, k in { { "proving", "proving" }, { "checking", "checking" }, { "tiebreak", "with agent 4" } } do
+			if (q[k[1]] or 0) > 0 then
+				table.insert(out, `{q[k[1]]} {k[2]}`)
+			end
+		end
+		if #out > 0 then
+			return P.join(out)
+		end
+		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "Paused" else "Waiting its turn"
+	end
+
+	local function target_row(t0: any, _i: number, now: any): Node
 		local function working(): boolean
-			return next(now:get().lanes) ~= nil
+			return now:get().agents > 0
 		end
 		return ListRow {
 			id = `hackbot-hq-target-{t0.id}`,
@@ -353,11 +323,12 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 						gap = "$zeron.space.tight",
 						items = "center",
 						ui.show(working, P.ring(12)),
-						P.caption(doing),
+						P.caption(function(): string
+							return doing(now:get())
+						end),
 					},
 					ui.presence(function(): string
-						local t = now:get()
-						local n = t.for_you + t.questions
+						local n = now:get().for_you
 						return if n > 0 then `{n} for you` else ""
 					end, function(words: string): Node
 						return if words ~= "" then Badge { words, tone = "info" } else ui.div {}
@@ -365,18 +336,13 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				},
 				P.Strip {
 					items = function(): { any }
-						return now:get().strip
+						return P.queue_items(now:get().queue)
 					end,
 					rest = function(): string
-						local n: { [string]: number } = {}
-						for _, s in now:get().strip do
-							n[s.state] = (n[s.state] or 0) + 1
-						end
-						local out = { P.count(#now:get().strip, "slice") }
-						for _, k in { "stuck", "done", "skim" } do
-							if n[k] then
-								table.insert(out, `{n[k]} {P.state_words(k)}`)
-							end
+						local t = now:get()
+						local out = { P.queue_words(t.queue) }
+						if t.scout.ended ~= nil and t.scout.unread > 0 then
+							table.insert(out, `scout left {P.count(t.scout.unread, "file")} unread`)
 						end
 						return P.join(out)
 					end,
@@ -389,26 +355,19 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	end
 
 	local function week_card(): Node
-		local function leads(): { any }
-			local out: { any } = {}
-			for i, l in read().week.leads do
-				table.insert(out, { id = tostring(i), state = l })
-			end
-			return out
+		local function counts(): any
+			local w = read().week
+			return { reported = w.reported, unproved = w.unproved, closed = w.dropped, queued = w.open }
 		end
 		local function words(): string
-			local n: { [string]: number } = {}
-			for _, l in read().week.leads do
-				n[l] = (n[l] or 0) + 1
+			local w = read().week
+			if w.candidates == 0 then
+				return "No candidates yet this week"
 			end
-			local total = #read().week.leads
-			if total == 0 then
-				return "No leads yet this week"
-			end
-			local out = { P.count(total, "lead") }
-			for _, k in { { "stopped", "stopped" }, { "checking", "being checked" }, { "agreed", "agreed" } } do
-				if n[k[1]] then
-					table.insert(out, `{n[k[1]]} {k[2]}`)
+			local out = { P.count(w.candidates, "candidate") }
+			for _, k in { { w.open, "open" }, { w.reported, "reported" }, { w.unproved, "unproved" }, { w.dropped, "dropped" } } do
+				if k[1] > 0 then
+					table.insert(out, `{k[1]} {k[2]}`)
 				end
 			end
 			return P.join(out)
@@ -425,8 +384,14 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					px = "$space.4",
 					py = "$space.3",
 					ui.show(function(): boolean
-						return #read().week.leads > 0
-					end, P.Strip { items = leads, rest = words, quiet = true }),
+						return read().week.candidates > 0
+					end, P.Strip {
+						items = function(): { any }
+							return P.queue_items(counts())
+						end,
+						rest = words,
+						quiet = true,
+					}),
 					ui.row {
 						w_full = true,
 						gap = "$space.2",
@@ -447,7 +412,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				w_full = true,
 				gap = "$space.3",
 				p = "$space.4",
-				Text { "A folder with source code you're allowed to test. Hackbot slices it, and waits for you to press Start.", style = "caption", tone = "tertiary", wrap = true },
+				Text { "A folder with source code you're allowed to test, one repository or several. Nothing starts until you press Start.", style = "caption", tone = "tertiary", wrap = true },
 				TextField { value = repo, placeholder = "/home/you/code/project", label = "Folder", w_full = true },
 				TextField { value = name, placeholder = "project", label = "Name", w_full = true },
 				ui.row {
@@ -468,7 +433,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 									adding:set(false)
 									repo:set("")
 									name:set("")
-									zeron.toast(`Added, in {P.count(d.slices, "slice")}`)
+									zeron.toast(if #(d.submodules or {}) > 0 then `Added, with {P.count(#d.submodules, "submodule")} filled` else "Added. Press Start when you're ready.")
 								end)
 							end
 						end,
@@ -562,16 +527,8 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			return `{c.host} is cooling down|It asked us to slow down. Back in {math.ceil(c["for"] / 60)} min.`
 		elseif not d.settings.paused and #d.settings.hunting > 0 and not d.loop.alive then
 			return "Hackbot's loop isn't running|Nothing new starts until it does."
-		elseif d.loop.reviews_paused ~= "" then
-			return `Reviews are paused|{d.loop.reviews_paused}`
 		elseif (d.loop.finals_paused or "") ~= "" then
 			return `Neon is paused|{d.loop.finals_paused}`
-		elseif not d.settings.paused then
-			for _, t in d.targets do
-				if t.hunting and t.paused ~= "" and string.sub(t.paused, 1, 6) ~= "Parked" then
-					return `{t.name} stopped|{t.paused}`
-				end
-			end
 		end
 		return ""
 	end
@@ -615,8 +572,8 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			Settings.Section {
 				title = "How Hackbot works",
 				Settings.Group {
-					line("Skims fast, digs deep", "Quick passes look everywhere. Deep passes and swarms chase what matters."),
-					line("Checks itself before waking you", "Every lead must happen again in a sandbox, then survive a different model."),
+					line("Reads everything, then proves it", "A scout reads the whole target and lists what looks wrong. A second agent tries to prove each with an exploit and a control."),
+					line("Checks itself before waking you", "A third agent, a different model, reruns every proof and rechecks every drop. A fourth settles any split."),
 					line("You have the last word", "Agents can't file a report. Auto-submit files only what Neon also approves, after ten minutes without a word from you."),
 				},
 			},
@@ -663,7 +620,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				end, Settings.Section {
 					title = "Waiting for you",
 					Settings.Each(waiting, waiting_row, { key = function(w: any): any
-						return `{w.kind}:{w.claim or w.run}`
+						return `{w.kind}:{w.report or w.target}`
 					end }),
 				}),
 			},
@@ -687,9 +644,9 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					ui.text { "Full log", text_size = "$font.size.sm", line_height = "$font.line.sm" },
 				},
 				ui.each(events, function(e: any): Node
-					return P.event(e, if e.claim
+					return P.event(e, if e.candidate
 						then function()
-							open_finding(e.claim)
+							open_finding(e.candidate)
 						end
 						elseif e.target then function()
 							open_target(e.target)
@@ -727,9 +684,9 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				end
 				local out: { Node } = {}
 				for _, e in log:peek().events do
-					table.insert(out, P.event(e, if e.claim
+					table.insert(out, P.event(e, if e.candidate
 						then function()
-							open_finding(e.claim)
+							open_finding(e.candidate)
 						end
 						elseif e.target then function()
 							open_target(e.target)
@@ -833,7 +790,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 								},
 							},
 						},
-						ui.column { w_full = true, grow = 1, min_h = 0, Finding { claim = id :: string, changed = load } },
+						ui.column { w_full = true, grow = 1, min_h = 0, Finding { id = id :: string, changed = load } },
 					},
 				}
 			end
@@ -846,7 +803,7 @@ zeron.page {
 	id = "hackbot-hq",
 	title = "Hackbot HQ",
 	icon = "shield-check",
-	-- How many things need you; amber when one is a stuck agent.
+	-- How many things need you; amber when a target stopped or a CAPTCHA waits.
 	badge = function(): any
 		local d = data:get()
 		if not d or #d.waiting == 0 then
@@ -854,7 +811,7 @@ zeron.page {
 		end
 		local stuck = false
 		for _, w in d.waiting do
-			stuck = stuck or w.kind == "stuck"
+			stuck = stuck or w.kind == "paused" or w.kind == "captcha"
 		end
 		return { n = #d.waiting, tone = if stuck then "warning" else "info" }
 	end,

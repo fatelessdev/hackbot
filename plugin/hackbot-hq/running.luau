@@ -1,6 +1,6 @@
 --!strict
--- How it's running: every agent at work, this week from lead to you, and
--- the parts. The one place to see the whole machine.
+-- How it's running: every agent at work, this week from candidate to you,
+-- and the parts. The one place to see the whole machine.
 
 local Text = require("@ds/text")
 local Badge = require("@ds/badge").Badge
@@ -10,18 +10,17 @@ local NumberStepper = require("@ds/stepper")
 local Switch = require("@ds/switch")
 local Settings = require("@ds/settings")
 
+-- An agent this quiet is worth a look (Hackbot nudges, then replaces it, on its own).
+local QUIET = 600
+
 return function(zeron: any, hb: any, P: any): any
 	return ui.component(function(props: { read: () -> any, width: State<number>, back: () -> (), log: () -> (), changed: () -> () }): Node
 		local read = props.read
 		local agents = ui.computed(function(): { any }
 			local out = table.clone(read().agents or {})
-			local rank = { swarm = 1, deep = 2, quick = 3, review = 4 } :: { [string]: number }
 			table.sort(out, function(a: any, b: any): boolean
-				if a.stuck ~= b.stuck then
-					return a.stuck
-				end
-				if (rank[a.lane] or 9) ~= (rank[b.lane] or 9) then
-					return (rank[a.lane] or 9) < (rank[b.lane] or 9)
+				if a.role ~= b.role then
+					return a.role > b.role -- "Scout" first, then agents 4, 3, 2
 				end
 				return a.run_id < b.run_id
 			end)
@@ -29,14 +28,17 @@ return function(zeron: any, hb: any, P: any): any
 		end)
 		local function agent(a0: any, _i: number, now: any): Node
 			return Settings.Row {
-				label = `{P.LANE[a0.lane] or "Agent"} · {if a0.slice ~= "" then a0.slice else a0.target}`,
+				label = function(): string
+					local a = now:get()
+					return P.join { a.role, a.target, if a.candidate then `candidate {a.candidate}` else a.doing }
+				end,
 				description = function(): string
 					local a = now:get()
-					return `{a.target} · {a.model} · {if a.stuck then `quiet for {P.ago(a.quiet)}` else P.ago(a["for"])}`
+					return P.join { a.model, if (a.quiet or 0) >= QUIET then `quiet for {P.ago(a.quiet)}` else `for {P.ago(a["for"])}` }
 				end,
 				badge = ui.show(function(): boolean
-					return now:get().stuck
-				end, Badge { "Stuck", tone = "warning" }),
+					return (now:get().quiet or 0) >= QUIET
+				end, Badge { "Quiet", tone = "warning" }),
 				control = if type(a0.chat) == "string"
 					then Button {
 						"Open chat",
@@ -63,15 +65,9 @@ return function(zeron: any, hb: any, P: any): any
 				},
 			}
 		end
-		local function leads(kind: string): () -> number
+		local function week(key: string): () -> number
 			return function(): number
-				local n = 0
-				for _, l in read().week.leads do
-					if l == kind then
-						n += 1
-					end
-				end
-				return n
+				return read().week[key] or 0
 			end
 		end
 		local function fixed(words: string): () -> string
@@ -117,23 +113,13 @@ return function(zeron: any, hb: any, P: any): any
 				end, Settings.Group { Settings.Row { label = "Nothing running" } }),
 			},
 			Settings.Section {
-				title = "This week, from lead to you",
+				title = "This week, from candidate to you",
 				Settings.Group {
-					number("Leads", fixed("Agents thought they found something"), function(): number
-						return #read().week.leads
-					end),
-					number("Stopped", function(): string
-						local w = read().week
-						local out: { string } = {}
-						for _, p in { { w.not_reproduced, "didn't reproduce" }, { w.disproved, "disproved" }, { w.by_you, "by you" } } do
-							if p[1] > 0 then
-								table.insert(out, `{p[1]} {p[2]}`)
-							end
-						end
-						return if #out > 0 then P.join(out) else "Before they reached you"
-					end, leads("stopped")),
-					number("Being checked", fixed("In the sandbox, in review, or waiting on your answer"), leads("checking")),
-					number("Agreed", fixed("Reproduced, and a different model couldn't disprove it"), leads("agreed")),
+					number("Candidates", fixed("What the scout thought looked wrong"), week("candidates")),
+					number("Being worked on", fixed("Waiting, or with agent 2, 3 or 4"), week("open")),
+					number("Dropped", fixed("Agents 2 and 3 agreed, or agent 4 decided, it isn't a bug here"), week("dropped")),
+					number("Unproved", fixed("Agent 4 thought it real but nobody could prove it"), week("unproved")),
+					number("Reported", fixed("Proved, checked, and written up for Neon and you"), week("reported")),
 				},
 			},
 			Settings.Section {
@@ -149,20 +135,13 @@ return function(zeron: any, hb: any, P: any): any
 						return "Stopped", "warning"
 					end),
 					part("Request gate", function(): string
-						return if read().gateway then "Agents' only way to reach a target" else "Agents can't reach targets or file findings"
+						return if read().gateway then "Agents' only way to add candidates, record verdicts and run builds" else "Agents can't add candidates, record verdicts or run builds"
 					end, function(): (string, string)
 						return if read().gateway then "On" else "Off", if read().gateway then "success" else "warning"
 					end),
-					part("Reviews", function(): string
-						local why = read().loop.reviews_paused
-						return if why ~= "" then why else "A different model tries to disprove each lead"
-					end, function(): (string, string)
-						local why = read().loop.reviews_paused
-						return if why ~= "" then "Paused" else "Ready", if why ~= "" then "warning" else "neutral"
-					end),
 					part("Neon", function(): string
 						local why = read().loop.finals_paused
-						return if why ~= nil and why ~= "" then why else "Every agreed finding, and every target that comes back empty"
+						return if why ~= nil and why ~= "" then why else "A last look at every report before it reaches you"
 					end, function(): (string, string)
 						local why = read().loop.finals_paused
 						local off = why ~= nil and why ~= ""
@@ -189,13 +168,13 @@ return function(zeron: any, hb: any, P: any): any
 						},
 					},
 					Settings.Row {
-						label = "Agents at once",
-						description = "Swarms count as one",
+						label = "Targets at once",
+						description = "Each runs a scout and agents 2, 3 and 4",
 						control = NumberStepper {
 							value = limit,
 							min = 1,
 							max = 8,
-							name = "Agents at once",
+							name = "Targets at once",
 							on_change = function(n: number)
 								hb({ "hq", "limit", tostring(n) }, function(data: any, why: string?)
 									if not data then
