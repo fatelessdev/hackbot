@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from hackbot.models import Hypothesis
+from hackbot.models import Hypothesis, with_floor
 from hackbot.store import HuntStore
 from hackbot.util import canonical_path_shape, new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
@@ -45,6 +45,8 @@ class ParameterSweeper:
         queue_hypotheses: bool = True,
     ) -> list[SweepFinding]:
         objs = self.store.list_actor_objects(target_id, actor=actor_owner)
+        tgt = self.store.get_target(target_id)
+        mode = str(tgt["campaign_mode"]) if tgt else ""
         results: list[SweepFinding] = []
         now = utc_now_iso()
         for row in objs:
@@ -91,7 +93,7 @@ class ParameterSweeper:
                         boundary=f"Cross-actor {actor_probe} read/write of {actor_owner} {row['entity_type']}",
                         title=f"ID-swap candidate on {canonical_path_shape(url)} ({field_name})",
                         slice_spec_json=safe_json_dumps(slice_spec),
-                        precommitted_bar="Verified cross-tenant/cross-actor data exposure or state change with clean negative control",
+                        precommitted_bar=with_floor("Verified cross-tenant/cross-actor data exposure or state change with clean negative control", mode),
                         attempt_hashes_json="[]",
                         fast_pass_done=0,
                         status="queued",

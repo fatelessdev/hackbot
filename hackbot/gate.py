@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hackbot.browse import BountyChromeSubmitter
+from hackbot.cache import program_cache_dir
 from hackbot.config import HackbotConfig, get_config
 from hackbot.gateway import send_discord_webhook
-from hackbot.models import CleanRoomFalsifyDecision, Fact, FinalSubmitGateDecision, Run
+from hackbot.models import CleanRoomFalsifyDecision, Fact, FinalSubmitGateDecision, Run, severity_floor
 from hackbot.pack import redact_text, verify_bundle_sha256
 from hackbot.scope import ScopeChecker
 from hackbot.store import HuntStore
@@ -94,8 +95,11 @@ class VerificationPipeline:
         ScopeChecker(str(prog["scope_json"]), str(prog["approved_scope_hash"]))
 
         runner = self.surface_runner_factory(str(tgt["surface_type"]))
-        repro_argv = shlex.split(repro_cmd, posix=(runner is not None))
-        neg_argv = shlex.split(neg_cmd, posix=(runner is not None))
+        if runner is not None:  # what the hunters downloaded and built for this program, through a throwaway overlay
+            runner.cache_dir = program_cache_dir(self.config.var_dir, str(tgt["program_id"]))
+        # Through a shell inside the sandbox, as the hunter ran them (no -e): bwrap is the boundary, not argv splitting.
+        repro_argv = ["/bin/sh", "-c", repro_cmd] if runner is not None else shlex.split(repro_cmd, posix=False)
+        neg_argv = ["/bin/sh", "-c", neg_cmd] if runner is not None else shlex.split(neg_cmd, posix=False)
         # A token of its own, alive only while the two commands run: it reaches the target, and does nothing else.
         raw_token, token_hash = generate_cap_token()
         now = utc_now_iso()
@@ -117,10 +121,14 @@ class VerificationPipeline:
             self.store.update_run_status(str(verify_run["run_id"]), "completed", ended_at=utc_now_iso())
             shutil.rmtree(neg_cwd, ignore_errors=True)
 
-        passed = repro_exec.exit_code == 0 and neg_exec.exit_code != 0
+        # A command Brake 1 had to stop proves nothing either way: a hung control is not "bug absent".
+        halted = [f"{name} stopped: {r.stopped}" for name, r in (("repro_cmd", repro_exec), ("neg_control_cmd", neg_exec)) if getattr(r, "stopped", "")]
+        passed = not halted and repro_exec.exit_code == 0 and neg_exec.exit_code != 0
         reason = (
             "passed"
             if passed
+            else "; ".join(halted) + " (no output and no CPU for too long, or past the ceiling)"
+            if halted
             else f"mechanical parity failed (repro_exit={repro_exec.exit_code}, neg_control_exit={neg_exec.exit_code})"
         )
         details = {
@@ -210,6 +218,8 @@ class VerificationPipeline:
             "platform": prog["platform"],
             "scope": safe_json_loads(prog["scope_json"], {}),
             "surface": tgt["surface_type"],
+            "campaign_mode": tgt["campaign_mode"],
+            "severity_floor": severity_floor(str(tgt["campaign_mode"])),  # the bar a claim must meet on this target
             "policy_facts": policy,
             "upstream_pins": safe_json_loads(hyp["slice_spec_json"], {}).get("upstream_pins", []) if hyp else [],
             "endpoint_or_commit": hyp["endpoint_or_commit"] if hyp else "",
@@ -361,6 +371,9 @@ class VerificationPipeline:
         tgt = self.store.get_target(str(claim["target_id"]))
         prog = self.store.get_program(str(tgt["program_id"])) if tgt else None
         verdict, why = decision.verdict.upper(), decision.hold_reason or ""
+        # Low+ on paid programs, Medium+ while the first VDPs build Signal (models.severity_floor).
+        floor = severity_floor(str(tgt["campaign_mode"]) if tgt else "")
+        allowed = ("medium", "high", "critical") if floor == "Medium+" else ("low", "medium", "high", "critical")
         if verdict == "SUBMIT_APPROVED":
             # The model's word alone is never enough: each of its checks must agree with it, and with ours.
             ok, msg = verify_bundle_sha256(Path(str(claim["bundle_dir"])), str(claim["bundle_sha256"]))
@@ -369,7 +382,7 @@ class VerificationPipeline:
                 else "it named another program" if not prog or decision.program_handle != str(prog["handle"])
                 else "it wasn't sure about the program's rules" if decision.policy_exclusion_check != "pass"
                 else "it wasn't sure it's new" if decision.dedup_check != "clear"
-                else "it's below medium" if str(claim["severity_est"]) not in ("medium", "high", "critical")
+                else f"it's below this target's bar ({floor})" if str(claim["severity_est"]) not in allowed
                 else "it wrote no report" if not decision.polished_title.strip() or not decision.polished_markdown.strip()
                 else ""
             )

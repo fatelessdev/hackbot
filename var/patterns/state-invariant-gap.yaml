@@ -51,4 +51,4 @@ false_positive_exclusions:
 verification:
   repro_template: "Run deterministic offline unit/Foundry test executing the aliased or batch mutation and asserting conservation invariant violation (e.g. total_supply_after > total_supply_before or unauthorized balance gain)."
   neg_control_template: "Run paired offline test with distinct honest accounts (or with the missing guard enforced) asserting exact conservation holds and the malformed call is rejected."
-  precommitted_bar: "Medium+ unauthorized balance inflation, double-spend, fund drain, or persistent ledger corruption with deterministic repro + paired negative control."
+  precommitted_bar: "unauthorized balance inflation, double-spend, fund drain, or persistent ledger corruption with deterministic repro + paired negative control."

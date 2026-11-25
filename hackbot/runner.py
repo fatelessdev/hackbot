@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from hackbot.cache import run_sandbox
 from hackbot.config import HackbotConfig, get_config, restrict_tool_ids_for
 from hackbot.ipc import (
     HACKBOT_HQ_SECTION_ID,
@@ -106,6 +107,21 @@ class PlannedRunDispatch:
     skill_name: str
     role: str
     deep_swarm_context: dict[str, Any] = field(default_factory=dict)
+
+
+def _copy_filled_submodules(src: Path, dest: Path) -> None:
+    """`git clone --local` leaves submodules empty; the target's own were filled when it was added (submodules.py),
+    so their files are copied into the clone as they are."""
+    import re
+
+    for gm in src.rglob(".gitmodules"):
+        if any(part in ("node_modules", "target", ".git") for part in gm.relative_to(src).parts[:-1]):
+            continue
+        base = gm.parent
+        for rel in re.findall(r"^\s*path\s*=\s*(.+?)\s*$", gm.read_text(encoding="utf-8", errors="replace"), re.MULTILINE):
+            sub = base / rel
+            if sub.is_dir() and any(sub.iterdir()):
+                shutil.copytree(sub, dest / sub.relative_to(src), dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
 
 
 class LaneScheduler:
@@ -256,6 +272,7 @@ class LaneScheduler:
                                 text=True,
                             )
                             cloned = True
+                            _copy_filled_submodules(src, run_ws)
                         except (OSError, subprocess.CalledProcessError):
                             run_ws.mkdir(parents=True, exist_ok=True)
                     if not cloned:
@@ -308,6 +325,7 @@ class LaneScheduler:
             allow_subagents_in_scripts=self.config.allow_subagents_in_scripts and sm == "on",
             allowed_skills=[skill_name],
             hb_cap_token=raw_token,
+            hb_sandbox=run_sandbox(self.config, self.store, str(tgt["target_id"]), hunter=True),
         )
         return PlannedRunDispatch(
             run=run,
@@ -458,6 +476,7 @@ class LaneScheduler:
             script_mode=run.script_mode,
             autonomy_level=opts["autonomyLevel"],
             hb_cap_token=dispatch.cap_token,
+            hb_sandbox=opts["droidSession"].get("hbSandbox"),  # rebuilt here, so carried over (ADR-0011)
         )
         opts_with_tok = {**opts, "droidSession": ds}
         title = f"[Hackbot] {run.task_kind} {run.target_id} ({run.model_id})"

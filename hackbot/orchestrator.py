@@ -9,6 +9,8 @@ operator's ten minutes pass in silence, is one Neon approved filed. It runs sour
 from __future__ import annotations
 
 import asyncio
+import os
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -19,7 +21,9 @@ from typing import Any, Callable
 
 from hackbot import hq
 from hackbot.config import DEFAULT_DROID_HARNESS, HackbotConfig
-from hackbot.gate import VerificationPipeline
+from hackbot.gate import BRAKE1_KIND, VerificationPipeline
+from hackbot.cache import run_sandbox
+from hackbot.surface import run_cpu
 from hackbot.gateway import send_discord_webhook
 from hackbot.ipc import DaemonIpcClient, assign_session_to_hackbot_hq, ensure_hackbot_hq_section
 from hackbot.pack import redact_text
@@ -204,17 +208,25 @@ class Orchestrator:
         self.auto_submit = False
         self._waiting: list[PlannedRunDispatch] = []
         self._gate_errors: dict[str, int] = {}
+        # Brake 1 runs in its own thread, so a long build never holds up the loop (ADR-0011); one claim at a time each.
+        self._brake1_pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.config.max_heavy_compute, thread_name_prefix="brake1")
+        self._brake1: dict[str, concurrent.futures.Future[Any]] = {}
         self._stopped: set[str] = set()
         self._nudged: dict[str, Any] = {}
+        self._cpu_seen: dict[str, float] = {}
         self._unreviewable: set[str] = set()
         self._retry = hq.read_settings(self.config)["retry"]
 
     # ------------------------------------------------------------------ loop
     def recover(self) -> None:
-        """A queued run from a process that died has no usable token: end it and free its slices."""
+        """A queued run from a process that died has no usable token: end it and free its slices. A Brake 1 that
+        was running when it died is ended too (it would hold the build slot forever); its claim is checked again."""
         for run in self.store.list_runs(status="queued"):
             if run["token_scope"] == "hunter":
                 self._end_run(run, "ended")
+        for run in self.store.list_runs(status="running"):
+            if run["task_kind"] == BRAKE1_KIND:
+                self.store.update_run_status(str(run["run_id"]), "ended", ended_at=utc_now_iso())
 
     def _follow(self) -> None:
         """Hackbot HQ's settings, read each turn. Pausing starts nothing new; it never stops a running agent."""
@@ -241,7 +253,7 @@ class Orchestrator:
             self.watchdog.agy_cooldown_until = None
             self.finals_paused = ""
         hq.write_heartbeat(self.config, paused=self.paused, reviews_paused=self.reviews_paused, finals_paused=self.finals_paused)
-        await asyncio.to_thread(self.verify_claims)
+        self.start_brake1()
         sessions = {str(s.get("chatId")): s for s in await self.ipc.list_sessions()}
         await self.collect_reviews(sessions)
         await self.collect_final_looks(sessions)
@@ -269,13 +281,16 @@ class Orchestrator:
 
     # ------------------------------------------------------------------ Brake 1
     def _verify_dir(self, claim: Any) -> Path:
-        """A throwaway copy of the builder's workspace with the sealed evidence as ./bundle."""
+        """A throwaway copy of the target's clean source with the sealed evidence as ./bundle.
+
+        Never the hunter's own folder: what it changed there, outside ./bundle, isn't evidence."""
         dest = self.config.work_dir / f"verify_{claim['claim_id']}"
         shutil.rmtree(dest, ignore_errors=True)
-        source = self.config.work_dir / str(claim["builder_run_id"])
+        hyp = self.store.get_hypothesis(str(claim["hyp_id"]))
+        root = safe_json_loads(hyp["slice_spec_json"], {}).get("repo_root") if hyp else None
         sealed = Path(str(claim["bundle_dir"]))
-        if source.is_dir():
-            shutil.copytree(source, dest, symlinks=True, ignore=_COPY_IGNORE)
+        if root and Path(str(root)).is_dir():
+            shutil.copytree(Path(str(root)), dest, symlinks=True, ignore=_COPY_IGNORE)
             evidence = dest / "bundle"
             if evidence.is_symlink():
                 evidence.unlink()
@@ -286,30 +301,59 @@ class Orchestrator:
         return dest
 
     def verify_claims(self) -> None:
+        """Every claim waiting for Brake 1, one after another, here and now (tests and one-off runs)."""
+        for claim in self.store.list_claims(human_status="pending"):
+            if claim["mech_gate_status"] == "pending" and self._gate_errors.get(str(claim["claim_id"]), 0) < MAX_GATE_ERRORS:
+                self.verify_one(claim)
+
+    def start_brake1(self) -> None:
+        """Starts Brake 1 in the background for claims waiting for it, when the build slot is free. It runs before new
+        hunters are dispatched in the same tick, so a waiting claim gets the next free slot."""
+        for cid in [c for c, f in self._brake1.items() if f.done()]:
+            self._brake1.pop(cid)
         for claim in self.store.list_claims(human_status="pending"):
             cid = str(claim["claim_id"])
-            if claim["mech_gate_status"] != "pending" or self._gate_errors.get(cid, 0) >= MAX_GATE_ERRORS:
+            if claim["mech_gate_status"] != "pending" or cid in self._brake1 or self._gate_errors.get(cid, 0) >= MAX_GATE_ERRORS:
                 continue
-            workspace = None
-            try:
-                workspace = self._verify_dir(claim)
-                result = self.pipeline.run_brake1(cid, workspace)
-                self.store.append_event("brake1", {"claim_id": cid, "passed": result.passed, "reason": result.reason})
-                if not result.passed:
-                    self._return_slice(claim, f"Brake 1 stopped a claim here: {result.reason}")
-            except subprocess.TimeoutExpired as exc:
-                why = f"timed out after {exc.timeout}s"
-                self.store.update_mech_gate(cid, "fail", {"reason": why})
-                self._return_slice(claim, f"Brake 1 stopped a claim here: {why}")
-            except Exception as exc:  # a host problem is not the claim's failure: leave it pending
-                self._gate_errors[cid] = self._gate_errors.get(cid, 0) + 1
-                self.store.append_event("brake1_error", {"claim_id": cid, "error": str(exc)})
-                if self._gate_errors[cid] == MAX_GATE_ERRORS:
-                    self.notifier("Hackbot can't verify a claim", {"claim_id": cid, "error": str(exc)})
-            finally:
-                self._sweep_workspace(str(claim["builder_run_id"]))
-                if workspace is not None:
-                    shutil.rmtree(workspace, ignore_errors=True)
+            if not self._may_start("heavy_compute", for_brake1=True):
+                return
+            self._brake1[cid] = self._brake1_pool.submit(self.verify_one, claim)
+
+    def _claims_waiting_for_brake1(self) -> bool:
+        busy = {c for c, f in getattr(self, "_brake1", {}).items() if not f.done()}
+        return any(
+            c["mech_gate_status"] == "pending" and str(c["claim_id"]) not in busy and self._gate_errors.get(str(c["claim_id"]), 0) < MAX_GATE_ERRORS
+            for c in self.store.list_claims(human_status="pending")
+        )
+
+    def drain_brake1(self) -> None:
+        """Waits for every Brake 1 that's running (tests, and a clean stop)."""
+        for f in list(self._brake1.values()):
+            f.result()
+        self._brake1.clear()
+
+    def verify_one(self, claim: Any) -> None:
+        cid = str(claim["claim_id"])
+        workspace = None
+        try:
+            workspace = self._verify_dir(claim)
+            result = self.pipeline.run_brake1(cid, workspace)
+            self.store.append_event("brake1", {"claim_id": cid, "passed": result.passed, "reason": result.reason})
+            if not result.passed:
+                self._return_slice(claim, f"Brake 1 stopped a claim here: {result.reason}")
+        except subprocess.TimeoutExpired as exc:
+            why = f"timed out after {exc.timeout}s"
+            self.store.update_mech_gate(cid, "fail", {"reason": why})
+            self._return_slice(claim, f"Brake 1 stopped a claim here: {why}")
+        except Exception as exc:  # a host problem is not the claim's failure: leave it pending
+            self._gate_errors[cid] = self._gate_errors.get(cid, 0) + 1
+            self.store.append_event("brake1_error", {"claim_id": cid, "error": str(exc)})
+            if self._gate_errors[cid] == MAX_GATE_ERRORS:
+                self.notifier("Hackbot can't verify a claim", {"claim_id": cid, "error": str(exc)})
+        finally:
+            self._sweep_workspace(str(claim["builder_run_id"]))
+            if workspace is not None:
+                shutil.rmtree(workspace, ignore_errors=True)
 
     def _return_slice(self, claim: Any, note: str | None) -> None:
         """A stopped claim doesn't close its slice: what stopped it goes to the hunters, and the slice is hunted again, once."""
@@ -400,6 +444,7 @@ class Orchestrator:
                     safe_json_dumps(body),
                     harness=run.harness,
                     hb_cap_token=token,
+                    hb_sandbox=run_sandbox(self.config, self.store, str(claim["target_id"]), hunter=False),
                 )
                 chat_id = str(created.get("chatId") or "")
                 if not chat_id:
@@ -798,6 +843,23 @@ class Orchestrator:
             return  # only our own nudge landing
         if at and parse_iso_ts(str(at)) > parse_iso_ts(str(run["last_progress_at"])):
             self.store.update_run_status(str(run["run_id"]), "running", clear_strikes=True)
+            return
+        self._build_progress(run, at)
+
+    def _build_progress(self, run: Any, turn_at: Any) -> None:
+        """A hunter whose build is busy isn't quiet: its processes' CPU (at least 0.2 s since the last look) counts as
+        progress, for up to ``build_cpu_progress_s`` after its last Droid turn, so a spin loop is still nudged (ADR-0011)."""
+        if run["token_scope"] != "hunter" or os.name != "posix":
+            return
+        rid = str(run["run_id"])
+        last_turn = parse_iso_ts(str(turn_at or run["last_progress_at"]))
+        if (parse_iso_ts(utc_now_iso()) - last_turn).total_seconds() > self.config.build_cpu_progress_s:
+            return
+        cpu = run_cpu(self.config.work_dir / rid, str(run["cap_token_hash"] or ""))
+        seen = self._cpu_seen.get(rid)
+        self._cpu_seen[rid] = cpu
+        if seen is not None and cpu - seen >= 0.2:
+            self.store.update_run_status(rid, "running", clear_strikes=True)
 
     async def _command(self, run: Any, command: dict[str, Any]) -> None:
         try:
@@ -833,18 +895,21 @@ class Orchestrator:
         self.paused[target_id] = why
         self.store.append_event("target_paused", {"target_id": target_id, "under": f"{target_id} · {why}"})
 
-    def _may_start(self, resource_class: str) -> bool:
+    def _may_start(self, resource_class: str, *, for_brake1: bool = False) -> bool:
         """The resource pools (config ``max_light_io``, ``max_browser``, ``max_heavy_compute``), the swarm limit and Hackbot HQ's
         "Agents at once". Runs planned this tick count. A swarm's agents build too, so a swarm holds the build slot
         (measured 2026-11-25: one swarm's three builds took 9 GB of 16)."""
-        live = [r for r in self.store.list_runs(status="running") if r["token_scope"] == "hunter"]
-        live += [r for r in self.store.list_runs(status="queued") if r["token_scope"] == "hunter"]
-        if len(live) >= self.max_parallel:
+        live = [r for r in self.store.list_runs(status="running") if r["token_scope"] == "hunter" and r["task_kind"] != BRAKE1_KIND]
+        live += [r for r in self.store.list_runs(status="queued") if r["token_scope"] == "hunter" and r["task_kind"] != BRAKE1_KIND]
+        if len(live) >= self.max_parallel and resource_class != "heavy_compute":
             return False
         held = {rc: sum(1 for r in live if r["resource_class"] == rc) for rc in ("light_io", "browser", "heavy_compute", "deep_swarm")}
+        held["heavy_compute"] += sum(1 for f in getattr(self, "_brake1", {}).values() if not f.done())  # Brake 1 builds too
         if resource_class == "deep_swarm":
             return held["deep_swarm"] < self.config.deep_swarm_max and held["heavy_compute"] == 0
         if resource_class == "heavy_compute":
+            if not for_brake1 and self._claims_waiting_for_brake1():
+                return False  # a claim waiting for Brake 1 gets the next free build slot, before any new hunter
             return held["heavy_compute"] + held["deep_swarm"] < self.config.max_heavy_compute
         limit = {"light_io": self.config.max_light_io, "browser": self.config.max_browser}.get(resource_class, 0)
         return held[resource_class] < limit

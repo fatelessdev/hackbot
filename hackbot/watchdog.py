@@ -10,7 +10,7 @@ from hackbot.config import HackbotConfig, get_config
 from hackbot.runner import next_model
 from hackbot.gate import VerificationPipeline
 from hackbot.gateway import send_discord_webhook
-from hackbot.models import Fact, Hypothesis, PostRunReviewDecision
+from hackbot.models import Fact, Hypothesis, PostRunReviewDecision, with_floor
 from hackbot.pack import redact_text
 from hackbot.store import HuntStore
 from hackbot.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
@@ -43,6 +43,8 @@ class Watchdog:
         now_dt = parse_iso_ts(now_iso or utc_now_iso())
         actions: list[dict[str, Any]] = []
         for run in self.store.list_runs(status="running"):
+            if run["task_kind"] == "brake1_verify":  # no agent to nudge: Brake 1 stops its own commands (surface.run_watched)
+                continue
             idle_s = (now_dt - parse_iso_ts(str(run["last_progress_at"]))).total_seconds()
             strikes = int(run["loop_strike_count"]) + 1
             if idle_s < self.config.stall_timeout_seconds * strikes:
@@ -184,7 +186,7 @@ class Watchdog:
                     title=str(prop.get("title") or prop.get("boundary") or "Neon follow-up"),
                     # The hunter's copy of the code is made from repo_root.
                     slice_spec_json=safe_json_dumps({**prop, **({"repo_root": str(root)} if root else {})}),
-                    precommitted_bar=str(prop.get("precommitted_bar") or "Medium+ verified repro + neg_control"),
+                    precommitted_bar=with_floor(str(prop.get("precommitted_bar") or "verified repro + neg_control"), str(tgt["campaign_mode"]) if tgt else ""),
                     fast_pass_done=1,
                     status="queued",
                     updated_at=now,

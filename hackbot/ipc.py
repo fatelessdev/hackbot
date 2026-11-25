@@ -116,6 +116,7 @@ def build_droid_session(
     hb_cap_token: str | None = None,
     workstream_profile: str | None = None,
     disable_builtin_skills: bool | None = None,
+    hb_sandbox: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Canonical camelCase droidSession object (omits unset keys)."""
     out: dict[str, Any] = {}
@@ -146,6 +147,8 @@ def build_droid_session(
         out["scriptMode"] = _normalize_script_mode(script_mode)
     if hb_cap_token:
         out["hbCapToken"] = str(hb_cap_token)
+    if hb_sandbox:
+        out["hbSandbox"] = dict(hb_sandbox)  # ADR-0011: network, program cache, tools, hosts file
     return out
 
 
@@ -165,6 +168,7 @@ def _normalize_droid_session(ds: dict[str, Any] | None) -> dict[str, Any] | None
         "hb_cap_token": CAP_TOKEN_KEY,
         "workstream_profile": "workstreamProfile",
         "disable_builtin_skills": "disableBuiltinSkills",
+        "hb_sandbox": "hbSandbox",
     }
     norm = {snake.get(k, k): v for k, v in ds.items()}
     mode = norm.get("toolExecutionMode")
@@ -240,6 +244,7 @@ def build_airgap_droid_session(
     autonomy_level: str = "high",
     droid_shield_enabled: bool = True,
     hb_cap_token: str | None = None,
+    hb_sandbox: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build hardened ``hackbot-airgap`` droidSession forcing default-deny 3-tier tools and zero MCP."""
     sm = _normalize_script_mode(script_mode) or "off"
@@ -254,6 +259,7 @@ def build_airgap_droid_session(
         autonomy_level=autonomy_level,
         script_mode=sm,
         hb_cap_token=hb_cap_token,
+        hb_sandbox=hb_sandbox,
         workstream_profile=WORKSTREAM_PROFILE_HQ,
         disable_builtin_skills=True,
     )
@@ -270,6 +276,7 @@ def build_workstream_launch_options(
     autonomy_level: str = "high",
     allowed_skills: list[str] | None = None,
     hb_cap_token: str | None = None,
+    hb_sandbox: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build explicit per-run parameters matching daemon-v2 ``workstream_launch.rs`` overrides."""
     sm = _normalize_script_mode(script_mode) or "off"
@@ -282,6 +289,7 @@ def build_workstream_launch_options(
         script_mode=sm,
         autonomy_level=autonomy_level,
         hb_cap_token=hb_cap_token,
+        hb_sandbox=hb_sandbox,
     )
     return {
         "autonomyLevel": autonomy_level,
@@ -951,6 +959,7 @@ class DaemonIpcClient:
         harness: str = DEFAULT_DROID_HARNESS,
         restrict_tool_ids: list[str] | None = None,
         hb_cap_token: str | None = None,
+        hb_sandbox: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Detached falsifier chat: airgapped, skills locked to bb-falsify, shield off, direct tools only."""
         ds = build_airgap_droid_session(
@@ -960,6 +969,7 @@ class DaemonIpcClient:
             script_mode="off",
             droid_shield_enabled=False,
             hb_cap_token=hb_cap_token,
+            hb_sandbox=hb_sandbox,
         )
         if restrict_tool_ids:
             ds["restrictToolIds"] = list(restrict_tool_ids)

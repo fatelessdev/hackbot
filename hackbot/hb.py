@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from hackbot.config import SEMGREP_RULESETS, HackbotConfig, get_config
+from hackbot.models import FACT_KINDS
 from hackbot.util import safe_json_dumps
 
 
@@ -364,7 +365,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "ask":
             return asyncio.run(hq.ask(store, cfg, args.id))
         if what == "add":
-            return hq.add_target(store, cfg, Path(args.repo), args.name or "")
+            return hq.add_target(store, cfg, Path(args.repo), args.name or "", whole=bool(getattr(args, "whole", False)))
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
         raise HbError(str(exc.args[0]) if exc.args else str(exc)) from exc
@@ -540,6 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
+    ad.add_argument("--whole", action="store_true", help="No slices: one hunter over the whole folder")
 
     st = sub.add_parser("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
@@ -607,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     fc_sub = fc.add_subparsers(dest="sub", required=True)
     fc_sub.add_parser("brief")
     fc_a = fc_sub.add_parser("add")
-    fc_a.add_argument("fact_kind")
+    fc_a.add_argument("fact_kind", choices=FACT_KINDS, help="one of: " + ", ".join(FACT_KINDS))
     fc_a.add_argument("summary")
     fc_a.add_argument("--commit", default=None)
     fc_a.add_argument("--flow", default=None)

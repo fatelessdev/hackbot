@@ -81,7 +81,7 @@ def test_a_claim_goes_through_both_brakes_and_is_never_submitted(store: HuntStor
     orch = _orch(store, tmp_cfg, daemon, [])
     orch.pipeline.submitter = None  # any use of it raises
     for _ in range(3):
-        asyncio.run(orch.tick())
+        asyncio.run(orch.tick()); orch.drain_brake1()  # Brake 1 runs in its own thread
     claim = store.get_claim("clm_ok")
     assert (claim["mech_gate_status"], claim["falsifier_verdict"], claim["human_status"]) == ("pass", stored, "pending")
     assert len(daemon.reviews) == 1 and not daemon.reviews[0][2].exists()
@@ -119,7 +119,7 @@ def _agreed(store: HuntStore, cfg: HackbotConfig, tmp_path: Path, *, on: bool = 
 
 def _ticks(orch: Orchestrator, n: int = 4) -> None:
     for _ in range(n):
-        asyncio.run(orch.tick())
+        asyncio.run(orch.tick()); orch.drain_brake1()  # Brake 1 runs in its own thread
 
 
 def test_silence_files_what_neon_approved_once(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
@@ -222,7 +222,7 @@ def test_a_review_with_no_verdict_is_retried_once_then_reported(store: HuntStore
     daemon, notes = FakeDaemon(lambda cid: says("I am not sure.")), []
     orch = _orch(store, tmp_cfg, daemon, notes)
     for _ in range(6):
-        asyncio.run(orch.tick())
+        asyncio.run(orch.tick()); orch.drain_brake1()  # Brake 1 runs in its own thread
     assert len(daemon.reviews) == 2 and store.get_claim("clm_mute")["falsifier_verdict"] == "pending"
     assert "Hackbot review gave no verdict" in notes
 
@@ -233,7 +233,7 @@ def test_a_usage_limit_pauses_reviews_instead_of_using_up_tries(store: HuntStore
     daemon, notes = FakeDaemon(lambda cid: [{"kind": "error", "message": "Free usage limit reached."}]), []
     orch = _orch(store, tmp_cfg, daemon, notes)
     for _ in range(4):
-        asyncio.run(orch.tick())
+        asyncio.run(orch.tick()); orch.drain_brake1()  # Brake 1 runs in its own thread
     assert len(daemon.reviews) == 1 and "Hackbot paused reviews: the reviewer failed" in notes
     daemon.reply = lambda cid: says(json.dumps({"claim_id": cid, "verdict": "REJECT", "ratchet_note": "no impact"}))
     again = _orch(store, tmp_cfg, daemon, notes)

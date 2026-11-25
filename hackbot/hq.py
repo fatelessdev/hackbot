@@ -559,8 +559,30 @@ async def ask(store: HuntStore, cfg: HackbotConfig, claim_id: str) -> dict[str, 
     return {"ok": True, "chat": made.get("chatId")}
 
 
-def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> dict[str, Any]:
-    """A local source repository as a target: sliced, and not hunted until the person starts it."""
+def _whole_target_assignment(store: HuntStore, tid: str, repo: Path) -> dict[str, Any]:
+    from hackbot.models import Hypothesis, with_floor
+
+    spec = {
+        "slice_id": f"whole_{tid}",
+        "whole_target": True,
+        "repo_root": str(repo),
+        "entry_points": [],
+        "bounded_ranges": [],
+        "note": "Whole-target assignment: every file in this folder is in scope. Survey it, decide where to look, and hunt; there are no slices.",
+    }
+    hyp = Hypothesis(
+        hyp_id=new_ulid("hyp_"), target_id=tid, source="slice", domain_skill="bb-hunt-code", endpoint_or_commit=".",
+        boundary="the whole target", title=f"Whole target: {repo.name}", slice_spec_json=json.dumps(spec),
+        precommitted_bar=with_floor("security impact with deterministic repro + neg_control", "bounty_ev"),
+        attempt_hashes_json="[]", fast_pass_done=1, status="queued", updated_at=utc_now_iso(),
+    )
+    store.insert_hypothesis(hyp)
+    return dict(store.get_hypothesis(hyp.hyp_id))
+
+
+def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str, *, whole: bool = False) -> dict[str, Any]:
+    """A local source repository as a target: sliced, and not hunted until the person starts it. With *whole*, no
+    slices: one Conveyor assignment over the whole folder, and the hunter decides where to look (Eval #2 test)."""
 
     repo = repo.expanduser().resolve()
     name = "-".join(name.split()) or repo.name
@@ -576,6 +598,13 @@ def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> d
     store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", exec_mode="conveyor", ev_score=OPERATOR_EV, updated_at=now))
     from hackbot.runner import LaneScheduler
 
-    hyps = LaneScheduler(store, config=cfg).stage0_prepare(tid, repo_root=repo, max_slices=30)
-    _mark(store, "You added a target", target_id=tid)
-    return {"ok": True, "target": tid, "slices": len(hyps)}
+    if whole:
+        hyps = [_whole_target_assignment(store, tid, repo)]
+    else:
+        hyps = LaneScheduler(store, config=cfg).stage0_prepare(tid, repo_root=repo, max_slices=30)
+    from hackbot import submodules
+
+    # Brake 1 verifies from a clean copy of this folder, so its submodules are filled here, once (ADR-0011).
+    filled = submodules.init_submodules(repo)
+    _mark(store, "You added a target", target_id=tid, submodules=filled)
+    return {"ok": True, "target": tid, "slices": len(hyps), "submodules": filled}

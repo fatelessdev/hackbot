@@ -32,10 +32,10 @@ Choose **exactly one** `target_action`:
 
 1. **`"PROMOTE_WORKSTREAM"` (Escalate to `deep_swarm` — Lead + `<= 3` Subagents):**
    - Choose ONLY when concrete evidence shows a **multi-file / cross-crate / cross-service trust boundary** or **chainable partial primitives** that single-slice Conveyor could not hold in one pass (e.g., signer ↔ consensus node interaction, multi-contract vault ↔ oracle ↔ router invariant, or multi-step auth ↔ webhook chain).
-   - Provide `1–2` razor-sharp `proposed_hypotheses` with `source: "post_run_review"`, exact `endpoint_or_commit`, `boundary`, `domain_skill`, and `precommitted_bar`. Note that `deep_swarm` will inherit all `facts`, `claims`, and `dead_ends`—never tell it to start from scratch.
+   - Provide `1–2` razor-sharp `proposed_hypotheses` with `source: "post_run_review"`, exact `endpoint_or_commit`, `boundary`, `domain_skill`, and `precommitted_bar` (Hackbot puts the target's floor in front of it: the program's own minimum (Low+ by default) on paid and OSS targets, Medium+ on `signal_bootstrap` VDPs). Note that `deep_swarm` will inherit all `facts`, `claims`, and `dead_ends`—never tell it to start from scratch.
 2. **`"DISPATCH_SLICE"` (Queue Exactly `1` Sharper Slice for `1` Targeted Conveyor Pass):**
    - Choose when a **single concrete overlooked entrypoint, sibling sink, or unverified `comment_claims_to_falsify`** can be tested cleanly by one focused Conveyor run without paying `deep_swarm` RAM/token overhead.
-   - Provide **exactly `1`** sharp entry in `proposed_hypotheses` (`source: "post_run_review"`) naming the exact file/route, boundary, and `precommitted_bar`.
+   - Provide **exactly `1`** sharp entry in `proposed_hypotheses` (`source: "post_run_review"`) naming the exact file/route, boundary, and `precommitted_bar` (its floor is set by Hackbot, as above).
 3. **`"ARCHIVE"` (Park Target Cleanly):**
    - Choose when guards were verified end-to-end across the attack surface, no credible blind spots remain, or remaining candidates are out-of-scope / obvious duplicates on a stale release.
    - Leave `proposed_hypotheses: []` and still emit durable `new_facts` summarizing what defenses were verified so future re-scans skip them.
@@ -64,7 +64,7 @@ Emit **ONLY** valid JSON matching `hackbot-implementation-spec.md` §3.4:
       "domain_skill": "bb-hunt-code",
       "endpoint_or_commit": "src/ledger/batch_transfer.rs",
       "boundary": "Missing duplicate-account check on batch_debit",
-      "precommitted_bar": "Medium+ balance integrity mismatch with deterministic unit repro + negative control"
+      "precommitted_bar": "Low+ balance integrity mismatch with deterministic unit repro + negative control"
     }
   ],
   "target_action": "PROMOTE_WORKSTREAM | DISPATCH_SLICE | ARCHIVE"

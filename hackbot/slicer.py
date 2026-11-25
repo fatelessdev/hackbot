@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.config import HackbotConfig, get_config
-from hackbot.models import Fact, Hypothesis, PatternRule, SliceArtifact
+from hackbot.models import Fact, Hypothesis, PatternRule, SliceArtifact, severity_floor
 from hackbot.store import HuntStore
 from hackbot.util import new_ulid, safe_json_dumps, utc_now_iso
 
@@ -64,11 +64,19 @@ def fn_names(text: str) -> list[tuple[int, str]]:
         if name and name not in _NOT_A_FUNCTION:
             out.append((text.count("\n", 0, m.start()) + 1, name))
     return out
-_GUARD_RE = re.compile(
-    r"\b(require_[A-Za-z0-9_]*|check_[A-Za-z0-9_]*|verify_[A-Za-z0-9_]*|assert_[A-Za-z0-9_]*|only[A-Z][A-Za-z0-9_]*|authorize[A-Za-z0-9_]*|ensure_[A-Za-z0-9_]*|validate_[A-Za-z0-9_]*)\b"
-)
-_MUTATE_RE = re.compile(
-    r"\b(debit[A-Za-z0-9_]*|credit[A-Za-z0-9_]*|transfer[A-Za-z0-9_]*|mint[A-Za-z0-9_]*|burn[A-Za-z0-9_]*|set_[A-Za-z0-9_]*|update_[A-Za-z0-9_]*|delete_[A-Za-z0-9_]*|grant_[A-Za-z0-9_]*|revoke_[A-Za-z0-9_]*|clear_[A-Za-z0-9_]*|reset_[A-Za-z0-9_]*|execute_[A-Za-z0-9_]*)\b"
+def _verb_re(prefixed: tuple[str, ...], bare: tuple[str, ...], extra: str = "") -> re.Pattern[str]:
+    """Names that check or change state, however the language writes them: `set_owner`, `setOwner`, `SetOwner`.
+
+    A *prefixed* verb needs a name after it (`Settings` is not `Set` + `tings`); a *bare* one is a word stem."""
+    alts = [f"{v}_[A-Za-z0-9_]*|{v}[A-Z][A-Za-z0-9_]*|{v.capitalize()}[A-Z_][A-Za-z0-9_]*" for v in prefixed]
+    alts += [f"{v}[A-Za-z0-9_]*|{v.capitalize()}[A-Za-z0-9_]*" for v in bare]
+    return re.compile(r"\b(" + "|".join(alts + ([extra] if extra else [])) + r")\b")
+
+
+_GUARD_RE = _verb_re(("require", "check", "verify", "assert", "ensure", "validate"), ("authorize",), extra=r"only[A-Z][A-Za-z0-9_]*")
+_MUTATE_RE = _verb_re(
+    ("set", "update", "delete", "grant", "revoke", "clear", "reset", "execute"),
+    ("debit", "credit", "transfer", "mint", "burn"),
 )
 _COMMENT_CLAIM_RE = re.compile(
     r"(?://|#)\s*.*?\b(already\s+validated|assumed|safe|trusted|impossible|guaranteed|caller\s+ensures|verified\s+above|cannot\s+happen|invariant)\b.*",
@@ -117,6 +125,30 @@ class RepoOwnerBrief:
     excluded_config_files: list[str]
     twin_sinks_count: int
     summary_lines: list[str]
+
+
+_PROJECT_MARKERS = (".git", "Cargo.toml", "go.mod", "package.json", "pyproject.toml", "setup.py", "foundry.toml", "pom.xml", "build.gradle", "composer.json", "Gemfile")
+
+
+def _share_between_projects(candidates: list[Any], repo_root: Path) -> list[Any]:
+    """A target folder holding several repositories gives each its turn, best file first, so the largest
+    one can't take every slice (one hunter per repository is how S1 and M2 were first found)."""
+    projects = {
+        d.name for d in repo_root.iterdir() if d.is_dir() and any((d / m).exists() for m in _PROJECT_MARKERS)
+    } if repo_root.is_dir() else set()
+    if len(projects) < 2:
+        return candidates
+    groups: dict[str, list[Any]] = {}
+    for c in candidates:
+        top = c[2].split("/", 1)[0]
+        groups.setdefault(top if top in projects else "", []).append(c)
+    out: list[Any] = []
+    queues = list(groups.values())
+    while any(queues):
+        for q in queues:
+            if q:
+                out.append(q.pop(0))
+    return out
 
 
 def _iter_source_files(repo_root: Path) -> list[Path]:
@@ -288,6 +320,7 @@ class TargetSlicer:
                 candidates.append((score, p, rel, _entry_points(defs, rel, text), guards, mutations, comments, pat_hits))
 
         candidates.sort(key=lambda item: (-item[0], item[2]))
+        candidates = _share_between_projects(candidates, repo_root)
         slices: list[SliceArtifact] = []
         used_files: set[Path] = set()
 
@@ -401,6 +434,7 @@ class TargetSlicer:
         hyps: list[Hypothesis] = []
         now = utc_now_iso()
         resolved_root = str(repo_root.resolve())
+        floor = severity_floor(str(t["campaign_mode"]))
         for sl in slices:
             spec_with_root = {**sl.to_dict(), "repo_root": resolved_root}
             hyp = Hypothesis(
@@ -412,7 +446,7 @@ class TargetSlicer:
                 boundary=f"{', '.join(sl.state_mutations[:3]) or 'state_boundary'}",
                 title=f"Boundary slice {sl.slice_id}: {sl.entry_points[0] if sl.entry_points else ''}".strip(),
                 slice_spec_json=safe_json_dumps(spec_with_root),
-                precommitted_bar="Medium+ authorization or state-integrity impact with deterministic tight-loop repro + neg_control",
+                precommitted_bar=f"{floor} authorization or state-integrity impact with deterministic tight-loop repro + neg_control",
                 attempt_hashes_json="[]",
                 fast_pass_done=0,
                 status="queued",

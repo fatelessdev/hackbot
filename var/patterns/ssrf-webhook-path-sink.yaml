@@ -55,4 +55,4 @@ false_positive_exclusions:
 verification:
   repro_template: "Run deterministic offline unit test (code) or scoped hb replay / hb browse flow (web) proving unauthorized internal-target fetch, canonical directory escape (reading/writing a controlled canary outside base dir), or template/parser code execution."
   neg_control_template: "Run paired deterministic test supplying an allowlisted URL, normal in-root filename, or benign literal string proving the sink behaves safely and rejects traversal/disallowed schemes when guarded."
-  precommitted_bar: "Medium+ SSRF reaching internal services, arbitrary file read/write via path traversal, or server-side template/deserialization execution with deterministic repro + paired negative control."
+  precommitted_bar: "SSRF reaching internal services, arbitrary file read/write via path traversal, or server-side template/deserialization execution with deterministic repro + paired negative control."

@@ -20,11 +20,12 @@ from tests.test_orchestrator import FakeDaemon, _orch, _ticks, says
 
 
 def test_brake1_gives_offline_forge_its_compilers(tmp_path: Path) -> None:
-    (tmp_path / ".svm" / "0.8.28").mkdir(parents=True)
-    argv, env = build_bwrap_argv(["forge", "test", "--offline"], tmp_path, "t", home_dir=tmp_path)
+    # Since ADR-0011 solc builds live in the program cache (what hunters fetched), not the Operator's ~/.svm.
+    cache = tmp_path / "cache"
+    argv, env = build_bwrap_argv(["forge", "test", "--offline"], tmp_path, "t", cache_dir=cache, tools_dir=tmp_path)
     at = argv.index("/tmp/.svm")
-    assert argv[at - 2 : at] == ["--ro-bind", str(tmp_path / ".svm")] and env["HOME"] == "/tmp"
-    assert at > argv.index("--tmpfs")
+    assert argv[at - 2 : at] == ["--symlink", "/opt/hb-cache/svm"] and env["HOME"] == "/tmp"
+    assert at > argv.index("--tmpfs") and (cache / "svm").is_dir()
 
 
 def _falsifier(store: HuntStore, cfg: HackbotConfig, tmp_path: Path) -> tuple[GatewayHandler, str]:

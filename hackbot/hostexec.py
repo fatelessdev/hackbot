@@ -30,7 +30,8 @@ from hackbot.config import HB_CACHE_ROOT, RECON_DENY_CIDRS, SEMGREP_RULESETS, Ha
 
 STATIC_TOOLS: tuple[str, ...] = ("semgrep", "slither")
 RECON_ACTIONS: tuple[str, ...] = ("subdomains", "probe", "crawl")
-STATIC_CACHE_MOUNTS: tuple[str, ...] = ("semgrep-rules", "solc", "foundry", "cargo", "rustup")
+# semgrep and slither need rules and solc builds; never ~/.cargo (a crates.io token) or the rest of the Operator's home (ADR-0011).
+STATIC_CACHE_MOUNTS: tuple[str, ...] = ("semgrep-rules", "solc")
 
 _SYSTEM_RO_PATHS: tuple[str, ...] = (
     "/usr",
@@ -300,6 +301,7 @@ def build_static_argv(
         raise ValueError(f"unsupported static tool {tool!r}")
     env = static_sandbox_env()
     argv = [cfg.prlimit_bin, f"--as={cfg.static_memory_limit_bytes}", *bwrap_base_argv(cfg, share_net=False)]
+    argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]  # forge for slither, read-only
     for name in STATIC_CACHE_MOUNTS:
         argv += ["--ro-bind-try", str((cfg.hb_cache_root / name).resolve()), f"{HB_CACHE_ROOT}/{name}"]
     # forge looks for pre-fetched solc builds in $HOME/.svm.

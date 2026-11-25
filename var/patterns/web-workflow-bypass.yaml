@@ -48,4 +48,4 @@ false_positive_exclusions:
 verification:
   repro_template: "Run deterministic hb replay / hb browse flow performing the privilege escalation or step bypass under user_b and confirming elevated action succeeds (citing captured observation flow_ids)."
   neg_control_template: "Run paired deterministic hb replay attempting the same elevated action under an unescalated user_b baseline (expecting 403) proving privilege boundary normally holds."
-  precommitted_bar: "Medium+ privilege escalation, account takeover, RBAC bypass, or concrete billing/workflow integrity break with verified post-state proof and paired negative control."
+  precommitted_bar: "privilege escalation, account takeover, RBAC bypass, or concrete billing/workflow integrity break with verified post-state proof and paired negative control."

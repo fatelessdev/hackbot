@@ -55,4 +55,4 @@ false_positive_exclusions:
 verification:
   repro_template: "Run deterministic offline test or multi-step hb replay executing action 1 -> triggering recovery/retry/downgrade -> executing forbidden action 2 and asserting the guard was violated (e.g., equivocating vote signed or revoked session succeeds)."
   neg_control_template: "Run paired deterministic test without the guard-clearing transition (or with persistent guard preserved) asserting action 2 is rejected."
-  precommitted_bar: "Medium+ double-sign, auth/session revocation bypass, replay, or invariant break after recovery/retry with deterministic repro + paired negative control."
+  precommitted_bar: "double-sign, auth/session revocation bypass, replay, or invariant break after recovery/retry with deterministic repro + paired negative control."

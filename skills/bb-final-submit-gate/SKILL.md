@@ -35,7 +35,7 @@ Verify all five gates before emitting a verdict:
    - Reject or hold well-known duplicate-bait on mature repos (e.g., default `:10340` plaintext config, already-patched upstream CVE, generic hardening).
 3. **Brake-1 & Brake-2 Integrity + Impact Floor:**
    - Verify `mech_gate_status == "pass"`, `falsifier_verdict == "stage"`, and that `report` + `evidence` show genuine paired `repro_cmd` (exit `0`) and `neg_control_cmd` (non-zero exit) proving the bug rather than a vacuous harness (`approved_scope_hash` and `bundle_sha256` are verified mechanically by the host in `gate.py`).
-   - Confirm clear **Medium+** real-world impact (`severity_est` in `medium|high|critical`, strictly mandatory across both `signal_bootstrap` `$0` VDPs and paid/OSS targets; `gate.py` downgrades below-Medium to `HOLD`).
+   - Confirm clear real-world impact at or above the target's bar: on `bounty_ev` targets (paid and OSS), `severity_est` must meet the program's own minimum in `scope` and policy facts (`low` or higher by default); on `signal_bootstrap` `$0` VDPs, `medium` or higher. `gate.py` holds anything below the target's floor; you must `HOLD` or `REJECT` whenever the program's policy sets a higher minimum.
 4. **Triager-Ready Report Polish (`polished_title` & `polished_markdown`):**
    - For `"SUBMIT_APPROVED"`, write a crisp, respectful, concise Markdown report and return it whole, as one JSON string, in `polished_markdown` alongside a non-empty `polished_title` (the host redacts and saves both; on `"HOLD"` or `"REJECT"`, `polished_markdown` may be `""`), containing:
      - **Summary** (2–3 sentences naming exact asset/commit and root cause)

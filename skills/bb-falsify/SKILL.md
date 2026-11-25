@@ -34,7 +34,7 @@ Verify all five checks independently:
    - Can an attacker with the claimed privilege level (`PR:N` / `PR:L`) actually reach this code path in production?
    - Does any upstream middleware, router guard, deployment constraint, or downstream invariant neutralize the impact?
 4. **Impact & Precommitted Bar Audit:**
-   - Does concrete security impact genuinely meet `precommitted_bar` (real Medium+ confidentiality, integrity, authorization, or fund-loss impact)?
+   - Does concrete security impact genuinely meet `precommitted_bar` and the target's reporting bar (real confidentiality, integrity, authorization, or fund-loss impact at or above the program's own minimum (Low+ by default) on paid and OSS targets, Medium+ on `signal_bootstrap` VDPs; the packet's `severity_floor` is the target's floor, and the program's policy facts may set a higher minimum)?
    - Immediately **REJECT** shallow config-toggle filler (`0.0.0.0:10340` defaults, optional TLS/mTLS toggles), missing hardening headers, gas optimizations, self-XSS, or speculative DoS without concrete exploitation.
 5. **Honest Severity, CVSS & CWE Check:**
    - Recompute `severity_est`, `cvss_vector`, and `cwe` strictly from proven impact—downgrade inflated ratings rather than copying the builder's estimate blindly.

@@ -7,7 +7,9 @@ PLUGIN_DST="${ZERON_DATA_DIR:-$HOME/.daemon}/plugins/hackbot-hq"
 echo "[hackbot-arch] Installing required Arch packages..."
 sudo pacman -S --needed --noconfirm \
   python python-pip sqlite lsof bubblewrap chromium git ripgrep \
-  go curl unzip base-devel util-linux
+  go curl unzip base-devel util-linux \
+  clang llvm cmake ninja pkgconf protobuf nodejs npm zig jdk-openjdk maven gradle
+# The build tools common targets need (ADR-0011): target setup never has sudo, so they come from here once.
 # rustup conflicts with the distro `rust` package; keep an existing rust install as-is.
 if ! pacman -Qq rust >/dev/null 2>&1; then
   sudo pacman -S --needed --noconfirm rustup
@@ -113,28 +115,33 @@ if [ ! -x "${HB_TOOLS}/bin/katana" ] || [ "${HB_PD_UPGRADE:-0}" = 1 ]; then
   CGO_ENABLED=1 GOBIN="${HB_TOOLS}/bin" go install "github.com/projectdiscovery/katana/cmd/katana@${HB_PD_VERSION}"
 fi
 
-echo "[hackbot-arch] Installing hb for airgapped sessions and the host shell..."
-# Sandboxes mount ~/go/bin as /opt/hb-cache/gobin (on their PATH) but not this checkout, so
-# they get hb as one stdlib-only file. Rerun this script after changing hackbot/*.py.
+echo "[hackbot-arch] Filling the read-only tools folder ${HB_TOOLS} (ADR-0011)..."
+# Sandboxes see ${HB_TOOLS} read-only at /opt/hb-tools and never the Operator's home (~/.cargo can hold a
+# crates.io token), so hb, Foundry and Rust are copied here. Rerun this script after changing hackbot/*.py.
+install -d "${HB_TOOLS}/bin" "${HB_TOOLS}/rustup"
 hb_tmp="$(mktemp -d)"
 mkdir "${hb_tmp}/app"
 cp -r "${REPO_ROOT}/hackbot" "${hb_tmp}/app/hackbot"
 find "${hb_tmp}/app" -name __pycache__ -prune -exec rm -rf {} +
 printf 'from hackbot.hb import main\nraise SystemExit(main())\n' > "${hb_tmp}/app/__main__.py"
-python -m zipapp "${hb_tmp}/app" -p '/usr/bin/python3 -I' -c -o "$HOME/go/bin/hb"
+python -m zipapp "${hb_tmp}/app" -p '/usr/bin/python3 -I' -c -o "${HB_TOOLS}/bin/hb"
 rm -rf "${hb_tmp}"
+for f in forge cast anvil chisel; do
+  [ -x "$HOME/.foundry/bin/$f" ] && install -m755 "$HOME/.foundry/bin/$f" "${HB_TOOLS}/bin/$f"
+done
+# rustup is one binary that acts as cargo, rustc, ... by the name it's called with.
+install -m755 "$HOME/.cargo/bin/rustup" "${HB_TOOLS}/bin/rustup"
+for p in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver rust-gdb rust-lldb; do
+  ln -sfn rustup "${HB_TOOLS}/bin/$p"
+done
+# The Rust toolchains, read-only; each program cache links to them (hackbot/cache.py).
+rsync -a --delete --exclude downloads/ --exclude tmp/ "$HOME/.rustup/" "${HB_TOOLS}/rustup/"
 # The hackbot-hq plugin runs hb by name from the login shell's PATH.
 install -d "$HOME/.local/bin"
 ln -sfn "${REPO_ROOT}/.venv/bin/hb" "$HOME/.local/bin/hb"
 
-echo "[hackbot-arch] Linking neutral cache mounts under ${HB_CACHE}..."
-for pair in \
-  "rustup:$HOME/.rustup" \
-  "cargo:$HOME/.cargo" \
-  "gomod:$HOME/go/pkg/mod" \
-  "gobin:$HOME/go/bin" \
-  "foundry:$HOME/.foundry" \
-  "solc:$HOME/.svm"; do
+echo "[hackbot-arch] Linking hb static's rule and solc folders under ${HB_CACHE}..."
+for pair in "solc:$HOME/.svm"; do
   name="${pair%%:*}"
   src="${pair#*:}"
   [ -e "${src}" ] || install -d "${src}"

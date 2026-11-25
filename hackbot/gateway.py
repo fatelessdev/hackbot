@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - depends on the host install
 from hackbot import hostexec
 from hackbot.browse import BrowserABroker, BountyChromeSubmitter
 from hackbot.config import HackbotConfig, get_config
-from hackbot.models import ActorObject, Claim, Fact, Observation
+from hackbot.models import FACT_KINDS, ActorObject, Claim, Fact, Observation, with_floor
 from hackbot.pack import seal_bundle
 from hackbot.scope import ScopeChecker, _is_private_or_metadata_ip, validate_researcher_alias
 from hackbot.slicer import TargetSlicer
@@ -794,12 +794,18 @@ class GatewayHandler:
         if action == "brief":
             return {"ok": True, "brief_lines": self.store.compile_target_brief(tid)}
         if action == "add":
+            kind = str(payload.get("fact_kind", "architecture"))
+            if kind not in FACT_KINDS:
+                return {"ok": False, "error": f"fact_kind must be one of: {', '.join(FACT_KINDS)} (got {kind!r})"}
+            flow = payload.get("proof_flow_id")
+            if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (str(flow),)).fetchone():
+                return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
             fact = Fact(
                 fact_id=new_ulid("fact_"),
                 program_id=str(t["program_id"]),
                 target_id=tid,
                 commit_sha=payload.get("commit_sha"),
-                fact_kind=str(payload.get("fact_kind", "architecture")),
+                fact_kind=kind,
                 summary=str(payload["summary"]),
                 proof_flow_id=payload.get("proof_flow_id"),
                 created_at=utc_now_iso(),
@@ -940,6 +946,11 @@ class GatewayHandler:
         if not hyp or hyp["target_id"] != tid:
             return {"ok": False, "error": f"invalid hyp_id {hyp_id}"}
 
+        refused = self._unrunnable_commands(str(payload.get("repro_cmd") or ""), str(payload.get("neg_control_cmd") or ""))
+        if refused:
+            self.store.append_event("claim_commands_refused", {"run_id": run["run_id"], "error": refused})
+            return {"ok": False, "error": refused}
+
         cwe = str(payload["cwe"])
         root_cause_hash = str(payload["root_cause_hash"])
         endpoint = str(payload.get("endpoint_or_symbol") or hyp["endpoint_or_commit"])
@@ -985,7 +996,7 @@ class GatewayHandler:
             cwe=cwe,
             root_cause_hash=root_cause_hash,
             dedup_fingerprint=dedup_fp,
-            precommitted_bar=str(payload.get("precommitted_bar") or hyp["precommitted_bar"]),
+            precommitted_bar=with_floor(str(payload.get("precommitted_bar") or hyp["precommitted_bar"]), str(t["campaign_mode"])),
             repro_cmd=str(payload["repro_cmd"]),
             neg_control_cmd=str(payload["neg_control_cmd"]),
             bundle_dir=str(sealed_dest),
@@ -1015,6 +1026,19 @@ class GatewayHandler:
         return {"ok": True, "hyp_id": hyp_id, "status": "dead_end"}
 
     # ------------------------------------------------------------------ hb static
+    def _unrunnable_commands(self, repro: str, neg: str) -> str:
+        """Why Brake 1 couldn't run these, or "". It runs them from the top of a fresh copy, so a path into any
+        run folder (or a swarm's clean clone) doesn't exist there; refused now, before the slice spends a strike."""
+        if not repro.strip() or not neg.strip():
+            return "repro_cmd and neg_control_cmd can't be empty"
+        if repro.strip() == neg.strip():
+            return "repro_cmd and neg_control_cmd are the same command; the control must run the same check where the bug doesn't happen"
+        roots = {str(self.config.work_dir), str(self.config.work_dir.resolve()), str(Path.home() / ".cache" / "droid-clean-clones")}
+        for name, cmd in (("repro_cmd", repro), ("neg_control_cmd", neg)):
+            if any(r in cmd for r in roots):
+                return f"{name} names a run folder by its full path; Brake 1 runs it from the top of a fresh copy, so use paths relative to your run folder"
+        return ""
+
     def _run_workspace(self, run: dict[str, Any]) -> Path:
         return self.config.work_dir / str(run["run_id"])
 

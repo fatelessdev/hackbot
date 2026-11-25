@@ -895,13 +895,14 @@ class HuntStore:
                     regexes.append(re.compile(str(pat)))
                 except re.error:
                     continue
-            surfaces = list(raw.get("surface_types") or [])
+            # The shipped patterns say `surfaces`, `id` and `title`.
+            surfaces = list(raw.get("surface_types") or raw.get("surfaces") or [])
             if not surfaces and raw.get("surface_type"):
                 surfaces = [str(raw["surface_type"])]
             rules.append(
                 PatternRule(
-                    pattern_id=str(raw.get("pattern_id", yml.stem)),
-                    name=str(raw.get("name", yml.stem)),
+                    pattern_id=str(raw.get("pattern_id") or raw.get("id") or yml.stem),
+                    name=str(raw.get("name") or raw.get("title") or yml.stem),
                     surface_types=[str(s) for s in surfaces],
                     domain_skill=str(raw.get("domain_skill", "bb-hunt-code")),
                     severity_default=str(raw.get("severity_default", "medium")),

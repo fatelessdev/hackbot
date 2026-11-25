@@ -222,7 +222,10 @@ class HackbotConfig:
 
     # Role-agnostic until Phase 4 Solo-Conveyor Eval #2
     default_harness: str = DEFAULT_DROID_HARNESS
-    default_script_mode: str = "off"
+    # Script mode is measured on and off in Eval #2 before a default is locked (V6 spec 5.4).
+    default_script_mode: str = field(
+        default_factory=lambda: "on" if os.environ.get("HACKBOT_SCRIPT_MODE", "off").strip().lower() == "on" else "off"
+    )
     allow_subagents_in_scripts: bool = False
     default_workhorse_model: str = field(
         default_factory=lambda: os.environ.get("HACKBOT_WORKHORSE_MODEL", "custom:opencode-go-glm-5.3")
@@ -271,6 +274,14 @@ class HackbotConfig:
 
     # Watchdog bounds
     stall_timeout_seconds: int = 300
+    # Brake 1 stops a command that has written nothing and used under 0.2 CPU-seconds for this long (stuck);
+    # the ceiling is a last resort however busy it is (DEPS-CONSENSUS-v2 point 7). An honest slow build finishes.
+    # A hunter's build CPU counts as progress for at most this long after its last Droid turn (ADR-0011).
+    build_cpu_progress_s: float = 3600.0
+    brake1_idle_s_code: float = 180.0
+    brake1_ceiling_s_code: float = 3600.0
+    brake1_idle_s_web: float = 60.0
+    brake1_ceiling_s_web: float = 300.0
     max_loop_strikes: int = 3
     signal_bootstrap_target_vdps: int = 3
 

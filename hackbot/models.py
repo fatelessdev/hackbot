@@ -269,3 +269,24 @@ class PatternRule:
     guard_clearance_q: str
     precommitted_bar: str
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+# facts.fact_kind (spec §2 DDL)
+FACT_KINDS: tuple[str, ...] = ("policy", "waf", "patched", "sibling", "architecture", "auth")
+
+
+def severity_floor(campaign_mode: str) -> str:
+    """The lowest severity a target's claims may have (Operator, 2026-11-25): Medium+ while the first VDPs build Signal
+    (`signal_bootstrap`, master architecture), Low+ on paid programs, where a valid Low is resolved and paid."""
+    return "Medium+" if str(campaign_mode) == "signal_bootstrap" else "Low+"
+
+
+def with_floor(bar: str, campaign_mode: str) -> str:
+    """*bar* starting with the target's floor, whatever floor it was written with (a hunter's `--bar`, a follow-up's,
+    the sweep's): a calibration VDP's Medium+ can't be lowered by the text a model chose."""
+    text = str(bar or "").strip()
+    for old in ("Low+ ", "Medium+ "):
+        if text.startswith(old):
+            text = text[len(old):]
+            break
+    return f"{severity_floor(campaign_mode)} {text}".strip()

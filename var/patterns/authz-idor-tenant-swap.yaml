@@ -48,4 +48,4 @@ false_positive_exclusions:
 verification:
   repro_template: "Run deterministic hb replay or hb sweep executing user_b's request against user_a's obj_id and printing the leaked private field or user_a read-back diff of canary_token (citing exact observation flow_ids)."
   neg_control_template: "Run paired hb replay sending an unauthenticated/invalid token (expecting 401/403) OR authorized user_a baseline read-back proving the object is private and controlled."
-  precommitted_bar: "Medium+ cross-tenant private data exposure or unauthorized cross-actor state modification confirmed with canary_token read-back and paired negative control."
+  precommitted_bar: "cross-tenant private data exposure or unauthorized cross-actor state modification confirmed with canary_token read-back and paired negative control."
