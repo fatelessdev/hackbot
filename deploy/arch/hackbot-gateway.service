@@ -1,5 +1,5 @@
 [Unit]
-Description=Hackbot v6 Capability Gateway Daemon (/run/hackbot/hb.sock)
+Description=Hackbot Capability Gateway Daemon (/run/hackbot/hb.sock)
 After=network-online.target
 Wants=network-online.target
 

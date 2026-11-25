@@ -1,5 +1,5 @@
 [Unit]
-Description=Hackbot's loop: hunts what Hackbot HQ says, checks and reviews leads
+Description=Hackbot's loop: scouts what Hackbot HQ says, then proves and checks candidates
 After=hackbot-gateway.service
 
 [Service]
