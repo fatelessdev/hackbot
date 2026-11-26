@@ -312,6 +312,21 @@ def test_a_failed_turn_pauses_the_target_until_try_again(world, tmp_cfg: Hackbot
     assert f"Continue with candidate {cid}" in daemon.chat_of(store, prover)["messages"][-1]
 
 
+def test_an_interrupt_from_outside_hackbot_pauses_the_target_and_says_so(world, tmp_cfg: HackbotConfig) -> None:
+    orch, daemon, store, src, shared, told = world
+    orch.follow_hq = True
+    hq.write_settings(tmp_cfg, paused=False, hunting=[TID])
+    tick(orch)
+    add_candidate(store)
+    prover = live(store, "prover")
+    daemon.finish(prover["chat_id"])
+    tick(orch)
+    daemon.finish(prover["chat_id"], status="interrupted")
+    tick(orch)
+    assert store.get_target(TID)["status"] == "paused"
+    assert orch.paused_why[TID] == "agent 2's turn was interrupted outside Hackbot"
+
+
 def test_an_agent_that_asks_is_stopped_told_to_go_on_and_keeps_getting_messages(world, tmp_cfg: HackbotConfig) -> None:
     orch, daemon, store, src, shared, told = world
     tick(orch)

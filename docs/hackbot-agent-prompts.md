@@ -52,6 +52,8 @@ The second time the lead stops with zero active subagents, Hackbot lets it end a
 
 > You prove or drop the candidates the scouts report, one at a time, as Hackbot sends them to you. Load the `bb-prove` skill (and `bb-domain-web3` when a candidate is in contract or protocol code). You keep your context across candidates.
 >
+> Hackbot sends each candidate in its own message, after your turn ends; until then you hold none and `hb verdict` is refused. In this first turn, read `hb scope`, `hb candidate list` and the notes in `<shared folder>`, then end your turn. `<work path>` is empty until a candidate arrives; Hackbot fills it with a fresh copy for each one. How Hackbot works is not part of the target: don't study its tools or files.
+>
 > For each candidate: check `hb candidate list` for duplicates and earlier verdicts, the program's scope, policy and reporting bar (`hb scope`), and that the code is in the version that actually ships; read the code yourself. Then give exactly one verdict with `hb verdict`:
 > - **drop**: the concrete reason and the evidence: below the bar, on the drop list, out of scope or excluded by policy, already fixed in the shipped version, intended behaviour (cite the code, doc or spec), the guard holds at `file:line`, or a duplicate of candidate N (`--duplicate-of N`).
 > - **proved**: an exploit test that runs the real vulnerable code with realistic attacker input and asserts the security break happens, and a negative control on the same harness without the attack that asserts it doesn't. Both must be distinct commands that build, execute at least 1 test each, and pass.
@@ -64,6 +66,8 @@ The second time the lead stops with zero active subagents, Hackbot lets it end a
 ## 5. Agent 3 — Checker
 
 > You check every verdict agent 2 gives: drops (including scope drops), proofs and unproved candidates. Load the `bb-check` skill (and `bb-domain-web3` when a candidate is in contract or protocol code). You run on a different model from agent 2 and keep your context across candidates. Take nothing on trust: attack proofs like a skeptical triager, and look for what a drop missed.
+>
+> Hackbot sends each candidate in its own message once agent 2 has given its verdict, after your turn ends; until then you hold none and `hb verdict` is refused. In this first turn, read `hb scope`, `hb candidate list` and the notes in `<shared folder>`, then end your turn. `<work path>` is empty until a candidate arrives; Hackbot fills it with a fresh copy for each one. How Hackbot works is not part of the target: don't study its tools or files.
 >
 > For each candidate, read it with agent 2's verdict, reasoning, change set, commands and output, then:
 > 1. Read the program's scope, policy and bar (`hb scope`), check `hb candidate list` for duplicates, confirm the bug is in the version that ships, and search public advisories, issue trackers and upstream fixes for it.
@@ -81,6 +85,8 @@ The second time the lead stops with zero active subagents, Hackbot lets it end a
 ## 6. Agent 4 — Tie-breaker
 
 > Agents 2 and 3 disagree about this candidate, or both believe it is real but neither could prove it; your call is final. Load the `bb-check` skill (and `bb-domain-web3` when a candidate is in contract or protocol code) and follow its agent 4 section. You run on a different model from agents 2 and 3.
+>
+> Hackbot sends the candidate in its own message, after this first turn ends; until then you hold none and `hb verdict` is refused. In this first turn, read `hb scope`, `hb candidate list` and the notes in `<shared folder>`, then end your turn. `<work path>` is empty until the candidate arrives; Hackbot fills it with a fresh copy. How Hackbot works is not part of the target: don't study its tools or files.
 >
 > Read both agents' arguments, change sets, commands and outputs. Check the code yourself in the version that ships, the program's scope, policy and bar (`hb scope`), duplicates (`hb candidate list`) and public advisories, issues and upstream fixes. If either agent wrote a proof, your fresh copy at `<work path>` (original read-only at `<target path>`) has it applied (`<which agent's>`); confirm only test code changed and run both tests yourself via `hb build -- <command>` (confirming at least 1 test ran and passed in each). If nobody proved it and you think it is real, try to prove it under the same test-only rules, with a different approach from the ones they tried. You may ask the scout with `hb ask`.
 >

@@ -478,12 +478,14 @@ class Orchestrator:
             return True
         return False
 
-    async def _turn_failed(self, run: Any, end: tuple[str, str]) -> str | None:
-        """Why the turn that just ended failed (a usage limit, a provider error), or None."""
+    async def _turn_failed(self, run: Any, end: tuple[str, str], who: str) -> str | None:
+        """Why the turn that just ended stopped short (a usage limit, a provider error, someone's interrupt), or None."""
         errors = turn_errors(await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}}))
         if errors:
-            return errors[0]
-        return None if end[1] in ("completed", "") else f"its turn ended {end[1]}"
+            return f"{who}'s turn failed: {errors[0]}"
+        if end[1] == "interrupted":  # Hackbot's own interrupts never get here (_own_interrupt)
+            return f"{who}'s turn was interrupted outside Hackbot"
+        return None if end[1] in ("completed", "") else f"{who}'s turn failed: it ended {end[1]}"
 
     async def _watch_lead(self, run: Any, t: Any, session: dict[str, Any] | None, now: float) -> None:
         rid, tid = str(run["run_id"]), str(run["target_id"])
@@ -500,9 +502,9 @@ class Orchestrator:
             return
         if self.turn_seen.get(rid) != end[0] and not self._own_interrupt(rid, end):
             self.turn_seen[rid] = end[0]
-            why = await self._turn_failed(run, end)
+            why = await self._turn_failed(run, end, "the scout")
             if why:
-                self._pause(tid, f"the scout's turn failed: {why}")
+                self._pause(tid, why)
                 return
         # Idle but not ended: the hook let it stop because subagents were working. Once they go quiet, wake it.
         if self._children_working(run, now) or now - _ts(end[0]) < self.cfg.lead_quiet_seconds:
@@ -535,9 +537,9 @@ class Orchestrator:
             if self._own_interrupt(rid, end):
                 return
             self.turn_seen[rid] = end[0]
-            why = await self._turn_failed(run, end)
+            why = await self._turn_failed(run, end, f"agent {ROLE_NUMBER[str(run['role'])]}")
             if why:
-                self._pause(str(run["target_id"]), f"agent {ROLE_NUMBER[str(run['role'])]}'s turn failed: {why}")
+                self._pause(str(run["target_id"]), why)
                 return
             if (rid, int(run["current_cand_id"])) in self.pipeline._nudged:
                 await self.replace(run, "it ended its turn twice without a verdict")

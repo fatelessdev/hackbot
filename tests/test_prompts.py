@@ -35,6 +35,15 @@ def test_every_role_gets_its_prompt_filled(tmp_cfg: HackbotConfig) -> None:
     assert "earlier-run" not in first and "On this rerun" not in first
 
 
+def test_agents_2_to_4_are_told_their_candidate_comes_later(tmp_cfg: HackbotConfig) -> None:
+    for role in ("prover", "checker", "tiebreaker"):
+        body, _ = message(tmp_cfg, role)
+        assert "you hold none and `hb verdict` is refused" in body and "then end your turn" in body, role
+        assert "/t/work/prover` is empty until" in body, role
+    lead, _ = message(tmp_cfg, "scout_lead")
+    assert "you hold none" not in lead
+
+
 def test_agy_gets_its_skills_inline(tmp_cfg: HackbotConfig) -> None:
     body, _ = message(tmp_cfg, "checker", inline_skills=True)
     for name in prompts.skills_for("checker"):

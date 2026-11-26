@@ -173,10 +173,17 @@ def _role_from_env(role: str, default: tuple[str, str]) -> tuple[str, str]:
 V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
 
 
+VERDICT_ROLES = ("prover", "checker", "tiebreaker")
+
+
 def check_role_models(cfg: "HackbotConfig") -> None:
-    """Spec §1: the five roles on a target run on five different models (checked at start)."""
+    """Spec §1: the five roles on a target run on five different models (checked at start).
+
+    ``HACKBOT_SCOUTS_MAY_SHARE_MODELS=1`` is a temporary override that checks only agents 2-4, which check each other.
+    """
     seen: dict[str, str] = {}
-    for role in V7_ROLES:
+    shared = os.environ.get("HACKBOT_SCOUTS_MAY_SHARE_MODELS", "").strip() == "1"
+    for role in VERDICT_ROLES if shared else V7_ROLES:
         model = getattr(cfg, role)[1]
         if model in seen:
             raise ValueError(f"{role} and {seen[model]} both use {model}; every role needs its own model")
