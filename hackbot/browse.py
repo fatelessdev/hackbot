@@ -252,7 +252,7 @@ class OtpMailReader:
 
 
 class BountyChromeSubmitter:
-    """Fills (Stage Draft) or submits (10m Neon FINAL_SUBMIT_GATE) strictly inside dedicated bounty-chrome."""
+    """Fills (Stage Draft) or submits (after agent 4 cleared it and the ten minutes passed) strictly inside dedicated bounty-chrome."""
 
     def __init__(
         self,
@@ -310,7 +310,7 @@ class BountyChromeSubmitter:
             return {
                 "status": "auto_submitted_neon",
                 "submission_url": str(res.get("submission_url") or url),
-                "reason": "Submitted via dedicated bounty-chrome after Neon FINAL_SUBMIT_GATE",
+                "reason": "Submitted via dedicated bounty-chrome after agent 4 cleared it",
             }
         return {
             "status": "staged_draft",

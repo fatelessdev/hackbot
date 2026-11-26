@@ -35,8 +35,18 @@ HB_EXAMPLES = {
         'hb verdict <N> drop --rule guard-holds --reason "..."',
     ],
 }
-HB_EXAMPLES["checker"] = HB_EXAMPLES["prover"] + ['hb ask <N> "..."']
-HB_EXAMPLES["tiebreaker"] = HB_EXAMPLES["checker"]
+HB_EXAMPLES["checker"] = [
+    "hb scope",
+    "hb candidate show <N>",
+    'hb prior <N> --stance real --severity low --view "..."',
+    "cd <repo> && hb build -- cargo test -p <crate> exploit_",
+    'hb ask <N> "..."',
+    'hb verdict <N> drop --rule guard-holds --same-reason no --reason "..."',
+]
+HB_EXAMPLES["tiebreaker"] = [
+    *HB_EXAMPLES["checker"][:-1],
+    'hb verdict <N> proved ... --report <shared folder>/report-<N>.md --file approve --reason "..."',
+]
 
 
 def sections(doc: str) -> dict[int, str]:

@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from hackbot.models import severity_floor
+from hackbot.redact import redact_text
 from hackbot.store import FINAL_STATUSES, HuntStore
 from hackbot.util import safe_json_loads, utc_now_iso
 
@@ -23,6 +25,9 @@ DROP_RULES = ("bar", "drop-list", "scope", "policy", "fixed", "intended", "guard
 # The candidate status that means "this role's turn".
 ROLE_STATUS = {"prover": "proving", "checker": "checking", "tiebreaker": "tiebreak"}
 WAITING_STATUS = {"prover": "queued", "checker": "checking", "tiebreaker": "tiebreak"}
+# Agents 3 and 4 record their own reading (`hb prior`) before they see the earlier agents' work.
+BLIND_ROLES = ("checker", "tiebreaker")
+FILING = ("approve", "hold")
 
 
 # ------------------------------------------------------------------- routing (pure)
@@ -31,44 +36,51 @@ class Route:
     status: str  # the candidate's next status
     final_by: str | None = None
     self_proved: bool = False
-    needs_report: bool = False
+    needs_report: bool = False  # agent 4's report, the one that is filed
+    needs_draft: bool = False  # agent 3's report, which agent 4 edits
 
     def describe(self) -> str:
         return {
             "checking": "it goes to agent 3",
-            "tiebreak": "agents 2 and 3 don't settle it: it goes to agent 4",
+            "tiebreak": "it goes to agent 4",
             "closed": "closed",
-            "reported": "reported; Neon gives it a final look",
+            "reported": "reported",
             "unproved": "goes to the Operator marked UNPROVED",
         }[self.status]
 
 
-def route_after_checker(prover: str, checker: str) -> Route:
-    """Master architecture §1.2: agreement settles it, agent 3 proving what agent 2 couldn't settles it, anything else
-    (disagreement, or both believing it real without a proof) goes to agent 4."""
-    if prover == "drop" and checker == "drop":
+def same_drop(prover: sqlite3.Row | None, rule: str | None, duplicate_of: object, same_reason: bool) -> bool:
+    """Agents 2 and 3 dropped it for the same reason: the same rule, the same original for a duplicate, and agent 3
+    saying, after reading agent 2's reasons, that its own reason is the same."""
+    if prover is None or prover["verdict"] != "drop" or not same_reason or prover["drop_rule"] != rule:
+        return False
+    return rule != "duplicate" or (prover["duplicate_of"] is not None and int(prover["duplicate_of"]) == int(duplicate_of or -1))
+
+
+def route_after_checker(prover: str, checker: str, *, same_reason: bool = False) -> Route:
+    """Master architecture §1.2: only a drop both agents give for the same reason is settled by agent 3. Everything
+    else goes to agent 4; when both proved it, agent 3 writes the report first and agent 4 edits it."""
+    if prover == "drop" and checker == "drop" and same_reason:
         return Route("closed", "checker")
     if prover == "proved" and checker == "proved":
-        return Route("reported", "checker", needs_report=True)
-    if prover == "unproved" and checker == "proved":
-        return Route("reported", "checker", self_proved=True, needs_report=True)
+        return Route("tiebreak", needs_draft=True)
     return Route("tiebreak")
 
 
-def route_after_tiebreaker(verdict: str) -> Route:
+def route_after_tiebreaker(verdict: str, *, only_prover: bool = False) -> Route:
     return {
-        "proved": Route("reported", "tiebreaker", needs_report=True),
+        "proved": Route("reported", "tiebreaker", self_proved=only_prover, needs_report=True),
         "unproved": Route("unproved", "tiebreaker"),
         "drop": Route("closed", "tiebreaker"),
     }[verdict]
 
 
-def route(role: str, verdict: str, prover_verdict: str | None) -> Route:
+def route(role: str, verdict: str, prover_verdict: str | None, *, same_reason: bool = False, only_prover: bool = False) -> Route:
     if role == "prover":
         return Route("checking")
     if role == "checker":
-        return route_after_checker(str(prover_verdict), verdict)
-    return route_after_tiebreaker(verdict)
+        return route_after_checker(str(prover_verdict), verdict, same_reason=same_reason)
+    return route_after_tiebreaker(verdict, only_prover=only_prover)
 
 
 def proof_for_tiebreak(prover: sqlite3.Row | None, checker: sqlite3.Row | None) -> sqlite3.Row | None:
@@ -77,6 +89,14 @@ def proof_for_tiebreak(prover: sqlite3.Row | None, checker: sqlite3.Row | None) 
         if v is not None and v["verdict"] == "proved" and v["change_set_dir"]:
             return v
     return None
+
+
+def earlier_proof(store: HuntStore, cand_id: int, role: str) -> sqlite3.Row | None:
+    """The proof applied to agent 3's or 4's copy once it has recorded its own reading."""
+    prover = store.latest_verdict(cand_id, "prover")
+    if role == "checker":
+        return prover if prover is not None and prover["verdict"] == "proved" and prover["change_set_dir"] else None
+    return proof_for_tiebreak(prover, store.latest_verdict(cand_id, "checker"))
 
 
 # ---------------------------------------------------------------- recording verdicts
@@ -92,12 +112,14 @@ def record_verdict(
     reason: str,
     *,
     report: tuple[str, str] | None = None,
+    filing: tuple[str, str | None] | None = None,
     auto_submit_minutes: int = 10,
     **fields: object,
 ) -> tuple[str, Route]:
     """Records the verdict of agent 2, 3 or 4 on the candidate it holds, moves the candidate on and frees the agent.
-    *report* is `(title, markdown)`, required when this `proved` makes the candidate final. The caller has already
-    checked a `proved` verdict's commands and change set (spec §3.4, §3.6)."""
+    *report* is `(title, markdown)`: agent 3's draft when agents 2 and 3 both proved it, agent 4's final report when
+    it proves it. *filing* is agent 4's `(approve|hold, why)` on that report. The caller has already checked a
+    `proved` verdict's commands and change set (spec §3.4, §3.6)."""
     role = str(run["role"])
     if role not in ROLE_STATUS:
         raise VerdictRefused(f"a {role} session can't record verdicts")
@@ -117,23 +139,52 @@ def record_verdict(
         raise VerdictRefused(f"a drop needs --rule {'|'.join(DROP_RULES)}")
     if fields.get("drop_rule") == "duplicate" and not fields.get("duplicate_of"):
         raise VerdictRefused("--rule duplicate needs --duplicate-of N")
+    if role in BLIND_ROLES and store.get_prior(cand_id, str(run["run_id"])) is None:
+        raise VerdictRefused(
+            f"record your own reading first: hb prior {cand_id} --stance real|drop|unsure "
+            "--severity none|low|medium|high|critical --view \"...\"; it then shows you the earlier agents' work"
+        )
 
     prover_v = store.latest_verdict(cand_id, "prover")
-    nxt = route(role, verdict, prover_v["verdict"] if prover_v else None)
+    checker_v = store.latest_verdict(cand_id, "checker")
+    same = False
+    if role == "checker" and verdict == "drop" and prover_v is not None and prover_v["verdict"] == "drop":
+        if fields.get("same_reason") is None:
+            raise VerdictRefused(
+                f"agent 2 dropped candidate {cand_id} too: say whether your reason is the same as agent 2's with "
+                "--same-reason yes|no (no sends it to agent 4)"
+            )
+        same = same_drop(prover_v, str(fields.get("drop_rule")), fields.get("duplicate_of"), bool(fields["same_reason"]))
+    elif "same_reason" in fields:
+        fields.pop("same_reason")
+    only_prover = all(v is None or v["verdict"] != "proved" for v in (prover_v, checker_v))
+    nxt = route(role, verdict, prover_v["verdict"] if prover_v else None, same_reason=same, only_prover=only_prover)
+    if nxt.needs_draft and report is None:
+        raise VerdictRefused(
+            f"agent 2 proved candidate {cand_id} too: write the report to your shared folder (report-{cand_id}.md) and "
+            "pass --report; agent 4 reviews it and may change it before it is filed"
+        )
     if nxt.needs_report and report is None:
         raise VerdictRefused(
-            f"your proved verdict settles candidate {cand_id}: write the report to your shared folder "
+            f"your proved verdict settles candidate {cand_id}: write the final report to your shared folder "
             f"(report-{cand_id}.md) and pass --report"
         )
+    if nxt.needs_report and (filing is None or filing[0] not in FILING):
+        raise VerdictRefused("say whether this report may be filed: --file approve, or --file hold --hold-reason \"...\"")
+    if filing is not None and filing[0] == "hold" and not (filing[1] or "").strip():
+        raise VerdictRefused("--file hold needs --hold-reason \"...\": the Operator reads it")
     if verdict == "proved" and role != "prover" and "proof_author" not in fields:
         fields["proof_author"] = role
 
     store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason, **fields)
     store.set_candidate_status(cand_id, nxt.status, final_by=nxt.final_by)
     store.set_current_cand(run["run_id"], None)
-    if nxt.status == "reported" and report is not None:
+    if nxt.needs_draft and report is not None:
+        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+    filed = ""
+    if nxt.status == "reported" and report is not None and filing is not None:
         title, markdown = report
-        store.add_report(
+        rid = store.add_report(
             cand_id=cand_id,
             written_by=str(nxt.final_by),
             title=title,
@@ -141,8 +192,31 @@ def record_verdict(
             self_proved=nxt.self_proved,
             auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
         )
+        filed = record_filing(store, rid, filing[0], filing[1], str(fields.get("severity") or ""))
     store.append_event("verdict", {"cand_id": int(cand_id), "role": role, "verdict": verdict, "next": nxt.status})
-    return f"Recorded: candidate {cand_id} {nxt.describe()}.", nxt
+    return f"Recorded: candidate {cand_id} {nxt.describe()}{filed}.", nxt
+
+
+def record_filing(store: HuntStore, report_id: str, decision: str, why: str | None, severity: str) -> str:
+    """Agent 4's word on whether its report may be filed. The host still holds what is under the target's bar;
+    nothing is filed before the Operator's ten minutes pass (`gate.Filer`)."""
+    rep = store.get_report(report_id)
+    cand = store.get_candidate(int(rep["cand_id"]))
+    tgt = store.get_target(str(cand["target_id"]))
+    floor = severity_floor(str(tgt["campaign_mode"]))
+    allowed = ("medium", "high", "critical") if floor == "Medium+" else ("low", "medium", "high", "critical")
+    verdict, note = ("SUBMIT_APPROVED", None) if decision == "approve" else ("HOLD", (why or "").strip())
+    if verdict == "SUBMIT_APPROVED" and severity not in allowed:
+        verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
+    if verdict == "SUBMIT_APPROVED":
+        store.set_final_look(
+            report_id, verdict=verdict, note=None,
+            polished_title=redact_text(str(rep["title"]).strip()), polished_markdown=redact_text(str(rep["markdown"]).strip()),
+        )
+    else:
+        store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+    store.append_event("final_look", {"report_id": report_id, "verdict": verdict})
+    return "; cleared to file after the Operator's ten minutes" if verdict == "SUBMIT_APPROVED" else f"; held for the Operator: {note}"
 
 
 # ---------------------------------------------------------------- rerun matching
@@ -226,15 +300,13 @@ class Agents(Protocol):
     def idle(self, run: sqlite3.Row) -> bool: ...
     def send(self, run: sqlite3.Row, text: str) -> None: ...
     def end(self, run: sqlite3.Row) -> None: ...
-    def final_look(self, report_id: str) -> None: ...
 
 
 class Folders(Protocol):
-    """Work folders (`workcopy.py`, spec §3.6)."""
+    """Work folders (`workcopy.py`, spec §3.6). An earlier agent's proof is applied by the gateway at `hb prior`."""
 
     def work_path(self, target_id: str, role: str) -> Path: ...
     def refresh(self, target_id: str, role: str) -> Path: ...
-    def apply(self, target_id: str, role: str, change_set_dir: str) -> list[str]: ...
     def remove(self, target_id: str) -> None: ...
 
 
@@ -245,7 +317,6 @@ class Pipeline:
         self.folders = folders
         self.log = log or (lambda _msg: None)
         self._nudged: set[tuple[str, int]] = set()
-        self._looked: set[str] = set()
 
     def dispatch(self, target_id: str) -> None:
         t = self.store.get_target(target_id)
@@ -255,10 +326,6 @@ class Pipeline:
             self.store.set_target_status(target_id, "verifying")
         for role in ("prover", "checker", "tiebreaker"):
             self._feed(target_id, role)
-        for rep in self.store.list_reports(target_id=target_id):
-            if rep["neon_verdict"] is None and rep["report_id"] not in self._looked:
-                self._looked.add(rep["report_id"])
-                self.agents.final_look(rep["report_id"])
         t = self.store.get_target(target_id)
         if t["scout_ended_at"] and self.store.open_candidates(target_id) == 0:
             self._finish(target_id)
@@ -287,37 +354,24 @@ class Pipeline:
             return  # the folder is replaced only between turns
         cand_id = int(cand["cand_id"])
         work = self.folders.refresh(target_id, role)
-        applied = ""
-        if role == "checker":
-            v = self.store.latest_verdict(cand_id, "prover")
-            if v is not None and v["change_set_dir"]:
-                errors = self.folders.apply(target_id, role, str(v["change_set_dir"]))
-                applied = self._applied_line(2, errors)
-        elif role == "tiebreaker":
-            v = proof_for_tiebreak(self.store.latest_verdict(cand_id, "prover"), self.store.latest_verdict(cand_id, "checker"))
-            if v is not None:
-                errors = self.folders.apply(target_id, role, str(v["change_set_dir"]))
-                applied = self._applied_line(ROLE_NUMBER[str(v["role"])], errors)
         if role == "prover":
             self.store.set_candidate_status(cand_id, "proving")
         self.store.set_current_cand(run["run_id"], cand_id)
-        self.agents.send(run, self.candidate_message(role, cand, work, applied))
+        self.agents.send(run, self.candidate_message(role, cand, work))
         self.store.append_event("dispatch", {"cand_id": cand_id, "role": role, "run_id": run["run_id"]})
 
-    @staticmethod
-    def _applied_line(agent: int, errors: list[str]) -> str:
-        if errors:
-            return f"Agent {agent}'s change set did NOT apply cleanly: {'; '.join(errors)[:600]}"
-        return f"Agent {agent}'s change set is applied in it."
-
-    def candidate_message(self, role: str, cand: sqlite3.Row, work: Path, applied: str) -> str:
+    def candidate_message(self, role: str, cand: sqlite3.Row, work: Path) -> str:
         n = int(cand["cand_id"])
         lines = [f"Candidate {n}: {cand['title']}", f"Read it with `hb candidate show {n}`."]
-        if role == "checker":
-            lines.append("It carries agent 2's verdict, reasons, commands and output.")
-        elif role == "tiebreaker":
-            lines.append("It carries agents 2 and 3's verdicts, reasons, commands and output.")
-        lines.append(f"Your fresh copy of the target is {work}. {applied}".strip())
+        if role in BLIND_ROLES:
+            earlier = "agent 2's" if role == "checker" else "agents 2 and 3's"
+            lines.append(
+                f"For now it shows only the scout's candidate, and your copy has no earlier proof in it. Read the code and "
+                f"form your own view without building anything, then record it with `hb prior {n} --stance real|drop|unsure "
+                f"--severity none|low|medium|high|critical --view \"...\"`. That shows you {earlier} work, step by step, "
+                "and applies the earlier proof to your copy. Your verdict then says where and why you changed your mind."
+            )
+        lines.append(f"Your fresh copy of the target is {work}.")
         lines.append(f"Finish with `hb verdict {n} drop|proved|unproved ...`.")
         return "\n".join(lines)
 
@@ -329,12 +383,18 @@ class Pipeline:
         if (run["run_id"], n) in self._nudged:
             return
         self._nudged.add((run["run_id"], n))
+        role = str(run["role"])
+        first = ""
+        if role in BLIND_ROLES and self.store.get_prior(n, str(run["run_id"])) is None:
+            first = f"First record your own reading: hb prior {n} --stance real|drop|unsure --severity <s> --view \"...\"\n"
+        report = {"checker": f" [--report <shared folder>/report-{n}.md]", "tiebreaker": f" --report <shared folder>/report-{n}.md --file approve|hold"}
         self.agents.send(
             run,
-            f"You still hold candidate {n} with no verdict. Finish it with one of:\n"
-            f"hb verdict {n} drop --rule <bar|drop-list|scope|policy|fixed|intended|guard-holds|duplicate> --reason \"...\"\n"
-            f"hb verdict {n} proved --exploit \"<cmd>\" --control \"<cmd>\" --severity <s> --cvss <vector> --cwe <CWE-N> --reason \"...\""
-            + (f" --report <shared folder>/report-{n}.md" if run["role"] != "prover" else "")
+            f"You still hold candidate {n} with no verdict. {first}Finish it with one of:\n"
+            f"hb verdict {n} drop --rule <bar|drop-list|scope|policy|fixed|intended|guard-holds|duplicate> --reason \"...\""
+            + (" [--same-reason yes|no]" if role == "checker" else "")
+            + f"\nhb verdict {n} proved --exploit \"<cmd>\" --control \"<cmd>\" --severity <s> --cvss <vector> --cwe <CWE-N> --reason \"...\""
+            + report.get(role, "")
             + f"\nhb verdict {n} unproved --reason \"<why it is real; what you tried; what blocked>\"",
         )
 

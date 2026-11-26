@@ -9,33 +9,44 @@ from pathlib import Path
 import pytest
 
 from hackbot.models import Run
-from hackbot.pipeline import Pipeline, VerdictRefused, record_verdict, rerun_check, route_after_checker, route_after_tiebreaker
+from hackbot.pipeline import Pipeline, VerdictRefused, record_verdict, rerun_check, route_after_checker, route_after_tiebreaker, same_drop
 from hackbot.store import HuntStore
 from hackbot.util import new_ulid, utc_now_iso
 from tests.conftest import make_program, make_target
 
-# Master architecture §1.2, written out independently of the code.
+# Master architecture §1.2 (v7.2), written out independently of the code: (status, agent 3 writes a draft).
 AFTER_CHECKER = {
-    ("drop", "drop"): ("closed", False),
-    ("proved", "proved"): ("reported", False),
-    ("unproved", "proved"): ("reported", True),
-    ("proved", "drop"): ("tiebreak", False),
-    ("drop", "proved"): ("tiebreak", False),
-    ("proved", "unproved"): ("tiebreak", False),
-    ("unproved", "unproved"): ("tiebreak", False),
-    ("unproved", "drop"): ("tiebreak", False),
-    ("drop", "unproved"): ("tiebreak", False),
+    ("drop", "drop", True): ("closed", False),
+    ("drop", "drop", False): ("tiebreak", False),
+    ("proved", "proved", False): ("tiebreak", True),
+    ("unproved", "proved", False): ("tiebreak", False),
+    ("proved", "drop", False): ("tiebreak", False),
+    ("drop", "proved", False): ("tiebreak", False),
+    ("proved", "unproved", False): ("tiebreak", False),
+    ("unproved", "unproved", False): ("tiebreak", False),
+    ("unproved", "drop", False): ("tiebreak", False),
+    ("drop", "unproved", False): ("tiebreak", False),
 }
 
 
 def test_routing_table() -> None:
-    for (prover, checker), (status, self_proved) in AFTER_CHECKER.items():
-        r = route_after_checker(prover, checker)
-        assert (r.status, r.self_proved) == (status, self_proved), (prover, checker)
-        assert r.needs_report == (status == "reported")
-    assert route_after_tiebreaker("proved").status == "reported"
+    for (prover, checker, same), (status, draft) in AFTER_CHECKER.items():
+        r = route_after_checker(prover, checker, same_reason=same)
+        assert (r.status, r.needs_draft, r.needs_report) == (status, draft, False), (prover, checker, same)
+    assert route_after_checker("drop", "drop", same_reason=True).final_by == "checker"
+    assert route_after_tiebreaker("proved").status == "reported" and route_after_tiebreaker("proved").needs_report
+    assert route_after_tiebreaker("proved", only_prover=True).self_proved
     assert route_after_tiebreaker("unproved").status == "unproved"
     assert route_after_tiebreaker("drop").status == "closed"
+
+
+def test_a_drop_is_the_same_only_with_the_same_rule_original_and_agent_3s_word() -> None:
+    a2 = {"verdict": "drop", "drop_rule": "duplicate", "duplicate_of": 7}
+    assert same_drop(a2, "duplicate", 7, True)
+    assert not same_drop(a2, "duplicate", 8, True)
+    assert not same_drop(a2, "duplicate", 7, False)
+    assert not same_drop({**a2, "drop_rule": "fixed"}, "guard-holds", None, True)
+    assert not same_drop({**a2, "verdict": "proved"}, "duplicate", 7, True)
 
 
 def _run(store: HuntStore, target_id: str, role: str, *, session_id: str | None = None) -> str:
@@ -67,7 +78,6 @@ class FakeAgents:
         self.busy: set[str] = set()
         self.started: list[str] = []
         self.ended: list[str] = []
-        self.looked: list[str] = []
 
     def live_run(self, target_id, role):
         return self.store.live_run(target_id, role)
@@ -85,9 +95,6 @@ class FakeAgents:
     def end(self, run):
         self.ended.append(run["role"])
 
-    def final_look(self, report_id):
-        self.looked.append(report_id)
-
 
 class FakeFolders:
     def __init__(self, root: Path) -> None:
@@ -101,18 +108,21 @@ class FakeFolders:
         self.log.append(("refresh", role))
         return self.work_path(target_id, role)
 
-    def apply(self, target_id, role, change_set_dir):
-        self.log.append(("apply", role, change_set_dir))
-        return []
-
     def remove(self, target_id):
         self.log.append(("remove", target_id))
+
+
+def _prior(store, role, cand_id):
+    run = store.live_run("tgt_acme_1", role)
+    store.add_prior(cand_id=cand_id, run=run, stance="real", severity="high", view="my own reading of the code")
 
 
 def _verdict(store, role, cand_id, verdict, **kw):
     run = store.live_run("tgt_acme_1", role)
     if verdict == "drop":
         kw.setdefault("drop_rule", "guard-holds")
+    if role != "prover" and store.get_prior(cand_id, str(run["run_id"])) is None:
+        _prior(store, role, cand_id)
     return record_verdict(store, run, cand_id, verdict, kw.pop("reason", "because"), **kw)
 
 
@@ -142,41 +152,54 @@ def test_candidates_flow_through_agents_2_3_4(store: HuntStore, tmp_path: Path) 
     assert store.get_candidate(ids[1])["status"] == "proving"  # agent 2 moved on at once
     agents.busy.clear()
     pipe.dispatch("tgt_acme_1")
-    assert ("apply", "checker", "/cs/1-prover") in folders.log
+    assert "hb prior" in agents.sent[-1][1] and ("refresh", "checker") in folders.log  # blind first: nothing applied yet
+    with pytest.raises(VerdictRefused, match="hb prior"):
+        record_verdict(store, store.live_run("tgt_acme_1", "checker"), ids[0], "drop", "no", drop_rule="fixed")
 
     _verdict(store, "checker", ids[0], "drop")
     assert store.get_candidate(ids[0])["status"] == "tiebreak"
     pipe.dispatch("tgt_acme_1")
     assert agents.started == ["tiebreaker"]
-    assert ("apply", "tiebreaker", "/cs/1-prover") in folders.log
     with pytest.raises(VerdictRefused, match="report"):
-        _verdict(store, "tiebreaker", ids[0], "proved", change_set_dir="/cs/1-tb")
-    _verdict(store, "tiebreaker", ids[0], "proved", change_set_dir="/cs/1-tb", report=("Title", "# Report"))
+        _verdict(store, "tiebreaker", ids[0], "proved", change_set_dir="/cs/1-tb", severity="high")
+    with pytest.raises(VerdictRefused, match="--file"):
+        _verdict(store, "tiebreaker", ids[0], "proved", change_set_dir="/cs/1-tb", severity="high", report=("Title", "# Report"))
+    with pytest.raises(VerdictRefused, match="hold-reason"):
+        _verdict(store, "tiebreaker", ids[0], "proved", change_set_dir="/cs/1-tb", severity="high", report=("Title", "# Report"), filing=("hold", None))
+    _verdict(store, "tiebreaker", ids[0], "proved", change_set_dir="/cs/1-tb", severity="high", report=("Title", "# Report"), filing=("approve", None))
     cand = store.get_candidate(ids[0])
     assert (cand["status"], cand["final_by"]) == ("reported", "tiebreaker")
     rep = store.report_for(ids[0])
     assert rep["written_by"] == "tiebreaker" and rep["auto_submit_after"] > rep["created_at"]
+    assert rep["neon_verdict"] == "SUBMIT_APPROVED" and rep["polished_markdown"] == "# Report" and not rep["self_proved"]
 
     # Candidate 2: both unproved -> agent 4 -> still unproved -> UNPROVED.
     _verdict(store, "prover", ids[1], "unproved")
     pipe.dispatch("tgt_acme_1")
-    assert agents.looked == [rep["report_id"]]
     _verdict(store, "checker", ids[1], "unproved")
     pipe.dispatch("tgt_acme_1")
     _verdict(store, "tiebreaker", ids[1], "unproved")
     assert store.get_candidate(ids[1])["status"] == "unproved"
 
-    # Candidate 3: agent 3 proves what agent 2 couldn't -> reported by agent 3, self-proved, no agent 4.
+    # Candidate 3: agents 2 and 3 both prove it -> agent 3 must write a draft -> agent 4 files its own report.
     pipe.dispatch("tgt_acme_1")
-    _verdict(store, "prover", ids[2], "unproved")
+    _verdict(store, "prover", ids[2], "proved", change_set_dir="/cs/3-prover", exploit_cmd="t1", control_cmd="t2")
     pipe.dispatch("tgt_acme_1")
     checker = store.live_run("tgt_acme_1", "checker")
     pipe.turn_ended(checker)
     pipe.turn_ended(checker)
     assert sum("still hold" in text for _, text in agents.sent) == 1
-    _verdict(store, "checker", ids[2], "proved", change_set_dir="/cs/3-checker", report=("T3", "# R3"))
-    assert store.report_for(ids[2])["self_proved"] == 1
+    with pytest.raises(VerdictRefused, match="draft|report-"):
+        _verdict(store, "checker", ids[2], "proved", change_set_dir="/cs/3-checker")
+    _verdict(store, "checker", ids[2], "proved", change_set_dir="/cs/3-checker", report=("Draft", "# Draft"))
+    assert store.get_candidate(ids[2])["status"] == "tiebreak" and store.report_for(ids[2]) is None
+    assert store.get_draft(ids[2])["markdown"] == "# Draft"
     assert store.latest_verdict(ids[2], "checker")["proof_author"] == "checker"
+    pipe.dispatch("tgt_acme_1")
+    _verdict(store, "tiebreaker", ids[2], "proved", change_set_dir="/cs/3-tb", severity="medium", report=("Edited", "# Edited"),
+             filing=("hold", "check the pin"))
+    rep3 = store.report_for(ids[2])
+    assert rep3["markdown"] == "# Edited" and rep3["neon_verdict"] == "HOLD" and rep3["neon_note"] == "check the pin"
 
     pipe.dispatch("tgt_acme_1")
     assert store.get_target("tgt_acme_1")["status"] == "scouting"  # the scout hasn't ended

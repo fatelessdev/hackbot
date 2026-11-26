@@ -205,6 +205,28 @@ CREATE TABLE IF NOT EXISTS verdicts (
     severity TEXT CHECK (severity IN ('low','medium','high','critical')),
     cvss_vector TEXT,
     cwe TEXT,
+    same_reason INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1)),
+    created_at TEXT NOT NULL
+);
+
+-- Each checking agent's own reading of a candidate, recorded before it may see the earlier agents' work.
+CREATE TABLE IF NOT EXISTS priors (
+    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    role TEXT NOT NULL CHECK (role IN ('checker','tiebreaker')),
+    stance TEXT NOT NULL CHECK (stance IN ('real','drop','unsure')),
+    severity TEXT NOT NULL CHECK (severity IN ('none','low','medium','high','critical')),
+    view TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (cand_id, run_id)
+);
+
+-- Agent 3's report on a candidate it and agent 2 both proved; agent 4 edits it into the one that is filed.
+CREATE TABLE IF NOT EXISTS drafts (
+    cand_id INTEGER PRIMARY KEY REFERENCES candidates(cand_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -263,8 +285,18 @@ class HuntStore:
         self._drop_v6_tables()
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
+        self._add_columns()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
+
+    def _add_columns(self) -> None:
+        """Columns added to v7 tables after databases already held them (`CREATE TABLE IF NOT EXISTS` skips those)."""
+        added = {"verdicts": [("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))")]}
+        for table, columns in added.items():
+            have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in columns:
+                if name not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def _drop_v6_tables(self) -> None:
         """v7 replaces v6's targets, runs, hypotheses and claims outright; refuse rather than drop real v6 data."""
@@ -608,7 +640,7 @@ class HuntStore:
         allowed = {
             "drop_rule", "duplicate_of", "exploit_cmd", "exploit_cwd", "control_cmd", "control_cwd",
             "exploit_output_path", "control_output_path", "change_set_dir", "proof_author", "severity",
-            "cvss_vector", "cwe",
+            "cvss_vector", "cwe", "same_reason",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -646,6 +678,47 @@ class HuntStore:
             self.conn.execute("UPDATE runs SET verdicts_seen_at=? WHERE run_id=?", (rows[-1]["created_at"], run["run_id"]))
             self.conn.commit()
         return rows
+
+    def list_verdicts_with_models(self, cand_id: int) -> list[sqlite3.Row]:
+        """Every verdict on the candidate with the model of the session that gave it, oldest first."""
+        return self._all(
+            """
+            SELECT v.*, r.model_id FROM verdicts v LEFT JOIN runs r ON r.run_id = v.run_id
+            WHERE v.cand_id=? ORDER BY v.created_at ASC, v.rowid ASC
+            """,
+            (int(cand_id),),
+        )
+
+    # ------------------------------------------------------------------- priors
+    def add_prior(self, *, cand_id: int, run: sqlite3.Row, stance: str, severity: str, view: str) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO priors(cand_id, run_id, role, stance, severity, view, created_at) VALUES (?,?,?,?,?,?,?)",
+            (int(cand_id), run["run_id"], run["role"], stance, severity, view, utc_now_iso()),
+        )
+        self.conn.commit()
+
+    def get_prior(self, cand_id: int, run_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM priors WHERE cand_id=? AND run_id=?", (int(cand_id), run_id))
+
+    def list_priors(self, cand_id: int) -> list[sqlite3.Row]:
+        return self._all(
+            """
+            SELECT p.*, r.model_id FROM priors p LEFT JOIN runs r ON r.run_id = p.run_id
+            WHERE p.cand_id=? ORDER BY p.created_at ASC, p.rowid ASC
+            """,
+            (int(cand_id),),
+        )
+
+    # ------------------------------------------------------------------- drafts
+    def set_draft(self, *, cand_id: int, run_id: str, title: str, markdown: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO drafts(cand_id, run_id, title, markdown, created_at) VALUES (?,?,?,?,?)",
+            (int(cand_id), run_id, title, markdown, utc_now_iso()),
+        )
+        self.conn.commit()
+
+    def get_draft(self, cand_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM drafts WHERE cand_id=?", (int(cand_id),))
 
     # ------------------------------------------------------------------ reports
     def add_report(
@@ -746,6 +819,15 @@ class HuntStore:
     def set_ask_status(self, ask_id: str, status: str) -> None:
         self.conn.execute("UPDATE asks SET status=? WHERE ask_id=? AND status='open'", (status, ask_id))
         self.conn.commit()
+
+    def list_asks(self, cand_id: int) -> list[sqlite3.Row]:
+        return self._all(
+            """
+            SELECT a.*, r.role AS from_role FROM asks a LEFT JOIN runs r ON r.run_id = a.from_run_id
+            WHERE a.cand_id=? ORDER BY a.created_at ASC, a.rowid ASC
+            """,
+            (int(cand_id),),
+        )
 
     def answered_since(self, target_id: str, since: str | None) -> bool:
         """Whether the scout lead answered an `hb ask` after *since* (the coverage hook doesn't count that turn)."""
@@ -939,7 +1021,7 @@ class HuntStore:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 
     def candidate_dir(self, cand_id: int) -> Path:
-        """`var/candidates/<cand_id>/`: change sets, build output, reports, Neon's answer."""
+        """`var/candidates/<cand_id>/`: change sets, build output, reports."""
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
     def twin_key(self, program_handle: str) -> str:

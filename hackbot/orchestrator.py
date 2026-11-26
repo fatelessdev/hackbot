@@ -1,6 +1,7 @@
 """Hackbot v7's host loop (spec §1 `orchestrator.py`, §2.1): starts each target's scout and agents, drives
 `pipeline.Pipeline` (which candidate goes to which agent), passes `hb ask` questions to the scout, nudges an agent that
-ends its turn without a verdict, replaces a silent one, and has Neon look at every report.
+ends its turn without a verdict, replaces a silent one, and files what agent 4 cleared once the Operator's ten
+minutes pass.
 
 It reads and writes only the hunt database, the work folders and Daemon's IPC, so it restarts safely at any point.
 The pipeline is synchronous and store-driven; what it asks of sessions goes into an outbox that the loop sends after.
@@ -10,16 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from hackbot import coverage, gate, hq, workcopy
 from hackbot.cache import work_path
-from hackbot.config import HackbotConfig, check_role_models
+from hackbot.config import HackbotConfig
 from hackbot.gateway import send_discord_webhook
 from hackbot.pipeline import ROLE_NUMBER, Pipeline
 from hackbot.runner import Launcher
@@ -30,7 +29,6 @@ log = logging.getLogger("hackbot.orchestrator")
 
 SOURCE_SURFACES = ("code", "web3")
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
-MAX_FINAL_LOOKS = 2
 MAX_SEND_TRIES = 3
 MAX_UNATTENDED_TOLD = 3
 UNATTENDED_RETRY_SECONDS = 120
@@ -108,9 +106,6 @@ class SessionAgents:
     def end(self, run: Any) -> None:
         self.o.outbox.append(("end", str(run["run_id"]), ""))
 
-    def final_look(self, report_id: str) -> None:
-        self.o.outbox.append(("final_look", report_id, ""))
-
 
 class WorkFolders:
     """`pipeline.Folders` over `workcopy.py` (spec §3.6)."""
@@ -126,13 +121,9 @@ class WorkFolders:
         t = self.store.get_target(target_id)
         return workcopy.refresh(str(t["source_path"]), self.work_path(target_id, role), work_root=self.cfg.work_dir)
 
-    def apply(self, target_id: str, role: str, change_set_dir: str) -> list[str]:
-        results = workcopy.apply(self.work_path(target_id, role), workcopy.load_patches(change_set_dir))
-        return [f"{r.repo or '(target root)'}: {r.error}" for r in results if not r.ok]
-
     def remove(self, target_id: str) -> None:
         for role in AGENT_ROLES:
-            folder = self.work_path(target_id, role).parent  # with agent 3's `.hb-token`
+            folder = self.work_path(target_id, role).parent  # with a host agent's `.hb-token`
             workcopy.remove(folder, work_root=self.cfg.work_dir)
 
 
@@ -153,7 +144,6 @@ class Orchestrator:
         self.store = store
         self.ipc = ipc
         self.cfg = config or store.config
-        check_role_models(self.cfg)
         self.target_ids = list(target_ids or [])
         self.follow_hq = follow_hq
         self.hunting = True
@@ -181,7 +171,6 @@ class Orchestrator:
         self.unstuck: set[tuple[str, str]] = set()  # queued rows already pushed out once
         self.send_failures: dict[str, int] = {}
         self._recovered = False
-        self.finals_paused = ""
         self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
 
@@ -201,7 +190,7 @@ class Orchestrator:
             self._recovered = True
         self._follow()
         paused = {str(t["target_id"]): self.paused_why.get(str(t["target_id"]), "") for t in self.store.list_targets(status="paused")}
-        hq.write_heartbeat(self.cfg, paused=paused, finals_paused=self.finals_paused)
+        hq.write_heartbeat(self.cfg, paused=paused)
         self.sessions = {str(s.get("chatId")): s for s in await self.ipc.list_sessions()}
         if self.hunting:
             await self.start_targets()
@@ -211,11 +200,6 @@ class Orchestrator:
             if t["status"] in ("scouting", "verifying"):
                 await asyncio.to_thread(self.pipeline.dispatch, str(t["target_id"]))
         await self.flush()
-        await self.collect_final_looks()
-        if self.hunting:
-            for rep in self.store.list_reports():
-                if not rep["neon_verdict"]:
-                    await self.start_final_look(str(rep["report_id"]))
         self._follow()  # the person's latest word, read again right before anything is filed
         if self.hunting and self.auto_submit:
             await asyncio.to_thread(self.filer.file_due)
@@ -227,7 +211,6 @@ class Orchestrator:
         now = hq.read_settings(self.cfg)
         if now["retry"] != self._retry:
             self._retry = now["retry"]
-            self.finals_paused = ""
             self.resume()
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
@@ -319,8 +302,6 @@ class Orchestrator:
                         self.send_failures.pop(key, None)
                 elif kind == "end":
                     await self._end(key)
-                elif kind == "final_look":
-                    await self.start_final_look(key)
             except Exception as exc:
                 self.store.append_event("outbox_error", {"kind": kind, "key": key, "error": str(exc)})
                 if kind == "start":
@@ -598,90 +579,6 @@ class Orchestrator:
                 f"Agent {n} asks about candidate {ask['cand_id']}, filed by {ask['reporter_title']}:\n\n{ask['question']}\n\n"
                 f"Answer with `hb answer {ask['ask_id']} \"...\"` (ask that subagent first if you need to). Agent {n} waits up to 10 minutes.",
             )
-
-    # ------------------------------------------------------------ Neon's final look
-    def _look_path(self, report_id: str) -> Path:
-        rep = self.store.get_report(report_id)
-        return self.store.candidate_dir(int(rep["cand_id"])) / "final-look.json"
-
-    def _look_state(self, report_id: str) -> dict[str, Any]:
-        try:
-            return json.loads(self._look_path(report_id).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-
-    def _save_look(self, report_id: str, state: dict[str, Any]) -> None:
-        path = self._look_path(report_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding="utf-8")
-
-    async def start_final_look(self, report_id: str) -> None:
-        rep = self.store.get_report(report_id)
-        state = self._look_state(report_id)
-        if rep is None or rep["neon_verdict"] or state.get("chat_id") or self.finals_paused:
-            return
-        if int(state.get("attempts", 0)) >= MAX_FINAL_LOOKS:
-            return
-        prompt = gate.final_prompt(self.cfg, await asyncio.to_thread(gate.final_packet, self.store, report_id))
-        cwd = self.cfg.work_dir / f"final-{report_id}"
-        cwd.mkdir(parents=True, exist_ok=True)
-        created = await self.ipc.create_chat(
-            None, str(cwd), self.cfg.final_submit_gate_harness, self.cfg.final_submit_gate_model, None, prompt,
-            kind="detached", title=f"[Hackbot] Neon's final look {report_id}",
-            access="supervised",  # anything more than answering is asked, and nobody says yes
-        )
-        chat_id = str(created.get("chatId") or "")
-        if not chat_id:
-            raise RuntimeError("Daemon returned no chat for Neon")
-        self._save_look(report_id, {"chat_id": chat_id, "attempts": int(state.get("attempts", 0)) + 1, "started_at": utc_now_iso()})
-        with contextlib.suppress(Exception):
-            await hq_sidebar(self.ipc, chat_id)
-
-    async def collect_final_looks(self) -> None:
-        for rep in self.store.list_reports():
-            if rep["neon_verdict"]:
-                continue
-            rid = str(rep["report_id"])
-            state = self._look_state(rid)
-            chat = state.get("chat_id")
-            if not chat:
-                continue
-            session = self.sessions.get(str(chat))
-            asked = asking(session)
-            end = turn_end(session)
-            now = parse_iso_ts(utc_now_iso()).timestamp()
-            vanished = session is None and now - _ts(state.get("started_at")) > self.cfg.stall_timeout_seconds
-            if not asked and end is None and not vanished:  # a chat of its own: its first finished turn is the answer
-                continue
-            if asked:
-                with contextlib.suppress(Exception):
-                    await self.ipc.command(str(chat), {"kind": "interrupt"})
-            frame = None
-            if not asked:  # after a Daemon restart its transcript is still there, with the answer if it gave one
-                try:
-                    frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(chat), "window": {"limit": 60}})
-                except Exception:
-                    if not vanished:
-                        raise
-            decision = gate.parse_final_decision(assistant_text(frame), rid) if frame is not None else None
-            errors = turn_errors(frame)
-            self._save_look(rid, {**state, "chat_id": None, "ended_at": utc_now_iso()})
-            shutil.rmtree(self.cfg.work_dir / f"final-{rid}", ignore_errors=True)
-            if decision is not None:
-                verdict = gate.record_final_look(self.store, rid, decision)
-                if verdict != "SUBMIT_APPROVED":
-                    self.notifier("Hackbot: Neon isn't sure about a report", {"report_id": rid, "verdict": verdict})
-                continue
-            if asked or errors:
-                # A quota or provider error, or it wanted to do something: never switch models, never say yes for it.
-                # The attempt isn't counted, so "Try again" really tries again.
-                self._save_look(rid, {**state, "chat_id": None, "attempts": max(0, int(state.get("attempts", 1)) - 1), "ended_at": utc_now_iso()})
-                self.finals_paused = "Neon asked to do something, and nothing is allowed" if asked else errors[0]
-                self.store.append_event("neon_error", {"report_id": rid, "error": self.finals_paused})
-                self.notifier("Hackbot paused Neon's final looks", {"report_id": rid, "error": self.finals_paused})
-            elif int(state.get("attempts", 0)) >= MAX_FINAL_LOOKS:
-                self.store.set_final_look(rid, verdict="HOLD", note="Neon gave no verdict twice.", polished_title=None, polished_markdown=None)
-                self.notifier("Hackbot: Neon gave no verdict on a report", {"report_id": rid})
 
 
 async def hq_sidebar(ipc: Any, chat_id: str) -> None:

@@ -122,19 +122,6 @@ class Fact:
 
 
 @dataclass(slots=True)
-class FinalSubmitGateDecision:
-    report_id: str
-    program_handle: str
-    verdict: str  # SUBMIT_APPROVED | HOLD | REJECT
-    policy_exclusion_check: str
-    dedup_check: str
-    polished_title: str
-    polished_markdown: str = ""
-    target_browser_profile: str = "bounty-chrome"
-    hold_reason: str | None = None
-
-
-@dataclass(slots=True)
 class PatternRule:
     pattern_id: str
     name: str

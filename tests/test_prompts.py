@@ -44,14 +44,36 @@ def test_agents_2_to_4_are_told_their_candidate_comes_later(tmp_cfg: HackbotConf
     assert "you hold none" not in lead
 
 
-def test_agents_2_to_4_judge_the_claimed_impact_along_any_path(tmp_cfg: HackbotConfig) -> None:
+def test_agents_2_to_4_judge_the_claimed_impact_along_a_bounded_set_of_paths(tmp_cfg: HackbotConfig) -> None:
     for role in ("prover", "checker", "tiebreaker"):
         body, _ = message(tmp_cfg, role)
-        assert "any other path in the shipped code" in body or "along any path in the shipped code" in body, role
+        assert "in the same component and its direct callers" in body, role
+        assert "quote the consuming manifest or lockfile line" in body, role
+    assert "**Think for yourself.**" in prompts.skill_text(tmp_cfg, "bb-prove")
+    assert "**Your own reading first (`hb prior`).**" in prompts.skill_text(tmp_cfg, "bb-check")
+
+
+def test_agents_3_and_4_read_for_themselves_before_the_earlier_work(tmp_cfg: HackbotConfig) -> None:
+    for role in ("checker", "tiebreaker"):
+        body, env = message(tmp_cfg, role)
+        assert "**Your own reading first.**" in body and "hb prior <N> --stance real|drop|unsure" in body, role
+        assert any(c.startswith("hb prior <N>") for c in env["hb_cli_examples"]), role
     checker, _ = message(tmp_cfg, "checker")
-    assert "form your own view from the code before you lean on agent 2's reasoning" in checker
+    assert "--same-reason yes" in checker and "draft report" in checker
+
+
+def test_severity_comes_only_from_what_the_test_proves(tmp_cfg: HackbotConfig) -> None:
     for skill in ("bb-prove", "bb-check"):
-        assert "**Think for yourself.**" in prompts.skill_text(tmp_cfg, skill), skill
+        text = prompts.skill_text(tmp_cfg, skill)
+        assert "Severity only from what the test proves." in text and "do **not** score `A:H`" in text or "doesn't support `A:H`" in text, skill
+    report = prompts.load_sections(tmp_cfg)[prompts.SECTION["report"]]
+    assert "**not demonstrated by the test**" in report
+
+
+def test_agent_4_is_warned_it_runs_on_the_host_and_decides_filing(tmp_cfg: HackbotConfig) -> None:
+    body, _ = message(tmp_cfg, "tiebreaker")
+    assert "anything else runs unconfined on the Operator's machine" in body
+    assert "--file approve" in body and "--file hold --hold-reason" in body
 
 
 def test_agy_gets_its_skills_inline(tmp_cfg: HackbotConfig) -> None:

@@ -1,6 +1,6 @@
 """The bubblewrap command Daemon builds for an `hbSandbox`, for commands Daemon never sees.
 
-Agent 3 runs on Antigravity, which runs its own tools on the host, so `hb build` sandboxes its builds itself
+An agent on Antigravity (agent 4 by default) runs its own tools on the host, so `hb build` sandboxes its builds itself
 (`hackbot-implementation-spec.md` §3.7). It must give them exactly what Daemon gives agent 2's commands, or a proof
 can pass for one agent and fail for the other: this mirrors `buildAirgapBwrapArgv` in Daemon's
 `droid/src/sandbox/hackbotAirgapPolicy.ts`, and `tests/test_airgap.py` compares the two.
@@ -131,7 +131,7 @@ def bwrap_argv(
 
 
 def find_token_file(start: Path) -> Path | None:
-    """The nearest `.hb-token` at or above *start*: agent 3's work folder sits beside it."""
+    """The nearest `.hb-token` at or above *start*: a host agent's work folder sits beside it."""
     for d in (start, *start.parents):
         candidate = d / ".hb-token"
         if candidate.is_file():

@@ -119,7 +119,7 @@ return function(zeron: any, hb: any, P: any): any
 					number("Being worked on", fixed("Waiting, or with agent 2, 3 or 4"), week("open")),
 					number("Dropped", fixed("Agents 2 and 3 agreed, or agent 4 decided, it isn't a bug here"), week("dropped")),
 					number("Unproved", fixed("Agent 4 thought it real but nobody could prove it"), week("unproved")),
-					number("Reported", fixed("Proved, checked, and written up for Neon and you"), week("reported")),
+					number("Reported", fixed("Proved, checked, and written up for you"), week("reported")),
 				},
 			},
 			Settings.Section {
@@ -139,17 +139,9 @@ return function(zeron: any, hb: any, P: any): any
 					end, function(): (string, string)
 						return if read().gateway then "On" else "Off", if read().gateway then "success" else "warning"
 					end),
-					part("Neon", function(): string
-						local why = read().loop.finals_paused
-						return if why ~= nil and why ~= "" then why else "A last look at every report before it reaches you"
-					end, function(): (string, string)
-						local why = read().loop.finals_paused
-						local off = why ~= nil and why ~= ""
-						return if off then "Paused" else "Ready", if off then "warning" else "neutral"
-					end),
 					Settings.Row {
 						label = "Auto-submit",
-						description = "Files what Neon approves, after ten minutes without a word from you",
+						description = "Files what agent 4 cleared, after ten minutes without a word from you",
 						control = ui.div {
 							id = "hackbot-hq-autosubmit",
 							Switch {

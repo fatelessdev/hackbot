@@ -232,3 +232,15 @@ Found preparing Eval #2 on Arc (pinned by `tests/test_slicer_reach.py`): Stage 0
 - **Kept:** intake, campaign modes, the gateway and its seatbelts, ADR-0011's sandboxes and program cache, the browser plans (Stage 2), Hackbot HQ, the watchdog's nudge-then-replace (now only for agents holding a turn or candidate), Neon's final look and auto-submit (ADR-0009).
 - **Daemon changes this needs** (Neon, checked in the code): `profile.ts` rewritten for v7; `hbSandbox` `readOnlyRoots`, `writableRoots`, `cgroupSlice`, `cargoTargetDir`; `HB_SESSION_ID`/`HB_SESSION_TITLE` in the sandbox (subagents share the lead's token); a per-session stop hook outside the global hook settings (`hackbot-implementation-spec.md` §4).
 - **Decided from real runs, not now:** model per role, the memory reserve, anything the transcripts show going wrong. First an Arc smoke test seeded with run E's five candidates, then a full Arc run.
+
+## ADR-0013: Blind-First Agents 3 and 4, Severity From the Test, Agent 4 Replaces the Final Look (v7.2, 2026-11-26)
+
+- **Status:** Accepted (Operator, after Neon's review `BB/spec-audit/out-neon/v7.2-roles.md`). Amends ADR-0012 items 4–8 and ADR-0009 item 1.
+- **Context:** On Arc, candidate 4 was filed as `A:H`/Medium when its test only counted 64 emitted effects; agents 3 and 4 tended to agree with whatever they were shown first.
+- **Decision:**
+  1. **Blind first.** Agents 3 and 4 start from the scout's candidate only and record `hb prior` (stance, highest honest severity, what they found) before seeing earlier verdicts, proofs or the draft; then Hackbot shows the full history and applies the latest proof.
+  2. **Severity only from what the test measures.** Every CVSS impact metric must map to something the exploit asserted; the host refuses a severity outside the vector's CVSS 3.1 band (unless a program rubric is cited) and output showing no test ran.
+  3. **Routing.** Drop/drop closes only for the same rule, the same original and agent 3's `--same-reason yes`; everything else goes to agent 4. On proved/proved agent 3 writes a draft; agent 4 reviews, edits or changes its severity.
+  4. **Agent 4 is the last look.** Neon's separate `FINAL_SUBMIT_GATE` and `bb-final-submit-gate` are removed; agent 4's `--file approve|hold` is the filing decision (severity floor and the 10-minute auto-submit stay). A report only agent 4 proved may be filed.
+  5. **Models.** Agent 3 Opus 4.8 high on Droid (in the airgap), agent 4 Neon on Antigravity on the host with `hb build` sandboxing its builds. The Operator alone picks models; the distinct-model check is removed.
+

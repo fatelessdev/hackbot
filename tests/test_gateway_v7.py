@@ -101,7 +101,7 @@ def call(handler: GatewayHandler, role: str, op: str, **kw):
     return handler.handle_rpc({"op": op, "token": f"tok-{role}", **kw})
 
 
-def build(handler: GatewayHandler, role: str, cwd: Path, argv: list[str], exit_code: int, *, keep_open: bool = False):
+def build(handler: GatewayHandler, role: str, cwd: Path, argv: list[str], exit_code: int, *, keep_open: bool = False, stdout: str = "ran"):
     conn: dict = {"socket": object()}
 
     async def go():
@@ -109,7 +109,7 @@ def build(handler: GatewayHandler, role: str, cwd: Path, argv: list[str], exit_c
         if not got["ok"] or keep_open:
             return got
         return await handler.handle_rpc_async(
-            {"op": "build_release", "token": f"tok-{role}", "exit_code": exit_code, "stdout": "ran", "stderr": ""}, conn
+            {"op": "build_release", "token": f"tok-{role}", "exit_code": exit_code, "stdout": stdout, "stderr": ""}, conn
         )
 
     return asyncio.run(go()), conn
@@ -163,7 +163,7 @@ def test_roles_candidates_and_feedback(env) -> None:
 def test_proved_needs_passing_builds_of_the_current_test_only_change(env) -> None:
     handler, store, runs, work, _ = env
     cid = call(handler, "scout_lead", "candidate", **ADD)["cand_id"]
-    proved = dict(cand_id=cid, verdict="proved", reason="drained", severity="high", cvss="CVSS:3.1/AV:N", cwe="CWE-862",
+    proved = dict(cand_id=cid, verdict="proved", reason="drained", severity="high", cvss="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:L/A:N", cwe="CWE-862",
                   exploit="cargo test --test exploit", control="cargo test --test control")
 
     assert "hold no candidate" in build(handler, "prover", work, ["cargo", "test"], 0)[0]["error"]
@@ -173,7 +173,12 @@ def test_proved_needs_passing_builds_of_the_current_test_only_change(env) -> Non
 
     (work / "tests").mkdir()
     (work / "tests" / "exploit.rs").write_text("#[test] fn exploit() {}\n")
+    assert "--cvss: missing" in call(handler, "prover", "verdict", **{**proved, "cvss": "CVSS:3.1/AV:N"})["error"]
+    assert "9.1 (critical), not high" in call(handler, "prover", "verdict", **{**proved, "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"})["error"]
     assert "no `hb build` run" in call(handler, "prover", "verdict", **proved)["error"]
+    build(handler, "prover", work, ["cargo", "test", "--test", "exploit"], 0, stdout="running 0 tests\ntest result: ok. 0 passed; 0 failed")
+    build(handler, "prover", work, ["cargo", "test", "--test", "control"], 0)
+    assert "ran no tests" in call(handler, "prover", "verdict", **proved)["error"]
     assert build(handler, "prover", work, ["cargo", "test", "--test", "exploit"], 0)[0]["ok"]
     assert build(handler, "prover", work, ["cargo", "test", "--test", "control"], 101)[0]["ok"]
     refused = call(handler, "prover", "verdict", **proved)
@@ -256,14 +261,101 @@ def test_ask_waits_for_the_answer_and_not_after_the_scout_ends(env, monkeypatch:
     assert t0["answer"] is None and "scout has finished" in t0["message"]
 
 
-def test_checker_sandbox_spec_and_scope(env) -> None:
+def test_host_agents_sandbox_spec_and_scope(env) -> None:
     handler, store, runs, work, shared = env
-    spec = call(handler, "checker", "sandbox_spec")["hbSandbox"]
-    assert spec["cgroupSlice"] == "hackbot-builds.slice"
-    assert str(handler.work_path(TID, "checker")) in spec["writableRoots"] and str(shared) in spec["writableRoots"]
-    assert spec["cargoTargetDir"].endswith("/targets/checker")
+    _run(store, "tiebreaker", "tok-tiebreaker")
+    for role in ("checker", "tiebreaker"):
+        spec = call(handler, role, "sandbox_spec")["hbSandbox"]
+        assert spec["cgroupSlice"] == "hackbot-builds.slice"
+        assert str(handler.work_path(TID, role)) in spec["writableRoots"] and str(shared) in spec["writableRoots"]
+        assert spec["cargoTargetDir"].endswith(f"/targets/{role}")
     scope = call(handler, "prover", "scope")
     assert scope["ok"] and scope["program"] == "acme" and scope["reporting_bar"]
+
+
+def test_agents_3_and_4_read_for_themselves_then_see_the_whole_history(env) -> None:
+    handler, store, runs, work, shared = env
+    runs["tiebreaker"] = _run(store, "tiebreaker", "tok-tiebreaker")
+    cid = call(handler, "scout_lead", "candidate", **ADD)["cand_id"]
+    store.set_candidate_status(cid, "proving")
+    store.set_current_cand(runs["prover"], cid)
+    assert call(handler, "prover", "verdict", cand_id=cid, verdict="drop", rule="guard-holds", reason="the modifier at lib.rs:1 stops it")["ok"]
+    ask = store.add_ask(cand_id=cid, from_run_id=runs["checker"], question="which caller?")
+    store.answer_ask(ask, "the router")
+
+    # Agent 3, blind: no verdict on the candidate it is waiting for, in show or in list.
+    store.set_current_cand(runs["checker"], cid)
+    shown = call(handler, "checker", "candidate", action="show", cand_id=cid)["candidate"]
+    assert "hb prior" in shown["earlier_work"] and "verdicts" not in shown and "history" not in shown
+    listed = [c for c in call(handler, "checker", "candidate", action="list")["candidates"] if c["cand_id"] == cid]
+    assert "verdicts" not in listed[0]
+    assert "hb prior" in call(handler, "checker", "verdict", cand_id=cid, verdict="drop", rule="guard-holds", reason="x")["error"]
+    assert "--stance" in call(handler, "checker", "prior", cand_id=cid, stance="maybe", severity="low", view="x" * 50)["error"]
+    assert "--view" in call(handler, "checker", "prior", cand_id=cid, stance="drop", severity="none", view="looks fine")["error"]
+    view = "The modifier at src/lib.rs:1 checks the owner on every path into transfer, so nobody else reaches it."
+    got = call(handler, "checker", "prior", cand_id=cid, stance="drop", severity="none", view=view)
+    assert got["ok"] and "No earlier agent proved it" in got["applied"]
+    steps = got["candidate"]["history"]
+    a2 = next(s for s in steps if s.get("verdict"))
+    assert (a2["agent"], a2["model"], a2["rule"]) == ("agent 2", "model-prover", "guard-holds")
+    assert any(s.get("asked_the_scout") == "which caller?" and s["answer"] == "the router" for s in steps)
+    assert call(handler, "checker", "prior", cand_id=cid, stance="real", severity="high", view=view)["ok"]  # once recorded, kept
+    assert store.get_prior(cid, runs["checker"])["stance"] == "drop"
+
+    # Agent 3 drops it too: it must say whether for agent 2's reason; "no" sends it to agent 4.
+    drop = dict(cand_id=cid, verdict="drop", rule="guard-holds", reason="the owner check holds on every path")
+    assert "--same-reason" in call(handler, "checker", "verdict", **drop)["error"]
+    assert call(handler, "checker", "verdict", **drop, same_reason="no")["ok"]
+    assert store.get_candidate(cid)["status"] == "tiebreak"
+
+    # Agent 4, blind too, then everything in order, agent 3's own reading included.
+    store.set_current_cand(runs["tiebreaker"], cid)
+    assert "hb prior" in call(handler, "tiebreaker", "candidate", action="show", cand_id=cid)["candidate"]["earlier_work"]
+    got = call(handler, "tiebreaker", "prior", cand_id=cid, stance="unsure", severity="low", view=view)
+    steps = got["candidate"]["history"]
+    assert [s["agent"] for s in steps if "verdict" in s] == ["agent 2", "agent 3"]
+    assert next(s for s in steps if "own_reading_first" in s)["own_reading_first"]["stance"] == "drop"
+    assert next(s for s in steps if s.get("agent") == "agent 3" and "verdict" in s)["same_reason_as_agent_2"] is False
+    assert call(handler, "tiebreaker", "verdict", cand_id=cid, verdict="drop", rule="guard-holds", reason="holds")["ok"]
+    assert store.get_candidate(cid)["status"] == "closed"
+
+
+def test_a_same_reason_drop_closes_without_agent_4(env) -> None:
+    handler, store, runs, work, _ = env
+    cid = call(handler, "scout_lead", "candidate", **ADD)["cand_id"]
+    store.set_candidate_status(cid, "proving")
+    store.set_current_cand(runs["prover"], cid)
+    assert call(handler, "prover", "verdict", cand_id=cid, verdict="drop", rule="fixed", reason="fixed in v0.2")["ok"]
+    store.set_current_cand(runs["checker"], cid)
+    call(handler, "checker", "prior", cand_id=cid, stance="drop", severity="none", view="The shipped lockfile pins v0.2, which has the fix at lib.rs:1.")
+    # The same word but another rule is no agreement.
+    assert call(handler, "checker", "verdict", cand_id=cid, verdict="drop", rule="intended", reason="documented", same_reason="yes")["ok"]
+    assert store.get_candidate(cid)["status"] == "tiebreak"
+
+    cid2 = call(handler, "scout_lead", "candidate", **{**ADD, "locations": ["src/lib.rs:5"]})["cand_id"]
+    store.set_candidate_status(cid2, "proving")
+    store.set_current_cand(runs["prover"], cid2)
+    assert call(handler, "prover", "verdict", cand_id=cid2, verdict="drop", rule="fixed", reason="fixed in v0.2")["ok"]
+    store.set_current_cand(runs["checker"], cid2)
+    call(handler, "checker", "prior", cand_id=cid2, stance="drop", severity="none", view="The shipped lockfile pins v0.2, which has the fix at lib.rs:1.")
+    assert call(handler, "checker", "verdict", cand_id=cid2, verdict="drop", rule="fixed", reason="v0.2 ships the fix", same_reason="yes")["ok"]
+    cand = store.get_candidate(cid2)
+    assert (cand["status"], cand["final_by"]) == ("closed", "checker")
+
+
+@pytest.mark.parametrize(("output", "ran"), [
+    ("running 1 test\ntest exploit ... ok\ntest result: ok. 1 passed; 0 failed", True),
+    ("running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored", False),
+    ("Ran 0 tests in 0.000s\n\nOK", False),
+    ("collected 0 items\n\n===== no tests ran in 0.01s =====", False),
+    ("===== 3 passed in 0.10s =====", True),
+    ("ok  \tgithub.com/x/y\t0.01s [no tests to run]", False),
+    ("Ran 2 tests in 0.1s", True),
+    ("Suite result: ok. 2 passed; 0 failed; 0 skipped", True),
+    ("built-it", None),
+])
+def test_output_that_shows_no_test_ran_is_told_apart(output: str, ran: bool | None) -> None:
+    assert hbops.tests_ran(output) is ran
 
 
 def _user_systemd_ok() -> bool:

@@ -1,7 +1,8 @@
 """The v7 host loop against a fake Daemon (spec §2.1): how each role's session starts, candidates reaching agents
 between turns in fresh work folders, a missing verdict nudged once and then the agent replaced, questions passed to
-the scout once, agent 2's change set applied for agent 3, Neon's final look, a failed turn pausing the target until
-"Try again", and the run's end removing the work folders."""
+the scout once, agents 3 and 4 reading for themselves before an earlier change set is applied, agent 4 on the host
+filing its own report, a failed turn pausing the target until "Try again", and the run's end removing the work
+folders."""
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import pytest
 from hackbot import coverage, hq, workcopy
 from hackbot.cache import work_path
 from hackbot.config import HackbotConfig
+from hackbot.gateway import GatewayHandler
 from hackbot.orchestrator import NUDGE_UNATTENDED, Orchestrator
 from hackbot.pipeline import record_verdict
 from hackbot.store import HuntStore
@@ -177,12 +179,9 @@ def test_roles_start_as_specified(world, tmp_cfg: HackbotConfig) -> None:
 
     checker = live(store, "checker")
     cc = daemon.chat_of(store, checker)
-    assert cc["harness"] == "agy" and cc["access"] == "full-access" and cc["droid_session"] is None
-    token_file = work_path(tmp_cfg, TID, "checker").parent / ".hb-token"
-    assert cc["cwd"] == str(token_file.parent)
-    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
-    assert hash_cap_token(token_file.read_text()) == checker["cap_token_hash"]
-    assert '<skill name="bb-check">' in cc["prompt"]
+    assert (cc["harness"], cc["model"]) == tmp_cfg.checker == ("acp.daemon-droid", "custom:claude-plan-opus-4-8")
+    assert cc["droid_session"]["sandboxProfile"] == "hackbot-airgap" and cc["cwd"] == str(shared)
+    assert str(work_path(tmp_cfg, TID, "checker")) in cc["droid_session"]["hbSandbox"]["writableRoots"]
 
     for chat in (ws["prompt"], pc["prompt"], cc["prompt"]):
         assert "Pointer Envelope" in chat
@@ -239,8 +238,10 @@ def test_candidates_reach_agents_between_turns_and_a_stuck_agent_is_replaced(wor
     assert len(lead_msgs) == 1 and "Agent 3 asks about candidate" in lead_msgs[0] and f"hb answer {ask_id}" in lead_msgs[0]
 
 
-def test_proof_to_checker_report_to_neon_then_the_run_ends(world, tmp_cfg: HackbotConfig) -> None:
+def test_both_prove_agent_3_drafts_agent_4_on_the_host_files_then_the_run_ends(world, tmp_cfg: HackbotConfig) -> None:
     orch, daemon, store, src, shared, _ = world
+    gw = GatewayHandler(store, config=tmp_cfg)
+    view = "transfer at src/lib.rs:1 has no owner check and the shipped commit is the one tested."
     tick(orch)
     cid = add_candidate(store)
     prover, checker = live(store, "prover"), live(store, "checker")
@@ -254,42 +255,53 @@ def test_proof_to_checker_report_to_neon_then_the_run_ends(world, tmp_cfg: Hackb
     (pwork / "tests" / "exploit.rs").write_text("#[test] fn exploit() {}\n")
     out = store.candidate_dir(cid) / "prover-patches"
     workcopy.capture(pwork, store.commit_shas(TID), out, source_path=src)
-    record_verdict(store, store.get_run(prover["run_id"]), cid, "proved", "drained", change_set_dir=str(out),
-                   exploit_cmd="cargo test --test exploit", control_cmd="cargo test --test control", severity="high")
+    proof = dict(change_set_dir=str(out), exploit_cmd="cargo test --test exploit", control_cmd="cargo test --test control",
+                 severity="high", cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:L/A:N", cwe="CWE-862")
+    record_verdict(store, store.get_run(prover["run_id"]), cid, "proved", "drained", **proof)
     tick(orch)
     cwork = work_path(tmp_cfg, TID, "checker")
+    assert f"hb prior {cid}" in daemon.chat_of(store, checker)["messages"][0]
+    assert not (cwork / "tests" / "exploit.rs").exists()  # blind first: no earlier proof yet
+    got = gw._op_prior(dict(store.get_run(checker["run_id"])), {"cand_id": cid, "stance": "real", "severity": "high", "view": view})
+    assert got["ok"] and "Agent 2's change set is now applied" in got["applied"]
     assert (cwork / "tests" / "exploit.rs").is_file()
-    assert "Agent 2's change set is applied in it." in daemon.chat_of(store, checker)["messages"][0]
 
-    record_verdict(store, store.get_run(checker["run_id"]), cid, "proved", "reran it", report=("Owner check missing", "## Summary"),
-                   change_set_dir=str(out), exploit_cmd="cargo test --test exploit", control_cmd="cargo test --test control",
-                   severity="high", cvss_vector="CVSS:3.1/AV:N", cwe="CWE-862")
+    # Both proved: agent 3's report is a draft, and agent 4 starts, on Antigravity on the host.
+    (shared / f"report-{cid}.md").write_text("# Draft\n")
+    record_verdict(store, store.get_run(checker["run_id"]), cid, "proved", "reran it", report=("Draft", "# Draft\n"), **proof)
+    (shared / f"report-{cid}.md").unlink()  # the gateway takes it out of the shared folder until agent 4 reads for itself
+    assert store.report_for(cid) is None and store.get_candidate(cid)["status"] == "tiebreak"
+    tick(orch)
+    tb = live(store, "tiebreaker")
+    tc = daemon.chat_of(store, tb)
+    assert (tc["harness"], tc["model"]) == tmp_cfg.tiebreaker == ("agy", "gemini-4-neon-high")
+    assert tc["access"] == "full-access" and tc["droid_session"] is None
+    token_file = work_path(tmp_cfg, TID, "tiebreaker").parent / ".hb-token"
+    assert tc["cwd"] == str(token_file.parent) and stat.S_IMODE(token_file.stat().st_mode) == 0o600
+    assert hash_cap_token(token_file.read_text()) == tb["cap_token_hash"]
+    assert '<skill name="bb-check">' in tc["prompt"] and "unconfined on the Operator's machine" in tc["prompt"]
+    daemon.finish(tb["chat_id"])
+    tick(orch)
+    twork = work_path(tmp_cfg, TID, "tiebreaker")
+    assert f"hb prior {cid}" in tc["messages"][0] and not (twork / "tests" / "exploit.rs").exists()
+    got = gw._op_prior(dict(store.get_run(tb["run_id"])), {"cand_id": cid, "stance": "real", "severity": "medium", "view": view})
+    assert "Agent 3's change set is now applied" in got["applied"] and (twork / "tests" / "exploit.rs").is_file()
+    assert got["candidate"]["agent_3_draft_report"]["markdown"] == "# Draft\n"
+    assert (shared / f"report-{cid}.md").read_text() == "# Draft\n" and "report-" in got["draft"]
+    assert [s["agent"] for s in got["candidate"]["history"] if "verdict" in s] == ["agent 2", "agent 3"]
+
+    record_verdict(store, store.get_run(tb["run_id"]), cid, "proved", "reran it; it is Medium", report=("Owner check missing", "# Final\n"),
+                   filing=("approve", None), **{**proof, "severity": "medium", "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N"})
     rep = store.report_for(cid)
+    assert (rep["written_by"], rep["neon_verdict"], rep["polished_markdown"]) == ("tiebreaker", "SUBMIT_APPROVED", "# Final")
     tick(orch)
-    neon = [c for c, info in daemon.chats.items() if (info.get("title") or "").startswith("[Hackbot] Neon's final look")]
-    assert len(neon) == 1 and daemon.chats[neon[0]]["access"] == "supervised"
-    assert rep["report_id"] in daemon.chats[neon[0]]["prompt"] and "exploit.rs" in daemon.chats[neon[0]]["prompt"]
-    tick(orch)
-    assert len([c for c in daemon.chats.values() if (c.get("title") or "").startswith("[Hackbot] Neon")]) == 1
-    for _ in range(2):  # a provider error pauses Neon's looks; "Try again" tries again, however often
-        daemon.finish(neon[-1], error="503: model overloaded")
-        tick(orch)
-        assert orch.finals_paused.startswith("503") and store.get_report(rep["report_id"])["neon_verdict"] is None
-        orch.finals_paused = ""
-        tick(orch)
-        neon = [c for c, info in daemon.chats.items() if (info.get("title") or "").startswith("[Hackbot] Neon's final look")]
-    assert len(neon) == 3
-    answer = {"report_id": rep["report_id"], "program_handle": "acme", "verdict": "SUBMIT_APPROVED", "policy_exclusion_check": "pass",
-              "dedup_check": "clear", "polished_title": "Owner check missing in transfer", "polished_markdown": "## Summary\n..."}
-    daemon.finish(neon[-1], text="Here it is:\n" + json.dumps(answer))
-    tick(orch)
-    assert store.get_report(rep["report_id"])["neon_verdict"] == "SUBMIT_APPROVED"
+    assert not [c for c in daemon.chats.values() if "final look" in (c.get("title") or "")]  # no separate final look
 
     store.set_scout_ended(TID, {"unread": []})
     tick(orch)
     assert store.get_target(TID)["status"] == "done"
     assert all(r["status"] != "running" for r in store.list_runs(target_id=TID))
-    assert not work_path(tmp_cfg, TID, "checker").parent.exists()  # with agent 3's token
+    assert not work_path(tmp_cfg, TID, "tiebreaker").parent.exists()  # with agent 4's token
 
 
 def test_a_failed_turn_pauses_the_target_until_try_again(world, tmp_cfg: HackbotConfig) -> None:

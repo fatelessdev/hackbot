@@ -21,10 +21,10 @@ from hackbot.util import compute_scope_hash, new_ulid, parse_iso_ts, safe_json_l
 
 NOTE = "NOTE FROM THE OPERATOR: "
 ROLES = {"scout_lead": "Scout", "scout_sub": "Scout's helper", "prover": "Agent 2", "checker": "Agent 3", "tiebreaker": "Agent 4"}
-DOING = {"scout_lead": "reading the code", "prover": "proving", "checker": "checking", "tiebreaker": "breaking a tie"}
+DOING = {"scout_lead": "reading the code", "prover": "proving", "checker": "checking", "tiebreaker": "checking it last"}
 STAGES = {  # a candidate's status, in words
     "queued": "waiting for agent 2", "proving": "agent 2 is proving it", "checking": "agent 3 is checking it",
-    "tiebreak": "agent 4 is deciding", "closed": "dropped", "reported": "report written", "unproved": "nobody could prove it",
+    "tiebreak": "agent 4 is checking it last", "closed": "dropped", "reported": "report written", "unproved": "nobody could prove it",
 }
 RULES = {  # why a candidate was dropped (`hb verdict drop --rule`)
     "bar": "below the program's bar", "drop-list": "on the program's list of things it won't pay for", "scope": "out of scope",
@@ -111,7 +111,7 @@ def model_name(model: Any) -> str:
 
 
 def _split(rep: Any) -> bool:
-    """Agent 3 or 4 wrote it and Neon held or rejected it: two models split, the person decides."""
+    """Agent 4 held it (or the host did, under the target's bar): the person decides."""
     return str(rep["neon_verdict"] or "") in ("HOLD", "REJECT")
 
 
@@ -127,7 +127,7 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
 
     status = str(rep["operator_status"])
     if status == "auto_submitted_neon":
-        return out("filed", "Filed for you after Neon agreed.")
+        return out("filed", "Filed for you after agent 4 cleared it.")
     if status == "captcha_paused":
         return out("captcha", "The platform wants a person: finish it in the bounty browser.")
     if status != "pending":
@@ -141,7 +141,7 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     if not prog or prog["platform"] not in PLATFORMS:
         return out("yours", "It isn't on a bounty platform, so it won't file itself.")
     if _split(rep):
-        return out("yours", "Neon wasn't sure, so it won't file itself.")
+        return out("yours", "Agent 4 held it, so it won't file itself.")
     if not settings["auto_submit"]:
         return out("yours", "You file this one.")
     if settings["paused"]:
@@ -150,8 +150,8 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     left = max(0, int((parse_iso_ts(str(due)) - parse_iso_ts(utc_now_iso())).total_seconds())) if due else 0
     when = f"in {left // 60 + 1}m" if left else "next"
     if not rep["neon_verdict"]:
-        return out("looking", f"Neon is looking. If it agrees, it files {when} unless you hold it.", left)
-    return out("due", f"Neon agreed. It files {when} unless you hold it.", left)
+        return out("yours", "Agent 4 gave no word on filing it, so it won't file itself.")
+    return out("due", f"Agent 4 cleared it. It files {when} unless you hold it.", left)
 
 
 def _agent(r: Any) -> dict[str, Any]:
@@ -252,7 +252,7 @@ def activity(store: HuntStore, cfg: HackbotConfig, *, limit: int = 3) -> list[di
             words = {"proved": "proved it", "drop": "dropped it", "unproved": "couldn't prove it"}.get(str(e.get("verdict")), str(e.get("verdict")))
             icon, title = ("shield-check" if e.get("verdict") == "proved" else "close-circle"), f"{ROLES.get(str(e.get('role')), 'An agent')} {words}"
         elif kind == "final_look":
-            icon, title = ("shield-check", "Neon agreed") if e.get("verdict") == "SUBMIT_APPROVED" else ("info-circle", "Neon wasn't sure")
+            icon, title = ("shield-check", "Agent 4 cleared a report") if e.get("verdict") == "SUBMIT_APPROVED" else ("info-circle", "Agent 4 held a report")
         elif kind in _EVENTS:
             icon, title = _EVENTS[kind]
             title = str(e.get("title") or title)
@@ -321,7 +321,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     return {
         "ok": True,
         "settings": settings,
-        "loop": {"alive": beat is not None and beat < 60, "beat": beat, "finals_paused": hb.get("finals_paused") or ""},
+        "loop": {"alive": beat is not None and beat < 60, "beat": beat},
         "gateway": gateway,
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
         "agents": [_agent(r) for r in running],
@@ -446,7 +446,7 @@ def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str,
 
 
 def retry(cfg: HackbotConfig) -> dict[str, Any]:
-    """Try again what the loop paused (a target's failed turn, Neon) without pausing everything first."""
+    """Try again what the loop paused (a target's failed turn) without pausing everything first."""
     return {"ok": True, "settings": write_settings(cfg, retry=read_settings(cfg)["retry"] + 1)}
 
 

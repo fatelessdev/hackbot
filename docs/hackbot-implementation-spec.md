@@ -1,8 +1,8 @@
 # Hackbot Implementation Specification — v7
 
-> **Status:** **Hackbot v7.** Replaces v6.1's slicing, quick pass, Conveyor, deep swarm, post-run review and Brakes 1 and 2 with one scout and agents 2, 3 and 4 (ADR-0012, `hackbot-master-architecture.md` §1). Neon's final look and the 10-minute auto-submit stay (ADR-0009). Sections marked *unchanged* carry over from v6.1 word for word except for renamed references; the full v6.1 text is in `docs/spec-history/v6.1-r3-uncommitted/`. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`); its Daemon findings (M1–M8) are folded in below.
+> **Status:** **Hackbot v7.** Replaces v6.1's slicing, quick pass, Conveyor, deep swarm, post-run review and Brakes 1 and 2 with one scout and agents 2, 3 and 4 (ADR-0012, `hackbot-master-architecture.md` §1). **v7.2 (ADR-0013):** agents 3 and 4 judge blind first (`hb prior`), severity comes only from what the test proves, and agent 4 (Neon) replaces the separate final look and decides filing; the 10-minute auto-submit stays (ADR-0009). Sections marked *unchanged* carry over from v6.1 word for word except for renamed references; the full v6.1 text is in `docs/spec-history/v6.1-r3-uncommitted/`. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`); its Daemon findings (M1–M8) are folded in below.
 > **Target Runtime:** Barebones Arch Linux (`/run/hackbot/hb.sock`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App.
-> **Prompts:** `hackbot-agent-prompts.md`. **Skills:** `skills/bb-scout`, `bb-domain-web3`, `bb-prove`, `bb-check`, `bb-final-submit-gate` (Neon), `bb-hunt-web` (Stage 2).
+> **Prompts:** `hackbot-agent-prompts.md`. **Skills:** `skills/bb-scout`, `bb-domain-web3`, `bb-prove`, `bb-check`, `bb-hunt-web` (**v7.2:** `bb-final-submit-gate` removed) (Stage 2).
 
 ---
 
@@ -12,8 +12,8 @@ All host code lives under `hackbot/hackbot/`. **v7** marks what changes.
 
 | Module | Responsibility |
 | :--- | :--- |
-| `config.py` | Arch paths, rate limits (`0.8 RPS/host`, `2.5 RPS` global), the model and harness for each role (scout lead, scout subagents, agents 2, 3, 4, Neon's final look; all different models, checked at start; defaults Muse, MiMo, DeepSeek, Neon on `agy`, Opus 4.8, Neon), Neon's route, the build runner's memory reserve (default 3 GB) and swap caps, `imaplib` settings. **v7:** the `deep_swarm` semaphore, quick-pass and Conveyor settings are removed. |
-| `models.py` | Typed dataclasses and enums for the tables in §2, the Pointer Envelope (§3.1), `hb candidate add` (§3.2), verdicts (§3.4), Neon's final look (§3.9) and `hb browse` messages. **v7:** slice, `POST_RUN_REVIEW` and `CLEAN_ROOM_FALSIFY` types removed. |
+| `config.py` | Arch paths, rate limits (`0.8 RPS/host`, `2.5 RPS` global), the model and harness for each role (scout lead, scout subagents, agents 2, 3, 4; **v7.2:** the Operator picks them freely, no distinct-model check; defaults Muse, MiMo, DeepSeek, Opus 4.8 on Droid, Neon on `agy`), Neon's route, the build runner's memory reserve (default 3 GB) and swap caps, `imaplib` settings. **v7:** the `deep_swarm` semaphore, quick-pass and Conveyor settings are removed. |
+| `models.py` | Typed dataclasses and enums for the tables in §2, the Pointer Envelope (§3.1), `hb candidate add` (§3.2), verdicts (§3.4), agent 4's filing decision (§3.9) and `hb browse` messages. **v7:** slice, `POST_RUN_REVIEW` and `CLEAN_ROOM_FALSIFY` types removed. |
 | `store.py` | SQLite WAL store for §2, `facts_fts`, the `<= 50`-line target brief, the sidecars. |
 | `intake.py` | **v7 (small):** `IntakeAdapter`, scope normalizer and `campaign_mode` ranker, writing the v7 `targets` columns (`exec_mode`, budgets and `kill_at` gone; `ev_score` kept for ranking). |
 | `surface.py` | **v7:** every surface runs the same pipeline (§2.1); it picks the scout's tools and the coverage source by `surface_type` (files for `code`/`web3`; endpoints and pages for `web`, Stage 2, refused until then). |
@@ -23,13 +23,13 @@ All host code lives under `hackbot/hackbot/`. **v7** marks what changes.
 | `coverage.py` | **v7, new (replaces `slicer.py`):** the scout lead's stop hook (§3.5): checks for working subagents, lists each repository's tracked text files, finds the lead's and subagents' transcripts, works out which line ranges `Read` actually returned, and builds the grouped unread list. |
 | `workcopy.py` | **v7, new:** refreshes each role's fixed work folder from the target, applies saved change sets, captures per-repository change sets with a dry-run apply, the test-only check, and removes work folders when the target is done (§3.6). |
 | `buildrunner.py` | **v7, new:** memory-aware admission for `hb build`, per-command memory record, memory and swap caps (§3.7). |
-| `pipeline.py` | **v7, new (replaces the scheduler parts of `orchestrator.py` and `runner.py`):** the queue and the routing table (§2.1): sends each candidate to agent 2, each verdict to agent 3, disagreements and double `unproved` to agent 4, reports to Neon; ends the run. |
+| `pipeline.py` | **v7, new (replaces the scheduler parts of `orchestrator.py` and `runner.py`):** the queue and the routing table (§2.1): sends each candidate to agent 2, each verdict to agent 3, everything but a same-reason double drop to agent 4 (**v7.2**); ends the run. |
 | `orchestrator.py` | **v7:** the host service's main loop driving `pipeline.py`, `watchdog.py`, `gate.py` and `hq.py` (v6.1 lanes and Brake scheduling removed). On restart it gives each live long-lived session a fresh capability token (updating `runs.cap_token_hash`) before sending it anything. |
 | `sweep.py` | *Unchanged* (Stage 2): `hb sweep`, `sweep_id_swap`, `hb replay --set`. |
 | `ipc.py` | *Unchanged:* `daemon-v2` WebSocket JSON-RPC client. **v7:** also sends a message into a running or idle session (`QueueCommand`/`QueueMessage`: how candidates, verdicts and `hb ask` questions reach agents) and sets the scout lead's per-session stop hook and each session's `hbSandbox` (§4). |
 | `runner.py` | **v7:** starts the scout lead's workstream and the long-lived agent 2, 3 and 4 sessions for a target with their prompts, skills, models, tool tiers, `hbSandbox` roots and shared folder. |
 | `watchdog.py` | **v7:** watches `runs.last_progress_at` only while an agent has a turn or a candidate in hand (an agent waiting for the queue is idle, not stuck); nudges once, then replaces a silent agent with a model no other role on that candidate uses; counts build CPU and waiting for `hb build` admission as progress. `POST_RUN_REVIEW`, the swarm semaphore and loop strikes are removed. |
-| `gate.py` | **v7:** Brake 1 removed. Keeps Neon's final look (`record_final_look`, §3.9) and filing (`file_approved`, ADR-0009), now on `reports`. |
+| `gate.py` | **v7:** Brake 1 removed. **v7.2:** only the packet context and filing (`file_approved`, ADR-0009); agent 4's filing decision is recorded by `hbops.record_filing` (§3.9). |
 | `hq.py` | Hackbot HQ state: targets, scout progress and coverage gaps, the queue and every verdict, reports with Neon's verdict and the auto-submit timer, `UNPROVED` items, the auto-submit switch. |
 | `pack.py` | **v7:** removed (no sealed bundles; change sets and outputs are stored per candidate by `workcopy.py` and the gateway). |
 | `util.py`, `cache.py`, `submodules.py`, `hostexec.py` | *Unchanged.* **v7:** `cache.py` also sets `CARGO_TARGET_DIR=/opt/hb-cache/targets/<role>` for agents 2, 3 and 4. |
@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
     created_at TEXT NOT NULL
 );
 
--- 10. Reports written by agent 3 or 4, with Neon's final look and filing (ADR-0009)
+-- 10. Reports (v7.2: written by agent 4; `neon_verdict` holds its filing decision, ADR-0009/0013)
 CREATE TABLE IF NOT EXISTS reports (
     report_id TEXT PRIMARY KEY,
     cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
@@ -171,22 +171,23 @@ CREATE TABLE IF NOT EXISTS asks (
 1. **Start.** Adding a target records each repository's `HEAD` in `targets.commit_shas_json`, fills submodules (ADR-0011), creates the shared folder and the role work folders, and starts the scout lead plus agents 2 and 3 for the target. Agent 4 starts the first time a candidate needs it.
 2. **Queue.** Candidates are handled in the order they were added. Before handing a candidate to agent 2, 3 or 4, Hackbot refreshes that role's work folder (§3.6) and sets `runs.current_cand_id`. Agent 2 gets the next one as soon as it has recorded its verdict on the previous one; agent 3 gets each agent 2 verdict as soon as it is recorded; agent 4 gets each candidate routed to it. Each agent works on one candidate at a time; the three work on different candidates at once. If an agent's turn ends without `hb verdict` on its current candidate, Hackbot nudges it once with the exact `hb verdict` syntax before the watchdog may replace it.
 3. **Routing after agent 3** (matching master architecture §1.2):
-   - Both `drop` → `closed`. Both `proved` → `reported` (agent 3's report).
-   - Agent 2 `unproved`, agent 3 `proved` → `reported`, `reports.self_proved = 1`.
-   - Anything else, including both `unproved` → `tiebreak`.
-4. **Agent 4** is final: `proved` → `reported` (agent 4's report), `unproved` → `unproved` (to HQ with what each agent tried), `drop` → `closed`.
-5. **A report is required** when `proved` by agent 3 or 4 makes the candidate final: `hb verdict` refuses it without `--report`. `hb verdict <N> proved` from any role refuses: missing or identical `--exploit`/`--control` commands; commands with no passing `hb build` run for this candidate and role; a work folder changed since those runs; a change set that fails the dry-run apply or touches product code (§3.6, the refusal names the file and line).
-6. **Neon and filing.** A new report goes at once to Neon's final look (§3.9) and gets `auto_submit_after = created_at + 10 min`. `HOLD` or `REJECT` leaves it `pending` with Neon's note ("two models split"). With HQ's auto-submit on and hunting not paused, a `SUBMIT_APPROVED` report with no Operator answer by `auto_submit_after`, on a HackerOne, Bugcrowd or Intigriti program, is filed (`file_approved`); until the filing agent exists (Stage 2) it stays `pending` and HQ says nothing was sent. `UNPROVED` candidates never go to Neon or get filed.
-7. **Scout end.** The scout lead's session ends after the coverage hook lets it (§3.5). `hb ask` then answers at once that the scout has finished.
-8. **Run end.** The target is `done` when the scout has ended and every candidate is `closed`, `reported` or `unproved`; agents 2, 3 and 4 are then ended and the work folders deleted.
-9. **Reruns.** A rerun records the new `targets.commit_shas_json` and passes the earlier candidates, verdicts, reasons and their per-repository commits in the scout prompt. `hb candidate add` compares with earlier candidates on the same target whose locations overlap in file and line range: if one is `reported` and every repository holding those locations is on the same commit, it refuses; if one was `closed` and none of those files changed between its `repo_commits_json` and the current commit (`git diff <old>..<new> -- <file>`), it requires `--new-evidence "<what's new>"`; if any of those files changed, it accepts.
+   - **v7.2:** both `drop` with the same rule, the same `duplicate_of`, and agent 3's `--same-reason yes` → `closed`.
+   - Both `proved` → `tiebreak`, with agent 3's `--report` saved as a draft (`drafts`) that agent 4 gets in `shared/report-<N>.md`.
+   - Anything else → `tiebreak`.
+4. **Agent 4** is final: `proved` → `reported` (agent 4's report, `self_proved = 1` when neither agent 2 nor 3 proved it), `unproved` → `unproved` (to HQ with what each agent tried), `drop` → `closed`.
+5. **Blind first (v7.2).** Agents 3 and 4 get a fresh copy with no earlier proof and `hb candidate show` hides earlier verdicts until they record `hb prior <N> --stance real|drop|unsure --severity none|low|medium|high|critical --view "<≥40 chars>"` (`priors` table); recording it applies the latest proof's change set and shows the full history (each reading, verdict, model, commands, output, scout answers, the draft). `hb verdict` from agent 3 or 4 refuses without it.
+6. **A report is required** for agent 3's `proved` (the draft) and agent 4's `proved`, which also needs `--file approve` or `--file hold --hold-reason "..."`. `hb verdict <N> proved` refuses a `--severity` outside its `--cvss` vector's CVSS 3.1 band (unless `--rubric "<program rule>"`) and command output showing zero tests ran. `hb verdict <N> proved` from any role refuses: missing or identical `--exploit`/`--control` commands; commands with no passing `hb build` run for this candidate and role; a work folder changed since those runs; a change set that fails the dry-run apply or touches product code (§3.6, the refusal names the file and line).
+7. **Filing.** A new report carries agent 4's decision (§3.9) and gets `auto_submit_after = created_at + 10 min`. `HOLD` leaves it `pending` with agent 4's reason. With HQ's auto-submit on and hunting not paused, a `SUBMIT_APPROVED` report with no Operator answer by `auto_submit_after`, on a HackerOne, Bugcrowd or Intigriti program, is filed (`file_approved`); until the filing agent exists (Stage 2) it stays `pending` and HQ says nothing was sent. `UNPROVED` candidates are never filed.
+8. **Scout end.** The scout lead's session ends after the coverage hook lets it (§3.5). `hb ask` then answers at once that the scout has finished.
+9. **Run end.** The target is `done` when the scout has ended and every candidate is `closed`, `reported` or `unproved`; agents 2, 3 and 4 are then ended and the work folders deleted.
+10. **Reruns.** A rerun records the new `targets.commit_shas_json` and passes the earlier candidates, verdicts, reasons and their per-repository commits in the scout prompt. `hb candidate add` compares with earlier candidates on the same target whose locations overlap in file and line range: if one is `reported` and every repository holding those locations is on the same commit, it refuses; if one was `closed` and none of those files changed between its `repo_commits_json` and the current commit (`git diff <old>..<new> -- <file>`), it requires `--new-evidence "<what's new>"`; if any of those files changed, it accepts.
 
 ### Sidecars
 
 1. `var/logs/events.jsonl`: gateway decisions, watchdog nudges, hook refusals, build admissions and memory peaks.
 2. `var/twins/<program>/*.txt`, `var/patterns/*.yaml`: kept as reading aids for the scout (`hb fact brief` lists them); nothing depends on them.
 3. **v7:** `var/build-profiles.json`: peak memory per (target, normalized command).
-4. **v7:** `var/candidates/<cand_id>/`: per-role change sets (`<role>-patches/<repo>.patch`), build output, reports, Neon's answer.
+4. **v7:** `var/candidates/<cand_id>/`: per-role change sets (`<role>-patches/<repo>.patch`), build output, reports.
 
 ---
 
@@ -263,7 +264,7 @@ hb verdict <N> unproved --reason "<why it is real; what was tried; what blocked>
 - Agents 2, 3 and 4 run every build and test command as `hb build -- <command>`, with `cd` before it (`cd arc-node && hb build -- cargo test ...`); an unquoted `&&`, `;` or `|` after `hb build --` would run outside it, so prompts and skills forbid it and `hb build` warns when its arguments look split.
 - **Each `Execute` of agents 2, 3 and 4 runs in its own transient systemd scope** under `hackbot-builds.slice` (Daemon's `hbSandbox.cgroupSlice`, §4.3). The gateway finds the caller's scope from the socket's peer PID (`SO_PEERCRED` → `/proc/<pid>/cgroup`; verified through `bwrap --unshare-all` on this machine), sets the scope's `MemoryMax` and `MemorySwapMax` on admission, and reads `memory.peak` and `memory.events` before the scope ends.
 - **Flow:** `hb build` calls `build_acquire` (waits up to 1800 s or more), runs the command with the child's `oom_score_adj` raised to +500 so the kernel kills the compiler, not `hb build`, captures stdout and stderr (capped) and the working folder relative to the work folder, and calls `build_release` with the exit code, working folder and output. The gateway writes them to `var/candidates/<cand_id>/` (the candidate is the role's current one) and records the change-set hash; the sandbox can't write `var/` itself. If the socket closes before `build_release`, the gateway reads the cached cgroup and records the run as killed.
-- **Outside a sandbox (agent 3 on Antigravity, §4.7):** Neon's commands run on the host, so `hb build` with no `HB_CAP_TOKEN` in its environment reads the token from `.hb-token` (mode 0600) in the nearest parent folder of its working folder (the runner writes it to `~/hackbot/work/<target_id>-checker/.hb-token`, beside the refreshed `target/`), asks the gateway for the role's `hbSandbox` (`sandbox_spec`), and re-runs itself as `systemd-run --user --scope --collect --quiet --slice=hackbot-builds.slice -- bwrap <the argv Daemon builds for that hbSandbox> -- hb build -- <command>`. `hackbot/airgap.py` builds that argv the way `buildAirgapBwrapArgv` (`hackbotAirgapPolicy.ts`) does; a test compares the two on the same input. The `hb build` inside is the normal guest flow below. Its plain commands outside `hb build` and its file edits are not sandboxed; the prompt and `bb-check` tell it to build and test only through `hb build` and to write only in its work folder and the shared folder.
+- **Outside a sandbox (agent 4 on Antigravity, §4.7; v7.2):** Neon's commands run on the host, so `hb build` with no `HB_CAP_TOKEN` in its environment reads the token from `.hb-token` (mode 0600) in the nearest parent folder of its working folder (the runner writes it to `~/hackbot/work/<target_id>-tiebreaker/.hb-token`, beside the refreshed `target/`), asks the gateway for the role's `hbSandbox` (`sandbox_spec`), and re-runs itself as `systemd-run --user --scope --collect --quiet --slice=hackbot-builds.slice -- bwrap <the argv Daemon builds for that hbSandbox> -- hb build -- <command>`. `hackbot/airgap.py` builds that argv the way `buildAirgapBwrapArgv` (`hackbotAirgapPolicy.ts`) does; a test compares the two on the same input. The `hb build` inside is the normal guest flow below. Its plain commands outside `hb build` and its file edits are not sandboxed; the prompt and `bb-check` tell it to build and test only through `hb build` and to write only in its work folder and the shared folder.
 - **Admission:** expected peak = the recorded peak for this (target, command with paths and test names removed), plus 25%. A command is admitted when the expected peaks of running commands plus this one fit in `MemAvailable` minus the reserve (default 3 GB). A command never measured is admitted only when nothing else is building, and gets `MemoryMax` = available minus reserve.
 - **Swap:** with other builds running, `MemorySwapMax` is small (default 1 GB) so a build past its cap stops in seconds instead of swapping for minutes; alone it may use more (default 4 GB).
 - **Over its cap:** the kernel stops the command inside its own scope; `hb build` says so, the profile is raised to the observed peak, and the retry is admitted alone.
@@ -275,25 +276,9 @@ hb verdict <N> unproved --reason "<why it is real; what was tried; what blocked>
 - `hb ask <N> "<question>"` (agents 3 and 4): if the scout lead's session has ended, returns at once: "the scout has finished; check the candidate record and the code yourself". Otherwise Hackbot sends the lead a message ("Agent 3 asks about candidate 7, filed by `<reporter_title>`: ... Answer with `hb answer <ask id> "..."`"), queued if the lead is mid-turn, and waits up to 10 minutes (`hb.py` time-out 660 s; the gateway handles it asynchronously); on time-out it returns that no answer came. The lead may ask the subagent that filed it.
 - `hb answer <ask id> "<text>"` (scout lead only). Answering doesn't count as a coverage-hook stop (§3.5).
 
-### 3.9 Neon's final look (`FINAL_SUBMIT_GATE`, ADR-0009)
+### 3.9 Agent 4's filing decision (v7.2, ADR-0013; replaces Neon's final look)
 
-*As v6.1 §3.6 as built*, on `reports` instead of `claims`: Neon (Daemon's `antigravity` route, every tool call refused) gets the report, the change set, both commands and outputs, and the program's scope and policy in its prompt, and answers:
-
-```json
-{
-  "report_id": "rep_01J...",
-  "program_handle": "arc-oss",
-  "verdict": "SUBMIT_APPROVED",
-  "policy_exclusion_check": "pass",
-  "dedup_check": "clear",
-  "polished_title": "...",
-  "polished_markdown": "## Summary\n...",
-  "target_browser_profile": "bounty-chrome",
-  "hold_reason": null
-}
-```
-
-The host re-checks the answer and saves it (`gate.py` `record_final_look`) into `reports.neon_verdict`, `neon_note`, `polished_title`, `polished_markdown`. Filing follows §2.1 point 6; a CAPTCHA, anti-bot check, 2FA or expired login sets `operator_status = 'captcha_paused'` at once and is never worked around.
+Agent 4 (Neon on Antigravity by default) checks scope, policy, duplicates, the proof and the writeup itself and records its decision with its `proved` verdict: `--file approve` sets `reports.neon_verdict = 'SUBMIT_APPROVED'`, `--file hold --hold-reason "..."` sets `HOLD` with the reason in `neon_note`. The host still enforces the program's severity floor (below it is `HOLD`). Filing follows §2.1 point 7; a CAPTCHA, anti-bot check, 2FA or expired login sets `operator_status = 'captcha_paused'` at once and is never worked around. There is no separate final-look chat; `FINAL_SUBMIT_GATE` and `record_final_look` are removed.
 
 ### 3.10 Contracts removed in v7
 
@@ -340,9 +325,9 @@ The host re-checks the answer and saves it (`gate.py` `record_final_look`) into 
 
 ### Tests
 
-1. **Offline (`pytest`):** the new tables; the routing table (every row of master architecture §1.2, including both `unproved` → agent 4); `hb candidate add` printing verdicts since the caller's last call, per session, and stamping a subagent from `HB_SESSION_ID`; rerun matching on overlapping locations and per-repository commits; the coverage hook on a folder with several repositories, a submodule, an outline read, an offset read, a subagent's reads found by `callingSessionId`, and a stop while a subagent works (not counted); per-repository change sets with a new untracked test file and ignored build output, and the dry-run apply; the test-only check (a Go `_test.go`, a Foundry `.t.sol`, a Rust `#[cfg(test)]` item opened far above the hunk, `Cargo.lock` with a dev-dependency, and a refused product change); `hb verdict proved` refusing identical commands and a work folder changed after the passing runs; build admission and swap caps with fake memory numbers; `hb ask` after the scout ended; Neon's final look and the auto-submit timer on `reports` (the v6.1 tests, moved).
+1. **Offline (`pytest`):** the new tables; the routing table (every row of master architecture §1.2, including both `unproved` → agent 4); `hb candidate add` printing verdicts since the caller's last call, per session, and stamping a subagent from `HB_SESSION_ID`; rerun matching on overlapping locations and per-repository commits; the coverage hook on a folder with several repositories, a submodule, an outline read, an offset read, a subagent's reads found by `callingSessionId`, and a stop while a subagent works (not counted); per-repository change sets with a new untracked test file and ignored build output, and the dry-run apply; the test-only check (a Go `_test.go`, a Foundry `.t.sol`, a Rust `#[cfg(test)]` item opened far above the hunk, `Cargo.lock` with a dev-dependency, and a refused product change); `hb verdict proved` refusing identical commands and a work folder changed after the passing runs; build admission and swap caps with fake memory numbers; `hb ask` after the scout ended; **v7.2:** `hb prior` and the blind view, the CVSS band and zero-test refusals, the same-reason close, agent 4's filing decision and the auto-submit timer on `reports`.
 2. **Arch live:** socket permissions; the target can't be written from any role (file tool and `Execute`); file tools and commands see the same work-folder paths; the scout has no network; agents 2–4 fetch dependencies but can't resolve the program's live hosts; a build past its cap is stopped in its own scope without touching Daemon or `hb build`; the per-session stop hook fires with global hooks disabled.
-3. **Arc smoke test:** seed the queue with run E's five candidates (`BB/spec-audit/docs/plain-skill-run.md`) and run agents 2 → 3 → 4 only. Checks change-set capture, refreshed work folders, the warm Rust build folder, the test-only rule on Rust, parallel builds, the routing and Neon's final look.
+3. **Arc smoke test:** seed the queue with run E's five candidates (`BB/spec-audit/docs/plain-skill-run.md`) and run agents 2 → 3 → 4 only. Checks change-set capture, refreshed work folders, the warm Rust build folder, the test-only rule on Rust, parallel builds, the routing and agent 4's filing decision.
 4. **Arc full run:** same Arc snapshot as Eval #2 runs A–E, a fresh store, Low+ bar. Read the transcripts: what the scout read and missed, which known bugs were found (F1–F7, N3, L34, pol_round), whether chaining happened, whether any false positive reached HQ, time, tokens, memory.
 
 ### Out of scope

@@ -1,7 +1,7 @@
 --!strict
 -- Hackbot HQ: what needs you, what Hackbot is hunting, and how it's going.
 -- A scout reads a target and lists candidates; agent 2 proves each, agent 3
--- checks, agent 4 settles splits; a report goes to Neon and then to you.
+-- checks, agent 4 checks last and decides filing; a report then goes to you.
 -- It reads `hb hq` and sends your few actions back through it; it holds
 -- nothing but the last reading. The agreed design is docs/ui-proposal/
 -- AGREED.md. Views: home, a target (target.luau), a finding (finding.luau,
@@ -204,12 +204,12 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		return id
 	end
 
-	-- Waiting for you: one row a thing. Only a report Neon agreed on gets the
+	-- Waiting for you: one row a thing. Only a report agent 4 cleared gets the
 	-- primary button, and only the first (one per screen).
 	local function filed(w: any, under: string): string
 		local f = w.filing
 		if type(f) == "table" and (f.state == "looking" or f.state == "due") and type(f["in"]) == "number" then
-			return P.join { under, if f["in"] > 0 then `files in {f["in"] // 60 + 1}m{if f.state == "looking" then " if Neon agrees" else ""}` else "filing" }
+			return P.join { under, if f["in"] > 0 then `files in {f["in"] // 60 + 1}m` else "filing" }
 		end
 		return under
 	end
@@ -239,7 +239,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			if split or captcha then
 				icon, ink = if captcha then "danger-triangle" else "info-circle", P.STUCK
 			end
-			under = P.join { P.SEVERITY[w0.severity] or w0.severity or "", target_name(w0.target), if captcha then "finish it in the bounty browser" elseif split then "proved, but Neon wasn't sure" else "proved and checked by a second model" }
+			under = P.join { P.SEVERITY[w0.severity] or w0.severity or "", target_name(w0.target), if captcha then "finish it in the bounty browser" elseif split then "proved, but agent 4 held it" else "proved and checked by two more agents" }
 			local function go()
 				open_finding(w0.candidate)
 			end
@@ -527,8 +527,6 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			return `{c.host} is cooling down|It asked us to slow down. Back in {math.ceil(c["for"] / 60)} min.`
 		elseif not d.settings.paused and #d.settings.hunting > 0 and not d.loop.alive then
 			return "Hackbot's loop isn't running|Nothing new starts until it does."
-		elseif (d.loop.finals_paused or "") ~= "" then
-			return `Neon is paused|{d.loop.finals_paused}`
 		end
 		return ""
 	end
@@ -573,8 +571,8 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				title = "How Hackbot works",
 				Settings.Group {
 					line("Reads everything, then proves it", "A scout reads the whole target and lists what looks wrong. A second agent tries to prove each with an exploit and a control."),
-					line("Checks itself before waking you", "A third agent, a different model, reruns every proof and rechecks every drop. A fourth settles any split."),
-					line("You have the last word", "Agents can't file a report. Auto-submit files only what Neon also approves, after ten minutes without a word from you."),
+					line("Checks itself before waking you", "A third agent reruns every proof and rechecks every drop. A fourth checks everything they didn't both drop, each first on its own."),
+					line("You have the last word", "Auto-submit files only what agent 4 cleared, after ten minutes without a word from you."),
 				},
 			},
 		}

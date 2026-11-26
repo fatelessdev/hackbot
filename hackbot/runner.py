@@ -1,6 +1,7 @@
 """Starts a v7 target's sessions (spec §1 `runner.py`, §2.1 point 1, §4): the scout lead as a Missions 2.0 lead with
-its coverage stop hook and its subagents' model, agents 2 and 4 as airgapped Droid chats, agent 3 as a plain
-Antigravity chat on the host whose `hb` finds its token in `.hb-token`."""
+its coverage stop hook and its subagents' model, a Droid agent as an airgapped Droid chat (agents 2 and 3 by
+default), an Antigravity agent as a plain chat on the host whose `hb` finds its token in `.hb-token` (agent 4 by
+default)."""
 
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ TITLES = {
     "scout_lead": "Scout",
     "prover": "Agent 2 (prover)",
     "checker": "Agent 3 (checker)",
-    "tiebreaker": "Agent 4 (tie-breaker)",
+    "tiebreaker": "Agent 4 (final check)",
 }
 STOP_HOOK_TIMEOUT_S = 600  # the coverage check lists and reads every file of a big target
 
@@ -49,7 +50,7 @@ def infer_model_family(model_id: str) -> str:
 
 
 def on_host(harness: str) -> bool:
-    """Agent 3's Antigravity runs its own tools on the host, outside Daemon's sandbox (spec §4.7)."""
+    """Antigravity runs its own tools on the host, outside Daemon's sandbox (spec §4.7)."""
     return harness in DAEMON_HARNESS or harness in DAEMON_HARNESS.values()
 
 

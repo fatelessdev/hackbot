@@ -91,7 +91,7 @@ BUILD_SLICE = "hackbot-builds.slice"
 
 
 def work_path(cfg: "HackbotConfig", target_id: str, role: str) -> Path:
-    """Agent 2, 3 or 4's fixed work folder for a target (spec §3.6); its parent holds agent 3's `.hb-token`."""
+    """Agent 2, 3 or 4's fixed work folder for a target (spec §3.6); its parent holds a host agent's `.hb-token`."""
     return cfg.work_dir / f"{target_id}-{role}" / "target"
 
 

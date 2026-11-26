@@ -173,26 +173,9 @@ def _role_from_env(role: str, default: tuple[str, str]) -> tuple[str, str]:
 V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
 
 
-VERDICT_ROLES = ("prover", "checker", "tiebreaker")
-
-
-def check_role_models(cfg: "HackbotConfig") -> None:
-    """Spec §1: the five roles on a target run on five different models (checked at start).
-
-    ``HACKBOT_SCOUTS_MAY_SHARE_MODELS=1`` is a temporary override that checks only agents 2-4, which check each other.
-    """
-    seen: dict[str, str] = {}
-    shared = os.environ.get("HACKBOT_SCOUTS_MAY_SHARE_MODELS", "").strip() == "1"
-    for role in VERDICT_ROLES if shared else V7_ROLES:
-        model = getattr(cfg, role)[1]
-        if model in seen:
-            raise ValueError(f"{role} and {seen[model]} both use {model}; every role needs its own model")
-        seen[model] = role
-
-
 @dataclass(slots=True)
 class HackbotConfig:
-    """Hackbot v7's configuration: host paths, rate limits, each role's model, Neon, the gateway's tools."""
+    """Hackbot v7's configuration: host paths, rate limits, each role's model, filing, the gateway's tools."""
 
     repo_root: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
@@ -243,12 +226,12 @@ class HackbotConfig:
     )
     allow_subagents_in_scripts: bool = False
 
-    # v7 roles (spec §1 config.py): each (harness, model). The five that work on a target must all differ.
+    # v7 roles (spec §1 config.py): each (harness, model). Which model runs which role is the Operator's choice.
     scout_lead: tuple[str, str] = field(default_factory=lambda: _role_from_env("SCOUT_LEAD", (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor")))
     scout_sub: tuple[str, str] = field(default_factory=lambda: _role_from_env("SCOUT_SUB", (DEFAULT_DROID_HARNESS, "custom:opencode-go-mimo-v2.6-flash")))
     prover: tuple[str, str] = field(default_factory=lambda: _role_from_env("PROVER", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
-    checker: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHECKER", ("agy", "gemini-4-neon-xhigh")))
-    tiebreaker: tuple[str, str] = field(default_factory=lambda: _role_from_env("TIEBREAKER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    checker: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHECKER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    tiebreaker: tuple[str, str] = field(default_factory=lambda: _role_from_env("TIEBREAKER", ("agy", "gemini-4-neon-high")))
     role_reasoning: str = "high"
     # A silent agent is replaced by the first of these no live role on its target uses.
     replacement_models: tuple[tuple[str, str], ...] = (
@@ -260,9 +243,7 @@ class HackbotConfig:
     # The scout lead idle (turn over, not ended) with no subagent transcript moving this long is told to check on them.
     lead_quiet_seconds: int = 900
 
-    # Neon's final look on each report
-    final_submit_gate_model: str = "gemini-4-neon-xhigh"
-    final_submit_gate_harness: str = "agy"
+    # A report agent 4 approves is filed this long after it, unless the Operator answers first.
     auto_submit_timeout_minutes: int = 10
 
     # OTP & notifications

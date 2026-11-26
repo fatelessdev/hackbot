@@ -1,6 +1,6 @@
 --!strict
 -- A candidate: what the scout said, each agent's verdict with its proof, the
--- report and Neon's look at it, and the decision, pinned at its foot so the
+-- report and agent 4's word on filing it, and the decision, pinned at its foot so the
 -- proof is read first and the buttons never scroll away. A panel tab beside
 -- the page where there's room, else the page itself.
 
@@ -71,11 +71,11 @@ return function(zeron: any, hb: any, P: any): any
 		if not r then
 			return nil
 		elseif not r.neon then
-			return proof("clock-circle", QUIET, "Neon is looking", "A last look at the rules, at duplicates and at the report", {})
+			return proof("clock-circle", QUIET, "No word on filing", "Agent 4 said nothing on filing it: you decide", {})
 		elseif r.neon.verdict == "SUBMIT_APPROVED" then
-			return proof("shield-check", OK, "Neon agreed", "A last look at the rules, at duplicates and at the report", {})
+			return proof("shield-check", OK, "Agent 4 cleared it", "It checked the rules, duplicates and the report", {})
 		end
-		return proof("info-circle", P.STUCK, if r.neon.verdict == "REJECT" then "Neon disagreed" else "Neon wasn't sure", "Two models split: you decide", if r.neon.note ~= "" then { words(r.neon.note) } else {})
+		return proof("info-circle", P.STUCK, "Agent 4 held it", "You decide", if r.neon.note ~= "" then { words(r.neon.note) } else {})
 	end
 
 	return ui.component(function(props: { id: string, changed: (() -> ())?, done: (() -> ())? }): Node
@@ -190,7 +190,7 @@ return function(zeron: any, hb: any, P: any): any
 						title = "The report",
 						description = P.join {
 							`Written by {r.by}`,
-							if r.self_proved then "agent 2 couldn't prove it; agent 3 did" else nil,
+							if r.self_proved then "agents 2 and 3 couldn't prove it; agent 4 did" else nil,
 						} :: any,
 						Settings.Group {
 							ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },

@@ -1,8 +1,8 @@
 # Hackbot Master Architecture — v7
 
-> **Status:** **Hackbot v7.** Replaces v6.1's hunting and verification design (slicing, quick pass, Conveyor, deep swarm, post-run review, Brakes 1 and 2) with one whole-target scout and a prover, checker and tie-breaker (ADR-0012). Neon's final look and the 10-minute auto-submit (ADR-0009) stay. Everything else carries over from v6.1 unless a section says so. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`). Earlier versions: `docs/spec-history/`.
+> **Status:** **Hackbot v7.** Replaces v6.1's hunting and verification design (slicing, quick pass, Conveyor, deep swarm, post-run review, Brakes 1 and 2) with one whole-target scout and a prover, checker and final checker (ADR-0012). **v7.2:** agents 3 and 4 record their own reading before they see earlier work, severity comes only from what the test proves, and agent 4 replaces Neon's separate final look and decides filing; the 10-minute auto-submit (ADR-0009) stays. Everything else carries over from v6.1 unless a section says so. Reviewed by Neon (`BB/spec-audit/out-neon/v7-review.md`). Earlier versions: `docs/spec-history/`.
 > **Target Runtime:** Barebones Arch Linux (about 15 GB RAM, 15 GB swap, 12 cores, btrfs `/home` on this machine), `/run/hackbot/hb.sock` (`0600`), Zeron `daemon-v2`, Zeron Desktop (`zgx`) & Mobile App.
-> **Models (Operator, 2026-11-25):** scout lead Muse Spark 1.3, scout subagents MiMo v2.6 Flash, agent 2 DeepSeek V4.1 Flash, agent 3 Neon (Gemini 4 Neon through Antigravity), agent 4 Opus 4.8 (Claude plan), Neon's final look Neon. Every role a different model; changeable in `~/.config/hackbot/env`.
+> **Models (Operator, v7.2):** scout lead Muse Spark 1.3, scout subagents MiMo v2.6 Flash, agent 2 DeepSeek V4.1 Flash, agent 3 Opus 4.8 high (Claude plan, Droid), agent 4 Neon (Gemini 4 Neon through Antigravity). The Operator alone picks the models (`HACKBOT_<ROLE>` in `~/.config/hackbot/env`); Hackbot doesn't require them to differ.
 > **Prompts:** the exact wording of every agent prompt, the coverage hook's message and the report format is in `hackbot-agent-prompts.md`.
 
 ---
@@ -22,13 +22,11 @@ flowchart TB
     SCOUT -->|"hb candidate add"| Q[("Candidate queue")]
     Q --> P["Agent 2: Prover (own work copy)"]
     P --> C["Agent 3: Checker (own work copy)"]
-    C -->|"disagreement, or nobody could prove it"| T["Agent 4: Tie-breaker"]
-    C -->|"confirmed: report"| HQ
-    T -->|"confirmed: report"| HQ
+    C -->|"everything but a same-reason drop"| T["Agent 4: Final check"]
+    T -->|"proved: its report and filing decision"| HQ
     C -.->|"hb ask (agents 3 and 4)"| SCOUT
     Q -.->|"verdicts printed back on hb candidate add"| SCOUT
-    HQ --> NEON["Neon's final look (ADR-0009)"]
-    NEON -->|"approved, 10 min without an Operator answer, auto-submit on"| PLATFORM["Bounty platform (filing agent, Stage 2)"]
+    HQ -->|"agent 4 cleared it, 10 min without an Operator answer, auto-submit on"| PLATFORM["Bounty platform (filing agent, Stage 2)"]
     HQ -->|"Operator files"| PLATFORM
 ```
 
@@ -44,19 +42,16 @@ flowchart TD
     CAND --> A2["Agent 2 takes the next candidate"]
     A2 -->|"drop + reason / proved / unproved"| A3["Agent 3 checks the verdict"]
     A3 --> ROUTE{"Routing table (§1.2)"}
-    ROUTE -->|"both drop"| CLOSED["Closed (reason visible to the scout)"]
-    ROUTE -->|"both proved"| REP["Agent 3 writes the report -> HQ"]
-    ROUTE -->|"A2 unproved, A3 proved"| REP
-    ROUTE -->|"disagree, or both unproved"| A4["Agent 4 decides (final)"]
+    ROUTE -->|"both drop, same reason"| CLOSED["Closed (reason visible to the scout)"]
+    ROUTE -->|"both proved"| DRAFT["Agent 3 writes a draft report"] --> A4["Agent 4 checks (final)"]
+    ROUTE -->|"anything else"| A4
     A4 --> FIN{"Real?"}
-    FIN -->|"real and proved"| REP4["Agent 4 writes the report -> HQ"]
+    FIN -->|"real and proved"| REP4["Agent 4's report and filing decision -> HQ"]
     FIN -->|"real, nobody could prove it"| UNP["HQ, marked UNPROVED"]
     FIN -->|"not real"| CLOSED
-    REP --> NEON["Neon's final look"]
-    REP4 --> NEON
     SDONE --> END{"Scout ended AND every candidate final?"}
     CLOSED --> END
-    NEON --> END
+    REP4 --> END
     UNP --> END
     END -->|"yes"| DONE["Run ends"]
 ```
@@ -67,15 +62,16 @@ Everything streams: agent 2 starts on the first candidate while the scout is sti
 
 | Agent 2 said | Agent 3 says | Result |
 |---|---|---|
-| proved | proved (reran it and agrees) | Agent 3 writes the report; HQ |
-| proved | drop or unproved | Agent 4 |
-| drop | drop | Closed |
-| drop | proved or unproved | Agent 4 |
-| unproved | proved (agent 3's own proof) | Agent 3 writes the report; HQ, shown as "agent 3 proved this itself" (agent 3 is told agent 2 couldn't prove it and to take extra care) |
-| unproved | unproved | Agent 4 tries |
-| unproved | drop | Agent 4 |
+| drop | drop for the same reason (same rule, same original for a duplicate, and agent 3's `--same-reason yes` after reading agent 2's reasons) | Closed |
+| drop | drop for a different reason | Agent 4 |
+| proved | proved (reran it and agrees) | Agent 3 writes a draft report; agent 4 checks the proof and the draft, may change anything in it, and decides |
+| anything else | | Agent 4 |
 
-Agent 4's call is final: real and proved goes to HQ as a report; real but still unproved goes to HQ marked `UNPROVED` with what each agent tried; not real is closed. No candidate is shown in HQ as proved unless both its tests were run by an agent other than the scout, after the last change to the tests.
+**Blind first.** Agents 3 and 4 start each candidate from the scout's candidate alone, with no earlier proof in their copy. Each records its own reading (`hb prior`: real, drop or unsure, the most severity it could honestly be, and what it found) before building anything; only then does Hackbot show it the earlier work, in order (each agent's own reading, verdict, commands and output, the model behind it, the scout's answers, agent 3's draft), and apply the latest proof to its copy.
+
+Agent 4's call is final: real and proved goes to HQ as agent 4's report with its filing decision (`--file approve`, or `hold` with a reason for the Operator); real but still unproved goes to HQ marked `UNPROVED` with what each agent tried; not real is closed. No candidate is shown in HQ as proved unless both its tests were run by an agent other than the scout, after the last change to the tests. A report agent 4 proved alone ("agent 4 proved this itself") may still be filed.
+
+**Severity comes only from what the test proves.** Every impact metric of the CVSS vector maps to something the exploit test observed and asserted; an unmeasured downstream consequence is named in the report as not demonstrated and raises nothing. Hackbot refuses a proof whose severity doesn't match its vector's CVSS 3.1 band, or whose output shows no test ran, and flags for agent 4 an `A:H` with no confidentiality or integrity impact and a vector agent 3 copied from agent 2.
 
 ---
 
@@ -100,7 +96,7 @@ $$\text{Signal} = \frac{7 \times \text{Resolved} + 0 \times \text{Informative} +
 
 - **`code` and `web3` (now):** the pipeline in §1.1. The scout only reads. Agents 2, 3 and 4 build and run the real code (`cargo test`, `go test`, `pytest`, `forge test`, ...) in their work copies, with internet for dependencies and a per-program cache (§6.4, `hackbot-implementation-spec.md` §3.7, §3.11).
 - **`web` (Stage 2, not built): the same pipeline.** A web scout lead splits the live site among subagents (by area, API, role) and they explore it through `hb browse` and `hb fetch` as the program's test accounts, reporting each security problem with `hb candidate add` without trying to exploit it. Agent 2 proves it with the two accounts (`hb sweep`, `hb replay --set`, an exploit request and a negative-control request); agents 3 and 4 check and replay it. What changes for `web`: the scout's tools, a coverage list of endpoints and pages (from recon and `observations`) instead of files, no work copies or builds, and the gateway's rate limits shared by every role. `bb-hunt-web` is rewritten for this at Stage 2.
-- **One core:** every surface shares `programs`/`targets`/`runs`, the store, the gateway's policy boundary, agents 2, 3 and 4, Neon's final look and HQ.
+- **One core:** every surface shares `programs`/`targets`/`runs`, the store, the gateway's policy boundary, agents 2, 3 and 4 and HQ.
 
 ---
 
@@ -117,7 +113,7 @@ Unchanged from v6.1 except where marked **v7**.
 4. **Hardened bubblewrap (`Execute`):** `bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp`, host tools read-only at `/opt/hb-tools`, the program cache at `/opt/hb-cache` (read-only for the scout, writable for agents 2, 3 and 4), `--bind /run/hackbot/hb.sock`, the strict environment allowlist (`hackbot-implementation-spec.md` §4). **v7 network:** the scout's commands run without network (it doesn't build; web search runs in Droid, outside the sandbox). Agents 2, 3 and 4 get normal internet (`--share-net`) for dependencies and tools, and the program's live hosts resolve nowhere (ADR-0011). **v7:** each `Execute` of agents 2, 3 and 4 runs in its own transient systemd scope (§6.4).
 5. **Workstream launch and proxy hygiene:** `workstream_launch.rs:94-113` honors explicit `autonomyLevel`, `DROID_SESSION_OPTION`, `modelId`, `reasoningEffort`, `scriptMode` and `allowSubagentsInScripts`; headless runs never stall on interactive domain prompts.
 6. **v7: Droid's own Hackbot instructions.** The `hackbot-hq` workstream profile (`droid/src/services/mission-v2/profile.ts`) still tells every session to prove with a reproduction and a negative control, that it has no network, to keep `./bundle/`, to split the target into slices and to submit with `hb claim submit`. It is rewritten for v7 so Droid's system prompt agrees with the prompts and skills (`hackbot-implementation-spec.md` §4).
-7. **v7: Antigravity runs unsandboxed; its builds don't (agent 3 = Neon).** Antigravity runs its own commands and file edits in its own process (it never hands them to Daemon), so Daemon's sandbox can't reach them. Neon runs as a normal Antigravity session on the host (Operator, 2026-11-26): its file edits and plain commands are not confined, and the Operator trusts Neon not to run the target's code outside `hb build` or to write outside its work folder and the shared folder. Every build and test it runs goes through `hb build`, which, called outside a sandbox, starts the command in the same bubblewrap and transient scope agent 2's commands get (agent 3's roots, network, hosts file, program cache, its own `CARGO_TARGET_DIR`), so the target's code runs confined and on the same toolchains as agent 2's proof (`hackbot-implementation-spec.md` §3.7). Its capability token comes from a file in its work folder's parent, since Daemon can't put one in Antigravity's environment. Neon also gives the final look on the reports it writes as agent 3.
+7. **v7: Antigravity runs unsandboxed; its builds don't (agent 4 = Neon).** Antigravity runs its own commands and file edits in its own process (it never hands them to Daemon), so Daemon's sandbox can't reach them. Neon runs as a normal Antigravity session on the host (Operator, 2026-11-26): its file edits and plain commands are not confined, and the Operator trusts Neon not to run the target's code outside `hb build` or to write outside its work folder and the shared folder. Every build and test it runs goes through `hb build`, which, called outside a sandbox, starts the command in the same bubblewrap and transient scope agent 2's commands get (its role's roots, network, hosts file, program cache, its own `CARGO_TARGET_DIR`), so the target's code runs confined and on the same toolchains as agent 2's proof (`hackbot-implementation-spec.md` §3.7). Its capability token comes from a file in its work folder's parent, since Daemon can't put one in Antigravity's environment. Its prompt says so: anything it runs outside `hb build` runs unconfined on the Operator's machine.
 
 ---
 
@@ -154,7 +150,7 @@ Droid runs a session's `Stop` hook at the end of every turn, so the hook first c
 
 ### 6.3 Work copies
 
-- Agents 2, 3 and 4 each have one fixed work folder per target (`~/hackbot/work/<target_id>-<role>/target`). Before each candidate, Hackbot replaces it with a fresh copy of the target (`cp -a --reflink=auto`: instant and space-free on btrfs, a normal copy elsewhere); for agent 3 and agent 4 it then applies the proving agent's change set. The path never changes, so build caches keyed on absolute paths keep working, and the agent's session never needs new settings.
+- Agents 2, 3 and 4 each have one fixed work folder per target (`~/hackbot/work/<target_id>-<role>/target`). Before each candidate, Hackbot replaces it with a fresh copy of the target (`cp -a --reflink=auto`: instant and space-free on btrfs, a normal copy elsewhere); for agent 3 and agent 4 the gateway applies the earlier proving agent's change set once the agent has recorded its own reading (`hb prior`, §1.2). The path never changes, so build caches keyed on absolute paths keep working, and the agent's session never needs new settings.
 - Each role keeps a warm Rust build folder (`CARGO_TARGET_DIR=/opt/hb-cache/targets/<role>`) outside the work copy, so only the first Rust candidate pays the cold build (about 15 minutes on Arc) and roles never share a build folder.
 - When an agent records `proved`, Hackbot saves the change set of its work copy against the original, one patch per repository, new files included and ignored build output left out, and checks it applies to a clean copy. The original target is never touched.
 - Change sets and test output stay with the candidate; work folders are deleted when the target is done.
@@ -174,10 +170,10 @@ Droid runs a session's `Stop` hook at the end of every turn, so the hook first c
 
 ### 6.6 Supervision, identity and data
 
-- **Watchdog:** watches `runs.last_progress_at` only while an agent has a turn or a candidate in hand (agents waiting for the queue are idle, not stuck); nudges a quiet agent once, then replaces it with a model no other role on that candidate uses. Build CPU and waiting for build admission count as progress.
+- **Watchdog:** watches `runs.last_progress_at` only while an agent has a turn or a candidate in hand (agents waiting for the queue are idle, not stuck); nudges a quiet agent once, then replaces it with the first replacement model no role on that target uses. Build CPU and waiting for build admission count as progress.
 - **Who filed a candidate:** Droid gives scout subagents their lead's capability token, so Daemon also passes each session's id and title into the sandbox, and `hb` sends them with every call; that is how candidates, verdict feedback and `hb ask` reach the right subagent.
 - **Restarts:** if the orchestrator restarts, it gives each live long-lived session a fresh token before sending it the next candidate.
-- **Store:** `programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` (+ `facts_fts`), `candidates`, `verdicts`, `reports`, `asks` (`hackbot-implementation-spec.md` §2). Sidecars: `var/logs/events.jsonl`, `var/twins/<program>/*.txt`, `var/patterns/*.yaml`, `var/build-profiles.json`, `var/candidates/<cand_id>/`.
+- **Store:** `programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` (+ `facts_fts`), `candidates`, `verdicts`, `priors` (agents 3 and 4's own readings), `drafts` (agent 3's draft reports), `reports`, `asks` (`hackbot-implementation-spec.md` §2). Sidecars: `var/logs/events.jsonl`, `var/twins/<program>/*.txt`, `var/patterns/*.yaml`, `var/build-profiles.json`, `var/candidates/<cand_id>/`.
 - **Target brief:** `facts` compiled into a `<= 50`-line brief in every Pointer Envelope.
 
 ---
@@ -190,11 +186,11 @@ Takes candidates one at a time in arrival order. Checks duplicates, the program'
 
 ### 7.2 Agent 3 — Checker
 
-Checks **every** verdict of agent 2, including scope drops. It reads the program's scope and policy, checks duplicates, searches public advisories, issues and upstream fixes, re-reads the code itself, and for a proof reads the change set, confirms only test code changed, and reruns both tests in its own copy. For a wrong drop it tries to prove the bug. For a candidate agent 2 couldn't prove, it is told so and asked to take extra care; it may prove it itself and approve its own proof. It then follows the routing table (§1.2).
+Checks **every** verdict of agent 2, including scope drops, after first recording its own reading (§1.2). It reads the program's scope and policy, checks duplicates, searches public advisories, issues and upstream fixes, re-reads the code itself, and for a proof reads the change set, confirms only test code changed, and reruns both tests in its own copy. For a wrong drop it tries to prove the bug. For a candidate agent 2 couldn't prove, it is told so and asked to take extra care, and may prove it itself. It works out severity, CVSS and CWE itself from what the test proves. When both proved it, it writes the draft report. It then follows the routing table (§1.2).
 
-### 7.3 Agent 4 — Tie-breaker
+### 7.3 Agent 4 — Final check
 
-Started when agents 2 and 3 disagree, or both believe a candidate is real but neither could prove it. Reads both arguments and all evidence, repeats the scope, duplicate and known-issue checks, reruns any proof in its own copy, tries a different approach when nobody proved it, and makes the final call.
+Gets every candidate agents 2 and 3 didn't settle between them (§1.2). Records its own reading first, then reads every earlier agent's reading, arguments and evidence, repeats the scope, duplicate and known-issue checks, reruns any proof in its own copy, tries a different approach when nobody proved it, and makes the final call. When it proves a candidate, the report is its own (agent 3's draft, edited, or its own), with its own severity, CVSS and CWE, and it decides whether it may be filed. It runs on the host (Antigravity) and runs the target's code only through `hb build` (§4 item 7).
 
 ### 7.4 Skills
 
@@ -203,18 +199,18 @@ Started when agents 2 and 3 disagree, or both believe a candidate is real but ne
 | `bb-scout` | Scout lead and subagents | `bb-hunt-code` (hunting habits), `bb-deep-swarm` (lead and subagent coordination, chaining) |
 | `bb-domain-web3` (more domains later, e.g. mobile) | Scout, agents 2, 3 and 4, loaded only when the target or candidate needs it | `bb-hunt-web3` (bug classes, deployment wiring, Foundry proof notes) |
 | `bb-prove` | Agent 2 | `bb-hunt-code` (bar, drop list, proof and negative-control rules) |
-| `bb-check` | Agents 3 and 4 (with an agent 4 section); self-contained, repeating agent 2's bar, drop list and test-only rule because agents 3 and 4 don't load `bb-prove` | `bb-falsify` (attack the proof), `bb-final-submit-gate` (scope, policy, duplicates, writing the report) |
+| `bb-check` | Agents 3 and 4 (with an agent 4 section, including the filing decision); self-contained, repeating agent 2's bar, drop list and test-only rule because agents 3 and 4 don't load `bb-prove` | `bb-falsify` (attack the proof), `bb-final-submit-gate` (scope, policy, duplicates, writing the report) |
 | `bb-hunt-web` | Web scout and agents on `web` targets (Stage 2, rewritten then) | kept for now |
 
-Deleted: `bb-fast-pass` and `bb-post-run-review` (no job left); `bb-hunt-code`, `bb-hunt-web3`, `bb-deep-swarm` and `bb-falsify` once their content has moved as above. `bb-final-submit-gate` stays for Neon's final look (§7.5), trimmed to it.
+Deleted: `bb-fast-pass` and `bb-post-run-review` (no job left); `bb-hunt-code`, `bb-hunt-web3`, `bb-deep-swarm` and `bb-falsify` once their content has moved as above. v7.2: `bb-final-submit-gate` too, with the final look (§7.5).
 
-### 7.5 Reports, Neon's final look and filing (ADR-0009)
+### 7.5 Reports and filing (ADR-0009)
 
-- The agent whose verdict confirms a bug (3 or 4) writes the report (format in `hackbot-agent-prompts.md` §7), outside its work copy, and may ask the scout lead for context with `hb ask`; the lead may ask the subagent that filed it. If the scout has ended, `hb ask` says so at once.
-- Reports land in HQ and Discord with their proof (change set, commands, both outputs). `UNPROVED` candidates land in HQ marked as such, with what every agent tried; they never go to Neon or get filed automatically.
-- **Neon's final look:** every report gets it at once, from the report, the proof and the program's scope and policy alone (no tools), checking policy, scope, duplicates and the write-up (`SUBMIT_APPROVED`, `HOLD`, `REJECT`). A hold or reject leaves the report with the Operator, shown as "two models split"; nothing is closed on Neon's word.
-- **Auto-submit:** a switch in HQ (on for this machine since 2026-11-25). With it on, a report Neon approved is filed once 10 minutes pass with no answer from the Operator, only on HackerOne, Bugcrowd or Intigriti; Pause, Hold or the switch stops it. An agent files it through the `bounty-chrome` profile (not built yet: Stage 2; until then the report stays with the Operator and HQ says nothing was sent). A CAPTCHA, anti-bot check, 2FA or expired login stops it at once (`captcha_paused`) and is never worked around.
-- **Hackbot HQ UI** (as built, ADR-0010): targets, the scout's progress and coverage gaps, the candidate queue with every verdict and reason, reports (with "agent 3 proved this itself" where it applies) and Neon's verdict, `UNPROVED` items. Native `SidebarSectionChange` + the `hackbot-hq` plugin + Discord.
+- When agents 2 and 3 both proved a candidate, agent 3 writes a draft report (format in `hackbot-agent-prompts.md` §7). Agent 4 writes the report that is filed: agent 3's draft, edited, or its own. Reports are written outside the work copy; either agent may ask the scout lead for context with `hb ask`, and the lead may ask the subagent that filed it. If the scout has ended, `hb ask` says so at once.
+- Reports land in HQ and Discord with their proof (change set, commands, both outputs). `UNPROVED` candidates land in HQ marked as such, with what every agent tried; they are never filed automatically.
+- **Agent 4's filing decision (v7.2, replaces Neon's separate final look):** with its `proved` verdict, agent 4 says `--file approve` or `--file hold --hold-reason "..."`. The host still holds a report below the target's bar. A held report stays with the Operator; nothing is closed on it.
+- **Auto-submit:** a switch in HQ (on for this machine since 2026-11-25). With it on, a report agent 4 cleared is filed once 10 minutes pass with no answer from the Operator, only on HackerOne, Bugcrowd or Intigriti; Pause, Hold or the switch stops it. An agent files it through the `bounty-chrome` profile (not built yet: Stage 2; until then the report stays with the Operator and HQ says nothing was sent). A CAPTCHA, anti-bot check, 2FA or expired login stops it at once (`captcha_paused`) and is never worked around.
+- **Hackbot HQ UI** (as built, ADR-0010): targets, the scout's progress and coverage gaps, the candidate queue with every verdict and reason, reports (with "agent 4 proved this itself" where it applies) and agent 4's filing decision, `UNPROVED` items. Native `SidebarSectionChange` + the `hackbot-hq` plugin + Discord.
 
 ---
 
@@ -223,9 +219,9 @@ Deleted: `bb-fast-pass` and `bb-post-run-review` (no job left); `bb-hunt-code`, 
 | Area | Locked in v7 | Chosen later | Decided from real runs |
 |---|---|---|---|
 | Hunting | One scout (lead + subagents), streaming candidates, coverage hook refusing once, no slices or modes | — | Anything the transcripts show going wrong |
-| Verification | Agents 2, 3, 4 as separate long-lived agents; routing table §1.2; both unproved goes to agent 4, then HQ as `UNPROVED`; tests only, never product code; target read-only | — | — |
+| Verification | Agents 2, 3, 4 as separate long-lived agents; agents 3 and 4 blind first; routing table §1.2 (only a same-reason drop skips agent 4); severity only from what the test proves; tests only, never product code; target read-only | — | — |
 | Builds | Fixed work folder per role, refreshed per candidate; warm per-role Rust build folder; per-repository change sets with new files; memory-aware build runner | — | The memory reserve, caps and swap caps |
 | Surfaces | `code` and `web3` now; `web` on the same pipeline at Stage 2 | `web` details at Stage 2 | — |
-| Filing | Reports land in HQ; Neon's final look at once; auto-submit after 10 minutes when on (ADR-0009) | — | — |
-| Models | Every role a different model; the Operator's assignment in the header | — | Measured on the Arc runs |
+| Filing | Agent 4's report and filing decision; auto-submit after 10 minutes when on (ADR-0009) | — | — |
+| Models | The Operator's assignment in the header; no distinct-model rule | — | Measured on the Arc runs |
 | Runtime, sandbox, gateway, browser | As v6.1 and ADR-0011, with §4's v7 changes | — | — |

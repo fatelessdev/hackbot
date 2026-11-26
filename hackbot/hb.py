@@ -27,7 +27,7 @@ from hackbot.util import safe_json_dumps
 # `hb ask` waits up to 10 minutes for the scout; `hb build` may wait 30 for memory (spec §3.7, §3.8).
 OP_TIMEOUT_S = {"ask": 660.0, "build_acquire": 1800.0 + 300.0, "build_release": 120.0}
 # What agents 2, 3 and 4 run through the gateway (`hb build` finds `.hb-token` itself, to wrap itself first).
-AGENT_COMMANDS = frozenset({"candidate", "verdict", "ask", "scope", "fact", "static"})
+AGENT_COMMANDS = frozenset({"candidate", "verdict", "prior", "ask", "scope", "fact", "static"})
 BUILD_OUTPUT_CAP = 256 * 1024
 
 
@@ -434,7 +434,7 @@ def _build(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig) -> int:
     if warning:
         sys.stderr.write(f"hb build: {warning}\n")
     if not cl.cap_token:
-        # Agent 3 runs on the host: put this command in the role's sandbox and run hb build again inside it.
+        # An agent on the host: put this command in the role's sandbox and run hb build again inside it.
         token_file = airgap.find_token_file(Path(cwd))
         if token_file is None or os.environ.get("HB_BUILD_WRAPPED"):
             raise HbError("hb build runs in a Hackbot work folder (no HB_CAP_TOKEN, and no .hb-token above this folder)")
@@ -569,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     sb_hq.add_argument("id", type=int)
     sb_hq.add_argument("--url", required=True)
     hq_sub.add_parser("limit").add_argument("n", type=int)
-    hq_sub.add_parser("autosubmit", help="File what Neon approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
+    hq_sub.add_parser("autosubmit", help="File what agent 4 approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
@@ -680,6 +680,17 @@ def build_parser() -> argparse.ArgumentParser:
     vd.add_argument("--cwe", default=None)
     vd.add_argument("--report", default=None, help="<shared folder>/report-<N>.md")
     vd.add_argument("--proof-author", default=None, choices=("prover", "checker", "tiebreaker"))
+    vd.add_argument("--same-reason", default=None, choices=("yes", "no"), help="agent 3 dropping what agent 2 dropped: is your reason agent 2's?")
+    vd.add_argument("--file", default=None, choices=("approve", "hold"), help="agent 4 proving it: may the report be filed?")
+    vd.add_argument("--hold-reason", default=None, help="with --file hold: what the Operator should look at")
+    vd.add_argument("--rubric", default=None, help="the program's own severity rule, when it doesn't rate by CVSS")
+
+    # agents 3 and 4: their own reading first, then the earlier agents' work
+    pr = sub.add_parser("prior", help="Record your own reading of the candidate you hold, then see the earlier agents' work")
+    pr.add_argument("cand_id", type=int)
+    pr.add_argument("--stance", required=True, choices=("real", "drop", "unsure"))
+    pr.add_argument("--severity", required=True, choices=("none", "low", "medium", "high", "critical"))
+    pr.add_argument("--view", required=True, help="what you found in the code: reachability, the shipped version, the impact")
 
     ak = sub.add_parser("ask", help="Ask the scout about a candidate (waits up to 10 minutes)")
     ak.add_argument("cand_id", type=int)
@@ -833,7 +844,13 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             cwe=args.cwe,
             report=_abs(args.report),
             proof_author=args.proof_author,
+            same_reason=args.same_reason,
+            file=args.file,
+            hold_reason=args.hold_reason,
+            rubric=args.rubric,
         )
+    if cmd == "prior":
+        return cl.call("prior", cand_id=args.cand_id, stance=args.stance, severity=args.severity, view=args.view)
     if cmd == "ask":
         return cl.call("ask", cand_id=args.cand_id, question=args.question)
     if cmd == "answer":
@@ -875,7 +892,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cl = HbClient(socket_path=args.socket)
     if not cl.cap_token and args.cmd in AGENT_COMMANDS:
-        # Agent 3 runs on the host with no HB_CAP_TOKEN: its token is in `.hb-token` above its work folder.
+        # An agent on the host (agent 4 by default) has no HB_CAP_TOKEN: its token is in `.hb-token` above its work folder.
         from hackbot import airgap
 
         found = airgap.find_token_file(Path.cwd())

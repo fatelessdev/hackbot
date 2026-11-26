@@ -1,5 +1,5 @@
 """Hackbot HQ's readings and the person's actions on v7 rows (spec §5): the scout's state and unread files, the queue
-with every verdict, reports with Neon's verdict and the timer, paused targets with why, and the report buttons."""
+with every verdict, reports with agent 4's filing decision and the timer, paused targets with why, and the report buttons."""
 
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from hackbot import gate, hb, hq
+from hackbot import hb, hq
 from hackbot.config import HackbotConfig
 from hackbot.gateway import GatewayHandler
 from hackbot.pipeline import record_verdict
 from hackbot.store import HuntStore
-from tests.test_gate import TID, _decision, _report
+from tests.seed import prior
+from tests.test_gate import TID, _report
 
 
 def _more_candidates(store: HuntStore) -> dict[str, int]:
@@ -24,16 +25,16 @@ def _more_candidates(store: HuntStore) -> dict[str, int]:
     store.set_current_cand("run_prover", dropped)
     record_verdict(store, store.get_run("run_prover"), dropped, "drop", "the modifier stops it", drop_rule="guard-holds")
     store.set_current_cand("run_checker", dropped)
-    record_verdict(store, store.get_run("run_checker"), dropped, "drop", "same", drop_rule="guard-holds")
+    prior(store, "run_checker", dropped, stance="drop", severity="none")
+    record_verdict(store, store.get_run("run_checker"), dropped, "drop", "same", drop_rule="guard-holds", same_reason=True)
     store.set_candidate_status(unproved, "unproved")
     return {"waiting": waiting, "dropped": dropped, "unproved": unproved}
 
 
 def test_hq_shows_the_queue_reports_and_what_waits_for_you(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    rid = _report(store)
+    rid = _report(store, filing=("hold", "Needs a capture"))
     ids = _more_candidates(store)
     store.set_scout_ended(TID, {"unread": ["src/b.rs (all 40 lines)"], "reasons": "b.rs is generated"})
-    gate.record_final_look(store, rid, _decision(rid, verdict="HOLD", hold_reason="Needs a capture"))
     hq.write_heartbeat(tmp_cfg, paused={})
 
     s = hq.snapshot(store, tmp_cfg)
@@ -52,8 +53,8 @@ def test_hq_shows_the_queue_reports_and_what_waits_for_you(store: HuntStore, tmp
 
     f = hq.finding_detail(store, int(store.get_report(rid)["cand_id"]), tmp_cfg)
     proof = f["verdicts"][-1]
-    assert proof["exploit"]["cmd"] == "cargo test exploit" and proof["proof_by"] == "Agent 3" and proof["kind"] == "Missing permission check"
-    assert f["verdicts"][0]["proof_by"] == "Agent 2"
+    assert proof["exploit"]["cmd"] == "cargo test exploit" and proof["proof_by"] == "Agent 4" and proof["kind"] == "Missing permission check"
+    assert [v["proof_by"] for v in f["verdicts"]] == ["Agent 2", "Agent 3", "Agent 4"]
     assert f["report"]["split"] and f["report"]["neon"] == {"verdict": "HOLD", "note": "Needs a capture"} and not f["report"]["self_proved"]
 
 
@@ -95,7 +96,6 @@ def test_your_words_reach_the_agents_and_can_be_taken_back(store: HuntStore, tmp
 def test_approving_copies_the_report_and_submits_nothing(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     rid = _report(store)
     cand = int(store.get_report(rid)["cand_id"])
-    gate.record_final_look(store, rid, _decision(rid))
     out = hq.decide(store, tmp_cfg, cand, "approve")
     rep = store.get_report(rid)
     assert out["report"].startswith("# Owner check missing in transfer\n") and rep["operator_status"] == "approved" and rep["submission_url"] is None
