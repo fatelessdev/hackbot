@@ -6,6 +6,7 @@ the scout once, agent 2's change set applied for agent 3, Neon's final look, a f
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import stat
 import subprocess
@@ -15,10 +16,10 @@ from typing import Any
 
 import pytest
 
-from hackbot import hq, workcopy
+from hackbot import coverage, hq, workcopy
 from hackbot.cache import work_path
 from hackbot.config import HackbotConfig
-from hackbot.orchestrator import Orchestrator
+from hackbot.orchestrator import NUDGE_UNATTENDED, Orchestrator
 from hackbot.pipeline import record_verdict
 from hackbot.store import HuntStore
 from hackbot.util import hash_cap_token
@@ -34,8 +35,13 @@ class FakeDaemon:
         self.chats: dict[str, dict[str, Any]] = {}
         self.sessions: dict[str, dict[str, Any]] = {}
         self.frames: dict[str, dict[str, Any]] = {}
+        # Daemon's per-chat queue freeze (`queue_paused`): set by an interrupt (and a restart that recovered rows);
+        # a queued message never clears it, a steer or "send this row now" does.
+        self.frozen: dict[str, list[tuple[str, str]]] = {}
+        self.fail_sends = 0
         self._n = count(1)
         self._t = count(1)
+        self._row = count(1)
 
     def _new(self, **info: Any) -> str:
         cid = f"chat{next(self._n)}"
@@ -51,12 +57,33 @@ class FakeDaemon:
         cid = self._new(kind="chat", cwd=cwd, harness=harness, model=model, prompt=prompt, droid_session=droid_session, title=title, **kw)
         return {"chatId": cid}
 
-    async def queue_message(self, chat_id: str, text: str) -> None:
+    def _deliver(self, chat_id: str, text: str) -> None:
         self.chats[chat_id]["messages"].append(text)
         self.sessions[chat_id] = {**self.sessions[chat_id], "status": "running"}
 
+    def _thaw(self, chat_id: str) -> None:
+        for _row, text in self.frozen.pop(chat_id, []):
+            self._deliver(chat_id, text)
+
+    async def queue_message(self, chat_id: str, text: str) -> dict[str, Any]:
+        if self.fail_sends:
+            self.fail_sends -= 1
+            raise ConnectionError("Daemon dropped the connection")
+        row = f"row{next(self._row)}"
+        if chat_id in self.frozen:
+            self.frozen[chat_id].append((row, text))
+        else:
+            self._deliver(chat_id, text)
+        return {"id": row}
+
     async def command(self, chat_id: str, command: dict[str, Any]) -> None:
         self.chats[chat_id]["commands"].append(command)
+        if command["kind"] == "interrupt":
+            self.frozen.setdefault(chat_id, [])
+            self.finish(chat_id, status="interrupted")
+        elif command["kind"] == "steer":
+            self._thaw(chat_id)
+            self.sessions[chat_id] = {**self.sessions[chat_id], "status": "running"}
 
     async def list_sessions(self) -> list[dict[str, Any]]:
         return [{"chatId": c, **s} for c, s in self.sessions.items()]
@@ -65,12 +92,18 @@ class FakeDaemon:
         return self.frames.get(params["chatId"], {"reset": []})
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "SteerQueuedMessageNow":
+            rows = self.frozen.get(params["chatId"], [])
+            if not any(r == params["id"] for r, _ in rows):
+                return {"sent": False}
+            self._thaw(params["chatId"])
+            return {"sent": True}
         return {}  # the sidebar section
 
-    def finish(self, chat_id: str, *, text: str = "", error: str = "") -> None:
+    def finish(self, chat_id: str, *, text: str = "", error: str = "", status: str = "completed") -> None:
         """The chat's turn ends (a later finishedAt each time), with what it said."""
         at = f"2020-01-01T00:{next(self._t) // 60:02d}:{next(self._t) % 60:02d}Z"
-        self.sessions[chat_id] = {"status": "idle", "lastTurnOutcome": {"finishedAt": at, "status": "completed"}}
+        self.sessions[chat_id] = {"status": "idle", "lastTurnOutcome": {"finishedAt": at, "status": status}}
         parts = [{"kind": "text", "text": text}] + ([{"kind": "error", "message": error}] if error else [])
         self.frames[chat_id] = {"reset": [{"role": "assistant", "parts": parts}]}
 
@@ -116,12 +149,20 @@ def add_candidate(store: HuntStore) -> int:
 
 def test_roles_start_as_specified(world, tmp_cfg: HackbotConfig) -> None:
     orch, daemon, store, src, shared, _ = world
+    hook_state = coverage.state_path(tmp_cfg.var_dir, TID)
+    hook_state.parent.mkdir(parents=True, exist_ok=True)
+    hook_state.write_text(json.dumps({"scout_ended": True, "counted_stops": 2}))  # left by an earlier run
     tick(orch)
     assert store.get_target(TID)["status"] == "scouting" and shared.is_dir()
     assert store.commit_shas(TID) == {"": _git(src, "rev-parse", "HEAD")}  # what this run hunts
+    assert not hook_state.exists()  # this scout's stops are counted afresh
+    for role in ("prover", "checker", "tiebreaker"):  # Daemon binds them before any candidate fills them
+        assert work_path(tmp_cfg, TID, role).is_dir(), role
 
     lead = live(store, "scout_lead")
     ws = daemon.chat_of(store, lead)
+    tools = ws["launch_options"]["restrictToolIds"]
+    assert "spawn-agent" in tools and "task-cli" not in tools  # subagents are workstream agents
     ds = ws["launch_options"]["droidSession"]
     assert ds["hbStopHook"]["command"].endswith(f"coverage-hook --target {TID}")
     assert ds["hbSandbox"]["readOnlyRoots"] == [str(src)] and ds["hbSandbox"]["writableRoots"] == [str(shared)]
@@ -230,9 +271,17 @@ def test_proof_to_checker_report_to_neon_then_the_run_ends(world, tmp_cfg: Hackb
     assert rep["report_id"] in daemon.chats[neon[0]]["prompt"] and "exploit.rs" in daemon.chats[neon[0]]["prompt"]
     tick(orch)
     assert len([c for c in daemon.chats.values() if (c.get("title") or "").startswith("[Hackbot] Neon")]) == 1
+    for _ in range(2):  # a provider error pauses Neon's looks; "Try again" tries again, however often
+        daemon.finish(neon[-1], error="503: model overloaded")
+        tick(orch)
+        assert orch.finals_paused.startswith("503") and store.get_report(rep["report_id"])["neon_verdict"] is None
+        orch.finals_paused = ""
+        tick(orch)
+        neon = [c for c, info in daemon.chats.items() if (info.get("title") or "").startswith("[Hackbot] Neon's final look")]
+    assert len(neon) == 3
     answer = {"report_id": rep["report_id"], "program_handle": "acme", "verdict": "SUBMIT_APPROVED", "policy_exclusion_check": "pass",
               "dedup_check": "clear", "polished_title": "Owner check missing in transfer", "polished_markdown": "## Summary\n..."}
-    daemon.finish(neon[0], text="Here it is:\n" + json.dumps(answer))
+    daemon.finish(neon[-1], text="Here it is:\n" + json.dumps(answer))
     tick(orch)
     assert store.get_report(rep["report_id"])["neon_verdict"] == "SUBMIT_APPROVED"
 
@@ -261,3 +310,57 @@ def test_a_failed_turn_pauses_the_target_until_try_again(world, tmp_cfg: Hackbot
     tick(orch)
     assert store.get_target(TID)["status"] == "scouting"
     assert f"Continue with candidate {cid}" in daemon.chat_of(store, prover)["messages"][-1]
+
+
+def test_an_agent_that_asks_is_stopped_told_to_go_on_and_keeps_getting_messages(world, tmp_cfg: HackbotConfig) -> None:
+    orch, daemon, store, src, shared, told = world
+    tick(orch)
+    cid = add_candidate(store)
+    chat = live(store, "prover")["chat_id"]
+    daemon.finish(chat)
+    tick(orch)
+    msgs = daemon.chats[chat]["messages"]
+    assert len(msgs) == 1
+
+    daemon.sessions[chat] = {**daemon.sessions[chat], "status": "awaitingInput", "pendingInput": {"kind": "permission"}}
+    tick(orch)
+    cmds = daemon.chats[chat]["commands"]
+    assert [c["kind"] for c in cmds] == ["interrupt", "steer"] and cmds[1]["prompt"] == NUDGE_UNATTENDED
+    daemon.finish(chat, status="interrupted")  # Daemon's list shows the stopped turn: Hackbot stopped it, no failure
+    tick(orch)
+    assert store.get_target(TID)["status"] == "scouting" and len(msgs) == 1
+
+    daemon.finish(chat)  # the next turn ends without a verdict: the nudge still gets through
+    tick(orch)
+    assert len(msgs) == 2 and f"You still hold candidate {cid}" in msgs[1]
+
+
+def test_messages_survive_a_dropped_send_a_frozen_queue_and_a_restart(world, tmp_cfg: HackbotConfig) -> None:
+    orch, daemon, store, src, shared, told = world
+    tick(orch)
+    cid = add_candidate(store)
+    chat = live(store, "prover")["chat_id"]
+    msgs = daemon.chats[chat]["messages"]
+    daemon.fail_sends = 1
+    daemon.finish(chat)
+    tick(orch)
+    assert msgs == [] and store.get_candidate(cid)["status"] == "proving"
+    tick(orch)
+    assert len(msgs) == 1 and f"Candidate {cid}" in msgs[0]  # sent again, not lost
+
+    # Daemon froze the chat's queue (a restart that recovered rows): once the agent sits idle on it, it goes out.
+    orch.cfg = dataclasses.replace(orch.cfg, stall_timeout_seconds=0)
+    daemon.frozen[chat] = []
+    daemon.finish(chat)
+    tick(orch)
+    assert len(msgs) == 1
+    tick(orch)
+    assert len(msgs) == 2 and f"You still hold candidate {cid}" in msgs[1]
+
+    # Hackbot stopped between storing agent 4's run and starting its session.
+    orphan = orch.new_run(TID, "tiebreaker")
+    again = Orchestrator(store, daemon, config=tmp_cfg, target_ids=[TID], notifier=lambda t, d: told.append((t, d)))
+    tick(again)
+    assert store.get_run(orphan["run_id"])["status"] == "errored" and store.get_target(TID)["status"] == "paused"
+    again.resume()
+    assert store.get_target(TID)["status"] == "scouting" and live(store, "tiebreaker") is None

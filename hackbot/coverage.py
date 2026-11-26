@@ -516,6 +516,11 @@ def unread_for_lead(target_root: str | Path, commit_shas: Mapping[str, str] | No
 # --------------------------------------------------------------------------- the decision
 
 
+def state_path(var_dir: Path, target_id: str) -> Path:
+    """Where the stop hook keeps `decide`'s state between stops of one scout."""
+    return var_dir / "coverage" / f"{target_id}.json"
+
+
 def decide(state: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """The stop hook's answer and the state to persist.
 

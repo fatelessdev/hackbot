@@ -48,6 +48,7 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC_ROOT = Path("/proc")
 
 DEFAULT_RESERVE_BYTES = 3 * GIB
+GATEWAY_ENV = frozenset({"HB_CAP_TOKEN", "HB_SOCKET", "HB_SESSION_ID", "HB_SESSION_TITLE"})
 DEFAULT_SWAP_SHARED_BYTES = 1 * GIB
 DEFAULT_SWAP_ALONE_BYTES = 4 * GIB
 DEFAULT_ACQUIRE_TIMEOUT_S = 1800.0
@@ -1152,9 +1153,13 @@ def run_guest_command(
     else:
         stdout_sink = stderr_sink = None
     out_buf, err_buf = _CappedBuffer(output_cap_bytes), _CappedBuffer(output_cap_bytes)
+    # The target's own build and test code (build.rs, Makefiles, test suites) is untrusted: it must not be able to
+    # speak to the gateway as the agent.
+    child_env = {k: v for k, v in os.environ.items() if k not in GATEWAY_ENV}
     proc = subprocess.Popen(
         list(argv),
         cwd=os.fspath(cwd),
+        env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

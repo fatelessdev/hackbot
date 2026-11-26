@@ -31,6 +31,9 @@ log = logging.getLogger("hackbot.orchestrator")
 SOURCE_SURFACES = ("code", "web3")
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 MAX_FINAL_LOOKS = 2
+MAX_SEND_TRIES = 3
+MAX_UNATTENDED_TOLD = 3
+UNATTENDED_RETRY_SECONDS = 120
 NUDGE_SILENT = (
     "You have gone quiet. If a command hangs, stop it, then take the next step on your candidate; "
     "finish it with `hb verdict`."
@@ -166,10 +169,18 @@ class Orchestrator:
         # run -> the session's last turn end when Hackbot last sent it something: only a later end answers it.
         self.sent_after: dict[str, str | None] = {}
         self.turn_seen: dict[str, str] = {}  # run -> the turn end already handled
-        self.nudged_silent: dict[str, float] = {}  # run -> when the silent nudge went out
+        # run -> when the silent nudge went out, and the candidate it was about
+        self.nudged_silent: dict[str, tuple[float, Any]] = {}
         self.asks_sent: set[str] = set()
         self.lead_woken: dict[str, float] = {}
-        self.told_unattended: set[str] = set()
+        # run -> how often it asked for input and was told to go on, and when last
+        self.told_unattended: dict[str, tuple[int, float]] = {}
+        self.own_interrupt: set[str] = set()  # runs whose next `interrupted` turn end is Hackbot's own doing
+        # run -> (chat, Daemon's queue row id, when) of the last message queued for it
+        self.queued: dict[str, tuple[str, str, float]] = {}
+        self.unstuck: set[tuple[str, str]] = set()  # queued rows already pushed out once
+        self.send_failures: dict[str, int] = {}
+        self._recovered = False
         self.finals_paused = ""
         self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
@@ -185,6 +196,9 @@ class Orchestrator:
             await asyncio.sleep(interval_s)
 
     async def tick(self) -> None:
+        if not self._recovered:
+            self._recover_starts()
+            self._recovered = True
         self._follow()
         paused = {str(t["target_id"]): self.paused_why.get(str(t["target_id"]), "") for t in self.store.list_targets(status="paused")}
         hq.write_heartbeat(self.cfg, paused=paused, finals_paused=self.finals_paused)
@@ -217,6 +231,18 @@ class Orchestrator:
             self.resume()
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
+
+    def _recover_starts(self) -> None:
+        """A run is stored before its session starts, and its token lives only in memory until then: one that has
+        no chat after a restart can never start, and would hold its role on the target forever."""
+        for run in self.store.list_runs(status="running"):
+            if run["chat_id"] or run["role"] == "scout_sub" or str(run["run_id"]) in self.tokens:
+                continue
+            self.store.update_run_status(str(run["run_id"]), "errored", ended=True)
+            self.store.set_current_cand(str(run["run_id"]), None)
+            if run["role"] == "prover" and run["current_cand_id"] is not None:
+                self.store.set_candidate_status(int(run["current_cand_id"]), "queued")
+            self._pause(str(run["target_id"]), f"{run['role']} was starting when Hackbot stopped")
 
     # ------------------------------------------------------------ starting
     async def start_targets(self) -> None:
@@ -279,14 +305,18 @@ class Orchestrator:
 
     async def flush(self) -> None:
         while self.outbox:
-            kind, key, text = self.outbox.pop(0)
+            item = self.outbox.pop(0)
+            kind, key, text = item
             try:
                 if kind == "start":
                     await self._start(key)
                 elif kind == "send":
                     run = self.store.get_run(key)
                     if run is not None and run["chat_id"]:
-                        await self.ipc.queue_message(str(run["chat_id"]), text)
+                        res = await self.ipc.queue_message(str(run["chat_id"]), text)
+                        row = str((res or {}).get("id") or "") if isinstance(res, dict) else ""
+                        self.queued[key] = (str(run["chat_id"]), row, parse_iso_ts(utc_now_iso()).timestamp())
+                        self.send_failures.pop(key, None)
                 elif kind == "end":
                     await self._end(key)
                 elif kind == "final_look":
@@ -297,6 +327,15 @@ class Orchestrator:
                     run = self.store.get_run(key)
                     self.store.update_run_status(key, "errored", ended=True)
                     self._pause(str(run["target_id"]), f"{run['role']} couldn't start: {exc}")
+                elif kind == "send":
+                    # The candidate is already marked as the agent's: a lost message would leave both waiting forever.
+                    tries = self.send_failures[key] = self.send_failures.get(key, 0) + 1
+                    if tries < MAX_SEND_TRIES:
+                        self.outbox.insert(0, item)
+                        return  # the next tick tries again, in the same order
+                    self.send_failures.pop(key, None)
+                    run = self.store.get_run(key)
+                    self._pause(str(run["target_id"]), f"{run['role']}'s message couldn't be sent {tries} times: {exc}")
 
     async def _start(self, run_id: str) -> None:
         run = self.store.get_run(run_id)
@@ -323,11 +362,12 @@ class Orchestrator:
                 continue
             self.paused_why.pop(tid, None)
             self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
-            roles = ("prover", "checker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker")
+            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
             for role in roles:
                 run = self.store.live_run(tid, role)
                 if run is None:
-                    self.new_run(tid, role)
+                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
+                        self.new_run(tid, role)
                 elif run["role"] == "scout_lead":
                     self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
                 elif run["current_cand_id"] is not None:
@@ -354,20 +394,89 @@ class Orchestrator:
                 continue
             if t is None or t["status"] in ("paused", "done"):
                 continue
-            session = self.sessions.get(str(run["chat_id"]))
-            if session and session.get("updatedAt") and _ts(str(session["updatedAt"])) > _ts(str(run["last_progress_at"])):
-                self.store.touch_run(str(run["run_id"]))
-                run = self.store.get_run(str(run["run_id"]))
-            if asking(session) and str(run["run_id"]) not in self.told_unattended:
-                self.told_unattended.add(str(run["run_id"]))
-                with contextlib.suppress(Exception):
-                    await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
-                self.post(run, NUDGE_UNATTENDED)
+            rid = str(run["run_id"])
+            session = self.sessions.get(str(run["chat_id"])) or self._session_missing(run, now)
+            if session is None:
+                continue
+            if session.get("updatedAt") and _ts(str(session["updatedAt"])) > _ts(str(run["last_progress_at"])):
+                self.store.touch_run(rid)
+                run = self.store.get_run(rid)
+            if asking(session):
+                await self._tell_unattended(run, now)
+                continue
+            if await self._unstick_queue(run, session, now):
                 continue
             if run["role"] == "scout_lead":
                 await self._watch_lead(run, t, session, now)
             else:
                 await self._watch_agent(run, session, now)
+
+    async def _tell_unattended(self, run: Any, now: float) -> None:
+        """It asked for input or permission, which nobody gives. `interrupt` freezes Daemon's queue for the chat
+        (`interrupt_and_pause_queue`) and a queued message never thaws it; a steer does, and starts the next turn."""
+        rid, tid = str(run["run_id"]), str(run["target_id"])
+        told, last = self.told_unattended.get(rid, (0, 0.0))
+        if now - last < UNATTENDED_RETRY_SECONDS:
+            return  # Daemon's list may not show the steered turn yet
+        told += 1
+        self.told_unattended[rid] = (told, now)
+        if told > MAX_UNATTENDED_TOLD:
+            if run["role"] == "scout_lead":
+                self._pause(tid, f"the scout kept asking for input ({told - 1} times)")
+            else:
+                await self.replace(run, "it kept asking for input")
+            return
+        with contextlib.suppress(Exception):
+            await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
+        self.own_interrupt.add(rid)
+        try:
+            await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": NUDGE_UNATTENDED})
+        except Exception as exc:
+            self._pause(tid, f"{run['role']} asked for input and couldn't be told to go on: {exc}")
+
+    async def _unstick_queue(self, run: Any, session: dict[str, Any], now: float) -> bool:
+        """An idle session that hasn't taken the message Hackbot queued for it: Daemon's queue for the chat is frozen
+        (after a Stop, or a restart that recovered the queue). Push the row out once; if that doesn't help either,
+        an agent is replaced and the person is told about the scout."""
+        rid = str(run["run_id"])
+        end = turn_end(session)
+        if end is None or rid not in self.queued or self.answered(rid, end):
+            return False
+        chat, row, at = self.queued[rid]
+        if now - at < self.cfg.stall_timeout_seconds:
+            return False
+        if (rid, row) not in self.unstuck:
+            self.unstuck.add((rid, row))
+            self.queued[rid] = (chat, row, now)
+            sent: Any = None
+            with contextlib.suppress(Exception):
+                sent = (await self.ipc.request("SteerQueuedMessageNow", {"chatId": chat, "id": row})).get("sent")
+            self.store.append_event("queue_unstuck", {"run_id": rid, "row": row, "sent": sent})
+            return True
+        if run["role"] == "scout_lead":
+            self.queued.pop(rid)
+            self.notifier("Hackbot's scout isn't taking its messages", {"target_id": run["target_id"], "chat_id": chat})
+        else:
+            await self.replace(run, "its messages stopped reaching it")
+        return True
+
+    def _session_missing(self, run: Any, now: float) -> dict[str, Any] | None:
+        """Daemon lists only sessions that ran since it started, so after a Daemon restart an idle chat is missing.
+        Quiet a while, it counts as idle with its turn ended at its last progress: held work gets nudged, and a
+        chat that is really gone fails to take messages, which pauses the target."""
+        if now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds:
+            return None
+        session = {"status": "idle", "lastTurnOutcome": {"finishedAt": str(run["last_progress_at"]), "status": "completed"}}
+        self.sessions[str(run["chat_id"])] = session
+        return session
+
+    def _own_interrupt(self, rid: str, end: tuple[str, str]) -> bool:
+        """The turn Hackbot itself stopped (see `_tell_unattended`) didn't fail."""
+        if end[1] == "interrupted" and rid in self.own_interrupt:
+            self.own_interrupt.discard(rid)
+            self.turn_seen[rid] = end[0]
+            return True
+        return False
 
     async def _turn_failed(self, run: Any, end: tuple[str, str]) -> str | None:
         """Why the turn that just ended failed (a usage limit, a provider error), or None."""
@@ -382,13 +491,14 @@ class Orchestrator:
         if end is None:
             if busy(session) and now - _ts(str(run["last_progress_at"])) > self.cfg.stall_timeout_seconds * 4 and not self._children_working(run, now):
                 if rid not in self.nudged_silent:
-                    self.nudged_silent[rid] = now
-                    await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": WAKE_LEAD})
-                elif now - self.nudged_silent[rid] > self.cfg.stall_timeout_seconds * 4:
-                    self.nudged_silent[rid] = now
+                    self.nudged_silent[rid] = (now, None)
+                    with contextlib.suppress(Exception):
+                        await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": WAKE_LEAD})
+                elif now - self.nudged_silent[rid][0] > self.cfg.stall_timeout_seconds * 4:
+                    self.nudged_silent[rid] = (now, None)
                     self.notifier("Hackbot's scout has gone quiet", {"target_id": tid, "chat_id": run["chat_id"]})
             return
-        if self.turn_seen.get(rid) != end[0]:
+        if self.turn_seen.get(rid) != end[0] and not self._own_interrupt(rid, end):
             self.turn_seen[rid] = end[0]
             why = await self._turn_failed(run, end)
             if why:
@@ -422,6 +532,8 @@ class Orchestrator:
             return  # waiting for the queue is idle, not stuck
         end = turn_end(session)
         if end is not None and self.answered(rid, end) and self.turn_seen.get(rid) != end[0]:
+            if self._own_interrupt(rid, end):
+                return
             self.turn_seen[rid] = end[0]
             why = await self._turn_failed(run, end)
             if why:
@@ -434,10 +546,12 @@ class Orchestrator:
             return
         if not busy(session) or now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds:
             return
-        if rid not in self.nudged_silent:
-            self.nudged_silent[rid] = now
-            await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": NUDGE_SILENT})
-        elif now - self.nudged_silent[rid] > self.cfg.stall_timeout_seconds:
+        nudged = self.nudged_silent.get(rid)
+        if nudged is None or nudged[1] != run["current_cand_id"]:  # each candidate gets its own nudge
+            self.nudged_silent[rid] = (now, run["current_cand_id"])
+            with contextlib.suppress(Exception):
+                await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": NUDGE_SILENT})
+        elif now - nudged[0] > self.cfg.stall_timeout_seconds:
             await self.replace(run, "it stayed silent after a nudge")
 
     async def replace(self, run: Any, why: str) -> None:
@@ -533,12 +647,20 @@ class Orchestrator:
             session = self.sessions.get(str(chat))
             asked = asking(session)
             end = turn_end(session)
-            if not asked and end is None:  # a chat of its own: its first finished turn is the answer
+            now = parse_iso_ts(utc_now_iso()).timestamp()
+            vanished = session is None and now - _ts(state.get("started_at")) > self.cfg.stall_timeout_seconds
+            if not asked and end is None and not vanished:  # a chat of its own: its first finished turn is the answer
                 continue
             if asked:
                 with contextlib.suppress(Exception):
                     await self.ipc.command(str(chat), {"kind": "interrupt"})
-            frame = None if asked else await self.ipc.snapshot("WatchDocMessages", {"chatId": str(chat), "window": {"limit": 60}})
+            frame = None
+            if not asked:  # after a Daemon restart its transcript is still there, with the answer if it gave one
+                try:
+                    frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(chat), "window": {"limit": 60}})
+                except Exception:
+                    if not vanished:
+                        raise
             decision = gate.parse_final_decision(assistant_text(frame), rid) if frame is not None else None
             errors = turn_errors(frame)
             self._save_look(rid, {**state, "chat_id": None, "ended_at": utc_now_iso()})
@@ -550,6 +672,8 @@ class Orchestrator:
                 continue
             if asked or errors:
                 # A quota or provider error, or it wanted to do something: never switch models, never say yes for it.
+                # The attempt isn't counted, so "Try again" really tries again.
+                self._save_look(rid, {**state, "chat_id": None, "attempts": max(0, int(state.get("attempts", 1)) - 1), "ended_at": utc_now_iso()})
                 self.finals_paused = "Neon asked to do something, and nothing is allowed" if asked else errors[0]
                 self.store.append_event("neon_error", {"report_id": rid, "error": self.finals_paused})
                 self.notifier("Hackbot paused Neon's final looks", {"report_id": rid, "error": self.finals_paused})

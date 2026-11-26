@@ -705,6 +705,19 @@ class HuntStore:
         )
         self.conn.commit()
 
+    def claim_for_filing(self, report_id: str, note: str) -> bool:
+        """Marks an approved, still pending report as being filed, unless something else already has (another
+        filer, or the person holding it in Hackbot HQ meanwhile). True when this caller has it."""
+        cur = self.conn.execute(
+            """
+            UPDATE reports SET submit_note=? WHERE report_id=? AND operator_status='pending'
+                AND neon_verdict='SUBMIT_APPROVED' AND (submit_note IS NULL OR submit_note='')
+            """,
+            (note, report_id),
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
     def set_submit_note(self, report_id: str, note: str) -> None:
         self.conn.execute("UPDATE reports SET submit_note=? WHERE report_id=?", (note, report_id))
         self.conn.commit()

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hackbot import prompts, workcopy
+from hackbot import coverage, prompts, workcopy
 from hackbot.cache import role_sandbox, work_path
 from hackbot.config import DAEMON_HARNESS, HackbotConfig
 from hackbot.ipc import (
@@ -112,10 +112,13 @@ class Launcher:
         """The shared folder and each agent's folder (spec §2.1 point 1); work copies are made per candidate."""
         t = self.store.get_target(target_id)
         self.store.begin_scout(target_id, workcopy.head_shas(str(t["source_path"])))
+        # The coverage hook's own state: a rerun's scout starts with no stops counted and not ended.
+        coverage.state_path(self.cfg.var_dir, target_id).unlink(missing_ok=True)
         Path(str(t["shared_folder"])).mkdir(parents=True, exist_ok=True)
         (Path(str(t["shared_folder"])) / "scratch").mkdir(exist_ok=True)
         for role in ("prover", "checker", "tiebreaker"):
-            work_path(self.cfg, target_id, role).parent.mkdir(parents=True, exist_ok=True)
+            # Daemon binds it into the sandbox before the first candidate fills it, and bwrap needs it to exist.
+            work_path(self.cfg, target_id, role).mkdir(parents=True, exist_ok=True)
 
     def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
         token, token_hash = generate_cap_token()
@@ -153,7 +156,7 @@ class Launcher:
                 model_id=str(run["model_id"]),
                 reasoning_effort=reasoning,
                 script_mode=str(run["script_mode"]),
-                allow_subagents=True,
+                allow_subagents=False,  # its subagents are workstream agents (spawn-agent), not Task
                 allowed_skills=prompts.skills_for(role),
                 hb_cap_token=token,
                 hb_sandbox=role_sandbox(self.cfg, self.store, tid, role),
@@ -191,6 +194,7 @@ class Launcher:
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_title=title)
         else:
             work = work_path(self.cfg, tid, role)
+            work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work,
                 script_mode=str(run["script_mode"]),

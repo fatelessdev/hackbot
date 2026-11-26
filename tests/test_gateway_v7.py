@@ -192,6 +192,12 @@ def test_proved_needs_passing_builds_of_the_current_test_only_change(env) -> Non
     (work / "src" / "lib.rs").write_text("pub fn transfer(a: u64) -> u64 { a }\n")
     build(handler, "prover", work, ["cargo", "test", "--test", "exploit"], 0)
     build(handler, "prover", work, ["cargo", "test", "--test", "control"], 0)
+    # A replacement agent 2 can't cite the builds of the session it replaced.
+    successor = _run(store, "prover", "tok-prover-2")
+    store.set_current_cand(successor, cid)
+    cited = handler.handle_rpc({"op": "verdict", "token": "tok-prover-2", **proved})
+    assert "no `hb build` run" in cited["error"], cited
+    store.set_current_cand(successor, None)
     same = {**proved, "control": "cd . && hb build -- cargo test --test exploit"}
     assert "same command" in call(handler, "prover", "verdict", **same)["error"]
     ok = call(handler, "prover", "verdict", **proved)
@@ -307,10 +313,11 @@ def test_hb_build_cli_in_a_real_scope_end_to_end(env, tmp_cfg: HackbotConfig, mo
     try:
         scoped = ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--slice=hackbot-builds.slice",
                   "--property=OOMPolicy=continue", "--"]
-        res = subprocess.run([*scoped, *hb, "build", "--", "sh", "-c", "echo built-it; exit 3"],
+        res = subprocess.run([*scoped, *hb, "build", "--", "sh", "-c", "echo built-it ${HB_CAP_TOKEN:-no-token}; exit 3"],
                              cwd=work, env=env_vars, capture_output=True, text=True, timeout=120)
         assert res.returncode == 3, res
-        assert "built-it" in res.stdout and "hb build: exit 3" in res.stderr
+        assert "hb build: exit 3" in res.stderr
+        assert "built-it no-token" in res.stdout  # the target's build code never holds the agent's token
         # Outside a scope under hackbot-builds.slice the gateway refuses.
         outside = subprocess.run([*hb, "build", "--", "true"], cwd=work, env=env_vars, capture_output=True, text=True, timeout=60)
         assert outside.returncode == 1 and "hackbot-builds.slice" in outside.stdout
@@ -327,7 +334,7 @@ def test_hb_build_cli_in_a_real_scope_end_to_end(env, tmp_cfg: HackbotConfig, mo
         loop.call_soon_threadsafe(loop.stop)
         thread.join(10)
     rec = [json.loads(x) for x in (store.candidate_dir(cid) / "builds.jsonl").read_text().splitlines()]
-    assert len(rec) == 1 and rec[0]["exit_code"] == 3 and rec[0]["command"] == "sh -c 'echo built-it; exit 3'"
+    assert len(rec) == 1 and rec[0]["exit_code"] == 3 and rec[0]["command"] == "sh -c 'echo built-it ${HB_CAP_TOKEN:-no-token}; exit 3'"
     assert rec[0]["cwd"] == "." and rec[0]["peak_bytes"] is not None
     assert not handler.admission.running
 

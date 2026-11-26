@@ -108,6 +108,19 @@ def test_filing_waits_ten_minutes_then_files_once(store: HuntStore, tmp_cfg: Hac
     assert filer.file_due() == [] and sub.calls == []  # the Operator's ten minutes
     store.conn.execute("UPDATE reports SET auto_submit_after=? WHERE report_id=?", (utc_now_iso(-1), rid))
     store.conn.commit()
+
+    checked = filer.due
+
+    def held_right_after_the_check(rep: Any) -> bool:  # the Operator clicks Hold in Hackbot HQ meanwhile
+        ok = checked(rep)
+        store.set_operator_status(rid, "held")
+        return ok
+
+    filer.due = held_right_after_the_check  # type: ignore[method-assign]
+    filer.file_due()
+    assert sub.calls == []
+    filer.due = checked  # type: ignore[method-assign]
+    store.set_operator_status(rid, "pending")
     done = filer.file_due()
     assert [d["operator_status"] for d in done] == ["auto_submitted_neon"]
     assert sub.calls == [("hackerone", "acme-sec", {"title": "Owner check missing in transfer", "description": "## Summary\nIt is.", "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"})]

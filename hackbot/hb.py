@@ -377,7 +377,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         t = store.get_target(args.target)
         if t is None or not lead_sid:
             return None
-        state_path = cfg.var_dir / "coverage" / f"{args.target}.json"
+        state_path = coverage.state_path(cfg.var_dir, args.target)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -460,6 +460,20 @@ def _abs(path: str | None) -> str | None:
     return str(Path(path).absolute()) if path else None
 
 
+def _cap_builds_slice(store: Any) -> None:
+    """The safety net (spec §3.7): a command run without `hb build` still can't take the machine's last memory."""
+    from hackbot import buildrunner
+
+    net = buildrunner.slice_safety_net()
+    try:
+        proc = subprocess.run(net.systemctl_argv, capture_output=True, text=True, timeout=15, check=False)
+        error = proc.stderr.strip() if proc.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        error = str(exc)
+    store.append_event("builds_slice_capped" if not error else "builds_slice_cap_failed",
+                       {"slice": net.slice_name, "memory_max": net.memory_max_bytes, **({"error": error[-500:]} if error else {})})
+
+
 def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotConfig) -> dict[str, Any]:
     from hackbot.gateway import GatewayHandler, GatewayServer
     from hackbot.store import HuntStore
@@ -468,6 +482,7 @@ def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotCo
         raise HbError("hb daemon requires Arch/Linux POSIX runtime for AF_UNIX socket")
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
+    _cap_builds_slice(store)
     handler = GatewayHandler(store, config=cfg, allow_local_fixture_scope=allow_local_scope)
     server = GatewayServer(handler, socket_path=Path(socket_path) if socket_path else None)
     try:

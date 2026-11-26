@@ -523,9 +523,12 @@ def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> d
     store.upsert_program(Program(program_id=pid, platform="oss", handle=name, scope_json=json.dumps(scope, sort_keys=True), approved_scope_hash=compute_scope_hash(scope), approved_by="operator", updated_at=now))
     store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", source_path=str(repo),
                                shared_folder=str(cfg.work_dir / tid / "shared"), ev_score=OPERATOR_EV, updated_at=now))
-    from hackbot import submodules
+    from hackbot import submodules, workcopy
 
     # Work folders are copies of this folder, so its submodules are filled here, once.
     filled = submodules.init_submodules(repo)
     _mark(store, "You added a target", target_id=tid, submodules=filled)
-    return {"ok": True, "target": tid, "submodules": filled}
+    out: dict[str, Any] = {"ok": True, "target": tid, "submodules": filled}
+    if not workcopy.repos(repo):
+        out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
+    return out

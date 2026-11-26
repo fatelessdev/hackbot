@@ -235,6 +235,8 @@ class V7Ops:
             t = self._target(run)
             work = self.work_path(str(run["target_id"]), role)
             shas = self.store.commit_shas(str(run["target_id"]))
+            if not shas:  # no commit to diff against: no change set, and the test-only rule couldn't see a thing
+                return {"ok": False, "error": "this target has no recorded git commit, so a proof can't be checked; tell the person"}
             for name in ("exploit", "control", "severity", "cvss", "cwe"):
                 if not str(payload.get(name) or "").strip():
                     return {"ok": False, "error": f"proved needs --{name}"}
@@ -248,7 +250,8 @@ class V7Ops:
                 return {"ok": False, "error": "--exploit and --control are the same command; the control runs the same harness without the attack"}
             source = Path(str(t["source_path"]))
             current = workcopy.change_set_hash(work, shas, source_path=source)
-            runs = [b for b in self._builds(cand_id) if b.get("role") == role]
+            # This session's own runs: a replaced agent's passing build is no proof by its replacement.
+            runs = [b for b in self._builds(cand_id) if b.get("run_id") == str(run["run_id"])]
             picked: dict[str, dict[str, Any]] = {}
             for name, cmd, cwd in (("exploit", exploit, exploit_cwd), ("control", control, control_cwd)):
                 match = [b for b in runs if b["command"] == cmd and (cwd is None or b["cwd"] == cwd)]

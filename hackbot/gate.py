@@ -225,8 +225,10 @@ class Filer:
 
     def _file(self, rep: Any, prog: Any, v: Any) -> dict[str, Any]:
         rid = str(rep["report_id"])
-        # Said first: if this process dies after the click, the note stops a second report.
-        self.store.set_submit_note(rid, "Filing started and didn't finish. Check the platform before filing it again.")
+        # Said first: if this process dies after the click, the note stops a second report. Claimed in one statement,
+        # so a hold from Hackbot HQ, or another filer, between `due` and here wins.
+        if not self.store.claim_for_filing(rid, "Filing started and didn't finish. Check the platform before filing it again."):
+            return {"report_id": rid, "status": "skipped"}
         sub = self.submitter.submit_or_stage(
             str(prog["platform"]),
             str(prog["handle"]),

@@ -127,7 +127,7 @@ def restrict_tool_ids_for(
 ) -> list[str]:
     """Return the exact @factory/droid-core positive restrictToolIds allowlist."""
     tools = list(BASE_CLI_TOOLS)
-    if allow_subagents or role == "workstream_lead":
+    if allow_subagents:
         for t in SUBAGENT_TOOLS:
             if t not in tools:
                 tools.append(t)
