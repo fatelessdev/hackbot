@@ -44,6 +44,16 @@ def test_agents_2_to_4_are_told_their_candidate_comes_later(tmp_cfg: HackbotConf
     assert "you hold none" not in lead
 
 
+def test_agents_2_to_4_judge_the_claimed_impact_along_any_path(tmp_cfg: HackbotConfig) -> None:
+    for role in ("prover", "checker", "tiebreaker"):
+        body, _ = message(tmp_cfg, role)
+        assert "any other path in the shipped code" in body or "along any path in the shipped code" in body, role
+    checker, _ = message(tmp_cfg, "checker")
+    assert "form your own view from the code before you lean on agent 2's reasoning" in checker
+    for skill in ("bb-prove", "bb-check"):
+        assert "**Think for yourself.**" in prompts.skill_text(tmp_cfg, skill), skill
+
+
 def test_agy_gets_its_skills_inline(tmp_cfg: HackbotConfig) -> None:
     body, _ = message(tmp_cfg, "checker", inline_skills=True)
     for name in prompts.skills_for("checker"):

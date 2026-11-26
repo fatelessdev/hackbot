@@ -20,6 +20,8 @@ Hackbot sends you the scouts' candidates one at a time, in the order they were r
 
 ## 2. Before building
 
+**Think for yourself.** The scout's candidate is a lead, not a finding: its mechanism, line numbers, version claims and attacker story may each be wrong. Judge the impact it claims (e.g. "a validator equivocates against itself after a restart"), not only the path it names. If the named path doesn't produce that impact, look for any other path in the shipped code that does (release notes, changelogs and upstream fixes often point to one) before you drop. Drop only when no path in the shipped code gives the stated attacker that impact, and say which paths you checked.
+
 Cheap checks first:
 1. `hb candidate list`: is this a duplicate of another candidate, or already ruled on? If `chain_of` is set, inspect the linked candidates with `hb candidate show <id>`.
 2. `hb scope`: is the asset in scope, the bug class allowed by the policy, and what is the reporting bar?

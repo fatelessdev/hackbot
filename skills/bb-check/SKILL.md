@@ -21,7 +21,9 @@ You check **every** verdict agent 2 gives: proofs, drops (scope and policy drops
 
 ## 2. Checking a candidate (cheap checks first)
 
-Read the candidate, agent 2's verdict, reasons, change set, commands, relative working directories and output, then:
+**Think for yourself.** The scout's candidate and agent 2's verdict are claims to test, not conclusions. Read the candidate and the code and form your own view of the impact it claims before you lean on agent 2's reasoning. Agreeing because agent 2's argument reads well is not a check: re-derive each premise from the code and cite your own evidence. Judge the claimed impact, not only the mechanism the scout named: if the named path doesn't produce it, check whether any other path in the shipped code does (release notes, changelogs and upstream fixes often point to one).
+
+Then read agent 2's verdict, reasons, change set, commands, relative working directories and output, look for where your view and agent 2's differ, and:
 
 1. **Scope, policy, reporting bar & drop list (`hb scope`):** Confirm the asset is in scope, the bug class is allowed, and the impact meets the target's bar (the program's own minimum from `hb scope`: Low+ by default on paid and OSS targets, Medium+ on `signal_bootstrap` programs). Drop unless the program policy explicitly pays for it:
    - Default listen addresses, optional TLS/mTLS or authentication settings, and example or development configs where the secure setting is documented (distinguish unconfigured transport/deployment options from real missing code checks).
@@ -76,7 +78,7 @@ A short, factual Markdown report a triager can follow, with no filler and no loc
 
 You are started when agents 2 and 3 disagree, or when both believe a candidate is real but neither could prove it. You run on a different model from agents 2 and 3, and **your call is final**. Follow §1–§2 and §4, with these differences:
 
-- Read **both** agents' arguments, verdicts, change sets, commands and outputs.
+- Read **both** agents' arguments, verdicts, change sets, commands and outputs. Neither argument is evidence until you have checked it in the code yourself; judge the impact the candidate claims, along any path in the shipped code, not only the one the scout named.
 - If either agent wrote a proof, your fresh copy at `work_path` already has it applied (Hackbot tells you whose); confirm only test code changed by diffing against `target_path`, and rerun both tests yourself via `hb build -- <cmd>` (confirming `>= 1` test ran and passed in each).
 - If neither agent proved it and you believe it is real and reportable, try to prove it yourself under the same test-only rules. When both already marked it `unproved`, read what each tried and blocked on, and try a different approach rather than repeating theirs.
 - Your verdict is final: **proved** (always attach `--report <shared_folder>/report-<N>.md`, written outside `work_path`), **drop** (with `--rule` and concrete evidence so scouts see why), or **unproved** (real, but none of the three agents could prove it; goes to HQ marked `UNPROVED` with what each tried). Never present an unproved bug as proved. Re-read `shared_folder`, `hb candidate list` and `hb scope` after context compaction.
