@@ -87,12 +87,20 @@ def catalog_staleness(cfg: HackbotConfig, *, max_age_hours: float = CATALOG_MAX_
 
 def _normalize_catalog_entry(platform: str, raw: dict[str, Any]) -> dict[str, Any]:
     handle = str(raw.get("id") or raw.get("slug") or raw.get("handle") or raw.get("name") or "").strip()
+    def _bounty_amount(val: Any) -> float:
+        if isinstance(val, dict):
+            val = val.get("value") or val.get("amount") or 0
+        try:
+            return float(val or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
     name = str(raw.get("name") or handle).strip()
     offers_bounty = bool(
         raw.get("offers_bounty")
         or raw.get("bounty")
-        or (raw.get("max_bounty") or 0) > 0
-        or (raw.get("min_bounty") or 0) > 0
+        or _bounty_amount(raw.get("max_bounty")) > 0
+        or _bounty_amount(raw.get("min_bounty")) > 0
     )
     targets = raw.get("targets") or {}
     in_raw = targets.get("in_scope") if isinstance(targets, dict) else raw.get("in_scope") or []

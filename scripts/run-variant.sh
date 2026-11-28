@@ -37,6 +37,10 @@ fi
 VENV_PY="${HACKBOT_VENV_PY:-$HOME/hackbot/.venv/bin/python}"
 EXP_DATA="$HOME/.local/share/hackbot-exp/$VARIANT"
 mkdir -p "$EXP_DATA" "$WORKTREE_ROOT/var/logs" "$WORKTREE_ROOT/var/flows" "$WORKTREE_ROOT/var/twins" "$WORKTREE_ROOT/work"
+# Share read-only synced bounty catalog cache while keeping hunt.sqlite strictly isolated per variant.
+if [[ -d "$HOME/.local/share/hackbot/catalog" && ! -e "$EXP_DATA/catalog" ]]; then
+    ln -s "$HOME/.local/share/hackbot/catalog" "$EXP_DATA/catalog"
+fi
 
 export PYTHONPATH="$WORKTREE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 export HACKBOT_REPO_ROOT="$WORKTREE_ROOT"
