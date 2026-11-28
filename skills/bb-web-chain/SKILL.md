@@ -16,7 +16,7 @@ Look for complementary pairs where Primitive A's output satisfies Primitive B's 
 - Login CSRF (`drop-list`) + Self-XSS (`drop-list`) → **Stored Account Takeover**.
 - UUID/ID leak / GraphQL introspection (`bar`) + non-enumerable BOLA (`unproved`) → **Cross-Tenant Exfil**.
 - Permissive CORS + subdomain/sibling XSS → **Cross-Origin Session/Token Read**.
-- Open Redirect on `*.trusted.com` + allowlisted URL-parser SSRF (`unproved`) → **Full SSRF (`hb_oob_canary`)**.
+- Open Redirect on `*.trusted.com` + allowlisted URL-parser SSRF (`unproved`) → **Full SSRF (`hb oob`)**.
 - Admin-only Stored XSS (`policy`) + CSRF/BFLA on admin endpoint → **Privilege Escalation**.
 
 ## 2. `guard-holds` Sibling & Version Sweeping
