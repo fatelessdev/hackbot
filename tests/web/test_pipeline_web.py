@@ -383,3 +383,51 @@ def test_actor_jwt_cli_and_dossier_surface(store: HuntStore, tmp_cfg: HackbotCon
     shared = Path(store.get_target(tid)["shared_folder"])
     dossier = compile_surface_dossier(store, tid, shared).read_text(encoding="utf-8")
     assert "auth=`JWT`" in dossier and "alg=`HS256`" in dossier and "--actor user_a" in dossier
+
+
+def test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_network_blurb(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import asyncio
+    from hackbot.runtime.runner import Launcher
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    shared = Path(store.get_target(tid)["shared_folder"])
+    (shared / "proxy.env").write_text("export HTTP_PROXY=http://127.0.0.1:18080\n", encoding="utf-8")
+
+    seed_run(store, run_id="run_d1", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_d1"),
+        title="BOLA on GET /api/v1/documents/{id}",
+        locations=["GET /api/v1/documents/{id}"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a doc_a1",
+    )
+    store.set_draft(cand_id=cid, run_id="run_d1", title="BOLA on GET /api/v1/documents/{id}", markdown="# BOLA\n\nProof details.")
+    store.set_candidate_status(cid, "tiebreak")
+
+    captured: list[tuple[str, str]] = []
+
+    class _FakeIpc:
+        async def create_chat(self, _proj, _cwd, harness, _model, _r, prompt, **_kw):
+            captured.append((harness, prompt))
+            return {"chatId": f"chat_{len(captured)}"}
+
+        async def list_sessions(self):
+            return []
+
+    launcher = Launcher(store, _FakeIpc(), tmp_cfg)
+    for harness, model in (("acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash"), ("agy", "gemini-4-neon-high")):
+        fg_run, tok = launcher.new_run(tid, "final_gate", harness, model)
+        prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), fg_run)
+        asyncio.run(launcher.launch(store.get_run(str(fg_run["run_id"])), tok))
+
+    assert len(captured) == 2
+    for harness, prompt in captured:
+        assert "## Assigned Candidate" in prompt, harness
+        assert f"candidate {cid}" in prompt, harness
+        assert f"report-{cid}.md" in prompt, harness
+        assert "Native Web Network via Local Transparent Scope Proxy" not in prompt, harness

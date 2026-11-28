@@ -203,6 +203,13 @@ class Launcher:
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 inline_skills=True,
             )
+            if role == "final_gate" and str(t["surface_type"]) in ("web", "mobile") and run["current_cand_id"] is not None:
+                cand = self.store.get_candidate(int(run["current_cand_id"]))
+                if cand is not None:
+                    web_pipe = load_surface_module("web", "pipeline")
+                    text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
+                        self.store, self.cfg, tid, cand, run
+                    )
             host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
             res = await self.ipc.create_chat(
                 None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,
@@ -230,6 +237,12 @@ class Launcher:
                         text = custom
                 if hasattr(web_pipe, "variant_role_options"):
                     role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
+                if role == "final_gate" and run["current_cand_id"] is not None:
+                    cand = self.store.get_candidate(int(run["current_cand_id"]))
+                    if cand is not None:
+                        text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
+                            self.store, self.cfg, tid, cand, run
+                        )
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
             if role_opts.get("allow_live_web_tools") is False:
@@ -237,7 +250,7 @@ class Launcher:
                 sandbox["allowNetwork"] = False
                 sandbox.pop("proxyUrl", None)
                 sandbox.pop("proxyCaFile", None)
-            elif str(t["surface_type"]) in ("web", "mobile") and (shared / "proxy.env").is_file():
+            elif sandbox.get("allowNetwork") and str(t["surface_type"]) in ("web", "mobile") and (shared / "proxy.env").is_file():
                 text += (
                     "\n\n---\n"
                     "## Native Web Network via Local Transparent Scope Proxy\n"

@@ -711,7 +711,7 @@ class AgentBrowserDriver:
 
 
 class BrowserABroker:
-    """Host broker for `hb browse` / `hb_browse`: enforces scope + metadata/DNS guards, drives Browser A,
+    """Host broker for Stage-0 Browser A capture: enforces scope + metadata/DNS guards, drives AgentBrowserDriver,
     persists unredacted in-scope HAR/flows into SQLite + `flows/*.json.gz`, and syncs `HttpOnly` cookies."""
 
     def __init__(

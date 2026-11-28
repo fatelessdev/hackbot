@@ -408,11 +408,13 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
             store.set_current_cand(str(ver_live["run_id"]), cid)
             orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
 
-    # 3. Lazily spawn Fresh Neon final_gate when tiebreak candidates exist
+    # 3. Lazily spawn Fresh Neon final_gate when tiebreak candidates exist (assign #1 immediately for Turn 1)
     if tiebreaks:
         fg_live = store.live_run(target_id, "final_gate")
         if fg_live is None:
-            orch.new_run(target_id, "final_gate")
+            fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
+            if fg_run is not None:
+                prepare_final_gate_candidate(store, cfg, target_id, tiebreaks[0], fg_run)
         elif fg_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(fg_live):
             msg = prepare_final_gate_candidate(store, cfg, target_id, tiebreaks[0], fg_live)
             orch.post(fg_live, msg)

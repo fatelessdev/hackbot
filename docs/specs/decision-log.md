@@ -199,6 +199,25 @@
   - **PASS:** Full pytest suite passes `100%` (`0` failures) on `exp/v8-template-0` and all 3 worktrees (`var-04-solo`, `var-06-decompile`, `var-07-graph`), `tests/test_architecture_boundaries.py` passes with `0` violations, grep audit returns `ZERO_MATCHES` for all deleted symbols/dirs across `src/`, `tests/`, `docs/README.md`, and `README.md`, and `docs/specs/prompts.md` + `skills/bb-{scout,prove,check,domain-web3}` + `evals/` remain untouched.
   - **FAIL:** Any failing test, any surviving reference to deleted legacy symbols/dirs, any AST boundary violation, or any merge regression in any worktree.
 
+## Turn 19 — Eval4 A/B Core Root-Cause Fixes (`2ec841d`, `9deeb78`, Worktrees + `/opt/hb-tools/bin/hb`)
+- **Fixes Applied & Verified:**
+  1. Thread-safe SQLite `_LockedConnection` + `_MaterializedCursor` (`PRAGMA busy_timeout=15000`) in `core/store.py` (fixes 6 concurrent `gateway_error` crashes on `op: "verdict"`).
+  2. Test-mode-gated `allow_local_fixture_scope` loopback exemption in `gateway/server.py` and `surfaces/web/race.py` (production SSRF unchanged) + `threading.RLock()` in `evals/eval4-web-ab/labs.py`.
+  3. Actor-aware JWT visibility & CLI (`hb session set` auto-`jwt_raw`, `proxy.py` `jwt_raw` + case-insensitive override, `surface-dossier.md` + `hb session list` non-secret JWT metadata, `hb jwt inspect|tamper --actor <actor>`, always-on `alg_none` hint).
+  4. `final_gate` / `jury` CLI/file tool access in `core/config.py`, `record_web_verdict` `store.add_report` + `pipeline.record_filing` + `store.set_draft` draft handoff + `prepare_final_gate_candidate()` in `surfaces/web/pipeline.py` & `gateway/ops.py`.
+  5. Updated all 8 `skills/bb-web-*/SKILL.md`, `docs/specs/prompts-web.md`, `runtime/prompts.py` `HB_EXAMPLES`, and all 3 variant briefs (`solo.py`, `site_repo.py`, `graph_runner.py` deduplication + race-endpoint reservation), plus rebuilt `/opt/hb-tools/bin/hb` zipapp.
+- **Turn 19 External Check — PASS:** `validate_oracle.py` `8/8` TPs, `pytest` green across all 4 branches, end-to-end `candidate add -> web_deep verdict -> final_gate approve` verified through `GatewayHandler`, zipapp verified.
+
+## Turn 20 — `final_gate` Turn-1 Immediate Assignment, `run_ab.py` Clean Teardown & Docstring Hygiene
+- **Fixes Applied:**
+  1. `runtime/runner.py` & `surfaces/web/pipeline.py` (plus `solo.py`, `site_repo.py`, `graph_runner.py`): When spawning `final_gate` for pending `tiebreak` candidates, immediately assign `tiebreaks[0]` (`prepare_final_gate_candidate`) before launch and embed `## Assigned Candidate` + materialized `report-<N>.md` directly in Turn-1's prompt across **both** `on_host` (`agy`) and `droid` harnesses — eliminating Turn-1 idle round-trip waste. Also gated the `proxy.env` network section in `runner.py` on `sandbox.get("allowNetwork")` so offline roles (`final_gate`, `jury`, offline `web_broad`) are never falsely told direct network is enabled.
+  2. `evals/eval4-web-ab/run_ab.py`: Wrapped `DaemonIpcClient` in `async with` inside `_interrupt_variant_chats()` (zero unclosed WebSocket leaks) and added `_reap_variant_stray_procs(wt)` on teardown to reap any `nohup`-detached agent subprocesses running inside `<wt>/work` (never touching `zeron-engine` or `run_ab.py`).
+  3. `surfaces/web/browse.py`: Replaced stale `hb browse` / `hb_browse` docstring on `BrowserABroker`.
+  4. Rebuilt `/opt/hb-tools/bin/hb` zipapp and merged cleanly across all 3 worktrees.
+- **Turn 20 External Check (4-Branch Suite + Turn-1 `final_gate` Gate — PASS):**
+  - **PASS:** `test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_network_blurb` passes for both `acp.daemon-droid` and `agy` harnesses; full `pytest` passes (`0` failures) across `exp/v8-template-0` and all 3 worktrees; `validate_oracle.py` hits `8/8`; `run_ab.py` compiles cleanly and closes IPC client cleanly; `/opt/hb-tools/bin/hb` rebuilt and verified; zero stale `hb_browse`/`hb browse` docstrings remain in `src/`.
+  - **FAIL:** Any failing test in any branch, any unclosed IPC client in `run_ab.py`, any `proxy.env` blurb leaked to offline `final_gate`, or stale zipapp.
+
 ---
 
 ## External Check (Pass / Fail Criterion)
