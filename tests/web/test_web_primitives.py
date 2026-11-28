@@ -74,7 +74,7 @@ def _obj(store: HuntStore, tid: str, *, actor: str, field: str, value: str, cana
 def test_fk_graft_grafts_owner_id_and_reads_back_the_canary(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _prog, tid = seed_web_target(store)
     _obj(store, tid, actor="user_a", field="account_id", value="acct_A", canary="CANARY_A")
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
 
     def http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
         leaked = "acct_A" in (body or "")
@@ -104,7 +104,7 @@ def test_fk_graft_grafts_owner_id_and_reads_back_the_canary(store: HuntStore, tm
 # --------------------------------------------------------------------------- race burst
 def test_race_burst_is_within_the_window_and_then_cools_down(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _prog, tid = seed_web_target(store)
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
     calls = [0]
 
     async def async_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
@@ -126,7 +126,7 @@ def test_race_burst_is_within_the_window_and_then_cools_down(store: HuntStore, t
 # --------------------------------------------------------------------------- OOB
 def test_oob_allocates_a_canary_and_polls_new_interactions_once(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _prog, tid = seed_web_target(store)
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
     gw = _mkgw(store, tmp_cfg)
 
     allocated = gw.handle_rpc({"token": tok, "op": "oob_new", "label": "pdf-export"})
@@ -159,7 +159,7 @@ def _jwt(header: dict[str, Any], payload: dict[str, Any], sig: str = "sig") -> s
 
 def test_jwt_inspect_flags_and_tamper_variants(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
     _prog, tid = seed_web_target(store)
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
     gw = _mkgw(store, tmp_cfg)
     token = _jwt({"alg": "RS256", "kid": "k1", "typ": "JWT"}, {"sub": "u1", "role": "user"})
 
@@ -185,7 +185,7 @@ def test_jwt_inspect_flags_and_tamper_variants(store: HuntStore, tmp_cfg: Hackbo
 def test_proto_decode_recovers_fields_without_a_schema(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     pytest.importorskip("blackboxprotobuf")
     _prog, tid = seed_web_target(store)
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
     gw = _mkgw(store, tmp_cfg)
     # Protobuf wire bytes for field #1 (varint) = 150.
     res = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": "089601"})
@@ -219,7 +219,7 @@ def _dummy_tool(tmp_path: Path, name: str) -> str:
 
 def test_js_decompile_unpacks_maps_and_extract_builds_evidence_index(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
     _prog, tid = seed_web_target(store)
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
     shared = Path(store.get_target(tid)["shared_folder"])
     jsdir = shared / "js"
     jsdir.mkdir(parents=True, exist_ok=True)
