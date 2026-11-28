@@ -36,7 +36,6 @@ from hackbot.surfaces.registry import load_surface_module
 _web_browse = load_surface_module("web", "browse")
 _web_scope = load_surface_module("web", "scope")
 _web_sweep = load_surface_module("web", "sweep")
-BrowserABroker = _web_browse.BrowserABroker
 BountyChromeSubmitter = _web_browse.BountyChromeSubmitter
 ScopeChecker = _web_scope.ScopeChecker
 _is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
@@ -71,7 +70,7 @@ _WAF_SIGNATURES = (
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
-_ASYNC_OPS = frozenset({"static", "recon", "build_start", "build_poll", "race"})
+_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
 CURL_IMPERSONATE = "chrome"
 
 _T = TypeVar("_T")
@@ -392,20 +391,17 @@ class GatewayHandler(V7Ops):
         store: HuntStore,
         *,
         config: HackbotConfig | None = None,
-        browser: BrowserABroker | None = None,
         submitter: BountyChromeSubmitter | None = None,
         http_transport: HttpTransportFn | None = None,
         async_http_transport: AsyncHttpTransportFn | None = None,
         notifier: NotifierFn | None = None,
         clock: Callable[[], float] | None = None,
         allow_local_fixture_scope: bool = False,
-        use_agent_browser: bool = False,
         dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
         subprocess_runner: hostexec.SubprocessRunner | None = None,
     ) -> None:
         self.store = store
         self.config = config or store.config
-        self.browser = browser or BrowserABroker(store, config=self.config, use_agent_browser=use_agent_browser)
         # A few at once: one slow target never holds up another agent's call. Each store write is one statement and its
         # commit (SQLite is serialized), and the rate guard takes its own lock.
         self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")
@@ -548,7 +544,7 @@ class GatewayHandler(V7Ops):
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
                 return await self._op_build_poll(run, payload)
-            return await self._op_recon(run, payload)
+            return {"ok": False, "error": f"unknown async op {op!r}"}
         except Exception as exc:
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
             return {"ok": False, "error": str(exc)}
@@ -559,14 +555,8 @@ class GatewayHandler(V7Ops):
                 return self._op_status(payload)
             if op in self.V7_SYNC_OPS:
                 return getattr(self, f"_op_{op}")(run, payload)
-            if op == "fetch":
-                return self._op_fetch(run, payload)
-            if op == "replay":
-                return self._op_replay(run, payload)
             if op == "sweep":
                 return self._op_sweep(run, payload)
-            if op == "browse":
-                return self._op_browse(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
             if op == "obs_get":
@@ -589,7 +579,7 @@ class GatewayHandler(V7Ops):
                 return self._op_session_list(run, payload)
             if op in ("oob_new", "oob_poll"):
                 return self._op_oob(run, op, payload)
-            if op in ("js_mirror", "js_decompile", "js_extract", "js_unlock_flags"):
+            if op in ("js_mirror", "js_decompile", "js_extract"):
                 return self._op_js(run, op, payload)
             if op == "jwt":
                 return self._op_jwt(run, payload)
@@ -654,25 +644,6 @@ class GatewayHandler(V7Ops):
                     continue
                 headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
                 headers[k] = v
-
-        # Optional `--via-browser` fallback: route through Browser A TLS stack when WAF blocks curl_cffi.
-        if via_browser:
-            if not self.allow_local_fixture_scope:
-                try:
-                    verify_resolved_host_public(url, resolver=self.dns_resolver)
-                except OSError as exc:
-                    self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url, "error": str(exc)})
-                    return {"ok": False, "error": f"ssrf denied: {exc}"}
-            return self.browser.run_action(
-                target_id,
-                actor,
-                "fetch_via_browser",
-                {"url": url, "method": method.upper(), "headers": headers, "body": body},
-                checker,
-                workspace_dir=self._writable_dir(run),
-                allow_local_fixture_scope=self.allow_local_fixture_scope,
-                dns_resolver=self.dns_resolver,
-            )
 
         # Every hop (including the first) is DNS-checked; every redirect hop is
         # re-checked against scope, the rate/WAF guard, and the request budget.
@@ -867,47 +838,6 @@ class GatewayHandler(V7Ops):
             {"host": host, "status": status, "freeze_s": self.config.waf_freeze_seconds, "source": source},
         )
 
-    def _op_fetch(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._execute_scoped_http(
-            run,
-            str(run["target_id"]),
-            str(payload.get("actor", "user_a")),
-            str(payload.get("method", "GET")),
-            str(payload["url"]),
-            body=payload.get("body"),
-            extra_headers=payload.get("headers"),
-            follow_redirects=bool(payload.get("follow_redirects", True)),
-            via_browser=bool(payload.get("via_browser", False)),
-        )
-
-    def _op_replay(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        flow_id = str(payload["flow_id"])
-        obs = self.store.get_observation(flow_id)
-        if not obs or obs["target_id"] != run["target_id"]:
-            return {"ok": False, "error": f"flow {flow_id} not found for target"}
-        raw: dict[str, Any] = {}
-        fpath = Path(str(obs["flow_file_ref"]))
-        if fpath.exists():
-            with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-                raw = json.loads(gz.read())
-        url = str(payload.get("url") or raw.get("url") or f"https://{obs['host']}{obs['path_shape']}")
-        method = str(payload.get("method") or obs["method"])
-        actor = str(payload.get("actor") or obs["actor_profile"])
-        muts = payload.get("mutations")
-        if isinstance(muts, list):
-            base_body = safe_json_loads(raw.get("request_body"), {}) if isinstance(raw.get("request_body"), str) else {}
-            res = self.sweeper.replay_set(
-                url,
-                method,
-                actor,
-                muts,
-                lambda a, m, u, b: self._execute_scoped_http(run, str(run["target_id"]), a, m, u, json.dumps(b) if b is not None else None, raw.get("request_headers") or None),
-                base_body=base_body,
-            )
-            return {"ok": True, "results": res}
-        body = payload.get("body") if payload.get("body") is not None else raw.get("request_body")
-        return self._execute_scoped_http(run, str(run["target_id"]), actor, method, url, body=body, extra_headers=raw.get("request_headers") or None)
-
     def _op_sweep(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         mode = str(payload.get("mode", "id_swap"))
@@ -953,44 +883,6 @@ class GatewayHandler(V7Ops):
             wf_mod = load_surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(self.store, tid, payload, caller)
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
-
-    def _op_browse(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        tid = str(run["target_id"])
-        prog, tgt, checker = self._scope_checker_for_target(tid)
-        args = dict(payload.get("args") or {})
-        # Allow top-level fields (url, selector, ref, value, js, commands, path, message, subaction, etc.)
-        for k in (
-            "url", "selector", "ref", "value", "text", "key", "js", "expression", "commands", "bail",
-            "path", "annotate", "message", "msg", "subaction", "name", "http_only", "secure", "id",
-            "fiber_id", "tool", "params", "clear", "interactive", "enable", "react_devtools", "init_scripts",
-        ):
-            if k in payload and k not in args and payload[k] is not None:
-                args[k] = payload[k]
-        if args.get("url"):
-            url_str = str(args["url"])
-            dec = checker.check_url(url_str)
-            if not dec.allowed:
-                self.store.append_event("scope_denied", {"target_id": tid, "url": url_str, "reason": dec.reason, "via": "browse"})
-                return {"ok": False, "error": f"scope denied: {dec.reason}"}
-            if not self.allow_local_fixture_scope:
-                verify_resolved_host_public(url_str, resolver=self.dns_resolver)
-            host = urlparse(url_str).hostname or ""
-            # Core-foundation §3: Browser A page loads respect WAF freeze without throttling SPA assets at 0.8 RPS.
-            remaining = self.guard.frozen_remaining(host)
-            if remaining > 0:
-                return {"ok": False, "error": f"waf_frozen ({remaining}s remaining)", "retry_after_s": remaining}
-        required_headers = dict(safe_json_loads(prog.get("required_headers_json"), {}) or {})
-        return self.browser.run_action(
-            tid,
-            str(payload.get("actor", "user_a")),
-            str(payload.get("action", "goto")),
-            args,
-            checker,
-            workspace_dir=self._writable_dir(run),
-            required_headers=required_headers,
-            allow_local_fixture_scope=self.allow_local_fixture_scope,
-            dns_resolver=self.dns_resolver,
-        )
 
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
@@ -1198,407 +1090,6 @@ class GatewayHandler(V7Ops):
             {"run_id": run["run_id"], "tool": tool, "findings": len(out.get("findings", [])), "exit_code": res.returncode},
         )
         return hostexec.bound_json_payload(out, self.config.static_max_output_bytes)
-
-    # ------------------------------------------------------------------ hb recon
-    async def _op_recon(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        action = str(payload.get("action", ""))
-        allowed = {"subdomains": {"domain"}, "archive": {"domain"}, "well_known": {"url"}, "probe": {"targets"}, "crawl": {"url", "depth"}}
-        if action not in allowed:
-            return {"ok": False, "error": f"unsupported recon action {action!r}; allowed: {list(hostexec.RECON_ACTIONS)}"}
-        if err := self._unexpected_args(payload, {"action"} | allowed[action]):
-            return err
-        if err := self._native_exec_error():
-            return err
-        tid = str(run["target_id"])
-        prog, tgt, checker = self._scope_checker_for_target(tid)
-        try:
-            await asyncio.wait_for(self.recon_slot.acquire(), timeout=self.config.recon_timeout_seconds)
-        except asyncio.TimeoutError:
-            return {"ok": False, "error": "recon queue timeout; another recon job is still running"}
-        try:
-            if action == "subdomains":
-                return await self._recon_subdomains(prog, checker, payload)
-            if action == "archive":
-                return await self._recon_archive(prog, checker, payload)
-            if action == "well_known":
-                loop = asyncio.get_running_loop()
-                return await loop.run_in_executor(self._sync_worker, self._well_known_sweep, run, tid, payload)
-            if action == "probe":
-                return await self._recon_probe(prog, tid, checker, payload)
-            return await self._recon_crawl(prog, tid, checker, payload)
-        finally:
-            self.recon_slot.release()
-
-    async def _recon_archive(self, prog: dict[str, Any], checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
-        """Passive historical-URL discovery via gau (archive providers only); in-scope URLs merged into twin routes."""
-        try:
-            domain = hostexec.normalize_hostname(payload.get("domain"))
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        if not checker.check_url(f"https://{domain}/").allowed and not checker.check_url(f"https://sub.{domain}/").allowed:
-            self.store.append_event("scope_denied", {"domain": domain, "via": "recon_archive"})
-            return {"ok": False, "error": "scope denied: domain not in program scope"}
-        urls: set[str] = set()
-        dropped = 0
-        max_rows = self.config.recon_max_rows
-
-        def on_line(line: str) -> bool:
-            nonlocal dropped
-            row = hostexec.parse_json_line(line)
-            u = str((row.get("url") if row else line) or "").strip()
-            if not u or "://" not in u:
-                return True
-            if checker.check_url(u).allowed:
-                urls.add(u[:300])
-            else:
-                dropped += 1
-            return len(urls) < max_rows
-
-        res = await self._run_recon_tool(hostexec.build_gau_argv(self.config, domain), on_line)
-        found = sorted(urls)
-        if found:
-            self.store.merge_twin_sidecar(str(prog["handle"]), "routes", sorted({canonical_path_shape(u) for u in found}))
-        self.store.append_event("recon_archive", {"domain": domain, "urls": len(found), "dropped": dropped})
-        return {
-            "ok": not res.timed_out or bool(found),
-            "action": "archive",
-            "domain": domain,
-            "urls": found[:200],
-            "count": len(found),
-            "out_of_scope_dropped": dropped,
-            "truncated": res.stopped_early,
-            "timed_out": res.timed_out,
-        }
-
-    def _well_known_sweep(self, run: dict[str, Any], tid: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Probe ~25 curated well-known paths at <= 0.8 RPS, dropping any that match the app's soft-404 baseline."""
-        base_url = str(payload.get("url") or "")
-        _prog, _tgt, checker = self._scope_checker_for_target(tid)
-        dec = checker.check_url(base_url)
-        if not dec.allowed:
-            return {"ok": False, "error": f"scope denied: {dec.reason}"}
-        parsed = urlparse(base_url)
-        origin = f"{parsed.scheme or 'https'}://{parsed.netloc}"
-
-        def caller(a: str, m: str, u: str, b: Any) -> dict[str, Any]:
-            body = b if (b is None or isinstance(b, str)) else json.dumps(b)
-            return self._execute_scoped_http(run, tid, a, m, u, body)
-
-        soft = self.sweeper.calibrate_soft404(base_url, caller)
-        baseline_sig = soft.get("baseline_sig")
-        hits: list[dict[str, Any]] = []
-        min_interval = 1.0 / 0.8  # >= 1.25s between requests
-        for path in hostexec.WELL_KNOWN_PATHS:
-            time.sleep(min_interval)
-            reply = caller("user_a", "GET", origin + path, None)
-            if reply.get("ok") is False and reply.get("flow_id") is None:
-                err = str(reply.get("error", ""))
-                hits.append({"path": path, "error": err})
-                if any(k in err for k in ("waf_frozen", "rate_limit", "budget")):
-                    break
-                continue
-            status = int(reply.get("status", 0))
-            is_soft = bool(soft.get("soft404")) and _web_sweep.body_signature(_web_sweep.receipt_body(reply)) == baseline_sig
-            if 200 <= status < 400 and not is_soft:
-                hits.append({"path": path, "status": status, "flow_id": reply.get("flow_id"), "size_bytes": reply.get("size_bytes")})
-        real = [h for h in hits if h.get("status")]
-        self.store.append_event("recon_well_known", {"target_id": tid, "hits": len(real), "soft404": bool(soft.get("soft404"))})
-        return {"ok": True, "action": "well_known", "base_url": base_url, "soft404": bool(soft.get("soft404")), "hits": hits, "paths_probed": len(hostexec.WELL_KNOWN_PATHS)}
-
-    def _recon_headers(self, prog: dict[str, Any]) -> list[tuple[str, str]]:
-        required = safe_json_loads(prog.get("required_headers_json"), {}) or {}
-        return hostexec.sanitize_recon_headers(required if isinstance(required, dict) else {}, self.config.recon_user_agent)
-
-    def _admit_live_target(self, checker: ScopeChecker, url: str) -> str | None:
-        """Scope + resolved-IP + WAF-freeze admission for a target a recon tool will contact."""
-        dec = checker.check_url(url)
-        if not dec.allowed:
-            return f"scope denied: {dec.reason}"
-        if not self.allow_local_fixture_scope:
-            try:
-                verify_resolved_host_public(url, resolver=self.dns_resolver)
-            except OSError as exc:
-                return f"ssrf denied: {exc}"
-        host = urlparse(url).hostname or ""
-        remaining = self.guard.frozen_remaining(host)
-        if remaining > 0:
-            return f"waf_frozen ({remaining}s remaining)"
-        return None
-
-    async def _run_recon_tool(
-        self,
-        tool_argv: list[str],
-        on_line: hostexec.LineCallback,
-        *,
-        extra_ro_binds: list[tuple[str, str]] | None = None,
-    ) -> hostexec.ProcResult:
-        argv, _env = hostexec.wrap_recon_argv(self.config, tool_argv, extra_ro_binds=extra_ro_binds or [])
-        return await self.subprocess_runner(
-            argv,
-            env=hostexec.host_launch_env(),
-            timeout_s=float(self.config.recon_timeout_seconds),
-            on_stdout_line=on_line,
-        )
-
-    async def _recon_subdomains(self, prog: dict[str, Any], checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            domain = hostexec.normalize_hostname(payload.get("domain"))
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        dec = checker.check_url(f"https://{domain}/")
-        if not dec.allowed and not checker.check_url(f"https://sub.{domain}/").allowed:
-            self.store.append_event("scope_denied", {"domain": domain, "reason": dec.reason, "via": "recon_subdomains"})
-            return {"ok": False, "error": f"scope denied: {dec.reason}"}
-
-        hosts: set[str] = set()
-        dropped = 0
-        max_rows = self.config.recon_max_rows
-
-        def on_line(line: str) -> bool:
-            nonlocal dropped
-            row = hostexec.parse_json_line(line)
-            raw_host = row.get("host") if row else line
-            try:
-                host = hostexec.normalize_hostname(raw_host)
-            except ValueError:
-                return True
-            if checker.check_url(f"https://{host}/").allowed:
-                hosts.add(host)
-            else:
-                dropped += 1
-            return len(hosts) < max_rows
-
-        binds: list[tuple[str, str]] = []
-        provider = None
-        if self.config.subfinder_provider_config.is_file():
-            provider = "/tmp/subfinder-provider-config.yaml"
-            binds.append((str(self.config.subfinder_provider_config), provider))
-        res = await self._run_recon_tool(
-            hostexec.build_subfinder_argv(self.config, domain, provider_config=provider), on_line, extra_ro_binds=binds
-        )
-        found = sorted(hosts)
-        if found:
-            self.store.merge_twin_sidecar(str(prog["handle"]), "hosts", found)
-        self.store.append_event("recon_subdomains", {"domain": domain, "hosts": len(found), "dropped": dropped})
-        return {
-            "ok": not res.timed_out or bool(found),
-            "action": "subdomains",
-            "domain": domain,
-            "hosts": found,
-            "count": len(found),
-            "out_of_scope_dropped": dropped,
-            "truncated": res.stopped_early,
-            "timed_out": res.timed_out,
-        }
-
-    def _persist_recon_observation(self, target_id: str, tool: str, url: str, method: str, status: int, row: dict[str, Any], *, unreliable: bool) -> str:
-        flow_id = new_ulid("flow_")
-        self.config.flows_dir.mkdir(parents=True, exist_ok=True)
-        flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
-        row_json = json.dumps(row, ensure_ascii=True, default=str)
-        with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-            gz.write(json.dumps({"url": url, "method": method, "actor": "recon", "status": status, "source": tool, "row": row}, ensure_ascii=True, default=str))
-        resp_headers = (row.get("response") or {}).get("headers") or {}
-        content_type = row.get("content_type") or header_get(resp_headers, "content-type") or header_get(resp_headers, "content_type")
-        self.store.insert_observation(
-            Observation(
-                flow_id=flow_id,
-                ts=utc_now_iso(),
-                target_id=target_id,
-                actor_profile="recon",
-                host=urlparse(url).hostname or "",
-                method=method,
-                path_shape=canonical_path_shape(url),
-                status=status,
-                content_type=str(content_type) if content_type else None,
-                body_hash=sha256_text(row_json),
-                body_len=int(row.get("content_length") or 0) if str(row.get("content_length") or "0").isdigit() else 0,
-                flow_file_ref=str(flow_path),
-                scope_status="in_scope",
-                unreliable=1 if unreliable else 0,
-            )
-        )
-        return flow_id
-
-    def _finish_recon_waf(self, prog: dict[str, Any], tid: str, waf_hits: dict[str, int], tool: str) -> None:
-        for host, status in waf_hits.items():
-            self._record_waf_freeze(prog, tid, host, status, source=f"recon:{tool}")
-
-    async def _recon_probe(self, prog: dict[str, Any], tid: str, checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
-        targets = payload.get("targets")
-        if not isinstance(targets, list) or not targets:
-            return {"ok": False, "error": "targets must be a non-empty list"}
-        if len(targets) > self.config.recon_max_probe_targets:
-            return {"ok": False, "error": f"at most {self.config.recon_max_probe_targets} probe targets per call"}
-        admitted: list[tuple[str, str]] = []
-        rejected: list[dict[str, str]] = []
-        for t in targets:
-            try:
-                arg, url = hostexec.normalize_recon_target(t)
-            except ValueError as exc:
-                rejected.append({"target": str(t)[:200], "reason": str(exc)})
-                continue
-            if reason := self._admit_live_target(checker, url):
-                rejected.append({"target": str(t)[:200], "reason": reason})
-                continue
-            admitted.append((arg, url))
-        if not admitted:
-            return {"ok": False, "error": "no probe targets passed scope/SSRF/WAF admission", "rejected": rejected}
-
-        rate = hostexec.recon_rate_args(self.config.recon_rps(float(prog["max_rps"])))
-        hosts = sorted({urlparse(u).hostname or "" for _, u in admitted})
-        rows: list[tuple[str, int, dict[str, Any]]] = []
-        waf_hits: dict[str, int] = {}
-        dropped = 0
-        max_rows = self.config.recon_max_rows
-
-        def on_line(line: str) -> bool:
-            nonlocal dropped
-            row = hostexec.parse_json_line(line)
-            if row is None:
-                return True
-            url = str(row.get("url") or "")
-            status = int(row.get("status_code") or 0) if str(row.get("status_code") or "0").isdigit() else 0
-            host = urlparse(url).hostname or (hosts[0] if len(hosts) == 1 else "")
-            if is_waf_response(status, json.dumps(row, default=str)):
-                waf_hits[host] = status
-                rows.append((url, status, row))
-                return False
-            if not url or not checker.check_url(url).allowed:
-                dropped += 1
-                return True
-            rows.append((url, status, row))
-            return len(rows) < max_rows
-
-        self.guard.lease(hosts)
-        try:
-            res = await self._run_recon_tool(
-                hostexec.build_pd_httpx_argv(self.config, [a for a, _ in admitted], rate, self._recon_headers(prog)), on_line
-            )
-        finally:
-            self.guard.release(hosts)
-        if not waf_hits and b"429" in res.stderr and b"too many requests" in res.stderr.lower():
-            waf_hits.update({h: 429 for h in hosts})
-
-        results = []
-        for url, status, row in rows:
-            flow_id = self._persist_recon_observation(tid, "pd-httpx", url, "GET", status, row, unreliable=bool(waf_hits))
-            results.append(
-                {
-                    "flow_id": flow_id,
-                    "url": url,
-                    "status_code": status,
-                    "title": str(row.get("title") or "")[:200],
-                    "webserver": str(row.get("webserver") or "")[:100],
-                    "content_type": str(row.get("content_type") or "")[:100],
-                    "location": str(row.get("location") or "")[:300],
-                }
-            )
-        live = sorted({urlparse(u).hostname or "" for u, s, _ in rows if s and not waf_hits} - {""})
-        if live:
-            self.store.merge_twin_sidecar(str(prog["handle"]), "hosts", live)
-        self._finish_recon_waf(prog, tid, waf_hits, "pd-httpx")
-        self.store.append_event("recon_probe", {"target_id": tid, "rows": len(results), "waf_hosts": sorted(waf_hits)})
-        return {
-            "ok": not waf_hits,
-            "error": "waf_frozen" if waf_hits else None,
-            "action": "probe",
-            "results": results,
-            "rejected": rejected,
-            "out_of_scope_dropped": dropped,
-            "waf_hosts": sorted(waf_hits),
-            "truncated": res.stopped_early and not waf_hits,
-            "timed_out": res.timed_out,
-            "rate_limit_minute": rate.rate_limit_minute,
-        }
-
-    async def _recon_crawl(self, prog: dict[str, Any], tid: str, checker: ScopeChecker, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            _, url = hostexec.normalize_recon_target(payload.get("url"), require_url=True)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        try:
-            depth = int(payload.get("depth", 2))
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "depth must be an integer"}
-        if not 1 <= depth <= self.config.recon_max_crawl_depth:
-            return {"ok": False, "error": f"depth must be between 1 and {self.config.recon_max_crawl_depth}"}
-        if reason := self._admit_live_target(checker, url):
-            return {"ok": False, "error": reason}
-
-        host = urlparse(url).hostname or ""
-        rate = hostexec.recon_rate_args(self.config.recon_rps(float(prog["max_rps"])))
-        seen: set[str] = set()
-        rows: list[tuple[str, str, int, dict[str, Any]]] = []
-        waf_hits: dict[str, int] = {}
-        dropped = 0
-        max_rows = max(1, self.config.recon_max_rows)
-
-        def on_line(line: str) -> bool:
-            nonlocal dropped
-            row = hostexec.parse_json_line(line)
-            if row is None:
-                return True
-            req = row.get("request") if isinstance(row.get("request"), dict) else {}
-            resp = row.get("response") if isinstance(row.get("response"), dict) else {}
-            endpoint = str(req.get("endpoint") or "")
-            method = str(req.get("method") or "GET").upper()[:10]
-            status = int(resp.get("status_code") or 0) if str(resp.get("status_code") or "0").isdigit() else 0
-            if is_waf_response(status, json.dumps(resp, default=str)):
-                waf_hits[urlparse(endpoint).hostname or host] = status
-                return False
-            if not endpoint or endpoint in seen:
-                return True
-            if not checker.check_url(endpoint).allowed:
-                dropped += 1
-                return True
-            seen.add(endpoint)
-            rows.append((endpoint, method, status, {"request": {k: req.get(k) for k in ("method", "endpoint", "tag", "attribute", "source")}, "response": {"status_code": status, "headers": resp.get("headers") or {}}}))
-            return len(rows) < max_rows
-
-        self.guard.lease([host])
-        try:
-            res = await self._run_recon_tool(
-                hostexec.build_katana_argv(
-                    self.config,
-                    url,
-                    depth,
-                    rate,
-                    self._recon_headers(prog),
-                    blocked_paths=checker.blocked_paths,
-                    excluded=checker.exclude,
-                    crawl_seconds=self.config.recon_timeout_seconds - 30,
-                ),
-                on_line,
-            )
-        finally:
-            self.guard.release([host])
-        if not waf_hits and b"429" in res.stderr and b"too many requests" in res.stderr.lower():
-            waf_hits[host] = 429
-
-        results = []
-        routes: list[str] = []
-        for endpoint, method, status, row in rows:
-            flow_id = self._persist_recon_observation(tid, "katana", endpoint, method, status, row, unreliable=bool(waf_hits))
-            results.append({"flow_id": flow_id, "url": endpoint, "method": method, "status_code": status})
-            routes.append(f"{urlparse(endpoint).hostname}{canonical_path_shape(endpoint)}")
-        if routes:
-            self.store.merge_twin_sidecar(str(prog["handle"]), "routes", routes)
-        self._finish_recon_waf(prog, tid, waf_hits, "katana")
-        self.store.append_event("recon_crawl", {"target_id": tid, "url": url, "rows": len(results), "waf_hosts": sorted(waf_hits)})
-        return {
-            "ok": not waf_hits,
-            "error": "waf_frozen" if waf_hits else None,
-            "action": "crawl",
-            "url": url,
-            "depth": depth,
-            "results": results,
-            "out_of_scope_dropped": dropped,
-            "waf_hosts": sorted(waf_hits),
-            "truncated": res.stopped_early and not waf_hits,
-            "timed_out": res.timed_out,
-            "rate_limit_minute": rate.rate_limit_minute,
-        }
 
 
 class GatewayServer:

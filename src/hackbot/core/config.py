@@ -120,12 +120,13 @@ NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-NATIVE_WEB_CORE_TOOLS: tuple[str, ...] = ("hb-http", "hb-browse", "hb-state", "hb-finding")
+# Native Hackbot tools for web roles: HTTP/browser/recon run natively via local transparent WebScopeProxy;
+# gateway tools remain strictly for state, findings/verdicts, and deterministic sweep/race/OOB engines.
+NATIVE_WEB_CORE_TOOLS: tuple[str, ...] = ("hb-state", "hb-finding")
 NATIVE_WEB_DEFERRED_TOOLS: tuple[str, ...] = (
     "hb-sweep-authz-fk-workflow",
     "hb-race-burst",
     "hb-oob-canary",
-    "hb-recon-js-subdomains",
 )
 
 
@@ -148,13 +149,13 @@ def restrict_tool_ids_for(
                     if t not in tools:
                         tools.append(t)
             else:
-                # Strict 0-RPS offline white-box mode (e.g., Variant 06 web_broad analyst): zero HTTP/browser/recon tools.
+                # Strict 0-RPS offline white-box mode (e.g., Variant 06 web_broad analyst): zero live network tools.
                 tools = [t for t in tools if t != "web_search"]
                 for t in ("hb-state", "hb-finding"):
                     if t not in tools:
                         tools.append(t)
         elif role == "verifier":
-            for t in ("hb-http", "hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli"):
+            for t in ("hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli"):
                 if t not in tools:
                     tools.append(t)
         elif role == "jury":

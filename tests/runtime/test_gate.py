@@ -166,22 +166,3 @@ def test_cli_status_json(tmp_path: Path) -> None:
     st = subprocess.run([sys.executable, "-m", "hackbot", "status", "--json"], cwd=repo_root, env=env, capture_output=True, text=True, check=True)
     out = json.loads(st.stdout)
     assert out["ok"] is True and out["candidates"] == [] and out["reports"] == []
-
-
-def test_cli_browse_and_replay_flags() -> None:
-    from hackbot.cli import build_parser, dispatch
-
-    class RecordingClient:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, dict[str, Any]]] = []
-
-        def call(self, op: str, **params: Any) -> dict[str, Any]:
-            self.calls.append((op, params))
-            return {"ok": True}
-
-    parser = build_parser()
-    cl = RecordingClient()
-    dispatch(parser.parse_args(["browse", "user_a", "goto", "--url", "https://api.example.com/app"]), cl)  # type: ignore[arg-type]
-    dispatch(parser.parse_args(["replay", "flow_1", "--set", "role=admin"]), cl)  # type: ignore[arg-type]
-    assert cl.calls[0] == ("browse", {"action": "goto", "actor": "user_a", "args": {"url": "https://api.example.com/app"}})
-    assert cl.calls[1][0] == "replay" and cl.calls[1][1]["mutations"] == [{"role": "admin"}]

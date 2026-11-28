@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from hackbot.gateway.airgap import bwrap_argv, find_token_file
+from hackbot.gateway.airgap import HB_SOCKET_PATH, bwrap_argv, find_token_file, sandbox_socket_path
 
 DAEMON_POLICY = Path(
     os.environ.get("HACKBOT_DAEMON_REPO", str(Path.home() / "Documents/Projects/daemon"))
@@ -79,6 +79,30 @@ def test_matches_daemon_bwrap_argv(tmp_path: Path) -> None:
             extra_read_only=case.get("extraReadOnly", ()),
         )
         assert got == want, json.dumps(case)
+
+
+def _pairs(argv: list[str], flag: str) -> list[tuple[str, str]]:
+    return [(argv[i + 1], argv[i + 2]) for i, tok in enumerate(argv) if tok == flag and i + 2 < len(argv)]
+
+
+def test_socket_path_defaults_to_shared_run_socket() -> None:
+    assert sandbox_socket_path(None) == HB_SOCKET_PATH
+    assert sandbox_socket_path({}) == HB_SOCKET_PATH
+    argv = bwrap_argv(None, "/w", ["hb", "status"], "tok")
+    assert ("--bind-try" in argv) and (HB_SOCKET_PATH, HB_SOCKET_PATH) in _pairs(argv, "--bind-try")
+    assert ("HB_SOCKET", HB_SOCKET_PATH) in _pairs(argv, "--setenv")
+
+
+def test_socket_path_override_isolates_the_variant_gateway() -> None:
+    sock = "/tmp/hackbot-var-04-solo.sock"
+    assert sandbox_socket_path({"socketPath": sock}) == sock
+    argv = bwrap_argv({"socketPath": sock}, "/w", ["hb", "status"], "tok")
+    # bound into the sandbox at the same path connect(2) uses, and exposed as HB_SOCKET
+    assert (sock, sock) in _pairs(argv, "--bind-try")
+    assert ("HB_SOCKET", sock) in _pairs(argv, "--setenv")
+    # the shared production socket must not leak in when overridden
+    assert (HB_SOCKET_PATH, HB_SOCKET_PATH) not in _pairs(argv, "--bind-try")
+    assert ("HB_SOCKET", HB_SOCKET_PATH) not in _pairs(argv, "--setenv")
 
 
 def test_token_file_found_from_inside_the_work_folder(tmp_path: Path) -> None:

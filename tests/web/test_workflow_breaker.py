@@ -191,6 +191,11 @@ def _seed_loopback_target(store: HuntStore, cfg: HackbotConfig, base_url: str) -
 def test_workflow_breaker_stitches_and_detects_step_skip_and_ignores_guarded_and_noop_decoys(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
+    import asyncio
+    import threading
+    import httpx
+    from hackbot.surfaces.web.proxy import WebScopeProxy
+
     srv, base_url = _start_workflow_lab()
     try:
         tid = _seed_loopback_target(store, tmp_cfg, base_url)
@@ -210,42 +215,69 @@ def test_workflow_breaker_stitches_and_detects_step_skip_and_ignores_guarded_and
             notifier=lambda *a: None,
         )
 
-        # 1. Walk vulnerable 3-step checkout normally as user_a -> passive stitching creates workflow automatically!
-        r1 = gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/vuln/orders"})
-        oid_v = r1["auto_ids"][0]["value"]
-        gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/vuln/orders/{oid_v}/pay"})
-        gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/vuln/orders/{oid_v}/finalize"})
+        # Start transparent WebScopeProxy -> native httpx traffic passively stitches 3-step workflows!
+        proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
+        ready = threading.Event()
+        holder: dict[str, Any] = {}
+        loop = asyncio.new_event_loop()
 
-        wfs = store.list_workflows(tid)
-        vuln_wf = next(w for w in wfs if "/api/vuln/orders" in w["name"])
-        assert len(json.loads(vuln_wf["steps_json"])) == 3
+        def _bg() -> None:
+            asyncio.set_event_loop(loop)
 
-        # Run `hb sweep workflow <wf_id>` -> MUST detect step_skip, replay_after_revoke, and mid_flow_actor_swap!
-        sw_vuln = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "workflow", "workflow_id": vuln_wf["workflow_id"]})
-        assert sw_vuln["ok"] is True and sw_vuln["broken"] is True
-        assert "WORKFLOW_BROKEN:step_skip" in sw_vuln["signals"]
-        assert "WORKFLOW_BROKEN:mid_flow_actor_swap" in sw_vuln["signals"]
-        assert "WORKFLOW_BROKEN:replay_after_revoke" in sw_vuln["signals"]
+            async def _main() -> None:
+                await proxy.start()
+                holder["stop"] = asyncio.Event()
+                ready.set()
+                await holder["stop"].wait()
+                await proxy.stop()
 
-        # 2. Walk properly state-guarded decoy -> 0 false alarms!
-        s1 = gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/safe/orders"})
-        oid_s = s1["auto_ids"][0]["value"]
-        gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/safe/orders/{oid_s}/pay"})
-        gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/safe/orders/{oid_s}/finalize"})
+            loop.run_until_complete(_main())
+            loop.close()
 
-        safe_wf = next(w for w in store.list_workflows(tid) if "/api/safe/orders" in w["name"])
-        sw_safe = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "workflow", "workflow_id": safe_wf["workflow_id"]})
-        assert sw_safe["ok"] is True and sw_safe["broken"] is False and sw_safe["signals"] == []
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start()
+        assert ready.wait(timeout=5.0)
+        try:
+            with httpx.Client(proxy=proxy.url, timeout=10.0) as client:
+                # 1. Walk vulnerable 3-step checkout natively via proxy -> passive stitching creates workflow!
+                r1 = client.post(f"{base_url}/api/vuln/orders", headers={"X-HB-Actor": "user_a"})
+                oid_v = r1.json()["order_id"]
+                client.post(f"{base_url}/api/vuln/orders/{oid_v}/pay", headers={"X-HB-Actor": "user_a"})
+                client.post(f"{base_url}/api/vuln/orders/{oid_v}/finalize", headers={"X-HB-Actor": "user_a"})
 
-        # 3. Walk HTTP-200 silent-noop decoy -> 0 false alarms!
-        n1 = gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/noop/orders"})
-        oid_n = n1["auto_ids"][0]["value"]
-        gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/noop/orders/{oid_n}/pay"})
-        gw.handle_rpc({"token": tok, "op": "fetch", "actor": "user_a", "method": "POST", "url": f"{base_url}/api/noop/orders/{oid_n}/finalize"})
+                wfs = store.list_workflows(tid)
+                vuln_wf = next(w for w in wfs if "/api/vuln/orders" in w["name"])
+                assert len(json.loads(vuln_wf["steps_json"])) == 3
 
-        noop_wf = next(w for w in store.list_workflows(tid) if "/api/noop/orders" in w["name"])
-        sw_noop = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "workflow", "workflow_id": noop_wf["workflow_id"]})
-        assert sw_noop["ok"] is True and sw_noop["broken"] is False and sw_noop["signals"] == []
+                # Run `hb sweep workflow <wf_id>` -> MUST detect step_skip, replay_after_revoke, and mid_flow_actor_swap!
+                sw_vuln = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "workflow", "workflow_id": vuln_wf["workflow_id"]})
+                assert sw_vuln["ok"] is True and sw_vuln["broken"] is True
+                assert "WORKFLOW_BROKEN:step_skip" in sw_vuln["signals"]
+                assert "WORKFLOW_BROKEN:mid_flow_actor_swap" in sw_vuln["signals"]
+                assert "WORKFLOW_BROKEN:replay_after_revoke" in sw_vuln["signals"]
+
+                # 2. Walk properly state-guarded decoy -> 0 false alarms!
+                s1 = client.post(f"{base_url}/api/safe/orders", headers={"X-HB-Actor": "user_a"})
+                oid_s = s1.json()["order_id"]
+                client.post(f"{base_url}/api/safe/orders/{oid_s}/pay", headers={"X-HB-Actor": "user_a"})
+                client.post(f"{base_url}/api/safe/orders/{oid_s}/finalize", headers={"X-HB-Actor": "user_a"})
+
+                safe_wf = next(w for w in store.list_workflows(tid) if "/api/safe/orders" in w["name"])
+                sw_safe = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "workflow", "workflow_id": safe_wf["workflow_id"]})
+                assert sw_safe["ok"] is True and sw_safe["broken"] is False and sw_safe["signals"] == []
+
+                # 3. Walk HTTP-200 silent-noop decoy -> 0 false alarms!
+                n1 = client.post(f"{base_url}/api/noop/orders", headers={"X-HB-Actor": "user_a"})
+                oid_n = n1.json()["order_id"]
+                client.post(f"{base_url}/api/noop/orders/{oid_n}/pay", headers={"X-HB-Actor": "user_a"})
+                client.post(f"{base_url}/api/noop/orders/{oid_n}/finalize", headers={"X-HB-Actor": "user_a"})
+
+                noop_wf = next(w for w in store.list_workflows(tid) if "/api/noop/orders" in w["name"])
+                sw_noop = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "workflow", "workflow_id": noop_wf["workflow_id"]})
+                assert sw_noop["ok"] is True and sw_noop["broken"] is False and sw_noop["signals"] == []
+        finally:
+            loop.call_soon_threadsafe(holder["stop"].set)
+            th.join(timeout=5.0)
     finally:
         srv.shutdown()
         srv.server_close()

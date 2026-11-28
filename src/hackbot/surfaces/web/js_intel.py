@@ -124,8 +124,6 @@ def handle_js_op(handler: "GatewayHandler", run: dict[str, Any], op: str, payloa
         return _decompile(handler, run, payload)
     if op == "js_extract":
         return _extract(handler, run, payload)
-    if op == "js_unlock_flags":
-        return _unlock_flags(handler, run, payload)
     return {"ok": False, "error": f"unknown js op {op!r}"}
 
 
@@ -353,17 +351,3 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
         "evidence_index": str(idx_path),
         "unknowns": unknowns,
     }
-
-
-def _unlock_flags(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    """Dark-launch flag unlock via Browser A `--init-script` (full driver lands in T4.1; delegates to the broker)."""
-    target_id = str(run["target_id"])
-    _prog, _tgt, checker = handler._scope_checker_for_target(target_id)
-    return handler.browser.run_action(
-        target_id,
-        str(payload.get("actor", "user_a")),
-        "unlock_flags",
-        {"url": payload.get("url")},
-        checker,
-        workspace_dir=handler._writable_dir(run),
-    )

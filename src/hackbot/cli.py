@@ -29,12 +29,12 @@ OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
-    "fetch", "replay", "sweep", "browse", "obs", "obj", "recon",
+    "sweep", "obs", "obj",
     "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "fetch", "replay", "sweep", "browse", "obs", "obj", "race", "oob",
+    "sweep", "obs", "obj", "race", "oob",
     "js", "jwt", "proto", "evidence-index", "session",
 })
 BUILD_POLL_S = 0.5
@@ -173,31 +173,6 @@ def status() -> dict[str, Any]:
     return _default_client().call("status")
 
 
-def fetch(
-    url: str,
-    *,
-    method: str = "GET",
-    actor: str = "user_a",
-    headers: dict[str, str] | None = None,
-    body: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call("fetch", url=url, method=method, actor=actor, headers=headers, body=body)
-
-
-def replay(
-    flow_id: str,
-    *,
-    url: str | None = None,
-    method: str | None = None,
-    actor: str | None = None,
-    body: str | None = None,
-    mutations: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "replay", flow_id=flow_id, url=url, method=method, actor=actor, body=body, mutations=mutations
-    )
-
-
 def sweep(
     url: str,
     *,
@@ -209,15 +184,6 @@ def sweep(
     return _default_client().call(
         "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe
     )
-
-
-def browse(
-    action: str,
-    *,
-    actor: str = "user_a",
-    args: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    return _default_client().call("browse", action=action, actor=actor, args=args or {})
 
 
 def obs_list(*, limit: int = 50) -> dict[str, Any]:
@@ -281,18 +247,6 @@ def static_semgrep(subpath: str, *, ruleset: str = "default") -> dict[str, Any]:
 
 def static_slither(subpath: str) -> dict[str, Any]:
     return _default_client().call("static", tool="slither", subpath=subpath)
-
-
-def recon_subdomains(domain: str) -> dict[str, Any]:
-    return _default_client().call("recon", action="subdomains", domain=domain)
-
-
-def recon_probe(targets: list[str]) -> dict[str, Any]:
-    return _default_client().call("recon", action="probe", targets=list(targets))
-
-
-def recon_crawl(url: str, *, depth: int = 2) -> dict[str, Any]:
-    return _default_client().call("recon", action="crawl", url=url, depth=depth)
 
 
 # ---------------------------------------------------------------------------- host helpers
@@ -532,7 +486,6 @@ def _cap_builds_slice(store: Any) -> None:
 
 
 def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotConfig) -> dict[str, Any]:
-    import shutil
     from hackbot.gateway.server import GatewayHandler, GatewayServer
     from hackbot.core.store import HuntStore
 
@@ -541,14 +494,10 @@ def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotCo
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     _cap_builds_slice(store)
-    use_real_browser = bool(cfg.agent_browser_bin) and (
-        Path(cfg.agent_browser_bin).exists() or shutil.which(cfg.agent_browser_bin) is not None
-    )
     handler = GatewayHandler(
         store,
         config=cfg,
         allow_local_fixture_scope=allow_local_scope,
-        use_agent_browser=use_real_browser,
     )
     server = GatewayServer(handler, socket_path=Path(socket_path) if socket_path else None)
     try:
@@ -766,30 +715,6 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
 
-    # fetch
-    ft = _add("fetch", help="Scoped HTTP fetch through gateway")
-    ft.add_argument("url")
-    ft.add_argument("-X", "--method", default="GET")
-    ft.add_argument("--actor", default="user_a")
-    ft.add_argument("-H", "--header", action="append", default=[])
-    ft.add_argument("--body", default=None)
-    ft.add_argument("--body-file", default=None, help="Read raw request body from file (zero shell quoting)")
-    ft.add_argument("--json-stdin", action="store_true", help="Read raw request body from stdin")
-    ft.add_argument("--no-follow", action="store_true", help="Return 3xx responses instead of following in-scope redirects")
-    ft.add_argument("--via-browser", action="store_true", help="Route through Browser A TLS stack when WAF blocks curl_cffi")
-
-    # replay
-    rp = _add("replay", help="Replay observation or run mutation batch")
-    rp.add_argument("flow_id")
-    rp.add_argument("--url", default=None)
-    rp.add_argument("-X", "--method", default=None)
-    rp.add_argument("--actor", default=None)
-    rp.add_argument("--body", default=None)
-    rp.add_argument("--body-file", default=None)
-    rp.add_argument("--json-stdin", action="store_true")
-    rp.add_argument("--mutations-json", default=None)
-    rp.add_argument("--set", action="append", default=[], help="Mutation key=value override")
-
     # sweep
     sw = _add("sweep", help="Multi-actor authorization, FK-graft, soft404, or workflow sweep")
     sw.add_argument("target", help="URL, flow_id, or workflow_id depending on --mode")
@@ -835,9 +760,6 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     js_e = js_sub.add_parser("extract")
     js_e.add_argument("path", nargs="?", default=None)
     js_e.add_argument("--diff-prev", action="store_true")
-    js_u = js_sub.add_parser("unlock-flags")
-    js_u.add_argument("url")
-    js_u.add_argument("--actor", default="user_a")
 
     # jwt & proto
     jwt_p = _add("jwt", help="Offline JWT inspection and mutation generator")
@@ -853,15 +775,6 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
     pr_d = pr_sub.add_parser("decode")
     pr_d.add_argument("data", help="Base64/hex payload or file path")
-
-    # browse
-    br = _add("browse", help="Host Browser A agent-browser broker command")
-    br.add_argument("first", help="action, or actor when action follows")
-    br.add_argument("second", nargs="?", default=None, help="optional action when actor is positional")
-    br.add_argument("--actor", default=None)
-    br.add_argument("--url", default=None)
-    br.add_argument("--selector", default=None)
-    br.add_argument("--args-json", default=None)
 
     # obs & evidence-index
     ob = _add("obs", help="List or inspect captured observations")
@@ -1007,21 +920,6 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     sa_sl = sa_sub.add_parser("slither", help="slither (foundry framework, FFI disabled, offline)")
     sa_sl.add_argument("subpath", help="Foundry project path relative to the run workspace")
 
-    # recon (host-run, scope-checked, rate-capped)
-    rc = _add("recon", help="Scope-checked, rate-capped recon through the gateway")
-    rc_sub = rc.add_subparsers(dest="sub", required=True)
-    rc_sd = rc_sub.add_parser("subdomains", help="Passive subdomain discovery (subfinder)")
-    rc_sd.add_argument("domain")
-    rc_ar = rc_sub.add_parser("archive", help="Passive historical URL archive discovery (gau)")
-    rc_ar.add_argument("domain")
-    rc_wk = rc_sub.add_parser("well-known", help="Curated ~25-path high-signal probe (soft404-filtered, <=0.8 RPS)")
-    rc_wk.add_argument("url")
-    rc_pr = rc_sub.add_parser("probe", help="HTTP liveness probe (pd-httpx)")
-    rc_pr.add_argument("targets", nargs="+", help="Hosts or http(s) URLs")
-    rc_cr = rc_sub.add_parser("crawl", help="Standard-mode crawl of one URL (katana)")
-    rc_cr.add_argument("url")
-    rc_cr.add_argument("--depth", type=int, default=2, choices=range(1, 4), metavar="{1,2,3}")
-
     if surf in ("web", "code"):
         sub.metavar = "{" + ",".join(visible_cmds) + "}"
     return p
@@ -1094,38 +992,6 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return _run_orchestrator(args, config)
     if cmd == "status":
         return _host_status(config, cl)
-    if cmd == "fetch":
-        body = _read_body_arg(args.body, args.body_file, args.json_stdin)
-        extra_fetch: dict[str, Any] = {}
-        if args.via_browser:
-            extra_fetch["via_browser"] = True
-        return cl.call(
-            "fetch",
-            url=args.url,
-            method=args.method,
-            actor=args.actor,
-            headers=_parse_headers(args.header) or None,
-            body=body,
-            follow_redirects=False if args.no_follow else None,
-            **extra_fetch,
-        )
-    if cmd == "replay":
-        body = _read_body_arg(args.body, args.body_file, args.json_stdin)
-        muts = json.loads(args.mutations_json) if args.mutations_json else None
-        if args.set:
-            set_dict: dict[str, Any] = {}
-            for item in args.set:
-                if "=" not in item:
-                    raise HbError(f"invalid --set {item!r}; expected key=value")
-                k, v = item.split("=", 1)
-                set_dict[k.strip()] = v
-            if muts is None:
-                muts = [set_dict]
-            elif isinstance(muts, list):
-                muts = [*muts, set_dict]
-        return cl.call(
-            "replay", flow_id=args.flow_id, url=args.url, method=args.method, actor=args.actor, body=body, mutations=muts
-        )
     if cmd == "sweep":
         return cl.call(
             "sweep",
@@ -1159,9 +1025,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             return cl.call("js_mirror", url=args.url, actor=args.actor)
         if args.sub == "decompile":
             return cl.call("js_decompile", path=_abs(args.path))
-        if args.sub == "extract":
-            return cl.call("js_extract", path=_abs(args.path), diff_prev=bool(args.diff_prev))
-        return cl.call("js_unlock_flags", url=args.url, actor=args.actor)
+        return cl.call("js_extract", path=_abs(args.path), diff_prev=bool(args.diff_prev))
     if cmd == "jwt":
         if args.sub == "inspect":
             return cl.call("jwt", action="inspect", jwt=args.token)
@@ -1169,19 +1033,6 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return cl.call("jwt", action="tamper", jwt=args.token, mode=args.mode, claims=claims, pubkey_file=_abs(args.pubkey_file))
     if cmd == "proto":
         return cl.call("proto", action="decode", data=args.data)
-    if cmd == "browse":
-        if args.second is not None:
-            actor_val = args.actor or args.first
-            action_val = args.second
-        else:
-            actor_val = args.actor or "user_a"
-            action_val = args.first
-        bargs = json.loads(args.args_json) if args.args_json else {}
-        if args.url:
-            bargs["url"] = args.url
-        if args.selector:
-            bargs["selector"] = args.selector
-        return cl.call("browse", action=action_val, actor=actor_val, args=bargs)
     if cmd == "obs":
         if args.sub == "get":
             return cl.call("obs", action="get", flow_id=args.flow_id)
@@ -1283,18 +1134,6 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if args.sub == "semgrep":
             return cl.call("static", tool="semgrep", subpath=args.subpath, ruleset=args.ruleset)
         return cl.call("static", tool="slither", subpath=args.subpath)
-    if cmd == "recon":
-        if args.sub == "subdomains":
-            return cl.call("recon", action="subdomains", domain=args.domain)
-        if args.sub == "archive":
-            return cl.call("recon", action="archive", domain=args.domain)
-        if args.sub == "well-known":
-            return cl.call("recon", action="well_known", url=args.url)
-        if args.sub == "probe":
-            if len(args.targets) > config.recon_max_probe_targets:
-                raise HbError(f"at most {config.recon_max_probe_targets} probe targets per call")
-            return cl.call("recon", action="probe", targets=list(args.targets))
-        return cl.call("recon", action="crawl", url=args.url, depth=args.depth)
     raise HbError(f"unsupported command {cmd!r}")
 
 

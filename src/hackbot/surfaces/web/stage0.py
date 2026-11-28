@@ -196,7 +196,6 @@ def collect_live_stage0(
     *,
     allow_local_fixture_scope: bool = False,
     enable_network: bool = True,
-    use_agent_browser: bool | None = None,
     max_seed_pages: int = 3,
     max_well_known: int = 10,
     max_js_mirror: int = 30,
@@ -321,9 +320,7 @@ def collect_live_stage0(
                     time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
 
         # 3. Real Browser A SPA load (captures rendered DOM, HAR 1.2 flows, JS bundles, cookies)
-        ab_bin = _resolve_bin(cfg.agent_browser_bin)
-        real_browser = (ab_bin is not None) if use_agent_browser is None else bool(use_agent_browser)
-        broker = BrowserABroker(store, config=cfg, use_agent_browser=real_browser)
+        broker = BrowserABroker(store, config=cfg)
         for seed in seed_urls[:max_seed_pages]:
             if not checker.check_url(seed).allowed:
                 continue
@@ -338,7 +335,7 @@ def collect_live_stage0(
                     required_headers=req_headers,
                     allow_local_fixture_scope=allow_local_fixture_scope,
                 )
-                browser_pages.append({"url": seed, "ok": bool(res.get("ok")), "flows": len(res.get("flow_ids") or []), "real_browser": real_browser})
+                browser_pages.append({"url": seed, "ok": bool(res.get("ok")), "flows": len(res.get("flow_ids") or []), "real_browser": True})
                 dom_text = str(res.get("dom_text") or "")
                 for js_u in _extract_script_urls(seed, dom_text):
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:

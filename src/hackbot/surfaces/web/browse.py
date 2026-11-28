@@ -265,39 +265,6 @@ def parse_agent_browser_cookies(raw_output: str) -> dict[str, str]:
     return out
 
 
-@dataclass(slots=True)
-class SimulatedBrowserDriver:
-    """Default lightweight deterministic driver when live `agent-browser` isn't attached."""
-
-    canned_responses: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-    def execute_action(
-        self,
-        actor: str,
-        action: str,
-        args: dict[str, Any],
-        cookies: dict[str, Any],
-        headers: dict[str, Any],
-    ) -> dict[str, Any]:
-        url = str(args.get("url", "https://example.invalid/"))
-        if url in self.canned_responses:
-            return self.canned_responses[url]
-        return {
-            "ok": True,
-            "dom_text": f"[stub dom for actor={actor} action={action} url={url}]",
-            "captured_flows": [
-                {
-                    "url": url,
-                    "method": "GET",
-                    "status": 200,
-                    "content_type": "text/html",
-                    "request_headers": headers,
-                    "response_body": "<html>ok</html>",
-                }
-            ],
-        }
-
-
 class AgentBrowserDriver:
     """Browser A host driver wrapping `/opt/hb-tools/bin/agent-browser` (ADR-0016 amended).
 
@@ -753,16 +720,10 @@ class BrowserABroker:
         *,
         config: HackbotConfig | None = None,
         driver: BrowserDriverProtocol | None = None,
-        use_agent_browser: bool = False,
     ) -> None:
         self.store = store
         self.config = config or store.config
-        if driver is not None:
-            self.driver: BrowserDriverProtocol = driver
-        elif use_agent_browser:
-            self.driver = AgentBrowserDriver(binary=self.config.agent_browser_bin)
-        else:
-            self.driver = SimulatedBrowserDriver()
+        self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
 
     def _persist_flow(self, target_id: str, actor: str, flow: dict[str, Any], scope_checker: ScopeChecker) -> str | None:
         f_url = str(flow.get("url") or "").strip()

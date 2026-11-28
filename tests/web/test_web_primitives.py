@@ -255,28 +255,6 @@ def test_js_decompile_unpacks_maps_and_extract_builds_evidence_index(store: Hunt
     assert "query GetMe" in idx["graphql_ops"] and "/api/v2/users" in idx["routes"]
 
 
-# --------------------------------------------------------------------------- well-known soft404 filter
-def test_well_known_drops_soft404s_and_keeps_real_hits(store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch) -> None:
-    import hackbot.gateway.server as srv
-
-    monkeypatch.setattr(srv.time, "sleep", lambda *_a, **_k: None)
-    _prog, tid = seed_web_target(store)
-    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_broad")
-
-    def http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
-        if url.rstrip("/").endswith("/robots.txt"):
-            return {"status": 200, "headers": {"content-type": "text/plain"}, "body": "User-agent: *\nDisallow: /admin"}
-        # Everything else (incl. the two soft404 calibration tokens) returns the same generic 200 page.
-        return {"status": 200, "headers": {"content-type": "text/html"}, "body": "<html><body>not found</body></html>"}
-
-    gw = _mkgw(store, tmp_cfg, http=http, clock_step=10.0)
-    res = gw.handle_rpc({"token": tok, "op": "recon", "action": "well_known", "url": "https://api.example.com/"})
-    assert res["ok"] is True and res["soft404"] is True
-    hit_paths = {h["path"] for h in res["hits"] if h.get("status")}
-    assert "/robots.txt" in hit_paths
-    assert "/graphql" not in hit_paths and "/.env" not in hit_paths  # soft-404 baseline dropped
-
-
 # --------------------------------------------------------------------------- RAM ceiling
 def test_peak_rss_stays_under_1_5gb() -> None:
     peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

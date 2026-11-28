@@ -125,96 +125,81 @@ def test_aliases_all_four_platforms_and_default_self_lockout_paths() -> None:
     assert checker.check_url("https://app.example.com/api/orders").allowed is True
 
 
-def test_single_endpoint_429_cooldown_vs_waf_freeze_and_401_session_breaker(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    seed_web_target(store)
-    tok = seed_run(store, run_id="run_cb", role="web_deep")
-    store.save_session("tgt_gw", "user_a", cookies={"sid": "valid_cookie"}, headers={}, status="valid")
-    clock = [1000.0]
+def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import asyncio
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import httpx
+    from hackbot.surfaces.web.proxy import WebScopeProxy
 
-    def fake_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
-        if url.endswith("/burst-ep"):
-            return {"status": 429, "headers": {"Retry-After": "60"}, "body": '{"error":"slow down"}'}
-        if url.endswith("/auth-fail"):
-            return {"status": 401, "headers": {}, "body": '{"error":"unauthorized"}'}
-        if url.endswith("/waf-hit"):
-            return {"status": 403, "headers": {}, "body": "<title>Attention Required! | Cloudflare</title>"}
-        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok":true}'}
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
 
-    gw = GatewayHandler(store, config=tmp_cfg, http_transport=fake_http, clock=lambda: clock[0], dns_resolver=_public, notifier=lambda *a: None)
+        def do_GET(self) -> None:
+            if self.path in ("/ep1", "/ep2"):
+                self.send_response(429)
+                self.send_header("Content-Length", "22")
+                self.end_headers()
+                self.wfile.write(b'{"error":"rate limit"}')
+            elif self.path == "/auth-fail":
+                self.send_response(401)
+                self.send_header("Content-Length", "18")
+                self.end_headers()
+                self.wfile.write(b'{"error":"unauth"}')
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
 
-    # 1. Plain app 429 triggers 60s single-endpoint cooldown WITHOUT freezing sibling endpoints!
-    r429 = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/burst-ep", "actor": "user_a"})
-    assert r429["ok"] is False and r429["error"] == "endpoint_rate_limited"
-    clock[0] += 5.0
-    # Same endpoint blocked during 60s cooldown
-    r_again = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/burst-ep", "actor": "user_a"})
-    assert r_again["ok"] is False and r_again["error"] == "endpoint_rate_limited"
-    # Sibling endpoint STILL succeeds!
-    r_sib = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/orders", "actor": "user_a"})
-    assert r_sib["ok"] is True and r_sib["status"] == 200
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tid = hq.add_web_target(store, tmp_cfg, handle="cb-proxy", urls=[base_url])["target"]
+        store.save_session(tid, "user_a", cookies={"sid": "valid"}, headers={}, status="valid")
+        proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
+        ready = threading.Event()
+        holder: dict[str, Any] = {}
+        loop = asyncio.new_event_loop()
 
-    # After 65s, endpoint cooldown expires
-    clock[0] += 65.0
+        def _bg() -> None:
+            asyncio.set_event_loop(loop)
 
-    # 2. >= 3 consecutive 401s trip `session_expired` circuit breaker for actor
-    for i in range(3):
-        clock[0] += 5.0
-        r = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/auth-fail", "actor": "user_a"})
-        assert r["status"] == 401
-        if i == 2:
-            assert "SESSION_EXPIRED:user_a" in r["signals"]
-    assert store.get_session("tgt_gw", "user_a")["status"] == "expired"
-    clock[0] += 5.0
-    blocked = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/orders", "actor": "user_a"})
-    assert blocked["ok"] is False and "session_expired" in blocked["error"]
+            async def _main() -> None:
+                await proxy.start()
+                holder["stop"] = asyncio.Event()
+                ready.set()
+                await holder["stop"].wait()
+                await proxy.stop()
 
-    # 3. WAF challenge freezes entire host for 15 minutes
-    store.save_session("tgt_gw", "user_a", cookies={"sid": "refreshed"}, headers={}, status="valid")
-    clock[0] += 5.0
-    waf = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/waf-hit", "actor": "user_a"})
-    assert waf["ok"] is False and waf["error"] == "waf_frozen"
-    clock[0] += 5.0
-    frozen = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/orders", "actor": "user_a"})
-    assert frozen["ok"] is False and frozen["error"] == "waf_frozen"
+            loop.run_until_complete(_main())
+            loop.close()
 
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start()
+        assert ready.wait(timeout=5.0)
+        try:
+            with httpx.Client(proxy=proxy.url, timeout=10.0) as client:
+                # 1. >= 3 consecutive 401s trip session_expired for user_a!
+                for _ in range(3):
+                    r = client.get(f"{base_url}/auth-fail", headers={"X-HB-Actor": "user_a"})
+                    assert r.status_code == 401
+                assert store.get_session(tid, "user_a")["status"] == "expired"
+                blocked = client.get(f"{base_url}/orders", headers={"X-HB-Actor": "user_a"})
+                assert blocked.status_code == 401 and "session_expired" in blocked.text
 
-def test_multipath_429_escalates_to_waf_freeze_and_via_browser_and_login_redirect(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    seed_web_target(store)
-    tok = seed_run(store, run_id="run_mp429", role="web_deep")
-    store.save_session("tgt_gw", "user_a", cookies={"sid": "ok"}, headers={}, status="valid")
-    clock = [2000.0]
-
-    def fake_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
-        if url.endswith("/ep1") or url.endswith("/ep2"):
-            return {"status": 429, "headers": {}, "body": '{"error":"rate limited"}'}
-        if url.endswith("/redir-login"):
-            return {"status": 302, "headers": {"Location": "https://api.example.com/login"}, "body": ""}
-        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok":true}'}
-
-    gw = GatewayHandler(store, config=tmp_cfg, http_transport=fake_http, clock=lambda: clock[0], dns_resolver=_public, notifier=lambda *a: None)
-
-    # First path 429 -> endpoint cooldown only
-    r1 = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/ep1", "actor": "user_a"})
-    assert r1["ok"] is False and r1["error"] == "endpoint_rate_limited"
-    clock[0] += 5.0
-    # Second distinct path 429 within 60s -> escalates to 15-min host WAF freeze!
-    r2 = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/ep2", "actor": "user_a"})
-    assert r2["ok"] is False and r2["error"] == "waf_frozen"
-    clock[0] += 5.0
-    assert gw.guard.frozen_remaining("api.example.com") > 800.0
-
-    # Fast-forward past 15-min freeze and verify 3x login redirect trips session_expired
-    clock[0] += 950.0
-    for i in range(3):
-        clock[0] += 5.0
-        rr = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/redir-login", "actor": "user_a", "follow_redirects": False})
-        assert rr["status"] == 302
-        if i == 2:
-            assert "SESSION_EXPIRED:user_a" in rr["signals"]
-    assert store.get_session("tgt_gw", "user_a")["status"] == "expired"
-
-    # --via-browser fallback routes cleanly through BrowserABroker.run_action
-    store.save_session("tgt_gw", "user_a", cookies={"sid": "fresh"}, headers={}, status="valid")
-    clock[0] += 5.0
-    vb = gw.handle_rpc({"token": tok, "op": "fetch", "url": "https://api.example.com/orders", "actor": "user_a", "via_browser": True})
-    assert vb["ok"] is True and vb["flow_ids"]
+                # 2. Two distinct paths returning 429 within 60s escalate to 15-min host WAF freeze!
+                assert client.get(f"{base_url}/ep1").status_code == 429
+                assert proxy.guard.frozen_remaining("127.0.0.1") == 0.0
+                assert client.get(f"{base_url}/ep2").status_code == 429
+                assert proxy.guard.frozen_remaining("127.0.0.1") > 800.0
+                frozen = client.get(f"{base_url}/orders")
+                assert frozen.status_code == 429 and "waf_frozen" in frozen.text
+        finally:
+            loop.call_soon_threadsafe(holder["stop"].set)
+            th.join(timeout=5.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()

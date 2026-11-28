@@ -25,7 +25,7 @@ from hackbot.core.store import HuntStore
 from hackbot.gateway.server import GatewayHandler
 from hackbot.runtime import hq
 from hackbot.runtime.orchestrator import Orchestrator
-from hackbot.surfaces.web.browse import AgentBrowserDriver
+from hackbot.surfaces.web.browse import AgentBrowserDriver, BrowserABroker
 from hackbot.surfaces.web.stage0 import collect_live_stage0
 
 
@@ -127,9 +127,9 @@ def test_add_web_header_and_real_stage0_loopback_spa(tmp_path: Path) -> None:
             p = store.get_program(str(t["program_id"]))
             assert json.loads(str(p["required_headers_json"])) == {"X-YesWeHack": "researcher-smoke"}
 
-            # GatewayHandler with use_agent_browser=True selects real AgentBrowserDriver
-            gw = GatewayHandler(store, config=cfg, allow_local_fixture_scope=True, use_agent_browser=True)
-            assert isinstance(gw.browser.driver, AgentBrowserDriver)
+            # BrowserABroker ALWAYS instantiates real AgentBrowserDriver (no SimulatedBrowserDriver shim!)
+            broker = BrowserABroker(store, config=cfg)
+            assert isinstance(broker.driver, AgentBrowserDriver)
 
             # Run 0-token real Stage-0 collection against the live loopback SPA (real Chromium + JS mirror + sourcemap unpack)
             res = collect_live_stage0(
@@ -138,7 +138,6 @@ def test_add_web_header_and_real_stage0_loopback_spa(tmp_path: Path) -> None:
                 tid,
                 allow_local_fixture_scope=True,
                 enable_network=True,
-                use_agent_browser=True,
             )
             assert res["ok"] is True
             assert res["llm_tokens_used"] == 0

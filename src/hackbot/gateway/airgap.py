@@ -48,6 +48,15 @@ def system_binary(name: str) -> str:
     return name
 
 
+def sandbox_socket_path(hb_sandbox: Mapping[str, Any] | None) -> str:
+    """The gateway socket this sandbox binds and exposes as ``HB_SOCKET``.
+
+    Defaults to the shared ``/run/hackbot/hb.sock``; a per-run/per-variant spec may override it with
+    ``hbSandbox['socketPath']`` so an experiment worktree reaches its own isolated gateway instead of
+    production's. The in-sandbox path equals the host path (``connect(2)`` needs the bound inode)."""
+    return str((hb_sandbox or {}).get("socketPath") or HB_SOCKET_PATH)
+
+
 def sandbox_environment(
     cap_token: str | None,
     allow_network: bool,
@@ -56,8 +65,9 @@ def sandbox_environment(
     session_title: str | None = None,
     cargo_target_dir: str | None = None,
     surface: str | None = None,
+    socket_path: str = HB_SOCKET_PATH,
 ) -> list[tuple[str, str]]:
-    env: list[tuple[str, str]] = [("PATH", SANDBOX_PATH), ("HOME", "/tmp"), ("HB_SOCKET", HB_SOCKET_PATH)]
+    env: list[tuple[str, str]] = [("PATH", SANDBOX_PATH), ("HOME", "/tmp"), ("HB_SOCKET", socket_path)]
     for name, value in (
         ("HB_CAP_TOKEN", cap_token),
         ("HB_SURFACE", surface),
@@ -130,7 +140,8 @@ def bwrap_argv(
     if sb.get("cargoTargetDir"):
         Path(sb["cargoTargetDir"]).mkdir(parents=True, exist_ok=True)
         argv += ["--bind", str(sb["cargoTargetDir"]), str(sb["cargoTargetDir"])]
-    argv += ["--bind-try", HB_SOCKET_PATH, HB_SOCKET_PATH, "--chdir", cwd]
+    socket_path = sandbox_socket_path(sb)
+    argv += ["--bind-try", socket_path, socket_path, "--chdir", cwd]
     for name, value in sandbox_environment(
         cap_token,
         allow_network,
@@ -138,6 +149,7 @@ def bwrap_argv(
         session_title=session_title,
         cargo_target_dir=sb.get("cargoTargetDir") or None,
         surface=sb.get("surface") or None,
+        socket_path=socket_path,
     ):
         argv += ["--setenv", name, value]
     for name, value in extra_env:

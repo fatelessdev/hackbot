@@ -509,6 +509,9 @@ class WebScopeProxy:
                 )
             )
         pu = urlparse(url)
+        from hackbot.surfaces.web import ops as web_ops
+
+        auto_ids = web_ops.extract_auto_ids(status, body_text, ct)
         obs = Observation(
             flow_id=flow_id,
             ts=utc_now_iso(),
@@ -521,11 +524,27 @@ class WebScopeProxy:
             content_type=ct,
             body_hash=sha256_text(body_text)[:16],
             body_len=len(resp_body),
-            entities_json="{}",
+            entities_json=json.dumps({"auto_ids": auto_ids}, ensure_ascii=True),
             flow_file_ref=str(fpath),
             scope_status="in_scope",
         )
         self.store.insert_observation(obs)
+        # Passively stitch ID-chained multi-step workflows from native proxy traffic (Add-On A).
+        if method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
+            try:
+                from hackbot.surfaces.web import workflow as wf_mod
+
+                wf_mod.record_step_and_stitch(
+                    self.store,
+                    target_id=self.target_id,
+                    actor=actor,
+                    method=method,
+                    status=status,
+                    url=url,
+                    request_body=req_text,
+                )
+            except Exception:
+                pass
         return flow_id
 
     async def _forward_http(

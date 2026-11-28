@@ -176,6 +176,19 @@
   - **PASS:** `tests/web/test_web_proxy.py` passes with real `curl` (HTTP + `X-HB-Actor` cookie injection + HTTPS `CONNECT` MITM without `-k` + `curl -L` out-of-scope `302` redirect block), real Python 3.14 `httpx` strict X.509 HTTPS MITM, real Headless Chromium 158 (`agent-browser --proxy`), real `/logout` + `169.254.169.254` `403` blocks, real Cloudflare WAF signature `waf_freeze` -> `429` short-circuit (`0` upstream hits while frozen), immutable `X-HB-Flow-Id` matching SQLite `observations`, `0` AST boundary violations, `tests/gateway/test_run_sandbox.py` passing (`code`/`web3` untouched), and all 3 worktrees merged & passing.
   - **FAIL:** Any client TLS failure, any out-of-scope redirect/metadata leak, any missing `X-YesWeHack` / `X-HB-Flow-Id`, any regression on `code`/`web3` or Var 06 offline `web_broad`, or any failing test in any worktree.
 
+## Turn 17 — Hard Deletion of Obsolete Web RPC / Mock-Browser / Airgap Shims & Honest `hb-agent` Caveat Audit
+- **Honest `hb-agent` Second-User Audit (Raw `ps`, `stat`, `sudo -n`, `hackbotAirgap.ts`):**
+  - Running web agents as a second Linux user (`hb-agent`) is **NOT** zero-caveat on this machine: (1) `zeron-engine` and `droid daemon` run as `fate1ess` without `setuid`, so a second user would break the single Zeron/Hackbot HQ UI unless a second daemon or passwordless `sudo -u hb-agent` wrapper were built; (2) `/home/fate1ess` is `0700`, requiring workdirs to move to `/var/lib/hb-agent`; (3) creating the user + `nftables` table requires root (`sudo` password). By contrast, Droid's `--share-net` `bwrap` (`HOME=/tmp`) hides `/home/fate1ess` with zero `sudo`, zero extra daemon, and full Zeron UI integration. Deleted unused `scripts/setup-hb-agent-user.sh`.
+- **Real Code Deleted (~700+ LOC of dead web RPC/fallback shims removed; `code`/`web3` untouched):**
+  1. `surfaces/web/browse.py` & `stage0.py`: Deleted `SimulatedBrowserDriver` and `use_agent_browser` toggle (`BrowserABroker` always uses real `AgentBrowserDriver`).
+  2. `gateway/server.py` & `surfaces/web/js_intel.py`: Deleted `_op_fetch`, `_op_replay`, `_op_browse`, `_op_recon` + `_recon_*` (~500 LOC), `--via-browser` fallback, `self.browser` inside `GatewayHandler`, and `js_unlock_flags` RPC shim.
+  3. `cli.py` & `core/config.py`: Deleted `hb fetch`, `hb replay`, `hb browse`, `hb recon`, `hb js unlock-flags` CLI commands/helpers and removed `hb-http`, `hb-browse`, `hb-recon-js-subdomains` from `NATIVE_WEB_*_TOOLS`.
+  4. `surfaces/web/proxy.py`: Added `ParameterSweeper.extract_ids` + `workflow.record_step_and_stitch` directly inside `_persist_flow()` so native `curl`/`python3`/`browser` traffic through `WebScopeProxy` automatically extracts `auto_ids` and stitches multi-step workflows.
+  5. Updated/pruned obsolete web-gateway RPC tests (`test_gateway_web.py`, `test_hb_cli_static_recon.py`, `test_transport_static_recon.py`, `test_gate.py`, `test_web_primitives.py`, `test_intake_and_scope.py`, `test_workflow_breaker.py`, `test_live_prod_wiring.py`).
+- **Turn 17 External Check (Full Suite + Zero-Shim Deletion Gate — PASS):**
+  - **PASS:** Full Hackbot pytest suite passes `100%` (`0` failures) across `exp/v8-template-0` and all 3 worktrees (`var-04-solo`, `var-06-decompile`, `var-07-graph`), `grep` confirms zero occurrences of `SimulatedBrowserDriver`, `_op_fetch`, `_op_replay`, `_op_browse`, `_op_recon`, or `setup-hb-agent-user.sh`, `test_workflow_breaker.py` stitches 3-step workflows directly from native `httpx` through `WebScopeProxy`, and `tests/code/*` + `tests/gateway/test_run_sandbox.py` remain 100% green.
+  - **FAIL:** Any surviving mock browser or deleted RPC shim, any failing test in Template 0 or any worktree, or any regression in `code`/`web3`.
+
 ---
 
 ## External Check (Pass / Fail Criterion)
