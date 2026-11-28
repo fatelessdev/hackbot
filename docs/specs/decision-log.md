@@ -295,6 +295,17 @@
   - **PASS:** Droid `bun test` `29/29` pass + rebuilt/installed `/home/fate1ess/.local/opt/daemon/0.3.18/bin/droid`; live `agent-browser` loopback navigation through `WebScopeProxy` with `AGENT_BROWSER_PROXY` + `AGENT_BROWSER_PROXY_BYPASS=<-loopback>` records an observation in SQLite; `test_native_codemode_payload_contracts_and_gateway_offline_enforcement` verifies all 9 fixes; `/opt/hb-tools/bin/hb` rebuilt; full `pytest` passes across `exp/v8-template-0` and all 3 variant worktrees (`dirty=0` across all 5 repos).
   - **FAIL:** Any deadlock leaving `fg_live` open after `tiebreaks` empties, missing response body in `obs_get`, `no such column: hyp_id`, unlogged `agent-browser` loopback flow, or failing test in any branch.
 
+## Turn 27 — Verbatim Headers in `hb obs get` & True Parallel 3-Variant A/B Execution (`run_ab.py --parallel`)
+- **Removed Harmful Header Redaction Inside `hb obs get` (`gateway/server.py`, `surfaces/web/pipeline.py`):**
+  - Redacting `Authorization`/`Cookie`/`Set-Cookie` inside `hb obs get` blinds `verifier`/`final_gate` on JWT `alg:none` (TP-4), OAuth, session-fixation, and `Set-Cookie` flag bugs; outgoing filed reports are already scrubbed by `redact_text` in `record_web_verdict()`. Deleted `_redact_flow_headers` and return verbatim target request/response headers in `_op_obs(action="get")`.
+- **Enabled True Parallel 3-Variant A/B Execution (`evals/eval4-web-ab/run_ab.py`, `surfaces/web/browse.py`):**
+  - Replaced hardcoded `/run/hackbot/hb.sock` with isolated per-variant sockets `/tmp/hb-ab-<variant>.sock` (leveraging v8 Droid's `hbSandbox.socketPath`, so system `hackbot-*` services don't even need to be stopped!).
+  - Added `HB_SESSION_PREFIX` support in `surfaces/web/browse.py` (`sanitize_session_name`) so concurrent variants never collide on `agent-browser --session` names.
+  - Added `--parallel` (concurrent `ThreadPoolExecutor` across all variants) and `--max-parallel-targets` (default `2`; set `1` with `--parallel` for lower RAM/API concurrency) to `evals/eval4-web-ab/run_ab.py`.
+- **Turn 27 External Check — PASS:**
+  - **PASS:** `test_native_codemode_payload_contracts_and_gateway_offline_enforcement` verifies verbatim `Authorization: Bearer eyJhbGciOiJub25lIn0...` & `Set-Cookie` in `obs_get` plus `HB_SESSION_PREFIX` isolation; `run_ab.py --help` shows `--parallel` & `--max-parallel-targets` cleanly and compiles with 0 syntax errors; 3 simultaneous isolated `hb daemon` sockets `/tmp/hb-ab-smoke-{1,2,3}.sock` start & answer `status` in parallel without touching `/run/hackbot/hb.sock`; `/opt/hb-tools/bin/hb` rebuilt; `pytest` passes across all 4 branches (`dirty=0`).
+  - **FAIL:** Any redacted `Authorization`/`Set-Cookie` in `obs_get`, any socket collision across concurrent daemons, or any failing test in any branch.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

@@ -941,19 +941,6 @@ class GatewayHandler(V7Ops):
             )
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
-    @staticmethod
-    def _redact_flow_headers(headers: Any) -> dict[str, str]:
-        if not isinstance(headers, dict):
-            return {}
-        out: dict[str, str] = {}
-        for k, v in headers.items():
-            kl = str(k).lower()
-            if kl in _CREDENTIAL_HEADERS or kl in ("set-cookie", "x-api-key", "x-auth-token"):
-                out[str(k)] = "[REDACTED]"
-            else:
-                out[str(k)] = str(v)
-        return out
-
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
@@ -976,15 +963,20 @@ class GatewayHandler(V7Ops):
                         req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
                         resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
                         truncated = (len(resp_str) > max_chars) or (req_str is not None and len(req_str) > max_chars)
+                        # Return verbatim target request/response headers (incl. Authorization/Cookie/Set-Cookie) so
+                        # verifier/final_gate can audit JWT alg:none, OAuth, and cookie-flag exploits; outgoing filed
+                        # reports are still scrubbed by `redact_text` in `record_web_verdict`.
+                        req_hdrs = raw.get("request_headers")
+                        resp_hdrs = raw.get("response_headers") or raw.get("headers")
                         flow_payload = {
                             "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
                             "method": raw.get("method") or obs_dict["method"],
                             "actor": raw.get("actor") or obs_dict["actor_profile"],
                             "status": raw.get("status", obs_dict["status"]),
                             "source": raw.get("source") or raw.get("via"),
-                            "request_headers": self._redact_flow_headers(raw.get("request_headers")),
+                            "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
                             "request_body": req_str[:max_chars] if req_str is not None else None,
-                            "response_headers": self._redact_flow_headers(raw.get("response_headers") or raw.get("headers")),
+                            "response_headers": dict(resp_hdrs) if isinstance(resp_hdrs, dict) else {},
                             "response_body": resp_str[:max_chars],
                             "body_truncated": truncated,
                             **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),

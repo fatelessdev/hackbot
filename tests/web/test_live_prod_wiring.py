@@ -217,9 +217,10 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
             gz.write(json.dumps({
                 "url": "https://api.example.com/v1/redeem",
                 "method": "POST",
+                "request_headers": {"Authorization": "Bearer eyJhbGciOiJub25lIn0.eyJyb2xlIjoiYWRtaW4ifQ."},
                 "request_body": json.dumps({"coupon": "SAVE50", "qty": 1}),
                 "status": 200,
-                "headers": {},
+                "headers": {"Set-Cookie": "sid=abc123; Path=/"},
                 "body": '{"ok":true}',
             }))
         store.insert_observation(
@@ -325,10 +326,15 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         assert ext["ok"] is True, ext
 
         # 7. Turn-26 live-eval fixes:
-        # (a) obs get returns full redacted flow headers + response/request body + race burst metadata
+        # (a) obs get returns full verbatim headers (incl. Authorization/Set-Cookie for JWT/cookie verification) + body + race burst metadata
         got_flow = gw.handle_rpc({"token": tok_deep, "op": "obs_get", "flow_id": "flow_cm_1"})
         assert got_flow["ok"] and got_flow["flow"]["response_body"] == '{"ok":true}'
         assert got_flow["flow"]["request_body"] == json.dumps({"coupon": "SAVE50", "qty": 1})
+        assert got_flow["flow"]["request_headers"]["Authorization"] == "Bearer eyJhbGciOiJub25lIn0.eyJyb2xlIjoiYWRtaW4ifQ."
+        assert got_flow["flow"]["response_headers"]["Set-Cookie"] == "sid=abc123; Path=/"
+        from hackbot.surfaces.web.browse import sanitize_session_name
+        monkeypatch.setenv("HB_SESSION_PREFIX", "hb-var-06")
+        assert sanitize_session_name("tgt_lab", "unauth").startswith("hb-var-06-")
         race_fid = rc["results"][0]["flow_id"]
         got_race = gw.handle_rpc({"token": tok_deep, "op": "obs_get", "flow_id": race_fid})
         assert got_race["ok"] and got_race["entities"]["burst_count"] == 2 and got_race["entities"]["success_count"] == 2

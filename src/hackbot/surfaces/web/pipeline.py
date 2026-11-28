@@ -186,7 +186,7 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full redacted headers & bodies), "
+        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full headers & bodies), "
         f"tighten `{rep_file}` if needed, "
         f"then submit `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold` / `drop`)."
     )

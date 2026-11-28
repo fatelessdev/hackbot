@@ -193,7 +193,8 @@ def allowed_domains_from_scope(scope: dict[str, Any]) -> list[str]:
 
 
 def sanitize_session_name(target_id: str, actor: str) -> str:
-    raw = f"hb-{target_id}-{actor}"
+    prefix = os.environ.get("HB_SESSION_PREFIX", "hb").strip() or "hb"
+    raw = f"{prefix}-{target_id}-{actor}"
     return re.sub(r"[^A-Za-z0-9_-]", "_", raw)[:64]
 
 
