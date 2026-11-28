@@ -232,17 +232,23 @@ class Launcher:
                     role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
+            if role_opts.get("allow_live_web_tools") is False:
+                # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
+                sandbox["allowNetwork"] = False
+                sandbox.pop("proxyUrl", None)
+                sandbox.pop("proxyCaFile", None)
             if str(t["surface_type"]) in ("code", "web3"):
                 seeds = load_surface_module("code", "seeds")
                 err = await asyncio.to_thread(seeds.sync_role_cache, self.cfg.var_dir, program_of(self.store, tid), Path(str(sandbox["cacheDir"])))
                 if err:
                     self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
+            sandbox_wire = {k: v for k, v in sandbox.items() if k != "surface"}
             ds = build_airgap_droid_session(
                 role=role,
                 allowed_skills=prompts.skills_for(role),
                 script_mode=str(run["script_mode"]),
                 hb_cap_token=token,
-                hb_sandbox=sandbox,
+                hb_sandbox=sandbox_wire,
                 hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
                 enable_native_web_tools=str(t["surface_type"]) in ("web", "mobile"),
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),

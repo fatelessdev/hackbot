@@ -249,6 +249,9 @@ class HackbotConfig:
     # Live Stage-0 deterministic collector (enabled by live `hb orchestrator` or HACKBOT_STAGE0_LIVE=1;
     # defaults False for direct HackbotConfig() unit tests so offline tests never hit the network).
     stage0_live_collect: bool = field(default_factory=lambda: os.environ.get("HACKBOT_STAGE0_LIVE", "0") == "1")
+    # Local transparent HTTP/HTTPS Scope/Rate/Header/Flow Proxy for native curl/python3/browser web hunting
+    # (enabled by live `hb orchestrator` or HACKBOT_WEB_PROXY=1; defaults False for direct unit tests).
+    web_proxy_enabled: bool = field(default_factory=lambda: os.environ.get("HACKBOT_WEB_PROXY", "0") == "1")
     allow_local_fixture_scope: bool = field(default_factory=lambda: os.environ.get("HACKBOT_ALLOW_LOCAL_SCOPE", "0") == "1")
 
     # Raw home-ISP network safety limits (vpn_mode=True unlocks higher max_rps post-Bounty #1)

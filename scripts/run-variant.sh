@@ -49,7 +49,35 @@ export HACKBOT_VAR_DIR="$WORKTREE_ROOT/var"
 export HACKBOT_WORK_DIR="$WORKTREE_ROOT/work"
 export HB_SOCKET="${HB_SOCKET:-/tmp/hackbot-$VARIANT.sock}"
 export HACKBOT_STAGE0_LIVE="${HACKBOT_STAGE0_LIVE:-1}"
+export HACKBOT_WEB_PROXY="${HACKBOT_WEB_PROXY:-1}"
 # Keep DeepSeek V4.1 Flash High testing mode unless HACKBOT_PROD_MODELS=1 is explicitly set by the operator.
 export HACKBOT_PROD_MODELS="${HACKBOT_PROD_MODELS:-0}"
+
+# Convenience subcommand: `run-variant.sh <variant> web-shell <target_id> <cmd...>`
+# Exports HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE from `<work>/<tid>/shared/proxy.json` so native curl/python3/browser
+# run transparently through Hackbot's Scope/Rate/Header/Flow Proxy!
+if [[ "$1" == "web-shell" ]]; then
+    shift
+    if [[ $# -lt 2 ]]; then
+        echo "Usage: $0 $VARIANT web-shell <target_id> <command...>" >&2
+        exit 2
+    fi
+    TID="$1"
+    shift
+    PJSON="$HACKBOT_WORK_DIR/$TID/shared/proxy.json"
+    if [[ ! -f "$PJSON" ]]; then
+        echo "Proxy not running for $TID (missing $PJSON). Start with: $0 $VARIANT proxy --target $TID" >&2
+        exit 1
+    fi
+    eval "$("$VENV_PY" -c '
+import json, shlex, sys
+from pathlib import Path
+from hackbot.surfaces.web.proxy import proxy_env_vars
+d = json.loads(Path(sys.argv[1]).read_text())
+for k, v in proxy_env_vars(d["proxy_url"], Path(d["ca_bundle"]), allow_local_fixture_scope=bool(d.get("allow_local_fixture_scope"))).items():
+    print(f"export {k}={shlex.quote(v)}")
+' "$PJSON")"
+    exec "$@"
+fi
 
 exec "$VENV_PY" -m hackbot.cli "$@"

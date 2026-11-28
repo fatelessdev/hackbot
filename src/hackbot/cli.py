@@ -63,6 +63,13 @@ class HbClient:
         self.socket_path = Path(socket_path) if socket_path else Path(sock_env or self.config.gateway_socket_path)
         self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
+        # A gateway restart unlinks and recreates the socket (systemd RestartSec, a variant bounce). Ride out a
+        # brief outage at connect time rather than failing a whole in-flight hunt: retry only before any bytes are
+        # sent, so a non-idempotent op (candidate add, verdict) is never silently replayed.
+        try:
+            self.connect_retry_s = float(os.environ.get("HB_CONNECT_RETRY_S", "30"))
+        except ValueError:
+            self.connect_retry_s = 30.0
 
     def _timeout_for(self, op: str) -> float:
         """Static/recon jobs may queue behind another job and then run up to their own limit."""
@@ -88,19 +95,33 @@ class HbClient:
         return (json.dumps(req, ensure_ascii=True) + "\n").encode("utf-8")
 
     def connect(self) -> "HbConnection":
-        """One socket for several calls (`hb build` follows its build with many polls)."""
+        """One socket for several calls (`hb build` follows its build with many polls).
+
+        Retries a missing or refused socket (a gateway restart/bounce) with capped backoff up to
+        ``connect_retry_s``; only the connect is retried, before any request bytes leave, so this never
+        re-runs a non-idempotent op."""
         if not hasattr(socket, "AF_UNIX"):
             raise HbError("AF_UNIX sockets require Linux/POSIX runtime")
-        if not self.socket_path.exists():
-            raise HbError(f"gateway socket not found at {self.socket_path}")
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(30.0)
-            sock.connect(str(self.socket_path))
-        except OSError as exc:
-            sock.close()
-            raise HbError(f"gateway socket error: {exc}") from exc
-        return HbConnection(self, sock)
+        deadline = time.monotonic() + max(self.connect_retry_s, 0.0)
+        delay = 0.25
+        last: str = f"gateway socket not found at {self.socket_path}"
+        while True:
+            if self.socket_path.exists():
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(30.0)
+                    sock.connect(str(self.socket_path))
+                    return HbConnection(self, sock)
+                except (ConnectionRefusedError, FileNotFoundError) as exc:
+                    sock.close()
+                    last = f"gateway socket error: {exc}"  # listener gone mid-bounce; retry
+                except OSError as exc:
+                    sock.close()
+                    raise HbError(f"gateway socket error: {exc}") from exc
+            if time.monotonic() >= deadline:
+                raise HbError(last)
+            time.sleep(min(delay, max(deadline - time.monotonic(), 0.0)))
+            delay = min(delay * 2, 2.0)
 
     def call(self, op: str, **params: Any) -> dict[str, Any]:
         with self.connect() as conn:
@@ -545,8 +566,9 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     from hackbot.core.store import HuntStore
 
     cfg.ensure_dirs()
-    # Live orchestrator enables 0-token Stage-0 live collection unless explicitly disabled via HACKBOT_STAGE0_LIVE=0.
+    # Live orchestrator enables 0-token Stage-0 live collection & local transparent web proxy unless disabled via env.
     cfg.stage0_live_collect = os.environ.get("HACKBOT_STAGE0_LIVE", "1").strip() != "0"
+    cfg.web_proxy_enabled = os.environ.get("HACKBOT_WEB_PROXY", "1").strip() != "0"
     store = HuntStore(cfg.db_path, config=cfg)
     targets = [t for t in args.target if store.get_target(t)]
     if unknown := sorted(set(args.target) - set(targets)):
@@ -734,6 +756,12 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
     s0.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/local fixture targets")
     s0.add_argument("--offline", action="store_true", help="Compile from local artifacts only (no network)")
+
+    px = _add("proxy", help="Run local transparent HTTP/HTTPS Scope/Rate/Header/Flow Proxy (host only)")
+    px.add_argument("--target", required=True, help="Registered web target id (e.g. tgt_acme)")
+    px.add_argument("--host", default="127.0.0.1")
+    px.add_argument("--port", type=int, default=18080, help="Bind port (default 18080; 0 for ephemeral)")
+    px.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/local fixture targets")
 
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
@@ -1025,6 +1053,39 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
                 enable_network=not bool(args.offline),
             )
+        finally:
+            store.close()
+    if cmd == "proxy":
+        if cl.cap_token:
+            raise HbError("hb proxy runs on the host, not in an agent sandbox")
+        from hackbot.core.store import HuntStore
+        from hackbot.surfaces.registry import load_surface_module
+
+        config.ensure_dirs()
+        store = HuntStore(config.db_path, config=config)
+        proxy_mod = load_surface_module("web", "proxy")
+
+        async def _serve_proxy() -> dict[str, Any]:
+            proxy = proxy_mod.WebScopeProxy(
+                store,
+                config,
+                str(args.target),
+                host=str(args.host),
+                port=int(args.port),
+                allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
+            )
+            info = await proxy.start()
+            print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)
+            try:
+                await asyncio.Event().wait()
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                pass
+            finally:
+                await proxy.stop()
+            return {"ok": True, "stopped": True, "target_id": str(args.target)}
+
+        try:
+            return asyncio.run(_serve_proxy())
         finally:
             store.close()
     if cmd == "session":

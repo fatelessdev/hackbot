@@ -177,6 +177,7 @@ class Orchestrator:
         self.retry_after: dict[str, float] = {}
         self._hydrate_sync_state()
         self._recovered = False
+        self._web_proxies: dict[str, Any] = {}
         self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
 
@@ -263,6 +264,17 @@ class Orchestrator:
                     return
                 active += 1
                 self.launcher.prepare(tid)
+                if getattr(self.cfg, "web_proxy_enabled", False) and tid not in self._web_proxies:
+                    proxy_mod = load_surface_module("web", "proxy")
+                    proxy = proxy_mod.WebScopeProxy(
+                        self.store,
+                        self.cfg,
+                        tid,
+                        port=0,
+                        allow_local_fixture_scope=bool(getattr(self.cfg, "allow_local_fixture_scope", False)),
+                    )
+                    await proxy.start()
+                    self._web_proxies[tid] = proxy
                 self.store.set_target_status(tid, "scouting")
                 web_pipe = load_surface_module("web", "pipeline")
                 if hasattr(web_pipe, "start_web_target"):

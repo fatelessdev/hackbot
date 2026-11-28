@@ -157,9 +157,24 @@ class WebSurfaceDriver:
         if t is None:
             raise KeyError(f"target {target_id} not found")
         out = run_sandbox(cfg, store, target_id, hunter=False)
-        out["allowNetwork"] = False
+        # Web proxy architecture: retire `--unshare-net` airgap for live web roles so agents can run native
+        # curl/python3/httpx/websockets/agent-browser while bwrap still hides operator $HOME secrets and routes
+        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (`proxy.json`).
+        out.pop("hostsFile", None)
+        live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
+        out["allowNetwork"] = bool(live_web_role)
         out["surface"] = "web"
+        out["socketPath"] = str(cfg.gateway_socket_path)
         shared = str(t["shared_folder"])
+        pjson = Path(shared) / "proxy.json"
+        if live_web_role and pjson.is_file():
+            pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+            if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                out["proxyUrl"] = str(pdata["proxy_url"])
+                if pdata.get("ca_bundle"):
+                    out["proxyCaFile"] = str(pdata["ca_bundle"])
+                if pdata.get("allow_local_fixture_scope"):
+                    out["proxyNoProxy"] = ""
         notes = str(notes_path(cfg, target_id, role))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []

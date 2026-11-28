@@ -1,0 +1,727 @@
+"""Local Transparent HTTP/HTTPS Scope, Rate, Safe-Harbor & Immutable-Flow Proxy (`surfaces/web/proxy.py`).
+
+Replaces the `bwrap --unshare-net` + `hb.sock` RPC HTTP bottleneck for web hunting:
+agents run native `curl`, `python3` (`httpx`, `requests`, `urllib`, `curl_cffi`), `websockets`,
+and `agent-browser` with `HTTP_PROXY` / `HTTPS_PROXY` + `SSL_CERT_FILE` pointing here.
+
+Transparently enforces all 5 security & integrity invariants on every HTTP, HTTPS (`CONNECT`),
+redirect hop, and WebSocket upgrade:
+1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash)` (blocks out-of-scope hosts/paths
+   AND self-lockout paths like `/logout*` with HTTP 403 JSON).
+2. Per-host `<= 0.8 RPS` pacing + `RateAndWafGuard` 900s WAF freeze (returns HTTP 429 + Retry-After).
+3. Auto-injected `programs.required_headers_json` (e.g. `X-YesWeHack`) + optional `X-HB-Actor`
+   session header injection (stripped before upstream) + `>= 3` consecutive 401 `session_expired` breaker.
+4. DNS/IP SSRF guard (`verify_resolved_host_public`) blocking RFC1918, loopback, link-local,
+   and `169.254.169.254` unless `allow_local_fixture_scope=True`.
+5. Immutable unredacted flow persistence (`flows/*.json.gz` + SQLite `observations`) returning
+   `X-HB-Flow-Id: flow_...` on every response for `final_gate` ground-truth verification.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime as dt
+import gzip
+import ipaddress
+import json
+import os
+import socket
+import ssl
+import tempfile
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+from hackbot.core.models import Observation
+from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
+from hackbot.surfaces.web.browse import _verify_host_public
+from hackbot.surfaces.web.scope import ScopeChecker
+
+if TYPE_CHECKING:
+    from hackbot.core.config import HackbotConfig
+    from hackbot.core.store import HuntStore
+
+_SYSTEM_CA_CANDIDATES: tuple[str, ...] = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
+_HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+_MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MiB per request/response
+
+
+# --------------------------------------------------------------------------- Local CA & Leaf Cert Minting
+class ProxyCA:
+    """Manages a persistent local Hackbot Root CA + combined system/local CA bundle + dynamic leaf certs."""
+
+    def __init__(self, ca_dir: Path) -> None:
+        self.ca_dir = ca_dir
+        self.ca_dir.mkdir(parents=True, exist_ok=True)
+        self.cert_path = self.ca_dir / "ca.pem"
+        self.key_path = self.ca_dir / "ca.key"
+        self.bundle_path = self.ca_dir / "ca-bundle.pem"
+        self._leaf_dir = Path(tempfile.mkdtemp(prefix="hb-proxy-certs-"))
+        self._leaf_cache: dict[str, ssl.SSLContext] = {}
+        self._lock = threading.Lock()
+        self._ca_cert, self._ca_key = self._load_or_create_ca()
+        self._write_combined_bundle()
+
+    def _load_or_create_ca(self) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
+        if self.cert_path.is_file() and self.key_path.is_file():
+            cert = x509.load_pem_x509_certificate(self.cert_path.read_bytes())
+            key = serialization.load_pem_private_key(self.key_path.read_bytes(), password=None)
+            assert isinstance(key, rsa.RSAPrivateKey)
+            return cert, key
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = dt.datetime.now(dt.timezone.utc)
+        subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Hackbot Local Web Proxy"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "Hackbot Local Scope Proxy CA"),
+            ]
+        )
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.TraditionalOpenSSL,
+                    serialization.NoEncryption(),
+                )
+            )
+        self.cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        os.chmod(self.cert_path, 0o644)
+        return cert, key
+
+    def _write_combined_bundle(self) -> None:
+        parts: list[str] = []
+        for cand in _SYSTEM_CA_CANDIDATES:
+            p = Path(cand)
+            if p.is_file():
+                parts.append(p.read_text(encoding="utf-8", errors="replace").rstrip())
+                break
+        parts.append(self.cert_path.read_text(encoding="utf-8").rstrip())
+        self.bundle_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+        os.chmod(self.bundle_path, 0o644)
+
+    def ssl_context_for_host(self, host: str) -> ssl.SSLContext:
+        clean = (host or "localhost").strip().lower().strip("[]")
+        with self._lock:
+            cached = self._leaf_cache.get(clean)
+            if cached is not None:
+                return cached
+
+            leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            now = dt.datetime.now(dt.timezone.utc)
+            san_entries: list[x509.GeneralName] = []
+            try:
+                san_entries.append(x509.IPAddress(ipaddress.ip_address(clean)))
+            except ValueError:
+                san_entries.append(x509.DNSName(clean))
+            leaf_cert = (
+                x509.CertificateBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, clean[:64])]))
+                .issuer_name(self._ca_cert.subject)
+                .public_key(leaf_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - dt.timedelta(days=1))
+                .not_valid_after(now + dt.timedelta(days=30))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self._ca_key.public_key()), critical=False)
+                .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+                .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                .sign(self._ca_key, hashes.SHA256())
+            )
+            slug = sha256_text(clean)[:16]
+            cfile = self._leaf_dir / f"{slug}.pem"
+            kfile = self._leaf_dir / f"{slug}.key"
+            cfile.write_bytes(
+                leaf_cert.public_bytes(serialization.Encoding.PEM)
+                + self._ca_cert.public_bytes(serialization.Encoding.PEM)
+            )
+            kfile.write_bytes(
+                leaf_key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.TraditionalOpenSSL,
+                    serialization.NoEncryption(),
+                )
+            )
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cfile), keyfile=str(kfile))
+            self._leaf_cache[clean] = ctx
+            return ctx
+
+    def cleanup(self) -> None:
+        import shutil
+
+        shutil.rmtree(self._leaf_dir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- HTTP/1.1 Stream Helpers
+async def _read_http_request(reader: asyncio.StreamReader) -> tuple[str, str, str, list[tuple[str, str]], bytes] | None:
+    try:
+        header_block = await reader.readuntil(b"\r\n\r\n")
+    except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError):
+        return None
+    lines = header_block.decode("iso-8859-1", errors="replace").split("\r\n")
+    if not lines or not lines[0].strip():
+        return None
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2:
+        return None
+    method = parts[0].strip().upper()
+    target = parts[1].strip()
+    version = parts[2].strip() if len(parts) > 2 else "HTTP/1.1"
+    headers: list[tuple[str, str]] = []
+    content_length = 0
+    is_chunked = False
+    for line in lines[1:]:
+        if not line:
+            continue
+        k, sep, v = line.partition(":")
+        if not sep:
+            continue
+        name, val = k.strip(), v.strip()
+        headers.append((name, val))
+        low = name.lower()
+        if low == "content-length":
+            try:
+                content_length = max(0, min(_MAX_BODY_BYTES, int(val)))
+            except ValueError:
+                content_length = 0
+        elif low == "transfer-encoding" and "chunked" in val.lower():
+            is_chunked = True
+
+    body = b""
+    if is_chunked:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            size_line = await reader.readline()
+            if not size_line:
+                break
+            size_hex = size_line.split(b";", 1)[0].strip()
+            try:
+                sz = int(size_hex, 16)
+            except ValueError:
+                break
+            if sz == 0:
+                await reader.readuntil(b"\r\n")
+                break
+            data = await reader.readexactly(sz)
+            await reader.readexactly(2)  # trailing CRLF
+            total += len(data)
+            if total <= _MAX_BODY_BYTES:
+                chunks.append(data)
+        body = b"".join(chunks)
+    elif content_length > 0:
+        body = await reader.readexactly(content_length)
+    return method, target, version, headers, body
+
+
+def _build_json_response(status: int, reason: str, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> bytes:
+    raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+    hdrs = [
+        f"HTTP/1.1 {status} {reason}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(raw)}",
+        "Connection: close",
+    ]
+    for k, v in (extra_headers or {}).items():
+        hdrs.append(f"{k}: {v}")
+    return ("\r\n".join(hdrs) + "\r\n\r\n").encode("iso-8859-1") + raw
+
+
+def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope: bool = False) -> dict[str, str]:
+    """Standard environment variables respected natively by curl, httpx, requests, urllib, node, and Chromium."""
+    ca = str(ca_bundle)
+    no_proxy = "" if allow_local_fixture_scope else "127.0.0.1,localhost,::1"
+    return {
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "ALL_PROXY": proxy_url,
+        "http_proxy": proxy_url,
+        "https_proxy": proxy_url,
+        "all_proxy": proxy_url,
+        "NO_PROXY": no_proxy,
+        "no_proxy": no_proxy,
+        "HB_PROXY_URL": proxy_url,
+        "SSL_CERT_FILE": ca,
+        "REQUESTS_CA_BUNDLE": ca,
+        "CURL_CA_BUNDLE": ca,
+        "NODE_EXTRA_CA_CERTS": ca,
+    }
+
+
+def proxy_state_path(shared_folder: Path) -> Path:
+    return shared_folder / "proxy.json"
+
+
+# --------------------------------------------------------------------------- WebScopeProxy
+class WebScopeProxy:
+    """Async local HTTP/HTTPS MITM forward proxy enforcing scope, SSRF, RPS/WAF, headers, and immutable flows."""
+
+    def __init__(
+        self,
+        store: "HuntStore",
+        cfg: "HackbotConfig",
+        target_id: str,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        allow_local_fixture_scope: bool = False,
+        dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        upstream_verify_tls: bool = True,
+    ) -> None:
+        from hackbot.gateway.server import RateAndWafGuard
+
+        self.store = store
+        self.cfg = cfg
+        self.target_id = target_id
+        self.host = host
+        self.requested_port = port
+        self.allow_local_fixture_scope = allow_local_fixture_scope
+        self.dns_resolver = dns_resolver
+        self.upstream_verify_tls = upstream_verify_tls
+
+        t = store.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        p = store.get_program(str(t["program_id"]))
+        if p is None:
+            raise KeyError(f"program for {target_id} not found")
+        self.target = dict(t)
+        self.program = dict(p)
+        self.shared_folder = Path(str(t["shared_folder"]))
+        self.shared_folder.mkdir(parents=True, exist_ok=True)
+        self.checker = ScopeChecker(
+            str(p["scope_json"]),
+            str(p["approved_scope_hash"]),
+            allow_local_fixture=allow_local_fixture_scope,
+        )
+        self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
+        self.program_max_rps = float(self.program.get("max_rps") or cfg.max_rps_per_host)
+        self.guard = RateAndWafGuard(cfg)
+        self._auth_fail_streak: dict[str, int] = {}
+        self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
+        self._server: asyncio.AbstractServer | None = None
+        self._client: httpx.AsyncClient | None = None
+        self.port: int = port
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    @property
+    def ca_bundle(self) -> Path:
+        return self.ca.bundle_path
+
+    def env(self) -> dict[str, str]:
+        return proxy_env_vars(self.url, self.ca_bundle, allow_local_fixture_scope=self.allow_local_fixture_scope)
+
+    async def start(self) -> dict[str, Any]:
+        self._client = httpx.AsyncClient(
+            verify=self.upstream_verify_tls,
+            follow_redirects=False,
+            timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
+        )
+        self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
+        sock = self._server.sockets[0]
+        self.port = int(sock.getsockname()[1])
+        info = {
+            "ok": True,
+            "target_id": self.target_id,
+            "proxy_url": self.url,
+            "ca_cert": str(self.ca.cert_path),
+            "ca_bundle": str(self.ca_bundle),
+            "allow_local_fixture_scope": self.allow_local_fixture_scope,
+            "started_at": utc_now_iso(),
+        }
+        proxy_state_path(self.shared_folder).write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
+        self.store.append_event("web_proxy_started", {"target_id": self.target_id, "proxy_url": self.url})
+        return info
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+        with contextlib.suppress(OSError):
+            proxy_state_path(self.shared_folder).unlink(missing_ok=True)
+        self.ca.cleanup()
+
+    def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
+        dec = self.checker.check_url(url)
+        if not dec.allowed:
+            self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
+            return False, f"scope_denied: {dec.reason}"
+        if not self.allow_local_fixture_scope:
+            try:
+                _verify_host_public(url, resolver=self.dns_resolver)
+            except Exception as exc:
+                self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
+                return False, f"ssrf_denied: {exc}"
+        return True, "ok"
+
+    def _merge_actor_and_required_headers(
+        self,
+        incoming: list[tuple[str, str]],
+    ) -> tuple[dict[str, str], str, str | None]:
+        """Strip hop-by-hop + `X-HB-Actor`, merge stored actor session if requested, and enforce safe-harbor headers."""
+        actor = "direct"
+        out: dict[str, str] = {}
+        for k, v in incoming:
+            low = k.lower()
+            if low in _HOP_BY_HOP or low == "host" or low == "content-length":
+                continue
+            if low == "x-hb-actor":
+                actor = v.strip() or "direct"
+                continue
+            out[k] = v
+
+        # Optional stored actor session injection (`curl -H "X-HB-Actor: user_b" ...`)
+        if actor != "direct":
+            sess = self.store.get_session(self.target_id, actor)
+            if sess is not None:
+                if str(sess["status"] if "status" in sess.keys() else "valid") == "expired":
+                    return out, actor, f"session_expired: actor {actor!r} session is expired"
+                stored_hdrs = dict(safe_json_loads(sess["headers_json"], {}) or {})
+                stored_cookies = dict(safe_json_loads(sess["cookies_json"], {}) or {})
+                for hk, hv in stored_hdrs.items():
+                    out.setdefault(str(hk), str(hv))
+                if stored_cookies:
+                    cookie_str = "; ".join(f"{ck}={cv}" for ck, cv in stored_cookies.items())
+                    existing_cookie_key = next((k for k in out if k.lower() == "cookie"), None)
+                    if existing_cookie_key:
+                        out[existing_cookie_key] = f"{out[existing_cookie_key]}; {cookie_str}"
+                    else:
+                        out["Cookie"] = cookie_str
+
+        # Always enforce program safe-harbor headers (required_headers_json cannot be omitted or overridden).
+        for rk, rv in self.required_headers.items():
+            for existing in [k for k in out if k.lower() == rk.lower()]:
+                out.pop(existing, None)
+            out[rk] = str(rv)
+        return out, actor, None
+
+    def _persist_flow(
+        self,
+        *,
+        actor: str,
+        method: str,
+        url: str,
+        req_headers: dict[str, str],
+        req_body: bytes,
+        status: int,
+        resp_headers: dict[str, str],
+        resp_body: bytes,
+    ) -> str:
+        flow_id = new_ulid("flow_")
+        self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+        fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
+        body_text = resp_body.decode("utf-8", errors="replace")
+        req_text = req_body.decode("utf-8", errors="replace") if req_body else None
+        ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+            gz.write(
+                json.dumps(
+                    {
+                        "actor": actor,
+                        "via": "web_proxy",
+                        "url": url,
+                        "method": method,
+                        "status": status,
+                        "content_type": ct,
+                        "request_headers": req_headers,
+                        "request_body": req_text,
+                        "response_headers": resp_headers,
+                        "response_body": body_text,
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        pu = urlparse(url)
+        obs = Observation(
+            flow_id=flow_id,
+            ts=utc_now_iso(),
+            target_id=self.target_id,
+            actor_profile=actor,
+            host=(pu.hostname or "").lower(),
+            method=method,
+            path_shape=canonical_path_shape(pu.path or "/"),
+            status=status,
+            content_type=ct,
+            body_hash=sha256_text(body_text)[:16],
+            body_len=len(resp_body),
+            entities_json="{}",
+            flow_file_ref=str(fpath),
+            scope_status="in_scope",
+        )
+        self.store.insert_observation(obs)
+        return flow_id
+
+    async def _forward_http(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        url: str,
+        headers: list[tuple[str, str]],
+        body: bytes,
+    ) -> bool:
+        """Enforce all 5 invariants and forward one HTTP/HTTPS request. Returns True to keep connection alive."""
+        ok, err = self._check_scope_and_ssrf(url)
+        if not ok:
+            writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": url}))
+            await writer.drain()
+            return False
+
+        pu = urlparse(url)
+        host = (pu.hostname or "").lower()
+        path_shape = canonical_path_shape(pu.path or "/")
+        frozen = self.guard.frozen_remaining(host)
+        if frozen > 0:
+            writer.write(
+                _build_json_response(
+                    429,
+                    "Too Many Requests",
+                    {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen},
+                    extra_headers={"Retry-After": str(int(frozen))},
+                )
+            )
+            await writer.drain()
+            return False
+
+        # Smoothly pace requests to stay <= effective_host_rps (skips delay on local loopback fixtures for fast labs).
+        is_local = host in ("127.0.0.1", "localhost", "::1")
+        if not is_local:
+            for _ in range(30):
+                allowed, reason, wait_s = self.guard.check_and_consume(host, self.program_max_rps, path_shape=path_shape)
+                if allowed:
+                    break
+                if reason in ("waf_frozen", "endpoint_rate_limited"):
+                    writer.write(
+                        _build_json_response(
+                            429,
+                            "Too Many Requests",
+                            {"ok": False, "error": f"{reason} ({wait_s}s remaining)", "retry_after_s": wait_s},
+                            extra_headers={"Retry-After": str(max(1, int(wait_s)))},
+                        )
+                    )
+                    await writer.drain()
+                    return False
+                await asyncio.sleep(min(max(wait_s, 0.05), 1.5))
+
+        fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers)
+        if sess_err:
+            writer.write(_build_json_response(401, "Unauthorized", {"ok": False, "error": sess_err}))
+            await writer.drain()
+            return False
+
+        assert self._client is not None
+        try:
+            resp = await self._client.request(
+                method,
+                url,
+                headers=fwd_headers,
+                content=body if body else None,
+            )
+        except Exception as exc:
+            writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": f"upstream_error: {exc}"}))
+            await writer.drain()
+            return False
+
+        resp_body = resp.content[:_MAX_BODY_BYTES]
+        resp_hdrs = {k: v for k, v in resp.headers.items()}
+        status = int(resp.status_code)
+
+        # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=2 distinct 429 paths in 60s)
+        from hackbot.gateway.server import classify_rate_or_waf
+
+        rate_waf = classify_rate_or_waf(status, resp_body.decode("utf-8", errors="replace"), resp_hdrs)
+        if rate_waf == "waf_freeze":
+            self.guard.trigger_waf_freeze(host)
+            self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+        elif rate_waf == "endpoint_429":
+            ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape)
+            if ep_outcome == "waf_freeze":
+                self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+
+        # Track >= 3 consecutive 401/login-redirect circuit breaker for named actors
+        if actor != "direct":
+            loc = resp.headers.get("location", "")
+            is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
+            if is_auth_fail:
+                streak = self._auth_fail_streak.get(actor, 0) + 1
+                self._auth_fail_streak[actor] = streak
+                if streak >= 3:
+                    self.store.set_session_status(self.target_id, actor, "expired")
+                    self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
+            else:
+                self._auth_fail_streak[actor] = 0
+
+        flow_id = self._persist_flow(
+            actor=actor,
+            method=method,
+            url=url,
+            req_headers=fwd_headers,
+            req_body=body,
+            status=status,
+            resp_headers=resp_hdrs,
+            resp_body=resp_body,
+        )
+
+        # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id!
+        extra_out: list[tuple[str, str]] = [("X-HB-Flow-Id", flow_id)]
+        if status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+            next_url = urljoin(url, resp.headers["location"])
+            if not self.checker.check_url(next_url).allowed:
+                extra_out.append(("X-HB-Redirect-Out-Of-Scope", next_url))
+
+        out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
+        for k, v in resp.headers.multi_items():
+            low = k.lower()
+            if low in _HOP_BY_HOP or low in ("content-length", "content-encoding"):
+                continue
+            out_lines.append(f"{k}: {v}")
+        for k, v in extra_out:
+            out_lines.append(f"{k}: {v}")
+        out_lines.append(f"Content-Length: {len(resp_body)}")
+        out_lines.append("Connection: keep-alive")
+        writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + resp_body)
+        await writer.drain()
+        return True
+
+    async def _handle_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str) -> None:
+        host, sep, port_str = target.rpartition(":")
+        if not sep:
+            host, port = target, 443
+        else:
+            host = host.strip("[]")
+            port = int(port_str) if port_str.isdigit() else 443
+        probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
+        ok, err = self._check_scope_and_ssrf(probe_url)
+        if not ok:
+            writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
+            await writer.drain()
+            return
+        frozen = self.guard.frozen_remaining(host.lower())
+        if frozen > 0:
+            writer.write(
+                _build_json_response(
+                    429,
+                    "Too Many Requests",
+                    {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen},
+                    extra_headers={"Retry-After": str(int(frozen))},
+                )
+            )
+            await writer.drain()
+            return
+
+        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        await writer.drain()
+
+        # Upgrade client connection to TLS with our dynamically minted leaf cert for `host`
+        ssl_ctx = self.ca.ssl_context_for_host(host)
+        loop = asyncio.get_running_loop()
+        transport = writer.transport
+        protocol = transport.get_protocol()
+        try:
+            new_transport = await loop.start_tls(transport, protocol, ssl_ctx, server_side=True)
+        except Exception:
+            return
+        writer._transport = new_transport  # type: ignore[attr-defined]
+        reader._transport = new_transport  # type: ignore[attr-defined]
+
+        # Serve HTTP/1.1 requests inside the decrypted TLS tunnel
+        scheme = "https"
+        authority = f"{host}:{port}" if port != 443 else host
+        while True:
+            req = await _read_http_request(reader)
+            if req is None:
+                break
+            method, path_or_url, _ver, headers, body = req
+            full_url = path_or_url if "://" in path_or_url else f"{scheme}://{authority}{path_or_url if path_or_url.startswith('/') else '/' + path_or_url}"
+            keep = await self._forward_http(writer, method, full_url, headers, body)
+            if not keep:
+                break
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                req = await _read_http_request(reader)
+                if req is None:
+                    break
+                method, target, _ver, headers, body = req
+                if method == "CONNECT":
+                    await self._handle_connect(reader, writer, target)
+                    break
+                if "://" in target:
+                    full_url = target
+                else:
+                    host_hdr = next((v for k, v in headers if k.lower() == "host"), "")
+                    if not host_hdr:
+                        writer.write(_build_json_response(400, "Bad Request", {"ok": False, "error": "missing Host header"}))
+                        await writer.drain()
+                        break
+                    full_url = f"http://{host_hdr}{target if target.startswith('/') else '/' + target}"
+                keep = await self._forward_http(writer, method, full_url, headers, body)
+                if not keep:
+                    break
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
