@@ -8,19 +8,17 @@ enabled: true
 
 # `bb-web-hunt` — Live Web / SPA / API Core
 
-All live HTTP/HTTPS/browser traffic routes through Hackbot's local transparent scope proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE`/`HB_PROXY_URL` are auto-exported in every shell command). Never invent `hb_*` tool names or call retired `hb fetch`/`hb browse`/`hb recon`.
+All live HTTP/HTTPS/browser traffic routes through Hackbot's local transparent scope proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE`/`HB_PROXY_URL` are auto-exported in every shell command). Never call retired `hb fetch`/`hb browse`/`hb recon`.
 
 ## 1. Read Before Probing (Stage-0 Auto-Artifacts)
 Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops, and session metadata into `<shared>/surface-dossier.md` and `<shared>/js/`. Read `<shared>/surface-dossier.md`, `hb scope`, `hb session list`, and `hb obj list` first.
 
-## 2. Actual Tools & CLI Commands
-- **Native HTTP & Browser (auto-proxied):** Run `curl`, `python3` (`httpx`/`requests`), or `agent-browser --proxy "$HB_PROXY_URL"` directly — `HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE`/`HB_PROXY_URL` are auto-exported in every shell command. Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
-- **Specialized Gateway CLI (`hb`):**
-  - `hb sweep <target> --mode authz-matrix|fk-graft|workflow|soft404|error-precedence`
-  - `hb race <url> -X POST --actor user_a --count 8 --body '...'` (single synchronized `<= 10` burst)
-  - `hb jwt inspect --actor user_a` and `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`
-  - `hb proto decode <flow_id|path>`, `hb oob new --label <x>` / `hb oob poll`, `hb js mirror|decompile|extract`
-  - `hb obj add|list`, `hb fact add|list`, `hb candidate add`, `hb verdict <N> <file.md>`
+## 2. Actual Tools, Native CodeMode & CLI Commands
+- **Native HTTP & Browser (auto-proxied):** Run `curl`, `python3` (`httpx`/`requests`), or `agent-browser --proxy "$HB_PROXY_URL"` directly — proxy env is pre-set in every shell command. Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
+- **Native Droid CodeMode (`Script`) & Gateway CLI (`hb`):**
+  - Core tools (always loaded in `Script`): `tools.hb_state` (`status`, `scope`, `obs_get`, `obs_list`, `fact_*`, `obj_*`, `session_list`, `evidence_index`) and `tools.hb_finding` (`candidate_*`, `verdict_set`).
+  - Deferred tools (load via `ToolSearch` or run `hb` CLI): `hb_sweep_authz_fk_workflow` (`hb sweep`), `hb_race_burst` (`hb race`), `hb_oob_canary` (`hb oob`), `hb_js_decompile` (`hb js mirror|decompile|extract`).
+  - Offline CLIs: `hb jwt inspect --actor user_a`, `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`, `hb proto decode <flow_id|path>`.
 - **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
 
 ## 3. High-Value Seams & Proof Bar

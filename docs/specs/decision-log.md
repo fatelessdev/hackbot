@@ -252,6 +252,20 @@
   - **PASS:** `grep` confirms `0` surviving references to `V6_TABLES`, `_drop_v6_tables`, `_migrate_v7_to_v8`, `list_asks`, `answered_since`, `answering_ask` in `src/`/`tests/` and `0` stale `hb fetch`/`hb browse`/`hb replay`/`hb recon`/`hb js unlock-flags` in `docs/specs/{architecture,implementation}.md`; Droid `bun test` `29/29` pass & `daemon/droid` committed cleanly; `/opt/hb-tools/bin/hb` rebuilt and verified; `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0`).
   - **FAIL:** Any surviving legacy migration/`asks` reference, any broken code/web/core test, or any dirty git state in Hackbot or `daemon/droid`.
 
+## Turn 24 — Option A: Prune Dead Wrappers to 6 Live Native CodeMode `hb_*` Tools, Forward `hbSandbox.socketPath`, & Drop Live `asks` Table
+- **Droid Native CodeMode Cleanup (`daemon/droid/src/tools/hackbot/` + `hackbotAirgapPolicy.ts`):**
+  - Deleted retired `hb-http` (`fetch`/`replay` deleted in Turn 17; folded its live `obs_get`/`obs_list` ops directly into `hb-state`), deleted retired `hb-browse` (replaced by Droid `agent-browser` + host `@opencode/browse`), and replaced half-dead `hb-recon-js-subdomains` (active recon moved to deterministic host Stage 0 `stage0.py`) with clean `hb-js-decompile` (`js_mirror`, `js_decompile`, `js_extract`).
+  - Resulting **6 live native Droid CodeMode tools**: Tier 1 core (`hb-state`, `hb-finding`, cache-pinned on Turn 1) + Tier 2 deferred (`hb-sweep-authz-fk-workflow`, `hb-race-burst`, `hb-oob-canary`, `hb-js-decompile`).
+  - **Caught & Fixed Silent Worktree Bug (`executor.ts`):** `HackbotGatewayToolExecutor.execute()` now passes `socketPath: sessionService.getHbSandbox()?.socketPath` to `callHackbotGateway`, so isolated worktrees (`var-04-solo`, `var-06-decompile`, `var-07-graph`, `run_ab.py`) talk to their own isolated `HB_SOCKET`.
+  - Rebuilt Droid (`bun scripts/build.ts`), atomically installed `/home/fate1ess/.local/opt/daemon/0.3.18/bin/droid`, deleted `droid/dist/`, live JSON-RPC smoke-tested `droid.initialize_session`, and committed `daemon/droid`.
+- **Full-Stack Ripple Propagation Across Hackbot (`config.py`, `skills/`, `docs/specs/templates/`, `tests/`):**
+  - Re-enabled the 6 live native CodeMode tools in `core/config.py` `restrict_tool_ids_for()` when `enable_native_web_tools=True` (offline web roles `final_gate`, `jury`, and Variant 06 `web_broad` receive only offline `hb-state`, `hb-finding`, `hb-js-decompile`; live web roles receive all 6; `code`/`web3` and Variant 01 stay clean).
+  - Updated `docs/specs/templates/tool-schemas.md`, `docs/specs/templates/tool-and-skill-delivery.md`, `skills/bb-web-hunt/SKILL.md`, and `tests/web/test_live_prod_wiring.py` 1:1.
+  - Dropped legacy `asks` table from `~/.local/share/hackbot/hunt.sqlite` (`PRAGMA integrity_check = ok`).
+- **Turn 24 External Check — PASS:**
+  - **PASS:** Droid `bun test` `29/29` pass; live `droid exec` JSON-RPC `initialize_session` accepts all 6 live `hb-*` tool IDs + `hbSandbox`; `grep` confirms `0` retired `hb-http`/`hb-browse`/`hb-recon-js-subdomains` references in `src/`, `skills/`, `docs/specs/templates/`; `bb-web-hunt` stays `<= 55` lines; `/opt/hb-tools/bin/hb` rebuilt and verified; `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0` across all 5 repos); `~/.local/share/hackbot/hunt.sqlite` has `has_asks=False` & `integrity_check=ok`.
+  - **FAIL:** Any retired tool ID surviving in Droid/Hackbot/templates, any broken CodeMode tool test, or any dirty repo state.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

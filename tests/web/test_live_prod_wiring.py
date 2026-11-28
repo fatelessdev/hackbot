@@ -163,15 +163,32 @@ def test_offline_web_broad_tool_allowlist_strips_live_network_tools() -> None:
     tools = restrict_tool_ids_for("web_broad", enable_native_web_tools=True, allow_live_web_tools=False)
     for forbidden in ("fetch-url", "web_search", "hb-http", "hb-browse", "hb-sweep-authz-fk-workflow", "hb-race-burst", "hb-oob-canary", "hb-recon-js-subdomains"):
         assert forbidden not in tools
-    for required in ("read-cli", "grep_tool_cli", "execute-cli", "create-cli", "edit-cli", "structured-output-cli"):
+    for required in ("read-cli", "grep_tool_cli", "execute-cli", "create-cli", "edit-cli", "structured-output-cli", "hb-state", "hb-finding", "hb-js-decompile"):
         assert required in tools
+
+
+def test_live_web_deep_exposes_all_six_native_codemode_tools_without_retired_wrappers() -> None:
+    tools = restrict_tool_ids_for("web_deep", enable_native_web_tools=True, allow_live_web_tools=True)
+    for required in (
+        "script-cli",
+        "tool-search-cli",
+        "hb-state",
+        "hb-finding",
+        "hb-js-decompile",
+        "hb-sweep-authz-fk-workflow",
+        "hb-race-burst",
+        "hb-oob-canary",
+    ):
+        assert required in tools
+    for retired in ("hb-http", "hb-browse", "hb-recon-js-subdomains", "fetch-url"):
+        assert retired not in tools
 
 
 def test_final_gate_has_cli_execution_and_file_tools_without_live_network_tools() -> None:
     tools = restrict_tool_ids_for("final_gate", enable_native_web_tools=True)
-    for required in ("read-cli", "execute-cli", "create-cli", "edit-cli", "grep_tool_cli", "glob-search-cli", "ls-cli", "structured-output-cli"):
+    for required in ("read-cli", "execute-cli", "create-cli", "edit-cli", "grep_tool_cli", "glob-search-cli", "ls-cli", "structured-output-cli", "hb-state", "hb-finding", "hb-js-decompile"):
         assert required in tools
-    for forbidden in ("web_search", "fetch-url", "hb-race-burst", "hb-sweep-authz-fk-workflow", "hb-http", "hb-browse"):
+    for forbidden in ("web_search", "fetch-url", "hb-race-burst", "hb-sweep-authz-fk-workflow", "hb-oob-canary", "hb-http", "hb-browse", "hb-recon-js-subdomains"):
         assert forbidden not in tools
 
 
