@@ -8,13 +8,13 @@ enabled: true
 
 # `bb-web-hunt` — Live Web / SPA / API Core
 
-All live HTTP/HTTPS/browser traffic routes through Hackbot's local transparent scope proxy (`source <shared>/proxy.env`). Never invent `hb_*` tool names or call retired `hb fetch`/`hb browse`/`hb recon`.
+All live HTTP/HTTPS/browser traffic routes through Hackbot's local transparent scope proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE`/`HB_PROXY_URL` are auto-exported in every shell command). Never invent `hb_*` tool names or call retired `hb fetch`/`hb browse`/`hb recon`.
 
 ## 1. Read Before Probing (Stage-0 Auto-Artifacts)
 Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops, and session metadata into `<shared>/surface-dossier.md` and `<shared>/js/`. Read `<shared>/surface-dossier.md`, `hb scope`, `hb session list`, and `hb obj list` first.
 
 ## 2. Actual Tools & CLI Commands
-- **Native HTTP & Browser (via proxy):** Run `source <shared>/proxy.env` before `curl`, `python3` (`httpx`/`requests`), or `agent-browser`. Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
+- **Native HTTP & Browser (auto-proxied):** Run `curl`, `python3` (`httpx`/`requests`), or `agent-browser --proxy "$HB_PROXY_URL"` directly — proxy env is pre-set (fallback: `<shared>/proxy.env`). Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
 - **Specialized Gateway CLI (`hb`):**
   - `hb sweep <target> --mode authz-matrix|fk-graft|workflow|soft404|error-precedence`
   - `hb race <url> -X POST --actor user_a --count 8 --body '...'` (single synchronized `<= 10` burst)

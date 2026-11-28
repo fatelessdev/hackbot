@@ -250,12 +250,14 @@ class Launcher:
                 sandbox["allowNetwork"] = False
                 sandbox.pop("proxyUrl", None)
                 sandbox.pop("proxyCaFile", None)
-            elif sandbox.get("allowNetwork") and str(t["surface_type"]) in ("web", "mobile") and (shared / "proxy.env").is_file():
+            elif sandbox.get("allowNetwork") and str(t["surface_type"]) in ("web", "mobile") and (sandbox.get("proxyUrl") or (shared / "proxy.env").is_file()):
                 text += (
                     "\n\n---\n"
                     "## Native Web Network via Local Transparent Scope Proxy\n"
-                    f"- Direct network is enabled (`--share-net`, `$HOME` secrets hidden). Run `source {shared / 'proxy.env'}` "
-                    "before native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser` commands.\n"
+                    "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
+                    "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
+                    "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly "
+                    f"(no manual sourcing needed; `{shared / 'proxy.env'}` is kept as a fallback).\n"
                     "- The proxy transparently enforces scope/redirects/SSRF/`/logout`, `<= 0.8 RPS/host` + WAF freeze, "
                     "program safe-harbor headers, optional `-H 'X-HB-Actor: user_b'` session injection, and stamps "
                     "`X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
@@ -265,12 +267,13 @@ class Launcher:
                 err = await asyncio.to_thread(seeds.sync_role_cache, self.cfg.var_dir, program_of(self.store, tid), Path(str(sandbox["cacheDir"])))
                 if err:
                     self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
-            # Compatible with currently installed Nov-25 droid `.strict()` HbSandbox schema unless HACKBOT_DROID_V8_SANDBOX=1.
-            if os.environ.get("HACKBOT_DROID_V8_SANDBOX", "0") == "1":
-                sandbox_wire = dict(sandbox)
-            else:
+            # Send full v8 HbSandbox (proxyUrl/proxyCaFile/proxyNoProxy/socketPath/surface) by default;
+            # set HACKBOT_DROID_V8_SANDBOX=0 only if targeting a legacy Nov-25 droid binary.
+            if os.environ.get("HACKBOT_DROID_V8_SANDBOX", "1") == "0":
                 _v7_keys = {"allowNetwork", "cacheDir", "toolsDir", "hostsFile", "readOnlyRoots", "writableRoots", "cgroupSlice", "cargoTargetDir"}
                 sandbox_wire = {k: v for k, v in sandbox.items() if k in _v7_keys}
+            else:
+                sandbox_wire = dict(sandbox)
             ds = build_airgap_droid_session(
                 role=role,
                 allowed_skills=prompts.skills_for(role),

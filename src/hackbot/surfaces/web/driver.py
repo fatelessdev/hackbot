@@ -121,7 +121,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
         "",
         "## 5. Priority Seams to Attack Next",
-        "- Multi-tenant AuthZ & FK-grafting (`hb sweep` + native `curl`/`python3` via `source <shared>/proxy.env` with `-H 'X-HB-Actor: user_b'`).",
+        "- Multi-tenant AuthZ & FK-grafting (`hb sweep` + native `curl`/`python3` with `-H 'X-HB-Actor: user_b'`; proxy env is auto-exported).",
         "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`, test `alg_none` + elevated claims on every admin/staff route) & state-machine step-skipping.",
         "- Offline decompiled JS/SPA dark-launch flags & DOM sinks (`<shared>/js/`).",
         "- Bounded TOCTOU race bursts (`hb race <url> --actor user_a --count 8 --body '...'`) & blind SSRF/OOB callbacks (`hb oob new|poll`).",

@@ -161,19 +161,17 @@ def test_add_web_header_and_real_stage0_loopback_spa(tmp_path: Path) -> None:
 
 def test_offline_web_broad_tool_allowlist_strips_live_network_tools() -> None:
     tools = restrict_tool_ids_for("web_broad", enable_native_web_tools=True, allow_live_web_tools=False)
-    for forbidden in ("hb-http", "hb-browse", "hb-sweep-authz-fk-workflow", "hb-race-burst", "hb-oob-canary", "hb-recon-js-subdomains", "web_search"):
+    for forbidden in ("fetch-url", "web_search", "hb-http", "hb-browse", "hb-sweep-authz-fk-workflow", "hb-race-burst", "hb-oob-canary", "hb-recon-js-subdomains"):
         assert forbidden not in tools
-    assert "read-cli" in tools
-    assert "grep_tool_cli" in tools
-    assert "hb-state" in tools
-    assert "hb-finding" in tools
+    for required in ("read-cli", "grep_tool_cli", "execute-cli", "create-cli", "edit-cli", "structured-output-cli"):
+        assert required in tools
 
 
 def test_final_gate_has_cli_execution_and_file_tools_without_live_network_tools() -> None:
     tools = restrict_tool_ids_for("final_gate", enable_native_web_tools=True)
-    for required in ("read-cli", "execute-cli", "create-cli", "edit-cli", "hb-state", "hb-finding"):
+    for required in ("read-cli", "execute-cli", "create-cli", "edit-cli", "grep_tool_cli", "glob-search-cli", "ls-cli", "structured-output-cli"):
         assert required in tools
-    for forbidden in ("web_search", "fetch-url", "hb-race-burst", "hb-sweep-authz-fk-workflow"):
+    for forbidden in ("web_search", "fetch-url", "hb-race-burst", "hb-sweep-authz-fk-workflow", "hb-http", "hb-browse"):
         assert forbidden not in tools
 
 

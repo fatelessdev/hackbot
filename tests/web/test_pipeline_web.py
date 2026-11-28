@@ -431,3 +431,44 @@ def test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_networ
         assert f"candidate {cid}" in prompt, harness
         assert f"report-{cid}.md" in prompt, harness
         assert "Native Web Network via Local Transparent Scope Proxy" not in prompt, harness
+
+
+def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import asyncio
+    from hackbot.runtime.runner import Launcher
+
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    shared = Path(store.get_target(tid)["shared_folder"])
+    (shared / "proxy.json").write_text(
+        json.dumps(
+            {
+                "proxy_url": "http://127.0.0.1:18080",
+                "ca_bundle": str(shared / "proxy-ca-bundle.pem"),
+                "allow_local_fixture_scope": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_ds: list[dict[str, Any]] = []
+
+    class _FakeIpc:
+        async def create_chat(self, _proj, _cwd, _harness, _model, _r, _prompt, **kw):
+            seen_ds.append(dict(kw.get("droid_session") or {}))
+            return {"chatId": "chat_v8_proxy"}
+
+        async def list_sessions(self):
+            return []
+
+    launcher = Launcher(store, _FakeIpc(), tmp_cfg)
+    run, tok = launcher.new_run(tid, "web_deep", "acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash")
+    asyncio.run(launcher.launch(run, tok))
+
+    assert len(seen_ds) == 1
+    sb = seen_ds[0]["hbSandbox"]
+    assert sb["allowNetwork"] is True
+    assert sb["proxyUrl"] == "http://127.0.0.1:18080"
+    assert sb["proxyCaFile"] == str(shared / "proxy-ca-bundle.pem")
+    assert sb["proxyNoProxy"] == ""
+    assert sb["surface"] == "web"

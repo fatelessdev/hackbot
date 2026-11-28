@@ -19,10 +19,12 @@ BASE_CLI_TOOLS: tuple[str, ...] = (
     "wait-for-script-cli",
     "skill",
     "todo_write",
+    "structured-output-cli",
+    "tool-search-cli",
     "web_search",
 )
 
-# Native web hunting uses `curl`/`python3`/`agent-browser` via `WebScopeProxy` (`<shared>/proxy.env`).
+# Native web hunting uses `curl`/`python3`/`agent-browser` via auto-injected `WebScopeProxy` env.
 EXCLUDED_TOOLS: tuple[str, ...] = ("fetch-url",)
 
 SUBAGENT_TOOLS: tuple[str, ...] = (
@@ -108,16 +110,6 @@ NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-# Native Hackbot tools for web roles: HTTP/browser/recon run natively via local transparent WebScopeProxy;
-# gateway tools remain strictly for state, findings/verdicts, and deterministic sweep/race/OOB engines.
-NATIVE_WEB_CORE_TOOLS: tuple[str, ...] = ("hb-state", "hb-finding")
-NATIVE_WEB_DEFERRED_TOOLS: tuple[str, ...] = (
-    "hb-sweep-authz-fk-workflow",
-    "hb-race-burst",
-    "hb-oob-canary",
-)
-
-
 def restrict_tool_ids_for(
     role: str = "agent",
     *,
@@ -125,39 +117,18 @@ def restrict_tool_ids_for(
     enable_native_web_tools: bool = False,
     allow_live_web_tools: bool = True,
 ) -> list[str]:
-    """Return the exact @factory/droid-core positive restrictToolIds allowlist (tool-and-skill-delivery.md §3)."""
+    """Return a uniform, non-crippling Droid tool allowlist.
+
+    Every Hackbot role receives the full standard file/search/shell/script/structured-output toolset
+    (never stripping `execute-cli`, `create-cli`, `edit-cli`, `grep_tool_cli`, etc. per role).
+    `hackbot-airgap` keeps out only host-escaping/interactive tools (`ask-user`, `fetch-url`,
+    `search_sessions_cli`, `automation-*`, MCP), while `bwrap` (`allowNetwork=False`) physically
+    enforces offline roles. `web_search` is omitted only for explicitly offline roles.
+    """
+    del enable_native_web_tools
     tools = list(BASE_CLI_TOOLS)
-    if role in ("scout_lead", "scout_sub"):
-        # after-r1 §10 Dec. 5: disable WebSearch for code scouts.
+    if role in ("scout_lead", "scout_sub", "final_gate", "jury") or not allow_live_web_tools:
         tools = [t for t in tools if t != "web_search"]
-    if enable_native_web_tools:
-        if role in ("cartographer", "web_broad", "web_deep", "chainer"):
-            if allow_live_web_tools:
-                for t in (*NATIVE_WEB_CORE_TOOLS, *NATIVE_WEB_DEFERRED_TOOLS, "tool-search-cli"):
-                    if t not in tools:
-                        tools.append(t)
-            else:
-                # Strict 0-RPS offline white-box mode (e.g., Variant 06 web_broad analyst): zero live network tools.
-                tools = [t for t in tools if t != "web_search"]
-                for t in ("hb-state", "hb-finding"):
-                    if t not in tools:
-                        tools.append(t)
-        elif role == "verifier":
-            for t in ("hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli"):
-                if t not in tools:
-                    tools.append(t)
-        elif role == "jury":
-            tools = [
-                "read-cli", "grep_tool_cli", "glob-search-cli", "ls-cli",
-                "execute-cli", "script-cli", "create-cli", "edit-cli",
-                "hb-state", "hb-finding", "structured-output-cli",
-            ]
-        elif role == "final_gate":
-            tools = [
-                "read-cli", "grep_tool_cli", "glob-search-cli", "ls-cli",
-                "execute-cli", "script-cli", "create-cli", "edit-cli",
-                "hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli",
-            ]
     if allow_subagents:
         for t in SUBAGENT_TOOLS:
             if t not in tools:

@@ -218,6 +218,18 @@
   - **PASS:** `test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_network_blurb` passes for both `acp.daemon-droid` and `agy` harnesses; full `pytest` passes (`0` failures) across `exp/v8-template-0` and all 3 worktrees; `validate_oracle.py` hits `8/8`; `run_ab.py` compiles cleanly and closes IPC client cleanly; `/opt/hb-tools/bin/hb` rebuilt and verified; zero stale `hb_browse`/`hb browse` docstrings remain in `src/`.
   - **FAIL:** Any failing test in any branch, any unclosed IPC client in `run_ab.py`, any `proxy.env` blurb leaked to offline `final_gate`, or stale zipapp.
 
+## Turn 21 — Rebuilt v8 Droid Binary (Auto-Injected Proxy Env) & Unified Non-Crippling Tool Policy
+- **Auto-Injected Proxy Env (Eliminates Manual `source proxy.env` Friction):**
+  - Added unit test in `/home/fate1ess/Projects/daemon/droid/src/sandbox/hackbotAirgapPolicy.test.ts` verifying `proxyUrl`/`proxyCaFile`/`proxyNoProxy`/`socketPath` export `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`/`NODE_EXTRA_CA_CERTS`/`NO_PROXY`/`HB_PROXY_URL`/`HB_SOCKET` only when `allowNetwork=true`.
+  - Built `/home/fate1ess/Projects/daemon/droid/dist/droid` with `bun 1.4.4` (`/home/fate1ess/.local/opt/bun-1.4.4/bun-linux-x64/bun scripts/build.ts`), atomically installed to `/home/fate1ess/.local/opt/daemon/0.3.18/bin/droid`, and live-verified `initialize_session` accepting v8 `hbSandbox` over JSON-RPC.
+  - Enabled full v8 `HbSandbox` fields by default in `runtime/runner.py` (`HACKBOT_DROID_V8_SANDBOX` default `"1"`), and updated prompts/skills/variant briefs so agents run `curl`/`python3`/`agent-browser` directly without manual `source proxy.env`.
+- **Rethought Tool Restrictions (`core/config.py`):**
+  - Removed obsolete `NATIVE_WEB_CORE_TOOLS` / `NATIVE_WEB_DEFERRED_TOOLS` (`hb-state`, `hb-finding`, `hb-race-burst`, `hb-sweep-authz-fk-workflow`, `hb-oob-canary`) and deleted all bespoke per-role tool crippling (`final_gate`/`jury`/`verifier` special cases).
+  - Every Hackbot role now receives the uniform full standard coding/CLI/script/structured-output toolset (`BASE_CLI_TOOLS`), relying on `hackbot-airgap`'s ceiling only to exclude the 4 host-breaking tools (`ask-user`, `fetch-url`, `search_sessions_cli`, `automation-*`, MCP) and `bwrap` (`allowNetwork=False`) to physically enforce offline roles (`web_search` omitted only for offline roles).
+- **Turn 21 External Check — PASS:**
+  - **PASS:** Droid `bun test src/sandbox/hackbotAirgapPolicy.test.ts` (`12/12` pass); live `/home/fate1ess/.local/bin/droid exec` `initialize_session` accepts v8 `hbSandbox` (`proxyUrl`/`proxyCaFile`/`proxyNoProxy`/`socketPath`); `test_launcher_sends_v8_proxy_sandbox_fields_by_default`, `test_live_prod_wiring.py`, `test_ipc_tokens_and_profile.py`, `test_architecture_boundaries.py`, and all 3 worktrees pass `100%`; `/opt/hb-tools/bin/hb` rebuilt and verified.
+  - **FAIL:** Any Zod schema rejection by installed `droid`, any failing test across any of the 4 branches, or any role missing standard CLI/file/script tools.
+
 ---
 
 ## External Check (Pass / Fail Criterion)
