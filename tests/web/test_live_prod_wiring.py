@@ -192,6 +192,141 @@ def test_final_gate_has_cli_execution_and_file_tools_without_live_network_tools(
         assert forbidden not in tools
 
 
+def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
+    tmp_path: Path, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify every Droid native CodeMode payload shape executes cleanly and offline roles cannot bridge via hb.sock."""
+    import gzip
+    from hackbot.core.models import Observation
+    from hackbot.gateway.server import GatewayHandler
+    from hackbot.surfaces.web import pipeline as web_pipe
+    from tests.seed import seed_run, seed_web_target
+
+    cfg = tmp_cfg
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        seed_web_target(store)
+        (cfg.work_dir / "tgt_gw" / "shared" / "js").mkdir(parents=True, exist_ok=True)
+        tok_deep = seed_run(store, target_id="tgt_gw", run_id="run_cm_deep", role="web_deep")
+        tok_broad = seed_run(store, target_id="tgt_gw", run_id="run_cm_broad", role="web_broad")
+
+        # Seed a captured flow on disk so obs_list(filter), fk_graft, race(flow_id), and verdict_set all exercise real SQLite rows.
+        cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+        flow_file = cfg.flows_dir / "flow_cm_1.json.gz"
+        with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+            gz.write(json.dumps({
+                "url": "https://api.example.com/v1/redeem",
+                "method": "POST",
+                "request_body": json.dumps({"coupon": "SAVE50", "qty": 1}),
+                "status": 200,
+                "headers": {},
+                "body": '{"ok":true}',
+            }))
+        store.insert_observation(
+            Observation(
+                flow_id="flow_cm_1", ts="2026-11-28T00:00:00Z", target_id="tgt_gw",
+                actor_profile="user_a", host="api.example.com", method="POST",
+                path_shape="/v1/redeem", status=200, content_type="application/json",
+                body_hash="h1", body_len=11, flow_file_ref=str(flow_file),
+                entities_json="{}", scope_status="in_scope", unreliable=0,
+            )
+        )
+
+        http_calls: list[tuple[str, str, Any]] = []
+
+        def fake_http(method: str, url: str, headers: dict[str, str], body: Any) -> dict[str, Any]:
+            http_calls.append((method, url, body))
+            if url.endswith(".js"):
+                return {"status": 200, "headers": {"content-type": "application/javascript"}, "body": "const x = '/api/secret';"}
+            if url.endswith(".map"):
+                return {"status": 404, "headers": {}, "body": ""}
+            return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok":true}'}
+
+        async def fake_async_http(method: str, url: str, headers: dict[str, str], body: Any) -> dict[str, Any]:
+            http_calls.append((method, url, body))
+            return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"redeemed":true}'}
+
+        import socket as _sock
+        gw = GatewayHandler(
+            store, config=cfg, http_transport=fake_http, async_http_transport=fake_async_http,
+            notifier=lambda *a: None,
+            dns_resolver=lambda host, port=443, **kw: [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
+        )
+
+        # 1. hb_state: obs_list honors filter
+        obs = gw.handle_rpc({"token": tok_deep, "op": "obs_list", "filter": "redeem", "limit": 5})
+        assert obs["ok"] and len(obs["observations"]) == 1 and obs["observations"][0]["flow_id"] == "flow_cm_1"
+        obs_miss = gw.handle_rpc({"token": tok_deep, "op": "obs_list", "filter": "nonexistent", "limit": 5})
+        assert obs_miss["ok"] and obs_miss["observations"] == []
+
+        # 2. hb_js_decompile: js_mirror accepts plural `urls` array
+        mir = gw.handle_rpc({"token": tok_deep, "op": "js_mirror", "urls": ["https://api.example.com/static/app.js"]})
+        assert mir["ok"] and mir["count"] == 1
+        assert any(u == "https://api.example.com/static/app.js" for _, u, _ in http_calls)
+
+        # 3. hb_sweep_authz_fk_workflow: accepts `kind` with underscores + `from_actor`/`as_actor`
+        sw = gw.handle_rpc({
+            "token": tok_deep, "op": "sweep", "kind": "authz_matrix",
+            "url": "https://api.example.com/v1/redeem", "actors": ["unauth", "user_a"],
+        })
+        assert sw["ok"], sw
+
+        # 4. hb_race_burst: accepts `flow_id` + `set` dot-path override
+        rc = gw.handle_rpc({
+            "token": tok_deep, "op": "race", "flow_id": "flow_cm_1",
+            "actor": "user_a", "count": 2, "set": {"body.qty": 9},
+        })
+        assert rc["ok"] and rc["count"] == 2, rc
+        assert any(b and '"qty": 9' in str(b) for _, u, b in http_calls if u == "https://api.example.com/v1/redeem")
+
+        # 5. hb_finding: candidate_add + verdict_set using `candidate_id`, `decision`, `report_path`
+        cand = gw.handle_rpc({
+            "token": tok_deep, "op": "candidate_add", "title": "Coupon Race",
+            "at": ["POST /v1/redeem"], "story": "Concurrent redeem succeeds twice.",
+        })
+        assert cand["ok"], cand
+        notes_dir = cfg.work_dir / "tgt_gw" / "notes" / "web_deep"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        rep = notes_dir / f"report-{cand['cand_id']}.md"
+        rep.write_text("# Coupon Race\n\nObserved double redeem.", encoding="utf-8")
+        verd = gw.handle_rpc({
+            "token": tok_deep, "op": "verdict", "candidate_id": cand["cand_id"],
+            "decision": "proved", "reason": "Double redeem confirmed",
+            "proof_flows": ["flow_cm_1"], "no_control_reason": "Single-use coupon",
+            "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:N",
+            "cwe": "CWE-362", "report_path": str(rep),
+        })
+        assert verd["ok"], verd
+
+        # 6. Gateway-level offline boundary: when variant_role_options disables live web tools,
+        # ALL live network ops (js_mirror, sweep, race, oob_new) are refused with 0 HTTP hits,
+        # while offline js_decompile & js_extract STILL succeed!
+        monkeypatch.setattr(
+            web_pipe,
+            "variant_role_options",
+            lambda _cfg, _store, *, run, target: {"allow_live_web_tools": False} if run["role"] == "web_broad" else {},
+            raising=False,
+        )
+        calls_before = len(http_calls)
+        for blocked in (
+            {"op": "js_mirror", "urls": ["https://api.example.com/static/other.js"]},
+            {"op": "sweep", "kind": "authz_matrix", "url": "https://api.example.com/v1/redeem"},
+            {"op": "race", "flow_id": "flow_cm_1", "actor": "user_a", "count": 2},
+            {"op": "oob_new", "label": "ssrf"},
+        ):
+            res = gw.handle_rpc({"token": tok_broad, **blocked})
+            assert res["ok"] is False and "requires live network access" in res["error"], res
+        assert len(http_calls) == calls_before, "Offline role triggered host HTTP traffic!"
+
+        # Offline ops on the exact same tool still work at 0 RPS!
+        dec = gw.handle_rpc({"token": tok_broad, "op": "js_decompile"})
+        assert dec["ok"] is True, dec
+        ext = gw.handle_rpc({"token": tok_broad, "op": "js_extract"})
+        assert ext["ok"] is True, ext
+    finally:
+        store.close()
+
+
 class _FakeIpc:
     def __init__(self) -> None:
         self.chats: dict[str, dict[str, Any]] = {}

@@ -266,6 +266,20 @@
   - **PASS:** Droid `bun test` `29/29` pass; live `droid exec` JSON-RPC `initialize_session` accepts all 6 live `hb-*` tool IDs + `hbSandbox`; `grep` confirms `0` retired `hb-http`/`hb-browse`/`hb-recon-js-subdomains` references in `src/`, `skills/`, `docs/specs/templates/`; `bb-web-hunt` stays `<= 55` lines; `/opt/hb-tools/bin/hb` rebuilt and verified; `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0` across all 5 repos); `~/.local/share/hackbot/hunt.sqlite` has `has_asks=False` & `integrity_check=ok`.
   - **FAIL:** Any retired tool ID surviving in Droid/Hackbot/templates, any broken CodeMode tool test, or any dirty repo state.
 
+## Turn 25 — Full 6-Tool CodeMode Contract Audit & Host-Gateway Offline Boundary Enforcement
+- **Root-Cause Architectural Fix (Closing the `/run/hackbot/hb.sock` Offline Bridge):**
+  - Moving `hb-js-decompile` out of `config.py` alone would only hide the Droid tool button while leaving `/run/hackbot/hb.sock` open to `Execute` (`hb js mirror`, `hb sweep`, `hb race`, `hb oob new`) from offline roles.
+  - Added `LIVE_NETWORK_OPS = frozenset({"sweep", "race", "oob_new", "js_mirror"})` in `gateway/ops.py` and enforced `_is_live_network_disabled(run)` inside `GatewayHandler._preflight()` (`gateway/server.py`) using the single source of truth (`final_gate`/`jury` + `variant_role_options(...).get("allow_live_web_tools") is False`). Offline roles (`var-06` `web_broad`) are now physically blocked from ALL host-mediated live network ops (`offline_network_denied`, `0` packets) while keeping 0-RPS offline `hb_js_decompile({ op: "js_decompile" | "js_extract" })`.
+- **6 Silent Droid CodeMode ↔ Python Gateway Parameter Mismatches Fixed (Zero Droid Rebuild Needed):**
+  1. `surfaces/web/js_intel.py` (`_mirror`): accepts both plural `urls: list[str]` (Droid `hb_js_decompile`) and singular `url`.
+  2. `gateway/server.py` (`_op_sweep`): accepts `kind` + underscore modes (`authz_matrix`/`fk_graft`/`error_precedence`), `from_actor`/`as_actor`, and `body_file`.
+  3. `surfaces/web/race.py` (`execute_race_burst`): supports `flow_id` lookup from SQLite/`flows/*.json.gz` + `set` dot-path overrides (`body.*`/`headers.*`).
+  4. `gateway/ops.py` (`_op_verdict`): accepts `candidate_id` (alias for `cand_id`), `decision` (alias for `verdict`), and `report_path` (alias for `report`).
+  5. `gateway/server.py` (`_op_obs`): honors substring `filter` on `obs_list`.
+- **Turn 25 External Check — PASS:**
+  - **PASS:** `test_native_codemode_payload_contracts_and_gateway_offline_enforcement` exercises every exact Droid `buildGatewayPayload()` shape directly against `GatewayHandler.handle_rpc()` and proves offline `web_broad` hits `0` HTTP calls on `js_mirror`/`sweep`/`race`/`oob_new` while succeeding on `js_decompile`/`js_extract`; `/opt/hb-tools/bin/hb` rebuilt; full `pytest` passes across `exp/v8-template-0` and all 3 worktrees (`dirty=0`).
+  - **FAIL:** Any CodeMode tool payload failing in `GatewayHandler`, any offline role triggering host HTTP traffic, or any failing test in any worktree.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

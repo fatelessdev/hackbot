@@ -30,7 +30,7 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation
 from hackbot.core.store import HuntStore
 from hackbot.gateway import hostexec
-from hackbot.gateway.ops import ROLE_OPS, V7Ops
+from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
 _web_browse = load_surface_module("web", "browse")
@@ -520,8 +520,28 @@ class GatewayHandler(V7Ops):
         if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
             return op, run, {"ok": False, "error": f"op {op!r} isn't open to the {run['role']} role"}
+        if op in LIVE_NETWORK_OPS and self._is_live_network_disabled(run):
+            self.store.append_event("offline_network_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
+            return op, run, {
+                "ok": False,
+                "error": f"op {op!r} requires live network access (disabled for offline {run['role']!r} run)",
+            }
         self.store.touch_run(str(run["run_id"]))
         return op, run, None
+
+    def _is_live_network_disabled(self, run: dict[str, Any]) -> bool:
+        """True when a web/mobile run is strictly offline (0-RPS), closing the `/run/hackbot/hb.sock` host bridge."""
+        t = self.store.get_target(str(run["target_id"]))
+        if t is None or str(t["surface_type"]) not in ("web", "mobile"):
+            return False
+        if str(run["role"]) in ("final_gate", "jury"):
+            return True
+        web_pipe = load_surface_module("web", "pipeline")
+        if hasattr(web_pipe, "variant_role_options"):
+            opts = web_pipe.variant_role_options(self.config, self.store, run=run, target=t) or {}
+            if opts.get("allow_live_web_tools") is False:
+                return True
+        return False
 
     def handle_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
         op, run, early = self._preflight(payload)
@@ -850,11 +870,21 @@ class GatewayHandler(V7Ops):
 
     def _op_sweep(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
-        mode = str(payload.get("mode", "id_swap"))
+        raw_mode = str(payload.get("mode") or payload.get("kind") or "id_swap").strip()
+        mode = {
+            "authz_matrix": "authz-matrix",
+            "fk_graft": "fk-graft",
+            "error_precedence": "error-precedence",
+        }.get(raw_mode, raw_mode)
         url = str(payload.get("url") or "")
         method = str(payload.get("method", "GET"))
-        owner = str(payload.get("actor_owner", "user_a"))
-        probe = str(payload.get("actor_probe", "user_b"))
+        owner = str(payload.get("actor_owner") or payload.get("from_actor") or "user_a")
+        probe = str(payload.get("actor_probe") or payload.get("as_actor") or "user_b")
+        req_body = payload.get("body")
+        if req_body is None and payload.get("body_file"):
+            bpath = Path(str(payload["body_file"]))
+            if bpath.is_file():
+                req_body = bpath.read_text(encoding="utf-8", errors="replace")
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
         def caller(a: str, m: str, u: str, b: Any) -> dict[str, Any]:
@@ -871,7 +901,7 @@ class GatewayHandler(V7Ops):
             actors = tuple(payload.get("actors") or ("unauth", "user_a", "user_b", "admin"))
             return {"ok": True, **self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)}
         if mode == "fk-graft":
-            base_url, base_method, base_body = url, method, payload.get("body")
+            base_url, base_method, base_body = url, method, req_body
             flow_id = payload.get("flow_id")
             if flow_id:
                 obs = self.store.get_observation(str(flow_id))
@@ -891,7 +921,9 @@ class GatewayHandler(V7Ops):
             return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=owner)}
         if mode == "workflow":
             wf_mod = load_surface_module("web", "workflow")
-            return wf_mod.run_workflow_sweep(self.store, tid, payload, caller)
+            return wf_mod.run_workflow_sweep(
+                self.store, tid, {**payload, "actor_owner": owner, "actor_probe": probe}, caller
+            )
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -903,7 +935,15 @@ class GatewayHandler(V7Ops):
             if not row or row["target_id"] != tid:
                 return {"ok": False, "error": f"flow {fid} not found"}
             return {"ok": True, "observation": dict(row)}
-        return {"ok": True, "observations": [dict(r) for r in self.store.list_observations(tid, limit=int(payload.get("limit", 50)))]}
+        limit = int(payload.get("limit", 50))
+        flt = str(payload.get("filter") or "").strip().lower()
+        rows = [dict(r) for r in self.store.list_observations(tid, limit=500 if flt else limit)]
+        if flt:
+            rows = [
+                r for r in rows
+                if flt in f"{r.get('method', '')} {r.get('host', '')}{r.get('path_shape', '')} {r.get('status', '')}".lower()
+            ][:limit]
+        return {"ok": True, "observations": rows}
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))

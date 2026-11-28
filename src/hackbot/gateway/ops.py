@@ -42,6 +42,10 @@ _WEB_HUNTER_OPS = _COMMON | {
     "js_mirror", "js_decompile", "js_extract",
     "jwt", "proto", "obj", "obj_add", "obj_list",
 }
+# Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
+# Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., Variant 06 offline `web_broad`,
+# `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
+LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "race", "oob_new", "js_mirror"})
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
 ROLE_OPS: dict[str, frozenset[str]] = {
     "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
@@ -525,9 +529,10 @@ class V7Ops:
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def _op_verdict(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        cand = self._own_candidate(run, payload.get("cand_id"))
+        cid_raw = payload.get("cand_id") if payload.get("cand_id") is not None else payload.get("candidate_id")
+        cand = self._own_candidate(run, cid_raw)
         if cand is None:
-            return {"ok": False, "error": f"no candidate {payload.get('cand_id')} on this target"}
+            return {"ok": False, "error": f"no candidate {cid_raw} on this target"}
         cand_id = int(cand["cand_id"])
         role = str(run["role"])
         t = self._target(run)
@@ -546,7 +551,7 @@ class V7Ops:
                 parsed["reason"] = parsed["story"]
             payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
 
-        verdict = str(payload.get("verdict") or "")
+        verdict = str(payload.get("verdict") or payload.get("decision") or "")
         fields: dict[str, Any] = {}
         if payload.get("primitive_summary"):
             fields["primitive_summary"] = str(payload["primitive_summary"]).strip()
@@ -574,9 +579,10 @@ class V7Ops:
                 except ValueError as exc:
                     return {"ok": False, "error": str(exc)}
                 fields.update(proof_fields)
-                if payload.get("report"):
+                report_arg = payload.get("report") or payload.get("report_path")
+                if report_arg:
                     notes = self.notes_path(str(run["target_id"]), role).resolve()
-                    path = Path(str(payload["report"])).resolve()
+                    path = Path(str(report_arg)).resolve()
                     if not path.is_relative_to(notes) or not path.is_file():
                         return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
                     markdown = path.read_text(encoding="utf-8", errors="replace")

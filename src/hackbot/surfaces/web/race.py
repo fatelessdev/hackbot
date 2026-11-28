@@ -32,16 +32,70 @@ MIN_COOLDOWN_S = 15.0
 MAX_SPREAD_MS = 25
 
 
+def _apply_set_overrides(body: Any, headers: dict[str, str], overrides: dict[str, Any]) -> tuple[Any, dict[str, str]]:
+    """Apply dot-path overrides (`body.field`, `headers.X-Foo`, or top-level JSON field) to a replayed race flow."""
+    hdrs = dict(headers)
+    parsed_body: Any = body
+    was_json_str = False
+    if isinstance(body, str) and body.strip().startswith("{"):
+        try:
+            parsed_body = json.loads(body)
+            was_json_str = True
+        except ValueError:
+            parsed_body = body
+    for key, val in overrides.items():
+        if key.startswith("headers."):
+            hdrs[key[len("headers."):]] = str(val)
+            continue
+        path = key[len("body."):] if key.startswith("body.") else key
+        if isinstance(parsed_body, dict):
+            cur = parsed_body
+            parts = path.split(".")
+            for part in parts[:-1]:
+                nxt = cur.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[part] = nxt
+                cur = nxt
+            cur[parts[-1]] = val
+    if was_json_str and isinstance(parsed_body, dict):
+        return json.dumps(parsed_body), hdrs
+    return parsed_body, hdrs
+
+
 async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     url = str(payload.get("url") or "")
     method = str(payload.get("method", "POST")).upper()
     actor = str(payload.get("actor", "user_a"))
     count = max(2, min(int(payload.get("count") or 8), MAX_BURST))
-    extra_headers = payload.get("headers") or {}
+    extra_headers = dict(payload.get("headers") or {})
     body = payload.get("body")
+    flow_id = payload.get("flow_id")
+    if flow_id:
+        obs = handler.store.get_observation(str(flow_id))
+        if not obs or str(obs["target_id"]) != target_id:
+            return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
+        fpath = Path(str(obs["flow_file_ref"]))
+        if fpath.exists():
+            with gzip.open(fpath, "rt", encoding="utf-8") as gz:
+                raw = json.loads(gz.read())
+            url = url or str(raw.get("url") or "")
+            method = str(payload.get("method") or raw.get("method") or obs["method"] or "POST").upper()
+            if body is None:
+                body = raw.get("request_body")
+            raw_hdrs = raw.get("request_headers")
+            if isinstance(raw_hdrs, dict):
+                for hk, hv in raw_hdrs.items():
+                    if hk.lower() not in ("host", "content-length", "cookie", "authorization") and hk not in extra_headers:
+                        extra_headers[hk] = str(hv)
+        elif not url:
+            url = f"https://{obs['host']}{obs['path_shape']}"
+            method = str(payload.get("method") or obs["method"] or "POST").upper()
+    if isinstance(payload.get("set"), dict) and payload["set"]:
+        body, extra_headers = _apply_set_overrides(body, extra_headers, payload["set"])
     if not url:
-        return {"ok": False, "error": "race requires a url"}
+        return {"ok": False, "error": "race requires a url or flow_id"}
 
     prog, _tgt, checker = handler._scope_checker_for_target(target_id)
     dec = checker.check_url(url)

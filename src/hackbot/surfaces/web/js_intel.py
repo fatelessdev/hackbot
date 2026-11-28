@@ -141,9 +141,11 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     actor = str(payload.get("actor", "user_a"))
     jsdir = _shared_js_dir(handler, target_id)
     urls: list[str] = []
+    if isinstance(payload.get("urls"), list) and payload["urls"]:
+        urls.extend(str(u) for u in payload["urls"] if str(u).strip())
     if payload.get("url"):
-        urls = [str(payload["url"])]
-    else:
+        urls.append(str(payload["url"]))
+    if not urls:
         for obs in handler.store.list_observations(target_id, limit=500):
             path = str(obs["path_shape"] or "")
             ct = str(obs["content_type"] or "")
