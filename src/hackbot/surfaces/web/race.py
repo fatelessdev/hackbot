@@ -140,16 +140,26 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         raw = await _shared_session_burst(handler, method, url, headers, body, count, starts)
 
     spread_ms = int(round((max(starts) - min(starts)) * 1000)) if len(starts) >= 2 else 0
+    statuses: list[int] = [int(resp.get("status", 0)) for resp in raw if not isinstance(resp, BaseException)]
+    success = [s for s in statuses if 200 <= s < 300]
+    burst_meta = {
+        "source": "race",
+        "burst_count": count,
+        "burst_spread_ms": spread_ms,
+        "within_window": spread_ms < MAX_SPREAD_MS,
+        "success_count": len(success),
+        "statuses": statuses,
+    }
 
     results: list[dict[str, Any]] = []
-    statuses: list[int] = []
     for i, resp in enumerate(raw):
         if isinstance(resp, BaseException):
             results.append({"index": i, "error": str(resp)})
             continue
         status = int(resp.get("status", 0))
-        statuses.append(status)
-        flow_id = _persist_race_flow(handler, target_id, str(run["role"]), actor, method, url, headers, body, resp)
+        flow_id = _persist_race_flow(
+            handler, target_id, str(run["role"]), actor, method, url, headers, body, resp, burst_meta=burst_meta
+        )
         results.append(
             {
                 "index": i,
@@ -159,7 +169,6 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             }
         )
 
-    success = [s for s in statuses if 200 <= s < 300]
     signals: list[str] = []
     if len(success) >= 2:
         signals.append(f"RACE_MULTI_SUCCESS:{len(success)}")
@@ -249,15 +258,18 @@ def _persist_race_flow(
     headers: dict[str, str],
     body: str | None,
     resp: dict[str, Any],
+    *,
+    burst_meta: dict[str, Any] | None = None,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
     flow_path = handler.config.flows_dir / f"{flow_id}.json.gz"
     resp_body = str(resp.get("body", ""))
+    meta = dict(burst_meta or {"source": "race"})
     with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
         gz.write(
             json.dumps(
-                {"url": url, "method": method, "actor": actor, "request_body": body, "source": "race", **resp},
+                {"url": url, "method": method, "actor": actor, "request_body": body, "race_burst": meta, "source": "race", **resp},
                 ensure_ascii=True,
             )
         )
@@ -275,7 +287,7 @@ def _persist_race_flow(
             body_hash=sha256_text(resp_body),
             body_len=len(resp_body.encode("utf-8")),
             flow_file_ref=str(flow_path),
-            entities_json=safe_json_dumps({"source": "race"}),
+            entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
             unreliable=0,
         )

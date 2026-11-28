@@ -285,6 +285,8 @@ def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope
     """Standard environment variables respected natively by curl, httpx, requests, urllib, node, and Chromium."""
     ca = str(ca_bundle)
     no_proxy = "" if allow_local_fixture_scope else "127.0.0.1,localhost,::1"
+    # Chromium implicitly bypasses 127.0.0.1/localhost unless `<-loopback>` is passed via --proxy-bypass / AGENT_BROWSER_PROXY_BYPASS.
+    ab_bypass = "<-loopback>" if allow_local_fixture_scope else no_proxy
     return {
         "HTTP_PROXY": proxy_url,
         "HTTPS_PROXY": proxy_url,
@@ -295,6 +297,8 @@ def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope
         "NO_PROXY": no_proxy,
         "no_proxy": no_proxy,
         "HB_PROXY_URL": proxy_url,
+        "AGENT_BROWSER_PROXY": proxy_url,
+        "AGENT_BROWSER_PROXY_BYPASS": ab_bypass,
         "SSL_CERT_FILE": ca,
         "REQUESTS_CA_BUNDLE": ca,
         "CURL_CA_BUNDLE": ca,

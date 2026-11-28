@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -110,6 +111,42 @@ def record_web_verdict(
     return f"candidate {cand_id}: {verdict} recorded -> {route.status}{filed}", route
 
 
+def _stage_final_gate_artifacts(
+    store: HuntStore,
+    cfg: "HackbotConfig",
+    target_id: str,
+    cid: int,
+    fg_notes: Path,
+) -> tuple[list[str], list[str], list[str]]:
+    """Copy declared prover artifacts (screenshots, videos, PoCs) into `notes/final_gate/artifacts-<cid>/`
+    and return `(staged_paths, proof_flows, control_flows)` from the latest proved verdict."""
+    verdicts = store.list_verdicts_with_models(cid)
+    latest_proved = next((v for v in reversed(verdicts) if str(v["verdict"]) == "proved"), None)
+    if latest_proved is None:
+        return [], [], []
+    pa = safe_json_loads(latest_proved["proof_artifacts_json"], {})
+    if not isinstance(pa, dict):
+        return [], [], []
+    proof_flows = [str(f) for f in (pa.get("proof_flows") or []) if str(f).strip()]
+    control_flows = [str(f) for f in (pa.get("control_flows") or []) if str(f).strip()]
+    raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
+    staged: list[str] = []
+    if raw_artifacts:
+        dest_dir = fg_notes / f"artifacts-{cid}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for idx, raw_path in enumerate(raw_artifacts):
+            src = Path(raw_path)
+            if not src.is_file():
+                continue
+            dst = dest_dir / src.name
+            if dst.exists() and dst.resolve() != src.resolve():
+                dst = dest_dir / f"{idx}_{src.name}"
+            if dst.resolve() != src.resolve():
+                shutil.copy2(src, dst)
+            staged.append(str(dst))
+    return staged, proof_flows, control_flows
+
+
 def prepare_final_gate_candidate(
     store: HuntStore,
     cfg: "HackbotConfig",
@@ -119,7 +156,8 @@ def prepare_final_gate_candidate(
     *,
     label: str = "",
 ) -> str:
-    """Assign a `tiebreak` candidate to `final_gate` and materialize `notes/final_gate/report-<N>.md`."""
+    """Assign a `tiebreak` candidate to `final_gate`, materialize `notes/final_gate/report-<N>.md`,
+    and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
     fg_notes = notes_path(cfg, target_id, "final_gate")
@@ -136,12 +174,46 @@ def prepare_final_gate_candidate(
                 f"{cand['attacker_story']}\n",
                 encoding="utf-8",
             )
+    staged_artifacts, proof_flows, control_flows = _stage_final_gate_artifacts(store, cfg, target_id, cid, fg_notes)
+    extras: list[str] = []
+    if proof_flows:
+        extras.append(f"Proof flows: {', '.join(proof_flows)}.")
+    if control_flows:
+        extras.append(f"Control flows: {', '.join(control_flows)}.")
+    if staged_artifacts:
+        extras.append(f"Staged proof artifacts (readable in your notes folder): {', '.join(staged_artifacts)}.")
+    extra_str = (" " + " ".join(extras)) if extras else ""
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
-        f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`. "
-        f"Inspect `hb scope`, `hb candidate show {cid}`, and `hb obs get <flow_id>`, tighten `{rep_file}` if needed, "
+        f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
+        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full redacted headers & bodies), "
+        f"tighten `{rep_file}` if needed, "
         f"then submit `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold` / `drop`)."
     )
+
+
+def close_idle_final_gate_if_drained(
+    orch: Any,
+    target_id: str,
+    *,
+    producers_done: bool,
+    tiebreaks: list[Any],
+) -> bool:
+    """Close an idle `final_gate` run once all upstream producers are done and no `tiebreak` candidates remain.
+    Prevents targets from deadlocking in `scouting` after `final_gate` finishes its last candidate."""
+    if not producers_done or tiebreaks:
+        return False
+    store: HuntStore = orch.store
+    fg_live = store.live_run(target_id, "final_gate")
+    if fg_live is None:
+        return True
+    if fg_live["current_cand_id"] is not None:
+        return False
+    rid = str(fg_live["run_id"])
+    store.update_run_status(rid, "done", ended=True)
+    if hasattr(orch, "outbox"):
+        orch.outbox.append(("end", rid, ""))
+    return True
 
 
 def settled_target_ledger(store: HuntStore, target_id: str) -> list[dict[str, Any]]:
@@ -431,11 +503,12 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
         if should_spawn_chainer(store, cfg, target_id):
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
-        elif not tiebreaks and store.live_run(target_id, "final_gate") is None:
+        elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):
             store.set_target_status(target_id, "done")
             store.append_event("target_done", {"target_id": target_id})
     elif not stage1_live and not pass_a_pending and has_chainer:
-        if store.live_run(target_id, "chainer") is None and not tiebreaks and store.live_run(target_id, "final_gate") is None:
+        chainer_done = store.live_run(target_id, "chainer") is None
+        if close_idle_final_gate_if_drained(orch, target_id, producers_done=chainer_done, tiebreaks=tiebreaks):
             if str(t["status"]) != "done":
                 store.set_target_status(target_id, "done")
                 store.append_event("target_done", {"target_id": target_id})

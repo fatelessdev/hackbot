@@ -886,10 +886,38 @@ class GatewayHandler(V7Ops):
             if bpath.is_file():
                 req_body = bpath.read_text(encoding="utf-8", errors="replace")
 
+        # Resolve flow_id across ALL sweep modes (not only fk-graft) so `hb sweep <flow_id> --mode authz-matrix` works.
+        flow_id = payload.get("flow_id")
+        if not flow_id and url.startswith("flow_"):
+            flow_id = url
+            url = ""
+        if flow_id and mode != "workflow":
+            obs = self.store.get_observation(str(flow_id))
+            if not obs or str(obs["target_id"]) != tid:
+                return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
+            fpath = Path(str(obs["flow_file_ref"]))
+            if fpath.exists():
+                with gzip.open(fpath, "rt", encoding="utf-8") as gz:
+                    raw = json.loads(gz.read())
+                url = url or str(raw.get("url") or "")
+                method = str(raw.get("method") or obs["method"] or method)
+                if req_body is None:
+                    req_body = raw.get("request_body")
+            if not url:
+                url = f"https://{obs['host']}{obs['path_shape']}"
+                method = str(obs["method"] or method)
+
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
+        # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         def caller(a: str, m: str, u: str, b: Any) -> dict[str, Any]:
             body = b if (b is None or isinstance(b, str)) else json.dumps(b)
-            return self._execute_scoped_http(run, tid, a, m, u, body)
+            res = self._execute_scoped_http(run, tid, a, m, u, body)
+            if res.get("ok") is False and res.get("error") == "host_rate_limit":
+                wait_s = float(res.get("retry_after_s") or 0.0)
+                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
+                    time.sleep(wait_s + 0.05)
+                    res = self._execute_scoped_http(run, tid, a, m, u, body)
+            return res
 
         if mode == "id_swap":
             findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
@@ -901,20 +929,7 @@ class GatewayHandler(V7Ops):
             actors = tuple(payload.get("actors") or ("unauth", "user_a", "user_b", "admin"))
             return {"ok": True, **self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)}
         if mode == "fk-graft":
-            base_url, base_method, base_body = url, method, req_body
-            flow_id = payload.get("flow_id")
-            if flow_id:
-                obs = self.store.get_observation(str(flow_id))
-                if not obs or str(obs["target_id"]) != tid:
-                    return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
-                fpath = Path(str(obs["flow_file_ref"]))
-                if fpath.exists():
-                    with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-                        raw = json.loads(gz.read())
-                    base_url = str(raw.get("url") or url)
-                    base_method = str(raw.get("method") or obs["method"])
-                    base_body = raw.get("request_body")
-            return {"ok": True, **self.sweeper.fk_graft(tid, base_url, base_method, base_body, caller, from_actor=owner, as_actor=probe)}
+            return {"ok": True, **self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)}
         if mode == "soft404":
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=owner)}
         if mode == "error-precedence":
@@ -926,6 +941,19 @@ class GatewayHandler(V7Ops):
             )
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
+    @staticmethod
+    def _redact_flow_headers(headers: Any) -> dict[str, str]:
+        if not isinstance(headers, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in headers.items():
+            kl = str(k).lower()
+            if kl in _CREDENTIAL_HEADERS or kl in ("set-cookie", "x-api-key", "x-auth-token"):
+                out[str(k)] = "[REDACTED]"
+            else:
+                out[str(k)] = str(v)
+        return out
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
@@ -934,15 +962,53 @@ class GatewayHandler(V7Ops):
             row = self.store.get_observation(fid)
             if not row or row["target_id"] != tid:
                 return {"ok": False, "error": f"flow {fid} not found"}
-            return {"ok": True, "observation": dict(row)}
+            obs_dict = dict(row)
+            flow_payload: dict[str, Any] = {}
+            fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
+            max_chars = 32_768
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                        raw = json.loads(gz.read())
+                    if isinstance(raw, dict):
+                        req_body = raw.get("request_body")
+                        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                        req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
+                        resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
+                        truncated = (len(resp_str) > max_chars) or (req_str is not None and len(req_str) > max_chars)
+                        flow_payload = {
+                            "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+                            "method": raw.get("method") or obs_dict["method"],
+                            "actor": raw.get("actor") or obs_dict["actor_profile"],
+                            "status": raw.get("status", obs_dict["status"]),
+                            "source": raw.get("source") or raw.get("via"),
+                            "request_headers": self._redact_flow_headers(raw.get("request_headers")),
+                            "request_body": req_str[:max_chars] if req_str is not None else None,
+                            "response_headers": self._redact_flow_headers(raw.get("response_headers") or raw.get("headers")),
+                            "response_body": resp_str[:max_chars],
+                            "body_truncated": truncated,
+                            **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
+                        }
+                except (OSError, ValueError):
+                    flow_payload = {}
+            entities = safe_json_loads(obs_dict.get("entities_json"), {})
+            return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
         limit = int(payload.get("limit", 50))
-        flt = str(payload.get("filter") or "").strip().lower()
+        flt = str(payload.get("filter") or "").strip()
         rows = [dict(r) for r in self.store.list_observations(tid, limit=500 if flt else limit)]
         if flt:
-            rows = [
-                r for r in rows
-                if flt in f"{r.get('method', '')} {r.get('host', '')}{r.get('path_shape', '')} {r.get('status', '')}".lower()
-            ][:limit]
+            try:
+                pat = re.compile(flt, re.I)
+                rows = [
+                    r for r in rows
+                    if pat.search(f"{r.get('flow_id', '')} {r.get('actor_profile', '')} {r.get('method', '')} {r.get('host', '')}{r.get('path_shape', '')} {r.get('status', '')}")
+                ][:limit]
+            except re.error:
+                low = flt.lower()
+                rows = [
+                    r for r in rows
+                    if low in f"{r.get('flow_id', '')} {r.get('actor_profile', '')} {r.get('method', '')} {r.get('host', '')}{r.get('path_shape', '')} {r.get('status', '')}".lower()
+                ][:limit]
         return {"ok": True, "observations": rows}
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -1021,6 +1087,8 @@ class GatewayHandler(V7Ops):
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         if action == "add":
+            if str(run["role"]) in ("verifier", "jury", "final_gate"):
+                return {"ok": False, "error": f"obj add is read-only for the {run['role']} role; use obj list"}
             email = payload.get("signup_email")
             if email:
                 p = self.store.get_program(str(self.store.get_target(tid)["program_id"]))

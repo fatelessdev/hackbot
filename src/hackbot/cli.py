@@ -789,6 +789,7 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     ob_sub = ob.add_subparsers(dest="sub", required=True)
     ob_l = ob_sub.add_parser("list")
     ob_l.add_argument("--limit", type=int, default=50)
+    ob_l.add_argument("--filter", default=None, help="Case-insensitive regex/substring filter")
     ob_g = ob_sub.add_parser("get")
     ob_g.add_argument("flow_id")
 
@@ -1001,11 +1002,12 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "status":
         return _host_status(config, cl)
     if cmd == "sweep":
+        is_flow = str(args.target or "").startswith("flow_")
         return cl.call(
             "sweep",
-            url=args.target,
+            url="" if is_flow else args.target,
             workflow_id=args.target if args.mode == "workflow" else None,
-            flow_id=args.flow_id,
+            flow_id=args.flow_id or (args.target if is_flow else None),
             mode=args.mode,
             method=args.method,
             actor_owner=args.actor_owner,
@@ -1052,7 +1054,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "obs":
         if args.sub == "get":
             return cl.call("obs", action="get", flow_id=args.flow_id)
-        return cl.call("obs", action="list", limit=args.limit)
+        return cl.call("obs", action="list", limit=args.limit, filter=getattr(args, "filter", None))
     if cmd == "evidence-index":
         return cl.call("evidence_index", collection=args.collection, filter=args.filter, offset=args.offset, limit=args.limit)
     if cmd == "fact":

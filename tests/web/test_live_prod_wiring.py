@@ -323,6 +323,82 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         assert dec["ok"] is True, dec
         ext = gw.handle_rpc({"token": tok_broad, "op": "js_extract"})
         assert ext["ok"] is True, ext
+
+        # 7. Turn-26 live-eval fixes:
+        # (a) obs get returns full redacted flow headers + response/request body + race burst metadata
+        got_flow = gw.handle_rpc({"token": tok_deep, "op": "obs_get", "flow_id": "flow_cm_1"})
+        assert got_flow["ok"] and got_flow["flow"]["response_body"] == '{"ok":true}'
+        assert got_flow["flow"]["request_body"] == json.dumps({"coupon": "SAVE50", "qty": 1})
+        race_fid = rc["results"][0]["flow_id"]
+        got_race = gw.handle_rpc({"token": tok_deep, "op": "obs_get", "flow_id": race_fid})
+        assert got_race["ok"] and got_race["entities"]["burst_count"] == 2 and got_race["entities"]["success_count"] == 2
+        assert got_race["flow"]["race_burst"]["burst_count"] == 2
+
+        # (b) web report file is preserved on disk (never unlinked by verdict)
+        assert rep.is_file(), "Web report markdown file should stay durable on disk after filing"
+
+        # (c) evidence_index supports `hypotheses` (using hypothesis_id/subsystem/claim) AND regex `|` filters
+        store.conn.execute(
+            "INSERT INTO ag_hypotheses(hypothesis_id,target_id,subsystem,claim,status,priority,evidence_ids_json,created_at,updated_at) "
+            "VALUES ('hyp_1','tgt_gw','billing','Coupon race bypass','open',0.9,'[]','2026-11-28T00:00:00Z','2026-11-28T00:00:00Z')"
+        )
+        store.conn.commit()
+        ei_hyp = gw.handle_rpc({"token": tok_deep, "op": "evidence_index", "collection": "hypotheses"})
+        assert ei_hyp["ok"] and len(ei_hyp["items"]) == 1 and "hyp_1" in ei_hyp["items"][0], ei_hyp
+        ei_rx = gw.handle_rpc({"token": tok_deep, "op": "evidence_index", "collection": "flows", "filter": "coupon|redeem|wallet"})
+        assert ei_rx["ok"] and ei_rx["total"] >= 1, ei_rx
+
+        # (d) final_gate gets read-only obj list (and is denied obj add)
+        tok_fg = seed_run(store, target_id="tgt_gw", run_id="run_cm_fg", role="final_gate")
+        obj_list_fg = gw.handle_rpc({"token": tok_fg, "op": "obj", "action": "list"})
+        assert obj_list_fg["ok"] is True, obj_list_fg
+        obj_add_fg = gw.handle_rpc({"token": tok_fg, "op": "obj", "action": "add", "entity_type": "note", "field_name": "id", "value": "n1"})
+        assert obj_add_fg["ok"] is False and "read-only" in obj_add_fg["error"]
+
+        # (e) hb sweep <flow_id> --mode authz-matrix resolves flow_id into target URL
+        sw_by_flow = gw.handle_rpc({
+            "token": tok_deep, "op": "sweep", "mode": "authz-matrix",
+            "url": "flow_cm_1", "actors": ["unauth", "user_a"],
+        })
+        assert sw_by_flow["ok"], sw_by_flow
+
+        # (f) prepare_final_gate_candidate stages prover screenshots into notes/final_gate/artifacts-<cid>/
+        # and close_idle_final_gate_if_drained closes idle final_gate so target finishes cleanly.
+        shot = notes_dir / "xss-proof.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        cand2 = gw.handle_rpc({
+            "token": tok_deep, "op": "candidate_add", "title": "DOM XSS",
+            "at": ["GET /search"], "story": "Alert fires.",
+        })
+        assert cand2["ok"]
+        rep2 = notes_dir / f"report-{cand2['cand_id']}.md"
+        rep2.write_text("# DOM XSS\n\nObserved alert.", encoding="utf-8")
+        v2 = gw.handle_rpc({
+            "token": tok_deep, "op": "verdict", "candidate_id": cand2["cand_id"],
+            "decision": "proved", "reason": "XSS confirmed",
+            "proof_flows": ["flow_cm_1"], "artifacts": [str(shot)],
+            "no_control_reason": "DOM execution",
+            "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+            "cwe": "CWE-79", "report_path": str(rep2),
+        })
+        assert v2["ok"], v2
+        fg_row = store.get_run("run_cm_fg")
+        cand2_row = store.get_candidate(cand2["cand_id"])
+        msg = web_pipe.prepare_final_gate_candidate(store, cfg, "tgt_gw", cand2_row, fg_row)
+        staged_shot = cfg.work_dir / "tgt_gw" / "notes" / "final_gate" / f"artifacts-{cand2['cand_id']}" / "xss-proof.png"
+        assert staged_shot.is_file() and str(staged_shot) in msg
+        assert "flow_cm_1" in msg
+
+        # Clear current_cand_id to simulate final_gate finishing its last candidate; close helper must mark fg_live done.
+        store.set_current_cand("run_cm_fg", None)
+        class _DummyOrch:
+            def __init__(self, s: HuntStore) -> None:
+                self.store = s
+                self.outbox: list[tuple[str, str, str]] = []
+        orch = _DummyOrch(store)
+        assert web_pipe.close_idle_final_gate_if_drained(orch, "tgt_gw", producers_done=True, tiebreaks=[]) is True
+        assert store.live_run("tgt_gw", "final_gate") is None
+        assert ("end", "run_cm_fg", "") in orch.outbox
     finally:
         store.close()
 

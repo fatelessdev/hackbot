@@ -58,9 +58,9 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_broad": _WEB_HUNTER_OPS,
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict"},
-    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll"},
+    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list"},
+    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list"},
 }
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
@@ -601,8 +601,7 @@ class V7Ops:
                 )
             except pipeline.VerdictRefused as exc:
                 return {"ok": False, "error": str(exc)}
-            if report_path is not None:
-                report_path.unlink(missing_ok=True)
+            # Keep web report markdown files on disk so hunters and final_gate never hit missing/vanished draft files.
             return {"ok": True, "message": message}
 
         workcopy = load_surface_module("code", "workcopy")

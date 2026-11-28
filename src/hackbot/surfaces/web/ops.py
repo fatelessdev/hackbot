@@ -299,14 +299,21 @@ def page_evidence_index(
         objs = store.list_actor_objects(target_id)
         items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]
     elif collection == "hypotheses":
-        hyps = store.conn.execute("SELECT hyp_id, title, status FROM ag_hypotheses WHERE target_id=? ORDER BY updated_at DESC", (target_id,)).fetchall()
-        items = [f"{r['hyp_id']} [{r['status']}] {r['title']}" for r in hyps]
+        hyps = store.conn.execute(
+            "SELECT hypothesis_id, subsystem, claim, status FROM ag_hypotheses WHERE target_id=? ORDER BY updated_at DESC",
+            (target_id,),
+        ).fetchall()
+        items = [f"{r['hypothesis_id']} [{r['status']}] ({r['subsystem']}) {r['claim']}" for r in hyps]
     else:
         return {"ok": False, "error": f"invalid collection {collection!r}"}
 
     if filter_str:
-        needle = filter_str.lower()
-        items = [x for x in items if needle in x.lower()]
+        try:
+            pat = re.compile(filter_str, re.I)
+            items = [x for x in items if pat.search(x)]
+        except re.error:
+            needle = filter_str.lower()
+            items = [x for x in items if needle in x.lower()]
     total = len(items)
     lim = max(1, min(int(limit), 50))
     off = max(0, int(offset))
