@@ -72,6 +72,5 @@ def test_import_helpers_match_cli(monkeypatch: pytest.MonkeyPatch, tmp_cfg: Hack
 
 def test_client_socket_timeout_covers_long_ops(tmp_cfg: HackbotConfig) -> None:
     client = hb.HbClient(config=tmp_cfg, timeout_s=300.0)
-    assert client._timeout_for("fetch") == 300.0
+    assert client._timeout_for("fact") == 300.0
     assert client._timeout_for("static") > tmp_cfg.static_queue_timeout_seconds + tmp_cfg.static_timeout_seconds
-    assert client._timeout_for("recon") > tmp_cfg.recon_timeout_seconds

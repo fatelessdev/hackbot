@@ -72,13 +72,11 @@ class HbClient:
             self.connect_retry_s = 30.0
 
     def _timeout_for(self, op: str) -> float:
-        """Static/recon jobs may queue behind another job and then run up to their own limit."""
+        """Static jobs may queue behind another job and then run up to their own limit."""
         if op in OP_TIMEOUT_S:
             return max(self.timeout_s, OP_TIMEOUT_S[op])
         if op == "static":
             return max(self.timeout_s, self.config.static_queue_timeout_seconds + self.config.static_timeout_seconds + 60.0)
-        if op == "recon":
-            return max(self.timeout_s, 2 * self.config.recon_timeout_seconds + 60.0)
         return self.timeout_s
 
     def _request(self, op: str, params: dict[str, Any]) -> bytes:

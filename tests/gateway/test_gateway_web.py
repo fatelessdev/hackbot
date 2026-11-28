@@ -135,19 +135,6 @@ def test_hb_fact_add_lists_the_allowed_kinds() -> None:
     assert build_parser().parse_args(["fact", "add", "auth", "x"]).fact_kind == "auth"
 
 
-def test_crawling_skips_the_scopes_exclusions_and_never_exceeds_the_global_rate(tmp_cfg: HackbotConfig) -> None:
-    from hackbot.gateway import hostexec
-
-    tmp_cfg.vpn_mode = True
-    rate = hostexec.recon_rate_args(tmp_cfg.recon_rps(10.0))
-    argv = hostexec.build_katana_argv(tmp_cfg, "https://app.example.com/", 2, rate, [], excluded=["billing.example.com", "https://app.example.com/admin/*"], crawl_seconds=60)
-    outs = [argv[i + 1] for i, a in enumerate(argv) if a == "-cos"]
-    assert any(re.search(o, "https://billing.example.com/x") for o in outs)
-    assert any(re.search(o, "https://app.example.com/admin/users") for o in outs)
-    assert not any(re.search(o, "https://app.example.com/ok") for o in outs)
-    assert rate.rate_limit_minute <= int(tmp_cfg.max_rps_global * 60)
-
-
 @pytest.mark.parametrize(
     ("status", "body", "waf"),
     [

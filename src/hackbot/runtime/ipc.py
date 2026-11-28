@@ -206,39 +206,6 @@ def with_run_cap_token(config: dict[str, Any] | None, token: str | None) -> dict
     return cfg
 
 
-def build_mcp_droid_session(
-    *,
-    allowed_skills: list[str] | None = None,
-    droid_shield_enabled: bool | None = None,
-    restrict_tool_ids: list[str] | None = None,
-    tool_execution_mode: str | None = None,
-    sandbox_profile: str | None = None,
-    allow_subagents_in_scripts: bool | None = None,
-    mcp_servers: list[dict[str, Any]] | None = None,
-    autonomy_level: str | None = None,
-    script_mode: str | bool | None = None,
-    hb_cap_token: str | None = None,
-) -> dict[str, Any]:
-    """Payload fragment for the Zeron MCP ``create_chat`` tool: ``{"droid_session": {...}}``.
-
-    Same object that IPC places at ``config.modelOptions.droidSession``.
-    """
-    return {
-        "droid_session": build_droid_session(
-            allowed_skills=allowed_skills,
-            droid_shield_enabled=droid_shield_enabled,
-            restrict_tool_ids=restrict_tool_ids,
-            tool_execution_mode=tool_execution_mode,
-            sandbox_profile=sandbox_profile,
-            allow_subagents_in_scripts=allow_subagents_in_scripts,
-            mcp_servers=mcp_servers,
-            autonomy_level=autonomy_level,
-            script_mode=script_mode,
-            hb_cap_token=hb_cap_token,
-        )
-    }
-
-
 def build_airgap_droid_session(
     *,
     role: str = "agent",
@@ -600,15 +567,11 @@ class DaemonIpcClient:
         self._next_id: int = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._stream_first: set[int] = set()
-        self._event_handlers: list[Callable[[dict[str, Any]], Any]] = []
         self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
 
     def _alloc_id(self) -> int:
         self._next_id += 1
         return self._next_id
-
-    def on_event(self, cb: Callable[[dict[str, Any]], Any]) -> None:
-        self._event_handlers.append(cb)
 
     async def connect(self) -> str:
         try:
@@ -709,13 +672,6 @@ class DaemonIpcClient:
                         self._stream_first.discard(key)
                         fut.set_result(None)
                     continue
-                for cb in list(self._event_handlers):
-                    try:
-                        r = cb(msg)
-                        if asyncio.iscoroutine(r):
-                            await r
-                    except Exception:  # pragma: no cover
-                        log.exception("IPC event handler failed")
                 if self.events.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
                         self.events.get_nowait()
@@ -992,7 +948,6 @@ __all__ = [
     "DaemonIpcClient",
     "IpcError",
     "build_droid_session",
-    "build_mcp_droid_session",
     "build_create_chat_params",
     "build_run_command_params",
     "is_awaiting_input",

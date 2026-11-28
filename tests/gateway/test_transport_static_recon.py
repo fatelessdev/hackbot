@@ -16,7 +16,7 @@ from tests.seed import seed_run as _seed_run
 
 from hackbot.gateway import server as gateway
 from hackbot.gateway import hostexec
-from hackbot.core.config import RECON_DENY_CIDRS, HackbotConfig
+from hackbot.core.config import HackbotConfig
 from hackbot.gateway.server import GatewayHandler, async_http_request, run_coro_blocking
 from hackbot.gateway.hostexec import ProcResult
 from hackbot.core.store import HuntStore
@@ -311,70 +311,16 @@ def test_static_output_is_bounded(store: HuntStore, tmp_cfg: HackbotConfig, stat
 
 
 @pytest.mark.skipif(os.name == "posix", reason="native refusal only applies off-Linux")
-def test_static_and_recon_refuse_native_exec_off_linux(store: HuntStore, tmp_cfg: HackbotConfig, static_env: tuple[str, Path]) -> None:
+def test_static_refuses_native_exec_off_linux(store: HuntStore, tmp_cfg: HackbotConfig, static_env: tuple[str, Path]) -> None:
     tok, _ = static_env
     gw = GatewayHandler(store, config=tmp_cfg, dns_resolver=resolver)
-    for req in ({"op": "static", "tool": "semgrep", "subpath": "src"}, {"op": "recon", "action": "subdomains", "domain": "example.com"}):
-        res = gw.handle_rpc({"token": tok, **req})
-        assert res["ok"] is False and "bwrap" in res["error"]
+    res = gw.handle_rpc({"token": tok, "op": "static", "tool": "semgrep", "subpath": "src"})
+    assert res["ok"] is False and "bwrap" in res["error"]
 
 
-def test_only_the_scout_runs_recon_and_nothing_runs_without_a_token(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+def test_static_requires_a_token(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _seed_target(store)
     runner = FakeRunner()
     gw = _handler(store, tmp_cfg, runner)
-    for role in ("prover", "checker", "tiebreaker"):
-        tok = _seed_run(store, run_id=f"run_{role}", target_id="tgt_t2", role=role)
-        assert gw.handle_rpc({"token": tok, "op": "recon", "action": "probe", "targets": ["api.example.com"]})["ok"] is False
     assert gw.handle_rpc({"op": "static", "tool": "semgrep", "subpath": "."})["ok"] is False  # no token
     assert runner.calls == []
-
-
-# ---------------------------------------------------------------------------- recon argv builders
-def test_recon_rate_args_use_per_minute_cap() -> None:
-    assert hostexec.recon_rate_args(0.8).rate_limit_minute == 48
-    assert hostexec.recon_rate_args(0.8).delay_ms == 1250
-    assert hostexec.recon_rate_args(0.05).rate_limit_minute == 3
-    assert hostexec.recon_rate_args(0.001).rate_limit_minute == 1
-
-
-def test_recon_argv_builders_are_passive_rate_capped_and_non_headless(tmp_cfg: HackbotConfig) -> None:
-    rate = hostexec.recon_rate_args(0.8)
-    hdrs = hostexec.sanitize_recon_headers({"X-Bug-Bounty": "me", "Bad\nName": "x", "X-Inj": "a\r\nb"}, "hb-ua")
-    assert hdrs == [("X-Bug-Bounty", "me"), ("User-Agent", "hb-ua")]
-
-    sf = hostexec.build_subfinder_argv(tmp_cfg, "example.com")
-    assert not {"-active", "-nW", "-all", "-recursive", "-ip"} & set(sf)
-    assert sf[sf.index("-d") + 1] == "example.com"
-
-    hx = hostexec.build_pd_httpx_argv(tmp_cfg, ["api.example.com"], rate, hdrs)
-    assert hx[0] == tmp_cfg.pd_httpx_bin
-    assert hx[hx.index("-rlm") + 1] == "48" and hx[hx.index("-t") + 1] == "1"
-    assert "-follow-host-redirects" in hx and "-follow-redirects" not in hx and "-fr" not in hx
-    assert hx[hx.index("-deny") + 1] == ",".join(RECON_DENY_CIDRS)
-    assert "-random-agent=false" in hx and "-rl" not in hx
-    assert "X-Bug-Bounty: me" in hx and "User-Agent: hb-ua" in hx
-
-    kt = hostexec.build_katana_argv(tmp_cfg, "https://api.example.com/", 2, rate, hdrs, blocked_paths=["/logout*"], crawl_seconds=570)
-    assert not {"-headless", "-hl", "-system-chrome", "-sc", "-xhr", "-jsluice", "-fx", "-aff"} & set(kt)
-    assert kt[kt.index("-fs") + 1] == "fqdn" and "-dr" in kt
-    assert kt[kt.index("-c") + 1] == "1" and kt[kt.index("-p") + 1] == "1"
-    assert kt[kt.index("-rlm") + 1] == "48" and kt[kt.index("-d") + 1] == "2"
-    assert kt[kt.index("-e") + 1].startswith("private-ips,")
-    assert kt[kt.index("-cos") + 1] == "/logout.*"
-
-
-@pytest.mark.parametrize("bad", ["-oJ", "a b.example.com", "https://u:p@api.example.com/", "file:///etc/passwd", "api.example.com;id", "", "x" * 3000])
-def test_recon_target_normalization_rejects_flag_like_and_odd_input(bad: str) -> None:
-    with pytest.raises(ValueError):
-        hostexec.normalize_recon_target(bad)
-
-
-def test_wrap_recon_argv_shares_only_network(tmp_cfg: HackbotConfig) -> None:
-    argv, env = hostexec.wrap_recon_argv(tmp_cfg, ["katana", "-u", "https://api.example.com/"])
-    assert argv[:3] == [tmp_cfg.bwrap_bin, "--unshare-all", "--share-net"]
-    assert "--clearenv" in argv
-    joined = " ".join(argv)
-    assert str(tmp_cfg.work_dir) not in joined and str(tmp_cfg.data_dir) not in joined
-    assert argv[argv.index("--") + 1 :] == ["katana", "-u", "https://api.example.com/"]
-    assert env["HOME"] == "/tmp"

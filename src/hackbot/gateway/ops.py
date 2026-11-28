@@ -38,23 +38,23 @@ _COMMON = frozenset({
 })
 _WEB_HUNTER_OPS = _COMMON | {
     "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
-    "fetch", "replay", "browse", "sweep", "race", "oob_new", "oob_poll",
-    "recon", "js_mirror", "js_decompile", "js_extract", "js_unlock_flags",
+    "sweep", "race", "oob_new", "oob_poll",
+    "js_mirror", "js_decompile", "js_extract",
     "jwt", "proto", "obj", "obj_add", "obj_list",
 }
-_CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "fetch", "replay", "browse", "static"}
+_CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
 ROLE_OPS: dict[str, frozenset[str]] = {
-    "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "recon", "fetch", "replay", "sweep", "browse", "obj", "obj_add", "obj_list"},
-    "scout_sub": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "recon", "fetch", "replay", "sweep", "browse", "obj", "obj_add", "obj_list"},
-    "prover": _COMMON | {"static", "candidate", "candidate_list", "candidate_show", "verdict", "build_start", "build_poll", "fetch", "replay", "browse"},
+    "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
+    "scout_sub": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
+    "prover": _COMMON | {"static", "candidate", "candidate_list", "candidate_show", "verdict", "build_start", "build_poll"},
     "checker": _COMMON | _CHECKING,
     "tiebreaker": _COMMON | _CHECKING,
-    # v8 Web roles (tool-and-skill-delivery.md §3)
+    # v8 Web roles (native HTTP/browser runs via local transparent WebScopeProxy)
     "cartographer": _WEB_HUNTER_OPS,
     "web_broad": _WEB_HUNTER_OPS,
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "fetch", "replay", "oob_poll"},
+    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll"},
     "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll"},
 }

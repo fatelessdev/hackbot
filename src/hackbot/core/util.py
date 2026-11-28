@@ -47,58 +47,13 @@ def new_ulid(prefix: str = "") -> str:
     return f"{prefix}{ulid}" if prefix else ulid
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def sha256_text(text: str) -> str:
-    return sha256_bytes(text.encode("utf-8"))
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def sha256_dir(directory: Path) -> str:
-    """Compute deterministic manifest hash over all regular files in *directory*."""
-    h = hashlib.sha256()
-    for p in sorted(directory.rglob("*")):
-        if p.is_file():
-            rel = p.relative_to(directory).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(sha256_file(p).encode("ascii"))
-            h.update(b"\n")
-    return h.hexdigest()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def compute_scope_hash(scope_obj: Any) -> str:
     canonical = json.dumps(scope_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return sha256_text(canonical)
-
-
-def compute_attempt_hash(hyp_id: str, probe_desc: str) -> str:
-    norm = f"{hyp_id.strip()}::{' '.join(probe_desc.split()).lower()}"
-    return sha256_text(norm)[:24]
-
-
-def compute_dedup_fingerprint(
-    program_id: str,
-    root_cause_hash: str,
-    endpoint_or_symbol: str,
-    cwe: str,
-) -> str:
-    parts = [
-        program_id.strip().lower(),
-        root_cause_hash.strip().lower(),
-        " ".join(endpoint_or_symbol.split()).lower(),
-        cwe.strip().upper(),
-    ]
-    return sha256_text("|".join(parts))
 
 
 def generate_cap_token() -> tuple[str, str]:

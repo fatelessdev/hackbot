@@ -10,10 +10,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import ActorObject, Fact, Observation, PatternRule, Program, Run, SessionRecord, Target
+from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
@@ -536,17 +534,6 @@ class HuntStore:
     def get_program(self, program_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM programs WHERE program_id=?", (program_id,))
 
-    def list_programs(self, *, signal_gated: int | None = None, platform: str | None = None) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM programs WHERE 1=1"
-        args: list[Any] = []
-        if signal_gated is not None:
-            sql += " AND signal_gated=?"
-            args.append(int(signal_gated))
-        if platform is not None:
-            sql += " AND platform=?"
-            args.append(platform)
-        return self._all(sql + " ORDER BY updated_at DESC", args)
-
     # ------------------------------------------------------------------ targets
     def upsert_target(self, t: Target) -> None:
         self.conn.execute(
@@ -756,10 +743,6 @@ class HuntStore:
         )
         self.conn.commit()
 
-    def set_cap_token_hash(self, run_id: str, token_hash: str) -> None:
-        self.conn.execute("UPDATE runs SET cap_token_hash=? WHERE run_id=?", (token_hash, run_id))
-        self.conn.commit()
-
     def set_current_cand(self, run_id: str, cand_id: int | None) -> None:
         now = utc_now_iso()
         self.conn.execute("UPDATE runs SET current_cand_id=?, last_progress_at=? WHERE run_id=?", (cand_id, now, run_id))
@@ -884,33 +867,8 @@ class HuntStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def count_candidates(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS c FROM candidates WHERE target_id=?", (target_id,))
-        return int(row["c"]) if row else 0
-
     def next_queued(self, target_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
-
-    def next_queued_prioritized(self, target_id: str) -> sqlite3.Row | None:
-        """Priority verification queue (§3.7 #7): OOB / CANARY_LEAK / chain_of / High|Critical first."""
-        rows = self._all("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC", (target_id,))
-        if not rows:
-            return None
-
-        def _score(r: sqlite3.Row) -> tuple[int, int]:
-            story = f"{r['title']} {r['attacker_story']}".lower()
-            prio = 0
-            if "oob_" in story or "interactsh" in story:
-                prio += 40
-            if "canary_leak" in story or "canary" in story:
-                prio += 30
-            if safe_json_loads(r["chain_of_json"], []):
-                prio += 25
-            if any(k in story for k in ("critical", "high", "rce", "ssrf", "account takeover", "ato", "sqli")):
-                prio += 15
-            return (-prio, int(r["cand_id"]))
-
-        return min(rows, key=_score)
 
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
@@ -1439,7 +1397,7 @@ class HuntStore:
         if p:
             key = self.twin_key(str(p["handle"]))
             counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
-            lines.append(f"TWIN: var/twins/{key}/ ({', '.join(counts)}); patterns in patterns/")
+            lines.append(f"TWIN: var/twins/{key}/ ({', '.join(counts)})")
         by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM candidates WHERE target_id=? GROUP BY status", (target_id,))}
         if by_status:
             lines.append("CANDIDATES: " + ", ".join(f"{k}={v}" for k, v in sorted(by_status.items())))
@@ -1482,39 +1440,3 @@ class HuntStore:
     def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
         return self.write_twin_sidecar(program_handle, kind, self.read_twin_sidecar(program_handle, kind) + list(lines))
-
-    def load_patterns(self) -> list[PatternRule]:
-        pdir = self.config.patterns_dir
-        if not pdir.exists():
-            return []
-        rules: list[PatternRule] = []
-        for yml in sorted(pdir.glob("*.yaml")):
-            raw = yaml.safe_load(yml.read_text(encoding="utf-8")) or {}
-            if not isinstance(raw, dict):
-                continue
-            regexes = []
-            for pat in raw.get("match_regex", []) or []:
-                try:
-                    regexes.append(re.compile(str(pat)))
-                except re.error:
-                    continue
-            surfaces = list(raw.get("surface_types") or raw.get("surfaces") or [])
-            if not surfaces and raw.get("surface_type"):
-                surfaces = [str(raw["surface_type"])]
-            rules.append(
-                PatternRule(
-                    pattern_id=str(raw.get("pattern_id") or raw.get("id") or yml.stem),
-                    name=str(raw.get("name") or raw.get("title") or yml.stem),
-                    surface_types=[str(s) for s in surfaces],
-                    domain_skill=str(raw.get("domain_skill", "bb-scout")),
-                    severity_default=str(raw.get("severity_default", "medium")),
-                    sink_indicators=[str(x) for x in (raw.get("sink_indicators") or [])],
-                    match_regex=[str(x) for x in (raw.get("match_regex") or [])],
-                    compiled_regexes=regexes,
-                    selector_provenance_q=str(raw.get("selector_provenance_q", "")),
-                    guard_clearance_q=str(raw.get("guard_clearance_q", "")),
-                    precommitted_bar=str(raw.get("precommitted_bar", "")),
-                    raw=raw,
-                )
-            )
-        return rules

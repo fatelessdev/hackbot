@@ -5,12 +5,11 @@ import json
 import pytest
 
 from hackbot.core.config import HackbotConfig
-from hackbot.surfaces.web.intake import IntakeRegistry
 from hackbot.core.models import Fact
 from hackbot.surfaces.web.scope import ScopeChecker, validate_researcher_alias
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_scope_hash, new_ulid, utc_now_iso
-from tests.seed import seed_run
+from tests.conftest import make_program, make_target
 
 
 def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
@@ -29,19 +28,9 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
     assert expected <= tables and not {"hypotheses", "claims", "asks"} & tables
     assert "facts_fts" in tables
 
-    # Seed program and target via Intake
-    reg = IntakeRegistry(store)
-    reg.ingest_records(
-        [
-            {
-                "program_id": "prg_store",
-                "platform": "oss",
-                "handle": "store-oss",
-                "scope": {"include": ["api.store.test"]},
-                "targets": [{"target_id": "tgt_store", "surface_type": "code", "campaign_mode": "bounty_ev"}],
-            }
-        ]
-    )
+    # Seed program and target directly in HuntStore
+    store.upsert_program(make_program("prg_store", platform="oss", handle="store-oss"))
+    store.upsert_target(make_target("tgt_store", "prg_store", surface_type="code", campaign_mode="bounty_ev"))
 
     # Insert both NULL and non-NULL target_id facts, update via supersede, search, delete
     f_null = Fact(
@@ -118,55 +107,6 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
     assert ok_h1
     bad_h1, _ = validate_researcher_alias("dashi@gmail.com", "hackerone", "dashi")
     assert not bad_h1
-
-
-def test_intake_signal_bootstrap_filters_signal_gated(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    reg = IntakeRegistry(store, tmp_cfg)
-    reg.ingest_records(
-        [
-            {
-                "program_id": "prg_h1_gated",
-                "platform": "hackerone",
-                "handle": "h1-gated",
-                "signal_gated": 1,
-                "scope": {"include": ["api.h1gated.test"]},
-                "targets": [{"target_id": "tgt_gated", "campaign_mode": "bounty_ev", "ev_score": 10.0}],
-            },
-            {
-                "program_id": "prg_vdp_open",
-                "platform": "bugcrowd",
-                "handle": "open-vdp",
-                "signal_gated": 0,
-                "scope": {"include": ["app.openvdp.test"]},
-                "targets": [{"target_id": "tgt_vdp", "campaign_mode": "signal_bootstrap", "ev_score": 1.0}],
-            },
-        ]
-    )
-    selected = reg.select_next_targets()
-    assert [t["target_id"] for t in selected] == ["tgt_vdp"]
-
-    # After >= 3 filed bootstrap VDPs, signal_gated programs unlock
-    for i in range(3):
-        tid = f"tgt_boot_{i}"
-        reg.ingest_records(
-            [
-                {
-                    "program_id": f"prg_boot_{i}",
-                    "platform": "bugcrowd",
-                    "handle": f"boot-{i}",
-                    "signal_gated": 0,
-                    "scope": {"include": [f"b{i}.test"]},
-                    "targets": [{"target_id": tid, "campaign_mode": "signal_bootstrap", "status": "done"}],
-                }
-            ]
-        )
-        rid = f"run_boot_{i}"
-        seed_run(store, run_id=rid, target_id=tid, role="checker")
-        cid = store.add_candidate(target_id=tid, reporter=store.get_run(rid), title=f"Boot {i}", locations=["a:1"], shipped_version="v1", attacker_story="s")
-        rep_id = store.add_report(cand_id=cid, written_by="checker", title="t", markdown="m", self_proved=False, auto_submit_after=utc_now_iso())
-        store.set_operator_status(rep_id, "approved")
-    unlocked = reg.select_next_targets()
-    assert "tgt_gated" in [t["target_id"] for t in unlocked]
 
 
 def test_v7_to_v8_migration_preserves_rows_and_adds_v8_tables(tmp_path, tmp_cfg: HackbotConfig) -> None:

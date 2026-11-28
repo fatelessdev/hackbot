@@ -420,8 +420,6 @@ class GatewayHandler(V7Ops):
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
         self.heavy_compute = asyncio.Semaphore(1)
-        # One recon subprocess at a time so per-process -rlm caps are also the per-host cap.
-        self.recon_slot = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
         self.init_v7()
@@ -992,13 +990,6 @@ class GatewayHandler(V7Ops):
         if str(run["role"]) in ("prover", "checker", "tiebreaker"):
             return self.work_path(str(run["target_id"]), str(run["role"]))
         return Path(str(self.store.get_target(str(run["target_id"]))["source_path"]))
-
-    def _writable_dir(self, run: dict[str, Any]) -> Path:
-        """Where the caller's files go: agents 2, 3 and 4 their work folder, scouts the shared folder (no role
-        writes the target)."""
-        if str(run["role"]) in ("prover", "checker", "tiebreaker"):
-            return self.work_path(str(run["target_id"]), str(run["role"]))
-        return Path(str(self.store.get_target(str(run["target_id"]))["shared_folder"]))
 
     @staticmethod
     def _unexpected_args(payload: dict[str, Any], allowed: set[str]) -> dict[str, Any] | None:

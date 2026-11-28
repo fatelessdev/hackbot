@@ -122,7 +122,7 @@ CmdRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 
 class BrowserDriverProtocol(Protocol):
-    """Host-side Browser A driver interface (`AgentBrowserDriver` or `SimulatedBrowserDriver`)."""
+    """Host-side Browser A driver interface (`AgentBrowserDriver`)."""
 
     def execute_action(
         self,

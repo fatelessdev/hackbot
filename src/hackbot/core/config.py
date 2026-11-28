@@ -88,18 +88,6 @@ SEMGREP_RULESETS: dict[str, tuple[str, ...]] = {
     "secrets": ("generic/secrets",),
 }
 
-# Targets that ProjectDiscovery tools must never connect to (passed as -deny / -exclude).
-RECON_DENY_CIDRS: tuple[str, ...] = (
-    "127.0.0.0/8",
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "169.254.0.0/16",
-    "::1/128",
-    "fc00::/7",
-    "fe80::/10",
-)
-
 BWRAP_DENY_READ_PATHS: tuple[str, ...] = (
     "~/.daemon",
     "~/.local/share/hackbot",
@@ -315,7 +303,6 @@ class HackbotConfig:
     stall_timeout_seconds: int = 300
     # A running `hb build` counts as its agent's progress for at most this long.
     build_cpu_progress_s: float = 3600.0
-    signal_bootstrap_target_vdps: int = 3
 
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0
@@ -334,10 +321,8 @@ class HackbotConfig:
     static_max_findings: int = 300
     static_max_output_bytes: int = 256 * 1024
 
-    # Host-mediated recon & offline web decompilation toolkit (/opt/hb-tools/bin)
+    # Host-mediated Stage-0 recon & offline web decompilation toolkit (/opt/hb-tools/bin)
     subfinder_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_SUBFINDER_BIN", f"{HB_TOOLS_BIN}/subfinder"))
-    pd_httpx_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_PD_HTTPX_BIN", f"{HB_TOOLS_BIN}/pd-httpx"))
-    katana_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_KATANA_BIN", f"{HB_TOOLS_BIN}/katana"))
     gau_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_GAU_BIN", f"{HB_TOOLS_BIN}/gau"))
     agent_browser_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_AGENT_BROWSER_BIN", f"{HB_TOOLS_BIN}/agent-browser"))
     browse_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_BROWSE_BIN", str(Path.home() / ".local" / "bin" / "browse")))
@@ -347,21 +332,9 @@ class HackbotConfig:
     ast_grep_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_AST_GREP_BIN", f"{HB_TOOLS_BIN}/ast-grep"))
     wasm_decompile_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_WASM_DECOMPILE_BIN", f"{HB_TOOLS_BIN}/wasm-decompile"))
     oob_server: str = field(default_factory=lambda: os.environ.get("HACKBOT_OOB_SERVER", ""))
-    subfinder_provider_config: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get(
-                "HACKBOT_SUBFINDER_PROVIDER_CONFIG",
-                str(Path.home() / ".config" / "hackbot" / "subfinder-provider-config.yaml"),
-            )
-        )
-    )
     recon_user_agent: str = field(
         default_factory=lambda: os.environ.get("HACKBOT_RECON_UA", "Mozilla/5.0 (compatible; hackbot-research)")
     )
-    recon_timeout_seconds: int = 600
-    recon_max_rows: int = 500
-    recon_max_probe_targets: int = 25
-    recon_max_crawl_depth: int = 3
 
     @property
     def semgrep_rules_dir(self) -> Path:
@@ -378,10 +351,6 @@ class HackbotConfig:
     @property
     def twins_dir(self) -> Path:
         return self.var_dir / "twins"
-
-    @property
-    def patterns_dir(self) -> Path:
-        return self.repo_root / "patterns"
 
     @property
     def skills_dir(self) -> Path:
@@ -401,10 +370,6 @@ class HackbotConfig:
             self.work_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
-
-    def recon_rps(self, program_max_rps: float) -> float:
-        """One recon process is all the traffic it makes: never above the global cap either."""
-        return min(self.effective_host_rps(program_max_rps), self.max_rps_global)
 
     def effective_host_rps(self, program_max_rps: float) -> float:
         ceiling = self.max_rps_vpn_ceiling if self.vpn_mode else self.max_rps_per_host

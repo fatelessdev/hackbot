@@ -1,10 +1,8 @@
-"""Dataclasses for the Hackbot v7 tables (`hackbot-implementation-spec.md` §2) and Neon's final look (§3.9)."""
+"""Dataclasses for the Hackbot v8 tables."""
 
 from __future__ import annotations
 
-import re
-from dataclasses import asdict, dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
 
 @dataclass(slots=True)
@@ -129,22 +127,6 @@ class Fact:
     commit_sha: str | None = None
     proof_flow_id: str | None = None
     superseded_by: str | None = None
-
-
-@dataclass(slots=True)
-class PatternRule:
-    pattern_id: str
-    name: str
-    surface_types: list[str]
-    domain_skill: str
-    severity_default: str
-    sink_indicators: list[str]
-    match_regex: list[str]
-    compiled_regexes: list[re.Pattern[str]]
-    selector_provenance_q: str
-    guard_clearance_q: str
-    precommitted_bar: str
-    raw: dict[str, Any] = field(default_factory=dict)
 
 
 # facts.fact_kind (v8 DDL)
