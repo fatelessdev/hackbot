@@ -10,7 +10,8 @@ EnvironmentFile=-%h/.config/hackbot/env
 ExecStart=%h/hackbot/.venv/bin/hb orchestrator --hq
 Restart=on-failure
 RestartSec=10s
-Slice=hackbot-heavy.slice
+Slice=hackbot-control.slice
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=default.target

@@ -1,29 +1,31 @@
-# Hackbot v6 Final
+# Hackbot (v7.2)
 
-Autonomous bug-bounty research, verification, and clean-room triage platform running on barebones Arch Linux with Zeron `daemon-v2`, Desktop (`zgx`), and the Zeron Mobile App.
+Autonomous bug-bounty research and verification engine running natively on Arch Linux under Zeron `daemon-v2` and Bubblewrap (`hackbot-airgap`).
 
-## Architecture Overview
+## Architecture Overview (v7.2)
 
-- **9+3 Store (`hackbot/store.py`):** 9 canonical SQLite WAL tables (`programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` + `facts_fts`, `hypotheses`, `claims`) plus 3 flat sidecars (`var/logs/events.jsonl`, `var/twins/<program>/*.txt`, `var/patterns/*.yaml`).
-- **Capability Gateway (`hackbot/gateway.py`):** Host daemon bound strictly to `0600` `AF_UNIX` `/run/hackbot/hb.sock` enforcing per-run capability tokens (`hunter` vs. `falsifier` locked to `scoped_claim_id`), host/global raw-ISP rate limits (`0.8 RPS/host`, `2.5 RPS` global), 15-minute WAF freezes, Discord notifications, and Hybrid Browser A CDP proxy capture (`hackbot/browse.py`).
-- **4-Lane Scheduler (`hackbot/runner.py`):**
-  1. `Stage 0` (`intake`, `scope`, `hb slice v2`, `hb sweep`)
-  2. `fast_pass` (`fast_pass_done = 1`, never closes slices as `dead_end`)
-  3. `conveyor` (deep single-agent pass across all slices; parallel on disjoint slices for fresh `0-48h` drops with `> 3` slices)
-  4. `deep_swarm` (bounded `deep_swarm = 1` workstream inheriting full briefs, claims, dead ends, and traces)
-- **3-Brake Verification (`hackbot/gate.py` & `hackbot/watchdog.py`):**
-  - **Brake 1:** Deterministic mechanical verification (`repro_cmd` + mandatory `neg_control_cmd` with zero exemptions, `bundle_sha256`, `dedup_fingerprint`, scope hash).
-  - **Brake 2:** Opposite-family Clean-Room Blind Falsifier (`falsifier_family != builder_family`, max 1 `NEEDS_CLARIFICATION`).
-  - **Brake 3:** 10-minute human review window in `Hackbot HQ` / Discord -> `Neon` `FINAL_SUBMIT_GATE` -> `bounty-chrome` CDP submission (pausing cleanly as `captcha_paused` on any CAPTCHA/2FA).
-- **Lean UI-Only Plugin (`plugin/hackbot-hq/`):** Zeron user plugin rendering Mission Control status via `hb status --json` and `Approve` / `Stage Draft` / `Hold` controls.
+- **One Streaming Scout + Blind Verification (`src/hackbot/runtime/`):** Scout Lead + subagents stream candidates via `hb candidate add`; Agent 2 (Prover), blind Agent 3 (Checker), and blind Agent 4 (Final Check, `hb prior`) independently verify and decide filing.
+- **Capability Gateway (`src/hackbot/gateway/`):** Host daemon bound to `0600` `AF_UNIX` `/run/hackbot/hb.sock` enforcing per-run capability tokens, scope/SSRF/DNS pinning, rate limits (`<= 0.8` RPS/host, `<= 2.5` RPS global), 15-minute WAF freezes, sandboxed `hb static` / `hb recon`, and isolated `hb build` jobs.
+- **Web & Platform Tooling (`src/hackbot/web/`):** `curl_cffi` HTTP/replay transport, multi-actor `hb sweep`, scope/alias validation, Browser A / Bounty Chrome broker, and Stage-2 live Web/App/API roadmap (`YesWeHack` & `Intigriti`, see [`docs/plans/stage2-web.md`](docs/plans/stage2-web.md)).
+- **SQLite WAL Store (`src/hackbot/core/store.py`):** `programs`, `targets`, `runs`, `sessions`, `observations`, `actor_objects`, `facts` + `facts_fts`, `candidates`, `verdicts`, `priors`, `drafts`, `reports`, `asks`, plus runtime sidecars in `var/`.
+- **Zeron UI Plugin (`hq-plugin/`):** `Hackbot HQ` Luau plugin displaying targets, candidates, verdicts, reports, and operator actions via `hb hq`.
 
-## Offline Checks (Windows / Dev)
+## Directory Layout
 
-```powershell
-pytest -q
-python -m hackbot slice run C:\Users\dashi\Documents\BB\blindtest-flash\repos\arc-node --program arc-oss --dry-run
+- `src/hackbot/` — Core package (`cli.py`, `core/`, `gateway/`, `web/`, `code/`, `runtime/`)
+- `tests/` — Pytest suite mirroring `src/hackbot/` (`core/`, `gateway/`, `code/`, `runtime/`)
+- `hq-plugin/` — Zeron `Hackbot HQ` plugin source (`*.luau`, `zeron-plugin.json`)
+- `skills/` — Agent role and domain skills (`bb-*`, linked into `~/.factory/skills/`)
+- `patterns/` — Bug-hunting YAML patterns
+- `docs/` — Specs (`specs/`), roadmaps (`plans/`), and session/spec archives (`history/`)
+- `deploy/arch/` — Arch Linux systemd user units, slice, and installer (`install-arch.sh`)
+- `var/`, `work/`, `evals/` — Local runtime state, role sandboxes, and eval benchmarks (gitignored)
+
+## Running Tests & Deployment
+
+```bash
+.venv/bin/python -m pytest -q
+hb status --json
 ```
 
-## Arch Linux Deployment (`deploy/arch/`)
-
-Review and run `bash deploy/arch/install-arch.sh` on Arch Linux to install system dependencies (`python`, `sqlite`, `lsof`, `bubblewrap`, `chromium`), install `hackbot-heavy.slice`, export `DROID_EXECUTABLE`, stage `~/.daemon/plugins/hackbot-hq`, and enable `hackbot-gateway.service`.
+See [`deploy/arch/install-arch.sh`](deploy/arch/install-arch.sh) for host setup (`/opt/hb-tools`, systemd user services, `~/.daemon/plugins/hackbot-hq`, and `~/.factory/skills/`).

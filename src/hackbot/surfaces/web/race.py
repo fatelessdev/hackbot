@@ -1,0 +1,227 @@
+"""Bounded single-shot HTTP/2 race burst (`hb race`, implementation.md §3.3 / core-foundation.md §3).
+
+A race fires `<= 10` requests over ONE shared HTTP/2 `CurlAsyncSession` via `asyncio.gather` so the burst
+spread stays `< 25 ms`, then enforces a `>= 15s` per-host cooldown. The gateway injects an async transport in
+tests; in production the real shared `CurlAsyncSession` (curl_cffi Chrome TLS, DNS-pinned) is opened here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+from hackbot.core.models import Observation
+from hackbot.core.util import (
+    canonical_path_shape,
+    new_ulid,
+    safe_json_dumps,
+    sha256_text,
+    utc_now_iso,
+)
+
+if TYPE_CHECKING:  # pragma: no cover
+    from hackbot.gateway.server import GatewayHandler
+
+MAX_BURST = 10
+MIN_COOLDOWN_S = 15.0
+MAX_SPREAD_MS = 25
+
+
+async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    target_id = str(run["target_id"])
+    url = str(payload.get("url") or "")
+    method = str(payload.get("method", "POST")).upper()
+    actor = str(payload.get("actor", "user_a"))
+    count = max(2, min(int(payload.get("count") or 8), MAX_BURST))
+    extra_headers = payload.get("headers") or {}
+    body = payload.get("body")
+    if not url:
+        return {"ok": False, "error": "race requires a url"}
+
+    prog, _tgt, checker = handler._scope_checker_for_target(target_id)
+    dec = checker.check_url(url)
+    if not dec.allowed:
+        handler.store.append_event("scope_denied", {"target_id": target_id, "url": url, "via": "race", "reason": dec.reason})
+        return {"ok": False, "error": f"scope denied: {dec.reason}"}
+
+    host = (urlparse(url).hostname or "").lower()
+    if not handler.allow_local_fixture_scope:
+        from hackbot.gateway.server import verify_resolved_host_public
+
+        try:
+            verify_resolved_host_public(url, resolver=handler.dns_resolver)
+        except OSError as exc:
+            handler.store.append_event("ssrf_denied", {"target_id": target_id, "url": url, "via": "race", "error": str(exc)})
+            return {"ok": False, "error": f"ssrf denied: {exc}"}
+
+    frozen = handler.guard.frozen_remaining(host)
+    if frozen > 0:
+        return {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen}
+
+    now = time.monotonic()
+    last = handler._race_cooldown.get(host)
+    if last is not None and now - last < MIN_COOLDOWN_S:
+        return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
+    handler._race_cooldown[host] = now
+
+    headers, expired = handler.assemble_session_headers(prog, target_id, actor, extra_headers)
+    if expired:
+        return {"ok": False, "error": expired}
+
+    transport = handler.async_http_transport
+    starts: list[float] = []
+
+    if transport is not None:
+        async def _call(_i: int) -> dict[str, Any]:
+            starts.append(time.perf_counter())
+            return await transport(method, url, dict(headers), body)
+
+        raw = await asyncio.gather(*[_call(i) for i in range(count)], return_exceptions=True)
+    else:
+        raw = await _shared_session_burst(handler, method, url, headers, body, count, starts)
+
+    spread_ms = int(round((max(starts) - min(starts)) * 1000)) if len(starts) >= 2 else 0
+
+    results: list[dict[str, Any]] = []
+    statuses: list[int] = []
+    for i, resp in enumerate(raw):
+        if isinstance(resp, BaseException):
+            results.append({"index": i, "error": str(resp)})
+            continue
+        status = int(resp.get("status", 0))
+        statuses.append(status)
+        flow_id = _persist_race_flow(handler, target_id, str(run["role"]), actor, method, url, headers, body, resp)
+        results.append(
+            {
+                "index": i,
+                "status": status,
+                "flow_id": flow_id,
+                "size_bytes": len(str(resp.get("body", "")).encode("utf-8")),
+            }
+        )
+
+    success = [s for s in statuses if 200 <= s < 300]
+    signals: list[str] = []
+    if len(success) >= 2:
+        signals.append(f"RACE_MULTI_SUCCESS:{len(success)}")
+    handler.store.append_event(
+        "race_burst",
+        {"target_id": target_id, "url": url, "count": count, "spread_ms": spread_ms, "success": len(success)},
+    )
+    return {
+        "ok": True,
+        "url": url,
+        "method": method,
+        "count": count,
+        "burst_spread_ms": spread_ms,
+        "within_window": spread_ms < MAX_SPREAD_MS,
+        "statuses": statuses,
+        "success_count": len(success),
+        "signals": signals,
+        "results": results,
+    }
+
+
+async def _shared_session_burst(
+    handler: "GatewayHandler",
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: str | None,
+    count: int,
+    starts: list[float],
+) -> list[Any]:
+    """Fire *count* requests over ONE shared HTTP/2 session (curl_cffi Chrome TLS, else httpx)."""
+    from hackbot.gateway import server as _srv
+
+    data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
+    timeout_s = float(handler.config.http_timeout_seconds)
+
+    if _srv.CurlAsyncSession is not None:
+        from curl_cffi import CurlOpt
+
+        parsed = urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        ips = await _srv.resolve_for_pin(str(parsed.hostname), port)
+        if not ips or any(_srv._is_private_or_metadata_ip(ip) for ip in ips):
+            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+        pin = f"{parsed.hostname}:{port}:{ips[0] if ':' not in ips[0] else '[' + ips[0] + ']'}"
+        async with _srv.CurlAsyncSession(
+            impersonate=_srv.CURL_IMPERSONATE,
+            verify=True,
+            allow_redirects=False,
+            timeout=timeout_s,
+            trust_env=False,
+            curl_options={CurlOpt.RESOLVE: [pin]},
+        ) as session:
+
+            async def _one(_i: int) -> dict[str, Any]:
+                starts.append(time.perf_counter())
+                resp = await session.request(
+                    method, url, headers=headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
+                )
+                hdrs = _srv._headers_to_dict(resp.headers)
+                return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
+
+            return await asyncio.gather(*[_one(i) for i in range(count)], return_exceptions=True)
+
+    import httpx
+
+    async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+
+        async def _one(_i: int) -> dict[str, Any]:
+            starts.append(time.perf_counter())
+            resp = await client.request(method, url, headers=headers, content=data)
+            hdrs = _srv._headers_to_dict(resp.headers)
+            return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
+
+        return await asyncio.gather(*[_one(i) for i in range(count)], return_exceptions=True)
+
+
+def _persist_race_flow(
+    handler: "GatewayHandler",
+    target_id: str,
+    role: str,
+    actor: str,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: str | None,
+    resp: dict[str, Any],
+) -> str:
+    flow_id = new_ulid("flow_")
+    handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
+    flow_path = handler.config.flows_dir / f"{flow_id}.json.gz"
+    resp_body = str(resp.get("body", ""))
+    with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
+        gz.write(
+            json.dumps(
+                {"url": url, "method": method, "actor": actor, "request_body": body, "source": "race", **resp},
+                ensure_ascii=True,
+            )
+        )
+    handler.store.insert_observation(
+        Observation(
+            flow_id=flow_id,
+            ts=utc_now_iso(),
+            target_id=target_id,
+            actor_profile=actor,
+            host=urlparse(url).hostname or "",
+            method=method,
+            path_shape=canonical_path_shape(url),
+            status=int(resp.get("status", 0)),
+            content_type=resp.get("content_type"),
+            body_hash=sha256_text(resp_body),
+            body_len=len(resp_body.encode("utf-8")),
+            flow_file_ref=str(flow_path),
+            entities_json=safe_json_dumps({"source": "race"}),
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+    return flow_id

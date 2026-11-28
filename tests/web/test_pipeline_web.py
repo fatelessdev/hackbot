@@ -1,0 +1,305 @@
+"""T4.2 tests: WebSurfaceDriver (Stage 0 prepare + surface-dossier.md + unknowns[], validate_proof),
+Soft Web Surface Coverage hook, Settled Target Ledger (primitive_summary=NULL excluded!),
+Plane B Opus -> Fresh Neon final_gate routing, lazy dispatch, and Neon 1-turn ideation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hackbot.core.config import HackbotConfig
+from hackbot.core.models import Observation
+from hackbot.core.store import HuntStore
+from hackbot.core.util import new_ulid, utc_now_iso
+from hackbot.surfaces.registry import driver_for
+from hackbot.surfaces.web.pipeline import (
+    build_neon_ideation_prompt,
+    candidate_priority_key,
+    dispatch_web_target,
+    parse_neon_ideation_response,
+    record_web_verdict,
+    render_settled_ledger,
+    settled_target_ledger,
+    should_spawn_chainer,
+)
+from tests.seed import seed_run, seed_web_target
+
+
+def _obs(store: HuntStore, tid: str, *, flow_id: str, host: str = "api.example.com", path: str = "/api/v1/orders", actor: str = "user_a", status: int = 200) -> str:
+    store.insert_observation(
+        Observation(
+            flow_id=flow_id,
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile=actor,
+            host=host,
+            method="GET",
+            path_shape=path,
+            status=status,
+            content_type="application/json",
+            body_hash="abc",
+            body_len=42,
+            flow_file_ref="/tmp/dummy.json.gz",
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+    return flow_id
+
+
+def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    _prog, tid = seed_web_target(store)
+    drv = driver_for("web")
+
+    prep = drv.prepare(tmp_cfg, store, tid)
+    dossier = Path(prep["dossier_path"])
+    assert dossier.is_file()
+    text = dossier.read_text(encoding="utf-8")
+    assert len(text.splitlines()) <= 250
+    assert "Explicit `unknowns[]`" in text
+    assert "api.example.com" in text
+
+    # Seed verified proof flow, negative control flow, OOB hit, and screenshot artifact
+    _obs(store, tid, flow_id="flow_proof_1", actor="user_b")
+    _obs(store, tid, flow_id="flow_ctrl_1", actor="user_a", status=403)
+    seed_run(store, run_id="run_deep", target_id=tid, role="web_deep")
+    probe_id = store.add_oob_probe(target_id=tid, run_id="run_deep", canary_host="p1.oast.fun", label="ssrf")
+    hit_id = store.add_oob_hit(probe_id=probe_id, target_id=tid, protocol="http", remote_ip="198.51.100.5", raw_request="GET / HTTP/1.1")
+    shot = tmp_path / "xss.png"
+    shot.write_bytes(b"PNG")
+
+    run_deep = store.get_run("run_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=run_deep,
+        title="Cross-tenant order read",
+        locations=["GET /api/v1/orders/{id}"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a order",
+    )
+    cand = store.get_candidate(cid)
+
+    # 1. Fabricated flow_id is strictly rejected!
+    with pytest.raises(ValueError, match="not found in gateway observations"):
+        drv.validate_proof(
+            tmp_cfg,
+            store,
+            run_deep,
+            cand,
+            {
+                "proof_flows": ["flow_fabricated_999"],
+                "control_flows": ["flow_ctrl_1"],
+                "severity": "high",
+                "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+                "cwe": "CWE-639",
+            },
+        )
+
+    # 2. Prose-only proof (no flows/OOB/artifacts) is strictly rejected!
+    with pytest.raises(ValueError, match="prose-only proofs refused"):
+        drv.validate_proof(
+            tmp_cfg,
+            store,
+            run_deep,
+            cand,
+            {"control_flows": ["flow_ctrl_1"], "severity": "high", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
+        )
+
+    # 3. Missing negative control AND no_control_reason is rejected!
+    with pytest.raises(ValueError, match="negative control"):
+        drv.validate_proof(
+            tmp_cfg,
+            store,
+            run_deep,
+            cand,
+            {"proof_flows": ["flow_proof_1"], "severity": "high", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
+        )
+
+    # 4. Valid gateway-backed proof passes and serializes proof_artifacts_json!
+    valid = drv.validate_proof(
+        tmp_cfg,
+        store,
+        run_deep,
+        cand,
+        {
+            "proof_flows": ["flow_proof_1"],
+            "control_flows": ["flow_ctrl_1"],
+            "oob_hits": [hit_id],
+            "artifacts": [str(shot)],
+            "severity": "medium",
+            "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+            "cwe": "CWE-639",
+            "origin_tag": "opus_deep",
+        },
+    )
+    pa = json.loads(valid["proof_artifacts_json"])
+    assert pa["proof_flows"] == ["flow_proof_1"] and pa["oob_hits"] == [hit_id] and pa["artifacts"] == [str(shot)]
+    assert valid["cwe"] == "CWE-639" and valid["origin_tag"] == "opus_deep"
+
+
+def test_soft_web_coverage_hook_filters_static_blocks_once_then_logs_gaps(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    pid, tid = seed_web_target(store)
+    prog = store.get_program(pid)
+    drv = driver_for("web")
+    drv.prepare(tmp_cfg, store, tid)
+
+    store.merge_twin_sidecar(str(prog["handle"]), "hosts", ["api.example.com", "admin.example.com"])
+    store.merge_twin_sidecar(
+        str(prog["handle"]),
+        "routes",
+        ["/api/v1/orders/123", "/api/v1/billing/invoices", "/static/app.css", "/assets/logo.png", "/healthz"],
+    )
+    store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={})
+    store.save_session(tid, "user_b", cookies={"sid": "b"}, headers={})
+    # Only probed user_a on /api/v1/orders; admin.example.com, /api/v1/billing, and user_b remain untouched!
+    _obs(store, tid, flow_id="flow_cov1", host="api.example.com", path="/api/v1/orders/{id}", actor="user_a")
+
+    # First stop: soft advisory blocks once, naming untouched host/route/actor (and IGNORING .css/.png/healthz!)
+    first = drv.coverage_check(tmp_cfg, store, tid)
+    assert first["block"] is True and first["advisory"] is True
+    assert "host:admin.example.com" in first["unread"]
+    assert "route:/api/v1/billing" in first["unread"]
+    assert "actor:user_b" in first["unread"]
+    assert not any(x.endswith((".css", ".png", "healthz")) for x in first["unread"])
+
+    # Second stop: allows ending and writes remaining gaps into targets.coverage_gaps_json
+    second = drv.coverage_check(tmp_cfg, store, tid)
+    assert second["block"] is False
+    gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
+    assert "host:admin.example.com" in gaps["unread"]
+
+
+def test_web_pipeline_routing_settled_ledger_filtering_lazy_dispatch_and_neon_ideation(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    _prog, tid = seed_web_target(store)
+    drv = driver_for("web")
+    drv.prepare(tmp_cfg, store, tid)
+    shared = Path(store.get_target(tid)["shared_folder"])
+
+    seed_run(store, run_id="run_broad", target_id=tid, role="web_broad")
+    seed_run(store, run_id="run_deep", target_id=tid, role="web_deep")
+    seed_run(store, run_id="run_ver", target_id=tid, role="verifier")
+
+    # 1. Plane B Opus `web_deep` proved candidate skips self-verification -> straight to `tiebreak` (Fresh Neon final_gate)!
+    c_deep = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_deep"),
+        title="BOLA on billing export",
+        locations=["POST /api/v1/billing/export"],
+        shipped_version="live",
+        attacker_story="CANARY_LEAK on user_b export",
+    )
+    _msg, route = record_web_verdict(
+        store,
+        store.get_run("run_deep"),
+        c_deep,
+        "proved",
+        "Verified cross-tenant canary read-back",
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-639",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_1"], "control_flows": ["flow_2"]}),
+        origin_tag="opus_deep",
+    )
+    assert route.status == "tiebreak"
+    assert store.get_candidate(c_deep)["status"] == "tiebreak"
+
+    # 2. Verifier drops a HALLUCINATED Flash candidate with primitive_summary=NULL -> MUST NOT enter Settled Ledger!
+    c_fp = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_broad"),
+        title="Hallucinated XSS",
+        locations=["GET /search"],
+        shipped_version="live",
+        attacker_story="Reflected input (actually escaped)",
+    )
+    store.set_current_cand("run_ver", c_fp)
+    record_web_verdict(store, store.get_run("run_ver"), c_fp, "drop", "HTML-escaped; not real", drop_rule="intended")
+
+    # 3. Verifier drops a REAL sub-bar primitive WITH primitive_summary -> MUST enter Settled Ledger!
+    c_prim = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_broad"),
+        title="Unauthenticated user UUID leak",
+        locations=["GET /api/public/profile"],
+        shipped_version="live",
+        attacker_story="Exposes internal UUIDs",
+    )
+    store.set_current_cand("run_ver", c_prim)
+    record_web_verdict(
+        store,
+        store.get_run("run_ver"),
+        c_prim,
+        "drop",
+        "Real UUID leak but below bar alone",
+        drop_rule="bar",
+        primitive_summary="GET /api/public/profile leaks internal org/user UUIDs (flow_uuid1)",
+    )
+
+    # Park a VERIFIED(flow_id) primitive + an unverified noisy line in shared/primitives.md
+    (shared / "primitives.md").write_text(
+        "- VERIFIED(flow_cors99) CORS reflects arbitrary Origin with credentials on /api/v1/me\n"
+        "- unverified guess without flow id should be ignored\n",
+        encoding="utf-8",
+    )
+
+    ledger = settled_target_ledger(store, tid)
+    ids = {e["cand_id"] for e in ledger}
+    assert c_deep in ids and c_prim in ids and c_fp not in ids
+
+    path, meta = render_settled_ledger(store, tmp_cfg, tid)
+    content = path.read_text(encoding="utf-8")
+    assert len(content.splitlines()) <= 150
+    assert "Hallucinated XSS" not in content
+    assert "GET /api/public/profile leaks internal org/user UUIDs" in content
+    assert "VERIFIED(flow_cors99)" in content
+    assert "unverified guess" not in content
+    assert should_spawn_chainer(store, tmp_cfg, tid) is True
+
+    # 4. Optional Neon 1-turn ideation prompt + JSON parser
+    prompt = build_neon_ideation_prompt(store, tmp_cfg, tid)
+    assert prompt is not None and "Do NOT run live probes" in prompt
+    parsed = parse_neon_ideation_response(
+        '```json\n[{"title": "UUID leak -> BOLA export chain", "chain_of": [1, 3], "endpoints": ["/api/public/profile", "/api/v1/billing/export"], "attack_steps": ["fetch UUID", "call export"], "expected_proof": "CANARY_LEAK"}]\n```'
+    )
+    assert len(parsed) == 1 and parsed[0]["chain_of"] == [1, 3]
+
+    # 5. Priority queue ranks OOB/CANARY_LEAK ahead of plain low leads
+    c_low = store.add_candidate(
+        target_id=tid, reporter=store.get_run("run_broad"), title="Low header", locations=["/"], shipped_version="live", attacker_story="minor info"
+    )
+    c_oob = store.add_candidate(
+        target_id=tid, reporter=store.get_run("run_broad"), title="Blind SSRF", locations=["/hook"], shipped_version="live", attacker_story="confirmed oob_hit via interactsh"
+    )
+    assert candidate_priority_key(store, store.get_candidate(c_oob)) < candidate_priority_key(store, store.get_candidate(c_low))
+
+    # 6. Lazy stage-gated dispatch spawns chainer once Stage 1 & Pass A drain
+    store.update_run_status("run_broad", "done", ended=True)
+    store.update_run_status("run_deep", "done", ended=True)
+    store.set_candidate_status(c_low, "closed", final_by="verifier")
+    store.set_candidate_status(c_oob, "closed", final_by="verifier")
+
+    class FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[tuple[str, str]] = []
+            self.outbox: list[tuple[str, str, str]] = []
+
+        def new_run(self, t_id: str, role: str) -> None:
+            self.spawned.append((t_id, role))
+            seed_run(store, run_id=f"run_auto_{role}", target_id=t_id, role=role)
+
+    orch = FakeOrch()
+    dispatch_web_target(orch, tid)
+    roles_spawned = [r for _, r in orch.spawned]
+    assert "final_gate" in roles_spawned
+    assert "chainer" in roles_spawned
+    assert store.get_target(tid)["status"] == "chaining"

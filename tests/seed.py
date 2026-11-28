@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from hackbot.models import Run
-from hackbot.store import HuntStore
-from hackbot.util import generate_cap_token, utc_now_iso
+from hackbot.core.models import Run
+from hackbot.core.store import HuntStore
+from hackbot.core.util import generate_cap_token, utc_now_iso
 from tests.conftest import make_program, make_target
 
 
@@ -64,7 +64,7 @@ def proved_through_agent_4(
 ) -> str:
     """Agents 2 and 3 prove *cand_id* (agent 3 writes the draft), agent 4 proves it and files its report; returns the
     report id. Runs `run_prover`, `run_checker` and `run_tiebreaker` must exist on the candidate's target."""
-    from hackbot.pipeline import record_verdict
+    from hackbot.runtime.pipeline import record_verdict
 
     proof = {"exploit_cmd": "cargo test exploit", "control_cmd": "cargo test control", "severity": severity, "cvss_vector": cvss, "cwe": "CWE-862"}
     store.set_candidate_status(cand_id, "proving")

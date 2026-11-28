@@ -1,0 +1,6 @@
+[Unit]
+Description=Hackbot Control-Plane Slice (Orchestrator & Capability Gateway — OOM-protected)
+
+[Slice]
+MemoryHigh=1G
+MemoryMax=2G

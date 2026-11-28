@@ -121,14 +121,33 @@ echo "[hackbot-arch] Filling the read-only tools folder ${HB_TOOLS} (ADR-0011)..
 install -d "${HB_TOOLS}/bin" "${HB_TOOLS}/rustup"
 hb_tmp="$(mktemp -d)"
 mkdir "${hb_tmp}/app"
-cp -r "${REPO_ROOT}/hackbot" "${hb_tmp}/app/hackbot"
+cp -r "${REPO_ROOT}/src/hackbot" "${hb_tmp}/app/hackbot"
 find "${hb_tmp}/app" -name __pycache__ -prune -exec rm -rf {} +
-printf 'from hackbot.hb import main\nraise SystemExit(main())\n' > "${hb_tmp}/app/__main__.py"
+printf 'from hackbot.cli import main\nraise SystemExit(main())\n' > "${hb_tmp}/app/__main__.py"
 python -m zipapp "${hb_tmp}/app" -p '/usr/bin/python3 -I' -c -o "${HB_TOOLS}/bin/hb"
 rm -rf "${hb_tmp}"
 for f in forge cast anvil chisel; do
   [ -x "$HOME/.foundry/bin/$f" ] && install -m755 "$HOME/.foundry/bin/$f" "${HB_TOOLS}/bin/$f"
 done
+# v8 Pruned Web/Decompilation Toolkit (nuclei & webcrack STAY DROPPED)
+if [ -x "$HOME/Projects/daemon/droid/src/generated/agent-browser/agent-browser" ]; then
+  install -m755 "$HOME/Projects/daemon/droid/src/generated/agent-browser/agent-browser" "${HB_TOOLS}/bin/agent-browser"
+fi
+if command -v go >/dev/null 2>&1; then
+  GOBIN="${HB_TOOLS}/bin" go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest
+  GOBIN="${HB_TOOLS}/bin" go install github.com/BishopFox/jsluice/cmd/jsluice@latest
+  GOBIN="${HB_TOOLS}/bin" go install github.com/lc/gau/v2/cmd/gau@latest
+fi
+if command -v npm >/dev/null 2>&1; then
+  install -d "${HB_TOOLS}/node"
+  npm --prefix "${HB_TOOLS}/node" install --no-audit --no-fund @wakaru/cli @ast-grep/cli
+  ln -sfn "${HB_TOOLS}/node/node_modules/.bin/wakaru" "${HB_TOOLS}/bin/wakaru"
+  if [ -x "${HB_TOOLS}/node/node_modules/@ast-grep/cli-linux-x64-gnu/ast-grep" ]; then
+    ln -sfn "${HB_TOOLS}/node/node_modules/@ast-grep/cli-linux-x64-gnu/ast-grep" "${HB_TOOLS}/bin/ast-grep"
+    ln -sfn "${HB_TOOLS}/bin/ast-grep" "${HB_TOOLS}/bin/sg"
+  fi
+fi
+"${REPO_ROOT}/.venv/bin/python" -m pip install -q pyjwt cryptography blackboxprotobuf
 # rustup is one binary that acts as cargo, rustc, ... by the name it's called with.
 install -m755 "$HOME/.cargo/bin/rustup" "${HB_TOOLS}/bin/rustup"
 for p in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver rust-gdb rust-lldb; do
@@ -157,8 +176,9 @@ HB_SOCKET=${HB_SOCKET}
 EOF
 systemctl --user import-environment DROID_EXECUTABLE HB_SOCKET || true
 
-echo "[hackbot-arch] Installing systemd --user unit & slice..."
+echo "[hackbot-arch] Installing systemd --user unit & slices..."
 install -Dm644 "${REPO_ROOT}/deploy/arch/hackbot-heavy.slice" "$HOME/.config/systemd/user/hackbot-heavy.slice"
+install -Dm644 "${REPO_ROOT}/deploy/arch/hackbot-control.slice" "$HOME/.config/systemd/user/hackbot-control.slice"
 # The unit names ~/hackbot's venv; point it at this checkout's wherever it lives.
 unit_tmp="$(mktemp)"
 sed "s#%h/hackbot/.venv#${REPO_ROOT}/.venv#g" "${REPO_ROOT}/deploy/arch/hackbot-gateway.service" > "${unit_tmp}"
@@ -174,9 +194,9 @@ systemctl --user enable --now hackbot-gateway.service || true
 
 echo "[hackbot-arch] Staging lean UI-only plugin at ${PLUGIN_DST}..."
 install -d -m 0700 "${PLUGIN_DST}"
-install -m644 "${REPO_ROOT}"/plugin/hackbot-hq/*.luau "${PLUGIN_DST}/"
+install -m644 "${REPO_ROOT}"/hq-plugin/*.luau "${PLUGIN_DST}/"
 # A signature you put there ("It's mine" in Daemon) is kept; Daemon signs the new files again itself.
-/usr/bin/python3 -I - "${REPO_ROOT}/plugin/hackbot-hq/zeron-plugin.json" "${PLUGIN_DST}/zeron-plugin.json" <<'PY'
+/usr/bin/python3 -I - "${REPO_ROOT}/hq-plugin/zeron-plugin.json" "${PLUGIN_DST}/zeron-plugin.json" <<'PY'
 import json, os, pathlib, sys
 src, dst = map(pathlib.Path, sys.argv[1:])
 new = json.loads(src.read_text(encoding="utf-8"))
@@ -195,7 +215,11 @@ echo "[hackbot-arch] First install: allow Hackbot HQ in Daemon with \"It's mine.
 
 echo "[hackbot-arch] Linking Hackbot skills into ~/.factory/skills..."
 install -d -m 0700 "$HOME/.factory/skills"
-ln -sfn "${REPO_ROOT}/skills"/bb-* "$HOME/.factory/skills/"
+for skill_dir in "${REPO_ROOT}/skills"/bb-*; do
+  [[ -d "$skill_dir" && -f "$skill_dir/SKILL.md" ]] || continue
+  ln -sfn "$skill_dir" "$HOME/.factory/skills/$(basename "$skill_dir")"
+done
+rm -f "$HOME/.factory/skills/archived" "$HOME/.factory/skills/bb-hunt-web"
 
 echo "[hackbot-arch] Host tools: $(ls "${HB_TOOLS}/bin" | tr '\n' ' ')"
 echo "[hackbot-arch] Optional: put subfinder API keys in $HOME/.config/hackbot/subfinder-provider-config.yaml (bound read-only into recon sandboxes)."

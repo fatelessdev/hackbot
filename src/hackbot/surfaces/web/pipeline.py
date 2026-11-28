@@ -1,0 +1,354 @@
+"""Web surface candidate verdict routing, Settled Target Ledger, Pass B Chainer, Neon Ideation & Template 1 dispatch."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from hackbot.core.paths import notes_path
+from hackbot.core.store import HuntStore
+from hackbot.core.util import safe_json_loads
+from hackbot.runtime import pipeline
+
+if TYPE_CHECKING:
+    from hackbot.core.config import HackbotConfig
+
+WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "jury", "chainer", "final_gate"})
+_VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
+
+
+def record_web_verdict(
+    store: HuntStore,
+    run: sqlite3.Row,
+    cand_id: int,
+    verdict: str,
+    reason: str,
+    *,
+    report: tuple[str, str] | None = None,
+    filing: tuple[str, str | None] | None = None,
+    auto_submit_minutes: int = 10,
+    **fields: object,
+) -> tuple[str, pipeline.Route]:
+    """Record a web role's verdict (Template 1 routing: Plane B `web_deep` / `chainer` skips
+    self-verification -> `tiebreak` (`final_gate`); `verifier` / `jury` proves -> `tiebreak`
+    or drops -> `closed`; `final_gate` finalizes `reported`/`unproved`/`closed`)."""
+    role = str(run["role"])
+    if role not in WEB_VERDICT_ROLES:
+        raise pipeline.VerdictRefused(f"a {role} session can't record web verdicts")
+    if verdict not in ("drop", "proved", "unproved"):
+        raise pipeline.VerdictRefused(f"unknown verdict {verdict!r}: use drop, proved or unproved")
+    if not reason.strip():
+        raise pipeline.VerdictRefused("--reason is required")
+    if verdict == "drop" and fields.get("drop_rule") not in pipeline.DROP_RULES:
+        raise pipeline.VerdictRefused(f"a drop needs --rule {'|'.join(pipeline.DROP_RULES)}")
+
+    cand = store.get_candidate(cand_id)
+    if cand is None or str(cand["target_id"]) != str(run["target_id"]):
+        raise pipeline.VerdictRefused(f"no candidate {cand_id} on this target")
+
+    if role in ("verifier", "jury", "final_gate"):
+        held = run["current_cand_id"]
+        if held is None or int(held) != int(cand_id):
+            raise pipeline.VerdictRefused(
+                f"candidate {cand_id} isn't yours now; you hold candidate {held}" if held is not None else "you hold no candidate now"
+            )
+
+    if role in ("web_deep", "chainer"):
+        if verdict == "proved":
+            route = pipeline.Route("tiebreak")  # Plane B Opus / Chainer skips self-verification -> Fresh Neon final_gate
+        elif verdict == "drop":
+            route = pipeline.Route("closed", role)
+        else:
+            route = pipeline.Route("unproved", role)
+    elif role in ("verifier", "jury"):
+        if verdict == "proved":
+            route = pipeline.Route("tiebreak")  # Fresh Neon final_gate
+        elif verdict == "drop":
+            route = pipeline.Route("closed", role)
+        else:
+            route = pipeline.Route("unproved", role)
+    else:  # final_gate
+        if verdict == "proved":
+            route = pipeline.Route("reported", "final_gate", needs_report=True)
+        elif verdict == "unproved":
+            route = pipeline.Route("unproved", "final_gate")
+        else:
+            route = pipeline.Route("closed", "final_gate")
+
+    if route.needs_report:
+        if report is None or not pipeline.report_body(report[1]):
+            raise pipeline.VerdictRefused("final_gate proved verdict requires a non-empty report (--report)")
+        if filing is None or filing[0] not in pipeline.FILING:
+            raise pipeline.VerdictRefused("final_gate proved verdict requires --file approve or --file hold")
+        if filing[0] == "hold" and not (filing[1] or "").strip():
+            raise pipeline.VerdictRefused("--file hold requires --hold-reason")
+
+    store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason.strip(), **fields)
+    store.set_candidate_status(cand_id, route.status, final_by=route.final_by)
+    if run["current_cand_id"] is not None and int(run["current_cand_id"]) == int(cand_id):
+        store.set_current_cand(str(run["run_id"]), None)
+    if route.needs_report and report is not None and filing is not None:
+        decision, hold_reason = filing
+        store.add_report(
+            cand_id=cand_id,
+            target_id=str(run["target_id"]),
+            title=report[0],
+            markdown=report[1],
+            neon_verdict="approved" if decision == "approve" else "hold",
+            hold_reason=hold_reason,
+            auto_submit_minutes=auto_submit_minutes,
+        )
+    store.append_event("verdict", {"cand_id": cand_id, "role": role, "verdict": verdict, "next": route.status})
+    return f"candidate {cand_id}: {verdict} recorded -> {route.status}", route
+
+
+def settled_target_ledger(store: HuntStore, target_id: str) -> list[dict[str, Any]]:
+    """Build structured Settled Target Ledger items for Pass B Chainer (`implementation.md §3.5`).
+    Strictly excludes any dropped/unproved candidate whose latest verdict has `primitive_summary IS NULL`
+    (so hallucinated FPs never pollute Pass B Chainer!)."""
+    ledger: list[dict[str, Any]] = []
+    for cand in store.list_candidates(target_id):
+        cid = int(cand["cand_id"])
+        verdicts = store.list_verdicts_with_models(cid)
+        if not verdicts:
+            continue
+        latest = verdicts[-1]
+        is_proved = str(latest["verdict"]) == "proved"
+        prim = str(latest["primitive_summary"] or "").strip()
+        if not is_proved and not prim:
+            continue
+        ledger.append(
+            {
+                "cand_id": cid,
+                "title": str(cand["title"]),
+                "locations": safe_json_loads(cand["locations_json"], []),
+                "status": str(cand["status"]),
+                "verdict": str(latest["verdict"]),
+                "drop_rule": latest["drop_rule"],
+                "severity": latest["severity"],
+                "primitive_summary": prim or str(cand["title"]),
+                "proof_artifacts": safe_json_loads(latest["proof_artifacts_json"], {}),
+                "origin_tag": latest["origin_tag"],
+            }
+        )
+    return ledger
+
+
+def _read_parked_primitives(shared_folder: Path) -> list[str]:
+    """Read `VERIFIED(flow_id)` parked primitive lines from `<shared>/primitives.md`."""
+    p = shared_folder / "primitives.md"
+    if not p.is_file():
+        return []
+    out: list[str] = []
+    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line and _VERIFIED_PRIM_RE.search(line):
+            out.append(line.lstrip("-* ").strip())
+    return out
+
+
+def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str) -> tuple[Path, dict[str, Any]]:
+    """Compile the `<= 150`-line Settled Target Ledger into `notes/chainer/settled-ledger.md`
+    (implementation.md §3.5: 4 sections — Proved Findings, Real Failed/Unproved Primitives,
+    Parked `VERIFIED(flow_id)` Primitives, and Twin/Actor-Object Summary)."""
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    p = store.get_program(str(t["program_id"]))
+    handle = str(p["handle"]) if p else target_id
+    shared = Path(str(t["shared_folder"]))
+
+    entries = settled_target_ledger(store, target_id)
+    proved = [e for e in entries if e["verdict"] == "proved"]
+    real_failed = [e for e in entries if e["verdict"] != "proved"]
+    parked = _read_parked_primitives(shared)
+    guard_holds = [e for e in real_failed if e.get("drop_rule") == "guard-holds"]
+
+    routes = store.read_twin_sidecar(handle, "routes")
+    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
+    sinks = store.read_twin_sidecar(handle, "sinks")
+    objs = store.list_actor_objects(target_id)
+    workflows = store.list_workflows(target_id)
+
+    obj_summary = ", ".join(f"{o['actor']}:{o['entity_type']}.{o['field_name']}={o['value']}" for o in objs[:10]) or "none"
+    wf_summary = ", ".join(f"{w['workflow_id']}({w['name']})" for w in workflows[:6]) or "none"
+
+    lines: list[str] = [
+        f"# Settled Target Ledger — {handle} (`{target_id}`)",
+        "",
+        "## 1. Proved Findings",
+        *(
+            [
+                f"- **#{e['cand_id']} [{e['severity'] or 'n/a'}]** {e['title']} "
+                f"(flows={e['proof_artifacts'].get('proof_flows', [])}, locs={e['locations'][:2]})"
+                for e in proved[:25]
+            ]
+            or ["- *(none yet)*"]
+        ),
+        "",
+        "## 2. Real Failed / Unproved Primitives (`primitive_summary IS NOT NULL`)",
+        *(
+            [
+                f"- **#{e['cand_id']} [{e['verdict']}/{e['drop_rule'] or 'unproved'}]** {e['primitive_summary']}"
+                for e in real_failed[:35]
+            ]
+            or ["- *(none)*"]
+        ),
+        "",
+        "## 3. Parked `VERIFIED(flow_id)` Primitives (`shared/primitives.md`)",
+        *([f"- {line}" for line in parked[:30]] or ["- *(none)*"]),
+        "",
+        "## 4. Twin & Seeded-Object Summary",
+        f"- **Routes ({len(routes)}):** {', '.join(routes[:15]) or 'none'}",
+        f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(gql_ops[:12]) or 'none'}",
+        f"- **Sinks ({len(sinks)}):** {', '.join(sinks[:10]) or 'none'}",
+        f"- **Actor Objects ({len(objs)}):** {obj_summary}",
+        f"- **Workflows ({len(workflows)}):** {wf_summary}",
+    ]
+
+    dest = notes_path(cfg, target_id, "chainer") / "settled-ledger.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("\n".join(lines[:150]) + "\n", encoding="utf-8")
+    meta = {
+        "proved_count": len(proved),
+        "real_primitive_count": len(real_failed) + len(parked),
+        "guard_holds_count": len(guard_holds),
+        "total_primitives": len(proved) + len(real_failed) + len(parked),
+        "ledger_path": str(dest),
+    }
+    return dest, meta
+
+
+def should_spawn_chainer(store: HuntStore, cfg: "HackbotConfig", target_id: str) -> bool:
+    """Spawn Pass B Chainer only when >= 2 settled primitives exist OR >= 1 `guard-holds` / proved sibling pattern."""
+    _path, meta = render_settled_ledger(store, cfg, target_id)
+    return meta["total_primitives"] >= 2 or meta["guard_holds_count"] >= 1
+
+
+def build_neon_ideation_prompt(store: HuntStore, cfg: "HackbotConfig", target_id: str) -> str | None:
+    """Optional Neon 1-turn read-only chain ideation prompt when Pass B finds 0 chains on >= 3 real primitives."""
+    path, meta = render_settled_ledger(store, cfg, target_id)
+    if meta["total_primitives"] < 3:
+        return None
+    ledger_text = path.read_text(encoding="utf-8", errors="replace")
+    return (
+        f"Review the Settled Target Ledger for `{target_id}` after Pass B found 0 chains on "
+        f"{meta['total_primitives']} real primitives. Do NOT run live probes. "
+        'Return JSON listing 0-3 concrete, testable chains: '
+        '`[{"title": "...", "chain_of": [1, 2], "endpoints": ["..."], "attack_steps": ["..."], "expected_proof": "..."}]`, '
+        "or `[]` if none exist.\n\n"
+        + ledger_text
+    )
+
+
+def parse_neon_ideation_response(raw_text: str) -> list[dict[str, Any]]:
+    """Extract 0-3 validated chain hypotheses from Neon's 1-turn JSON reply."""
+    text = (raw_text or "").strip()
+    m = re.search(r"\[.*\]", text, re.S)
+    if not m:
+        return []
+    try:
+        parsed = json.loads(m.group(0))
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in parsed[:3]:
+        if isinstance(item, dict) and item.get("title") and item.get("attack_steps"):
+            out.append(
+                {
+                    "title": str(item["title"]).strip(),
+                    "chain_of": [int(x) for x in (item.get("chain_of") or []) if str(x).isdigit()],
+                    "endpoints": [str(x) for x in (item.get("endpoints") or [])],
+                    "attack_steps": [str(x) for x in (item.get("attack_steps") or [])],
+                    "expected_proof": str(item.get("expected_proof") or "").strip(),
+                }
+            )
+    return out
+
+
+def candidate_priority_key(store: HuntStore, cand: sqlite3.Row) -> tuple[int, int]:
+    """Priority verification queue (§3.7 #7): OOB / CANARY_LEAK / chain_of / High|Critical first."""
+    story = str(cand["attacker_story"] or "").lower()
+    chain_of = safe_json_loads(cand["chain_of_json"], [])
+    score = 50
+    if "oob_hit" in story or "interactsh" in story:
+        score -= 30
+    if "canary_leak" in story or "workflow_broken" in story:
+        score -= 25
+    if chain_of:
+        score -= 20
+    if any(w in story for w in ("critical", "high", "account takeover", "rce", "ssrf", "cross-tenant")):
+        score -= 10
+    return (score, int(cand["cand_id"]))
+
+
+def dispatch_web_target(orch: Any, target_id: str) -> None:
+    """Template 1 lazy stage-gated dispatch for web targets (implementation.md §3.5, §3.7 #6-#7)."""
+    store: HuntStore = orch.store
+    cfg = orch.cfg
+    t = store.get_target(target_id)
+    if t is None:
+        return
+    shared = Path(str(t["shared_folder"]))
+    dossier_ready = (shared / "surface-dossier.md").is_file()
+
+    # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready)
+    carto_live = store.live_run(target_id, "cartographer")
+    has_broad = any(r["role"] == "web_broad" for r in store.list_runs(target_id=target_id))
+    has_deep = any(r["role"] == "web_deep" for r in store.list_runs(target_id=target_id))
+    if dossier_ready and carto_live is None and not has_broad and not has_deep:
+        orch.new_run(target_id, "web_broad")
+        orch.new_run(target_id, "web_deep")
+
+    cands = store.list_candidates(target_id)
+    queued = sorted([c for c in cands if str(c["status"]) == "queued"], key=lambda c: candidate_priority_key(store, c))
+    tiebreaks = sorted([c for c in cands if str(c["status"]) == "tiebreak"], key=lambda c: candidate_priority_key(store, c))
+
+    # 2. Lazily spawn verifier ONLY when queued candidates exist (and enforce priority order)
+    if queued:
+        ver_live = store.live_run(target_id, "verifier")
+        if ver_live is None:
+            orch.new_run(target_id, "verifier")
+        elif ver_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(ver_live):
+            top = queued[0]
+            cid = int(top["cand_id"])
+            store.set_candidate_status(cid, "checking")
+            store.set_current_cand(str(ver_live["run_id"]), cid)
+            orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
+
+    # 3. Lazily spawn Fresh Neon final_gate when tiebreak candidates exist
+    if tiebreaks:
+        fg_live = store.live_run(target_id, "final_gate")
+        if fg_live is None:
+            orch.new_run(target_id, "final_gate")
+        elif fg_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(fg_live):
+            top = tiebreaks[0]
+            cid = int(top["cand_id"])
+            store.set_current_cand(str(fg_live["run_id"]), cid)
+            orch.post(fg_live, f"Final gate review for proved candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw proof, then submit `hb verdict {cid} ...`.")
+
+    # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
+    stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
+    pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
+    has_chainer = any(r["role"] == "chainer" for r in store.list_runs(target_id=target_id))
+    if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
+        ver_live = store.live_run(target_id, "verifier")
+        if ver_live is not None:
+            store.update_run_status(str(ver_live["run_id"]), "done", ended=True)
+            orch.outbox.append(("end", str(ver_live["run_id"]), ""))
+        if should_spawn_chainer(store, cfg, target_id):
+            store.set_target_status(target_id, "chaining")
+            orch.new_run(target_id, "chainer")
+        elif not tiebreaks and store.live_run(target_id, "final_gate") is None:
+            store.set_target_status(target_id, "done")
+            store.append_event("target_done", {"target_id": target_id})
+    elif not stage1_live and not pass_a_pending and has_chainer:
+        if store.live_run(target_id, "chainer") is None and not tiebreaks and store.live_run(target_id, "final_gate") is None:
+            if str(t["status"]) != "done":
+                store.set_target_status(target_id, "done")
+                store.append_event("target_done", {"target_id": target_id})

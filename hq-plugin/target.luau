@@ -1,0 +1,452 @@
+--!strict
+-- A target: its queue strip, whose legend filters its candidates; the
+-- scout's reading; each candidate with its verdicts; its agents; and what
+-- agents learned, with your notes.
+
+local Text = require("@ds/text")
+local Badge = require("@ds/badge").Badge
+local Button = require("@ds/button")
+local IconButton = require("@ds/icon_button").IconButton
+local Breadcrumbs = require("@ds/layout").Breadcrumbs
+local EmptyState = require("@ds/empty_state")
+local Settings = require("@ds/settings")
+local Tabs = require("@ds/tabs")
+local TextField = require("@ds/text_field")
+local Tile = require("@ds/tile")
+local status = require("@ds/status")
+
+-- An agent this quiet is worth a look (Hackbot nudges, then replaces it, on its own).
+local QUIET = 600
+local WORKING = { proving = true, checking = true, tiebreak = true } :: { [string]: boolean }
+
+return function(zeron: any, hb: any, P: any): any
+	-- A verdict as a chip: "Agent 2: proved", coloured only when it proved.
+	local function chip(v: any): Node
+		local said = if v.verdict == "proved" then "proved" elseif v.verdict == "drop" then (if v.why ~= "" then v.why else "dropped") else "couldn't prove it"
+		return ui.row {
+			h = 24,
+			px = "$space.2",
+			gap = "$zeron.space.tight",
+			items = "center",
+			shrink = 0,
+			rounded = "$radius.md",
+			bg = "$zeron.secondary.bg",
+			Text { v.who, style = "caption", tone = "tertiary" },
+			ui.text { said, text_size = "$font.size.sm", line_height = "$font.line.sm", color = if v.verdict == "proved" then P.YOU else "$text.secondary" },
+		}
+	end
+
+	return ui.component(function(props: { id: string, row: () -> any, width: State<number>, back: () -> (), finding: (candidate: any) -> (), changed: () -> () }): Node
+		local d = ui.use_state(nil :: any)
+		local err = ui.use_state(nil :: string?)
+		local tab = ui.use_state("candidates")
+		local only = ui.use_state(nil :: string?)
+		local note = ui.use_state("")
+		local busy = ui.use_state(false)
+		local over = ui.use_state(nil :: any)
+		local function load()
+			hb({ "hq", "target", props.id }, function(data: any, why: string?)
+				if data then
+					d:set(data)
+				end
+				err:set(why)
+			end)
+		end
+		ui.effect(function()
+			ui.after(0, load)
+			zeron.every(10, load)
+		end)
+		local function act(args: { string }, said: string?)
+			if busy:peek() then
+				return
+			end
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					if said then
+						zeron.toast(said)
+					end
+					load()
+					props.changed()
+				else
+					zeron.toast(why or "That didn't work")
+				end
+			end)
+		end
+		local function is_busy(): boolean
+			return busy:get()
+		end
+		local function row(): any
+			return props.row() or {}
+		end
+
+		local function candidate(c0: any, _i: number, now: any): Node
+			return ui.column {
+				w_full = true,
+				gap = "$space.2",
+				px = "$space.4",
+				py = "$space.3",
+				cursor = "pointer",
+				hover = { bg = "$hover" },
+				on_click = function()
+					props.finding(c0.id)
+				end,
+				ui.row {
+					w_full = true,
+					gap = "$space.3",
+					items = "start",
+					ui.column {
+						grow = 1,
+						basis = 0,
+						min_w = 0,
+						gap = "$zeron.space.hair",
+						P.name_text(c0.title),
+						Text { P.join { table.concat(c0.where, ", "), `by {c0.by}` }, literal = true, style = "caption", tone = "tertiary", wrap = true },
+					},
+					ui.row {
+						shrink = 0,
+						gap = "$zeron.space.tight",
+						items = "center",
+						ui.show(function(): boolean
+							return WORKING[now:get().status] == true
+						end, P.ring(12)),
+						ui.text {
+							function(): string
+								return now:get().stage
+							end,
+							text_size = "$font.size.sm",
+							line_height = "$font.line.md",
+							color = function(): string
+								local st = now:get().status
+								return if st == "reported" then P.YOU elseif st == "unproved" then P.STUCK else "$text.tertiary"
+							end,
+						},
+					},
+				},
+				ui.presence(function(): string
+					local key: { string } = {}
+					for _, v in now:get().verdicts do
+						table.insert(key, `{v.who}:{v.verdict}:{v.rule}`)
+					end
+					return table.concat(key, "|")
+				end, function(key: string): Node
+					if key == "" then
+						return ui.div {}
+					end
+					local out: { Node } = {}
+					for _, v in now:peek().verdicts do
+						table.insert(out, chip(v))
+					end
+					return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
+				end, { w_full = true }),
+			}
+		end
+
+		local candidates = ui.computed(function(): { any }
+			local out: { any } = {}
+			for _, c in (d:get() or { candidates = {} }).candidates do
+				if only:get() == nil or c.status == only:get() then
+					table.insert(out, c)
+				end
+			end
+			return out
+		end)
+
+		-- The legend, which is the filter: every status there is any of.
+		local function legend(): Node
+			return ui.presence(function(): string
+				local q = row().queue or {}
+				local total, out = 0, {} :: { string }
+				for _, s in P.STATES do
+					local n = q[s.key] or 0
+					total += n
+					if n > 0 then
+						table.insert(out, `{s.key}={n}`)
+					end
+				end
+				table.insert(out, 1, `all={total}`)
+				return table.concat(out, ",")
+			end, function(key: string): Node
+				local out: { Node } = {}
+				for k, n in string.gmatch(key, "(%w+)=(%d+)") do
+					local me: string? = if k == "all" then nil else k
+					table.insert(out, P.link {
+						label = k,
+						on_click = function()
+							only:set(if only:peek() == me then nil else me)
+						end,
+						ui.text {
+							if k == "all" then `All {n}` else `{n} {P.state_words(k)}`,
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = function(): string
+								return if only:get() == me then "$text.primary" else "$text.tertiary"
+							end,
+						},
+					})
+				end
+				return ui.row { w_full = true, gap = "$space.3", flex_wrap = true, table.unpack(out) }
+			end, { w_full = true })
+		end
+
+		-- The scout: reading, or done with what it left unread and why.
+		local function scout(): Node
+			return ui.presence(function(): string
+				local x = d:get()
+				if not x then
+					return ""
+				end
+				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}`
+			end, function(key: string): Node
+				local x = d:peek()
+				if not x then
+					return ui.div {}
+				end
+				local s = x.scout
+				local is_web = x.surface == "web" or x.surface == "mobile"
+				local rows: { Node } = {}
+				if s.ended == nil then
+					table.insert(rows, Settings.Row {
+						label = if x.status == "scouting" or x.status == "chaining"
+							then (if is_web then "Web hunters are mapping the target" else "The scout is reading")
+							else (if is_web then "Web hunt hasn't started" else "The scout hasn't run"),
+						description = if x.status == "scouting" or x.status == "chaining"
+							then (if is_web then "Maps hosts, API routes, JS bundles, and roles before verifying and chaining" else "It ends when it has read every file it should, or says why it can't")
+							else "It starts when you press Start",
+						control = if x.status == "scouting" or x.status == "chaining" then P.ring(14) else nil,
+					})
+				else
+					table.insert(rows, Settings.Row {
+						label = if is_web then "Web surface coverage logged" else "The scout finished",
+						description = if #s.unread == 0
+							then (if is_web then `Covered all discovered areas, {P.ago(s.ended)} ago` else `Read everything, {P.ago(s.ended)} ago`)
+							else (if is_web then `{P.count(#s.unread, "area")} left untested` else `{P.count(#s.unread, "file")} left unread`),
+					})
+					if #s.unread > 0 then
+						table.insert(rows, Settings.Row { label = if is_web then "Untested" else "Unread", stacked = true, control = Text { table.concat(s.unread, "\n"), literal = true, style = "mono", tone = "secondary", wrap = true } })
+						if s.reasons ~= "" then
+							table.insert(rows, Settings.Row { label = "Why", stacked = true, control = Text { s.reasons, style = "caption", tone = "secondary", wrap = true } })
+						end
+					end
+				end
+				return Settings.Group(rows)
+			end, { w_full = true })
+		end
+
+		local agents = ui.computed(function(): { any }
+			return (d:get() or { agents = {} }).agents
+		end)
+		local function agent(a0: any, _i: number, now: any): Node
+			return Settings.Row {
+				label = function(): string
+					local a = now:get()
+					return P.join { a.role, if a.candidate then `candidate {a.candidate}` else a.doing }
+				end,
+				description = function(): string
+					local a = now:get()
+					if a.status ~= "running" then
+						return P.join { a.model, a.status }
+					end
+					return P.join { a.model, if (a.quiet or 0) >= QUIET then `quiet for {P.ago(a.quiet)}` else `for {P.ago(a["for"])}` }
+				end,
+				badge = ui.show(function(): boolean
+					local a = now:get()
+					return a.status == "running" and (a.quiet or 0) >= QUIET
+				end, Badge { "Quiet", tone = "warning" }),
+				control = if type(a0.chat) == "string"
+					then Button {
+						"Open chat",
+						tone = "secondary",
+						size = "sm",
+						on_click = function()
+							zeron.open { session = a0.chat }
+						end,
+					}
+					else nil,
+			}
+		end
+
+		local function fact(f: any): Node
+			return Settings.Row {
+				label = f.text,
+				description = P.ago(f.age),
+				control = IconButton {
+					icon = "close",
+					label = "Forget this",
+					size = "sm",
+					on_click = function()
+						act({ "hq", "forget", f.id }, "Forgotten")
+					end,
+				},
+			}
+		end
+		local function listed(field: string): any
+			return ui.computed(function(): { any }
+				return (d:get() or {})[field] or {}
+			end)
+		end
+		local notes, learned = listed("notes"), listed("learned")
+		local function learned_tab(): Node
+			local by = { key = function(f: any): any
+				return f.id
+			end }
+			return ui.column {
+				w_full = true,
+				gap = "$space.6",
+				Settings.Section {
+					title = "Your notes",
+					description = "Every agent on this target reads these first.",
+					ui.show(function(): boolean
+						return #notes:get() > 0
+					end, Settings.Each(notes, fact, by)),
+					ui.row {
+						w_full = true,
+						gap = "$space.2",
+						TextField { value = note, placeholder = "Add a note for the agents", grow = 1, w_full = true },
+						Button {
+							"Add",
+							tone = "secondary",
+							busy = is_busy,
+							on_click = function()
+								if string.match(note:peek(), "%S") then
+									act({ "hq", "note", props.id, note:peek() }, "Agents will read it")
+									note:set("")
+								end
+							end,
+						},
+					},
+				},
+				Settings.Section {
+					title = "What agents learned",
+					ui.show(function(): boolean
+						return #learned:get() > 0
+					end, Settings.Each(learned, fact, by)),
+					ui.show(function(): boolean
+						return #learned:get() == 0
+					end, Settings.Group { Settings.Row { label = "Nothing yet", description = "What agents find out, and why you dismissed reports, shows here." } }),
+				},
+			}
+		end
+
+		return P.page(
+			props.width,
+			ui.column {
+				w_full = true,
+				gap = "$space.4",
+				Breadcrumbs { size = "sm", items = { { label = "Hackbot HQ", on_click = props.back }, { label = row().name or props.id } } },
+				ui.row {
+					w_full = true,
+					items = "center",
+					gap = "$space.3",
+					Tile { label = row().name or props.id, hue = row().hue, size = 32 },
+					ui.column {
+						grow = 1,
+						min_w = 0,
+						gap = "$zeron.space.hair",
+						Text { row().name or props.id, style = "title", heading = 1, truncate = true, min_w = 0 },
+						P.caption(function(): string
+							local r = row()
+							return P.join { r.about or "", if r.paused and r.paused ~= "" then r.paused elseif r.status == "done" then "finished" else r.status or "" }
+						end),
+					},
+					ui.switch(function(): string
+						return if row().hunting then "on" else "off"
+					end, {
+						on = Button {
+							"Pause",
+							id = "hackbot-hq-target-pause",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "rest", props.id }, "Nothing new starts here")
+							end,
+						},
+						off = Button {
+							id = "hackbot-hq-target-start",
+							if row().status == "done" then "Run again" else "Start",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "hunt", props.id }, nil)
+							end,
+						},
+					}),
+				},
+				ui.column {
+					w_full = true,
+					gap = "$space.2",
+					P.Strip {
+						items = function(): { any }
+							return P.queue_items(row().queue)
+						end,
+						over = over,
+						h = 10,
+						only = function(): string?
+							return only:get()
+						end,
+						on_pick = function()
+							tab:set("candidates")
+						end,
+						quiet = true,
+					},
+					ui.column { w_full = true, min_h = "$font.line.sm", legend() },
+				},
+			},
+			Settings.Section { title = "Scout", scout() },
+			ui.column {
+				w_full = true,
+				gap = "$space.4",
+				Tabs {
+					value = tab,
+					options = {
+						{ value = "candidates", label = "Candidates", count = function(): number
+							return #(d:get() or { candidates = {} }).candidates
+						end },
+						{ value = "agents", label = "Agents", count = function(): number
+							return #agents:get()
+						end },
+						{ value = "learned", label = "Learned", count = function(): number
+							return #notes:get() + #learned:get()
+						end },
+					},
+					rule = true,
+				},
+				ui.presence(function(): string
+					return if d:get() == nil then (if err:get() then "failed" else "loading") else tab:get()
+				end, function(kind: string): Node
+					if kind == "loading" then
+						return ui.column { w_full = true, py = "$space.7", items = "center", label = "Candidates", status.Spinner { size = 16 } }
+					elseif kind == "failed" then
+						return EmptyState { icon = "danger-triangle", title = "Can't read this target", body = err:peek() or "", size = "sm", action = { label = "Try again", on_click = load } }
+					elseif kind == "learned" then
+						return learned_tab()
+					elseif kind == "agents" then
+						return ui.column {
+							w_full = true,
+							Settings.Each(agents, agent, { key = function(a: any): any
+								return a.run_id
+							end }),
+							ui.show(function(): boolean
+								return #agents:get() == 0
+							end, Settings.Group { Settings.Row { label = "No agents yet", description = "The scout starts when you press Start." } }),
+						}
+					end
+					return ui.column {
+						w_full = true,
+						Settings.Each(candidates, candidate, { key = function(c: any): any
+							return c.id
+						end }),
+						ui.show(function(): boolean
+							return #candidates:get() == 0
+						end, Settings.Group { Settings.Row { label = function(): string
+							return if only:get() then "None like that" else "No candidates yet"
+						end, description = "The scout lists what looks wrong as it reads." } }),
+					}
+				end, { w_full = true }),
+			}
+		)
+	end)
+end

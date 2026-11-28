@@ -1,0 +1,257 @@
+"""Starts a v7 target's sessions (spec §1 `runner.py`, §2.1 point 1, §4): the scout lead as a Missions 2.0 lead with
+its coverage stop hook and its subagents' model, a Droid agent as an airgapped Droid chat (agents 2 and 3 by
+default), an Antigravity agent as a plain chat on the host whose `hb` finds its token in `.hb-token` (agent 4 by
+default)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shlex
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from hackbot.core.paths import notes_path, program_of, run_token_file, work_path
+from hackbot.runtime import prompts
+from hackbot.surfaces.registry import driver_for, load_surface_module
+from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
+from hackbot.runtime.ipc import (
+    DEFAULT_SANDBOX_LEVEL,
+    assign_session_to_hackbot_hq,
+    build_airgap_droid_session,
+    build_workstream_launch_options,
+    ensure_hackbot_hq_section,
+)
+from hackbot.core.models import Run
+from hackbot.core.store import HuntStore
+from hackbot.core.util import generate_cap_token, new_ulid, safe_json_loads, utc_now_iso
+
+TITLES = {
+    "scout_lead": "Scout",
+    "prover": "Agent 2 (prover)",
+    "checker": "Agent 3 (checker)",
+    "tiebreaker": "Agent 4 (final check)",
+    "cartographer": "Stage 0 (cartographer)",
+    "web_broad": "Plane A (web_broad)",
+    "web_deep": "Plane B (web_deep)",
+    "verifier": "Pass A (verifier)",
+    "jury": "Tier-1 Jury",
+    "chainer": "Pass B (chainer)",
+    "final_gate": "Stage 3 (final_gate)",
+}
+STOP_HOOK_TIMEOUT_S = 600  # the coverage check lists and reads every file of a big target
+PRECOMPACT_HOOK_TIMEOUT_S = 15
+
+
+def precompact_hook_command(cfg: HackbotConfig, target_id: str) -> str:
+    dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
+    return shlex.join(["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id])
+
+
+def infer_model_family(model_id: str) -> str:
+    """Recorded on the run for the eval (`runs.model_family`); no rule depends on it."""
+    low = model_id.strip().lower()
+    for needle, family in (
+        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"),
+        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
+        ("muse", "muse"), ("mimo", "xiaomi"),
+    ):
+        if needle in low:
+            return family
+    return "unknown"
+
+
+def on_host(harness: str) -> bool:
+    """Antigravity runs its own tools on the host, outside Daemon's sandbox (spec §4.7)."""
+    return harness in DAEMON_HARNESS or harness in DAEMON_HARNESS.values()
+
+
+def hb_command() -> str:
+    """The host's `hb`, beside the Python running Hackbot (its venv), else on PATH."""
+    beside = Path(sys.executable).with_name("hb")
+    return str(beside) if beside.is_file() else shutil.which("hb") or "hb"
+
+
+def coverage_hook_command(cfg: HackbotConfig, target_id: str) -> str:
+    """Daemon runs the hook in its own environment, which has none of Hackbot's settings: name the store and folders
+    this orchestrator uses, or the hook would open the default store and never find the target."""
+    dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
+    return shlex.join(["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id])
+
+
+def token_file(cfg: HackbotConfig, target_id: str, role: str, run_id: str | None = None) -> Path:
+    """Beside the role's work folder, or per-`run_id` for `final_gate` (§3.7 #4)."""
+    return run_token_file(cfg, target_id, role, run_id)
+
+
+def write_token_file(path: Path, token: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token + "\n")
+    os.chmod(path, 0o600)
+
+
+def earlier_run(store: HuntStore, target_id: str, shared: Path) -> dict[str, Any] | None:
+    """On a rerun (spec §2.1 point 9): the earlier candidates with their verdicts and per-repository commits, written
+    to the shared folder for the scout."""
+    rows = store.list_candidates(target_id)
+    if not rows:
+        return None
+    out = []
+    for c in rows:
+        out.append(
+            {
+                "cand_id": int(c["cand_id"]),
+                "title": c["title"],
+                "locations": safe_json_loads(c["locations_json"], []),
+                "status": c["status"],
+                "repo_commits": safe_json_loads(c["repo_commits_json"], {}),
+                "verdicts": [
+                    {"role": v["role"], "verdict": v["verdict"], "rule": v["drop_rule"], "reason": v["reason"]}
+                    for v in store.list_verdicts(int(c["cand_id"]))
+                ],
+            }
+        )
+    path = shared / "earlier-run.json"
+    path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    return {"commit_shas": store.commit_shas(target_id), "candidates_path": str(path)}
+
+
+class Launcher:
+    def __init__(self, store: HuntStore, ipc: Any, cfg: HackbotConfig) -> None:
+        self.store = store
+        self.ipc = ipc
+        self.cfg = cfg
+
+    def prepare(self, target_id: str) -> None:
+        """Prepare target folders via the target's registered SurfaceDriver."""
+        t = self.store.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
+
+    def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
+        token, token_hash = generate_cap_token()
+        now = utc_now_iso()
+        run = Run(
+            run_id=new_ulid("run_"),
+            target_id=target_id,
+            role=role,
+            harness=harness,
+            model_id=model,
+            model_family=infer_model_family(model),
+            script_mode=self.cfg.script_mode_for(role),
+            last_progress_at=now,
+            started_at=now,
+            cap_token_hash=token_hash,
+        )
+        self.store.insert_run(run)
+        return self.store.get_run(run.run_id), token
+
+    async def launch(self, run: Any, token: str) -> str:
+        """Starts the run's session with its first message; returns the chat id."""
+        t = self.store.get_target(str(run["target_id"]))
+        role, tid = str(run["role"]), str(run["target_id"])
+        brief = self.store.compile_target_brief(tid)
+        shared = Path(str(t["shared_folder"]))
+        title = f"[Hackbot] {TITLES[role]} {tid}"
+        reasoning = self.cfg.role_reasoning
+        if role == "scout_lead":
+            text = prompts.first_message(
+                self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief,
+                script_mode=str(run["script_mode"]), earlier_run=earlier_run(self.store, tid, shared),
+            )
+            opts = build_workstream_launch_options(
+                role="workstream_lead",
+                model_id=str(run["model_id"]),
+                reasoning_effort=reasoning,
+                script_mode=str(run["script_mode"]),
+                allow_subagents=False,  # its subagents are workstream agents (spawn-agent), not Task
+                allowed_skills=prompts.skills_for(role),
+                hb_cap_token=token,
+                hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
+            )
+            opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
+            res = await self.ipc.launch_workstream(
+                project_id=None,
+                cwd=str(t["source_path"]),
+                title=title,
+                harness=str(run["harness"]),
+                model=str(run["model_id"]),
+                reasoning=reasoning,
+                prompt=text,
+                launch_options=opts,
+                sandbox=DEFAULT_SANDBOX_LEVEL,
+                extra_model_options={
+                    "workstreamAgentModel": self.cfg.scout_sub[1],
+                    "workstreamAgentReasoning": reasoning,
+                },
+            )
+            chat_id = str(res.get("chatId") or "")
+            # The gateway tells the lead from its subagents by this id, so it must be known before the lead's first call.
+            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=str(res.get("sessionId") or "") or None, session_title=title)
+        elif on_host(str(run["harness"])):
+            work = work_path(self.cfg, tid, role)
+            notes = notes_path(self.cfg, tid, role)
+            (notes / "scratch").mkdir(parents=True, exist_ok=True)
+            write_token_file(token_file(self.cfg, tid, role, str(run["run_id"])), token)
+            text = prompts.first_message(
+                self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
+                inline_skills=True,
+            )
+            host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
+            res = await self.ipc.create_chat(
+                None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,
+                kind="detached", title=title, access="full-access",
+            )
+            chat_id = str(res.get("chatId") or "")
+            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_title=title)
+        else:
+            work = work_path(self.cfg, tid, role)
+            notes = notes_path(self.cfg, tid, role)
+            work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
+            (notes / "scratch").mkdir(parents=True, exist_ok=True)
+            text = prompts.first_message(
+                self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
+                script_mode=str(run["script_mode"]),
+            )
+            drv = driver_for(str(t["surface_type"]))
+            sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
+            if str(t["surface_type"]) in ("code", "web3"):
+                seeds = load_surface_module("code", "seeds")
+                err = await asyncio.to_thread(seeds.sync_role_cache, self.cfg.var_dir, program_of(self.store, tid), Path(str(sandbox["cacheDir"])))
+                if err:
+                    self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
+            ds = build_airgap_droid_session(
+                role=role,
+                allowed_skills=prompts.skills_for(role),
+                script_mode=str(run["script_mode"]),
+                hb_cap_token=token,
+                hb_sandbox=sandbox,
+                hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
+                enable_native_web_tools=str(t["surface_type"]) in ("web", "mobile"),
+            )
+            # The notes folder always exists and is writable; the work folder is replaced before each candidate.
+            res = await self.ipc.create_chat(
+                None, str(notes), str(run["harness"]), str(run["model_id"]), reasoning, text,
+                droid_session=ds, kind="detached", title=title, script_mode=str(run["script_mode"]),
+                sandbox=DEFAULT_SANDBOX_LEVEL,
+            )
+            chat_id = str(res.get("chatId") or "")
+            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_title=title)
+        if not chat_id:
+            raise RuntimeError(f"Daemon started no chat for {role}")
+        try:  # only where it sits in the sidebar
+            await ensure_hackbot_hq_section(self.ipc)
+            await assign_session_to_hackbot_hq(self.ipc, chat_id)
+        except Exception as exc:
+            self.store.append_event("sidebar_error", {"chat_id": chat_id, "error": str(exc)})
+        return chat_id
+
+    def forget_token(self, run: Any) -> None:
+        if on_host(str(run["harness"])):
+            token_file(self.cfg, str(run["target_id"]), str(run["role"]), str(run["run_id"])).unlink(missing_ok=True)

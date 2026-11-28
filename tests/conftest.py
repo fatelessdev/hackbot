@@ -5,10 +5,10 @@ from typing import Iterator
 
 import pytest
 
-from hackbot.config import HackbotConfig, set_config
-from hackbot.models import Program, Target
-from hackbot.store import HuntStore
-from hackbot.util import compute_scope_hash, utc_now_iso
+from hackbot.core.config import HackbotConfig, set_config
+from hackbot.core.models import Program, Target
+from hackbot.core.store import HuntStore
+from hackbot.core.util import compute_scope_hash, utc_now_iso
 
 
 @pytest.fixture()

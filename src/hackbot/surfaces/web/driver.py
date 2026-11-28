@@ -1,0 +1,262 @@
+"""Live Web / SPA / API SurfaceDriver (`surfaces/web/driver.py`, Hackbot v8)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+from hackbot.core import cvss
+from hackbot.core.paths import notes_path, run_sandbox
+from hackbot.core.util import safe_json_loads, utc_now_iso
+
+if TYPE_CHECKING:
+    from hackbot.core.config import HackbotConfig
+    from hackbot.core.store import HuntStore
+
+WEB_ROLES = ("cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate")
+
+
+def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) -> Path:
+    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 250 lines) from SQLite scope, sessions,
+    actor_objects, twin sidecars, workflows, and `evidence-index.json` (with explicit `unknowns[]`)."""
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    p = store.get_program(str(t["program_id"]))
+    handle = str(p["handle"]) if p else target_id
+    platform = str(p["platform"]) if p else "unknown"
+    anti_ai = str(p["anti_ai_status"]) if (p and "anti_ai_status" in p.keys()) else "unknown"
+    scope = safe_json_loads(p["scope_json"], {}) if p else {}
+    req_headers = safe_json_loads(p["required_headers_json"], {}) if p else {}
+
+    in_scope = [str(x) for x in (scope.get("include") or [])]
+    out_scope = [str(x) for x in (scope.get("exclude") or [])]
+    hosts = store.read_twin_sidecar(handle, "hosts")
+    routes = store.read_twin_sidecar(handle, "routes")
+    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
+    sinks = store.read_twin_sidecar(handle, "sinks")
+    sessions = store.conn.execute(
+        "SELECT actor_profile, status, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
+        (target_id,),
+    ).fetchall()
+    objs = store.list_actor_objects(target_id)
+    workflows = store.list_workflows(target_id)
+
+    unknowns: list[str] = []
+    idx_path = shared / "evidence-index.json"
+    if idx_path.is_file():
+        idx = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+        if isinstance(idx, dict):
+            for u in idx.get("unknowns") or []:
+                s = str(u).strip()
+                if s and s not in unknowns:
+                    unknowns.append(s)
+    if not sessions:
+        unknowns.append("No authenticated actor sessions stored yet (user_a/user_b) — use Browser A login/handoff before authz tests.")
+    if not routes and not gql_ops:
+        unknowns.append("No API routes or GraphQL operations extracted yet — run Stage 0 recon/Browser A/JS decompile.")
+
+    # Include any target-level `unknown` facts
+    for row in store.conn.execute(
+        "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 15",
+        (t["program_id"], target_id),
+    ).fetchall():
+        s = str(row["summary"]).strip()
+        if s and s not in unknowns:
+            unknowns.append(s)
+
+    wf_line = ", ".join(f"`{w['workflow_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
+    lines: list[str] = [
+        f"# Surface Dossier — {handle} (`{target_id}`)",
+        "",
+        f"- **Generated:** {utc_now_iso()}",
+        f"- **Platform:** `{platform}` | **Anti-AI Status:** `{anti_ai}` | **Max RPS/host:** `{p['max_rps'] if p else 0.8}`",
+        f"- **Required Safe-Harbor Headers:** `{json.dumps(req_headers, sort_keys=True)}`",
+        "",
+        "## 1. Authorized Scope",
+        "### In-Scope Assets",
+        *([f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]),
+        "### Out-of-Scope Exclusions",
+        *([f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]),
+        "",
+        "## 2. Auth Sessions & Seeded Actor Objects",
+        *(
+            [f"- Session `{s['actor_profile']}`: status=`{s['status'] if 'status' in s.keys() else 'valid'}`" for s in sessions]
+            or ["- *(no sessions stored — unauthenticated only until `hb session set` or Browser A `handoff`)*"]
+        ),
+        *(
+            [
+                f"- Object `{o['actor']}`: `{o['entity_type']}.{o['field_name']}={o['value']}`"
+                + (f" (canary=`{o['canary_token']}`)" if o["canary_token"] else "")
+                for o in objs[:25]
+            ]
+            if objs
+            else []
+        ),
+        "",
+        "## 3. Discovered Hosts, Routes, GraphQL, Sinks & Workflows",
+        f"- **Hosts ({len(hosts)}):** {', '.join(f'`{h}`' for h in hosts[:20]) or '*(pending)*'}",
+        f"- **Routes ({len(routes)}):** {', '.join(f'`{r}`' for r in routes[:25]) or '*(pending)*'}",
+        f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
+        f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
+        f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
+        "",
+        "## 4. Explicit `unknowns[]` (Unverified / Gated Coverage)",
+        *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
+        "",
+        "## 5. Priority Seams to Attack Next",
+        "- Multi-tenant AuthZ & FK-grafting (`hb_sweep_authz_fk_workflow` on POST/PATCH/PUT/DELETE/GraphQL mutations).",
+        "- Auth/OAuth/SSO/JWT token validation & state-machine step-skipping (`hb sweep workflow`).",
+        "- Offline decompiled JS/SPA dark-launch flags & DOM sinks (`<shared>/js/`).",
+        "- Bounded TOCTOU race bursts (`hb_race_burst`) & blind SSRF/OOB callbacks (`hb_oob_canary`).",
+    ]
+    dossier_path = shared / "surface-dossier.md"
+    dossier_path.write_text("\n".join(lines[:250]) + "\n", encoding="utf-8")
+    return dossier_path
+
+
+class WebSurfaceDriver:
+    surface_types: tuple[str, ...] = ("web",)
+
+    def prepare(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
+        """Prepare target workspace folders and compile initial Tier-0 `<shared>/surface-dossier.md` + `unknowns[]`."""
+        t = store.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        shared = Path(str(t["shared_folder"]))
+        for sub in ("scratch", "js", "har", "artifacts"):
+            (shared / sub).mkdir(parents=True, exist_ok=True)
+        for role in WEB_ROLES:
+            (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
+        # Reset soft web coverage stop counter on fresh hunt/rerun
+        from hackbot.surfaces.web.coverage import state_path as cov_state_path
+
+        cov_state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
+
+        # Seed hosts sidecar from explicit scope URLs so Stage 0 starts warm immediately
+        p = store.get_program(str(t["program_id"]))
+        if p is not None:
+            scope = safe_json_loads(p["scope_json"], {})
+            seed_hosts: list[str] = []
+            for inc in scope.get("include") or []:
+                raw = str(inc).strip()
+                h = (urlparse(raw).hostname or "").lower() if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0].lower()
+                if h and "*" not in h and h not in seed_hosts:
+                    seed_hosts.append(h)
+            if seed_hosts:
+                store.merge_twin_sidecar(str(p["handle"]), "hosts", seed_hosts)
+
+        dossier = compile_surface_dossier(store, target_id, shared)
+        store.update_target_status(target_id, "scouting")
+        return {"shared_folder": str(shared), "dossier_path": str(dossier)}
+
+    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+        t = store.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        out = run_sandbox(cfg, store, target_id, hunter=False)
+        out["allowNetwork"] = False
+        out["surface"] = "web"
+        shared = str(t["shared_folder"])
+        notes = str(notes_path(cfg, target_id, role))
+        if role in ("cartographer", "web_broad", "web_deep"):
+            out["readOnlyRoots"] = []
+            out["writableRoots"] = [shared, notes]
+        elif role == "chainer":
+            out["readOnlyRoots"] = [shared]
+            out["writableRoots"] = [notes]
+        else:
+            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
+            out["readOnlyRoots"] = [shared]
+            out["writableRoots"] = [notes]
+        return out
+
+    def validate_proof(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        run: Any,
+        cand: Any,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Gateway-verified Web Proof Validation (implementation.md §3.4):
+        1. At least one SQLite-verified `proof_flows`, `oob_hits`, or `artifacts` entry (no fabricated outputs).
+        2. Verified `control_flows` or explicit `no_control_reason`.
+        3. Observed-impact CVSS 3.1 vector + severity + CWE validated via `core/cvss.py`.
+        """
+        target_id = str(cand["target_id"])
+        proof_flows = [str(x).strip() for x in (payload.get("proof_flows") or []) if str(x).strip()]
+        oob_hits = [str(x).strip() for x in (payload.get("oob_hits") or []) if str(x).strip()]
+        artifacts = [str(x).strip() for x in (payload.get("artifacts") or []) if str(x).strip()]
+        control_flows = [str(x).strip() for x in (payload.get("control_flows") or []) if str(x).strip()]
+        no_control_reason = str(payload.get("no_control_reason") or "").strip()
+
+        if not (proof_flows or oob_hits or artifacts):
+            raise ValueError(
+                "proved web verdict requires verified proof_flows, oob_hits, or artifacts (prose-only proofs refused)"
+            )
+        if not control_flows and not no_control_reason:
+            raise ValueError(
+                "proved web verdict requires control_flows (negative control) or explicit no_control_reason"
+            )
+
+        for fid in proof_flows + control_flows:
+            obs = store.get_observation(fid)
+            if obs is None or str(obs["target_id"]) != target_id:
+                raise ValueError(f"flow_id {fid!r} not found in gateway observations for target {target_id}")
+        for hid in oob_hits:
+            hit = store.get_oob_hit(hid)
+            if hit is None or str(hit["target_id"]) != target_id:
+                raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+        for art in artifacts:
+            p = Path(art)
+            if not p.is_file():
+                raise ValueError(f"artifact path {art!r} does not exist on disk")
+
+        severity = str(payload.get("severity") or "").strip().lower()
+        cvss_vec = str(payload.get("cvss") or payload.get("cvss_vector") or "").strip()
+        cwe = str(payload.get("cwe") or "").strip()
+        rubric = " ".join(str(payload.get("rubric") or "").split())
+        if severity not in ("low", "medium", "high", "critical"):
+            raise ValueError("proved verdict requires severity in low|medium|high|critical")
+        if not cvss_vec:
+            raise ValueError("proved verdict requires a CVSS 3.1 vector")
+        if why := cvss.check(severity, cvss_vec, rubric=rubric):
+            raise ValueError(why)
+        if not cwe or not cwe.upper().startswith("CWE-"):
+            raise ValueError("proved verdict requires a valid CWE (e.g. CWE-639)")
+
+        out: dict[str, Any] = {
+            "proof_artifacts_json": json.dumps(
+                {
+                    "proof_flows": proof_flows,
+                    "control_flows": control_flows,
+                    "no_control_reason": no_control_reason or None,
+                    "oob_hits": oob_hits,
+                    "artifacts": artifacts,
+                }
+            ),
+            "severity": severity,
+            "cvss_vector": cvss.normalize(cvss_vec),
+            "cwe": cwe.upper(),
+        }
+        if payload.get("primitive_summary"):
+            out["primitive_summary"] = str(payload["primitive_summary"]).strip()
+        if payload.get("origin_tag"):
+            out["origin_tag"] = str(payload["origin_tag"]).strip()
+        return out
+
+    def coverage_check(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
+        from hackbot.surfaces.web.coverage import evaluate_web_coverage
+
+        return evaluate_web_coverage(cfg, store, target_id)
+
+    def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
+        p = notes_path(cfg, target_id, role)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def remove_workcopies(self, cfg: "HackbotConfig", target_id: str) -> None:
+        return None

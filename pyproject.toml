@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hackbot"
-version = "0.2.0"
-description = "Hackbot v6 Final autonomous vulnerability research & clean-room verification engine"
+version = "0.3.0"
+description = "Hackbot v7.2 autonomous vulnerability research & verification engine"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -20,9 +20,13 @@ browser = ["playwright>=1.48"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 
 [project.scripts]
-hb = "hackbot.hb:main"
+hb = "hackbot.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["hackbot*"]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,78 @@
+"""Frozen v7.2 Code & Web3 SurfaceDriver (`surfaces/code/driver.py`, ADR-0014)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from hackbot.core.paths import notes_path, work_path
+from hackbot.surfaces.code import cache, coverage, seeds, submodules, workcopy
+
+if TYPE_CHECKING:
+    from hackbot.core.config import HackbotConfig
+    from hackbot.core.store import HuntStore
+
+CODE_AGENT_ROLES = ("prover", "checker", "tiebreaker")
+
+
+class CodeSurfaceDriver:
+    surface_types: tuple[str, ...] = ("code", "web3")
+
+    def prepare(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
+        t = store.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        shas = workcopy.head_shas(str(t["source_path"]))
+        store.begin_scout(target_id, shas)
+        coverage.state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
+        Path(str(t["shared_folder"])).mkdir(parents=True, exist_ok=True)
+        (Path(str(t["shared_folder"])) / "scratch").mkdir(exist_ok=True)
+        for role in CODE_AGENT_ROLES:
+            work_path(cfg, target_id, role).mkdir(parents=True, exist_ok=True)
+            (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
+        return {"commit_shas": shas}
+
+    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+        return cache.role_sandbox(cfg, store, target_id, role)
+
+    def sync_role_cache(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, cache_dir: Path) -> str | None:
+        return seeds.sync_role_cache(cfg.var_dir, cache.program_of(store, target_id), cache_dir)
+
+    def validate_proof(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        run: Any,
+        cand: Any,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Code proof validation remains in gateway V7Ops._check_proof (git diff + hb build checks).
+        return {"delegated": True}
+
+    def coverage_check(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
+        t = store.get_target(target_id)
+        if t is None:
+            return {"ok": False, "error": "target not found"}
+        lead = store.live_run(target_id, "scout_lead")
+        lead_sid = str(lead["session_id"] or "") if lead else ""
+        return coverage.check_stop(
+            cfg,
+            target_id=target_id,
+            source_path=Path(str(t["source_path"])),
+            lead_session_id=lead_sid,
+        )
+
+    def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
+        t = store.get_target(target_id)
+        return workcopy.refresh(str(t["source_path"]), work_path(cfg, target_id, role), work_root=cfg.work_dir)
+
+    def remove_workcopies(self, cfg: "HackbotConfig", target_id: str) -> None:
+        for role in CODE_AGENT_ROLES:
+            folder = work_path(cfg, target_id, role).parent
+            workcopy.remove(folder, work_root=cfg.work_dir)
+
+    def submodule_status(self, source_path: Path) -> list[dict[str, Any]]:
+        return submodules.status(source_path)
+
+    def head_shas(self, source_path: str | Path) -> dict[str, str]:
+        return workcopy.head_shas(str(source_path))

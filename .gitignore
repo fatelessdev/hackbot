@@ -11,10 +11,9 @@ dist/
 *.sqlite-wal
 *.sqlite-shm
 .env
-var/*
-!var/patterns/
-!var/patterns/*.yaml
+var/
 work/
+evals/
 bundles/
 bounty-chrome/
 operator-token

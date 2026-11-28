@@ -12,12 +12,14 @@ Environment=HACKBOT_DATA_DIR=%h/.local/share/hackbot
 Environment=HACKBOT_VAR_DIR=%h/hackbot/var
 Environment=HACKBOT_WORK_DIR=%h/hackbot/work
 Environment=DROID_EXECUTABLE=%h/.local/bin/droid
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR
 EnvironmentFile=-%h/.config/hackbot/env
 ExecStartPre=/usr/bin/mkdir -p %h/.local/share/hackbot/bounty-chrome %h/hackbot/var/logs %h/hackbot/var/twins %h/hackbot/var/flows %h/hackbot/work
 ExecStart=%h/hackbot/.venv/bin/hb --socket /run/hackbot/hb.sock daemon
 Restart=on-failure
 RestartSec=5s
-Slice=hackbot-heavy.slice
+Slice=hackbot-control.slice
+OOMScoreAdjust=-200
 StandardOutput=journal
 StandardError=journal
 
