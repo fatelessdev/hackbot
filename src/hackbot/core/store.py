@@ -17,8 +17,6 @@ from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_no
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
 SCHEMA_VERSION = 8
-# v6 tables that v7+ replaces; dropped on first open when they hold nothing.
-V6_TABLES: tuple[str, ...] = ("claims", "hypotheses", "runs", "targets")
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
@@ -458,58 +456,10 @@ class HuntStore:
         self.conn.execute("PRAGMA busy_timeout=15000;")
         if str(self.db_path) != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
-        self._drop_v6_tables()
-        self._migrate_v7_to_v8()
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
         self._add_columns()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        self.conn.commit()
-
-    def _table_exists(self, name: str) -> bool:
-        return self._one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)) is not None
-
-    def _migrate_v7_to_v8(self) -> None:
-        """Upgrade an existing v7 SQLite database in place to Schema v8 (widening CHECK constraints cleanly)."""
-        ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
-        if ver != 7:
-            return
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        # Recreate tables whose CHECK constraints widened in v8 while preserving 100% of existing rows.
-        recreate = (
-            "programs",
-            "targets",
-            "runs",
-            "facts",
-            "candidates",
-            "verdicts",
-            "priors",
-            "reports",
-        )
-        saved: dict[str, tuple[list[str], list[tuple[Any, ...]]]] = {}
-        for tbl in recreate:
-            if not self._table_exists(tbl):
-                continue
-            cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({tbl})")]
-            rows = [tuple(r) for r in self.conn.execute(f"SELECT {', '.join(cols)} FROM {tbl}").fetchall()]
-            saved[tbl] = (cols, rows)
-        # Drop triggers & FTS so facts recreates cleanly before repopulating.
-        for trig in ("facts_ai", "facts_ad", "facts_au"):
-            self.conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
-        self.conn.execute("DROP TABLE IF EXISTS facts_fts")
-        for tbl in reversed(recreate):
-            if tbl in saved:
-                self.conn.execute(f"DROP TABLE {tbl}")
-        self.conn.executescript(SCHEMA_SQL)
-        for tbl in recreate:
-            if tbl not in saved:
-                continue
-            cols, rows = saved[tbl]
-            if not rows:
-                continue
-            placeholders = ", ".join("?" * len(cols))
-            self.conn.executemany(f"INSERT INTO {tbl}({', '.join(cols)}) VALUES ({placeholders})", rows)
-        self.conn.execute("PRAGMA user_version=8")
         self.conn.commit()
 
     def _add_columns(self) -> None:
@@ -545,26 +495,6 @@ class HuntStore:
             for name, decl in columns:
                 if name not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-
-    def _drop_v6_tables(self) -> None:
-        """v7 replaces v6's targets, runs, hypotheses and claims outright; refuse rather than drop real v6 data."""
-        if int(self.conn.execute("PRAGMA user_version").fetchone()[0]) >= SCHEMA_VERSION:
-            return
-        have = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not ({"claims", "hypotheses"} & have):
-            return
-        full = [t for t in V6_TABLES if t in have and self.conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone()]
-        if full:
-            raise RuntimeError(f"{self.db_path} holds v6 data in {', '.join(full)}; move it aside before running v7")
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        for t in ("observations", "actor_objects", "sessions", "facts"):
-            # Their foreign keys name v6's targets; recreated empty below when they hold nothing.
-            if t in have and not self.conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone():
-                self.conn.execute(f"DROP TABLE {t}")
-        for t in V6_TABLES:
-            if t in have:
-                self.conn.execute(f"DROP TABLE {t}")
-        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -1115,30 +1045,6 @@ class HuntStore:
     def set_submit_note(self, report_id: str, note: str) -> None:
         self.conn.execute("UPDATE reports SET submit_note=? WHERE report_id=?", (note, report_id))
         self.conn.commit()
-
-    # --------------------------------------------------------------------- asks (removed in v8; safe no-op on fresh DBs)
-    def list_asks(self, cand_id: int) -> list[sqlite3.Row]:
-        if not self._table_exists("asks"):
-            return []
-        return self._all(
-            """
-            SELECT a.*, r.role AS from_role FROM asks a LEFT JOIN runs r ON r.run_id = a.from_run_id
-            WHERE a.cand_id=? ORDER BY a.created_at ASC, a.rowid ASC
-            """,
-            (int(cand_id),),
-        )
-
-    def answered_since(self, target_id: str, since: str | None) -> bool:
-        if not self._table_exists("asks"):
-            return False
-        row = self._one(
-            """
-            SELECT 1 FROM asks a JOIN candidates c ON c.cand_id = a.cand_id
-            WHERE c.target_id=? AND a.answered_at IS NOT NULL AND (? IS NULL OR a.answered_at > ?) LIMIT 1
-            """,
-            (target_id, since, since),
-        )
-        return row is not None
 
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:

@@ -525,7 +525,7 @@ def decide(state: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict[str, A
     """The stop hook's answer and the state to persist.
 
     `state` holds the persisted keys (`counted_stops`, `scout_ended`, `blocked_with`, `coverage_gaps`) from the
-    previous call plus this stop's facts: `subagent_working`, `answering_ask` (this turn answered an `hb ask`),
+    previous call plus this stop's facts: `subagent_working`,
     `unread` (the list, or a zero-argument callable so it is only built when needed) and `last_message`.
     Returns `({"decision": "block", "reason": ...}, new_state)` to refuse the stop, or `(None, new_state)` to let
     it end; `new_state["scout_ended"]` turns true at the stop that ends the scout, with `coverage_gaps` =
@@ -537,7 +537,7 @@ def decide(state: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict[str, A
         "blocked_with": state.get("blocked_with"),
         "coverage_gaps": state.get("coverage_gaps"),
     }
-    if new["scout_ended"] or state.get("subagent_working") or state.get("answering_ask"):
+    if new["scout_ended"] or state.get("subagent_working"):
         return None, new
     new["counted_stops"] += 1
     raw = state.get("unread")

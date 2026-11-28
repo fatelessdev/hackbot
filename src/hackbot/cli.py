@@ -393,7 +393,6 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
             {
                 **state,
                 "subagent_working": working,
-                "answering_ask": store.answered_since(args.target, state.get("last_stop_at")),
                 "unread": lambda: coverage.unread_list(
                     coverage.files_that_exist(source, shas), coverage.read_ranges(family), source
                 ),

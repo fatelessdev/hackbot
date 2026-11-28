@@ -240,6 +240,18 @@
   - **PASS:** `grep -rn "proxy\.env\|HACKBOT_DROID_V8_SANDBOX\|Nov-25" src/ skills/ docs/specs/prompts-web.md tests/` returns `ZERO_MATCHES`; all 8 `skills/bb-web-*/SKILL.md` pass YAML + `<= 200` char description + line-cap checks; `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0`); `/opt/hb-tools/bin/hb` rebuilt and verified.
   - **FAIL:** Any surviving `proxy.env` or `HACKBOT_DROID_V8_SANDBOX` fallback in `src/`/`skills/`/`tests/`, any failing test in any branch, or any skill exceeding its budget.
 
+## Turn 23 — Full-Stack Ripple Propagation Rule, Legacy Migration/`asks` Purge, Living-Spec Alignment & Droid Commit
+- **Upgraded `AGENTS.md` (Rule #3 & Rule #4):** Codified mandatory **Full-Stack Ripple Propagation** (every tool/CLI/schema/contract change must grep and update `src/`, `skills/`, `docs/specs/`, `tests/`, `evals/`, and `daemon/droid` in the same change) and explicit Boy-Scout flagging of stale specs or missed consumer updates.
+- **Purged Remaining v6/v7 Migration & `asks` Compat Code:**
+  - Deleted `V6_TABLES`, `_drop_v6_tables()`, `_migrate_v7_to_v8()`, `_table_exists()`, `list_asks()`, and `answered_since()` from `core/store.py` (after verifying `~/.local/share/hackbot/hunt.sqlite` is already `user_version=8` with `has_v6=False`).
+  - Removed dead callers across the stack: `gateway/ops.py` (`list_asks` loop), `cli.py` (`answering_ask` kwarg), `surfaces/code/coverage.py` (`answering_ask` branch), `tests/code/test_coverage.py`, and `tests/core/test_store_and_scope.py` (`test_v7_to_v8_migration_preserves_rows_and_adds_v8_tables`).
+- **Living-Spec 1:1 Alignment (Unbuilt Variant Specs Preserved):**
+  - Removed stale `hb fetch`/`hb replay`/`hb browse`/`hb recon`/`hb js unlock-flags` mentions from `docs/specs/architecture.md` and `docs/specs/implementation.md`, and updated `docs/specs/adrs.md` title to `v8`. Preserved all unbuilt variant specs (`docs/specs/variants/01-`..`03-`, `05-*.md`) and `droid/src/tools/hackbot/` + `docs/specs/templates/tool-schemas.md` pending operator decision on the 5 live native CodeMode `hb_*` tools.
+- **Droid Repo Hygiene:** Verified `29/29` Droid unit tests pass (`9,689 expect() calls`), deleted `679 MB` of stale `droid/dist/` `.js.map` build artifacts (installed `/home/fate1ess/.local/opt/daemon/0.3.18/bin/droid` untouched), and committed v8 changes on `daemon/droid` (`c504a2f3`).
+- **Turn 23 External Check — PASS:**
+  - **PASS:** `grep` confirms `0` surviving references to `V6_TABLES`, `_drop_v6_tables`, `_migrate_v7_to_v8`, `list_asks`, `answered_since`, `answering_ask` in `src/`/`tests/` and `0` stale `hb fetch`/`hb browse`/`hb replay`/`hb recon`/`hb js unlock-flags` in `docs/specs/{architecture,implementation}.md`; Droid `bun test` `29/29` pass & `daemon/droid` committed cleanly; `/opt/hb-tools/bin/hb` rebuilt and verified; `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0`).
+  - **FAIL:** Any surviving legacy migration/`asks` reference, any broken code/web/core test, or any dirty git state in Hackbot or `daemon/droid`.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

@@ -197,9 +197,8 @@ def test_coverage_hook_end_to_end_blocks_once_then_ends_the_scout(tmp_path: Path
         return unread_for_lead(t, shas, sessions, "lead")
 
     state: dict[str, Any] = {}
-    for working, ask in ((True, False), (False, True)):
-        decision, state = decide({**state, "subagent_working": working, "answering_ask": ask, "unread": unread})
-        assert decision is None and state["counted_stops"] == 0 and not state["scout_ended"]
+    decision, state = decide({**state, "subagent_working": True, "unread": unread})
+    assert decision is None and state["counted_stops"] == 0 and not state["scout_ended"]
     assert calls == []
     expected = ["app/docs/ (2 files, 12 lines)", "app/src/lib.rs: 201-300"]
     decision, state = decide({**state, "unread": unread})

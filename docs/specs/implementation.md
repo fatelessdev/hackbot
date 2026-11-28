@@ -130,9 +130,9 @@ hb hq add-apk --program <program_id> --apk /path/to/app.apk [--include-api "*.ta
 - Automatically adds `/logout*`, `/signout*`, `/sign-out*`, `/delete-account*`, `/deactivate*`, `/revoke-all*`, `/change-password*` to `blocked_paths` for shared test actors (`user_a`/`user_b`) during general hunting so one subagent cannot invalidate shared sessions mid-hunt (explicitly unlockable only for dedicated end-of-run auth-lifecycle tests).
 - If an authenticated actor receives **`>= 3` consecutive `401`s or `302 -> /login|/signin|/sso`** redirects across distinct endpoints, the gateway freezes that actor (`error: "session_expired"`), alerts HQ/Discord, and triggers Browser A session refresh / `handoff` so hunters never log expired-token errors as `guard-holds`.
 
-### 3.2 Browser A Host Broker (`surfaces/web/browse.py` — Host-Mediated Droid `agent-browser`)
+### 3.2 Browser A Driver (`surfaces/web/browse.py` — Droid `agent-browser` + `WebScopeProxy`)
 
-Agents inside `bwrap` invoke `hb browse <actor> <action> ...` (or native `hb_browse`) over `/run/hackbot/hb.sock`; host `AgentBrowserDriver` drives Droid's bundled `agent-browser` binary (staged at `/opt/hb-tools/bin/agent-browser`) in isolated per-actor sessions (`--session hb-<tid>-<actor>`), inheriting `DISPLAY`/`WAYLAND_DISPLAY` from the user systemd environment for `--headed` human `handoff` windows:
+Host Stage 0 (`stage0.py`) drives Droid's bundled `agent-browser` binary (staged at `/opt/hb-tools/bin/agent-browser`) via `AgentBrowserDriver` in isolated per-actor sessions (`--session hb-<tid>-<actor>`), inheriting `DISPLAY`/`WAYLAND_DISPLAY` from the user systemd environment for `--headed` human `handoff` windows; live web agents inside `bwrap` run `agent-browser --proxy "$HB_PROXY_URL" ...` directly through `WebScopeProxy` (retired `hb browse` RPC wrapper deleted in Turn 17):
 
 | Action | Behavior & Gateway Guarantees |
 |---|---|
@@ -147,13 +147,13 @@ Agents inside `bwrap` invoke `hb browse <actor> <action> ...` (or native `hb_bro
 
 **Browser B (`BountyChromeSubmitter` & OTP):** Uses `/home/fate1ess/.local/bin/browse` strictly on host against `chromium-dumbass` (or `bounty-chrome`) for report staging/filing (`YesWeHack`, `Intigriti`, `HackerOne`, `Bugcrowd`) and host-side OTP extraction (`OtpMailReader` `imaplib` primary + `browse` Gmail fallback). Hunting agents have zero access to Browser B or port `19988`.
 
-### 3.3 Web Offensive & Offline Decompilation Commands (`surfaces/web/ops.py`)
+### 3.3 Web Offensive & Offline Decompilation Commands (`surfaces/web/proxy.py`, `stage0.py`, `cli.py`)
 
 ```bash
-# HTTP & Replay (curl_cffi Chrome TLS, DNS pin, per-hop SSRF/scope, <= 0.8-1.0 RPS/host)
-# Pass --via-browser when a Cloudflare cf_clearance cookie is TLS-bound to Chromium 158
-hb fetch <url> --actor <actor> [--method M] [--header k:v] [--body-file F] [--json-stdin] [--no-follow] [--via-browser]
-hb replay <flow_id> [--actor <actor>] [--set path=val ...] [--body-file F] [--via-browser]
+# Native HTTP & Browser (auto-proxied via Droid HbSandbox HTTP_PROXY/SSL_CERT_FILE/HB_PROXY_URL)
+# Pass -H "X-HB-Actor: user_a" to inject stored session credentials; every response returns X-HB-Flow-Id
+curl -si -H "X-HB-Actor: user_a" https://target.example/api/me
+agent-browser --proxy "$HB_PROXY_URL" open https://target.example
 
 # Multi-Actor AuthZ Matrix, Soft404, Body/GraphQL FK-Grafting & Workflow Breaker (surfaces/web/sweep.py + workflow.py)
 hb sweep soft404 <base_url> --actor <actor>
@@ -170,25 +170,20 @@ hb race <flow_id> --actor <actor> [--count 10] [--set path=val ...]
 hb oob new [--label ssrf-avatar]
 hb oob poll <probe_id>
 
-# Offline Website Decompilation, JS/WASM/GraphQL Intelligence & Flag Unlocker (surfaces/web/js_intel.py)
+# Offline Website Decompilation & JS/WASM/GraphQL Intelligence (surfaces/web/js_intel.py)
 # Tools installed to /opt/hb-tools/bin & .venv: wakaru, jsluice, ast-grep, wabt (wasm-decompile), gau,
 # interactsh-client, agent-browser, pyjwt+cryptography, blackboxprotobuf. (nuclei & webcrack STAY DROPPED!)
 hb js mirror [--from-obs | --url <js_url> ...]
 hb js decompile                                   # .js.map unpack -> wakaru unbundle/unminify -> conditional wasm-decompile
 hb js extract                                     # jsluice + ast-grep + offline GraphQL AST schema reconstructor
-hb js unlock-flags --actor <actor>                # injects overrides via agent-browser --init-script
 
 # Offline JWT/JOSE & Protobuf/gRPC Analysis (0 RPS)
-hb jwt inspect <token>
-hb jwt tamper <token> --attack <alg-none|rs2hs|kid|jku|claim> [--set k=v ...]
-hb proto decode --flow <flow_id>                  # blackboxprotobuf schema-free decode
+hb jwt inspect [--actor <actor> | <token>]
+hb jwt tamper [--actor <actor> | <token>] --mode <alg_none|hs256|kid|jku|claim> [--claims-json '{...}']
+hb proto decode <flow_id|data>                    # blackboxprotobuf schema-free decode
 
-# Sandboxed Active + Passive Recon (/opt/hb-tools/bin/{subfinder,pd-httpx,katana,gau})
-hb recon subdomains <domain>
-hb recon archive <domain>                         # passive `gau` (Wayback/CommonCrawl/OTX — 0 packets to target!)
-hb recon well-known <base_url>                    # curated ~25-path probe (/openapi.json, /swagger.json, /graphql, /.well-known/openid-configuration, /robots.txt, /sitemap.xml; soft404-filtered, <= 0.8 RPS — replaces ffuf safely!)
-hb recon probe <url...>
-hb recon crawl <url> [--depth 1..3]
+# Host Stage 0 Deterministic Collector (subfinder + passive gau + curated .well-known/OpenAPI + Browser A + JS unpack)
+hb stage0 --target <tid>
 ```
 
 - **WAF vs. Endpoint Rate-Limit Distinction (`gateway/server.py`):** Trigger a **15-min host freeze** on `403`/`503` WAF signatures (`cf-chl`, Akamai, AWS WAF, Incapsula, Sucuri) OR `429` across `>= 2` distinct path shapes. For a single-endpoint app `429` (e.g., testing login/OTP rate limits), apply a **60-second path-only cooldown** instead of freezing the whole host.
@@ -197,7 +192,7 @@ hb recon crawl <url> [--depth 1..3]
 ### 3.4 Agent-Computer Interface (ACI), File-Based Submission & Gateway Auto-Signals (`gateway/ops_common.py` + `surfaces/web/ops.py`)
 
 - **File-Based Submission (`hb candidate add <file.md>` & `hb verdict <N> <file.md>`):** Agents can write a clean Markdown file with YAML frontmatter (using native `Create` — zero `/bin/sh` quoting or 20-flag escaping!) and pass it straight to `hb candidate add <file.md>` or `hb verdict <N> <file.md>` (CLI flags + `--story-file` + `--json-stdin` also supported for compatibility). Supports URL/endpoint `--at` locations, `hb candidate amend <id>` while `status == 'queued'`, and non-blocking same-run endpoint overlap advisories.
-- **Compact Response Cards + Disk-Backed Bodies (`hb fetch` / `hb replay` / `hb obs get`):** Return a compact `<= 1.5 KB` receipt (`flow_id`, `status`, **`elapsed_ms`** — enables 4-request surgical blind time-based SQLi/cmd-injection detection without `sqlmap`!, `content_type`, `size_bytes`, security-relevant headers, 500-char `preview`, `body_file` path on disk in read-only scratch, and `signals[]`) so 50 KB HTML/JSON replies never bloat context or trigger premature compaction. Full body is always readable via `Read`/`Grep` on `body_file`.
+- **Compact Response Cards + Disk-Backed Bodies (`hb obs get` / `WebScopeProxy`):** Persist full flows (`flows/*.json.gz`) and return compact `<= 1.5 KB` receipts (`flow_id`, `status`, **`elapsed_ms`** — enables 4-request surgical blind time-based SQLi/cmd-injection detection without `sqlmap`!, `content_type`, `size_bytes`, security-relevant headers, 500-char `preview`, `body_file` path on disk in read-only scratch, and `signals[]`) so 50 KB HTML/JSON replies never bloat context or trigger premature compaction. Full body is always readable via `Read`/`Grep` on `body_file`.
 - **REA-Adopted Context & Honesty Contracts (Native, Without `rea-agents` Dependency):**
   - **Summary-First Retained Index (`hb js extract` / `hb obs list`):** Large inventories (hundreds of JS modules, routes, or GraphQL ops) stay retained on disk (`evidence-index.json` / `var/twins/<program>/`); tool replies return a `<= 25`-line summary + pagination/filter keys (`--filter`, `--offset`, `--limit`) so bulk lists never blow context.
   - **Explicit `unknowns[]`:** `hb js decompile` / `extract` and `surface-dossier.md` explicitly record unrecovered/obfuscated chunks, unauthenticated/CAPTCHA-gated areas, or truncated views in `unknowns[]` so agents never mistake partial coverage for "endpoint absent / app is safe."
@@ -205,7 +200,7 @@ hb recon crawl <url> [--depth 1..3]
 - **Gateway Auto-Signals & Passive Object Indexer (`surfaces/web/ops.py`):**
   - Passively extracts and indexes created entity IDs (`id`, `uuid`, `orgId`, `projectId`, `slug`) from `200`/`201`/GraphQL responses alongside explicit `hb obj add` canaries.
   - Deterministically computes `signals[]` on every response: `CANARY_LEAK:<actor>:<canary>` (automatic cross-actor codeword check), `EMPTY_200_NOOP`, `SAME_BODY_AS_OWNER`, `CORS_REFLECTS_ORIGIN_WITH_CREDS`, `COOKIE_MISSING_FLAGS`, `GRAPHQL_INTROSPECTION_OPEN`, `OPEN_REDIRECT_EXTERNAL`.
-- **Per-Role `scriptMode` (Daemon CodeMode):** Configurable per role (`script_mode_for(role)` in `config.py`): defaults `"on"` for `cartographer` and `web_broad` (2x–5x Flash gain in `eval1` baselines), `"off"` (Direct) for `web_deep` / `verifier` / `chainer` (Opus 4.8 excelled Direct), and `"off"` for `code` scouts (coverage-hook compatibility). `--body-file` / `--json-stdin` on `hb fetch`/`replay` avoids bash quoting in every mode.
+- **Per-Role `scriptMode` (Daemon CodeMode):** Configurable per role (`script_mode_for(role)` in `config.py`): defaults `"on"` for `cartographer` and `web_broad` (2x–5x Flash gain in `eval1` baselines), `"off"` (Direct) for `web_deep` / `verifier` / `chainer` (Opus 4.8 excelled Direct), and `"off"` for `code` scouts (coverage-hook compatibility). Native `python3`/`curl` requests through `WebScopeProxy` avoid shell-quoting hacks cleanly in every mode.
 - **Hide Mid-Run Drops (`after-r1` §1–§2):** `hb candidate list` and `hb candidate add` feedback show non-final candidates to hunters simply as `"being judged"`; once finalized, feedback shows the deciding agent's full reason (capped at 4,000 chars).
 - **Gateway-Verified Web Proof Validation (`WebSurfaceDriver.validate_proof`):**
   - Bypasses `commit_shas`, `workcopy`, and `hb build`.

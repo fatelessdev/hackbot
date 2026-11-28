@@ -37,8 +37,8 @@ Apply this on every non-trivial task:
    - Droid already provides the native agent harness (tool registry, `hackbot-airgap` `bwrap` env/mounts, progressive `Skill` loading, `PreCompact`/`Stop` hooks, Missions 2.0 workstreams, `StructuredOutput`).
    - Whenever a new feature or harness capability belongs inside Droid (e.g., native tool composition, sandbox env injection, hooks, workstream mechanics), **build it directly into `/home/fate1ess/Projects/daemon/droid`**, rebuild with `/home/fate1ess/.local/opt/bun-1.4.4/bun-linux-x64/bun scripts/build.ts`, and atomically install to `/home/fate1ess/.local/opt/daemon/0.3.18/bin/droid` — rather than bolting external wrapper CLIs or shell workarounds onto Hackbot.
    - When working inside a variant worktree (`/home/fate1ess/hackbot-worktrees/var-*`), respect that variant's scaffolding architecture while keeping shared Template 0 improvements on `exp/v8-template-0` and merged cleanly across all active worktrees.
-3. **Spec ↔ Code 1:1 Parity & Decision Logging:**
-   - Every architectural, behavioral, tool, or schema change MUST be logged in [`docs/specs/decision-log.md`](docs/specs/decision-log.md) (with its External Check) **and** updated in the corresponding [`docs/specs/`](docs/specs/) document in the same change. Code and specs stay strictly 1:1.
+3. **Spec ↔ Code 1:1 Parity, Full-Stack Ripple Propagation & Decision Logging:**
+   - Every architectural, behavioral, tool, CLI op, RPC schema, env var, or flag change MUST be logged in [`docs/specs/decision-log.md`](docs/specs/decision-log.md) (with its External Check) **and** propagated to **every affected consumer in the same change** — grep across `src/`, `skills/`, `docs/specs/` (living specs and affected templates/variants), `tests/`, `evals/`, and `/home/fate1ess/Projects/daemon/droid`, and update all of them at once (plus rebuild `/opt/hb-tools/bin/hb` / `droid` when changed). Code, skills, prompts, tests, and specs stay strictly 1:1 with zero drift.
 4. **Clean Layout, Modularity, Zero Slop:**
    - Keep folders, filenames, markdown titles, and Python/TypeScript modules cleanly structured with sharp boundaries (enforced by `tests/test_architecture_boundaries.py`).
    - Keep `skills/bb-web-*/SKILL.md` within Droid's budgets (`description <= 200` chars; core skills `<= 55` lines; micro-skills `<= 30` lines).
@@ -51,7 +51,7 @@ Apply this on every non-trivial task:
 
 ## 4. Boy-Scout Issue Surfacing (Report Adjacent Problems at the End)
 
-- While executing Task A, if you spot a separate bug, broken script, dead file, disorganized folder, spec drift, or unclear title outside Task A's scope, **do not silently ignore it and do not derail Task A**.
+- While executing Task A, if you spot a separate bug, broken script, dead file, disorganized folder, unclear title, **outdated spec for an already-implemented feature**, or **a prior tool/CLI/contract change that missed updating a skill, spec, or consumer**, **do not silently ignore it and do not derail Task A**.
 - Surface every observed adjacent issue concisely in a final **"Observed Adjacent Issues"** section at the end of your reply so the operator can decide whether to fix it next.
 
 ---

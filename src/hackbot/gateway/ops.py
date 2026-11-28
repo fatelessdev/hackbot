@@ -254,9 +254,6 @@ class V7Ops:
                 **({"flags": flags} if flags else {}),
                 **{f"{k}_output": t for k in ("exploit", "control") if (t := output_tail(v[f"{k}_output_path"])) is not None},
             })
-        for a in self.store.list_asks(cid):
-            steps.append({"at": a["created_at"], "agent": ROLE_NAME.get(str(a["from_role"]), "an agent"), "asked_the_scout": a["question"],
-                          "answer": a["answer"], "status": a["status"]})
         steps.sort(key=lambda s: str(s["at"]))
         out: dict[str, Any] = {"history": steps}
         draft = self.store.get_draft(cid)

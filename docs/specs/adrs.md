@@ -1,6 +1,6 @@
-# Hackbot Architecture Decision Records — v6 Final, amended by v7 (ADR-0012)
+# Hackbot Architecture Decision Records — v8 (Superseding v6/v7 via ADR-0016–ADR-0018)
 
-> **Status:** **Hackbot v7** (v6 Final, amended by ADR-0011 and ADR-0012; superseded v6 decisions are marked on their status lines).  
+> **Status:** **Hackbot v8** (historical v6/v7 ADRs retained as chronological record; superseded decisions are marked on their status lines and amended by ADR-0016 through ADR-0018).  
 > **Terminology Policy:** Unified direct bug-bounty and security-testing prompts shared identically across `Opus 4.8` and the Chinese models (`glm-5.3`, `DeepSeek`, `Muse`, `MiMo`), adjusted only if a live run actually hits a safety classifier.
 
 ---
