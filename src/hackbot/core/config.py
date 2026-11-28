@@ -134,6 +134,7 @@ def restrict_tool_ids_for(
     *,
     allow_subagents: bool = False,
     enable_native_web_tools: bool = False,
+    allow_live_web_tools: bool = True,
 ) -> list[str]:
     """Return the exact @factory/droid-core positive restrictToolIds allowlist (tool-and-skill-delivery.md §3)."""
     tools = list(BASE_CLI_TOOLS)
@@ -142,9 +143,16 @@ def restrict_tool_ids_for(
         tools = [t for t in tools if t != "web_search"]
     if enable_native_web_tools:
         if role in ("cartographer", "web_broad", "web_deep", "chainer"):
-            for t in (*NATIVE_WEB_CORE_TOOLS, *NATIVE_WEB_DEFERRED_TOOLS, "tool-search-cli"):
-                if t not in tools:
-                    tools.append(t)
+            if allow_live_web_tools:
+                for t in (*NATIVE_WEB_CORE_TOOLS, *NATIVE_WEB_DEFERRED_TOOLS, "tool-search-cli"):
+                    if t not in tools:
+                        tools.append(t)
+            else:
+                # Strict 0-RPS offline white-box mode (e.g., Variant 06 web_broad analyst): zero HTTP/browser/recon tools.
+                tools = [t for t in tools if t != "web_search"]
+                for t in ("hb-state", "hb-finding"):
+                    if t not in tools:
+                        tools.append(t)
         elif role == "verifier":
             for t in ("hb-http", "hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli"):
                 if t not in tools:
@@ -238,6 +246,11 @@ class HackbotConfig:
     ipc_port: int = field(default_factory=_daemon_ipc_port)
     ipc_fallback_port: int = 27654
 
+    # Live Stage-0 deterministic collector (enabled by live `hb orchestrator` or HACKBOT_STAGE0_LIVE=1;
+    # defaults False for direct HackbotConfig() unit tests so offline tests never hit the network).
+    stage0_live_collect: bool = field(default_factory=lambda: os.environ.get("HACKBOT_STAGE0_LIVE", "0") == "1")
+    allow_local_fixture_scope: bool = field(default_factory=lambda: os.environ.get("HACKBOT_ALLOW_LOCAL_SCOPE", "0") == "1")
+
     # Raw home-ISP network safety limits (vpn_mode=True unlocks higher max_rps post-Bounty #1)
     vpn_mode: bool = field(default_factory=lambda: os.environ.get("HACKBOT_VPN_MODE", "0") == "1")
     max_rps_per_host: float = 0.8
@@ -327,8 +340,8 @@ class HackbotConfig:
     interactsh_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_INTERACTSH_BIN", f"{HB_TOOLS_BIN}/interactsh-client"))
     wakaru_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_WAKARU_BIN", f"{HB_TOOLS_BIN}/wakaru"))
     jsluice_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_JSLUICE_BIN", f"{HB_TOOLS_BIN}/jsluice"))
-    ast_grep_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_AST_GREP_BIN", "ast-grep"))
-    wasm_decompile_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_WASM_DECOMPILE_BIN", "wasm-decompile"))
+    ast_grep_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_AST_GREP_BIN", f"{HB_TOOLS_BIN}/ast-grep"))
+    wasm_decompile_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_WASM_DECOMPILE_BIN", f"{HB_TOOLS_BIN}/wasm-decompile"))
     oob_server: str = field(default_factory=lambda: os.environ.get("HACKBOT_OOB_SERVER", ""))
     subfinder_provider_config: Path = field(
         default_factory=lambda: Path(

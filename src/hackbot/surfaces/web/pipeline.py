@@ -287,6 +287,54 @@ def candidate_priority_key(store: HuntStore, cand: sqlite3.Row) -> tuple[int, in
     return (score, int(cand["cand_id"]))
 
 
+def start_web_target(orch: Any, target_id: str) -> None:
+    """Template 0/1 startup: optional 0-token live Stage-0 collection -> lazy Stage-0 cartographer."""
+    if getattr(orch.cfg, "stage0_live_collect", False):
+        from hackbot.surfaces.web.stage0 import collect_live_stage0
+
+        collect_live_stage0(
+            orch.store,
+            orch.cfg,
+            target_id,
+            allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
+        )
+    orch.new_run(target_id, "cartographer")
+
+
+def on_web_run_turn_end(orch: Any, run: Any, assistant_output: str) -> None:
+    """Mark non-candidate Template-0/1 web runs (`cartographer`, `web_broad`, `web_deep`, `chainer`) done on clean turn end."""
+    del assistant_output
+    rid = str(run["run_id"])
+    orch.store.update_run_status(rid, "done", ended=True)
+
+
+def variant_first_message(
+    cfg: "HackbotConfig",
+    store: HuntStore,
+    *,
+    run: Any,
+    target: Any,
+    base_text: str,
+    work_path: Path | None = None,
+    notes_path: Path | None = None,
+) -> str | None:
+    """Template 0 uses the standard `prompts-web.md` opening prompt unmodified."""
+    del cfg, store, run, target, base_text, work_path, notes_path
+    return None
+
+
+def variant_role_options(
+    cfg: "HackbotConfig",
+    store: HuntStore,
+    *,
+    run: Any,
+    target: Any,
+) -> dict[str, Any]:
+    """Template 0 role options hook (variants may override, e.g., Var 06 offline `web_broad`)."""
+    del cfg, store, run, target
+    return {}
+
+
 def dispatch_web_target(orch: Any, target_id: str) -> None:
     """Template 1 lazy stage-gated dispatch for web targets (implementation.md §3.5, §3.7 #6-#7)."""
     store: HuntStore = orch.store

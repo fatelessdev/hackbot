@@ -399,12 +399,13 @@ class GatewayHandler(V7Ops):
         notifier: NotifierFn | None = None,
         clock: Callable[[], float] | None = None,
         allow_local_fixture_scope: bool = False,
+        use_agent_browser: bool = False,
         dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
         subprocess_runner: hostexec.SubprocessRunner | None = None,
     ) -> None:
         self.store = store
         self.config = config or store.config
-        self.browser = browser or BrowserABroker(store, config=self.config)
+        self.browser = browser or BrowserABroker(store, config=self.config, use_agent_browser=use_agent_browser)
         # A few at once: one slow target never holds up another agent's call. Each store write is one statement and its
         # commit (SQLite is serialized), and the rate guard takes its own lock.
         self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")

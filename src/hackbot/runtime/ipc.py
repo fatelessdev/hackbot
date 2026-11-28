@@ -252,10 +252,16 @@ def build_airgap_droid_session(
     hb_sandbox: dict[str, Any] | None = None,
     hb_pre_compact_hook: dict[str, Any] | None = None,
     enable_native_web_tools: bool = False,
+    allow_live_web_tools: bool = True,
 ) -> dict[str, Any]:
     """Build hardened ``hackbot-airgap`` droidSession forcing default-deny tools, zero MCP, and Droid Shield off (§3.7 #1)."""
     sm = _normalize_script_mode(script_mode) or "off"
-    tools = restrict_tool_ids_for(role, allow_subagents=allow_subagents, enable_native_web_tools=enable_native_web_tools)
+    tools = restrict_tool_ids_for(
+        role,
+        allow_subagents=allow_subagents,
+        enable_native_web_tools=enable_native_web_tools,
+        allow_live_web_tools=allow_live_web_tools,
+    )
     return build_droid_session(
         allowed_skills=allowed_skills,
         droid_shield_enabled=droid_shield_enabled,

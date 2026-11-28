@@ -219,6 +219,17 @@ class Launcher:
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 script_mode=str(run["script_mode"]),
             )
+            role_opts: dict[str, Any] = {}
+            if str(t["surface_type"]) in ("web", "mobile"):
+                web_pipe = load_surface_module("web", "pipeline")
+                if hasattr(web_pipe, "variant_first_message"):
+                    custom = web_pipe.variant_first_message(
+                        self.cfg, self.store, run=run, target=t, base_text=text, work_path=work, notes_path=notes,
+                    )
+                    if custom:
+                        text = custom
+                if hasattr(web_pipe, "variant_role_options"):
+                    role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
             if str(t["surface_type"]) in ("code", "web3"):
@@ -234,6 +245,7 @@ class Launcher:
                 hb_sandbox=sandbox,
                 hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
                 enable_native_web_tools=str(t["surface_type"]) in ("web", "mobile"),
+                allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.
             res = await self.ipc.create_chat(

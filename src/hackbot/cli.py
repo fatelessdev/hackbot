@@ -366,6 +366,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 handle=args.handle,
                 urls=list(args.url or []),
                 excludes=list(args.exclude or []),
+                headers=_parse_headers(args.header) or None,
                 name=args.name or "",
                 policy_text=args.policy_text or "",
                 campaign_mode=args.campaign_mode,
@@ -510,6 +511,7 @@ def _cap_builds_slice(store: Any) -> None:
 
 
 def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotConfig) -> dict[str, Any]:
+    import shutil
     from hackbot.gateway.server import GatewayHandler, GatewayServer
     from hackbot.core.store import HuntStore
 
@@ -518,7 +520,15 @@ def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotCo
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     _cap_builds_slice(store)
-    handler = GatewayHandler(store, config=cfg, allow_local_fixture_scope=allow_local_scope)
+    use_real_browser = bool(cfg.agent_browser_bin) and (
+        Path(cfg.agent_browser_bin).exists() or shutil.which(cfg.agent_browser_bin) is not None
+    )
+    handler = GatewayHandler(
+        store,
+        config=cfg,
+        allow_local_fixture_scope=allow_local_scope,
+        use_agent_browser=use_real_browser,
+    )
     server = GatewayServer(handler, socket_path=Path(socket_path) if socket_path else None)
     try:
         asyncio.run(server.serve_forever())
@@ -535,6 +545,8 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     from hackbot.core.store import HuntStore
 
     cfg.ensure_dirs()
+    # Live orchestrator enables 0-token Stage-0 live collection unless explicitly disabled via HACKBOT_STAGE0_LIVE=0.
+    cfg.stage0_live_collect = os.environ.get("HACKBOT_STAGE0_LIVE", "1").strip() != "0"
     store = HuntStore(cfg.db_path, config=cfg)
     targets = [t for t in args.target if store.get_target(t)]
     if unknown := sorted(set(args.target) - set(targets)):
@@ -713,9 +725,15 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     adw.add_argument("--handle", default=None)
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
+    adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
+
+    s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
+    s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
+    s0.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/local fixture targets")
+    s0.add_argument("--offline", action="store_true", help="Compile from local artifacts only (no network)")
 
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
@@ -990,6 +1008,25 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return _host_hq(args, config, cl)
     if cmd == "intake":
         return _host_intake(args, config, cl)
+    if cmd == "stage0":
+        if cl.cap_token:
+            raise HbError("hb stage0 runs on the host, not in an agent sandbox")
+        from hackbot.core.store import HuntStore
+        from hackbot.surfaces.registry import load_surface_module
+
+        config.ensure_dirs()
+        store = HuntStore(config.db_path, config=config)
+        try:
+            st0 = load_surface_module("web", "stage0")
+            return st0.collect_live_stage0(
+                store,
+                config,
+                str(args.target_id),
+                allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
+                enable_network=not bool(args.offline),
+            )
+        finally:
+            store.close()
     if cmd == "session":
         return _host_session(args, config, cl)
     if cmd == "orchestrator":

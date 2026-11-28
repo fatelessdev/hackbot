@@ -263,9 +263,13 @@ class Orchestrator:
                     return
                 active += 1
                 self.launcher.prepare(tid)
-                # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
-                self.new_run(tid, "cartographer")
                 self.store.set_target_status(tid, "scouting")
+                web_pipe = load_surface_module("web", "pipeline")
+                if hasattr(web_pipe, "start_web_target"):
+                    web_pipe.start_web_target(self, tid)
+                else:
+                    # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
+                    self.new_run(tid, "cartographer")
                 self.store.append_event("target_started", {"target_id": tid, "surface_type": surface})
                 await self.flush()
                 continue
@@ -595,8 +599,28 @@ class Orchestrator:
 
     async def _watch_agent(self, run: Any, session: dict[str, Any] | None, now: float) -> None:
         rid = str(run["run_id"])
+        role = str(run["role"])
         if run["current_cand_id"] is None:
-            return  # waiting for the queue is idle, not stuck
+            # Non-candidate web roles (`cartographer`, `web_broad`, `web_deep`, `chainer`, and Var 07 micro-sprints)
+            # finish their turn without holding a candidate: inspect errors and invoke `on_web_run_turn_end`.
+            if role not in ("cartographer", "web_broad", "web_deep", "chainer"):
+                return  # waiting for the queue is idle, not stuck
+            end = turn_end(session)
+            if end is None or not self.answered(rid, end) or self.turn_seen.get(rid) == end[0]:
+                return
+            if self._own_interrupt(rid, end):
+                return
+            self.turn_seen[rid] = end[0]
+            self.store.update_run_sync(rid, last_seen_turn_ts=end[0])
+            why, kind = await self._turn_failed(run, end, role)
+            if why:
+                await self._handle_turn_failure(run, why, kind, now)
+                return
+            frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
+            web_pipe = load_surface_module("web", "pipeline")
+            if hasattr(web_pipe, "on_web_run_turn_end"):
+                web_pipe.on_web_run_turn_end(self, run, assistant_text(frame))
+            return
         end = turn_end(session)
         if end is not None and self.answered(rid, end) and self.turn_seen.get(rid) != end[0]:
             if self._own_interrupt(rid, end):

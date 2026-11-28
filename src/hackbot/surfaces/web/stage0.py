@@ -1,0 +1,521 @@
+"""Shared 0-Token Deterministic Live Stage-0 Host Collector (`surfaces/web/stage0.py`).
+
+Populates real live artifacts for ANY web target (Template 0, Variant 04 Solo, Variant 06 Decompile,
+Variant 07 AttackGraph) with ZERO LLM tokens while strictly enforcing ScopeChecker + public-IP/metadata
+SSRF guards + program safe-harbor headers (`programs.required_headers_json`):
+
+1. Seed hosts & base URLs from `programs.scope_json`.
+2. Optional passive OSINT (`subfinder`, `gau`) on public domains (never loopback), strictly scope-filtered.
+3. Curated `.well-known` & API schema probes (`robots.txt`, `sitemap.xml`, `openapi.json`, `swagger.json`,
+   `.well-known/openid-configuration`, `.well-known/jwks.json`, etc.) via scoped HTTP.
+4. Real Browser A SPA open (`AgentBrowserDriver` via `BrowserABroker(use_agent_browser=True)`) on up to 3
+   in-scope seed URLs: captures real HAR 1.2 flows, extracts `<script src>` URLs, and syncs cookies.
+5. Scoped JS & `.js.map` mirror into `<shared>/js/`.
+6. Offline 0-RPS decompile & static extraction: pure-Python `.js.map` unpack, `wakaru` unbundle,
+   `jsluice urls`/`secrets`, `ast-grep` sink scan, and `reconstruct_graphql()`.
+7. Merges discovered `hosts`, `routes`, `graphql_ops`, `sinks` into twin sidecars, writes
+   `<shared>/evidence-index.json` (with explicit `unknowns[]`), and compiles `<shared>/surface-dossier.md`.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin, urlparse
+
+from hackbot.core.models import Observation
+from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
+from hackbot.surfaces.web import js_intel
+from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
+from hackbot.surfaces.web.driver import compile_surface_dossier
+from hackbot.surfaces.web.scope import ScopeChecker
+
+if TYPE_CHECKING:
+    from hackbot.core.config import HackbotConfig
+    from hackbot.core.store import HuntStore
+
+_SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src=["']([^"']+)["']""", re.I)
+_JS_URL_RE = re.compile(r"""https?://[^\s"'<>]+\.(?:js|mjs)(?:\?[^\s"'<>]*)?""", re.I)
+_WELL_KNOWN_PATHS: tuple[str, ...] = (
+    "/robots.txt",
+    "/sitemap.xml",
+    "/openapi.json",
+    "/swagger.json",
+    "/api/openapi.json",
+    "/api-docs",
+    "/.well-known/openid-configuration",
+    "/.well-known/jwks.json",
+    "/.well-known/assetlinks.json",
+    "/.well-known/apple-app-site-association",
+)
+_PASSIVE_TIMEOUT_S = 25.0
+
+
+def _resolve_bin(configured: str) -> str | None:
+    if configured and Path(configured).exists():
+        return configured
+    if configured:
+        found = shutil.which(configured)
+        if found:
+            return found
+        name = Path(configured).name
+        if name != configured:
+            return shutil.which(name)
+    return None
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("localhost", "127.0.0.1", "::1") or h.endswith(".localhost")
+
+
+def _seed_entries(scope: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """Return `(seed_urls, seed_hosts, wildcard_domains)` from `scope_json['include']`."""
+    urls: list[str] = []
+    hosts: list[str] = []
+    wildcards: list[str] = []
+    for raw in scope.get("include") or []:
+        s = str(raw).strip()
+        if not s:
+            continue
+        if s.startswith("*."):
+            dom = s[2:].split("/", 1)[0].split(":", 1)[0].lower()
+            if dom and dom not in wildcards:
+                wildcards.append(dom)
+            continue
+        if "://" in s:
+            u = s.rstrip("/")
+            if u not in urls:
+                urls.append(u)
+            h = (urlparse(u).hostname or "").lower()
+            if h and "*" not in h and h not in hosts:
+                hosts.append(h)
+        else:
+            h = s.split("/", 1)[0].split(":", 1)[0].lower()
+            if h and "*" not in h:
+                if h not in hosts:
+                    hosts.append(h)
+                u = f"https://{h}"
+                if u not in urls:
+                    urls.append(u)
+    return urls, hosts, wildcards
+
+
+def _persist_http_obs(
+    store: "HuntStore",
+    cfg: "HackbotConfig",
+    target_id: str,
+    url: str,
+    method: str,
+    req_headers: dict[str, str],
+    resp: dict[str, Any],
+    *,
+    actor: str = "unauth",
+) -> str:
+    flow_id = new_ulid("flow_")
+    cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    fpath = cfg.flows_dir / f"{flow_id}.json.gz"
+    body = str(resp.get("body") or "")
+    ct = str(resp.get("content_type") or "")
+    status = int(resp.get("status") or 0)
+    with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+        gz.write(
+            json.dumps(
+                {
+                    "actor": actor,
+                    "url": url,
+                    "method": method,
+                    "status": status,
+                    "content_type": ct,
+                    "request_headers": req_headers,
+                    "response_headers": resp.get("headers") or {},
+                    "response_body": body,
+                },
+                ensure_ascii=True,
+            )
+        )
+    p = urlparse(url)
+    obs = Observation(
+        flow_id=flow_id,
+        ts=utc_now_iso(),
+        target_id=target_id,
+        actor_profile=actor,
+        host=p.hostname or "",
+        method=method,
+        path_shape=p.path or "/",
+        status=status,
+        content_type=ct,
+        body_hash=sha256_text(body)[:16],
+        body_len=len(body.encode("utf-8")),
+        entities_json="{}",
+        flow_file_ref=str(fpath),
+        scope_status="in_scope",
+    )
+    store.insert_observation(obs)
+    return flow_id
+
+
+def _run_passive_cmd(argv: list[str], *, timeout_s: float = _PASSIVE_TIMEOUT_S) -> list[str]:
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+
+
+def _extract_script_urls(base_url: str, html_text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _SCRIPT_SRC_RE.finditer(html_text or ""):
+        u = urljoin(base_url, m.group(1).strip())
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    for m in _JS_URL_RE.finditer(html_text or ""):
+        u = m.group(0).strip()
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def collect_live_stage0(
+    store: "HuntStore",
+    cfg: "HackbotConfig",
+    target_id: str,
+    *,
+    allow_local_fixture_scope: bool = False,
+    enable_network: bool = True,
+    use_agent_browser: bool | None = None,
+    max_seed_pages: int = 3,
+    max_well_known: int = 10,
+    max_js_mirror: int = 30,
+) -> dict[str, Any]:
+    """Run 0-LLM-token deterministic Stage-0 collection into `<shared>/` + SQLite + twin sidecars."""
+    from hackbot.gateway.server import default_http_transport
+
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    p = store.get_program(str(t["program_id"]))
+    if p is None:
+        raise KeyError(f"program for {target_id} not found")
+
+    handle = str(p["handle"])
+    scope = safe_json_loads(p["scope_json"], {})
+    checker = ScopeChecker(scope, str(p["approved_scope_hash"]), allow_local_fixture=allow_local_fixture_scope)
+    req_headers = dict(safe_json_loads(p["required_headers_json"], {}) or {})
+    shared = Path(str(t["shared_folder"]))
+    js_dir = shared / "js"
+    decompiled_dir = js_dir / "decompiled"
+    for d in (shared, js_dir, decompiled_dir, shared / "har", shared / "artifacts", shared / "scratch"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    seed_urls, seed_hosts, wildcard_domains = _seed_entries(scope)
+    discovered_hosts: list[str] = list(seed_hosts)
+    discovered_routes: list[str] = []
+    discovered_js_urls: list[str] = []
+    unknowns: list[str] = []
+    well_known_hits: list[dict[str, Any]] = []
+    browser_pages: list[dict[str, Any]] = []
+    mirrored_js: list[dict[str, Any]] = []
+
+    if os.environ.get("HACKBOT_STAGE0_OFFLINE") == "1":
+        enable_network = False
+
+    def _safe_http_get(url: str) -> dict[str, Any] | None:
+        if not checker.check_url(url).allowed:
+            return None
+        if not allow_local_fixture_scope:
+            try:
+                _verify_host_public(url)
+            except Exception as exc:
+                unknowns.append(f"blocked non-public host for {url}: {exc}")
+                return None
+        try:
+            headers = {"User-Agent": cfg.recon_user_agent, **req_headers}
+            if allow_local_fixture_scope:
+                import urllib.error
+                import urllib.request
+
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=min(cfg.http_timeout_seconds, 12.0)) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                        return {
+                            "status": int(resp.status),
+                            "headers": dict(resp.headers.items()),
+                            "content_type": str(resp.headers.get("Content-Type") or ""),
+                            "body": raw,
+                        }
+                except urllib.error.HTTPError as err:
+                    raw = err.read().decode("utf-8", errors="replace") if err.fp else ""
+                    return {
+                        "status": int(err.code),
+                        "headers": dict(err.headers.items()) if err.headers else {},
+                        "content_type": str(err.headers.get("Content-Type") or "") if err.headers else "",
+                        "body": raw,
+                    }
+            return default_http_transport("GET", url, headers, None, timeout_s=min(cfg.http_timeout_seconds, 12.0))
+        except Exception as exc:
+            unknowns.append(f"http GET {url} failed: {exc}")
+            return None
+
+    if enable_network:
+        # 1. Passive subdomain & historical URL discovery on public domains (never loopback)
+        public_domains = list(dict.fromkeys([*wildcard_domains, *[h for h in seed_hosts if not _is_loopback_host(h)]]))
+        subfinder = _resolve_bin(cfg.subfinder_bin)
+        if subfinder and public_domains:
+            for dom in public_domains[:2]:
+                try:
+                    for host in _run_passive_cmd([subfinder, "-silent", "-d", dom])[:100]:
+                        if checker.check_url(f"https://{host}").allowed and host not in discovered_hosts:
+                            discovered_hosts.append(host)
+                except Exception as exc:
+                    unknowns.append(f"subfinder failed on {dom}: {exc}")
+        elif public_domains and not subfinder:
+            unknowns.append("subfinder not available: passive subdomain discovery skipped")
+
+        gau = _resolve_bin(cfg.gau_bin)
+        if gau and public_domains:
+            for dom in public_domains[:2]:
+                try:
+                    for raw_u in _run_passive_cmd([gau, "--subs", "--threads", "2", dom])[:200]:
+                        if not checker.check_url(raw_u).allowed:
+                            continue
+                        pu = urlparse(raw_u)
+                        path = pu.path or "/"
+                        if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
+                            discovered_js_urls.append(raw_u)
+                        elif path not in discovered_routes and not path.endswith((".png", ".jpg", ".svg", ".css", ".woff2", ".ico")):
+                            discovered_routes.append(path)
+                except Exception as exc:
+                    unknowns.append(f"gau failed on {dom}: {exc}")
+
+        # 2. Curated .well-known & API schema probes (strictly scoped, respectful pacing on public hosts)
+        for base in seed_urls[:2]:
+            is_local = _is_loopback_host(urlparse(base).hostname or "")
+            for wk_path in _WELL_KNOWN_PATHS[:max_well_known]:
+                wk_url = base.rstrip("/") + wk_path
+                resp = _safe_http_get(wk_url)
+                if resp is None:
+                    continue
+                status = int(resp.get("status") or 0)
+                body = str(resp.get("body") or "")
+                if 200 <= status < 300 and body.strip():
+                    fid = _persist_http_obs(store, cfg, target_id, wk_url, "GET", req_headers, resp)
+                    well_known_hits.append({"url": wk_url, "status": status, "flow_id": fid, "bytes": len(body)})
+                    if wk_path not in discovered_routes:
+                        discovered_routes.append(wk_path)
+                if not is_local:
+                    time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
+
+        # 3. Real Browser A SPA load (captures rendered DOM, HAR 1.2 flows, JS bundles, cookies)
+        ab_bin = _resolve_bin(cfg.agent_browser_bin)
+        real_browser = (ab_bin is not None) if use_agent_browser is None else bool(use_agent_browser)
+        broker = BrowserABroker(store, config=cfg, use_agent_browser=real_browser)
+        for seed in seed_urls[:max_seed_pages]:
+            if not checker.check_url(seed).allowed:
+                continue
+            try:
+                res = broker.run_action(
+                    target_id,
+                    "user_a",
+                    "goto",
+                    {"url": seed},
+                    checker,
+                    workspace_dir=shared / "artifacts",
+                    required_headers=req_headers,
+                    allow_local_fixture_scope=allow_local_fixture_scope,
+                )
+                browser_pages.append({"url": seed, "ok": bool(res.get("ok")), "flows": len(res.get("flow_ids") or []), "real_browser": real_browser})
+                dom_text = str(res.get("dom_text") or "")
+                for js_u in _extract_script_urls(seed, dom_text):
+                    if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
+                        discovered_js_urls.append(js_u)
+            except Exception as exc:
+                unknowns.append(f"Browser A open {seed} failed: {exc}")
+
+        # Also fetch raw landing HTML once so `<script src>` tags are always harvested even if snapshot omits script elements
+        for seed in seed_urls[:max_seed_pages]:
+            resp = _safe_http_get(seed)
+            if resp and 200 <= int(resp.get("status") or 0) < 300:
+                body = str(resp.get("body") or "")
+                for js_u in _extract_script_urls(seed, body):
+                    if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
+                        discovered_js_urls.append(js_u)
+
+        # Pull any JS URLs captured in SQLite observations (e.g., HAR flows loaded dynamically by Chromium)
+        for obs in store.list_observations(target_id, limit=500):
+            fpath = Path(str(obs["flow_file_ref"]))
+            obs_url = ""
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8") as gz:
+                        obs_url = str(json.loads(gz.read()).get("url") or "")
+                except Exception:
+                    obs_url = ""
+            path_shape = str(obs["path_shape"] or "")
+            ct = str(obs["content_type"] or "")
+            if path_shape.startswith("/api/") and path_shape not in discovered_routes:
+                discovered_routes.append(path_shape)
+            if (path_shape.endswith((".js", ".mjs")) or "javascript" in ct) and obs_url:
+                if checker.check_url(obs_url).allowed and obs_url not in discovered_js_urls:
+                    discovered_js_urls.append(obs_url)
+
+        # 4. Scoped JS + .js.map mirror into `<shared>/js/`
+        for js_u in discovered_js_urls[:max_js_mirror]:
+            resp = _safe_http_get(js_u)
+            if not resp or not (200 <= int(resp.get("status") or 0) < 300):
+                continue
+            body = str(resp.get("body") or "")
+            fid = _persist_http_obs(store, cfg, target_id, js_u, "GET", req_headers, resp)
+            fname = js_intel._slug(js_u)
+            if not fname.endswith((".js", ".mjs")):
+                fname += ".js"
+            dest = js_dir / fname
+            dest.write_text(body, encoding="utf-8", errors="replace")
+            entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
+            map_resp = _safe_http_get(js_u + ".map")
+            if map_resp and int(map_resp.get("status") or 0) == 200:
+                map_body = str(map_resp.get("body") or "")
+                if map_body.strip().startswith("{"):
+                    (js_dir / (fname + ".map")).write_text(map_body, encoding="utf-8", errors="replace")
+                    entry["source_map"] = True
+            mirrored_js.append(entry)
+
+    # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
+    sourcemaps_unpacked = 0
+    for sm in sorted(js_dir.glob("*.map")):
+        try:
+            written = js_intel.unpack_sourcemap(sm.read_text(encoding="utf-8", errors="replace"), decompiled_dir / (sm.stem + "-src"))
+            sourcemaps_unpacked += len(written)
+        except Exception as exc:
+            unknowns.append(f"source map {sm.name} unpack failed: {exc}")
+
+    wakaru = _resolve_bin(cfg.wakaru_bin)
+    raw_js_files = [f for f in sorted(js_dir.glob("*.js")) if f.is_file()]
+    if wakaru and raw_js_files:
+        try:
+            subprocess.run(
+                [wakaru, "unpacker", str(js_dir), "--output", str(decompiled_dir / "wakaru")],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except Exception as exc:
+            unknowns.append(f"wakaru unbundle failed: {exc}")
+
+    all_js = sorted(f for f in js_dir.rglob("*") if f.is_file() and f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue"))
+    jsluice = _resolve_bin(cfg.jsluice_bin)
+    jsluice_urls: list[str] = []
+    if jsluice and all_js:
+        try:
+            proc = subprocess.run([jsluice, "urls", str(js_dir)], capture_output=True, text=True, timeout=30, check=False)
+            for ln in (proc.stdout or "").splitlines():
+                try:
+                    row = json.loads(ln)
+                    u = str(row.get("url") or "").strip()
+                    if u and u not in jsluice_urls:
+                        jsluice_urls.append(u)
+                    if u.startswith("/") and u not in discovered_routes:
+                        discovered_routes.append(u)
+                except ValueError:
+                    continue
+        except Exception as exc:
+            unknowns.append(f"jsluice urls failed: {exc}")
+
+    gql_ops: list[dict[str, str]] = []
+    seen_gql: set[tuple[str, str]] = set()
+    sinks: list[str] = []
+    for jf in all_js[:200]:
+        txt = jf.read_text(encoding="utf-8", errors="replace")
+        for op in js_intel.reconstruct_graphql(txt):
+            key = (op["type"], op["name"])
+            if key not in seen_gql:
+                seen_gql.add(key)
+                gql_ops.append(op)
+        for m in re.finditer(r"""["'`](/api/[A-Za-z0-9_./{}:-]+)["'`]""", txt):
+            rt = m.group(1)
+            if rt not in discovered_routes:
+                discovered_routes.append(rt)
+        for sink_name, pat in (
+            ("dangerouslySetInnerHTML", "dangerouslySetInnerHTML"),
+            ("innerHTML", ".innerHTML"),
+            ("postMessage", "postMessage("),
+            ("eval", "eval("),
+        ):
+            if pat in txt:
+                tag = f"{sink_name}@{jf.name}"
+                if tag not in sinks:
+                    sinks.append(tag)
+
+    # Merge into twin sidecars + write evidence-index.json + compile surface-dossier.md
+    if discovered_hosts:
+        store.merge_twin_sidecar(handle, "hosts", discovered_hosts)
+    if discovered_routes:
+        store.merge_twin_sidecar(handle, "routes", discovered_routes)
+    if gql_ops:
+        store.merge_twin_sidecar(handle, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
+    if sinks:
+        store.merge_twin_sidecar(handle, "sinks", sinks)
+
+    idx_path = shared / "evidence-index.json"
+    idx_payload = {
+        "generated_at": utc_now_iso(),
+        "target_id": target_id,
+        "llm_tokens_used": 0,
+        "network_enabled": enable_network,
+        "hosts": discovered_hosts[:100],
+        "routes": discovered_routes[:200],
+        "graphql_ops": gql_ops[:100],
+        "sinks": sinks[:100],
+        "well_known_hits": well_known_hits,
+        "browser_pages": browser_pages,
+        "mirrored_js": mirrored_js,
+        "sourcemaps_unpacked": sourcemaps_unpacked,
+        "jsluice_urls": jsluice_urls[:100],
+        "unknowns": unknowns[:40],
+    }
+    idx_path.write_text(json.dumps(idx_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+
+    dossier_path = compile_surface_dossier(store, target_id, shared)
+    store.append_event(
+        "stage0_collected",
+        {
+            "target_id": target_id,
+            "hosts": len(discovered_hosts),
+            "routes": len(discovered_routes),
+            "mirrored_js": len(mirrored_js),
+            "sourcemaps_unpacked": sourcemaps_unpacked,
+            "graphql_ops": len(gql_ops),
+            "llm_tokens_used": 0,
+        },
+    )
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "llm_tokens_used": 0,
+        "hosts": len(discovered_hosts),
+        "routes": len(discovered_routes),
+        "well_known_hits": len(well_known_hits),
+        "browser_pages": browser_pages,
+        "mirrored_js": len(mirrored_js),
+        "sourcemaps_unpacked": sourcemaps_unpacked,
+        "graphql_ops": len(gql_ops),
+        "sinks": len(sinks),
+        "evidence_index": str(idx_path),
+        "dossier_path": str(dossier_path),
+        "unknowns": unknowns,
+    }
