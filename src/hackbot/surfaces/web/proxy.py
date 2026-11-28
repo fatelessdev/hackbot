@@ -369,6 +369,9 @@ class WebScopeProxy:
         return proxy_env_vars(self.url, self.ca_bundle, allow_local_fixture_scope=self.allow_local_fixture_scope)
 
     async def start(self) -> dict[str, Any]:
+        import shlex
+        import shutil
+
         self._client = httpx.AsyncClient(
             verify=self.upstream_verify_tls,
             follow_redirects=False,
@@ -377,12 +380,24 @@ class WebScopeProxy:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
+        # Copy CA bundle into `<shared>/proxy-ca-bundle.pem` (always visible inside sandbox writableRoots!)
+        # and write `<shared>/proxy.env` so native curl/python3/agent-browser work on BOTH Nov-25 & v8 droid!
+        shared_ca = self.shared_folder / "proxy-ca-bundle.pem"
+        shutil.copyfile(self.ca_bundle, shared_ca)
+        os.chmod(shared_ca, 0o644)
+        env_map = proxy_env_vars(self.url, shared_ca, allow_local_fixture_scope=self.allow_local_fixture_scope)
+        proxy_env_path = self.shared_folder / "proxy.env"
+        proxy_env_path.write_text(
+            "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_map.items()),
+            encoding="utf-8",
+        )
         info = {
             "ok": True,
             "target_id": self.target_id,
             "proxy_url": self.url,
             "ca_cert": str(self.ca.cert_path),
-            "ca_bundle": str(self.ca_bundle),
+            "ca_bundle": str(shared_ca),
+            "proxy_env": str(proxy_env_path),
             "allow_local_fixture_scope": self.allow_local_fixture_scope,
             "started_at": utc_now_iso(),
         }
@@ -398,8 +413,9 @@ class WebScopeProxy:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-        with contextlib.suppress(OSError):
-            proxy_state_path(self.shared_folder).unlink(missing_ok=True)
+        for p in (proxy_state_path(self.shared_folder), self.shared_folder / "proxy.env"):
+            with contextlib.suppress(OSError):
+                p.unlink(missing_ok=True)
         self.ca.cleanup()
 
     def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:

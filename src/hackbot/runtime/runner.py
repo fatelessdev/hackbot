@@ -237,12 +237,27 @@ class Launcher:
                 sandbox["allowNetwork"] = False
                 sandbox.pop("proxyUrl", None)
                 sandbox.pop("proxyCaFile", None)
+            elif str(t["surface_type"]) in ("web", "mobile") and (shared / "proxy.env").is_file():
+                text += (
+                    "\n\n---\n"
+                    "## Native Web Network via Local Transparent Scope Proxy\n"
+                    f"- Direct network is enabled (`--share-net`, `$HOME` secrets hidden). Run `source {shared / 'proxy.env'}` "
+                    "before native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser` commands.\n"
+                    "- The proxy transparently enforces scope/redirects/SSRF/`/logout`, `<= 0.8 RPS/host` + WAF freeze, "
+                    "program safe-harbor headers, optional `-H 'X-HB-Actor: user_b'` session injection, and stamps "
+                    "`X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
+                )
             if str(t["surface_type"]) in ("code", "web3"):
                 seeds = load_surface_module("code", "seeds")
                 err = await asyncio.to_thread(seeds.sync_role_cache, self.cfg.var_dir, program_of(self.store, tid), Path(str(sandbox["cacheDir"])))
                 if err:
                     self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
-            sandbox_wire = {k: v for k, v in sandbox.items() if k != "surface"}
+            # Compatible with currently installed Nov-25 droid `.strict()` HbSandbox schema unless HACKBOT_DROID_V8_SANDBOX=1.
+            if os.environ.get("HACKBOT_DROID_V8_SANDBOX", "0") == "1":
+                sandbox_wire = dict(sandbox)
+            else:
+                _v7_keys = {"allowNetwork", "cacheDir", "toolsDir", "hostsFile", "readOnlyRoots", "writableRoots", "cgroupSlice", "cargoTargetDir"}
+                sandbox_wire = {k: v for k, v in sandbox.items() if k in _v7_keys}
             ds = build_airgap_droid_session(
                 role=role,
                 allowed_skills=prompts.skills_for(role),
