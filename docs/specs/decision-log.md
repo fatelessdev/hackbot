@@ -230,6 +230,16 @@
   - **PASS:** Droid `bun test src/sandbox/hackbotAirgapPolicy.test.ts` (`12/12` pass); live `/home/fate1ess/.local/bin/droid exec` `initialize_session` accepts v8 `hbSandbox` (`proxyUrl`/`proxyCaFile`/`proxyNoProxy`/`socketPath`); `test_launcher_sends_v8_proxy_sandbox_fields_by_default`, `test_live_prod_wiring.py`, `test_ipc_tokens_and_profile.py`, `test_architecture_boundaries.py`, and all 3 worktrees pass `100%`; `/opt/hb-tools/bin/hb` rebuilt and verified.
   - **FAIL:** Any Zod schema rejection by installed `droid`, any failing test across any of the 4 branches, or any role missing standard CLI/file/script tools.
 
+## Turn 22 — `AGENTS.md` Engineering Constitution, Zero-Fallback Purge & Spec ↔ Code 1:1 Alignment
+- **Created `AGENTS.md` (repo root):** Encoded the 4 standing engineering rules: (1) `# Be ambitious` 4-question deeper-not-bigger protocol; (2) NO FALLBACKS, NO BACKWARD COMPATIBILITY SHIMS; (3) Droid-first harness architecture, Spec ↔ Code 1:1 parity, decision-log continuity, modularity, and never sandbagging frontier agents; (4) Boy-Scout surfacing of adjacent issues at the end of every response.
+- **Applied Immediately Across Repo (Zero Fallbacks + 1:1 Specs):**
+  - Deleted `<shared>/proxy.env` fallback generation/cleanup from `surfaces/web/proxy.py`, deleted `HACKBOT_DROID_V8_SANDBOX` Nov-25 compat strip from `runtime/runner.py`, and removed all `proxy.env` references from all 8 `skills/bb-web-*/SKILL.md`, `docs/specs/prompts-web.md`, `tests/web/test_web_proxy.py`, and `tests/web/test_pipeline_web.py`.
+  - Updated `docs/specs/architecture.md` (§1.1, §3.1, §3.2) and `docs/specs/templates/tool-and-skill-delivery.md` (§3) to match v8 code 1:1 (transparent auto-injected `WebScopeProxy`, uniform non-crippling `BASE_CLI_TOOLS` policy, retired legacy RPC wrappers). Updated `config.py:1` and `store.py:1` docstrings to v8.
+  - Rebuilt `/opt/hb-tools/bin/hb` zipapp and merged cleanly across all 3 worktrees (`var-04-solo`, `var-06-decompile`, `var-07-graph`).
+- **Turn 22 External Check — PASS:**
+  - **PASS:** `grep -rn "proxy\.env\|HACKBOT_DROID_V8_SANDBOX\|Nov-25" src/ skills/ docs/specs/prompts-web.md tests/` returns `ZERO_MATCHES`; all 8 `skills/bb-web-*/SKILL.md` pass YAML + `<= 200` char description + line-cap checks; `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0`); `/opt/hb-tools/bin/hb` rebuilt and verified.
+  - **FAIL:** Any surviving `proxy.env` or `HACKBOT_DROID_V8_SANDBOX` fallback in `src/`/`skills/`/`tests/`, any failing test in any branch, or any skill exceeding its budget.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

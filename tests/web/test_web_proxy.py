@@ -305,7 +305,8 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
             assert sb_deep["proxyUrl"] == proxy.url
             shared_dir = Path(str(store.get_target(tid)["shared_folder"]))
             assert sb_deep["proxyCaFile"] == str(shared_dir / "proxy-ca-bundle.pem")
-            assert (shared_dir / "proxy.env").is_file()
+            assert (shared_dir / "proxy.json").is_file()
+            assert not (shared_dir / "proxy.env").exists()
             assert "hostsFile" not in sb_deep
             sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate")
             assert sb_fg["allowNetwork"] is False

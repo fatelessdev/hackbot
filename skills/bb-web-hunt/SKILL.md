@@ -14,7 +14,7 @@ All live HTTP/HTTPS/browser traffic routes through Hackbot's local transparent s
 Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops, and session metadata into `<shared>/surface-dossier.md` and `<shared>/js/`. Read `<shared>/surface-dossier.md`, `hb scope`, `hb session list`, and `hb obj list` first.
 
 ## 2. Actual Tools & CLI Commands
-- **Native HTTP & Browser (auto-proxied):** Run `curl`, `python3` (`httpx`/`requests`), or `agent-browser --proxy "$HB_PROXY_URL"` directly — proxy env is pre-set (fallback: `<shared>/proxy.env`). Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
+- **Native HTTP & Browser (auto-proxied):** Run `curl`, `python3` (`httpx`/`requests`), or `agent-browser --proxy "$HB_PROXY_URL"` directly — `HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE`/`HB_PROXY_URL` are auto-exported in every shell command. Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
 - **Specialized Gateway CLI (`hb`):**
   - `hb sweep <target> --mode authz-matrix|fk-graft|workflow|soft404|error-precedence`
   - `hb race <url> -X POST --actor user_a --count 8 --body '...'` (single synchronized `<= 10` burst)

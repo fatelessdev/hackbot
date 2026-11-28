@@ -1,4 +1,4 @@
-"""SQLite WAL store for Hackbot v7 (`hackbot-implementation-spec.md` §2), `facts_fts`, the target brief and sidecars."""
+"""Thread-safe SQLite WAL store for Hackbot v8, `facts_fts`, the target brief, and sidecars."""
 
 from __future__ import annotations
 

@@ -23,7 +23,7 @@
 > Read `<shared folder>/surface-dossier.md` and `hb scope` first. Shared folder: `<shared folder>`.
 >
 > 1. Audit decompiled JS/WASM in `<shared folder>/js/` offline (`0 RPS`, using `Read`/`Grep`/`ast-grep`) for client-only guards, dark-launch flags, hidden routes, GraphQL operations, and DOM sinks.
-> 2. Verify concrete issues through `source <shared folder>/proxy.env` (`curl`, `python3`, `agent-browser`) with canary read-back, real browser capture/screenshot, `hb oob` for blind callbacks, plus a negative control `flow_id` (if your role runs in 0-RPS offline mode, skip live verification and write ranked code-backed leads for `web_deep`).
+> 2. Verify concrete issues directly via auto-proxied `curl`, `python3`, or `agent-browser --proxy "$HB_PROXY_URL"` with canary read-back, real browser capture/screenshot, `hb oob` for blind callbacks, plus a negative control `flow_id` (if your role runs in 0-RPS offline mode, skip live verification and write ranked code-backed leads for `web_deep`).
 > 3. File each confirmed bug **immediately** via `hb candidate add <shared folder>/scratch/cand-<slug>.md` with verified `flow_id`s/`oob_hit_id`s/artifacts. Park real sub-bar primitives in `<shared folder>/primitives.md` as 1-line `VERIFIED(flow_id)` entries.
 
 ---

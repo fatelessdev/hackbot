@@ -1,4 +1,4 @@
-"""Runtime configuration, paths, rate limits, and 3-tier tool contracts for Hackbot v7.2."""
+"""Runtime configuration, paths, rate limits, and uniform Droid tool policy for Hackbot v8."""
 
 from __future__ import annotations
 

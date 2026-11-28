@@ -74,19 +74,13 @@ Reading Droid's actual source code exposed a critical contract:
 
 ---
 
-## 3. Exact Per-Role Tool Allowlist (`restrictToolIds` Matrix)
+## 3. Uniform Non-Crippling Tool Policy (`restrictToolIds` — Updated v8)
 
-Never give a judge offensive recon tools or give a Stage-0 mapper race-condition tools:
+Every Hackbot role receives the **full standard coding/CLI/file/search/script/structured-output toolset** (`BASE_CLI_TOOLS` in `src/hackbot/core/config.py`: `read-cli`, `edit-cli`, `create-cli`, `apply-patch-cli`, `grep_tool_cli`, `glob-search-cli`, `ls-cli`, `execute-cli`, `script-cli`, `wait-for-script-cli`, `skill`, `todo_write`, `structured-output-cli`, `tool-search-cli`, plus `web_search` on live roles).
 
-| Role | Always-Loaded Core Tools (Tier 1) | Deferred Tools Allowed (Tier 2) | Local File / Shell (`Execute`) | `StructuredOutput` |
-|---|---|---|---|---|
-| **`cartographer` (Stage 0)** | `hb_http`, `hb_browse`, `hb_state`, `hb_finding` | `hb_sweep_authz_fk_workflow`, `hb_recon_js_subdomains` | `Read`, `Grep`, `Glob`, `Create`, `Execute`, `Script` | Off |
-| **`web_broad` (Stage 1A / Code Analyst)** | `hb_http`, `hb_browse`, `hb_state`, `hb_finding` | `hb_sweep_authz_fk_workflow`, `hb_oob_canary`, `hb_recon_js_subdomains` | `Read`, `Grep`, `Glob`, `Create`, `Execute`, `Script` | Off |
-| **`web_deep` (Stage 1B Opus)** | `hb_http`, `hb_browse`, `hb_state`, `hb_finding` | `hb_sweep_authz_fk_workflow`, `hb_race_burst`, `hb_oob_canary`, `hb_recon_js_subdomains` | `Read`, `Grep`, `Glob`, `Create`, `Execute`, `Script` | Off |
-| **`verifier` (Pass A Opus)** | `hb_http` *(obs_get + max 1 safe replay)*, `hb_state`, `hb_finding` | *None* | `Read`, `Grep` *(read-only `body_file`/screenshots)* | **ON** |
-| **`jury_tier1` (Variant 05 Cheap Jury)** | *None (0 tool loops!)* | *None* | *None (stripped Evidence Packet only)* | **ON** |
-| **`chainer` (Pass B Opus)** | `hb_http`, `hb_browse`, `hb_state`, `hb_finding` | `hb_sweep_authz_fk_workflow`, `hb_race_burst`, `hb_oob_canary` | `Read`, `Grep`, `Glob`, `Create`, `Execute`, `Script` | Off |
-| **`final_gate` (Stage 3 Neon)** | `hb_http` *(obs_get only)*, `hb_state`, `hb_finding` *(verdict_set)* | *None* | `Read` *(report + proof artifacts only)* | **ON** |
+- **No per-role tool crippling:** Judges (`verifier`, `jury`, `final_gate`) and offline analysts (`web_broad` in Variant 06) keep full `Execute`/`Read`/`Edit`/`Create`/`Grep`/`Glob`/`LS` access so they can run `hb obs get`, `hb candidate show`, and `hb verdict` without friction.
+- **No redundant `hb_*` wrapper tool bloat:** Live HTTP/browser traffic uses native `curl`/`python3`/`agent-browser --proxy "$HB_PROXY_URL"` via v8 Droid's auto-exported `WebScopeProxy` env (`HbSandbox.proxyUrl`/`proxyCaFile`), while state, findings, sweeps, races, OOB, and JWT/Protobuf run via the `/opt/hb-tools/bin/hb` CLI.
+- **Minimal meaningful exclusions only:** `hackbot-airgap` keeps out the 4 host-breaking tools (`ask-user`, `fetch-url`, `search_sessions_cli`, `automation-*` + MCP); `bwrap` (`allowNetwork=False`) physically enforces offline roles (`final_gate`, `jury`, Variant 06 `web_broad`, code `prover`/`checker`) with `web_search` omitted only for offline roles.
 
 ---
 

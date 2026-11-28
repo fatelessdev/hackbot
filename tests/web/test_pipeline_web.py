@@ -395,7 +395,10 @@ def test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_networ
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
     shared = Path(store.get_target(tid)["shared_folder"])
-    (shared / "proxy.env").write_text("export HTTP_PROXY=http://127.0.0.1:18080\n", encoding="utf-8")
+    (shared / "proxy.json").write_text(
+        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(shared / "proxy-ca-bundle.pem")}),
+        encoding="utf-8",
+    )
 
     seed_run(store, run_id="run_d1", target_id=tid, role="web_deep")
     cid = store.add_candidate(

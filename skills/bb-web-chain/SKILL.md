@@ -20,11 +20,11 @@ Look for complementary pairs where Primitive A's output satisfies Primitive B's 
 - Admin-only Stored XSS (`policy`) + CSRF/BFLA on admin endpoint → **Privilege Escalation**.
 
 ## 2. `guard-holds` Sibling & Version Sweeping
-Every `guard-holds` entry proves an **inline** check rather than global middleware. Use `hb sweep` and proxy `curl` (`source <shared>/proxy.env`) to test every sibling path where a developer likely forgot that check:
+Every `guard-holds` entry proves an **inline** check rather than global middleware. Use `hb sweep` and auto-proxied `curl` to test every sibling path where a developer likely forgot that check:
 - API version drift (`v2` guarded → check `v1`, `beta`, `internal`, `mobile` routes in `var/twins/`).
 - Alternate verbs & entrypoints (`GET` guarded → check `POST`/`PATCH`, `/export`, `/bulk`, `/batch`, `/preview`, `/webhook`, GraphQL mutations, and nested resolvers).
 - Workflow transitions (`hb sweep <workflow_id> --mode workflow` Step-Skip / Replay-After-Revoke).
 
 ## 3. Proof & Filing
-- Actively prove every hypothesized chain live through `source <shared>/proxy.env` (`curl`/`python3`/`agent-browser`) and `hb sweep` / `hb race` / `hb oob`.
+- Actively prove every hypothesized chain live through auto-proxied `curl`/`python3`/`agent-browser --proxy "$HB_PROXY_URL"` and `hb sweep` / `hb race` / `hb oob`.
 - File **only** genuinely distinct new chains or newly broken sibling endpoints (`chain_of: [id1, id2]`) via `hb candidate add` + `hb verdict <N>` with full `flow_id`s, negative control, and draft `report-<N>.md` (routed to `final_gate`). Never re-file duplicates.
