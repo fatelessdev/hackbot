@@ -303,3 +303,83 @@ def test_web_pipeline_routing_settled_ledger_filtering_lazy_dispatch_and_neon_id
     assert "final_gate" in roles_spawned
     assert "chainer" in roles_spawned
     assert store.get_target(tid)["status"] == "chaining"
+
+
+def test_web_deep_draft_report_handoff_and_final_gate_approval(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    seed_run(store, run_id="run_deep_draft", target_id=tid, role="web_deep")
+    seed_run(store, run_id="run_fg_draft", target_id=tid, role="final_gate")
+    deep_run = store.get_run("run_deep_draft")
+    fg_run = store.get_run("run_fg_draft")
+
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=deep_run,
+        title="Admin audit-log JWT alg=none bypass",
+        locations=["GET /api/v1/admin/audit-log"],
+        shipped_version="live",
+        attacker_story="alg=none bypass returns admin audit log",
+    )
+    _msg, route = record_web_verdict(
+        store,
+        deep_run,
+        cid,
+        "proved",
+        "Verified alg=none bypass with negative control",
+        report=("Admin audit-log JWT alg=none bypass", "# Title\n\nDetailed steps and impact."),
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-347",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_jwt_1"], "control_flows": ["flow_jwt_ctl"]}),
+    )
+    assert route.status == "tiebreak"
+    assert store.get_draft(cid) is not None
+
+    prompt_msg = prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), fg_run)
+    rep_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{cid}.md"
+    assert rep_path.is_file()
+    assert str(rep_path) in prompt_msg
+
+    msg2, route2 = record_web_verdict(
+        store,
+        store.get_run("run_fg_draft"),
+        cid,
+        "proved",
+        "Independent check confirmed",
+        report=("Admin audit-log JWT alg=none bypass", "# Title\n\nDetailed steps and impact."),
+        filing=("approve", None),
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-347",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_jwt_1"], "control_flows": ["flow_jwt_ctl"]}),
+    )
+    assert route2.status == "reported"
+    assert "cleared to file" in msg2
+    rep = store.report_for(cid)
+    assert rep is not None and rep["neon_verdict"] == "SUBMIT_APPROVED"
+
+
+def test_actor_jwt_cli_and_dossier_surface(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import base64
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+    from hackbot.surfaces.web.jwt_proto import handle_jwt_op
+
+    _prog, tid = seed_web_target(store)
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode()
+    pld = base64.urlsafe_b64encode(b'{"sub":"u_alice","role":"customer"}').rstrip(b"=").decode()
+    tok = f"{hdr}.{pld}.fakesig"
+    store.save_session(tid, "user_a", cookies={}, headers={"Authorization": f"Bearer {tok}"}, jwt_raw=tok, status="valid")
+    seed_run(store, run_id="run_jwt_act", target_id=tid, role="web_deep")
+    run = store.get_run("run_jwt_act")
+
+    insp = handle_jwt_op({"action": "inspect", "actor": "user_a"}, store=store, run=run)
+    assert insp["ok"] is True and insp["alg"] == "HS256" and insp["claims"]["role"] == "customer"
+    tamp = handle_jwt_op({"action": "tamper", "actor": "user_a", "mode": "alg_none", "claims": {"role": "admin"}}, store=store, run=run)
+    assert tamp["ok"] is True and tamp["variants"]["alg_none"]["token"].endswith(".")
+
+    shared = Path(store.get_target(tid)["shared_folder"])
+    dossier = compile_surface_dossier(store, tid, shared).read_text(encoding="utf-8")
+    assert "auth=`JWT`" in dossier and "alg=`HS256`" in dossier and "--actor user_a" in dossier

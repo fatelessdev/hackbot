@@ -316,6 +316,10 @@ class V7Ops:
             rep = self.store.report_for(int(cand["cand_id"]))
             if rep is not None:
                 out["report"] = {"title": rep["title"], "neon_verdict": rep["neon_verdict"], "operator_status": rep["operator_status"]}
+            if run is not None and str(run["role"]) == "final_gate":
+                draft = self.store.get_draft(int(cand["cand_id"]))
+                if draft is not None:
+                    out["draft_report"] = {"title": draft["title"], "markdown": draft["markdown"]}
         return out
 
     @staticmethod

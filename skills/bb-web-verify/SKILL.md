@@ -11,14 +11,14 @@ enabled: true
 Protect researcher Signal and Reputation. Treat every hunter claim as guilty until raw host-recorded gateway evidence proves it beyond doubt.
 
 ## 1. Triager Kill Checklist (Reject Unless ALL 5 Pass)
-1. **Gateway Proof Integrity:** Every claimed HTTP status, leaked value, XSS `dialog`/DOM execution, or OOB callback maps to an immutable host-recorded `flow_id`, `oob_hit_id`, or screenshot for this target (`hb_http(obs_get)` / `Read(body_file)`). Reject prose-only claims.
+1. **Gateway Proof Integrity:** Every claimed HTTP status, leaked value, browser execution, or OOB callback maps to an immutable host-recorded `flow_id`, `oob_hit_id`, or screenshot for this target (`hb obs get <flow_id>` / `Read(body_file)`). Reject prose-only claims.
 2. **Negative Control:** Evidence proves the resource/action is not intentionally public, self-owned, or a harmless `EMPTY_200_NOOP` (e.g., `user_a` read-back proves `user_b`'s mutation persisted; unauth/baseline returns `401`/`403`).
-3. **Scope, Exclusions & `Judged by its Patch`:** Check `hb_state(scope)`. Ask: *what is the real fix?* Drop if the fix is an excluded class (missing headers/CSP/HSTS, self-XSS, clickjacking, logout CSRF, email enumeration, rate-limit/DoS, admin-trust, intended multi-tenant visibility).
+3. **Scope, Exclusions & `Judged by its Patch`:** Check `hb scope`. Ask: *what is the real fix?* Drop if the fix is an excluded class (missing headers/CSP/HSTS, self-XSS, clickjacking, logout CSRF, email enumeration, rate-limit/DoS, admin-trust, intended multi-tenant visibility).
 4. **Observed-Impact CVSS 3.1 Only:** Score `C`/`I`/`A`/`S:C` strictly from what the proof directly demonstrated — never from hypothetical downstream impact (e.g., bare OOB DNS ping alone is NOT High SSRF without internal data/action proof). Reflect real `AV`/`AC`/`PR`/`UI`.
 5. **Re-Probe Discipline (Pass A Only):** Replay **at most once** only when safe and idempotent; never break one-shot tokens or trigger WAF freezes. (`final_gate` is strictly read-only.)
 
 ## 2. Verdicts & `primitive_summary` Discipline (Pass A)
-Submit via `hb_finding(verdict_set)` / `StructuredOutput`:
+Submit via `hb verdict <N> <notes>/verdict-<N>.md`:
 - **`proved`:** Attach clean redacted report (`report-<N>.md`, zero `/home/...` paths, zero raw cookies/JWTs/PII) with verified `proof_flows`, `control_flows`, `severity`, `cvss`, and `cwe`.
 - **`drop` / `unproved`:**
   - If the behavior is **real** (sub-bar `bar`/`drop-list`, excluded `policy`, inline `guard-holds` showing manual authz check, `duplicate` sibling sink, or `unproved` missing 1 precondition) → write a factual 1-line `primitive_summary` citing `flow_id` (fuels Pass B Chainer!).

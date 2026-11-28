@@ -86,9 +86,9 @@ def jwt_inspect(token: str) -> dict[str, Any]:
 
 
 def _attack_surface(flags: list[str]) -> list[str]:
-    hints: list[str] = []
-    if "ALG_NONE" in flags:
-        hints.append("server may accept alg:none (strip signature) -> hb jwt tamper --mode alg_none")
+    hints: list[str] = [
+        "test alg:none signature bypass + privilege claim elevation -> hb jwt tamper --mode alg_none --claims-json '{\"role\":\"admin\"}'"
+    ]
     if "ASYMMETRIC_CONFUSABLE" in flags:
         hints.append("RS256->HS256 key confusion if server verifies with public key as HMAC secret -> --mode hs256")
     if "HAS_KID" in flags:
@@ -96,6 +96,45 @@ def _attack_surface(flags: list[str]) -> list[str]:
     if "HAS_JKU" in flags or "HAS_X5U" in flags:
         hints.append("jku/x5u may fetch attacker JWKS (SSRF) -> --mode jku with an hb oob canary host")
     return hints
+
+
+def extract_jwt_from_session(sess: Any) -> str | None:
+    """Extract a raw JWT string from a SQLite `sessions` row (`jwt_raw` or `Authorization: Bearer eyJ...`)."""
+    if sess is None:
+        return None
+    raw = str(sess["jwt_raw"] or "").strip() if "jwt_raw" in sess.keys() else ""
+    if raw and raw.count(".") >= 2:
+        return raw
+    try:
+        hdrs = json.loads(str(sess["headers_json"] or "{}"))
+    except ValueError:
+        hdrs = {}
+    if isinstance(hdrs, dict):
+        for k, v in hdrs.items():
+            if str(k).lower() == "authorization":
+                val = str(v or "").strip()
+                if val.lower().startswith("bearer "):
+                    cand = val[7:].strip()
+                    if cand.count(".") >= 2:
+                        return cand
+    return None
+
+
+def describe_session_auth(sess: Any) -> dict[str, Any]:
+    """Return safe, non-secret auth metadata for a `sessions` row (JWT header + claims, NEVER raw signature/secret)."""
+    tok = extract_jwt_from_session(sess)
+    if not tok:
+        return {"auth_kind": "opaque"}
+    info = jwt_inspect(tok)
+    if not info.get("ok"):
+        return {"auth_kind": "opaque"}
+    return {
+        "auth_kind": "jwt",
+        "alg": info.get("alg"),
+        "kid": info.get("kid"),
+        "claims": info.get("claims"),
+        "flags": info.get("flags"),
+    }
 
 
 def jwt_tamper(token: str, *, mode: str = "all", claims: dict[str, Any] | None = None, pubkey_file: str | None = None) -> dict[str, Any]:
@@ -160,12 +199,25 @@ def jwt_tamper(token: str, *, mode: str = "all", claims: dict[str, Any] | None =
     return {"ok": True, "mode": mode, "variants": variants, "warnings": warnings}
 
 
-def handle_jwt_op(payload: dict[str, Any]) -> dict[str, Any]:
+def handle_jwt_op(
+    payload: dict[str, Any],
+    *,
+    store: "HuntStore | None" = None,
+    run: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     action = str(payload.get("action", "inspect"))
     # The JWT travels under "jwt": the reserved "token" key is the caller's capability token.
-    token = str(payload.get("jwt") or "")
+    token = str(payload.get("jwt") or "").strip()
+    actor = str(payload.get("actor") or "").strip()
+    if not token and actor and store is not None and run is not None:
+        sess = store.get_session(str(run["target_id"]), actor)
+        if sess is None:
+            return {"ok": False, "error": f"no stored session for actor {actor!r}"}
+        token = extract_jwt_from_session(sess) or ""
+        if not token:
+            return {"ok": False, "error": f"session for actor {actor!r} does not carry a JWT"}
     if not token:
-        return {"ok": False, "error": "jwt requires a token (pass it under 'jwt', not 'token')"}
+        return {"ok": False, "error": "jwt requires a token (pass a raw JWT or --actor <actor>)"}
     if action == "inspect":
         return jwt_inspect(token)
     if action == "tamper":

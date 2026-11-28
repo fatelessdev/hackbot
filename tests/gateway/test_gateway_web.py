@@ -258,6 +258,44 @@ def test_the_address_checked_is_the_address_used(monkeypatch: pytest.MonkeyPatch
         asyncio.run(gateway.async_http_request("GET", "https://api.example.com/x", {}, None))
 
 
+def test_loopback_blocked_by_default_but_reachable_under_fixture_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production SSRF guard still blocks loopback; the test-mode fixture exemption permits it
+    so local benchmark labs (eval4 A/B) are reachable through the gateway transport."""
+    from hackbot.gateway import server as gateway
+
+    seen: dict[str, Any] = {}
+
+    class Session:
+        def __init__(self, **kw: Any) -> None:
+            seen.update(kw)
+
+        async def __aenter__(self) -> "Session":
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+        async def request(self, *_a: Any, **_k: Any) -> Any:
+            return type("R", (), {"status_code": 200, "headers": {}, "text": "ok"})()
+
+    async def loopback(_h: str, _p: int) -> list[str]:
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
+    monkeypatch.setattr(gateway, "resolve_for_pin", loopback)
+
+    # Default: loopback is a blocked address (production SSRF protection unchanged).
+    with pytest.raises(PermissionError):
+        asyncio.run(gateway.async_http_request("GET", "http://127.0.0.1:18881/", {}, None))
+
+    # Fixture scope: loopback is reachable and the request is pinned to 127.0.0.1.
+    resp = asyncio.run(
+        gateway.async_http_request("GET", "http://127.0.0.1:18881/", {}, None, allow_local_fixture_scope=True)
+    )
+    assert resp["status"] == 200
+    assert seen["curl_options"][gateway.CurlOpt.RESOLVE] == ["127.0.0.1:18881:127.0.0.1"]
+
+
 def test_quoted_values_in_the_operators_env_file_are_read_as_systemd_reads_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from hackbot import cli as hb
 
@@ -269,3 +307,69 @@ def test_quoted_values_in_the_operators_env_file_are_read_as_systemd_reads_them(
     monkeypatch.delenv("HACKBOT_X", raising=False)
     hb._load_operator_env()
     assert os.environ["HACKBOT_BRAKE2"] == "m|muse|acp.daemon-droid" and os.environ["HACKBOT_X"] == "y"
+
+
+def test_race_shared_burst_blocks_loopback_by_default_and_allows_fixture_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hackbot.gateway import server as gateway
+    from hackbot.surfaces.web import race
+
+    class Session:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "Session":
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+        async def request(self, *_a: Any, **_k: Any) -> Any:
+            return type("R", (), {"status_code": 200, "headers": {}, "text": '{"ok":true}'})()
+
+    async def loopback(_h: str, _p: int) -> list[str]:
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
+    monkeypatch.setattr(gateway, "resolve_for_pin", loopback)
+
+    handler_prod = type("H", (), {"allow_local_fixture_scope": False, "config": type("C", (), {"http_timeout_seconds": 5.0})()})()
+    with pytest.raises(PermissionError):
+        asyncio.run(race._shared_session_burst(handler_prod, "POST", "http://127.0.0.1:18882/redeem", {}, "{}", 2, []))
+
+    handler_fix = type("H", (), {"allow_local_fixture_scope": True, "config": type("C", (), {"http_timeout_seconds": 5.0})()})()
+    res = asyncio.run(race._shared_session_burst(handler_fix, "POST", "http://127.0.0.1:18882/redeem", {}, "{}", 3, []))
+    assert len(res) == 3 and all(r["status"] == 200 for r in res)
+
+
+def test_hunt_store_locked_connection_handles_concurrent_threads(tmp_path: Path) -> None:
+    import concurrent.futures
+    from hackbot.core.config import HackbotConfig
+    from hackbot.core.store import HuntStore
+    from tests.seed import seed_run, seed_web_target
+
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        _pid, tid = seed_web_target(store)
+        seed_run(store, run_id="run_conc", target_id=tid, role="web_deep")
+        run = store.get_run("run_conc")
+
+        def worker(i: int) -> int:
+            cid = store.add_candidate(
+                target_id=tid,
+                reporter=run,
+                title=f"Concurrent cand {i}",
+                locations=[f"/api/item/{i}"],
+                shipped_version="live",
+                attacker_story=f"story {i}",
+            )
+            c = store.get_candidate(cid)
+            assert c is not None and c["title"] == f"Concurrent cand {i}"
+            return cid
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            ids = list(ex.map(worker, range(16)))
+        assert len(set(ids)) == 16
+    finally:
+        store.close()

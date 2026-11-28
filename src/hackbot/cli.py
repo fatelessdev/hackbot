@@ -619,14 +619,22 @@ def _host_session(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) ->
         if args.sub == "set":
             cookies = json.loads(args.cookies_json) if args.cookies_json else {}
             headers = _parse_headers(args.header)
+            jwt_raw: str | None = None
+            for hk, hv in headers.items():
+                if hk.lower() == "authorization" and hv.lower().startswith("bearer "):
+                    cand = hv[7:].strip()
+                    if cand.count(".") >= 2:
+                        jwt_raw = cand
+                        break
             store.save_session(
                 args.target,
                 args.actor,
                 cookies=cookies,
                 headers=headers,
+                jwt_raw=jwt_raw,
                 status="valid",
             )
-            return {"ok": True, "target_id": args.target, "actor": args.actor, "status": "valid"}
+            return {"ok": True, "target_id": args.target, "actor": args.actor, "status": "valid", "has_jwt": bool(jwt_raw)}
         if args.sub == "check":
             rows = store.list_sessions(args.target)
             return {
@@ -762,9 +770,12 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     # jwt & proto
     jwt_p = _add("jwt", help="Offline JWT inspection and mutation generator")
     jwt_sub = jwt_p.add_subparsers(dest="sub", required=True)
-    jwt_sub.add_parser("inspect").add_argument("token")
+    jwt_i = jwt_sub.add_parser("inspect")
+    jwt_i.add_argument("token", nargs="?", default=None)
+    jwt_i.add_argument("--actor", default=None, help="Inspect JWT from a stored actor session (e.g. user_a)")
     jwt_t = jwt_sub.add_parser("tamper")
-    jwt_t.add_argument("token")
+    jwt_t.add_argument("token", nargs="?", default=None)
+    jwt_t.add_argument("--actor", default=None, help="Tamper JWT from a stored actor session (e.g. user_a)")
     jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "claim"))
     jwt_t.add_argument("--claims-json", default=None)
     jwt_t.add_argument("--pubkey-file", default=None)
@@ -1026,9 +1037,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return cl.call("js_extract", path=_abs(args.path), diff_prev=bool(args.diff_prev))
     if cmd == "jwt":
         if args.sub == "inspect":
-            return cl.call("jwt", action="inspect", jwt=args.token)
+            return cl.call("jwt", action="inspect", jwt=args.token, actor=args.actor)
         claims = json.loads(args.claims_json) if args.claims_json else None
-        return cl.call("jwt", action="tamper", jwt=args.token, mode=args.mode, claims=claims, pubkey_file=_abs(args.pubkey_file))
+        return cl.call(
+            "jwt",
+            action="tamper",
+            jwt=args.token,
+            actor=args.actor,
+            mode=args.mode,
+            claims=claims,
+            pubkey_file=_abs(args.pubkey_file),
+        )
     if cmd == "proto":
         return cl.call("proto", action="decode", data=args.data)
     if cmd == "obs":

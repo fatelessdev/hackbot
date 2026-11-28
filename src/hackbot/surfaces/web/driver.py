@@ -38,9 +38,23 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
     sinks = store.read_twin_sidecar(handle, "sinks")
     sessions = store.conn.execute(
-        "SELECT actor_profile, status, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
+        "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
         (target_id,),
     ).fetchall()
+    from hackbot.surfaces.web.jwt_proto import describe_session_auth
+
+    def _fmt_session(s: Any) -> str:
+        st = s["status"] if "status" in s.keys() else "valid"
+        auth = describe_session_auth(s)
+        if auth.get("auth_kind") == "jwt":
+            claims_str = json.dumps(auth.get("claims") or {}, sort_keys=True)
+            return (
+                f"- Session `{s['actor_profile']}`: status=`{st}` | auth=`JWT` "
+                f"(alg=`{auth.get('alg')}`, claims=`{claims_str[:160]}`) — "
+                f"inspect/tamper via `hb jwt tamper --actor {s['actor_profile']} --mode alg_none --claims-json '{{\"role\":\"admin\"}}'`"
+            )
+        return f"- Session `{s['actor_profile']}`: status=`{st}`"
+
     objs = store.list_actor_objects(target_id)
     workflows = store.list_workflows(target_id)
 
@@ -83,7 +97,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
-            [f"- Session `{s['actor_profile']}`: status=`{s['status'] if 'status' in s.keys() else 'valid'}`" for s in sessions]
+            [_fmt_session(s) for s in sessions]
             or ["- *(no sessions stored — unauthenticated only until `hb session set` or Browser A `handoff`)*"]
         ),
         *(
@@ -107,10 +121,10 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
         "",
         "## 5. Priority Seams to Attack Next",
-        "- Multi-tenant AuthZ & FK-grafting (`hb_sweep_authz_fk_workflow` on POST/PATCH/PUT/DELETE/GraphQL mutations).",
-        "- Auth/OAuth/SSO/JWT token validation & state-machine step-skipping (`hb sweep workflow`).",
+        "- Multi-tenant AuthZ & FK-grafting (`hb sweep` + native `curl`/`python3` via `source <shared>/proxy.env` with `-H 'X-HB-Actor: user_b'`).",
+        "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`, test `alg_none` + elevated claims on every admin/staff route) & state-machine step-skipping.",
         "- Offline decompiled JS/SPA dark-launch flags & DOM sinks (`<shared>/js/`).",
-        "- Bounded TOCTOU race bursts (`hb_race_burst`) & blind SSRF/OOB callbacks (`hb_oob_canary`).",
+        "- Bounded TOCTOU race bursts (`hb race <url> --actor user_a --count 8 --body '...'`) & blind SSRF/OOB callbacks (`hb oob new|poll`).",
     ]
     dossier_path = shared / "surface-dossier.md"
     dossier_path.write_text("\n".join(lines[:250]) + "\n", encoding="utf-8")

@@ -169,6 +169,14 @@ def test_offline_web_broad_tool_allowlist_strips_live_network_tools() -> None:
     assert "hb-finding" in tools
 
 
+def test_final_gate_has_cli_execution_and_file_tools_without_live_network_tools() -> None:
+    tools = restrict_tool_ids_for("final_gate", enable_native_web_tools=True)
+    for required in ("read-cli", "execute-cli", "create-cli", "edit-cli", "hb-state", "hb-finding"):
+        assert required in tools
+    for forbidden in ("web_search", "fetch-url", "hb-race-burst", "hb-sweep-authz-fk-workflow"):
+        assert forbidden not in tools
+
+
 class _FakeIpc:
     def __init__(self) -> None:
         self.chats: dict[str, dict[str, Any]] = {}

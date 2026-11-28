@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
@@ -369,6 +370,80 @@ def now_us() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+class _MaterializedCursor:
+    """Thread-safe snapshot of a SQLite query result so concurrent threads never share a live C cursor."""
+
+    __slots__ = ("_rows", "_idx", "rowcount", "lastrowid", "description")
+
+    def __init__(self, cur: sqlite3.Cursor) -> None:
+        self.rowcount = cur.rowcount
+        self.lastrowid = cur.lastrowid
+        self.description = cur.description
+        self._rows: list[Any] = cur.fetchall() if cur.description is not None else []
+        self._idx = 0
+
+    def fetchone(self) -> Any:
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    def fetchall(self) -> list[Any]:
+        out = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return out
+
+    def fetchmany(self, size: int = 1) -> list[Any]:
+        end = self._idx + max(0, int(size))
+        out = self._rows[self._idx : end]
+        self._idx = min(end, len(self._rows))
+        return out
+
+    def __iter__(self) -> Any:
+        while self._idx < len(self._rows):
+            yield self._rows[self._idx]
+            self._idx += 1
+
+
+class _LockedConnection:
+    """Serializes all SQLite statements on a shared `sqlite3.Connection` across worker threads."""
+
+    def __init__(self, raw: sqlite3.Connection) -> None:
+        self._raw = raw
+        self._lock = threading.RLock()
+
+    def execute(self, sql: str, parameters: Any = ()) -> _MaterializedCursor:
+        with self._lock:
+            cur = self._raw.execute(sql, parameters)
+            return _MaterializedCursor(cur)
+
+    def executemany(self, sql: str, seq_of_parameters: Any) -> _MaterializedCursor:
+        with self._lock:
+            cur = self._raw.executemany(sql, seq_of_parameters)
+            return _MaterializedCursor(cur)
+
+    def executescript(self, sql_script: str) -> _MaterializedCursor:
+        with self._lock:
+            cur = self._raw.executescript(sql_script)
+            return _MaterializedCursor(cur)
+
+    def commit(self) -> None:
+        with self._lock:
+            self._raw.commit()
+
+    def rollback(self) -> None:
+        with self._lock:
+            self._raw.rollback()
+
+    def close(self) -> None:
+        with self._lock:
+            self._raw.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
 class HuntStore:
     """Single-host SQLite store plus the flat sidecars."""
 
@@ -377,8 +452,10 @@ class HuntStore:
         self.db_path = Path(db_path) if db_path is not None else self.config.db_path
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+        raw_conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
+        raw_conn.row_factory = sqlite3.Row
+        self.conn: Any = _LockedConnection(raw_conn)
+        self.conn.execute("PRAGMA busy_timeout=15000;")
         if str(self.db_path) != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self._drop_v6_tables()

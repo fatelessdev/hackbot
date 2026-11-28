@@ -282,12 +282,17 @@ async def async_http_request(
     body: str | None,
     *,
     timeout_s: float = 15.0,
+    allow_local_fixture_scope: bool = False,
 ) -> dict[str, Any]:
     """Send exactly one request (never follows redirects).
 
     Uses ``curl_cffi`` with a Chrome TLS/HTTP2 fingerprint when installed and
     falls back to ``httpx.AsyncClient`` otherwise. Proxy environment variables
     are ignored by both.
+
+    ``allow_local_fixture_scope`` is a test-mode-only exemption (off in production,
+    set only by ``--allow-local-scope`` / ``HACKBOT_ALLOW_LOCAL_SCOPE=1``) that permits
+    pinning to loopback/private addresses so local benchmark fixtures are reachable.
     """
     data = body.encode("utf-8") if body is not None else None
     if CurlAsyncSession is not None:
@@ -295,7 +300,7 @@ async def async_http_request(
         parsed = urlparse(url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         ips = await resolve_for_pin(str(parsed.hostname), port)
-        if not ips or any(_is_private_or_metadata_ip(ip) for ip in ips):
+        if not ips or (not allow_local_fixture_scope and any(_is_private_or_metadata_ip(ip) for ip in ips)):
             raise PermissionError(f"DNS resolved to a blocked address: {ips}")
         pin = f"{parsed.hostname}:{port}:{ips[0] if ':' not in ips[0] else '[' + ips[0] + ']'}"
         async with CurlAsyncSession(
@@ -338,8 +343,11 @@ def default_http_transport(
     body: str | None,
     *,
     timeout_s: float = 15.0,
+    allow_local_fixture_scope: bool = False,
 ) -> dict[str, Any]:
-    return run_coro_blocking(async_http_request(method, url, headers, body, timeout_s=timeout_s))
+    return run_coro_blocking(
+        async_http_request(method, url, headers, body, timeout_s=timeout_s, allow_local_fixture_scope=allow_local_fixture_scope)
+    )
 
 
 def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
@@ -431,7 +439,11 @@ class GatewayHandler(V7Ops):
         headers: dict[str, str],
         body: str | None,
     ) -> dict[str, Any]:
-        return default_http_transport(method, url, headers, body, timeout_s=self.config.http_timeout_seconds)
+        return default_http_transport(
+            method, url, headers, body,
+            timeout_s=self.config.http_timeout_seconds,
+            allow_local_fixture_scope=self.allow_local_fixture_scope,
+        )
 
     def _authenticate(self, raw_token: str | None) -> tuple[dict[str, Any] | None, str | None]:
         if not raw_token:
@@ -925,11 +937,25 @@ class GatewayHandler(V7Ops):
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
+        jp_mod = load_surface_module("web", "jwt_proto")
         rows = self.store.conn.execute(
-            "SELECT session_id, actor_profile, expires_at, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
+            "SELECT session_id, actor_profile, status, headers_json, jwt_raw, expires_at, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
             (tid,),
         ).fetchall()
-        return {"ok": True, "sessions": [dict(r) for r in rows]}
+        sessions = []
+        for r in rows:
+            auth = jp_mod.describe_session_auth(r)
+            sessions.append(
+                {
+                    "session_id": r["session_id"],
+                    "actor_profile": r["actor_profile"],
+                    "status": r["status"] if "status" in r.keys() else "valid",
+                    "expires_at": r["expires_at"],
+                    "updated_at": r["updated_at"],
+                    "auth": auth,
+                }
+            )
+        return {"ok": True, "sessions": sessions}
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         race_mod = load_surface_module("web", "race")
@@ -945,7 +971,7 @@ class GatewayHandler(V7Ops):
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         jp_mod = load_surface_module("web", "jwt_proto")
-        return jp_mod.handle_jwt_op(payload)
+        return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
 
     def _op_proto(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         jp_mod = load_surface_module("web", "jwt_proto")

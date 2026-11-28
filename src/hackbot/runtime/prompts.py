@@ -67,6 +67,28 @@ HB_EXAMPLES["tiebreaker"] = [
     *HB_EXAMPLES["checker"][:-1],
     'hb verdict <N> proved ... --report <notes folder>/report-<N>.md --file approve --reason "..."',
 ]
+_WEB_HUNTER_EXAMPLES = [
+    'source <shared folder>/proxy.env && curl -si -H "X-HB-Actor: user_b" "<in-scope-url>"',
+    "hb scope && hb session list && hb obj list",
+    'hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
+    'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
+    'hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
+    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML frontmatter: verdict: proved, proof_flows: [flow_...], control_flows: [flow_...], severity: high, cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe: CWE-639, reason: "..."',
+]
+HB_EXAMPLES["cartographer"] = _WEB_HUNTER_EXAMPLES
+HB_EXAMPLES["web_broad"] = _WEB_HUNTER_EXAMPLES
+HB_EXAMPLES["web_deep"] = _WEB_HUNTER_EXAMPLES
+HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
+HB_EXAMPLES["verifier"] = [
+    "hb scope && hb candidate list && hb candidate show <N>",
+    "hb obs get <flow_id>",
+    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason',
+]
+HB_EXAMPLES["final_gate"] = [
+    "hb scope && hb candidate show <N>",
+    "hb obs get <flow_id>",
+    'hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason',
+]
 
 
 def sections(doc: str) -> dict[int, str]:
@@ -161,7 +183,10 @@ def first_message(
         "script_mode": script_mode,
         "target_brief_lines": brief,
         **({"earlier_run": earlier_run} if earlier_run else {}),
-        "hb_cli_examples": HB_EXAMPLES.get(role, []),
+        "hb_cli_examples": [
+            ex.replace("<shared folder>", fills["<shared folder>"]).replace("<notes folder>", fills["<notes folder>"])
+            for ex in HB_EXAMPLES.get(role, [])
+        ],
     }
     parts.append("Pointer Envelope:\n```json\n" + json.dumps(envelope, indent=2) + "\n```")
     return "\n\n".join(parts)

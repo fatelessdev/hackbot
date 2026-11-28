@@ -12,6 +12,6 @@ enabled: true
    - Hidden `/api/internal/*`, `/beta/*`, `/v1/*` routes and client-only permission gates (`if (user.role === 'admin')`).
    - DOM sinks: `dangerouslySetInnerHTML`, `innerHTML`, `eval`, `document.write`, `location.href =`, `window.open`.
    - `window.addEventListener('message', ...)` handlers missing strict `event.origin === ...` checks.
-2. **Dark-Launch Flag Unlocking:** Run `hb_browse(unlock_flags)` (`--init-script`) to flip LaunchDarkly/Statsig/Unleash/`__NEXT_DATA__` flags and reveal hidden beta UI/API endpoints; inspect live component props/state via `hb_browse(react)`.
-3. **WebMCP Surface:** Check `hb_browse(webmcp)` for page-declared `navigator.modelContext` tools exposing privileged actions or unsafe parameters.
-4. **Proof Bar:** Prove XSS with real Chromium execution (`hb_browse(dialog)` / `console` / `screenshot`, NEVER reflection alone or self-XSS!), showing attacker-reachable cross-user/cross-origin impact + negative control.
+2. **Dark-Launch Flag Unlocking:** Inspect `window.__FEATURE_FLAGS__` / LaunchDarkly / `__NEXT_DATA__` in `shared/js/` and test hidden beta endpoints or load pages with `source <shared>/proxy.env && agent-browser open <url>` (injecting flag overrides via `agent-browser eval`) to reveal hidden beta UI/API endpoints.
+3. **WebMCP Surface:** Check `navigator.modelContext` via `agent-browser eval` for page-declared tools exposing privileged actions or unsafe parameters.
+4. **Proof Bar:** Prove XSS with real Chromium execution (`source <shared>/proxy.env && agent-browser open <url>` + `agent-browser console` / `errors` / `screenshot`, NEVER reflection alone or self-XSS!), showing attacker-reachable cross-user/cross-origin impact + negative control `flow_id`.

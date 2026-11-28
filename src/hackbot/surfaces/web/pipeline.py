@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hackbot.core.paths import notes_path
+from hackbot.core.redact import redact_text
 from hackbot.core.store import HuntStore
-from hackbot.core.util import safe_json_loads
+from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -90,19 +91,57 @@ def record_web_verdict(
     store.set_candidate_status(cand_id, route.status, final_by=route.final_by)
     if run["current_cand_id"] is not None and int(run["current_cand_id"]) == int(cand_id):
         store.set_current_cand(str(run["run_id"]), None)
+    if report is not None and not route.needs_report:
+        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+    filed = ""
     if route.needs_report and report is not None and filing is not None:
         decision, hold_reason = filing
-        store.add_report(
+        title, markdown = redact_text(report[0]), redact_text(report[1])
+        rid = store.add_report(
             cand_id=cand_id,
-            target_id=str(run["target_id"]),
-            title=report[0],
-            markdown=report[1],
-            neon_verdict="approved" if decision == "approve" else "hold",
-            hold_reason=hold_reason,
-            auto_submit_minutes=auto_submit_minutes,
+            written_by=str(route.final_by or "final_gate"),
+            title=title,
+            markdown=markdown,
+            self_proved=bool(route.self_proved),
+            auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
         )
-    store.append_event("verdict", {"cand_id": cand_id, "role": role, "verdict": verdict, "next": route.status})
-    return f"candidate {cand_id}: {verdict} recorded -> {route.status}", route
+        filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
+    store.append_event("verdict", {"cand_id": int(cand_id), "role": role, "verdict": verdict, "next": route.status})
+    return f"candidate {cand_id}: {verdict} recorded -> {route.status}{filed}", route
+
+
+def prepare_final_gate_candidate(
+    store: HuntStore,
+    cfg: "HackbotConfig",
+    target_id: str,
+    cand: sqlite3.Row,
+    fg_run: sqlite3.Row,
+    *,
+    label: str = "",
+) -> str:
+    """Assign a `tiebreak` candidate to `final_gate` and materialize `notes/final_gate/report-<N>.md`."""
+    cid = int(cand["cand_id"])
+    store.set_current_cand(str(fg_run["run_id"]), cid)
+    fg_notes = notes_path(cfg, target_id, "final_gate")
+    fg_notes.mkdir(parents=True, exist_ok=True)
+    rep_file = fg_notes / f"report-{cid}.md"
+    if not rep_file.is_file():
+        draft = store.get_draft(cid)
+        if draft is not None and str(draft["markdown"] or "").strip():
+            rep_file.write_text(str(draft["markdown"]), encoding="utf-8")
+        else:
+            locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+            rep_file.write_text(
+                f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
+                f"{cand['attacker_story']}\n",
+                encoding="utf-8",
+            )
+    prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
+    return (
+        f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`. "
+        f"Inspect `hb scope`, `hb candidate show {cid}`, and `hb obs get <flow_id>`, tighten `{rep_file}` if needed, "
+        f"then submit `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold` / `drop`)."
+    )
 
 
 def settled_target_ledger(store: HuntStore, target_id: str) -> list[dict[str, Any]]:
@@ -375,10 +414,8 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
         if fg_live is None:
             orch.new_run(target_id, "final_gate")
         elif fg_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(fg_live):
-            top = tiebreaks[0]
-            cid = int(top["cand_id"])
-            store.set_current_cand(str(fg_live["run_id"]), cid)
-            orch.post(fg_live, f"Final gate review for proved candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw proof, then submit `hb verdict {cid} ...`.")
+            msg = prepare_final_gate_candidate(store, cfg, target_id, tiebreaks[0], fg_live)
+            orch.post(fg_live, msg)
 
     # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))

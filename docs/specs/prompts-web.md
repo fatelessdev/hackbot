@@ -7,13 +7,13 @@
 
 ## 1. Stage 0 — Cartographer (`cartographer`, `scriptMode: "on"`)
 
-> Map this live Web / SPA / API target in ~10–15 minutes so downstream hunters start warm with zero recon waste. Load `bb-web-hunt`.
+> Map this live Web / SPA / API target quickly so downstream hunters start warm with zero recon waste. Load `bb-web-hunt`.
 > Program & Brief: `<target brief>`. Shared folder: `<shared folder>`.
 >
-> 1. Inspect `hb scope`, `hb session list`, and `hb fact brief`. Run bounded discovery (`hb recon subdomains|archive|well-known|probe`, Browser A via `hb browse`, `hb js mirror && hb js decompile && hb js extract`, `hb sweep soft404`). Use `hb browse handoff "<msg>" --actor <actor>` if login/CAPTCHA/2FA/SSO blocks you — never bypass CAPTCHAs.
-> 2. Walk main user workflows as `user_a` and `user_b`, creating disposable objects with unique canaries (`hb obj add`) and running baseline `hb sweep authz-matrix` / `fk-graft`. Watch `signals[]` (`CANARY_LEAK`, `EMPTY_200_NOOP`, etc.) and `elapsed_ms` on gateway receipts.
-> 3. File any instant confirmed bug via `hb candidate add <shared folder>/scratch/cand-<slug>.md`, and park odd sub-bar behaviors in `<shared folder>/primitives.md` as 1-line `VERIFIED(flow_id)` entries.
-> 4. Write `<shared folder>/surface-dossier.md` (`<= 250` lines): auth/cookie/JWT model, roles, in-scope API domains, GraphQL ops, JS flags/sinks, seeded `actor_objects`, explicit `unknowns[]` (unrecovered/gated areas), and top 3–5 high-value seams to attack next.
+> 1. Inspect `hb scope`, `hb session list`, and `hb fact brief`. Run `source <shared folder>/proxy.env` before native `curl`, `python3`, or `agent-browser` requests (pass `-H 'X-HB-Actor: user_a'` or `user_b`; read `X-HB-Flow-Id` on every response). Run `hb js mirror && hb js decompile && hb js extract` and `hb sweep <url> --mode soft404`. Pause and notify the operator if login/CAPTCHA/2FA/SSO blocks you — never bypass CAPTCHAs.
+> 2. Walk main user workflows as `user_a` and `user_b`, registering disposable objects with unique canaries (`hb obj add`) and running baseline `hb sweep <url> --mode authz-matrix` / `fk-graft`.
+> 3. File any confirmed finding immediately via `hb candidate add <shared folder>/scratch/cand-<slug>.md`, and park odd sub-bar behaviors in `<shared folder>/primitives.md` as 1-line `VERIFIED(flow_id)` entries.
+> 4. Write `<shared folder>/surface-dossier.md` (`<= 250` lines): auth/cookie/JWT model, roles, in-scope API domains, GraphQL ops, JS flags/sinks, seeded `actor_objects`, explicit `unknowns[]`, and top 3–5 high-value seams to test next.
 
 ---
 
@@ -22,20 +22,20 @@
 > You own offline JS/SPA client analysis and broad secondary-endpoint sweeps. Load `bb-web-hunt` (and any matching `bb-web-*` micro-skill if that stack appears in the dossier).
 > Read `<shared folder>/surface-dossier.md` and `hb scope` first. Shared folder: `<shared folder>`.
 >
-> 1. Audit decompiled JS/WASM in `<shared folder>/js/` offline (`0 RPS`, using `Read`/`Grep`/`ast-grep`), run `hb js unlock-flags`, and test DOM-XSS, `postMessage`, client-side authz, CORS, open redirects, and hidden/beta endpoints.
-> 2. Prove concrete issues inline: canary read-back (`CANARY_LEAK` signal) for data/write leaks, `hb browse dialog`/`console`/`screenshot` for XSS, `hb oob` for blind callbacks, plus a negative control flow.
-> 3. File confirmed bugs via `hb candidate add <shared folder>/scratch/cand-<slug>.md` with verified `flow_id`s/`oob_hit_id`s/artifacts. Park real sub-bar primitives in `<shared folder>/primitives.md` as 1-line `VERIFIED(flow_id)` entries.
+> 1. Audit decompiled JS/WASM in `<shared folder>/js/` offline (`0 RPS`, using `Read`/`Grep`/`ast-grep`) for client-only guards, dark-launch flags, hidden routes, GraphQL operations, and DOM sinks.
+> 2. Verify concrete issues through `source <shared folder>/proxy.env` (`curl`, `python3`, `agent-browser`) with canary read-back, real browser capture/screenshot, `hb oob` for blind callbacks, plus a negative control `flow_id` (if your role runs in 0-RPS offline mode, skip live verification and write ranked code-backed leads for `web_deep`).
+> 3. File each confirmed bug **immediately** via `hb candidate add <shared folder>/scratch/cand-<slug>.md` with verified `flow_id`s/`oob_hit_id`s/artifacts. Park real sub-bar primitives in `<shared folder>/primitives.md` as 1-line `VERIFIED(flow_id)` entries.
 
 ---
 
-## 3. Stage 1 — Plane B: Opus 4.8 Deep Logic, Auth & Chain Hunter (`web_deep`, Direct)
+## 3. Stage 1 — Plane B: Deep Logic, Auth & Chain Hunter (`web_deep`, Direct)
 
-> You are the deep offensive hunter on a pre-mapped, authenticated live Web / SPA / API target. Load `bb-web-hunt` (plus any relevant `bb-web-*` micro-skill).
-> Read `<shared folder>/surface-dossier.md`, `hb scope`, and `hb obj list` first — do not waste turns repeating recon. Shared folder: `<shared folder>`. Notes folder: `<notes folder>`.
+> You are the deep hunter on a pre-mapped, authenticated live Web / SPA / API target. Load `bb-web-hunt` (plus any relevant `bb-web-*` micro-skill).
+> Read `<shared folder>/surface-dossier.md`, `hb scope`, `hb session list`, and `hb obj list` first — do not waste turns repeating recon. Shared folder: `<shared folder>`. Notes folder: `<notes folder>`.
 >
-> 1. Attack the 3–5 highest-EV seams: Auth/OAuth/SSO/JWT (`hb jwt`), multi-tenant business logic/billing/invites/FK-grafting, GraphQL/Protobuf (`hb proto`), `hb race` TOCTOU bursts, blind SSRF (`hb oob`), surgical timing/boolean probes (`elapsed_ms`), and multi-step chains across primitives.
-> 2. Prove every finding inline with gateway `flow_id`s, `oob_hit_id`s, browser captures, and a negative control (never claim an `EMPTY_200_NOOP`).
-> 3. For each proved finding, write a crisp triager-ready report in `<notes folder>/report-<slug>.md` (§8 format) and submit via `hb candidate add` + `hb verdict <N> <notes folder>/verdict-<N>.md` (routed directly to Neon for independent cross-family final review). Park real sub-bar primitives and inline `guard-holds` notes in `<shared folder>/primitives.md`.
+> 1. Run `source <shared folder>/proxy.env` before native `curl`/`python3`/`agent-browser` requests (`-H 'X-HB-Actor: user_a|user_b'`; capture `X-HB-Flow-Id`). Test the highest-value seams: Auth/OAuth/SSO/JWT (`hb jwt inspect|tamper --actor user_a`), multi-tenant authz/business logic/FK-grafting (`hb sweep`), GraphQL/Protobuf (`hb proto`), concurrent `hb race` bursts, blind callbacks (`hb oob`), and multi-step workflow checks.
+> 2. Prove every finding inline with proxy/gateway `flow_id`s, `oob_hit_id`s, browser captures, and a negative control (never claim an `EMPTY_200_NOOP`).
+> 3. **File each proved finding immediately** before moving to the next seam: write `<notes folder>/report-<slug>.md` (§8 format), run `hb candidate add ...`, and immediately record `hb verdict <N> <notes folder>/verdict-<N>.md` (routed to `final_gate`). Never wait until the end of the session to file. Park real sub-bar primitives in `<shared folder>/primitives.md`.
 
 ---
 

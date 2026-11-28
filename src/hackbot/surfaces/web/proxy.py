@@ -455,8 +455,14 @@ class WebScopeProxy:
                     return out, actor, f"session_expired: actor {actor!r} session is expired"
                 stored_hdrs = dict(safe_json_loads(sess["headers_json"], {}) or {})
                 stored_cookies = dict(safe_json_loads(sess["cookies_json"], {}) or {})
+                existing_lower = {k.lower() for k in out}
                 for hk, hv in stored_hdrs.items():
-                    out.setdefault(str(hk), str(hv))
+                    if str(hk).lower() not in existing_lower:
+                        out[str(hk)] = str(hv)
+                        existing_lower.add(str(hk).lower())
+                if sess["jwt_raw"] and "authorization" not in existing_lower:
+                    out["Authorization"] = f"Bearer {sess['jwt_raw']}"
+                    existing_lower.add("authorization")
                 if stored_cookies:
                     cookie_str = "; ".join(f"{ck}={cv}" for ck, cv in stored_cookies.items())
                     existing_cookie_key = next((k for k in out if k.lower() == "cookie"), None)

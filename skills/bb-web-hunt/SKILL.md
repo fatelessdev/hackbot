@@ -1,34 +1,33 @@
 ---
 name: "bb-web-hunt"
-description: "Core live Web/SPA/API hunting workflow: gateway-only tools, canary proof bar, negative controls, deferred tool routing, and safe-harbor seatbelts."
+description: "Core live Web/SPA/API testing workflow: transparent scope proxy, real hb CLI tools, canary proof bar, negative controls, and immediate filing."
 version: "8.0.0"
 compatibility: "hackbot-v8"
 enabled: true
 ---
 
-# `bb-web-hunt` — Live Web / SPA / API Hunting Core
+# `bb-web-hunt` — Live Web / SPA / API Core
 
-You are hunting real, high-impact Web, SPA, and API bugs inside `hackbot-airgap`. All target traffic flows strictly through Hackbot's gateway (`/run/hackbot/hb.sock`); direct sockets fail in `bwrap`.
+All live HTTP/HTTPS/browser traffic routes through Hackbot's local transparent scope proxy (`source <shared>/proxy.env`). Never invent `hb_*` tool names or call retired `hb fetch`/`hb browse`/`hb recon`.
 
-## 1. Read Before Probing (Tier-0 Auto-Artifacts)
-Host Stage 0 already ran recon (`subfinder`, `pd-httpx`, `katana`, passive `gau`, curated `well-known`), Browser A capture, `.js.map`/`wakaru`/`jsluice`/GraphQL-AST decompilation, and `soft404` calibration. Read `<shared>/surface-dossier.md`, `hb_state(scope)`, `hb_state(obj_list)`, and `unknowns[]` before sending requests. Never waste turns re-running recon unless you uncover a brand-new host or lazy JS chunk.
+## 1. Read Before Probing (Stage-0 Auto-Artifacts)
+Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops, and session metadata into `<shared>/surface-dossier.md` and `<shared>/js/`. Read `<shared>/surface-dossier.md`, `hb scope`, `hb session list`, and `hb obj list` first.
 
-## 2. Tool Routing (Tier 1 Always Ready → Tier 2 Deferred via `ToolSearch`)
-- **Always ready (`tools.*` in Script Mode / direct):** `hb_http` (returns `flow_id`, `status`, `elapsed_ms`, `preview`, `body_file`, `auto_ids[]`, `signals[]`), `hb_browse` (`agent-browser`: `@eN` `snapshot`, `click`/`fill`/`batch`, `eval`, `react`, `webmcp`, `unlock_flags`, `screenshot`, `record`, `handoff`), `hb_state`, `hb_finding`.
-- **Load on demand via `ToolSearch` (exact names):**
-  - `hb_sweep_authz_fk_workflow` — multi-actor `authz_matrix`, body/GraphQL `fk_graft` + canary read-back, `workflow` Step-Skip/Replay, `error_precedence`.
-  - `hb_race_burst` — single-shot `<= 10` HTTP/2 TOCTOU burst (coupons, invites, credits, OAuth code reuse).
-  - `hb_oob_canary` — `interactsh` blind SSRF/XSS/XXE canary allocate & poll.
-  - `hb_recon_js_subdomains` — on-demand extra subdomain/chunk mirror & decompile.
-- **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `ast-grep`/`rg` on `<shared>/js/` (or `site-repo/`) and `body_file`. Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
+## 2. Actual Tools & CLI Commands
+- **Native HTTP & Browser (via proxy):** Run `source <shared>/proxy.env` before `curl`, `python3` (`httpx`/`requests`), or `agent-browser`. Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
+- **Specialized Gateway CLI (`hb`):**
+  - `hb sweep <target> --mode authz-matrix|fk-graft|workflow|soft404|error-precedence`
+  - `hb race <url> -X POST --actor user_a --count 8 --body '...'` (single synchronized `<= 10` burst)
+  - `hb jwt inspect --actor user_a` and `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`
+  - `hb proto decode <flow_id|path>`, `hb oob new --label <x>` / `hb oob poll`, `hb js mirror|decompile|extract`
+  - `hb obj add|list`, `hb fact add|list`, `hb candidate add`, `hb verdict <N> <file.md>`
+- **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
 
-## 3. High-EV Seams & Proof Bar (No Slop)
-1. **Multi-tenant AuthZ & FK-Grafting:** Seed disposable `user_a`/`user_b` objects with unique canaries (`hb_state`). Test `POST`/`PATCH`/`PUT`/`DELETE`/GraphQL bodies (`org_id`, `project_id`, `attachment_ids`, `template_id`), not just `GET /items/{id}`.
-2. **Never trust bare `200 OK`:** Confirm real state mutation via `user_a` read-back (`CANARY_LEAK` signal); ignore `EMPTY_200_NOOP`.
-3. **Timing & Error-Precedence:** Use `elapsed_ms` for 4-request surgical blind time-based SQLi/cmd-injection proofs; distinguish WAF `403` vs. auth `401` vs. lookup `404` vs. validator `400`.
-4. **Human Login / CAPTCHA:** Call `hb_browse(handoff, actor, msg)` when login/CAPTCHA/2FA/SSO blocks you. Never attempt to bypass CAPTCHAs or 2FA.
-5. **Seatbelts (`<= 0.8 RPS/host`):** No brute-force loops. Never touch `/logout*`, `/delete-account*`, `/revoke-all*`, third-party CDNs, or real victims. On `session_expired` or WAF freeze, pause that host and audit local JS/HAR offline.
+## 3. High-Value Seams & Proof Bar
+1. **Multi-tenant AuthZ & FK-Grafting:** Test `GET`/`POST`/`PATCH`/`PUT`/`DELETE`/GraphQL bodies (`org_id`, `project_id`, `noteId`, `attachment_ids`) across `user_a` and `user_b`; confirm real persistence via read-back (`CANARY_LEAK`), ignoring `EMPTY_200_NOOP`.
+2. **JWT & Auth Checks:** Whenever `surface-dossier.md` or `hb session list` shows a JWT session, immediately run `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'` and test against every privileged/admin route with a strict negative control.
+3. **Seatbelts (`<= 0.8 RPS/host`):** Never touch `/logout*`, `/delete-account*`, `/revoke-all*`, third-party CDNs, or CAPTCHA bypasses. On `429`/WAF freeze, pause that host and audit local JS offline.
 
-## 4. Inline Proof & Filing
-- Every finding needs immutable gateway evidence (`proof_flows` / `oob_hits` / `screenshot` / XSS `dialog`) **plus** a **negative control** proving data/action is unauthorized (not public or self-owned).
-- File via `hb_finding(candidate_add)` (or `hb candidate add <file.md>`). Park real `$0`/Low primitives and inline `guard-holds` notes in `<shared>/primitives.md` as 1-line `VERIFIED(flow_id)` entries for the Chainer. Record unrecovered/gated areas in `unknowns[]`.
+## 4. Immediate Inline Filing (Never Batch Until the End)
+- Every finding needs recorded proxy/gateway `flow_id`s (or `oob_hit_id`/screenshot) **plus** a **negative control** `flow_id`.
+- **File EACH proved finding immediately** before starting the next seam: `hb candidate add --title "..." --at "METHOD /path" --version live --story "..."` (or `hb candidate add <file.md>`), then `hb verdict <N> <notes>/verdict-<N>.md`. Park real sub-bar primitives in `<shared>/primitives.md` as 1-line `VERIFIED(flow_id)` notes.

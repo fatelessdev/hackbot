@@ -22,7 +22,7 @@ BASE_CLI_TOOLS: tuple[str, ...] = (
     "web_search",
 )
 
-# Unscoped URL fetching bypasses the gateway's scope/SSRF/rate checks; workers use `hb fetch`.
+# Native web hunting uses `curl`/`python3`/`agent-browser` via `WebScopeProxy` (`<shared>/proxy.env`).
 EXCLUDED_TOOLS: tuple[str, ...] = ("fetch-url",)
 
 SUBAGENT_TOOLS: tuple[str, ...] = (
@@ -147,9 +147,17 @@ def restrict_tool_ids_for(
                 if t not in tools:
                     tools.append(t)
         elif role == "jury":
-            tools = ["read-cli", "hb-state", "hb-finding", "structured-output-cli"]
+            tools = [
+                "read-cli", "grep_tool_cli", "glob-search-cli", "ls-cli",
+                "execute-cli", "script-cli", "create-cli", "edit-cli",
+                "hb-state", "hb-finding", "structured-output-cli",
+            ]
         elif role == "final_gate":
-            tools = ["read-cli", "hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli"]
+            tools = [
+                "read-cli", "grep_tool_cli", "glob-search-cli", "ls-cli",
+                "execute-cli", "script-cli", "create-cli", "edit-cli",
+                "hb-state", "hb-finding", "hb-oob-canary", "tool-search-cli", "structured-output-cli",
+            ]
     if allow_subagents:
         for t in SUBAGENT_TOOLS:
             if t not in tools:
