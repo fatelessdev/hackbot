@@ -347,6 +347,15 @@
   - **PASS:** `test_web_deep_gets_active_chaining_skill_and_budget_parity` passes (failed before fix); `~/.factory/skills/bb-web-{hunt,chain}` resolve directly to updated repo files; `/opt/hb-tools/bin/hb` zipapp rebuilt; full `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0`).
   - **FAIL:** Any skill exceeding Droid budgets, any stale symlink, or any failing test on any branch.
 
+## Turn 31 — Env-Configurable `HACKBOT_ROLE_REASONING` & DeepSeek V4.1 Flash `max` Reasoning Unlock for BB Arena Eval
+- **Droid BYOK Clamping Caught & Unlocked:** Verified in `daemon/droid/packages/utils/src/llm/providers/reasoning.ts:96-122` (`resolveCustomModelReasoningEffort`) that BYOK `generic-chat-completion-api` models are clamped to `high` unless `"reasoningEffort": "max"` is set on the custom model entry in `~/.factory/settings.json`. Set `"reasoningEffort": "max"` on `custom:opencode-go-deepseek-v4.1-flash` and live-verified `droid exec -m custom:opencode-go-deepseek-v4.1-flash -r max` succeeded (`is_error: false`).
+- **Hackbot & Eval Harness Updates:**
+  1. `src/hackbot/core/config.py`: Made `role_reasoning` env-configurable via `HACKBOT_ROLE_REASONING` (default `"high"` preserved for normal runs).
+  2. `evals/bbarena-ctf/run_ctf.py`: Added `--reasoning` flag defaulting to `"max"`, exporting `HACKBOT_ROLE_REASONING=max` to every variant run.
+- **Turn 31 External Check — PASS:**
+  - **PASS:** Live `droid.initialize_session` reports `"max"` in `supportedReasoningEfforts` for `custom:opencode-go-deepseek-v4.1-flash`; live `droid exec -r max` succeeds; `HackbotConfig()` reads `HACKBOT_ROLE_REASONING=max` across all 3 worktrees; `evals/bbarena-ctf/test_harness.py` & `pytest` pass; `/opt/hb-tools/bin/hb` rebuilt.
+  - **FAIL:** Droid clamping `max` back to `high`, or any branch failing tests.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

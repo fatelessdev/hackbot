@@ -276,7 +276,9 @@ class HackbotConfig:
     jury: tuple[str, str] = field(default_factory=lambda: _role_from_env("JURY", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
     chainer: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHAINER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
     final_gate: tuple[str, str] = field(default_factory=lambda: _role_from_env("FINAL_GATE", ("agy", "gemini-4-neon-high")))
-    role_reasoning: str = "high"
+    role_reasoning: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_ROLE_REASONING", "high").strip().lower() or "high"
+    )
     # A silent agent is replaced by the first of these no live role on its target uses (never downgrades Frontier roles).
     replacement_models: tuple[tuple[str, str], ...] = (
         (DEFAULT_DROID_HARNESS, "custom:opencode-go-glm-5.3"),
