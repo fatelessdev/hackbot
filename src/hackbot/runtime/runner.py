@@ -243,6 +243,10 @@ class Launcher:
                         text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
                             self.store, self.cfg, tid, cand, run
                         )
+                prog = self.store.get_program(str(t["program_id"]))
+                pol = str(prog["policy_text"] or "").strip() if prog else ""
+                if pol:
+                    text += "\n\n---\n## Program Rules & Engagement Policy\n" + pol[:2500]
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
             if role_opts.get("allow_live_web_tools") is False:
@@ -251,13 +255,15 @@ class Launcher:
                 sandbox.pop("proxyUrl", None)
                 sandbox.pop("proxyCaFile", None)
             elif sandbox.get("allowNetwork") and str(t["surface_type"]) in ("web", "mobile") and sandbox.get("proxyUrl"):
+                prog = self.store.get_program(str(t["program_id"]))
+                eff_rps = self.cfg.effective_host_rps(float(prog["max_rps"]) if prog else self.cfg.max_rps_per_host)
                 text += (
                     "\n\n---\n"
                     "## Native Web Network via Local Transparent Scope Proxy\n"
                     "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
                     "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
                     "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
-                    "- The proxy transparently enforces scope/redirects/SSRF/`/logout`, `<= 0.8 RPS/host` + WAF freeze, "
+                    f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
                     "program safe-harbor headers, optional `-H 'X-HB-Actor: user_b'` session injection, and stamps "
                     "`X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
                 )

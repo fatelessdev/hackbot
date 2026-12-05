@@ -344,6 +344,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 name=args.name or "",
                 policy_text=args.policy_text or "",
                 campaign_mode=args.campaign_mode,
+                max_rps=args.max_rps,
+                allow_self_lockout=bool(args.allow_self_lockout),
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -718,6 +720,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
+    adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
+    adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")

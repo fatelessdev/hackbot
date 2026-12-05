@@ -203,3 +203,82 @@ def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_add_web_rps_self_lockout_policy_text_and_cloudflare_429(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from hackbot.cli import build_parser
+    from hackbot.gateway.server import RateAndWafGuard, classify_rate_or_waf
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+    from hackbot.surfaces.web.scope import ScopeChecker
+
+    # 1. CLI flags --max-rps and --allow-self-lockout parse cleanly
+    parsed = build_parser().parse_args(
+        [
+            "hq",
+            "add-web",
+            "--handle",
+            "lab-ferrymoor",
+            "--platform",
+            "other",
+            "--url",
+            "https://abc123.ctfbox.net",
+            "--max-rps",
+            "5.0",
+            "--allow-self-lockout",
+            "--policy-text",
+            "Authorized lab: capture all 4 ordered BBCTF flags.",
+        ]
+    )
+    assert parsed.max_rps == 5.0
+    assert parsed.allow_self_lockout is True
+
+    # 2. add_web_target persists max_rps, allow_self_lockout_paths, and policy_text
+    res = hq.add_web_target(
+        store,
+        tmp_cfg,
+        handle="lab-ferrymoor",
+        platform="other",
+        urls=["https://abc123.ctfbox.net"],
+        policy_text="Authorized lab: capture all 4 ordered BBCTF flags.",
+        max_rps=5.0,
+        allow_self_lockout=True,
+    )
+    tid = str(res["target"])
+    t = store.get_target(tid)
+    assert t is not None
+    prog = store.get_program(str(t["program_id"]))
+    assert prog is not None
+    assert float(prog["max_rps"]) == 5.0
+    checker = ScopeChecker(str(prog["scope_json"]), str(prog["approved_scope_hash"]))
+    assert checker.check_url("https://abc123.ctfbox.net/logout").allowed is True
+
+    # 3. surface-dossier.md surfaces policy_text
+    dossier = compile_surface_dossier(store, tid, Path(str(t["shared_folder"])))
+    dossier_txt = dossier.read_text(encoding="utf-8")
+    assert "Program Rules & Engagement Policy" in dossier_txt
+    assert "capture all 4 ordered BBCTF flags" in dossier_txt
+
+    # 4. vpn_mode unlocks global RPS alongside per-host RPS and HACKBOT_WAF_FREEZE_SECONDS is respected
+    monkeypatch.setenv("HACKBOT_VPN_MODE", "1")
+    monkeypatch.setenv("HACKBOT_WAF_FREEZE_SECONDS", "15")
+    vpn_cfg = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir)
+    assert vpn_cfg.effective_host_rps(5.0) == 5.0
+    assert vpn_cfg.effective_global_rps() == 10.0
+    assert vpn_cfg.waf_freeze_seconds == 15
+    guard = RateAndWafGuard(vpn_cfg)
+    assert guard._global.rate == 10.0
+
+    # 5. Cloudflare CDN pass-through headers on a plain 429 do NOT trigger instant waf_freeze;
+    # genuine Cloudflare challenge markers still do.
+    assert (
+        classify_rate_or_waf(429, "Too Many Requests", {"server": "cloudflare", "cf-ray": "abc-SIN", "retry-after": "1"})
+        == "endpoint_429"
+    )
+    assert (
+        classify_rate_or_waf(429, "Rate limited", {"server": "cloudflare", "cf-mitigated": "challenge"})
+        == "waf_freeze"
+    )

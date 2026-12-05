@@ -82,6 +82,15 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             unknowns.append(s)
 
     wf_line = ", ".join(f"`{w['workflow_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
+    policy_text = str(p["policy_text"] or "").strip() if p else ""
+    policy_block: list[str] = []
+    if policy_text:
+        clipped = policy_text[:1500].strip()
+        policy_block = [
+            "",
+            "## Program Rules & Engagement Policy",
+            *clipped.splitlines()[:25],
+        ]
     lines: list[str] = [
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
@@ -94,6 +103,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         *([f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]),
         "### Out-of-Scope Exclusions",
         *([f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]),
+        *policy_block,
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
@@ -126,6 +136,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         "- Offline decompiled JS/SPA dark-launch flags & DOM sinks (`<shared>/js/`).",
         "- Bounded TOCTOU race bursts (`hb race <url> --actor user_a --count 8 --body '...'`) & blind SSRF/OOB callbacks (`hb oob new|poll`).",
     ]
+    shared.mkdir(parents=True, exist_ok=True)
     dossier_path = shared / "surface-dossier.md"
     dossier_path.write_text("\n".join(lines[:250]) + "\n", encoding="utf-8")
     return dossier_path

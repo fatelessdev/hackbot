@@ -77,8 +77,6 @@ _T = TypeVar("_T")
 
 
 _WAF_HOST_MARKERS = (
-    "cf-ray",
-    "cloudflare",
     "attention required! | cloudflare",
     "cf-chl",
     "challenge-platform",
@@ -148,10 +146,11 @@ class RateAndWafGuard:
     def __init__(self, config: HackbotConfig, *, clock: Callable[[], float] | None = None) -> None:
         self.config = config
         self.clock = clock or time.monotonic
+        eff_global = config.effective_global_rps()
         self._global = _TokenBucket(
-            rate=config.max_rps_global,
-            capacity=max(2.5, config.max_rps_global),
-            tokens=max(2.5, config.max_rps_global),
+            rate=eff_global,
+            capacity=max(2.5, eff_global),
+            tokens=max(2.5, eff_global),
             last_ts=self.clock(),
         )
         self._hosts: dict[str, _TokenBucket] = {}

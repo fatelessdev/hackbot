@@ -583,6 +583,8 @@ def add_web_target(
     name: str = "",
     policy_text: str = "",
     campaign_mode: str = "bounty",
+    max_rps: float = 0.8,
+    allow_self_lockout: bool = False,
     allow_prohibited: bool = False,
 ) -> dict[str, Any]:
     """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
@@ -622,7 +624,10 @@ def add_web_target(
     pid = f"prg_{clean_handle}"
     if store.get_target(tid):
         raise ValueError(f"{clean_handle} is already a target")
-    scope = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
+    scope: dict[str, Any] = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
+    if allow_self_lockout:
+        scope["allow_self_lockout_paths"] = True
+    clean_rps = max(0.05, min(10.0, float(max_rps)))
     now = utc_now_iso()
     db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
     db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
@@ -631,6 +636,7 @@ def add_web_target(
             program_id=pid,
             platform=db_plat,  # type: ignore[arg-type]
             handle=clean_handle,
+            max_rps=clean_rps,
             scope_json=json.dumps(scope, sort_keys=True),
             approved_scope_hash=compute_scope_hash(scope),
             approved_by="operator",

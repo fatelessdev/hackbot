@@ -252,7 +252,9 @@ class HackbotConfig:
     max_rps_per_host: float = 0.8
     max_rps_global: float = 2.5
     max_rps_vpn_ceiling: float = 10.0
-    waf_freeze_seconds: int = 900
+    waf_freeze_seconds: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_WAF_FREEZE_SECONDS", "900")))
+    )
     max_auto_signup_accounts: int = 2
 
     # Script mode is measured on and off in Eval #2 before a default is locked (V6 spec 5.4).
@@ -378,6 +380,9 @@ class HackbotConfig:
     def effective_host_rps(self, program_max_rps: float) -> float:
         ceiling = self.max_rps_vpn_ceiling if self.vpn_mode else self.max_rps_per_host
         return max(0.05, min(float(program_max_rps), ceiling))
+
+    def effective_global_rps(self) -> float:
+        return max(self.max_rps_global, self.max_rps_vpn_ceiling) if self.vpn_mode else self.max_rps_global
 
 
 _DEFAULT_CONFIG: HackbotConfig | None = None

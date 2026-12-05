@@ -630,7 +630,11 @@ class WebScopeProxy:
             self.guard.trigger_waf_freeze(host)
             self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
         elif rate_waf == "endpoint_429":
-            ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape)
+            ra_raw = resp.headers.get("retry-after", "").strip()
+            ep_cooldown = 60.0
+            if ra_raw.isdigit():
+                ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
+            ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape, cooldown_s=ep_cooldown)
             if ep_outcome == "waf_freeze":
                 self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
 
