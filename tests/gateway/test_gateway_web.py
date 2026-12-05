@@ -373,3 +373,82 @@ def test_hunt_store_locked_connection_handles_concurrent_threads(tmp_path: Path)
         assert len(set(ids)) == 16
     finally:
         store.close()
+
+
+def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gzip
+    from hackbot.cli import build_parser
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+    from hackbot.surfaces.registry import driver_for
+
+    _pid, tid = seed_web_target(store)
+    prep = driver_for("web").prepare(tmp_cfg, store, tid)
+    shared = Path(prep["shared_folder"])
+    assert (shared / "primitives.md").is_file()
+
+    # Target brief never points agents at host-unreadable `var/twins/` paths
+    brief = "\n".join(store.compile_target_brief(tid))
+    assert "var/twins/" not in brief and "hb evidence-index" in brief
+
+    # CLI parser accepts all 8 evidence-index collections and hides host-only commands in sandbox
+    args = build_parser(surface="web").parse_args(["evidence-index", "graphql_ops", "--limit", "100"])
+    assert args.collection == "graphql_ops" and args.limit == 100
+    web_help = build_parser(surface="web").format_help()
+    web_pos = web_help.split("positional arguments:")[1]
+    for host_cmd in ("daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"):
+        assert not re.search(rf"(?:^|\{{|,)\s*{re.escape(host_cmd)}\b", web_pos, re.M)
+    monkeypatch.setenv("HB_CAP_TOKEN", "tok_test")
+    env_pos = build_parser().format_help().split("positional arguments:")[1]
+    assert not re.search(r"(?:^|\{)\s*hq\b", env_pos, re.M)
+    host_pos = build_parser(sandboxed=False).format_help().split("positional arguments:")[1]
+    assert re.search(r"(?:^|\{)\s*hq\b", host_pos, re.M)
+
+    # Gateway obs get / obs list strips host `flow_file_ref`; evidence_index supports all 8 incl. safe `hypotheses` without ag_hypotheses table
+    flow_file = tmp_cfg.flows_dir / "flow_strip_1.json.gz"
+    flow_file.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump({"url": "https://api.example.com/v1/item", "method": "GET", "status": 200, "request_headers": {}, "response_headers": {"content-type": "application/json"}, "response_body": '{"ok":1}'}, gz)
+    for fid, act, st in (("flow_strip_1", "user_b", 200), ("flow_strip_ctrl", "user_a", 403)):
+        store.insert_observation(
+            Observation(
+                flow_id=fid, ts=utc_now_iso(), target_id=tid, actor_profile=act, host="api.example.com",
+                method="GET", path_shape="/v1/item", status=st, content_type="application/json",
+                body_hash="x", body_len=8, flow_file_ref=str(flow_file), entities_json="{}", scope_status="in_scope", unreliable=0,
+            )
+        )
+    tok_deep = seed_run(store, run_id="run_d_cov", target_id=tid, role="web_deep")
+    tok_fg = seed_run(store, run_id="run_fg_cov", target_id=tid, role="final_gate")
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
+    obs_g = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_strip_1"})
+    assert obs_g["ok"] is True and "flow_file_ref" not in obs_g["observation"]
+    obs_l = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "limit": 10})
+    assert obs_l["ok"] is True and all("flow_file_ref" not in row for row in obs_l["observations"])
+    for col in ("routes", "graphql_ops", "flags", "sinks", "flows", "objects", "unknowns", "hypotheses"):
+        ei = gw.handle_rpc({"token": tok_fg, "op": "evidence_index", "collection": col, "limit": 100})
+        assert ei["ok"] is True and ei["limit"] == 100
+
+    # Cookie/opaque actor session gives actionable jwt error hint
+    store.save_session(tid, "user_a", cookies={"sid": "opaque123"}, headers={"Cookie": "sid=opaque123"})
+    jwt_res = gw.handle_rpc({"token": tok_deep, "op": "jwt", "action": "inspect", "actor": "user_a"})
+    assert jwt_res["ok"] is False and "cookie/opaque auth" in jwt_res["error"]
+
+    # Scalar proof_flows / control_flows string + relative verdict_file & report_path resolve cleanly in notes/final_gate/
+    cid = store.add_candidate(
+        target_id=tid, reporter=store.get_run("run_d_cov"), title="IDOR item",
+        locations=["GET /v1/item"], shipped_version="live", attacker_story="proven",
+    )
+    store.set_candidate_status(cid, "tiebreak")
+    store.set_current_cand("run_fg_cov", cid)
+    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate"
+    fg_notes.mkdir(parents=True, exist_ok=True)
+    (fg_notes / f"report-{cid}.md").write_text("# IDOR\n\nConfirmed cross-tenant read.\n", encoding="utf-8")
+    (fg_notes / f"verdict-{cid}.md").write_text(
+        f"---\nverdict: proved\nproof_flows: flow_strip_1\ncontrol_flows: flow_strip_ctrl\nseverity: medium\ncvss: CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N\ncwe: CWE-639\nreport_path: report-{cid}.md\nfile: approve\n---\nConfirmed via flow_strip_1 vs flow_strip_ctrl.\n",
+        encoding="utf-8",
+    )
+    v_res = gw.handle_rpc({"token": tok_fg, "op": "verdict", "cand_id": cid, "verdict_file": f"verdict-{cid}.md"})
+    assert v_res["ok"] is True, v_res
+    assert store.get_candidate(cid)["status"] == "reported"

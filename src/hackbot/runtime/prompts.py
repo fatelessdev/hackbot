@@ -73,7 +73,7 @@ _WEB_HUNTER_EXAMPLES = [
     'hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
     'hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
-    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML frontmatter: verdict: proved, proof_flows: [flow_...], control_flows: [flow_...], severity: high, cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe: CWE-639, reason: "..."',
+    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML frontmatter: verdict: proved, proof_flows: [flow_...], control_flows: [flow_...], severity: medium, cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe: CWE-639, reason: "..."',
 ]
 HB_EXAMPLES["cartographer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["web_broad"] = _WEB_HUNTER_EXAMPLES
@@ -81,13 +81,13 @@ HB_EXAMPLES["web_deep"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N>",
-    "hb obs get <flow_id>",
-    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason',
+    "hb obs get <flow_id>   # returns full unredacted headers & body directly (never read var/flows/ or /opt/hb-tools/bin/hb)",
+    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved (keep scratch files in <notes folder>/scratch/, not /tmp)',
 ]
 HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate show <N>",
-    "hb obs get <flow_id>",
-    'hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason',
+    "hb obs get <flow_id>   # returns full unredacted headers & body directly (never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
+    'hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: high, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]
 
 

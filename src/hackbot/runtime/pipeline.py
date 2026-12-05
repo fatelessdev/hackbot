@@ -23,8 +23,9 @@ from hackbot.core.util import safe_json_loads, utc_now_iso
 
 ROLE_NUMBER = {"prover": 2, "checker": 3, "tiebreaker": 4}
 DROP_RULES = ("bar", "drop-list", "scope", "policy", "fixed", "intended", "guard-holds", "duplicate")
-# The candidate status that means "this role's turn".
+# The candidate status that means "this code role's turn".
 ROLE_STATUS = {"prover": "proving", "checker": "checking", "tiebreaker": "tiebreak"}
+WEB_TURN_END_ROLES = frozenset({"verifier", "jury", "final_gate"})
 WAITING_STATUS = {"prover": "queued", "checker": "checking", "tiebreaker": "tiebreak"}
 # Agents 3 and 4 record their own reading (`hb prior`) before they see the earlier agents' work.
 BLIND_ROLES = ("checker", "tiebreaker")
@@ -401,15 +402,35 @@ class Pipeline:
         lines.append(f"Finish with `hb verdict {n} drop|proved|unproved ...`.")
         return "\n".join(lines)
 
-    def turn_ended(self, run: sqlite3.Row) -> None:
-        """An agent's turn ended still holding a candidate without a verdict: one nudge (spec §2.1 point 2)."""
-        if run["role"] not in ROLE_STATUS or run["current_cand_id"] is None:
-            return
+    def turn_ended(self, run: sqlite3.Row) -> bool:
+        """An agent's turn ended still holding a candidate without a verdict: send one concrete nudge."""
+        role = str(run["role"])
+        if (role not in ROLE_STATUS and role not in WEB_TURN_END_ROLES) or run["current_cand_id"] is None:
+            return False
         n = int(run["current_cand_id"])
         if (run["run_id"], n) in self._nudged:
-            return
+            return False
         self._nudged.add((run["run_id"], n))
-        role = str(run["role"])
+        if role == "final_gate":
+            self.agents.send(
+                run,
+                f"You still hold candidate {n} with no verdict. Finish it now using one of:\n"
+                f"1) Write verdict-{n}.md (YAML frontmatter: verdict: proved, proof_flows: [...], control_flows: [...], severity: <s >, cvss: \"CVSS:3.1/...\", cwe: CWE-..., reason: \"...\") and run:\n"
+                f"hb verdict {n} verdict-{n}.md --report report-{n}.md --file approve   (or --file hold --hold-reason \"...\")\n"
+                f"2) Or drop: hb verdict {n} drop --rule <bar|drop-list|scope|policy|fixed|intended|guard-holds|duplicate> --reason \"...\"\n"
+                f"3) Or unproved: hb verdict {n} unproved --reason \"...\"\n"
+                f"(Use hb obs get <flow_id> for raw captures; never inspect var/flows/ or /opt/hb-tools/bin/hb.)",
+            )
+            return True
+        if role in ("verifier", "jury"):
+            self.agents.send(
+                run,
+                f"You still hold candidate {n} with no verdict. Finish it now with one of:\n"
+                f"hb verdict {n} verdict-{n}.md   # YAML frontmatter: verdict: proved|drop|unproved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason (plus --report report-{n}.md if proved)\n"
+                f"hb verdict {n} drop --rule <bar|drop-list|scope|policy|fixed|intended|guard-holds|duplicate> --reason \"...\" [--primitive-summary \"...\"]\n"
+                f"hb verdict {n} unproved --reason \"...\" [--primitive-summary \"...\"]",
+            )
+            return True
         first = ""
         if role in BLIND_ROLES and self.store.get_prior(n, str(run["run_id"])) is None:
             first = f"First record your own reading: hb prior {n} --stance real|drop|unsure --severity <s> --view \"...\"\n"
@@ -423,6 +444,7 @@ class Pipeline:
             + report.get(role, "")
             + f"\nhb verdict {n} unproved --reason \"<why it is real; what you tried; what blocked>\"",
         )
+        return True
 
     def _finish(self, target_id: str) -> None:
         for role in ("prover", "checker", "tiebreaker"):

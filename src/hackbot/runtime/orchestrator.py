@@ -33,7 +33,27 @@ WEB_SURFACES = ("web", "mobile")
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 # §3.7 #5: Frontier no-downgrade lock — never silently downgrade these to replacement_models.
 FRONTIER_LOCKED_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate", "tiebreaker"})
-TRANSIENT_PROVIDER_ERRORS = ("429", "502", "503", "529", "rate limit", "rate_limit", "overloaded", "timeout", "timed out", "temporarily unavailable")
+TRANSIENT_PROVIDER_ERRORS = (
+    "429",
+    "502",
+    "503",
+    "529",
+    "rate limit",
+    "rate_limit",
+    "overloaded",
+    "timeout",
+    "timed out",
+    "temporarily unavailable",
+    "connection error",
+    "connection reset",
+    "econnreset",
+    "econnrefused",
+    "socket hang up",
+    "network error",
+    "bad gateway",
+    "service unavailable",
+    "internal server error",
+)
 TRANSIENT_BACKOFF_SECONDS = (30.0, 90.0)
 SAFETY_REFUSAL_HINTS = ("safety", "policy", "refused", "cannot assist", "content_filter", "blocked by safety")
 MAX_SEND_TRIES = 3
@@ -163,7 +183,6 @@ class Orchestrator:
         self.sessions: dict[str, dict[str, Any]] = {}
         self.outbox: list[tuple[str, str, str]] = []
         self.tokens: dict[str, str] = {}  # run -> its token until its session starts
-        self.tokens: dict[str, str] = {}
         # §3.7 #2: Hydrate turn-sync state from SQLite `runs` so restarts never trigger false transitions.
         self.sent_after: dict[str, str | None] = {}
         self.turn_seen: dict[str, str] = {}
@@ -347,6 +366,12 @@ class Orchestrator:
         while self.outbox:
             item = self.outbox.pop(0)
             kind, key, text = item
+            if kind == "send" and key in self.retry_after:
+                now = parse_iso_ts(utc_now_iso()).timestamp()
+                if now < self.retry_after[key]:
+                    retry_next_tick.append(item)
+                    continue
+                self.retry_after.pop(key, None)
             try:
                 if kind == "start":
                     await self._start(key)
@@ -484,8 +509,12 @@ class Orchestrator:
         (after a Stop, or a restart that recovered the queue). Push the row out once; if that doesn't help either,
         an agent is replaced and the person is told about the scout."""
         rid = str(run["run_id"])
+        if rid not in self.queued:
+            return False
         end = turn_end(session)
-        if end is None or rid not in self.queued or self.answered(rid, end):
+        if end is not None and self.answered(rid, end):
+            return False
+        if end is None and busy(session):
             return False
         chat, row, at = self.queued[rid]
         if now - at < self.cfg.stall_timeout_seconds:
@@ -618,7 +647,34 @@ class Orchestrator:
             if role not in ("cartographer", "web_broad", "web_deep", "chainer"):
                 return  # waiting for the queue is idle, not stuck
             end = turn_end(session)
-            if end is None or not self.answered(rid, end) or self.turn_seen.get(rid) == end[0]:
+            pending_outbox = any(item[1] == rid for item in self.outbox)
+            if end is None:
+                if (
+                    busy(session)
+                    or asking(session)
+                    or rid in self.retry_after
+                    or pending_outbox
+                    or now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds
+                ):
+                    return
+                # Session went idle/reaped (`lastTurnOutcome=null`): inspect transcript once before replacing/closing.
+                frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
+                errors = turn_errors(frame)
+                if errors:
+                    synthetic_end = (str(run["last_progress_at"]), "failed")
+                    why, kind = await self._turn_failed(run, synthetic_end, role)
+                    if why:
+                        await self._handle_turn_failure(run, why, kind, now)
+                        return
+                txt = assistant_text(frame).strip()
+                if txt:
+                    web_pipe = load_surface_module("web", "pipeline")
+                    if hasattr(web_pipe, "on_web_run_turn_end"):
+                        web_pipe.on_web_run_turn_end(self, run, txt)
+                    return
+                await self.replace(run, "its session went idle without finishing")
+                return
+            if not self.answered(rid, end) or self.turn_seen.get(rid) == end[0]:
                 return
             if self._own_interrupt(rid, end):
                 return
@@ -646,11 +702,30 @@ class Orchestrator:
                 return
             if (rid, int(run["current_cand_id"])) in self.pipeline._nudged:
                 await self.replace(run, "it ended its turn twice without a verdict")
-            else:
+            elif self.pipeline.turn_ended(run):
                 self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
-                self.pipeline.turn_ended(run)
+            else:
+                await self.replace(run, "it ended its turn without a verdict")
             return
-        if not busy(session) or now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds:
+        pending_outbox = any(item[1] == rid for item in self.outbox)
+        if not busy(session):
+            if (
+                asking(session)
+                or rid in self.retry_after
+                or pending_outbox
+                or now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds
+            ):
+                return
+            # Session went idle / reaped (`session_inactivity`) still holding a candidate with no active turn: nudge once, then replace.
+            if (rid, int(run["current_cand_id"])) in self.pipeline._nudged:
+                await self.replace(run, "its session went idle without a verdict")
+            elif self.pipeline.turn_ended(run):
+                self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
+                self.store.touch_run(rid)
+            else:
+                await self.replace(run, "its session went idle without a verdict")
+            return
+        if now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds:
             return
         nudged = self.nudged_silent.get(rid)
         if nudged is None or nudged[1] != run["current_cand_id"]:  # each candidate gets its own nudge
@@ -677,6 +752,12 @@ class Orchestrator:
             restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
             if restarts <= 1 and role != "tiebreaker":
                 new = self.new_run(tid, role, replacing=None)
+                if role == "final_gate" and cand is not None:
+                    cand_row = self.store.get_candidate(int(cand))
+                    t_row = self.store.get_target(tid)
+                    if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
+                        web_pipe = load_surface_module("web", "pipeline")
+                        web_pipe.prepare_final_gate_candidate(self.store, self.cfg, tid, cand_row, new)
                 self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
                 await self.flush()
                 return

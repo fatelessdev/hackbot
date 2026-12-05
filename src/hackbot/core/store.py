@@ -1380,7 +1380,7 @@ class HuntStore:
         if p:
             key = self.twin_key(str(p["handle"]))
             counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
-            lines.append(f"TWIN: var/twins/{key}/ ({', '.join(counts)})")
+            lines.append(f"TWIN ({key}): {', '.join(counts)} (query via hb evidence-index / hb fact)")
         by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM candidates WHERE target_id=? GROUP BY status", (target_id,))}
         if by_status:
             lines.append("CANDIDATES: " + ", ".join(f"{k}={v}" for k, v in sorted(by_status.items())))

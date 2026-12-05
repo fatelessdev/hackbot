@@ -215,7 +215,10 @@ def handle_jwt_op(
             return {"ok": False, "error": f"no stored session for actor {actor!r}"}
         token = extract_jwt_from_session(sess) or ""
         if not token:
-            return {"ok": False, "error": f"session for actor {actor!r} does not carry a JWT"}
+            return {
+                "ok": False,
+                "error": f"session for actor {actor!r} uses cookie/opaque auth and does not carry a JWT; skip hb jwt and test session/CSRF/authz directly",
+            }
     if not token:
         return {"ok": False, "error": "jwt requires a token (pass a raw JWT or --actor <actor>)"}
     if action == "inspect":

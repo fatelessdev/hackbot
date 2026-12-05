@@ -142,6 +142,9 @@ class WebSurfaceDriver:
         shared = Path(str(t["shared_folder"]))
         for sub in ("scratch", "js", "har", "artifacts"):
             (shared / sub).mkdir(parents=True, exist_ok=True)
+        prim = shared / "primitives.md"
+        if not prim.exists():
+            prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
         for role in WEB_ROLES:
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
         # Reset soft web coverage stop counter on fresh hunt/rerun
@@ -216,10 +219,18 @@ class WebSurfaceDriver:
         3. Observed-impact CVSS 3.1 vector + severity + CWE validated via `core/cvss.py`.
         """
         target_id = str(cand["target_id"])
-        proof_flows = [str(x).strip() for x in (payload.get("proof_flows") or []) if str(x).strip()]
-        oob_hits = [str(x).strip() for x in (payload.get("oob_hits") or []) if str(x).strip()]
-        artifacts = [str(x).strip() for x in (payload.get("artifacts") or []) if str(x).strip()]
-        control_flows = [str(x).strip() for x in (payload.get("control_flows") or []) if str(x).strip()]
+
+        def _as_str_list(val: Any) -> list[str]:
+            if val is None:
+                return []
+            if isinstance(val, str):
+                return [x.strip() for x in val.split(",") if x.strip()]
+            return [str(x).strip() for x in val if str(x).strip()]
+
+        proof_flows = _as_str_list(payload.get("proof_flows"))
+        oob_hits = _as_str_list(payload.get("oob_hits"))
+        artifacts = _as_str_list(payload.get("artifacts"))
+        control_flows = _as_str_list(payload.get("control_flows"))
         no_control_reason = str(payload.get("no_control_reason") or "").strip()
 
         if not (proof_flows or oob_hits or artifacts):

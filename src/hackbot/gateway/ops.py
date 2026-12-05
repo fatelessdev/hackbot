@@ -394,8 +394,13 @@ class V7Ops:
         if str(run["role"]) not in HUNTER_ROLES and str(run["role"]) != "chainer":
             return {"ok": False, "error": "only hunters or chainer add candidates"}
         if payload.get("file"):
+            notes = self.notes_path(tid, str(run["role"])).resolve()
+            raw_cfile = Path(str(payload["file"]))
+            cpath = (raw_cfile if raw_cfile.is_absolute() else (notes / raw_cfile)).resolve()
+            if not cpath.is_file():
+                return {"ok": False, "error": f"candidate file not found: {raw_cfile}"}
             web_ops = load_surface_module("web", "ops")
-            parsed = web_ops.parse_markdown_submission(str(payload["file"]))
+            parsed = web_ops.parse_markdown_submission(cpath)
             payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
         t = self._target(run)
         is_web = str(t["surface_type"]) in ("web", "mobile")
@@ -544,8 +549,13 @@ class V7Ops:
             vfile = payload.get("file")
             payload = {k: v for k, v in payload.items() if k != "file"}
         if vfile:
+            notes = self.notes_path(str(run["target_id"]), role).resolve()
+            raw_vfile = Path(str(vfile))
+            vpath = (raw_vfile if raw_vfile.is_absolute() else (notes / raw_vfile)).resolve()
+            if not vpath.is_file():
+                return {"ok": False, "error": f"verdict file not found: {raw_vfile}"}
             web_ops = load_surface_module("web", "ops")
-            parsed = web_ops.parse_markdown_submission(str(vfile))
+            parsed = web_ops.parse_markdown_submission(vpath)
             # Support `body` as `reason` when markdown prose provides the verdict rationale
             if parsed.get("story") and not parsed.get("reason"):
                 parsed["reason"] = parsed["story"]
@@ -582,7 +592,8 @@ class V7Ops:
                 report_arg = payload.get("report") or payload.get("report_path")
                 if report_arg:
                     notes = self.notes_path(str(run["target_id"]), role).resolve()
-                    path = Path(str(report_arg)).resolve()
+                    raw_rep = Path(str(report_arg))
+                    path = (raw_rep if raw_rep.is_absolute() else (notes / raw_rep)).resolve()
                     if not path.is_relative_to(notes) or not path.is_file():
                         return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
                     markdown = path.read_text(encoding="utf-8", errors="replace")

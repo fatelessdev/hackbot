@@ -984,10 +984,12 @@ class GatewayHandler(V7Ops):
                 except (OSError, ValueError):
                     flow_payload = {}
             entities = safe_json_loads(obs_dict.get("entities_json"), {})
+            # Never expose host-only `var/flows/*.json.gz` paths inside agent responses; `flow` already carries full data.
+            obs_dict.pop("flow_file_ref", None)
             return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
-        limit = int(payload.get("limit", 50))
+        limit = max(1, min(int(payload.get("limit", 50)), 200))
         flt = str(payload.get("filter") or "").strip()
-        rows = [dict(r) for r in self.store.list_observations(tid, limit=500 if flt else limit)]
+        rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=500 if flt else limit)]
         if flt:
             try:
                 pat = re.compile(flt, re.I)

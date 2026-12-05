@@ -37,6 +37,7 @@ WEB_ONLY_COMMANDS = frozenset({
     "sweep", "obs", "obj", "race", "oob",
     "js", "jwt", "proto", "evidence-index", "session",
 })
+HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
 BUILD_POLL_S = 0.5
 
 
@@ -646,15 +647,27 @@ def _host_session(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) ->
         store.close()
 
 
-def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
+def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -> argparse.ArgumentParser:
     surf = (surface if surface is not None else os.environ.get("HB_SURFACE", "")).strip().lower()
+    in_sandbox = (
+        sandboxed
+        if sandboxed is not None
+        else (
+            surf in ("web", "code")
+            or bool(os.environ.get("HB_CAP_TOKEN") or os.environ.get("HB_SESSION_ID") or (Path.cwd() / ".hb-token").is_file())
+        )
+    )
     p = argparse.ArgumentParser(prog="hb", description="Hackbot gateway CLI (pure JSON)")
     p.add_argument("--socket", default=None, help="Override HB_SOCKET Unix path")
     sub = p.add_subparsers(dest="cmd", required=True)
     visible_cmds: list[str] = []
 
     def _add(name: str, **kwargs: Any) -> argparse.ArgumentParser:
-        hidden = (surf == "web" and name in CODE_ONLY_COMMANDS) or (surf == "code" and name in WEB_ONLY_COMMANDS)
+        hidden = (
+            (surf == "web" and name in CODE_ONLY_COMMANDS)
+            or (surf == "code" and name in WEB_ONLY_COMMANDS)
+            or (in_sandbox and name in HOST_ONLY_COMMANDS)
+        )
         if hidden:
             kwargs.pop("help", None)
         else:
@@ -793,8 +806,14 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     ob_g = ob_sub.add_parser("get")
     ob_g.add_argument("flow_id")
 
-    ei = _add("evidence-index", help="Paginated structured query over routes, flows, objects, unknowns, hypotheses")
-    ei.add_argument("collection", choices=("routes", "flows", "objects", "unknowns", "hypotheses"))
+    ei = _add(
+        "evidence-index",
+        help="Paginated structured query over routes, graphql_ops, flags, sinks, flows, objects, unknowns, hypotheses",
+    )
+    ei.add_argument(
+        "collection",
+        choices=("routes", "graphql_ops", "flags", "sinks", "flows", "objects", "unknowns", "hypotheses"),
+    )
     ei.add_argument("--filter", default=None)
     ei.add_argument("--offset", type=int, default=0)
     ei.add_argument("--limit", type=int, default=25)
@@ -929,7 +948,7 @@ def build_parser(*, surface: str | None = None) -> argparse.ArgumentParser:
     sa_sl = sa_sub.add_parser("slither", help="slither (foundry framework, FFI disabled, offline)")
     sa_sl.add_argument("subpath", help="Foundry project path relative to the run workspace")
 
-    if surf in ("web", "code"):
+    if in_sandbox or surf in ("web", "code"):
         sub.metavar = "{" + ",".join(visible_cmds) + "}"
     return p
 

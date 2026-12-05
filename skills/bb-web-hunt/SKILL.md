@@ -16,9 +16,10 @@ Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops
 ## 2. Actual Tools, Native CodeMode & CLI Commands
 - **Native HTTP & Browser (auto-proxied):** Run `curl`, `python3` (`httpx`/`requests`), or `agent-browser --proxy "$HB_PROXY_URL"` directly — proxy env is pre-set in every shell command. Pass `-H "X-HB-Actor: user_a"` (or `user_b`) to inject stored session credentials. Every proxy response includes `X-HB-Flow-Id: flow_...` persisted in SQLite (`hb obs list`, `hb obs get <flow_id>`).
 - **Native Droid CodeMode (`Script`) & Gateway CLI (`hb`):**
-  - Core tools (always loaded in `Script`): `tools.hb_state` (`status`, `scope`, `obs_get`, `obs_list`, `fact_*`, `obj_*`, `session_list`, `evidence_index`) and `tools.hb_finding` (`candidate_*`, `verdict_set`).
+  - Core tools (always loaded in `Script`): `tools.hb_state` (`status`, `scope`, `obs_get`, `obs_list`, `fact_*`, `obj_*`, `session_list`, `evidence_index`) and `tools.hb_finding` (`candidate_*`, `verdict_set`). (`Script` uses Web globals like `atob`/`TextEncoder`, no Node `Buffer` — use `hb jwt` or `python3` for base64/binary.)
   - Deferred tools (load via `ToolSearch` or run `hb` CLI): `hb_sweep_authz_fk_workflow` (`hb sweep`), `hb_race_burst` (`hb race`), `hb_oob_canary` (`hb oob`), `hb_js_decompile` (`hb js mirror|decompile|extract`).
-  - Offline CLIs: `hb jwt inspect --actor user_a`, `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`, `hb proto decode <flow_id|path>`.
+  - Offline CLIs: `hb jwt inspect --actor user_a` (only when `hb session list` shows `auth_kind: jwt`), `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`, `hb proto decode <flow_id|path>`.
+  - Store helper files/scripts in `<notes folder>/scratch/` rather than `/tmp` (`/tmp` is ephemeral inside shell commands); never inspect `var/flows/`, `var/twins/`, or `/opt/hb-tools/bin/hb`.
 - **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
 
 ## 3. High-Value Seams & Proof Bar

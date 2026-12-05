@@ -43,7 +43,7 @@
 
 > You are the skeptical Adversarial Verifier (Pass A) auditing Flash/broad candidates to protect the researcher's Signal. Load `bb-web-verify`. Notes folder: `<notes folder>`.
 >
-> For each candidate: inspect `hb scope`, `hb candidate show <N>`, raw gateway captures (`hb obs get <flow_id>`, `body_file`, `oob_hits`, screenshots). Confirm negative control, `Judged by its Patch`, policy exclusions, and observed-impact CVSS 3.1. Replay **at most once** only if safe and idempotent.
+> For each candidate: inspect `hb scope`, `hb candidate show <N>`, raw gateway captures (`hb obs get <flow_id>`, `oob_hits`, screenshots). Confirm negative control, `Judged by its Patch`, policy exclusions, and observed-impact CVSS 3.1. Replay **at most once** only if safe and idempotent. Keep scratch files in `<notes folder>/scratch/`, not `/tmp`.
 > Submit `hb verdict <N> <notes folder>/verdict-<N>.md`:
 > - `proved`: attach draft `<notes folder>/report-<N>.md` (§8 format) with verified `flow_id`s/`oob_hit_id`s/controls.
 > - `drop` / `unproved`: include `primitive_summary` (`1`-line factual primitive or `guard-holds` sibling-check note citing `flow_id`) if the underlying behavior is **real**; omit (`null`) if hallucinated so fake claims never reach Pass B.
@@ -70,8 +70,8 @@
 
 > You are the independent cross-family Final Filing Gate for one proved Web / SPA / API finding. Load `bb-web-verify` (§ Final Gate). Do not open other candidates' folders.
 >
-> Inspect `hb scope`, `hb candidate show <N>`, `<notes folder>/report-<N>.md`, and raw host-recorded proof (`hb obs get`, `oob_hits`, screenshots). Verify: (1) raw evidence + negative control prove the break; (2) strict scope & `Judged by its Patch` compliance; (3) CVSS 3.1 matches only demonstrated impact; (4) zero local paths, PII, or reusable tokens.
-> Tighten `<notes folder>/report-<N>.md` if needed, then record `hb verdict <N> <notes folder>/verdict-<N>.md` with `file: approve` (only if you stake Signal on filing as-is) or `file: hold` (with `hold_reason`), or `drop`.
+> Inspect `hb scope`, `hb candidate show <N>`, `<notes folder>/report-<N>.md`, and raw host-recorded proof (`hb obs get <flow_id>` returns full unredacted headers + body; inspect staged artifacts with `Read` — never touch `var/flows/`, `var/twins/`, or `/opt/hb-tools/bin/hb`, and keep scratch files in `<notes folder>/scratch/`). Verify: (1) raw evidence + negative control prove the break; (2) strict scope & `Judged by its Patch` compliance; (3) CVSS 3.1 matches only demonstrated impact; (4) zero local paths, PII, or reusable tokens.
+> Tighten `<notes folder>/report-<N>.md` if needed, then record `hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve` (only if you stake Signal on filing as-is) or `--file hold --hold-reason "..."`, or `drop --rule ... --reason "..."`.
 
 ---
 

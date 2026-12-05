@@ -299,11 +299,15 @@ def page_evidence_index(
         objs = store.list_actor_objects(target_id)
         items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]
     elif collection == "hypotheses":
-        hyps = store.conn.execute(
-            "SELECT hypothesis_id, subsystem, claim, status FROM ag_hypotheses WHERE target_id=? ORDER BY updated_at DESC",
-            (target_id,),
-        ).fetchall()
-        items = [f"{r['hypothesis_id']} [{r['status']}] ({r['subsystem']}) {r['claim']}" for r in hyps]
+        has_ag = store.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ag_hypotheses'").fetchone()
+        if has_ag:
+            hyps = store.conn.execute(
+                "SELECT hypothesis_id, subsystem, claim, status FROM ag_hypotheses WHERE target_id=? ORDER BY updated_at DESC",
+                (target_id,),
+            ).fetchall()
+            items = [f"{r['hypothesis_id']} [{r['status']}] ({r['subsystem']}) {r['claim']}" for r in hyps]
+        else:
+            items = []
     else:
         return {"ok": False, "error": f"invalid collection {collection!r}"}
 
@@ -315,7 +319,7 @@ def page_evidence_index(
             needle = filter_str.lower()
             items = [x for x in items if needle in x.lower()]
     total = len(items)
-    lim = max(1, min(int(limit), 50))
+    lim = max(1, min(int(limit), 100))
     off = max(0, int(offset))
     page = items[off : off + lim]
     return {

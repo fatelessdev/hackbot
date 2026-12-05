@@ -198,3 +198,101 @@ def test_6_paused_with_zero_active_runs_skips_list_sessions_and_lazy_web_spawn(s
     tick(orch)
     roles = [str(r["role"]) for r in store.list_runs(target_id="tgt_web_1")]
     assert roles == ["cartographer"]
+
+
+def test_7_final_gate_nudged_reaped_restarted_with_candidate_and_connection_error_retried(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import concurrent.futures
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+    from hackbot.surfaces import registry as surf_reg
+
+    # 1. Registry bootstrap race lock under concurrent calls
+    surf_reg._BOOTSTRAPPED = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        drivers = list(ex.map(lambda _: surf_reg.driver_for("web"), range(16)))
+    assert all(d.surface_types == ("web",) for d in drivers)
+
+    shared = tmp_cfg.var_dir / "shared_fg_resilience"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_program(make_program("prg_fg", handle="fg-prog"))
+    store.upsert_target(make_target("tgt_fg", "prg_fg", surface_type="web", status="scouting", shared_folder=str(shared)))
+    store.insert_observation(
+        Observation(
+            flow_id="flow_fg_1",
+            ts=utc_now_iso(),
+            target_id="tgt_fg",
+            actor_profile="user_b",
+            host="app.example.com",
+            method="GET",
+            path_shape="/api/orders/1",
+            status=200,
+            content_type="application/json",
+            body_hash="h",
+            body_len=12,
+            flow_file_ref="/tmp/none.json.gz",
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+    daemon = FakeDaemon()
+    orch = Orchestrator(store, daemon, config=tmp_cfg, target_ids=["tgt_fg"], notifier=lambda *a: None)
+    # Prevent Stage 0 spawn; attach a tiebreak candidate + final_gate directly
+    seed_run_row = store.insert_run
+    from tests.seed import seed_run
+    seed_run(store, run_id="run_deep_src", target_id="tgt_fg", role="web_deep")
+    store.update_run_status("run_deep_src", "done", ended=True)
+    cid = store.add_candidate(
+        target_id="tgt_fg",
+        reporter=store.get_run("run_deep_src"),
+        title="Cross-tenant order exposure",
+        locations=["GET /api/orders/{id}"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a order",
+    )
+    store.set_candidate_status(cid, "tiebreak")
+
+    # 2. final_gate ending Turn 1 without verdict receives concrete nudge (never silently dropped)
+    fg = orch.new_run("tgt_fg", "final_gate")
+    tick(orch)
+    fg = store.get_run(str(fg["run_id"]))
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+    prepare_final_gate_candidate(store, tmp_cfg, "tgt_fg", store.get_candidate(cid), fg)
+    fg = store.get_run(str(fg["run_id"]))
+    assert int(fg["current_cand_id"]) == cid
+
+    # Simulate transient Connection error -> retried rather than immediate pause
+    daemon.finish(fg["chat_id"], error="Connection error.")
+    tick(orch)
+    assert store.get_target("tgt_fg")["status"] == "scouting"
+    assert int(store.get_run(str(fg["run_id"]))["retry_count"]) == 1
+    assert str(fg["run_id"]) in orch.retry_after
+
+    # Simulate Daemon reaping session for session_inactivity (`lastTurnOutcome=null`, status="idle") past stall_timeout
+    orch.retry_after.clear()
+    orch.queued.clear()
+    orch.outbox.clear()
+    daemon.frames[str(fg["chat_id"])] = {"reset": [{"role": "assistant", "parts": [{"kind": "text", "text": "reading evidence"}]}]}
+    daemon.sessions[str(fg["chat_id"])] = {"status": "idle", "lastTurnOutcome": None}
+    old_iso = "2020-01-01T00:00:00Z"
+    store.conn.execute("UPDATE runs SET last_progress_at=? WHERE run_id=?", (old_iso, str(fg["run_id"])))
+    store.conn.commit()
+    tick(orch)
+    # First reap/idle pass nudges once with final_gate verdict format
+    fg_after = store.get_run(str(fg["run_id"]))
+    assert int(fg_after["nudge_count"]) == 1
+    fg_msgs = daemon.chats[str(fg["chat_id"])]["messages"]
+    assert any("--file approve" in str(m) for m in fg_msgs)
+
+    # Still reaped & idle past another stall_timeout -> rotated and fresh final_gate immediately receives candidate!
+    orch.queued.clear()
+    daemon.sessions[str(fg["chat_id"])] = {"status": "idle", "lastTurnOutcome": None}
+    store.conn.execute("UPDATE runs SET last_progress_at=? WHERE run_id=?", (old_iso, str(fg["run_id"])))
+    store.conn.commit()
+    tick(orch)
+    assert store.get_run(str(fg["run_id"]))["status"] == "rotated"
+    fg2 = store.live_run("tgt_fg", "final_gate")
+    assert fg2 is not None and str(fg2["run_id"]) != str(fg["run_id"])
+    assert int(fg2["current_cand_id"]) == cid

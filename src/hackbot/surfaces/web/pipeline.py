@@ -186,9 +186,10 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full headers & bodies), "
-        f"tighten `{rep_file}` if needed, "
-        f"then submit `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold` / `drop`)."
+        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full unredacted headers & bodies; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/` rather than `/tmp`). "
+        f"Tighten `{rep_file}` if needed, then write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
+        f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: high`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
+        f"and run `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold --hold-reason \"...\"`, or `hb verdict {cid} drop --rule ... --reason \"...\"`)."
     )
 
 

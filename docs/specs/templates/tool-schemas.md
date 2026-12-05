@@ -37,7 +37,7 @@ export const hbStateSchema = z.object({
   value: z.string().optional(),
   canary: z.string().optional(),
   flow_id: z.string().optional(),
-  collection: z.enum(['routes', 'graphql_ops', 'flags', 'sinks', 'unknowns']).optional(),
+  collection: z.enum(['routes', 'graphql_ops', 'flags', 'sinks', 'flows', 'objects', 'unknowns', 'hypotheses']).optional(),
   filter: z.string().optional(),
   offset: z.number().int().min(0).optional(),
   limit: z.number().int().min(1).max(100).optional(),

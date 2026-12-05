@@ -306,6 +306,24 @@
   - **PASS:** `test_native_codemode_payload_contracts_and_gateway_offline_enforcement` verifies verbatim `Authorization: Bearer eyJhbGciOiJub25lIn0...` & `Set-Cookie` in `obs_get` plus `HB_SESSION_PREFIX` isolation; `run_ab.py --help` shows `--parallel` & `--max-parallel-targets` cleanly and compiles with 0 syntax errors; 3 simultaneous isolated `hb daemon` sockets `/tmp/hb-ab-smoke-{1,2,3}.sock` start & answer `status` in parallel without touching `/run/hackbot/hb.sock`; `/opt/hb-tools/bin/hb` rebuilt; `pytest` passes across all 4 branches (`dirty=0`).
   - **FAIL:** Any redacted `Authorization`/`Set-Cookie` in `obs_get`, any socket collision across concurrent daemons, or any failing test in any branch.
 
+## Turn 28 — Full Forensic Audit Fixes Across Droid Airgap, Python Bwrap, Orchestrator, Gateway/CLI & Variants
+- **Droid `hackbot-airgap` & `hb_state` Schema Parity (`/home/fate1ess/Projects/daemon/droid`):**
+  1. `src/sandbox/hackbotAirgapPolicy.ts` & `src/sandbox/hackbotAirgap.ts`: Permitted airgapped read-only access to the active session's own Script overflow logs (`artifacts/scripts/<segment>/`) and `scrubSecrets`-redacted `artifacts/tool-outputs/` (also `--ro-bind-try` on own Script logs inside `bwrap`), while keeping `.factory/auth*`, `.factory/sessions*`, other sessions' Script logs, and writes strictly denied; added ephemeral `/tmp` hint on outside-root denials.
+  2. `src/tools/hackbot/definitions.ts` + `docs/specs/templates/tool-schemas.md`: Expanded `hb_state.collection` enum to all 8 collections (`routes`, `graphql_ops`, `flags`, `sinks`, `flows`, `objects`, `unknowns`, `hypotheses`).
+- **Python `httpx` / `requests` / `jwt` Inside `bwrap` (`/opt/hb-tools/bin/python3`):**
+  - Added `/opt/hb-tools/bin/python3` (and `python` symlink) executing `/opt/hb-tools/venv/bin/python3` + `zz-system-packages.pth` fallback so native `python3 -c "import httpx, requests, jwt, yaml"` works out-of-the-box inside `bwrap` without host `$HOME`.
+- **Orchestrator, Gateway, CLI & Prompt/Skill Parity (`exp/v8-template-0`):**
+  1. `runtime/pipeline.py` & `runtime/orchestrator.py`: Added `WEB_TURN_END_ROLES` (`verifier`, `jury`, `final_gate`) to `Pipeline.turn_ended` (nudge instead of silent drop), handled `session_inactivity`-reaped sessions (`lastTurnOutcome=null` + idle past `stall_timeout_seconds`), attached `prepare_final_gate_candidate` on Turn 1 when restarting `final_gate`, classified `"connection error"` + related transport resets as `"transient"`, and enforced `retry_after` delays inside `flush()`.
+  2. `surfaces/registry.py`: Added `threading.Lock()` around `_bootstrap()` to eliminate concurrent driver-lookup races.
+  3. `gateway/server.py`, `gateway/ops.py`, `core/store.py`, `cli.py`, `surfaces/web/ops.py`, `surfaces/web/driver.py`, `surfaces/web/jwt_proto.py`, `runtime/prompts.py`, `surfaces/web/pipeline.py`, `skills/bb-web-{verify,hunt}/SKILL.md`, `docs/specs/prompts-web.md`: Stripped host-only `flow_file_ref` from `_op_obs` responses; replaced `TWIN: var/twins/...` brief pointer with `hb evidence-index` guidance; hid `HOST_ONLY_COMMANDS` from sandboxed `hb --help`; aligned `evidence-index` 8 collections + `limit <= 100` + safe `ag_hypotheses` guard; initialized `<shared>/primitives.md`; resolved relative verdict/report files against role `notes/` and scalar string flow lists cleanly; clarified cookie/opaque `hb jwt` hint, Script Web globals (`atob`/`TextEncoder`), `final_gate` YAML examples, and `<notes folder>/scratch/` usage.
+- **Variant-Specific Fixes (Worktrees):**
+  - `var-04-solo`: `solo.py:run_deterministic_step0` initializes `<shared>/primitives.md`.
+  - `var-06-decompile`: `site_repo.py:materialize_site_repo` initializes `<shared>/primitives.md`.
+  - `var-07-graph`: Enabled `web_broad` in `WEB_VERDICT_ROLES` (plus `dispatch_graph_target` fallback for any `queued` candidate) so `web_broad` micro-sprints never receive `role_denied` or orphan candidates; bounded runaway sprint loops (`max_sprints_per_target = 10`, priority floor `>= 0.5`, capped follow-up child seeding per sprint, and initialized `surface-dossier.md`/`primitives.md`).
+- **Turn 28 External Check — PASS:**
+  - **PASS:** Droid `bun test` (`29/29` pass) + `bun run build` + `0.3.24` atomic install + live `droid exec` airgap/Script smoke check; `bwrap` Python (`httpx`, `requests`, `jwt`, `yaml`) + `semgrep` + `slither` verified inside `bwrap`; `/opt/hb-tools/bin/hb` zipapp rebuilt; full `pytest` passes across `exp/v8-template-0` and all 3 worktrees; all `skills/bb-web-*/SKILL.md` pass budget validation (`description <= 200`, `<= 55`/`<= 30` lines).
+  - **FAIL:** Any silent `final_gate` nudge drop, `Connection error.` immediate pause, `hackbot-airgap` denying own Script logs, missing `httpx` inside `bwrap`, `web_broad` `role_denied` in `var-07-graph`, or any failing test in any repo/worktree.
+
 ---
 
 ## External Check (Pass / Fail Criterion)
