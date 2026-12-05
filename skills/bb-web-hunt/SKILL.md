@@ -22,11 +22,12 @@ Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops
   - Store helper files/scripts in `<notes folder>/scratch/` rather than `/tmp` (`/tmp` is ephemeral inside shell commands); never inspect `var/flows/`, `var/twins/`, or `/opt/hb-tools/bin/hb`.
 - **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
 
-## 3. High-Value Seams & Proof Bar
+## 3. High-Value Seams, Active Chaining & Proof Bar
 1. **Multi-tenant AuthZ & FK-Grafting:** Test `GET`/`POST`/`PATCH`/`PUT`/`DELETE`/GraphQL bodies (`org_id`, `project_id`, `noteId`, `attachment_ids`) across `user_a` and `user_b`; confirm real persistence via read-back (`CANARY_LEAK`), ignoring `EMPTY_200_NOOP`.
 2. **JWT & Auth Checks:** Whenever `surface-dossier.md` or `hb session list` shows a JWT session, immediately run `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'` and test against every privileged/admin route with a strict negative control.
-3. **Seatbelts (`<= 0.8 RPS/host`):** Never touch `/logout*`, `/delete-account*`, `/revoke-all*`, third-party CDNs, or CAPTCHA bypasses. On `429`/WAF freeze, pause that host and audit local JS offline.
+3. **Active Chaining & Pivoting (Never Stop at Step 1):** Treat every discovered leak, token, cookie, secret, role, ID, or sub-bar primitive as an input to the next break — immediately test what new routes/actors/privileges it unlocks and load `bb-web-chain` whenever combining primitives or sweeping `guard-holds` sibling endpoints.
+4. **Seatbelts:** Never touch third-party CDNs or CAPTCHA bypasses; respect the target's configured RPS and scope policy. On `429`/WAF freeze, pause that host and audit local JS offline.
 
 ## 4. Immediate Inline Filing (Never Batch Until the End)
 - Every finding needs recorded proxy/gateway `flow_id`s (or `oob_hit_id`/screenshot) **plus** a **negative control** `flow_id`.
-- **File EACH proved finding immediately** before starting the next seam: `hb candidate add --title "..." --at "METHOD /path" --version live --story "..."` (or `hb candidate add <file.md>`), then `hb verdict <N> <notes>/verdict-<N>.md`. Park real sub-bar primitives in `<shared>/primitives.md` as 1-line `VERIFIED(flow_id)` notes.
+- **File EACH proved finding immediately** before starting the next seam: `hb candidate add --title "..." --at "METHOD /path" --version live --story "..."` (or `hb candidate add <file.md>`), then `hb verdict <N> <notes>/verdict-<N>.md`. Park real sub-bar primitives in `<shared>/primitives.md` as 1-line `VERIFIED(flow_id)` notes and revisit them to chain higher impact.

@@ -1,6 +1,6 @@
 ---
 name: "bb-web-chain"
-description: "Stateless Pass B Chainer & Sibling-Endpoint Sweeper: combine Settled Target Ledger primitives into High/Critical chains and sweep guard-holds siblings."
+description: "Activate when chaining discovered leaks, tokens, roles, or primitives into deeper multi-step impact, or sweeping guard-holds sibling endpoints."
 version: "8.0.0"
 compatibility: "hackbot-v8"
 enabled: true
@@ -8,10 +8,10 @@ enabled: true
 
 # `bb-web-chain` — Cross-Primitive Chaining & Variant Sweeping
 
-You run in a fresh context over `<notes>/settled-ledger.md` (`proved` findings + verified real `primitive_summary` entries + `VERIFIED(flow_id)` parked notes + `var/twins/` routes/GraphQL/flags). Do not re-test hallucinated drops.
+Use inline during `web_deep` (over `<shared>/primitives.md`, current findings, leaked credentials/tokens/IDs, and `hb evidence-index`) or in a fresh `chainer` pass over `<notes>/settled-ledger.md`. Never re-test hallucinated drops.
 
 ## 1. Cross-Primitive Chaining (`chain_of`)
-Look for complementary pairs where Primitive A's output satisfies Primitive B's missing precondition:
+Look for complementary pairs where Primitive A's output satisfies Primitive B's missing precondition (and repeat step-by-step whenever a break yields a new credential, token, role, internal endpoint, or signed artifact):
 - Open Redirect (`bar`) + OAuth `redirect_uri` lax prefix/path → **OAuth Token Theft (High/Crit)**.
 - Login CSRF (`drop-list`) + Self-XSS (`drop-list`) → **Stored Account Takeover**.
 - UUID/ID leak / GraphQL introspection (`bar`) + non-enumerable BOLA (`unproved`) → **Cross-Tenant Exfil**.

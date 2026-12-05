@@ -82,3 +82,44 @@ def test_agy_gets_its_skills_inline(tmp_cfg: HackbotConfig) -> None:
         assert f'<skill name="{name}">' in body and prompts.skill_text(tmp_cfg, name).strip()[:200] in body
     plain, _ = message(tmp_cfg, "checker")
     assert "<skill name=" not in plain
+
+
+def test_web_deep_gets_active_chaining_skill_and_budget_parity(tmp_cfg: HackbotConfig) -> None:
+    import yaml
+
+    assert "bb-web-chain" in prompts.skills_for("web_deep")
+
+    t = {
+        "target_id": "tgt_web",
+        "surface_type": "web",
+        "source_path": "",
+        "shared_folder": str(tmp_cfg.work_dir / "tgt_web" / "shared"),
+    }
+    msg = prompts.first_message(
+        tmp_cfg,
+        role="web_deep",
+        run_id="run_web1",
+        target=t,
+        brief=["Brief"],
+        work_path=tmp_cfg.work_dir / "tgt_web" / "web_deep",
+        notes_path=tmp_cfg.work_dir / "tgt_web" / "notes" / "web_deep",
+    )
+    assert "bb-web-chain" in msg
+    assert "chain" in msg.lower() and "primitive" in msg.lower()
+
+    skills_root = tmp_cfg.repo_root / "skills"
+    core = {"bb-web-hunt", "bb-web-verify", "bb-web-chain"}
+    for skill_dir in sorted(skills_root.glob("bb-web-*")):
+        raw = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        _, fm, body = raw.split("---", 2)
+        meta = yaml.safe_load(fm)
+        desc = str(meta.get("description") or "")
+        assert 0 < len(desc) <= 200, f"{skill_dir.name}: description {len(desc)} > 200"
+        cap = 55 if skill_dir.name in core else 30
+        assert len(raw.splitlines()) <= cap, f"{skill_dir.name}: {len(raw.splitlines())} lines > {cap}"
+
+    hunt_txt = prompts.skill_text(tmp_cfg, "bb-web-hunt")
+    chain_txt = prompts.skill_text(tmp_cfg, "bb-web-chain")
+    assert "bb-web-chain" in hunt_txt and "chain" in hunt_txt.lower()
+    assert "<shared>/primitives.md" in chain_txt
+    assert "settled-ledger.md" in chain_txt

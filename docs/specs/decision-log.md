@@ -336,6 +336,17 @@
   - **PASS:** `evals/bbarena-ctf/test_harness.py` passes loopback mock-CTFd + gzipped-flow/note/SQLite flag scan + `already_solved`/poisoned/scoreboard assertions; `test_add_web_rps_self_lockout_policy_text_and_cloudflare_429` passes; full `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`var-04-solo`, `var-06-decompile`, `var-07-graph`); `/opt/hb-tools/bin/hb` zipapp rebuilt and verified; `evals/eval4-web-ab` removed.
   - **FAIL:** Any failing test across any branch, any variant prompt/skill modified for CTF overfitting, or any stale zipapp.
 
+## Turn 30 — Wire Active Chaining & `bb-web-chain` Into `web_deep` Across All 4 Branches
+- **Gap Closed:** `WEB_SKILLS["web_deep"]` (`runtime/prompts.py`) previously omitted `"bb-web-chain"`, leaving `var-04-solo` and `var-06-decompile` (which do not spawn a standalone `chainer` pass) parking primitives in `<shared>/primitives.md` with no active chaining pass; `bb-web-chain/SKILL.md` also assumed a standalone `<notes>/settled-ledger.md` file only.
+- **Edits Applied (1:1 Code ↔ Skills ↔ Specs):**
+  1. `src/hackbot/runtime/prompts.py`: Added `"bb-web-chain"` to `WEB_SKILLS["web_deep"]`.
+  2. `skills/bb-web-hunt/SKILL.md` & `docs/specs/prompts-web.md`: Added inline **Active Chaining & Pivoting** guidance so `web_deep` immediately reuses every discovered leak/token/credential/role/primitive on Turn 1 without waiting for a separate `chainer` pass.
+  3. `skills/bb-web-chain/SKILL.md` & `docs/specs/templates/tool-and-skill-delivery.md`: Updated trigger (`<= 200` chars) and body (`<= 55` lines) so `bb-web-chain` works both inline inside `web_deep` (over `<shared>/primitives.md` + live findings) and in standalone `chainer` passes (`settled-ledger.md`).
+  4. `tests/runtime/test_prompts.py`: Added `test_web_deep_gets_active_chaining_skill_and_budget_parity` verifying `skills_for("web_deep")`, Turn-1 prompt text, and all 8 `skills/bb-web-*/SKILL.md` YAML/200-char/line-cap invariants.
+- **Turn 30 External Check — PASS:**
+  - **PASS:** `test_web_deep_gets_active_chaining_skill_and_budget_parity` passes (failed before fix); `~/.factory/skills/bb-web-{hunt,chain}` resolve directly to updated repo files; `/opt/hb-tools/bin/hb` zipapp rebuilt; full `pytest` passes `100%` across `exp/v8-template-0` and all 3 worktrees (`dirty=0`).
+  - **FAIL:** Any skill exceeding Droid budgets, any stale symlink, or any failing test on any branch.
+
 ---
 
 ## External Check (Pass / Fail Criterion)
