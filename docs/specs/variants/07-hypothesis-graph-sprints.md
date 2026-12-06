@@ -8,19 +8,19 @@
 ## 1. Exact Delta Over Shared Templates
 Eliminates long 60–120 minute chat threads (which suffer context rot, tunnel vision, and compaction loss) by making a **persistent SQLite AttackGraph + Evidence/Unknowns Ledger** the brain of the hunt:
 
-1. **Central SQLite State (Strict REA Separation: Observations vs. Inferences vs. Unknowns):**
-   - `assets` (hosts, routes, GraphQL ops, decompiled modules, roles, `actor_objects`)
-   - `evidence` (immutable facts ONLY: `flow_id`, `oob_hit_id`, `har_ref`, `src_line`, `screenshot`)
-   - `unknowns` (explicit unanswered security questions)
-   - `hypotheses` (subsystem-scoped attack hypotheses with `priority_score`, `model_tier: flash|opus`, `needs[]`, `status`)
-   - `primitives` (confirmed standalone behaviors — even `\$0` Info/Low — tagged with `gives[]` so SQLite mechanically spots `primitive.gives <-> hypothesis.needs` chain matches!)
-2. **Stateless Micro-Sprint Loop (Host Deterministic Scheduler):**
-   - **Sprint 0 (0 tokens):** Template 0 deterministic recon + offline JS decompilation → seeds `assets` + initial `unknowns`.
-   - **Loop until 4-hour wall-clock budget (`max_hunt_minutes = 240`) or graph genuinely exhausted (no artificial turn cap or sprint-count cap):**
-     - **Ranker:** Reads compact Graph Summary (`<= 120` lines) → selects next highest-EV subsystem/chain hypothesis (sliced by **feature/subsystem**, e.g. *"OAuth callback & state flow"*, NEVER by single URL!).
-     - **Fresh Stateless Sprint Worker (bounded by the shared 4h wall-clock, zero arbitrary turn cap):** Starts with ONLY its ~2k-token assigned hypothesis + linked `evidence`, `primitives`, `ruled_out`, and `site-repo` slices (Droid's `CACHE_PIN_BLOCK_ID` keeps system prompt + native `hb_*` tools cached across sprints!). Routes breadth sweeps to **Flash** and complex auth/chain sprints to **Opus 4.8**.
-     - **Write-Back (`StructuredOutput`):** Returns `{ outcome: PROVED|FALSIFIED|PARTIAL_PRIMITIVE|BLOCKED_NEEDING, new_evidence[], new_hypotheses[] (max 3), new_unknowns[] }`, then **session closes immediately** (zero compaction ever needed!).
-     - **Verification:** Any `PROVED` outcome runs straight through Tier-1 Cheap Jury → (Opus Evidence Sprint if split) → **Fresh Neon Final Gate**.
+1. **Central SQLite State (Live Host-Synced + Live `hb_state` Graph Ops):**
+   - `ag_assets` (seeded by Stage 0 + continuously synced from live 2xx `observations`)
+   - `ag_evidence` (immutable facts + `ruled_out` negative knowledge saved on ALL outcomes, plus live `hb fact add` projection)
+   - `ag_unknowns` (open questions; `auth` unknowns auto-resolve the instant `hb session set` runs)
+   - `ag_hypotheses` (subsystem-scoped hypotheses with `priority`, `model_tier: flash|opus`, `needs[]`, `ruled_out[]`, `status`)
+   - `ag_primitives` (`kind` category + `gives_json` array; updated live via `hb_state` / `hb fact add` and sprint outcomes; SQLite mechanically matches `gives <-> needs` and queues `priority=0.95` `chain-synthesis` nodes live whenever `>= 1` primitive coexists with another primitive or an open wall/unknown — never waiting for hunters to stop!)
+2. **Event-Driven Stateless Sprint Loop (Host Deterministic Scheduler, Zero Turn Caps, Zero Template-1 Dead Code):**
+   - **Sprint 0 (0 tokens):** Template 0 deterministic Stage-0 recon + `site_repo` offline JS decompilation → seeds `ag_assets`, `ag_unknowns`, and subsystem hypotheses.
+   - **Behavioral Sprint Boundaries (replaces arbitrary turn/time caps):**
+     1. **Outcome completion:** Strict single-node prompt contract overrides multi-seam / "never stop" policies; sprint closes immediately upon `PROVED`, `FALSIFIED`, `PARTIAL_PRIMITIVE`, or `BLOCKED_NEEDING`.
+     2. **Fixation circuit-breaker (`watchdog.py` + `orchestrator.py`):** Steer #1 nudges; steer #2 forces a checkpoint-close steer; steer #3 cleanly interrupts and rotates to the next highest-priority node.
+     3. **Pre-compaction handoff:** Approaching Droid context compaction (~110k tokens) triggers a checkpoint-close steer so sprints rotate cleanly with **0 compactions**.
+   - **Verification:** Proved candidates route directly to independent **Fresh Neon Final Gate** (zero dead `verifier` / `cartographer` / `chainer` Template-1 scaffolding).
 
 ## 2. Hypothesis Being Tested in A/B Benchmark
 *Does keeping every model turn inside a clean 2k–20k token attention window via stateless subsystem micro-sprints beat long conversational sessions on chain discovery, crash resilience, and token efficiency?*
