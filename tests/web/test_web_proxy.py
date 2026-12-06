@@ -573,7 +573,7 @@ def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
         async def _exercise_proxy_death() -> None:
             await orch.tick()
             assert tid in orch._web_proxies and orch._web_proxies[tid].is_alive()
-            live_run = store.live_run(tid, "cartographer")
+            live_run = next((r for r in store.list_runs(target_id=tid, status="running")), None)
             assert live_run is not None and live_run["chat_id"]
 
             # Kill the proxy server mid-run (leaving stale entry in orch._web_proxies)
