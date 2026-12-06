@@ -338,3 +338,326 @@ def test_proxy_blocks_metadata_ip_when_local_scope_disabled(tmp_path: Path) -> N
             _stop_proxy_thread(loop, th, holder)
     finally:
         store.close()
+
+
+def test_p0_1_in_sandbox_session_set_check_and_zero_ambient_cookie_leak(tmp_path: Path) -> None:
+    """P0.1 verification:
+    1) Upstream `Set-Cookie` (e.g. Bob signup) NEVER contaminates WebScopeProxy's shared httpx client.
+    2) Sandboxed `hb session set` and `hb session check` succeed over AF_UNIX gateway socket (both 1-arg and 2-arg forms).
+    3) `X-HB-Actor: user_a` / `user_b` binds THAT actor's stored session (overriding stale client cookies), while
+       `X-HB-Actor: unauth` stays unauthenticated and unregistered named actors fail loudly with 401 `session_not_set`.
+    """
+    import pytest
+    import shutil
+    import tempfile
+    from hackbot.cli import HbClient, HbError, build_parser, dispatch
+    from hackbot.gateway.server import GatewayHandler, GatewayServer
+    from tests.seed import seed_run
+
+    class TenantHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _respond(self, status: int, body_obj: dict[str, Any], *, set_cookie: str | None = None) -> None:
+            raw = json.dumps(body_obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            if set_cookie:
+                self.send_header("Set-Cookie", set_cookie)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            if self.path == "/api/v1/login-bob":
+                self._respond(201, {"account": "bob"}, set_cookie="session=bob_secret; Path=/")
+                return
+            if self.path == "/api/v1/login-alice":
+                self._respond(201, {"account": "alice"}, set_cookie="session=alice_secret; Path=/")
+                return
+            self._respond(404, {"error": "not_found"})
+
+        def do_GET(self) -> None:
+            cookie = self.headers.get("Cookie") or ""
+            if "session=alice_secret" in cookie:
+                who = "alice"
+            elif "session=bob_secret" in cookie:
+                who = "bob"
+            else:
+                who = "unauth"
+            self._respond(200, {"who": who, "cookie": cookie})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), TenantHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    cfg = _make_cfg(tmp_path)
+    sock_dir = Path(tempfile.mkdtemp(prefix="hb-p01-", dir="/tmp"))
+    sock_path = sock_dir / "hb.sock"
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="tenant-lab", urls=[base_url])["target"]
+        tok_deep = seed_run(store, target_id=tid, run_id="run_p01_deep", role="web_deep")
+        tok_fg = seed_run(store, target_id=tid, run_id="run_p01_fg", role="final_gate")
+
+        gw_handler = GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
+        gw_server = GatewayServer(gw_handler, socket_path=sock_path)
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=True)
+
+        ready = threading.Event()
+        holder: dict[str, Any] = {}
+        loop = asyncio.new_event_loop()
+
+        def _bg() -> None:
+            asyncio.set_event_loop(loop)
+
+            async def _main() -> None:
+                await gw_server.start()
+                holder["info"] = await proxy.start()
+                holder["stop_evt"] = asyncio.Event()
+                ready.set()
+                await holder["stop_evt"].wait()
+                await proxy.stop()
+                await gw_server.stop()
+
+            loop.run_until_complete(_main())
+            loop.close()
+
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start()
+        assert ready.wait(timeout=5.0)
+        try:
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                # 1. Bob signs up (upstream sends Set-Cookie: session=bob_secret) -> proxy MUST NOT cache Bob's cookie!
+                r_bob = client.post(f"{base_url}/api/v1/login-bob")
+                assert r_bob.status_code == 201 and "session=bob_secret" in r_bob.headers.get("set-cookie", "")
+                client.cookies.clear()
+
+                # Direct request with no Cookie must see unauth (NEVER ambient Bob!)
+                r_direct = client.get(f"{base_url}/api/v1/me")
+                assert r_direct.status_code == 200 and r_direct.json()["who"] == "unauth", r_direct.json()
+
+                # Unregistered X-HB-Actor fails loudly with 401 session_not_set (never ambient Bob!)
+                r_unreg = client.get(f"{base_url}/api/v1/me", headers={"X-HB-Actor": "user_a"})
+                assert r_unreg.status_code == 401 and "session_not_set" in r_unreg.text
+
+            # 2. In-sandbox `hb session set` & `hb session check` over AF_UNIX socket with cap_token!
+            parser = build_parser(surface="web", sandboxed=True)
+            cl_deep = HbClient(socket_path=sock_path, cap_token=tok_deep, config=cfg)
+
+            # 1-positional form (`hb session set user_a --cookies-json ...`)
+            res_a = dispatch(
+                parser.parse_args(["session", "set", "user_a", "--cookies-json", '{"session":"alice_secret"}']),
+                cl_deep,
+                cfg,
+            )
+            assert res_a["ok"] is True and res_a["actor"] == "user_a" and res_a["cookie_names"] == ["session"]
+
+            # 2-positional form (`hb session set <tid> user_b -H "Cookie: ..."`)
+            res_b = dispatch(
+                parser.parse_args(["session", "set", tid, "user_b", "-H", "Cookie: session=bob_secret"]),
+                cl_deep,
+                cfg,
+            )
+            assert res_b["ok"] is True and res_b["actor"] == "user_b" and res_b["cookie_names"] == ["session"]
+
+            # In-sandbox `hb session check`
+            chk = dispatch(parser.parse_args(["session", "check"]), cl_deep, cfg)
+            assert chk["ok"] is True
+            actors = {s["actor_profile"]: s for s in chk["sessions"]}
+            assert set(actors.keys()) == {"user_a", "user_b"}
+            assert actors["user_a"]["status"] == "valid" and actors["user_a"]["cookie_names"] == ["session"]
+
+            # Cross-target write refused; read-only judge refused session_set but allowed session_check
+            with pytest.raises(HbError, match="cross-target"):
+                dispatch(
+                    parser.parse_args(["session", "set", "tgt_other", "user_a", "--cookies-json", '{"session":"x"}']),
+                    cl_deep,
+                    cfg,
+                )
+            cl_fg = HbClient(socket_path=sock_path, cap_token=tok_fg, config=cfg)
+            with pytest.raises(HbError, match="isn't open to the final_gate role"):
+                dispatch(
+                    parser.parse_args(["session", "set", "user_a", "--cookies-json", '{"session":"x"}']),
+                    cl_fg,
+                    cfg,
+                )
+            assert dispatch(parser.parse_args(["session", "check"]), cl_fg, cfg)["ok"] is True
+
+            # 3. Proxy binds the chosen X-HB-Actor's session (overriding even a stale client Cookie header!)
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                r_a = client.get(
+                    f"{base_url}/api/v1/me",
+                    headers={"X-HB-Actor": "user_a", "Cookie": "session=bob_secret"},
+                )
+                assert r_a.status_code == 200 and r_a.json()["who"] == "alice", r_a.json()
+                assert r_a.headers.get("x-hb-flow-id", "").startswith("flow_")
+                obs_a = store.get_observation(r_a.headers["x-hb-flow-id"])
+                assert obs_a is not None and obs_a["actor_profile"] == "user_a"
+
+                r_b = client.get(f"{base_url}/api/v1/me", headers={"X-HB-Actor": "user_b"})
+                assert r_b.status_code == 200 and r_b.json()["who"] == "bob", r_b.json()
+
+                r_unauth = client.get(
+                    f"{base_url}/api/v1/me",
+                    headers={"X-HB-Actor": "unauth", "Cookie": "session=bob_secret"},
+                )
+                assert r_unauth.status_code == 200 and r_unauth.json()["who"] == "unauth", r_unauth.json()
+        finally:
+            loop.call_soon_threadsafe(holder["stop_evt"].set)
+            th.join(timeout=5.0)
+    finally:
+        store.close()
+        srv.shutdown()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
+    tmp_path: Path, caplog: Any
+) -> None:
+    """P0.2 verification:
+    1) HTTPS MITM connections through WebScopeProxy emit ZERO `eof_received` SSL warnings.
+    2) Killing WebScopeProxy mid-run causes Orchestrator to hard-fail active runs, halt target,
+       emit `web_proxy_dead` event + ERROR log line, and refuse direct-egress sandbox launches.
+    3) On clean orchestrator restart (`--resume` with no live runs), Orchestrator restores a live proxy.
+    """
+    import logging
+    import pytest
+    from hackbot.runtime.orchestrator import Orchestrator
+    from tests.web.test_live_prod_wiring import _FakeIpc
+
+    # Part 1: Real HTTPS MITM connections emit ZERO asyncio `eof_received` warnings!
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    asyncio_records: list[str] = []
+
+    class _CapHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            asyncio_records.append(record.getMessage())
+
+    cap_handler = _CapHandler()
+    asyncio_log = logging.getLogger("asyncio")
+    asyncio_log.addHandler(cap_handler)
+    try:
+        tid_tls = hq.add_web_target(store, cfg, handle="tls-eof-lab", urls=[up["https_url"]])["target"]
+        proxy = WebScopeProxy(store, cfg, tid_tls, port=0, allow_local_fixture_scope=True, upstream_verify_tls=False)
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+            for i in range(5):
+                with httpx.Client(proxy=proxy.url, verify=tls_ctx, timeout=5.0) as client:
+                    r = client.get(f"{up['https_url']}/api/eof-check/{i}")
+                    assert r.status_code == 200
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+        eof_spam = [m for m in asyncio_records if "eof_received" in m]
+        assert eof_spam == [], f"Unexpected asyncio eof_received warnings: {eof_spam}"
+
+        # Part 2: Orchestrator starts live proxy -> proxy dies mid-run -> hard-fail + ERROR log + refuse direct egress!
+        cfg.web_proxy_enabled = True
+        cfg.allow_local_fixture_scope = True
+        tid = hq.add_web_target(store, cfg, handle="proxy-death-lab", urls=[up["http_url"]])["target"]
+        ipc = _FakeIpc()
+        interrupted: list[str] = []
+        orig_cmd = ipc.command
+
+        async def _rec_cmd(cid: str, cmd: dict[str, Any]) -> dict[str, Any]:
+            if cmd.get("kind") == "interrupt":
+                interrupted.append(cid)
+            return await orig_cmd(cid, cmd)
+
+        ipc.command = _rec_cmd  # type: ignore[method-assign]
+        orch = Orchestrator(store, ipc, config=cfg, target_ids=[tid], notifier=lambda *a: None)
+
+        async def _exercise_proxy_death() -> None:
+            await orch.tick()
+            assert tid in orch._web_proxies and orch._web_proxies[tid].is_alive()
+            live_run = store.live_run(tid, "cartographer")
+            assert live_run is not None and live_run["chat_id"]
+
+            # Kill the proxy server mid-run (leaving stale entry in orch._web_proxies)
+            dead_proxy = orch._web_proxies[tid]
+            assert dead_proxy._server is not None
+            dead_proxy._server.close()
+            await dead_proxy._server.wait_closed()
+            assert not dead_proxy.is_alive()
+
+            with caplog.at_level(logging.ERROR, logger="hackbot.orchestrator"):
+                await orch.tick()
+
+            # Active run was hard-failed & interrupted; target halted; web_proxy_dead logged!
+            after_run = store.get_run(str(live_run["run_id"]))
+            assert after_run["status"] == "errored" and after_run["ended_at"] is not None
+            assert str(live_run["chat_id"]) in interrupted
+            assert store.get_target(tid)["status"] == "paused"
+            assert "web_proxy_dead" in orch.paused_why[tid]
+            assert any("web_proxy_dead" in rec.getMessage() for rec in caplog.records), (
+                f"Expected ERROR log with web_proxy_dead, got {[r.getMessage() for r in caplog.records]}"
+            )
+            events = [json.loads(ln) for ln in cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert any(e.get("kind") == "web_proxy_dead" and e.get("target_id") == tid for e in events)
+
+            # WebSurfaceDriver.role_sandbox refuses direct egress when proxy is dead/missing!
+            drv = driver_for("web")
+            with pytest.raises(RuntimeError, match="web_proxy_dead"):
+                drv.role_sandbox(cfg, store, tid, "web_deep")
+
+            # Part 3: Clean restart/resume (status='scouting', 0 running runs, empty _web_proxies) restores fresh proxy!
+            store.set_target_status(tid, "scouting")
+            orch2 = Orchestrator(store, ipc, config=cfg, target_ids=[tid], notifier=lambda *a: None)
+            await orch2.tick()
+            try:
+                assert tid in orch2._web_proxies and orch2._web_proxies[tid].is_alive()
+                sb = drv.role_sandbox(cfg, store, tid, "web_deep")
+                assert sb["proxyUrl"] == orch2._web_proxies[tid].url
+            finally:
+                for p in list(orch2._web_proxies.values()):
+                    await p.stop()
+
+        asyncio.run(_exercise_proxy_death())
+
+        # Part 4: Live `hb daemon` subprocess writes real timestamped diagnostics to daemon.log (never 0 bytes)
+        import shutil
+        import sys
+        import tempfile
+        import time
+
+        dlog_path = tmp_path / "daemon.log"
+        dsock_dir = Path(tempfile.mkdtemp(prefix="hb-p02-", dir="/tmp"))
+        dsock = dsock_dir / "hb.sock"
+        denv = {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+            "PYTHONUNBUFFERED": "1",
+            "HACKBOT_DATA_DIR": str(cfg.data_dir),
+            "HACKBOT_VAR_DIR": str(cfg.var_dir),
+            "HACKBOT_WORK_DIR": str(cfg.work_dir),
+        }
+        try:
+            with open(dlog_path, "w", encoding="utf-8") as dlog_f:
+                dproc = subprocess.Popen(
+                    [sys.executable, "-m", "hackbot.cli", "--socket", str(dsock), "daemon"],
+                    env=denv,
+                    stdout=dlog_f,
+                    stderr=subprocess.STDOUT,
+                )
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and not dsock.exists():
+                        time.sleep(0.1)
+                    assert dsock.exists(), f"daemon socket did not appear; log={dlog_path.read_text(errors='replace')!r}"
+                finally:
+                    dproc.terminate()
+                    dproc.wait(timeout=5)
+            dlog_text = dlog_path.read_text(encoding="utf-8", errors="replace")
+            assert len(dlog_text) > 0 and "gateway daemon listening on" in dlog_text, f"daemon.log empty/missing startup line: {dlog_text!r}"
+        finally:
+            shutil.rmtree(dsock_dir, ignore_errors=True)
+    finally:
+        asyncio_log.removeHandler(cap_handler)
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()

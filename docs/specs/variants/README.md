@@ -15,7 +15,7 @@
 | **[04: Single-Frontier Minimalist](04-single-frontier-minimalist.md)** | `exp/v8-var-04-solo` | **100%** | **Partial** *(keeps `PreCompact` + Host Neon Gate; drops Cartographer/`web_broad`/Verifier)* | **0-token Python recon** → **1 unbroken Opus 4.8 CodeMode session** → Fresh Neon Gate |
 | **[05: Adversarial 2-Tier Jury](05-adversarial-2tier-jury.md)** | `exp/v8-var-05-jury` | **100%** | **100%** *(overrides Stage 2 verification)* | **Tier-1 Cheap 3-Model Flash Jury** → Opus live evidence ONLY on splits → **Single Fresh Neon Gate** |
 | **[06: Decompile-First "Web-as-a-Repo"](06-decompile-first-web-as-repo.md)** | `exp/v8-var-06-decompile` | **100%** | **Partial** *(replaces Stage 0 recon with offline `site-repo/` decompilation)* | Offline JS/WASM/GraphQL/HAR decompilation into `work/<tid>/site-repo/` → white-box `Read`/`Grep` → 1-shot live proof |
-| **[07: Hypothesis-Graph Micro-Sprints](07-hypothesis-graph-sprints.md)** | `exp/v8-var-07-graph` | **100%** | **0% (Replaced)** *(keeps ONLY Fresh Neon Gate invariant)* | Persistent **SQLite AttackGraph + Evidence/Unknowns** driving stateless **15-turn micro-sprints** (no long chat threads!) |
+| **[07: Hypothesis-Graph Micro-Sprints](07-hypothesis-graph-sprints.md)** | `exp/v8-var-07-graph` | **100%** | **0% (Replaced)** *(keeps ONLY Fresh Neon Gate invariant)* | Persistent **SQLite AttackGraph + Evidence/Unknowns** driving stateless **wall-clock-bounded subsystem sprints** (no long chat threads, no artificial turn/sprint caps!) |
 
 ---
 

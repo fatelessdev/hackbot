@@ -7,6 +7,7 @@ import concurrent.futures
 import gzip
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -73,7 +74,55 @@ _CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization
 _ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
 CURL_IMPERSONATE = "chrome"
 
+log = logging.getLogger("hackbot.gateway")
+
 _T = TypeVar("_T")
+
+
+def normalize_session_credentials(
+    cookies_raw: Any = None,
+    headers_raw: Any = None,
+    jwt_raw: str | None = None,
+) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Normalize actor session cookies/headers and auto-extract bearer JWT + `Cookie` header pairs."""
+    cookies: dict[str, str] = {}
+    if isinstance(cookies_raw, str) and cookies_raw.strip():
+        parsed = json.loads(cookies_raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("cookies must be a JSON object")
+        cookies = {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
+    elif isinstance(cookies_raw, dict):
+        cookies = {str(k).strip(): str(v).strip() for k, v in cookies_raw.items() if str(k).strip()}
+    elif cookies_raw is not None:
+        raise ValueError("cookies must be a mapping or JSON object string")
+
+    headers: dict[str, str] = {}
+    if isinstance(headers_raw, dict):
+        for hk, hv in headers_raw.items():
+            k = str(hk).strip()
+            v = str(hv).strip()
+            if not k:
+                continue
+            if k.lower() == "cookie":
+                for part in v.split(";"):
+                    ck, sep, cv = part.partition("=")
+                    ck = ck.strip()
+                    if sep and ck and ck not in cookies:
+                        cookies[ck] = cv.strip()
+                continue
+            headers[k] = v
+    elif headers_raw is not None:
+        raise ValueError("headers must be a mapping")
+
+    jwt_tok = str(jwt_raw).strip() if jwt_raw else None
+    if not jwt_tok:
+        for hk, hv in headers.items():
+            if hk.lower() == "authorization" and hv.lower().startswith("bearer "):
+                cand = hv[7:].strip()
+                if cand.count(".") >= 2:
+                    jwt_tok = cand
+                    break
+    return cookies, headers, jwt_tok
 
 
 _WAF_HOST_MARKERS = (
@@ -510,6 +559,7 @@ class GatewayHandler(V7Ops):
 
         run, auth_err = self._authenticate(payload.get("token"))
         if auth_err or run is None:
+            log.warning("auth_denied op=%s error=%s", op, auth_err)
             self.store.append_event("auth_denied", {"op": op, "error": auth_err})
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
@@ -517,9 +567,11 @@ class GatewayHandler(V7Ops):
         title = payload.get("session_title")
         run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), str(sid) if sid else None, str(title) if title else None))
         if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
+            log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
             return op, run, {"ok": False, "error": f"op {op!r} isn't open to the {run['role']} role"}
         if op in LIVE_NETWORK_OPS and self._is_live_network_disabled(run):
+            log.warning("offline_network_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("offline_network_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
             return op, run, {
                 "ok": False,
@@ -575,6 +627,7 @@ class GatewayHandler(V7Ops):
                 return await self._op_build_poll(run, payload)
             return {"ok": False, "error": f"unknown async op {op!r}"}
         except Exception as exc:
+            log.error("gateway_error (async) op=%s run=%s: %s", op, run["run_id"], exc)
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
             return {"ok": False, "error": str(exc)}
 
@@ -606,6 +659,10 @@ class GatewayHandler(V7Ops):
                 return self._op_obj(run, {**payload, "action": "list"})
             if op == "session_list":
                 return self._op_session_list(run, payload)
+            if op == "session_set":
+                return self._op_session_set(run, payload)
+            if op == "session_check":
+                return self._op_session_check(run, payload)
             if op in ("oob_new", "oob_poll"):
                 return self._op_oob(run, op, payload)
             if op in ("js_mirror", "js_decompile", "js_extract"):
@@ -616,6 +673,7 @@ class GatewayHandler(V7Ops):
                 return self._op_proto(run, payload)
             return {"ok": False, "error": f"unknown op {op!r}"}
         except Exception as exc:
+            log.error("gateway_error op=%s run=%s: %s", op, run["run_id"], exc)
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
             return {"ok": False, "error": str(exc)}
 
@@ -1038,23 +1096,95 @@ class GatewayHandler(V7Ops):
         tid = str(run["target_id"])
         jp_mod = load_surface_module("web", "jwt_proto")
         rows = self.store.conn.execute(
-            "SELECT session_id, actor_profile, status, headers_json, jwt_raw, expires_at, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
+            "SELECT session_id, actor_profile, status, cookies_json, headers_json, jwt_raw, expires_at, updated_at "
+            "FROM sessions WHERE target_id=? ORDER BY actor_profile",
             (tid,),
         ).fetchall()
         sessions = []
         for r in rows:
             auth = jp_mod.describe_session_auth(r)
+            ck = safe_json_loads(r["cookies_json"], {}) if "cookies_json" in r.keys() else {}
+            hd = safe_json_loads(r["headers_json"], {}) if "headers_json" in r.keys() else {}
             sessions.append(
                 {
                     "session_id": r["session_id"],
+                    "actor": r["actor_profile"],
                     "actor_profile": r["actor_profile"],
                     "status": r["status"] if "status" in r.keys() else "valid",
+                    "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
+                    "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
+                    "has_jwt": bool(r["jwt_raw"]),
                     "expires_at": r["expires_at"],
                     "updated_at": r["updated_at"],
                     "auth": auth,
                 }
             )
-        return {"ok": True, "sessions": sessions}
+        return {"ok": True, "target_id": tid, "sessions": sessions}
+
+    def _op_session_set(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        tid = str(run["target_id"])
+        target_hint = str(payload.get("target_id") or "").strip()
+        if target_hint.startswith("tgt_") and target_hint != tid:
+            return {"ok": False, "error": f"cross-target session_set refused (run belongs to {tid}, not {target_hint})"}
+        actor = str(payload.get("actor") or payload.get("actor_profile") or "").strip()
+        if not actor:
+            return {"ok": False, "error": "session_set requires a non-empty actor name (e.g. user_a, user_b)"}
+        if actor.lower() in ("direct", "unauth"):
+            return {"ok": False, "error": f"actor {actor!r} is reserved for unauthenticated/direct traffic; use e.g. user_a or user_b"}
+        try:
+            cookies, headers, jwt_raw = normalize_session_credentials(
+                payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
+                payload.get("headers"),
+                payload.get("jwt_raw"),
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            return {"ok": False, "error": f"invalid session credentials: {exc}"}
+        if not cookies and not headers and not jwt_raw:
+            return {"ok": False, "error": "session_set requires at least one cookie (--cookies-json), header (-H), or jwt_raw"}
+        self.store.save_session(
+            tid,
+            actor,
+            cookies=cookies,
+            headers=headers,
+            jwt_raw=jwt_raw,
+            expires_at=str(payload["expires_at"]) if payload.get("expires_at") else None,
+            status="valid",
+        )
+        self._auth_fail_streak.pop((tid, actor), None)
+        cookie_names = sorted(cookies.keys())
+        header_names = sorted(headers.keys())
+        self.store.append_event(
+            "session_set",
+            {
+                "target_id": tid,
+                "run_id": run["run_id"],
+                "actor": actor,
+                "cookie_names": cookie_names,
+                "header_names": header_names,
+                "has_jwt": bool(jwt_raw),
+            },
+        )
+        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, bool(jwt_raw))
+        return {
+            "ok": True,
+            "target_id": tid,
+            "actor": actor,
+            "status": "valid",
+            "cookie_names": cookie_names,
+            "header_names": header_names,
+            "has_jwt": bool(jwt_raw),
+        }
+
+    def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        tid = str(run["target_id"])
+        target_hint = str(payload.get("target_id") or "").strip()
+        if target_hint.startswith("tgt_") and target_hint != tid:
+            return {"ok": False, "error": f"cross-target session_check refused (run belongs to {tid}, not {target_hint})"}
+        res = self._op_session_list(run, payload)
+        actor_filter = str(payload.get("actor") or payload.get("actor_profile") or "").strip()
+        if actor_filter:
+            res["sessions"] = [s for s in res["sessions"] if s["actor_profile"] == actor_filter]
+        return res
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         race_mod = load_surface_module("web", "race")
@@ -1249,6 +1379,7 @@ class GatewayServer:
         os.chmod(self.socket_path, 0o600)
         self.handler.build_jobs.clear_leftovers()
         self._seed_loop = asyncio.get_running_loop().create_task(self._check_seeds())
+        log.info("gateway daemon listening on %s", self.socket_path)
 
     async def _check_seeds(self) -> None:
         seeds = load_surface_module("code", "seeds")
@@ -1277,3 +1408,4 @@ class GatewayServer:
             self._server = None
         if self.socket_path.exists():
             self.socket_path.unlink()
+        log.info("gateway daemon stopped (%s)", self.socket_path)

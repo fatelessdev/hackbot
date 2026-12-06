@@ -115,10 +115,10 @@ hb hq add-web --platform yeswehack|intigriti|hackerone|bugcrowd --handle <slug> 
   --exclude "https://status.target.com/*" --blocked-path "/logout" \
   --header "X-YesWeHack=user" --max-rps 0.8 [--auto-signup|--no-auto-signup] [--policy-file policy.txt]
 
-# Manage multi-actor sessions
-hb session set <target_id> --actor user_a|user_b|admin [--cookie k=v] [--header k=v] [--jwt <tok>]
-hb session list <target_id>
-hb session check <target_id>
+# Manage multi-actor sessions (works inside agent sandbox via gateway AND on host)
+hb session set [target_id] <actor> [--cookies-json '{"session":"..."}'] [-H "Authorization: Bearer ..."]
+hb session list [--target <target_id>]
+hb session check [target_id] [--actor <actor>]
 
 # Phase 2 Mobile/APK onboarding
 hb hq add-apk --program <program_id> --apk /path/to/app.apk [--include-api "*.target.com"]
@@ -234,7 +234,7 @@ Replaces git file coverage for `surface_type == "web"`:
 4. **Per-run host token isolation (`runner.py`):** Scope host `final_gate` working folders and `.hb-token` per `run_id` (`work/<tid>/final_gate/<run_id>/.hb-token`) so overlapping fresh-per-candidate Neon runs never race on `forget_token`.
 5. **No-downgrade model lock (`orchestrator.py`):** Protect `{"web_deep", "verifier", "chainer", "final_gate", "tiebreaker"}` from `replacement_models` rotation — restart **once** afresh on their own model, then pause with Discord alert (never silently downgrade Opus 4.8 or Neon to GLM-5.3).
 6. **Lazy stage-gated spawning (`orchestrator.py`, `surfaces/web/pipeline.py`):** Spawn only Stage 0 `cartographer` at `T+0`; once `shared/surface-dossier.md` is ready, spawn Stage 1 (`web_broad` + `web_deep`); lazily spawn `verifier` on candidate 1 from Flash/broad roles (Plane B Opus proved candidates route directly to `final_gate` for true cross-family verification); close `verifier` before launching fresh `chainer` once Stage 1 + Pass A drain (skipping Pass B if `< 2` settled primitives and `0` `guard-holds`); spawn fresh `final_gate` per proved candidate and close immediately after verdict.
-7. **Priority verification queue & overnight budget caps (`pipeline.py`, `config.py`):** Prioritize candidates with verified `oob_hit_id` / cross-tenant canary `flow_id` / `--chain-of` / `High|Critical` ahead of unbacked `Low` leads; enforce `max_candidates_per_target = 25` and `max_hunt_minutes = 180`.
+7. **Priority verification queue & 4-hour wall-clock budget (`pipeline.py`, `config.py`):** Prioritize candidates with verified `oob_hit_id` / cross-tenant canary `flow_id` / `--chain-of` / `High|Critical` ahead of unbacked `Low` leads; enforce `max_candidates_per_target = 25` and `max_hunt_minutes = 240` (`HACKBOT_MAX_HUNT_MINUTES`, 4h wall-clock across all variants).
 8. **Transient provider backoff & safety-refusal handling (`orchestrator.py`):** Retry transient `429`/`502`/`503`/`529`/timeout errors up to 2 times (`30s`, `90s`) before pausing; classify 0-tool-call safety-filter refusals cleanly as `safety_refusal` instead of blind retries or model downgrades.
 9. **Control-plane isolation & platform wiring (`deploy/arch/`, `config.py`, `gate.py`):** Move `hackbot-orchestrator.service` and `hackbot-gateway.service` from `hackbot-heavy.slice` to `hackbot-control.slice` (`OOMScoreAdjust=-200`), cut `lead_quiet_seconds` from `900s` to `180s`, skip `list_sessions()` when paused with `0` running runs, and add `"yeswehack"` to `gate.PLATFORMS`.
 

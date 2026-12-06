@@ -234,6 +234,7 @@ class Orchestrator:
         self.sessions = {str(s.get("chatId")): s for s in await self.ipc.list_sessions()}
         if self.hunting:
             await self.start_targets()
+        await self._check_web_proxies()
         await self.sync_runs()
         for t in self.store.list_targets():
             if t["status"] in ("scouting", "verifying", "chaining"):
@@ -242,6 +243,7 @@ class Orchestrator:
                     web_pipe.dispatch_web_target(self, str(t["target_id"]))
                 else:
                     await asyncio.to_thread(self.pipeline.dispatch, str(t["target_id"]))
+        await self._cleanup_finished_web_proxies()
         await self.flush()
         self._follow()  # the person's latest word, read again right before anything is filed
         if self.hunting and self.auto_submit:
@@ -284,16 +286,7 @@ class Orchestrator:
                 active += 1
                 self.launcher.prepare(tid)
                 if getattr(self.cfg, "web_proxy_enabled", False) and tid not in self._web_proxies:
-                    proxy_mod = load_surface_module("web", "proxy")
-                    proxy = proxy_mod.WebScopeProxy(
-                        self.store,
-                        self.cfg,
-                        tid,
-                        port=0,
-                        allow_local_fixture_scope=bool(getattr(self.cfg, "allow_local_fixture_scope", False)),
-                    )
-                    await proxy.start()
-                    self._web_proxies[tid] = proxy
+                    await self._start_web_proxy(tid)
                 self.store.set_target_status(tid, "scouting")
                 web_pipe = load_surface_module("web", "pipeline")
                 if hasattr(web_pipe, "start_web_target"):
@@ -391,6 +384,7 @@ class Orchestrator:
                 elif kind == "end":
                     await self._end(key)
             except Exception as exc:
+                log.error("outbox_error kind=%s key=%s error=%s", kind, key, exc)
                 self.store.append_event("outbox_error", {"kind": kind, "key": key, "error": str(exc)})
                 if kind == "start":
                     run = self.store.get_run(key)
@@ -445,8 +439,108 @@ class Orchestrator:
                     self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
             self.store.append_event("target_resumed", {"target_id": tid})
 
+    async def _start_web_proxy(self, tid: str) -> Any:
+        proxy_mod = load_surface_module("web", "proxy")
+        proxy = proxy_mod.WebScopeProxy(
+            self.store,
+            self.cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=bool(getattr(self.cfg, "allow_local_fixture_scope", False)),
+        )
+        await proxy.start()
+        self._web_proxies[tid] = proxy
+        return proxy
+
+    async def _hard_fail_dead_proxy(self, tid: str, proxy_url: str, reason: str) -> None:
+        """Hard-fail every active run and halt the target when its local scope proxy dies.
+        Never allow silent direct-egress fallback."""
+        log.error("web_proxy_dead target=%s proxy=%s reason=%s — hard-failing active runs", tid, proxy_url, reason)
+        failed_runs: list[str] = []
+        for run in self.store.list_runs(target_id=tid, status="running"):
+            rid = str(run["run_id"])
+            failed_runs.append(rid)
+            self.store.update_run_status(rid, "errored", ended=True)
+            self.store.set_current_cand(rid, None)
+            await self._end(rid)
+        proxy = self._web_proxies.pop(tid, None)
+        if proxy is not None:
+            with contextlib.suppress(Exception):
+                await proxy.stop()
+        t = self.store.get_target(tid)
+        if t is not None and t["shared_folder"]:
+            with contextlib.suppress(OSError):
+                (Path(str(t["shared_folder"])) / "proxy.json").unlink(missing_ok=True)
+        self.store.append_event(
+            "web_proxy_dead",
+            {"target_id": tid, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},
+        )
+        self._pause(tid, f"web_proxy_dead: scope proxy {proxy_url} died ({reason}); halted {len(failed_runs)} active run(s)")
+
+    async def _check_web_proxies(self) -> None:
+        """Verify every active web target has a live scope proxy when `web_proxy_enabled=True`.
+        Mid-run proxy death hard-fails all active runs and halts the target (no direct-egress fallback).
+        On clean restart/resume with zero active live-network runs, restores a fresh proxy before dispatch."""
+        if not getattr(self.cfg, "web_proxy_enabled", False):
+            return
+        proxy_mod = load_surface_module("web", "proxy")
+        for t in self.store.list_targets():
+            tid = str(t["target_id"])
+            if str(t["surface_type"]) not in WEB_SURFACES:
+                continue
+            if t["status"] not in ("scouting", "verifying", "chaining"):
+                continue
+            proxy = self._web_proxies.get(tid)
+            if proxy is not None:
+                if not proxy.is_alive():
+                    await self._hard_fail_dead_proxy(tid, proxy.url, "server not serving")
+                    continue
+                ok, reason = await proxy_mod.probe_proxy_url(proxy.url)
+                if not ok:
+                    await self._hard_fail_dead_proxy(tid, proxy.url, reason)
+                continue
+            # Target is active (`scouting`/`verifying`/`chaining`) after an orchestrator restart/resume
+            # with no in-memory proxy yet: if live-network runs are still running against a dead proxy,
+            # hard-fail them; otherwise start a fresh proxy so new sprints bind a live listener.
+            live_net_runs = [
+                r
+                for r in self.store.list_runs(target_id=tid, status="running")
+                if str(r["role"]) in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
+            ]
+            pjson = Path(str(t["shared_folder"])) / "proxy.json" if t["shared_folder"] else None
+            stale_url = "(missing)"
+            if pjson is not None and pjson.is_file():
+                try:
+                    import json as _json
+
+                    pdata = _json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                        stale_url = str(pdata["proxy_url"])
+                except Exception:
+                    stale_url = "(corrupt proxy.json)"
+            if live_net_runs:
+                ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy.json")
+                if not ok:
+                    await self._hard_fail_dead_proxy(tid, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}")
+                continue
+            try:
+                await self._start_web_proxy(tid)
+                log.info("web_proxy_restored target=%s url=%s", tid, self._web_proxies[tid].url)
+            except Exception as exc:
+                await self._hard_fail_dead_proxy(tid, stale_url, f"failed to start scope proxy: {exc}")
+
+    async def _cleanup_finished_web_proxies(self) -> None:
+        for tid in list(self._web_proxies):
+            t = self.store.get_target(tid)
+            if t is None or t["status"] in ("done", "paused"):
+                proxy = self._web_proxies.pop(tid, None)
+                if proxy is not None:
+                    with contextlib.suppress(Exception):
+                        await proxy.stop()
+
     def _pause(self, target_id: str, why: str) -> None:
         """Never switch models quietly after a failure (a quota, a provider error): stop the target and say so."""
+        log.error("target_paused target=%s why=%s", target_id, why)
         self.store.set_target_status(target_id, "paused")
         self.paused_why[target_id] = why
         self.store.append_event("target_paused", {"target_id": target_id, "why": why})

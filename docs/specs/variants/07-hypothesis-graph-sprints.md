@@ -1,7 +1,7 @@
 # Variant 07: Hypothesis-Graph & Evidence-Ledger Micro-Sprints (Stateless Graph Scaffolding)
 
 > **Git Branch / Worktree:** `exp/v8-var-07-graph`  
-> **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **0% Template 1** (**Completely replaces** Template 1's long conversational sessions, `PreCompact`, and fixed stages with a SQLite `AttackGraph` + stateless 15-turn micro-sprints; retains ONLY Template 0's Fresh Neon Final Gate & separation-of-powers invariant!)
+> **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **0% Template 1** (**Completely replaces** Template 1's long conversational sessions, `PreCompact`, and fixed stages with a SQLite `AttackGraph` + stateless wall-clock-bounded subsystem sprints; retains ONLY Template 0's Fresh Neon Final Gate & separation-of-powers invariant!)
 
 ---
 
@@ -16,9 +16,9 @@ Eliminates long 60–120 minute chat threads (which suffer context rot, tunnel v
    - `primitives` (confirmed standalone behaviors — even `\$0` Info/Low — tagged with `gives[]` so SQLite mechanically spots `primitive.gives <-> hypothesis.needs` chain matches!)
 2. **Stateless Micro-Sprint Loop (Host Deterministic Scheduler):**
    - **Sprint 0 (0 tokens):** Template 0 deterministic recon + offline JS decompilation → seeds `assets` + initial `unknowns`.
-   - **Loop until budget/queue empty:**
+   - **Loop until 4-hour wall-clock budget (`max_hunt_minutes = 240`) or graph genuinely exhausted (no artificial turn cap or sprint-count cap):**
      - **Ranker:** Reads compact Graph Summary (`<= 120` lines) → selects next highest-EV subsystem/chain hypothesis (sliced by **feature/subsystem**, e.g. *"OAuth callback & state flow"*, NEVER by single URL!).
-     - **Fresh Micro-Sprint Worker (hard cap `12–15 turns`, ~3–5 min):** Starts with ONLY its ~2k-token assigned hypothesis + linked `evidence` & `site-repo` slices (Droid's `CACHE_PIN_BLOCK_ID` keeps system prompt + native `hb_*` tools cached across sprints!). Routes breadth sweeps to **Flash** and complex auth/chain sprints to **Opus 4.8**.
+     - **Fresh Stateless Sprint Worker (bounded by the shared 4h wall-clock, zero arbitrary turn cap):** Starts with ONLY its ~2k-token assigned hypothesis + linked `evidence`, `primitives`, `ruled_out`, and `site-repo` slices (Droid's `CACHE_PIN_BLOCK_ID` keeps system prompt + native `hb_*` tools cached across sprints!). Routes breadth sweeps to **Flash** and complex auth/chain sprints to **Opus 4.8**.
      - **Write-Back (`StructuredOutput`):** Returns `{ outcome: PROVED|FALSIFIED|PARTIAL_PRIMITIVE|BLOCKED_NEEDING, new_evidence[], new_hypotheses[] (max 3), new_unknowns[] }`, then **session closes immediately** (zero compaction ever needed!).
      - **Verification:** Any `PROVED` outcome runs straight through Tier-1 Cheap Jury → (Opus Evidence Sprint if split) → **Fresh Neon Final Gate**.
 

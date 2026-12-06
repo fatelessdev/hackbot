@@ -108,7 +108,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
             [_fmt_session(s) for s in sessions]
-            or ["- *(no sessions stored — unauthenticated only until `hb session set` or Browser A `handoff`)*"]
+            or ["- *(no sessions stored — register test accounts and run `hb session set user_a --cookies-json '{\"session\":\"...\"}'` inside your sandbox)*"]
         ),
         *(
             [
@@ -190,6 +190,13 @@ class WebSurfaceDriver:
         # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (`proxy.json`).
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
+        if live_web_role:
+            from hackbot.surfaces.web import pipeline as web_pipe
+
+            if hasattr(web_pipe, "variant_role_options"):
+                opts = web_pipe.variant_role_options(cfg, store, run={"role": role, "target_id": target_id}, target=t) or {}
+                if opts.get("allow_live_web_tools") is False:
+                    live_web_role = False
         out["allowNetwork"] = bool(live_web_role)
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
@@ -203,6 +210,17 @@ class WebSurfaceDriver:
                     out["proxyCaFile"] = str(pdata["ca_bundle"])
                 if pdata.get("allow_local_fixture_scope"):
                     out["proxyNoProxy"] = ""
+        if live_web_role and getattr(cfg, "web_proxy_enabled", False):
+            # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
+            # (NO silent direct-egress fallback).
+            proxy_url = str(out.get("proxyUrl") or "").strip()
+            if not proxy_url:
+                raise RuntimeError(f"web_proxy_dead: missing live proxy.json for target {target_id} (refusing direct egress)")
+            from hackbot.surfaces.web.proxy import probe_proxy_url_sync
+
+            alive, reason = probe_proxy_url_sync(proxy_url)
+            if not alive:
+                raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
         notes = str(notes_path(cfg, target_id, role))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []

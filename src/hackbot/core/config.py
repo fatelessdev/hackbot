@@ -286,10 +286,12 @@ class HackbotConfig:
         (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash"),
         (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor"),
     )
-    # §3.7 #9: cut from 900s to 180s; §3.7 #7: overnight budget caps.
+    # §3.7 #9: cut from 900s to 180s; §3.7 #7: 4-hour wall-clock budget (shared across all variants).
     lead_quiet_seconds: int = 180
     max_candidates_per_target: int = 25
-    max_hunt_minutes: int = 180
+    max_hunt_minutes: int = field(
+        default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
+    )
     # Per-role scriptMode defaults (implementation.md §3.4)
     def script_mode_for(self, role: str) -> str:
         if role in ("cartographer", "web_broad"):

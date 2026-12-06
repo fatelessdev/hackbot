@@ -263,9 +263,13 @@ class Launcher:
                     "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
                     "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
                     "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
+                    "- **Multi-actor sessions (works inside your sandbox):** Register each test account session via "
+                    "`hb session set user_a --cookies-json '{\"session\":\"...\"}'` (or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
+                    "then pass `-H 'X-HB-Actor: user_a'` / `-H 'X-HB-Actor: user_b'` / `-H 'X-HB-Actor: unauth'`. "
+                    "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
                     f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
-                    "program safe-harbor headers, optional `-H 'X-HB-Actor: user_b'` session injection, and stamps "
-                    "`X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
+                    "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
+                    "- **Never bypass the proxy** (`--noproxy` / unsetting `HTTP_PROXY`): if the proxy refuses connections, report the failure immediately and stop.\n"
                 )
             if str(t["surface_type"]) in ("code", "web3"):
                 seeds = load_surface_module("code", "seeds")

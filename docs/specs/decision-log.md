@@ -356,6 +356,13 @@
   - **PASS:** Live `droid.initialize_session` reports `"max"` in `supportedReasoningEfforts` for `custom:opencode-go-deepseek-v4.1-flash`; live `droid exec -r max` succeeds; `HackbotConfig()` reads `HACKBOT_ROLE_REASONING=max` across all 3 worktrees; `evals/bbarena-ctf/test_harness.py` & `pytest` pass; `/opt/hb-tools/bin/hb` rebuilt.
   - **FAIL:** Droid clamping `max` back to `high`, or any branch failing tests.
 
+## Turn 32 — `--resume` Flag for BB Arena Eval (SQLite-Resumable Variant Continuation)
+- **Motivation:** var-07-graph keeps 100% of its state in `hunt.sqlite` (`ag_hypotheses`/`ag_primitives`/observations/candidates/reports) and `GraphRunner` is explicitly crash/SIGTERM-resumable (`src/hackbot/surfaces/web/graph_runner.py:399,407` — reopens any `in_progress` hypothesis on restart). The eval harness `run_ctf.py` previously force-cleaned state on every launch (`_clean_variant_state` unconditional), making it impossible to continue an interrupted run (e.g. after a hard kill left the gateway socket/daemon dead) without discarding the entire attack-graph brain.
+- **Edit (single consumer, `evals/bbarena-ctf/run_ctf.py`):** Added `--resume` flag threaded into `run_one_variant(resume=...)`. When set: (1) skips `_clean_variant_state`, running `_reap_variant_stray_procs(wt)` instead to clear dead-cap-token orphan sandboxes; (2) skips the non-idempotent `hq add-web` call (`add_web_target` raises `"<handle> is already a target"` on an existing `tgt_*`, `runtime/hq.py:625`) and reuses `tid = f"tgt_{lab_name}"`; the daemon + orchestrator then relaunch against the preserved DB, restoring the gateway socket and resuming graph sprints. Default (`resume=False`) behavior is byte-for-byte unchanged (cold clean).
+- **Turn 32 External Check — PASS:**
+  - **PASS:** `python evals/bbarena-ctf/run_ctf.py --help` lists `--resume`; a live `--resume` relaunch of var-07-graph printed `RESUME: preserving existing hunt.sqlite + work dir` + `reusing existing target tgt_gablewrick`, brought the gateway socket back up, preserved all prior hypotheses (did NOT reset to seed count), reopened `in_progress`, and advanced the brain (new `partial_primitive` status appeared) — all verified against `sqlite3 hunt.sqlite` + live `ps`/socket inspection.
+  - **FAIL:** `--resume` wiping `hunt.sqlite`, `add-web` raising "already a target", or the default cold-clean path changing behavior.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -485,12 +486,35 @@ def _cap_builds_slice(store: Any) -> None:
                        {"slice": net.slice_name, "memory_max": net.memory_max_bytes, **({"error": error[-500:]} if error else {})})
 
 
+def _configure_service_logging(service_name: str) -> None:
+    """Configure real timestamped INFO/WARNING/ERROR diagnostics to stderr for daemon/orchestrator/proxy
+    while suppressing benign stdlib asyncio SSL `eof_received()` noise as defense-in-depth."""
+    class _DropBenignSslEofFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            return "returning true from eof_received() has no effect when using ssl" not in record.getMessage()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format=f"%(asctime)s %(levelname)s [{service_name}] %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%SZ",
+        stream=sys.stderr,
+        force=True,
+    )
+    logging.Formatter.converter = time.gmtime
+    asyncio_logger = logging.getLogger("asyncio")
+    asyncio_logger.addFilter(_DropBenignSslEofFilter())
+    # Quiet noisy per-request httpx/httpcore info chatter while preserving WARNING/ERROR
+    for noisy in ("httpx", "httpcore", "websockets"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
 def _run_daemon(socket_path: str | None, allow_local_scope: bool, cfg: HackbotConfig) -> dict[str, Any]:
     from hackbot.gateway.server import GatewayHandler, GatewayServer
     from hackbot.core.store import HuntStore
 
     if os.name != "posix":
         raise HbError("hb daemon requires Arch/Linux POSIX runtime for AF_UNIX socket")
+    _configure_service_logging("daemon")
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     _cap_builds_slice(store)
@@ -514,6 +538,7 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     from hackbot.runtime.orchestrator import Orchestrator
     from hackbot.core.store import HuntStore
 
+    _configure_service_logging("orchestrator")
     cfg.ensure_dirs()
     # Live orchestrator enables 0-token Stage-0 live collection & local transparent web proxy unless disabled via env.
     cfg.stage0_live_collect = os.environ.get("HACKBOT_STAGE0_LIVE", "1").strip() != "0"
@@ -594,12 +619,41 @@ def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
-def _host_session(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
-    if args.sub == "list" and cl.cap_token:
-        return cl.call("session_list")
+def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
-        raise HbError("hb session set/check runs on the host, not in an agent sandbox")
+        if args.sub == "list":
+            return cl.call("session_list")
+        if args.sub == "set":
+            if args.actor is not None:
+                target_hint: str | None = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            try:
+                cookies = json.loads(args.cookies_json) if args.cookies_json else {}
+            except ValueError as exc:
+                raise HbError(f"invalid --cookies-json: {exc}") from exc
+            if not isinstance(cookies, dict):
+                raise HbError("--cookies-json must be a JSON object")
+            headers = _parse_headers(args.header)
+            return cl.call(
+                "session_set",
+                target_id=target_hint,
+                actor=actor,
+                cookies=cookies,
+                headers=headers,
+            )
+        if args.sub == "check":
+            return cl.call(
+                "session_check",
+                target_id=args.target,
+                actor=args.actor,
+            )
+        raise HbError(f"unknown session subcommand {args.sub!r}")
+
     from hackbot.core.store import HuntStore
+    from hackbot.gateway.server import normalize_session_credentials
 
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
@@ -611,6 +665,7 @@ def _host_session(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) ->
                 "sessions": [
                     {
                         "actor": r["actor_profile"],
+                        "actor_profile": r["actor_profile"],
                         "status": r["status"] if "status" in r.keys() else "valid",
                         "expires_at": r["expires_at"],
                         "updated_at": r["updated_at"],
@@ -619,30 +674,51 @@ def _host_session(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) ->
                 ],
             }
         if args.sub == "set":
-            cookies = json.loads(args.cookies_json) if args.cookies_json else {}
-            headers = _parse_headers(args.header)
-            jwt_raw: str | None = None
-            for hk, hv in headers.items():
-                if hk.lower() == "authorization" and hv.lower().startswith("bearer "):
-                    cand = hv[7:].strip()
-                    if cand.count(".") >= 2:
-                        jwt_raw = cand
-                        break
+            if not args.actor:
+                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value]")
+            target_id, actor = args.target_or_actor, args.actor
+            try:
+                cookies, headers, jwt_raw = normalize_session_credentials(
+                    args.cookies_json,
+                    _parse_headers(args.header),
+                )
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise HbError(f"invalid session credentials: {exc}") from exc
             store.save_session(
-                args.target,
-                args.actor,
+                target_id,
+                actor,
                 cookies=cookies,
                 headers=headers,
                 jwt_raw=jwt_raw,
                 status="valid",
             )
-            return {"ok": True, "target_id": args.target, "actor": args.actor, "status": "valid", "has_jwt": bool(jwt_raw)}
+            return {
+                "ok": True,
+                "target_id": target_id,
+                "actor": actor,
+                "status": "valid",
+                "cookie_names": sorted(cookies.keys()),
+                "header_names": sorted(headers.keys()),
+                "has_jwt": bool(jwt_raw),
+            }
         if args.sub == "check":
+            if not args.target:
+                raise HbError("usage on host: hb session check <target> [--actor ...]")
             rows = store.list_sessions(args.target)
+            if args.actor:
+                rows = [r for r in rows if str(r["actor_profile"]) == str(args.actor)]
             return {
                 "ok": True,
                 "target_id": args.target,
-                "sessions": [{"actor": r["actor_profile"], "status": r["status"] if "status" in r.keys() else "valid", "updated_at": r["updated_at"]} for r in rows],
+                "sessions": [
+                    {
+                        "actor": r["actor_profile"],
+                        "actor_profile": r["actor_profile"],
+                        "status": r["status"] if "status" in r.keys() else "valid",
+                        "updated_at": r["updated_at"],
+                    }
+                    for r in rows
+                ],
             }
         raise HbError(f"unknown session subcommand {args.sub!r}")
     finally:
@@ -836,17 +912,18 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     itk_s.add_argument("--query", default=None)
     itk_s.add_argument("--limit", type=int, default=25)
 
-    ses = _add("session", help="Manage actor sessions (set/check on host; list everywhere)")
+    ses = _add("session", help="Manage actor sessions (set/check/list; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
     ses_l = ses_sub.add_parser("list")
     ses_l.add_argument("--target", default=None)
-    ses_s = ses_sub.add_parser("set")
-    ses_s.add_argument("target")
-    ses_s.add_argument("actor")
+    ses_s = ses_sub.add_parser("set", help="Register/update actor session (sandbox: hb session set <actor> ...; host: hb session set <target> <actor> ...)")
+    ses_s.add_argument("target_or_actor", help="Actor name in sandbox (e.g. user_a), or target_id when 2 positional args are given")
+    ses_s.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
     ses_s.add_argument("--cookies-json", default=None)
     ses_s.add_argument("-H", "--header", action="append", default=[])
-    ses_c = ses_sub.add_parser("check")
-    ses_c.add_argument("target")
+    ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (target optional in sandbox)")
+    ses_c.add_argument("target", nargs="?", default=None)
+    ses_c.add_argument("--actor", default=None)
 
     # fact
     fc = _add("fact", help="Read Target Brief, search, or record durable facts")
@@ -991,6 +1068,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         from hackbot.core.store import HuntStore
         from hackbot.surfaces.registry import load_surface_module
 
+        _configure_service_logging("proxy")
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
         proxy_mod = load_surface_module("web", "proxy")
@@ -1019,7 +1097,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         finally:
             store.close()
     if cmd == "session":
-        return _host_session(args, config, cl)
+        return _session_cmd(args, config, cl)
     if cmd == "orchestrator":
         return _run_orchestrator(args, config)
     if cmd == "status":

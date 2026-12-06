@@ -23,8 +23,10 @@ import asyncio
 import contextlib
 import datetime as dt
 import gzip
+import http.cookiejar
 import ipaddress
 import json
+import logging
 import os
 import socket
 import ssl
@@ -68,6 +70,66 @@ _HOP_BY_HOP = frozenset(
     }
 )
 _MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MiB per request/response
+log = logging.getLogger("hackbot.proxy")
+
+
+class _NoOpCookieJar(http.cookiejar.CookieJar):
+    """Stateless cookie jar for `WebScopeProxy`'s shared `httpx.AsyncClient`.
+
+    Prevents upstream `Set-Cookie` headers from one actor/request from ever persisting
+    inside httpx and silently leaking onto subsequent `direct`, `unauth`, or `X-HB-Actor`
+    requests (cross-tenant session contamination root cause).
+    """
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
+
+    def set_cookie(self, cookie: Any) -> None:
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:
+        return None
+
+
+def _parse_cookie_header(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (raw or "").split(";"):
+        k, sep, v = part.partition("=")
+        k = k.strip()
+        if sep and k:
+            out[k] = v.strip()
+    return out
+
+
+def probe_proxy_url_sync(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """Synchronously verify the local scope proxy TCP listener is accepting connections."""
+    parsed = urlparse(proxy_url or "")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port
+    if not port:
+        return False, f"invalid proxy_url {proxy_url!r}"
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_s):
+            return True, "ok"
+    except OSError as exc:
+        return False, f"{host}:{port} unreachable ({exc})"
+
+
+async def probe_proxy_url(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """Asynchronously verify the local scope proxy TCP listener is accepting connections."""
+    parsed = urlparse(proxy_url or "")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port
+    if not port:
+        return False, f"invalid proxy_url {proxy_url!r}"
+    try:
+        _r, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout=timeout_s)
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        return True, "ok"
+    except Exception as exc:
+        return False, f"{host}:{port} unreachable ({exc})"
 
 
 # --------------------------------------------------------------------------- Local CA & Leaf Cert Minting
@@ -356,10 +418,21 @@ class WebScopeProxy:
         self.program_max_rps = float(self.program.get("max_rps") or cfg.max_rps_per_host)
         self.guard = RateAndWafGuard(cfg)
         self._auth_fail_streak: dict[str, int] = {}
+        self._session_seen_updated: dict[str, str] = {}
         self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
         self._server: asyncio.AbstractServer | None = None
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
+
+    def is_alive(self) -> bool:
+        """True only while the proxy's asyncio TCP server is actively bound and serving."""
+        return (
+            self._server is not None
+            and self._server.is_serving()
+            and bool(self._server.sockets)
+            and self._client is not None
+            and not self._client.is_closed
+        )
 
     @property
     def url(self) -> str:
@@ -379,6 +452,8 @@ class WebScopeProxy:
             verify=self.upstream_verify_tls,
             follow_redirects=False,
             timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
+            cookies=_NoOpCookieJar(),
+            trust_env=False,
         )
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
@@ -392,16 +467,19 @@ class WebScopeProxy:
             "ok": True,
             "target_id": self.target_id,
             "proxy_url": self.url,
+            "pid": os.getpid(),
             "ca_cert": str(self.ca.cert_path),
             "ca_bundle": str(shared_ca),
             "allow_local_fixture_scope": self.allow_local_fixture_scope,
             "started_at": utc_now_iso(),
         }
         proxy_state_path(self.shared_folder).write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
-        self.store.append_event("web_proxy_started", {"target_id": self.target_id, "proxy_url": self.url})
+        self.store.append_event("web_proxy_started", {"target_id": self.target_id, "proxy_url": self.url, "pid": os.getpid()})
+        log.info("web_proxy_started target=%s url=%s pid=%d", self.target_id, self.url, os.getpid())
         return info
 
     async def stop(self) -> None:
+        was_running = self._server is not None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -412,6 +490,8 @@ class WebScopeProxy:
         with contextlib.suppress(OSError):
             proxy_state_path(self.shared_folder).unlink(missing_ok=True)
         self.ca.cleanup()
+        if was_running:
+            log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
     def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
         dec = self.checker.check_url(url)
@@ -442,16 +522,36 @@ class WebScopeProxy:
                 continue
             out[k] = v
 
-        # Optional stored actor session injection (`curl -H "X-HB-Actor: user_b" ...`)
-        if actor != "direct":
+        # Explicit unauthenticated actor: strip any ambient auth/cookie headers.
+        if actor.lower() == "unauth":
+            for k in [hk for hk in out if hk.lower() in ("cookie", "authorization")]:
+                out.pop(k, None)
+        # Named actor session injection (`curl -H "X-HB-Actor: user_b" ...`)
+        elif actor != "direct":
             sess = self.store.get_session(self.target_id, actor)
-            if sess is not None:
+            if sess is None:
+                has_manual_cred = any(k.lower() in ("cookie", "authorization") for k in out)
+                if not has_manual_cred:
+                    return (
+                        out,
+                        actor,
+                        f"session_not_set: actor {actor!r} has no stored session; run `hb session set {actor} --cookies-json '...'` first",
+                    )
+            else:
                 if str(sess["status"] if "status" in sess.keys() else "valid") == "expired":
                     return out, actor, f"session_expired: actor {actor!r} session is expired"
+                updated_at = str(sess["updated_at"] if "updated_at" in sess.keys() else "")
+                if self._session_seen_updated.get(actor) != updated_at:
+                    self._auth_fail_streak[actor] = 0
+                    self._session_seen_updated[actor] = updated_at
                 stored_hdrs = dict(safe_json_loads(sess["headers_json"], {}) or {})
                 stored_cookies = dict(safe_json_loads(sess["cookies_json"], {}) or {})
                 existing_lower = {k.lower() for k in out}
                 for hk, hv in stored_hdrs.items():
+                    if str(hk).lower() == "cookie":
+                        for ck, cv in _parse_cookie_header(str(hv)).items():
+                            stored_cookies.setdefault(ck, cv)
+                        continue
                     if str(hk).lower() not in existing_lower:
                         out[str(hk)] = str(hv)
                         existing_lower.add(str(hk).lower())
@@ -459,12 +559,12 @@ class WebScopeProxy:
                     out["Authorization"] = f"Bearer {sess['jwt_raw']}"
                     existing_lower.add("authorization")
                 if stored_cookies:
-                    cookie_str = "; ".join(f"{ck}={cv}" for ck, cv in stored_cookies.items())
                     existing_cookie_key = next((k for k in out if k.lower() == "cookie"), None)
-                    if existing_cookie_key:
-                        out[existing_cookie_key] = f"{out[existing_cookie_key]}; {cookie_str}"
-                    else:
-                        out["Cookie"] = cookie_str
+                    merged_cookies = _parse_cookie_header(out.pop(existing_cookie_key)) if existing_cookie_key else {}
+                    # Chosen actor's stored cookies ALWAYS override any colliding ambient client cookie!
+                    for ck, cv in stored_cookies.items():
+                        merged_cookies[str(ck)] = str(cv)
+                    out["Cookie"] = "; ".join(f"{ck}={cv}" for ck, cv in merged_cookies.items())
 
         # Always enforce program safe-harbor headers (required_headers_json cannot be omitted or overridden).
         for rk, rv in self.required_headers.items():
@@ -614,6 +714,7 @@ class WebScopeProxy:
                 content=body if body else None,
             )
         except Exception as exc:
+            log.warning("upstream_error target=%s method=%s url=%s error=%s", self.target_id, method, url, exc)
             writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": f"upstream_error: {exc}"}))
             await writer.drain()
             return False
@@ -719,8 +820,13 @@ class WebScopeProxy:
         protocol = transport.get_protocol()
         try:
             new_transport = await loop.start_tls(transport, protocol, ssl_ctx, server_side=True)
-        except Exception:
+        except Exception as exc:
+            log.warning("proxy_tls_handshake_failed target=%s host=%s error=%s", self.target_id, host, exc)
             return
+        # Python's StreamReaderProtocol only suppresses the SSLProtocol `eof_received()` warning when
+        # `_over_ssl` is True; `loop.start_tls()` does not flip it after upgrading a plain TCP stream.
+        if hasattr(protocol, "_over_ssl"):
+            protocol._over_ssl = True  # type: ignore[attr-defined]
         writer._transport = new_transport  # type: ignore[attr-defined]
         reader._transport = new_transport  # type: ignore[attr-defined]
 
@@ -759,8 +865,10 @@ class WebScopeProxy:
                 keep = await self._forward_http(writer, method, full_url, headers, body)
                 if not keep:
                     break
-        except Exception:
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
+        except Exception as exc:
+            log.warning("proxy_client_error target=%s error=%s", self.target_id, exc)
         finally:
             with contextlib.suppress(Exception):
                 writer.close()

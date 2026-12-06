@@ -6,7 +6,7 @@
 >   - **Variant 03 (Mission Lead):** Keeps `PreCompact`, Settled Ledger, and Host-Owned Fresh Neon Final Gate; **replaces** fixed Python Stage 0/1 transitions with a live Opus 4.8 Droid Workstream Lead (`SpawnAgent`/`SendMessage`/`Loop`).
 >   - **Variant 04 (Single-Frontier Minimalist):** Keeps `PreCompact` and Fresh Neon Final Gate; **replaces** Stage 0 Flash Cartographer + `web_broad` + Stage 2 Opus Verifier/Chainer with 0-token Python recon → 1 unbroken Opus 4.8 session.
 >   - **Variant 06 (Decompile-First "Web-as-a-Repo"):** Keeps Stage 1→2→3 structure, `PreCompact`, Settled Ledger, and Fresh Neon Gate; **replaces** raw Stage 0 recon with full offline Website Decompilation (`work/<tid>/site-repo/`) + white-box `Read`/`Grep` discovery.
-> - **NOT Inherited (Completely Replaced) by:** **Variant 07 (Hypothesis-Graph Micro-Sprints)** — replaces long conversational sessions, `PreCompact`, and linear stages with a SQLite `AttackGraph` + stateless 15-turn micro-sprints (inheriting **only** Template 0 + the Fresh Neon Final Filing Gate invariant).
+> - **NOT Inherited (Completely Replaced) by:** **Variant 07 (Hypothesis-Graph Micro-Sprints)** — replaces long conversational sessions, `PreCompact`, and linear stages with a SQLite `AttackGraph` + stateless wall-clock-bounded subsystem sprints (inheriting **only** Template 0 + the Fresh Neon Final Filing Gate invariant).
 
 ---
 
@@ -55,7 +55,7 @@ Because Template 1 uses conversational sessions lasting 30–120 minutes, every 
 1. **No Self-Grading:** No model family may both originate/prove a finding and hold `--file approve` ahead of the 10-min auto-submit timer. Every proved finding ends at **Fresh Gemini 4 Neon** (one fresh chat per finding, scoped `work/<tid>/final_gate/<run_id>/.hb-token`).
 2. **Gateway-Verified Proofs Only:** Pure prose claims are mechanically rejected by `WebSurfaceDriver.validate_proof`; every proved finding requires SQLite-verified `flow_id`s / `oob_hit_id`s / screenshots + a negative control (or explicit `--no-control-reason`).
 3. **Mid-Run Drop Masking:** Hunters never see mid-run verifier drops (`after-r1` §1–§2) so they never self-censor real leads.
-4. **Hard Caps:** `max_candidates_per_target = 25`, `max_hunt_minutes = 180`, soft Web Coverage advisory fires at most once.
+4. **Hard Caps:** `max_candidates_per_target = 25`, `max_hunt_minutes = 240` (4h wall-clock via `HACKBOT_MAX_HUNT_MINUTES`), soft Web Coverage advisory fires at most once.
 
 ---
 
