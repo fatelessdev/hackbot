@@ -31,12 +31,12 @@ OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0}
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
     "sweep", "obs", "obj",
-    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
+    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "graph",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
     "sweep", "obs", "obj", "race", "oob",
-    "js", "jwt", "proto", "evidence-index", "session",
+    "js", "jwt", "proto", "evidence-index", "session", "graph",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
 BUILD_POLL_S = 0.5
@@ -933,6 +933,29 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ei.add_argument("--offset", type=int, default=0)
     ei.add_argument("--limit", type=int, default=25)
 
+    gr_p = _add("graph", help="Read/update the live AttackGraph in SQLite (summary, hyp-add, hyp-update, prim-add, unknown-resolve)")
+    gr_sub = gr_p.add_subparsers(dest="sub", required=True)
+    gr_sum = gr_sub.add_parser("summary")
+    gr_sum.add_argument("--hypothesis-id", default=None)
+    gr_ha = gr_sub.add_parser("hyp-add")
+    gr_ha.add_argument("--subsystem", required=True)
+    gr_ha.add_argument("--claim", required=True)
+    gr_ha.add_argument("--priority", type=float, default=0.75)
+    gr_ha.add_argument("--need", action="append", default=[])
+    gr_hu = gr_sub.add_parser("hyp-update")
+    gr_hu.add_argument("hypothesis_id")
+    gr_hu.add_argument("--status", default=None)
+    gr_hu.add_argument("--priority", type=float, default=None)
+    gr_hu.add_argument("--ruled-out", action="append", default=None)
+    gr_pa = gr_sub.add_parser("prim-add")
+    gr_pa.add_argument("--kind", default="primitive")
+    gr_pa.add_argument("--summary", required=True)
+    gr_pa.add_argument("--gives", action="append", default=[])
+    gr_pa.add_argument("--flow-id", default=None)
+    gr_ur = gr_sub.add_parser("unknown-resolve")
+    gr_ur.add_argument("--unknown-id", default=None)
+    gr_ur.add_argument("--area", default=None)
+
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
@@ -1194,6 +1217,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return cl.call("obs", action="list", limit=args.limit, filter=getattr(args, "filter", None))
     if cmd == "evidence-index":
         return cl.call("evidence_index", collection=args.collection, filter=args.filter, offset=args.offset, limit=args.limit)
+    if cmd == "graph":
+        if args.sub == "summary":
+            return cl.call("graph_summary", hypothesis_id=args.hypothesis_id)
+        if args.sub == "hyp-add":
+            return cl.call("hyp_add", subsystem=args.subsystem, claim=args.claim, priority=args.priority, needs=args.need)
+        if args.sub == "hyp-update":
+            return cl.call("hyp_update", hypothesis_id=args.hypothesis_id, status=args.status, priority=args.priority, ruled_out=args.ruled_out)
+        if args.sub == "prim-add":
+            return cl.call("prim_add", kind=args.kind, summary=args.summary, gives=args.gives, flow_id=args.flow_id)
+        if args.sub == "unknown-resolve":
+            return cl.call("unknown_resolve", unknown_id=args.unknown_id, area=args.area)
     if cmd == "fact":
         if args.sub == "brief":
             return cl.call("fact", action="brief")

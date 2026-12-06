@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
 _SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src=["']([^"']+)["']""", re.I)
+_HREF_LINK_RE = re.compile(r"""<a[^>]+href=["']([^"'#?][^"']*)["']""", re.I)
+_ROBOTS_PATH_RE = re.compile(r"""^(?:Disallow|Allow)\s*:\s*(/\S+)""", re.I | re.M)
 _JS_URL_RE = re.compile(r"""https?://[^\s"'<>]+\.(?:js|mjs)(?:\?[^\s"'<>]*)?""", re.I)
 _WELL_KNOWN_PATHS: tuple[str, ...] = (
     "/robots.txt",
@@ -189,6 +191,36 @@ def _extract_script_urls(base_url: str, html_text: str) -> list[str]:
     return out
 
 
+def _extract_entrypage_urls(base_url: str, *, html_text: str = "", robots_text: str = "") -> list[str]:
+    """Extract same-origin HTML entrypages (e.g. `/app`, `/login`) from `robots.txt` and `<a href>` links
+    so Stage 0 still harvests JS bundles served behind landing redirects or sub-paths."""
+    base_host = (urlparse(base_url).hostname or "").lower()
+    out: list[str] = []
+    seen: set[str] = set()
+    skip_ext = (".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".pdf", ".xml", ".json")
+
+    def _add(raw_path: str) -> None:
+        cleaned = raw_path.strip().split("*", 1)[0].strip()
+        if not cleaned or cleaned.startswith(("mailto:", "javascript:", "tel:")):
+            return
+        full = urljoin(base_url, cleaned)
+        pu = urlparse(full)
+        if pu.scheme not in ("http", "https") or (pu.hostname or "").lower() != base_host:
+            return
+        path_low = (pu.path or "/").lower()
+        if path_low == "/" or path_low.endswith(skip_ext) or path_low.startswith("/api/"):
+            return
+        if full not in seen:
+            seen.add(full)
+            out.append(full)
+
+    for m in _ROBOTS_PATH_RE.finditer(robots_text or ""):
+        _add(m.group(1))
+    for m in _HREF_LINK_RE.finditer(html_text or ""):
+        _add(m.group(1))
+    return out
+
+
 def collect_live_stage0(
     store: "HuntStore",
     cfg: "HackbotConfig",
@@ -302,6 +334,7 @@ def collect_live_stage0(
                     unknowns.append(f"gau failed on {dom}: {exc}")
 
         # 2. Curated .well-known & API schema probes (strictly scoped, respectful pacing on public hosts)
+        robots_entrypages: list[str] = []
         for base in seed_urls[:2]:
             is_local = _is_loopback_host(urlparse(base).hostname or "")
             for wk_path in _WELL_KNOWN_PATHS[:max_well_known]:
@@ -316,6 +349,10 @@ def collect_live_stage0(
                     well_known_hits.append({"url": wk_url, "status": status, "flow_id": fid, "bytes": len(body)})
                     if wk_path not in discovered_routes:
                         discovered_routes.append(wk_path)
+                    if wk_path == "/robots.txt":
+                        for ep in _extract_entrypage_urls(base, robots_text=body):
+                            if checker.check_url(ep).allowed and ep not in robots_entrypages:
+                                robots_entrypages.append(ep)
                 if not is_local:
                     time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
 
@@ -343,12 +380,49 @@ def collect_live_stage0(
             except Exception as exc:
                 unknowns.append(f"Browser A open {seed} failed: {exc}")
 
-        # Also fetch raw landing HTML once so `<script src>` tags are always harvested even if snapshot omits script elements
+        # Also fetch raw landing HTML (following up to 3 same-origin 3xx redirects) AND up to 6
+        # same-origin entrypages discovered in robots.txt / landing links (e.g. `/app`, `/login`)
+        # so `<script src>` bundles behind sub-paths are always harvested.
+        def _fetch_html_following_redirects(start_url: str, max_hops: int = 3) -> tuple[str, dict[str, Any] | None]:
+            cur_u = start_url
+            for _ in range(max_hops + 1):
+                r = _safe_http_get(cur_u)
+                if r is None:
+                    return cur_u, None
+                st = int(r.get("status") or 0)
+                if st in (301, 302, 303, 307, 308):
+                    hdrs = r.get("headers") or {}
+                    loc = next((str(v) for k, v in hdrs.items() if str(k).lower() == "location"), "")
+                    if not loc:
+                        return cur_u, r
+                    nxt = urljoin(cur_u, loc.strip())
+                    if not checker.check_url(nxt).allowed:
+                        return cur_u, r
+                    cur_u = nxt
+                    continue
+                return cur_u, r
+            return cur_u, None
+
+        html_entrypages: list[str] = list(robots_entrypages)
         for seed in seed_urls[:max_seed_pages]:
-            resp = _safe_http_get(seed)
+            final_u, resp = _fetch_html_following_redirects(seed)
             if resp and 200 <= int(resp.get("status") or 0) < 300:
                 body = str(resp.get("body") or "")
-                for js_u in _extract_script_urls(seed, body):
+                for js_u in _extract_script_urls(final_u, body):
+                    if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
+                        discovered_js_urls.append(js_u)
+                for ep in _extract_entrypage_urls(final_u, html_text=body):
+                    if checker.check_url(ep).allowed and ep not in html_entrypages:
+                        html_entrypages.append(ep)
+
+        for ep_url in html_entrypages[:6]:
+            final_u, resp = _fetch_html_following_redirects(ep_url)
+            if resp and 200 <= int(resp.get("status") or 0) < 300:
+                ep_path = urlparse(final_u).path or "/"
+                if ep_path not in discovered_routes:
+                    discovered_routes.append(ep_path)
+                body = str(resp.get("body") or "")
+                for js_u in _extract_script_urls(final_u, body):
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
                         discovered_js_urls.append(js_u)
 

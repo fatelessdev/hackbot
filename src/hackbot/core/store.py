@@ -362,6 +362,7 @@ CREATE TABLE IF NOT EXISTS ag_primitives (
     primitive_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     kind TEXT NOT NULL,
+    gives_json TEXT NOT NULL DEFAULT '[]',
     summary TEXT NOT NULL,
     flow_id TEXT,
     cand_id INTEGER,

@@ -575,12 +575,50 @@ class WebScopeProxy:
                         merged_cookies[str(ck)] = str(cv)
                     out["Cookie"] = "; ".join(f"{ck}={cv}" for ck, cv in merged_cookies.items())
 
+        # When no X-HB-Actor header is sent, infer principal from auth material if present so
+        # script-managed credentials (e.g. helper scripts carrying Authorization/Cookie) are cleanly
+        # attributed instead of lumped into `direct`.
+        if actor.lower() == "direct":
+            actor = self._infer_direct_actor(out)
+
         # Always enforce program safe-harbor headers (required_headers_json cannot be omitted or overridden).
         for rk, rv in self.required_headers.items():
             for existing in [k for k in out if k.lower() == rk.lower()]:
                 out.pop(existing, None)
             out[rk] = str(rv)
         return out, actor, None
+
+    def _infer_direct_actor(self, hdrs: dict[str, str]) -> str:
+        """Attribute direct requests carrying Authorization/Cookie to a matching stored actor or stable `auth_<hash8>`."""
+        auth_val = ""
+        cookie_val = ""
+        for k, v in hdrs.items():
+            kl = k.lower()
+            if kl == "authorization" and v.strip():
+                auth_val = v.strip()
+            elif kl == "cookie" and v.strip():
+                cookie_val = v.strip()
+        if not auth_val and not cookie_val:
+            return "direct"
+        # First match against stored SQLite sessions for this target
+        try:
+            req_cookies = _parse_cookie_header(cookie_val) if cookie_val else {}
+            req_bearer = auth_val[7:].strip() if auth_val.lower().startswith("bearer ") else ""
+            for sess in self.store.list_sessions(self.target_id):
+                profile = str(sess["actor_profile"])
+                if req_bearer and sess["jwt_raw"] and str(sess["jwt_raw"]).strip() == req_bearer:
+                    return profile
+                sh = dict(safe_json_loads(sess["headers_json"], {}) or {})
+                for hk, hv in sh.items():
+                    if str(hk).lower() == "authorization" and auth_val and str(hv).strip() == auth_val:
+                        return profile
+                sc = dict(safe_json_loads(sess["cookies_json"], {}) or {})
+                if sc and req_cookies and all(req_cookies.get(str(ck)) == str(cv) for ck, cv in sc.items()):
+                    return profile
+        except Exception:
+            pass
+        material = f"auth={auth_val}|cookie={cookie_val}"
+        return f"auth_{sha256_text(material)[:8]}"
 
     def _persist_flow(
         self,
@@ -750,8 +788,8 @@ class WebScopeProxy:
             if ep_outcome == "waf_freeze":
                 self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
 
-        # Track >= 3 consecutive 401/login-redirect circuit breaker for named actors
-        if actor != "direct":
+        # Track >= 3 consecutive 401/login-redirect circuit breaker for stored named actors
+        if actor not in ("direct", "unauth") and not actor.startswith("auth_"):
             loc = resp.headers.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:

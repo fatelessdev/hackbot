@@ -1,0 +1,198 @@
+"""Tests for Turn 36 Template 0 upgrades: Stage-0 sub-path JS discovery, proxy actor inference,
+conditional site-repo decompile gating, body-hash-agnostic watchdog, and generic skill hygiene."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from hackbot.core.config import HackbotConfig
+from hackbot.core.models import Program, Target
+from hackbot.core.store import HuntStore
+from hackbot.core.util import utc_now_iso
+from hackbot.surfaces.web import site_repo
+from hackbot.surfaces.web.proxy import WebScopeProxy
+from hackbot.surfaces.web.scope import compute_scope_hash
+from hackbot.surfaces.web.stage0 import collect_live_stage0
+
+
+def test_stage0_follows_robots_entrypages_and_discovers_subpath_js(tmp_path: Path) -> None:
+    """Repro of Tarnblisset Stage-0 miss: `/` has no scripts, `robots.txt` lists `/app`, and `/app` serves `/static/app.js`."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/robots.txt":
+                body = b"User-agent: *\nDisallow: /app\nDisallow: /api/\n"
+                ct = "text/plain"
+            elif self.path == "/":
+                body = b"<html><body>Welcome. <a href='/login'>Sign in</a></body></html>"
+                ct = "text/html"
+            elif self.path == "/app":
+                body = b"<html><body><script src='/static/app.js'></script></body></html>"
+                ct = "text/html"
+            elif self.path == "/login":
+                body = b"<html><body><script src='/static/auth.js'></script></body></html>"
+                ct = "text/html"
+            elif self.path == "/static/app.js":
+                body = b"function upload(){ fetch('/api/v1/bundles'); }"
+                ct = "application/javascript"
+            elif self.path == "/static/auth.js":
+                body = b"function login(){ fetch('/api/v1/sessions'); }"
+                ct = "application/javascript"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path)
+        now = utc_now_iso()
+        base = f"http://127.0.0.1:{port}"
+        scope_obj = {"include": [base + "/"], "exclude": []}
+        store.upsert_program(
+            Program(
+                program_id="prg_s0",
+                handle="s0-subpath",
+                platform="oss",
+                scope_json=json.dumps(scope_obj),
+                approved_scope_hash=compute_scope_hash(scope_obj),
+                approved_by="operator",
+                updated_at=now,
+                anti_ai_status="allowed",
+                max_rps=10.0,
+            )
+        )
+        shared = cfg.work_dir / "tgt_s0" / "shared"
+        shared.mkdir(parents=True, exist_ok=True)
+        store.upsert_target(
+            Target(
+                target_id="tgt_s0",
+                program_id="prg_s0",
+                surface_type="web",
+                campaign_mode="bounty_ev",
+                source_path=base,
+                shared_folder=str(shared),
+                status="scouting",
+                updated_at=now,
+            )
+        )
+        res = collect_live_stage0(store, cfg, "tgt_s0", allow_local_fixture_scope=True, enable_network=True)
+        assert res["mirrored_js"] >= 2, f"Expected both /static/app.js and /static/auth.js mirrored, got {res}"
+        repo_meta = site_repo.materialize_site_repo(store, cfg, "tgt_s0")
+        assert site_repo.should_run_offline_decompile(repo_meta) is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_proxy_infers_actor_from_direct_auth_headers_and_matches_stored_sessions(tmp_path: Path) -> None:
+    """Direct traffic carrying Authorization/Cookie must attribute to stored actor or stable `auth_<hash8>`."""
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path)
+    now = utc_now_iso()
+    scope_obj = {"include": ["https://px.example.test/"], "exclude": []}
+    store.upsert_program(
+        Program(
+            program_id="prg_px",
+            handle="px-infer",
+            platform="oss",
+            scope_json=json.dumps(scope_obj),
+            approved_scope_hash=compute_scope_hash(scope_obj),
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+        )
+    )
+    shared = cfg.work_dir / "tgt_px" / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_target(
+        Target(
+            target_id="tgt_px",
+            program_id="prg_px",
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path="https://px.example.test/",
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+    store.save_session("tgt_px", "user_a", cookies={"sid": "alice_cookie"}, headers={"Authorization": "Bearer tok_alice"})
+    proxy = WebScopeProxy(store, cfg, "tgt_px", port=0)
+
+    # 1. No auth headers -> remains "direct"
+    _h0, a0, e0 = proxy._merge_actor_and_required_headers([("User-Agent", "curl")])
+    assert e0 is None and a0 == "direct"
+
+    # 2. Matching stored Bearer token -> resolves to "user_a"
+    _h1, a1, e1 = proxy._merge_actor_and_required_headers([("Authorization", "Bearer tok_alice")])
+    assert e1 is None and a1 == "user_a"
+
+    # 3. Unknown script-managed Bearer token -> stable deterministic auth_<hash8>
+    _h2, a2, e2 = proxy._merge_actor_and_required_headers([("Authorization", "Bearer tok_script_bob")])
+    _h3, a3, e3 = proxy._merge_actor_and_required_headers([("Authorization", "Bearer tok_script_bob")])
+    _h4, a4, e4 = proxy._merge_actor_and_required_headers([("Authorization", "Bearer tok_script_carol")])
+    assert e2 is None and a2.startswith("auth_") and a2 == a3 and a2 != a4
+
+
+def test_site_repo_conditional_gate_skips_ssr_only_targets(tmp_path: Path) -> None:
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path)
+    now = utc_now_iso()
+    store.upsert_program(
+        Program(
+            program_id="prg_ssr",
+            handle="ssr-only",
+            platform="oss",
+            scope_json=json.dumps({"include": ["https://ssr.example.test/"], "exclude": []}),
+            approved_scope_hash="h_ssr",
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+        )
+    )
+    shared = cfg.work_dir / "tgt_ssr" / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_target(
+        Target(
+            target_id="tgt_ssr",
+            program_id="prg_ssr",
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path="https://ssr.example.test/",
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+    meta = site_repo.materialize_site_repo(store, cfg, "tgt_ssr")
+    assert meta["ssr_fallback"] is True
+    assert site_repo.should_run_offline_decompile(meta) is False
+
+
+def test_bb_web_chain_skill_has_zero_eval_overfitting() -> None:
+    skill = Path(__file__).resolve().parents[2] / "skills" / "bb-web-chain" / "SKILL.md"
+    txt = skill.read_text(encoding="utf-8")
+    low = txt.lower()
+    for banned in ("signer", "signed artifact", "reserved object class", "safeguarding", "registrar"):
+        assert banned not in low, f"Found eval-specific overfitting phrase {banned!r} in bb-web-chain/SKILL.md"
+    assert len(txt.splitlines()) <= 55

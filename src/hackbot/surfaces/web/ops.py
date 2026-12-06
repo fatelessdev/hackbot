@@ -331,3 +331,278 @@ def page_evidence_index(
         "has_more": off + lim < total,
         "items": page,
     }
+
+
+def _ag_tables_present(store: "HuntStore") -> bool:
+    row = store.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ag_hypotheses'"
+    ).fetchone()
+    return row is not None
+
+
+def _ag_primitives_has_gives_json(store: "HuntStore") -> bool:
+    cols = {
+        str(r["name"])
+        for r in store.conn.execute("PRAGMA table_info(ag_primitives)").fetchall()
+    }
+    return "gives_json" in cols
+
+
+def sync_ag_on_session_set(store: "HuntStore", target_id: str) -> int:
+    """Auto-resolve open `auth` unknowns in `ag_unknowns` the instant a valid session is stored."""
+    if not _ag_tables_present(store):
+        return 0
+    cur = store.conn.execute(
+        "UPDATE ag_unknowns SET resolved=1 WHERE target_id=? AND LOWER(area)='auth' AND resolved=0",
+        (target_id,),
+    )
+    store.conn.commit()
+    return int(cur.rowcount or 0)
+
+
+def sync_ag_on_fact_add(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    fact_kind: str,
+    summary: str,
+    flow_id: str | None = None,
+) -> dict[str, Any]:
+    """Project live `hb fact add` records into `ag_primitives` / `ag_evidence` / `ag_unknowns` in real time."""
+    if not _ag_tables_present(store):
+        return {"synced": False}
+    clean = (summary or "").strip()
+    if not clean:
+        return {"synced": False}
+    from hackbot.core.util import new_ulid, utc_now_iso
+
+    now = utc_now_iso()
+    created: dict[str, Any] = {"synced": True}
+    if fact_kind == "primitive":
+        pid = new_ulid("prm_")
+        gives = [clean.lower()[:160]]
+        if _ag_primitives_has_gives_json(store):
+            store.conn.execute(
+                "INSERT INTO ag_primitives(primitive_id, target_id, kind, gives_json, summary, flow_id, cand_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (pid, target_id, "primitive", json.dumps(gives, ensure_ascii=True), clean, flow_id, None, now),
+            )
+        else:
+            store.conn.execute(
+                "INSERT INTO ag_primitives(primitive_id, target_id, kind, summary, flow_id, cand_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (pid, target_id, json.dumps(gives, ensure_ascii=True), clean, flow_id, None, now),
+            )
+        store.conn.commit()
+        created["primitive_id"] = pid
+    elif fact_kind == "unknown":
+        uid = new_ulid("unk_")
+        store.conn.execute(
+            "INSERT INTO ag_unknowns(unknown_id, target_id, area, reason, resolved, created_at) VALUES (?,?,?,?,0,?)",
+            (uid, target_id, "discovery", clean, now),
+        )
+        store.conn.commit()
+        created["unknown_id"] = uid
+    else:
+        eid = new_ulid("ev_")
+        store.conn.execute(
+            "INSERT INTO ag_evidence(evidence_id, target_id, flow_id, kind, summary, meta_json, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (eid, target_id, flow_id, fact_kind, clean, "{}", now),
+        )
+        store.conn.commit()
+        created["evidence_id"] = eid
+
+    # If `graph_runner` is available on this branch, immediately run mechanical chain matching + chain-synthesis check.
+    try:
+        import importlib
+
+        gr = importlib.import_module("hackbot.surfaces.web.graph_runner")
+        graph = gr.AttackGraphStore(store)
+        created["chain_matches"] = gr.match_primitives_to_hypotheses(graph, target_id)
+    except Exception:
+        pass
+    return created
+
+
+def handle_live_graph_op(
+    store: "HuntStore",
+    cfg: Any,
+    target_id: str,
+    op: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Handle live `hb_state` / `hb graph` AttackGraph gateway operations (`graph_summary`,
+    `hyp_add`, `hyp_update`, `prim_add`, `unknown_resolve`)."""
+    if not _ag_tables_present(store):
+        return {"ok": False, "error": "attack graph tables are not available in this database"}
+    from hackbot.core.util import new_ulid, utc_now_iso
+
+    # Sync live sessions & 2xx observations into ag_unknowns / ag_assets first
+    valid_sess = store.conn.execute(
+        "SELECT 1 FROM sessions WHERE target_id=? AND status!='expired' LIMIT 1", (target_id,)
+    ).fetchone()
+    if valid_sess is not None:
+        sync_ag_on_session_set(store, target_id)
+    for r in store.conn.execute(
+        "SELECT DISTINCT path_shape FROM observations WHERE target_id=? AND status BETWEEN 200 AND 299 "
+        "AND path_shape != '' LIMIT 80",
+        (target_id,),
+    ).fetchall():
+        loc = str(r["path_shape"])
+        if not store.conn.execute(
+            "SELECT 1 FROM ag_assets WHERE target_id=? AND kind='route' AND locator=?", (target_id, loc)
+        ).fetchone():
+            store.conn.execute(
+                "INSERT INTO ag_assets(asset_id, target_id, kind, locator, meta_json, created_at) VALUES (?,?,?,?,?,?)",
+                (new_ulid("ast_"), target_id, "route", loc, "{}", utc_now_iso()),
+            )
+    store.conn.commit()
+
+    # Prefer `graph_runner` when present so variant-specific summary/matching stay 100% consistent.
+    gr = None
+    try:
+        import importlib
+
+        gr = importlib.import_module("hackbot.surfaces.web.graph_runner")
+    except Exception:
+        gr = None
+
+    if op == "graph_summary":
+        hyp_id = str(payload.get("hypothesis_id") or "").strip() or None
+        if gr is not None:
+            summary = gr.render_graph_summary(store, target_id, hypothesis_id=hyp_id)
+        else:
+            assets = store.conn.execute("SELECT kind, locator FROM ag_assets WHERE target_id=? LIMIT 20", (target_id,)).fetchall()
+            prims = store.conn.execute("SELECT primitive_id, kind, summary, flow_id FROM ag_primitives WHERE target_id=? ORDER BY created_at DESC LIMIT 12", (target_id,)).fetchall()
+            hyps = store.conn.execute("SELECT hypothesis_id, subsystem, status, priority, claim FROM ag_hypotheses WHERE target_id=? ORDER BY priority DESC LIMIT 15", (target_id,)).fetchall()
+            unks = store.conn.execute("SELECT unknown_id, area, reason FROM ag_unknowns WHERE target_id=? AND resolved=0 LIMIT 10", (target_id,)).fetchall()
+            lines = [
+                f"# AttackGraph Summary — `{target_id}`",
+                "## Assets",
+                *([f"- `{a['kind']}`: `{a['locator']}`" for a in assets] or ["- *(none)*"]),
+                "## Primitives",
+                *([f"- `{p['primitive_id']}` [{p['kind']}] flow=`{p['flow_id']}` — {p['summary']}" for p in prims] or ["- *(none)*"]),
+                "## Hypotheses",
+                *([f"- `{h['hypothesis_id']}` [{h['status']} p={h['priority']:.2f}] ({h['subsystem']}) {h['claim']}" for h in hyps] or ["- *(none)*"]),
+                "## Open Unknowns",
+                *([f"- `{u['unknown_id']}` [{u['area']}] {u['reason']}" for u in unks] or ["- *(none)*"]),
+            ]
+            summary = "\n".join(lines) + "\n"
+        return {"ok": True, "target_id": target_id, "summary": summary}
+
+    if op == "hyp_add":
+        subsystem = str(payload.get("subsystem") or "general").strip()
+        claim = str(payload.get("claim") or payload.get("hypothesis") or payload.get("text") or "").strip()
+        if not claim:
+            return {"ok": False, "error": "hyp_add requires non-empty `claim`"}
+        prio = float(payload.get("priority") if payload.get("priority") is not None else 0.75)
+        needs = [str(n).strip() for n in (payload.get("needs") or []) if str(n).strip()]
+        status = str(payload.get("status") or ("blocked_needing" if needs else "open")).strip()
+        tier = str(payload.get("model_tier") or "opus").strip()
+        if gr is not None:
+            graph = gr.AttackGraphStore(store)
+            hid = graph.add_hypothesis(target_id, subsystem, claim, priority=prio, status=status, model_tier=tier, needs=needs)
+            matches = gr.match_primitives_to_hypotheses(graph, target_id)
+            return {"ok": True, "hypothesis_id": hid, "status": status, "chain_matches": matches}
+        hid = new_ulid("hyp_")
+        now = utc_now_iso()
+        meta = json.dumps({"evidence_ids": [], "needs": [n.lower() for n in needs], "model_tier": tier, "attempts": 0, "ruled_out": []})
+        store.conn.execute(
+            "INSERT INTO ag_hypotheses(hypothesis_id, target_id, subsystem, claim, status, priority, evidence_ids_json, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (hid, target_id, subsystem, claim, status, prio, meta, now, now),
+        )
+        store.conn.commit()
+        return {"ok": True, "hypothesis_id": hid, "status": status}
+
+    if op == "hyp_update":
+        hid = str(payload.get("hypothesis_id") or "").strip()
+        if not hid:
+            return {"ok": False, "error": "hyp_update requires `hypothesis_id`"}
+        if gr is not None:
+            graph = gr.AttackGraphStore(store)
+            cur = graph.get_hypothesis(hid)
+            if cur is None or str(cur["target_id"]) != target_id:
+                return {"ok": False, "error": f"hypothesis {hid!r} not found on this target"}
+            ruled = payload.get("ruled_out")
+            ruled_list = [str(x).strip() for x in ruled if str(x).strip()] if isinstance(ruled, list) else None
+            needs = payload.get("needs")
+            needs_list = [str(x).strip() for x in needs if str(x).strip()] if isinstance(needs, list) else None
+            graph.update_hypothesis(
+                hid,
+                status=str(payload["status"]).strip() if payload.get("status") else None,
+                priority=float(payload["priority"]) if payload.get("priority") is not None else None,
+                needs=needs_list,
+                ruled_out=ruled_list,
+            )
+            closed = (
+                gr.propagate_falsification(graph, target_id, source_hypothesis_id=hid, ruled_out=ruled_list)
+                if ruled_list
+                else []
+            )
+            return {"ok": True, "hypothesis_id": hid, "siblings_falsified": closed}
+        cur_row = store.conn.execute(
+            "SELECT * FROM ag_hypotheses WHERE hypothesis_id=? AND target_id=?", (hid, target_id)
+        ).fetchone()
+        if cur_row is None:
+            return {"ok": False, "error": f"hypothesis {hid!r} not found on this target"}
+        new_status = str(payload.get("status") or cur_row["status"])
+        new_prio = float(payload["priority"]) if payload.get("priority") is not None else float(cur_row["priority"])
+        store.conn.execute(
+            "UPDATE ag_hypotheses SET status=?, priority=?, updated_at=? WHERE hypothesis_id=?",
+            (new_status, new_prio, utc_now_iso(), hid),
+        )
+        store.conn.commit()
+        return {"ok": True, "hypothesis_id": hid, "status": new_status}
+
+    if op == "prim_add":
+        summary = str(payload.get("summary") or payload.get("text") or "").strip()
+        if not summary:
+            return {"ok": False, "error": "prim_add requires non-empty `summary`"}
+        kind = str(payload.get("kind") or "primitive").strip().lower()[:64]
+        raw_gives = payload.get("gives") or [summary[:140]]
+        gives = [str(g).strip() for g in (raw_gives if isinstance(raw_gives, list) else [raw_gives]) if str(g).strip()]
+        flow_id = str(payload.get("flow_id") or "").strip() or None
+        if gr is not None:
+            graph = gr.AttackGraphStore(store)
+            pid = graph.add_primitive(target_id, gives, summary, kind=kind, flow_id=flow_id)
+            matches = gr.match_primitives_to_hypotheses(graph, target_id)
+            runner = gr.GraphRunner(store, cfg)
+            chain_hid = runner.maybe_enqueue_chain_synthesis(target_id)
+            return {"ok": True, "primitive_id": pid, "chain_matches": matches, "chain_hypothesis_id": chain_hid}
+        pid = new_ulid("prm_")
+        now = utc_now_iso()
+        if _ag_primitives_has_gives_json(store):
+            store.conn.execute(
+                "INSERT INTO ag_primitives(primitive_id, target_id, kind, gives_json, summary, flow_id, cand_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (pid, target_id, kind, json.dumps([g.lower() for g in gives], ensure_ascii=True), summary, flow_id, None, now),
+            )
+        else:
+            store.conn.execute(
+                "INSERT INTO ag_primitives(primitive_id, target_id, kind, summary, flow_id, cand_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (pid, target_id, json.dumps([g.lower() for g in gives], ensure_ascii=True), summary, flow_id, None, now),
+            )
+        store.conn.commit()
+        return {"ok": True, "primitive_id": pid}
+
+    if op == "unknown_resolve":
+        uid = str(payload.get("unknown_id") or "").strip()
+        area = str(payload.get("area") or "").strip().lower()
+        if uid:
+            cur = store.conn.execute(
+                "UPDATE ag_unknowns SET resolved=1 WHERE unknown_id=? AND target_id=?", (uid, target_id)
+            )
+        elif area:
+            cur = store.conn.execute(
+                "UPDATE ag_unknowns SET resolved=1 WHERE LOWER(area)=? AND target_id=? AND resolved=0",
+                (area, target_id),
+            )
+        else:
+            return {"ok": False, "error": "unknown_resolve requires `unknown_id` or `area`"}
+        store.conn.commit()
+        return {"ok": True, "resolved_count": int(cur.rowcount or 0)}
+
+    return {"ok": False, "error": f"unsupported graph op {op!r}"}

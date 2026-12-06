@@ -202,7 +202,7 @@ V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
 
 @dataclass(slots=True)
 class HackbotConfig:
-    """Hackbot v7's configuration: host paths, rate limits, each role's model, filing, the gateway's tools."""
+    """Hackbot v8's configuration: host paths, rate limits, each role's model, filing, and the gateway's tools."""
 
     repo_root: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parents[3])))

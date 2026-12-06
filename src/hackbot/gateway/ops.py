@@ -34,13 +34,14 @@ AGENT_ROLES = ("prover", "checker", "tiebreaker")
 HUNTER_ROLES = frozenset({"scout_lead", "scout_sub", "cartographer", "web_broad", "web_deep"})
 _COMMON = frozenset({
     "status", "scope", "fact", "fact_add", "fact_list", "obs", "obs_get", "obs_list",
-    "evidence_index", "compact_brief", "session_list", "session_check",
+    "evidence_index", "compact_brief", "session_list", "session_check", "graph_summary",
 })
 _WEB_HUNTER_OPS = _COMMON | {
     "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
     "sweep", "race", "oob_new", "oob_poll",
     "js_mirror", "js_decompile", "js_extract",
     "jwt", "proto", "obj", "obj_add", "obj_list", "session_set",
+    "hyp_add", "hyp_update", "prim_add", "unknown_resolve",
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., Variant 06 offline `web_broad`,

@@ -11,14 +11,14 @@ enabled: true
 Use inline during `web_deep` (over `<shared>/primitives.md`, current findings, leaked credentials/tokens/IDs, and `hb evidence-index`) or in a fresh `chainer` pass over `<notes>/settled-ledger.md`. Never re-test hallucinated drops.
 
 ## 1. Cross-Primitive Chaining (`chain_of`)
-Look for complementary pairs where Primitive A's output satisfies Primitive B's missing precondition (and repeat step-by-step whenever a break yields a new credential, token, role, internal endpoint, or signed artifact):
+Look for complementary pairs where Primitive A's output satisfies Primitive B's missing precondition (and repeat step-by-step whenever a break yields a new credential, token, role, or internal endpoint):
 - Open Redirect (`bar`) + OAuth `redirect_uri` lax prefix/path → **OAuth Token Theft (High/Crit)**.
 - Login CSRF (`drop-list`) + Self-XSS (`drop-list`) → **Stored Account Takeover**.
 - UUID/ID leak / GraphQL introspection (`bar`) + non-enumerable BOLA (`unproved`) → **Cross-Tenant Exfil**.
 - Permissive CORS + subdomain/sibling XSS → **Cross-Origin Session/Token Read**.
 - Open Redirect on `*.trusted.com` + allowlisted URL-parser SSRF (`unproved`) → **Full SSRF (`hb oob`)**.
 - Admin-only Stored XSS (`policy`) + CSRF/BFLA on admin endpoint → **Privilege Escalation**.
-- Unchecked/unbound field, signer, or parser differential on a benign object/class → immediately cross-product against **every privileged/reserved object class, actor role, and state transition**.
+- Unchecked input, missing binding, or parser/validator differential on a benign action → immediately test the same gap across **privileged roles, restricted actions, and sensitive state transitions**.
 
 ## 2. `guard-holds` Sibling & Version Sweeping
 Every `guard-holds` entry proves an **inline** check rather than global middleware. Stop brute-forcing a static `401`/`403` gate once structural checks fail (`hb fact add`), and instead use `hb sweep` (auto-diffing `unauth` + all registered named actors) and auto-proxied `curl` to test every sibling path where a developer likely forgot that check:

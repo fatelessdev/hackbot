@@ -651,6 +651,9 @@ class GatewayHandler(V7Ops):
                 return self._op_fact(run, {**payload, "action": "add", "fact_kind": payload.get("kind") or payload.get("fact_kind") or "architecture", "summary": payload.get("text") or payload.get("summary") or ""})
             if op == "fact_list":
                 return self._op_fact(run, {**payload, "action": "list"})
+            if op in ("graph_summary", "hyp_add", "hyp_update", "prim_add", "unknown_resolve"):
+                web_ops = load_surface_module("web", "ops")
+                return web_ops.handle_live_graph_op(self.store, self.config, str(run["target_id"]), op, payload)
             if op == "obj":
                 return self._op_obj(run, payload)
             if op == "obj_add":
@@ -1094,6 +1097,15 @@ class GatewayHandler(V7Ops):
                 created_at=utc_now_iso(),
             )
             self.store.insert_fact(fact)
+            if str(t["surface_type"]) in ("web", "mobile"):
+                web_ops = load_surface_module("web", "ops")
+                web_ops.sync_ag_on_fact_add(
+                    self.store,
+                    tid,
+                    fact_kind=kind,
+                    summary=str(payload["summary"]),
+                    flow_id=str(flow) if flow else None,
+                )
             return {"ok": True, "fact_id": fact.fact_id}
         rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]))
         return {"ok": True, "facts": [dict(r) for r in rows]}
@@ -1157,6 +1169,15 @@ class GatewayHandler(V7Ops):
             status="valid",
         )
         self._auth_fail_streak.pop((tid, actor), None)
+        web_ops = load_surface_module("web", "ops")
+        web_ops.sync_ag_on_session_set(self.store, tid)
+        t_row = self.store.get_target(tid)
+        if t_row is not None and t_row["shared_folder"]:
+            try:
+                web_drv = load_surface_module("web", "driver")
+                web_drv.compile_surface_dossier(self.store, tid, Path(str(t_row["shared_folder"])))
+            except Exception:
+                pass
         cookie_names = sorted(cookies.keys())
         header_names = sorted(headers.keys())
         self.store.append_event(
