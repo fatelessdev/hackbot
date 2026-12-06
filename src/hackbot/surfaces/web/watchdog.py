@@ -7,7 +7,7 @@ cooldown window when a running web hunter enters a proven low-entropy spiral:
      responses in 10 minutes with 0 new candidates/facts and < 2 newly discovered 2xx endpoints during that loop.
   2. `blind_404_spray`: >= 60 `404` responses in 3 minutes representing >= 85% of traffic with 0 new candidates/facts.
   3. `stalled_progress_checkpoint`: >= 15 minutes elapsed and >= 150 observations since start/last checkpoint with
-     0 new candidates/facts in the last 15 minutes and either 0 filed candidates or < 2 newly discovered 2xx routes.
+     0 new candidates/facts in the last 15 minutes and < 2 newly discovered 2xx routes.
 
 Design guarantee: NEVER blocks, drops, slows, or mutates any HTTP request, NEVER interrupts a
 session, and stays completely inert on healthy/varied runs (strict compound progress checks +
