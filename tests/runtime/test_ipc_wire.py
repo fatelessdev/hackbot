@@ -138,3 +138,28 @@ def test_ipc_launch_workstream_calls_launch_bind_and_run(tmp_cfg: HackbotConfig)
     assert bind_params == {"chatId": res["chatId"], "sessionId": "ds_lead_1", "cwd": "/work/ws1"}
     run_params = next(p for m, p in ipc.sent if m == M_QUEUE_COMMAND)
     assert run_params["command"]["kind"] == "run" and run_params["chatId"] == res["chatId"]
+
+
+def test_daemon_ipc_client_handles_frames_over_1mib(tmp_cfg: HackbotConfig) -> None:
+    """DaemonIpcClient must accept Watch* snapshots larger than websockets' 1 MiB (1048576-byte) default limit."""
+    import json
+    import websockets
+
+    big_text = "A" * (1_350_000)  # > 1,048,576 bytes (real WatchDocMessages overflow seen in var-06)
+
+    async def _run() -> dict[str, Any]:
+        async def _handler(ws: Any) -> None:
+            async for raw in ws:
+                req = json.loads(raw)
+                if req.get("cancel"):
+                    continue
+                reply = {"id": req["id"], "item": {"messages": [{"text": big_text}]}}
+                await ws.send(json.dumps(reply))
+
+        async with websockets.serve(_handler, "127.0.0.1", 0, max_size=32 * 1024 * 1024) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with DaemonIpcClient(tmp_cfg, host="127.0.0.1", ports=(port,), token="test-tok", request_timeout_s=5.0) as ipc:
+                return await ipc.snapshot("WatchDocMessages", {"chatId": "c1"})
+
+    snap = asyncio.run(_run())
+    assert len(snap["messages"][0]["text"]) == 1_350_000

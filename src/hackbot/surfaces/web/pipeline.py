@@ -457,13 +457,23 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
     shared = Path(str(t["shared_folder"]))
     dossier_ready = (shared / "surface-dossier.md").is_file()
 
-    # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready)
+    # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
+    # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
+    # cleanly respawns on resume instead of closing the target early.
+    runs = store.list_runs(target_id=target_id)
     carto_live = store.live_run(target_id, "cartographer")
-    has_broad = any(r["role"] == "web_broad" for r in store.list_runs(target_id=target_id))
-    has_deep = any(r["role"] == "web_deep" for r in store.list_runs(target_id=target_id))
-    if dossier_ready and carto_live is None and not has_broad and not has_deep:
-        orch.new_run(target_id, "web_broad")
-        orch.new_run(target_id, "web_deep")
+    has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
+    has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
+    has_deep = any(r["role"] == "web_deep" and str(r["status"]) in ("running", "done") for r in runs)
+    if not dossier_ready and carto_live is None and not has_carto_done and not has_broad and not has_deep:
+        orch.new_run(target_id, "cartographer")
+    elif dossier_ready and carto_live is None:
+        if not has_broad:
+            orch.new_run(target_id, "web_broad")
+            has_broad = True
+        if not has_deep:
+            orch.new_run(target_id, "web_deep")
+            has_deep = True
 
     cands = store.list_candidates(target_id)
     queued = sorted([c for c in cands if str(c["status"]) == "queued"], key=lambda c: candidate_priority_key(store, c))
@@ -495,7 +505,7 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
     # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(r["role"] == "chainer" for r in store.list_runs(target_id=target_id))
+    has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is not None:

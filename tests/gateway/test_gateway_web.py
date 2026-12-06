@@ -452,3 +452,39 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
     v_res = gw.handle_rpc({"token": tok_fg, "op": "verdict", "cand_id": cid, "verdict_file": f"verdict-{cid}.md"})
     assert v_res["ok"] is True, v_res
     assert store.get_candidate(cid)["status"] == "reported"
+
+
+def test_obs_list_filter_scans_beyond_latest_500_observations(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    """`hb obs list --filter` must scan all target observations, never truncating at the latest 500."""
+    from hackbot.core.models import Observation
+
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_obs_scan", target_id=tid, role="web_deep")
+    # Insert 2 early target flows followed by 600 newer noise flows (pushing the matches past row 500)
+    for idx in range(602):
+        is_needle = idx in (0, 1)
+        ts = f"2026-12-06T00:{idx // 60:02d}:{idx % 60:02d}.000000Z"
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_scan_{idx:04d}",
+                ts=ts,
+                target_id=tid,
+                actor_profile="user_a" if is_needle else "direct",
+                host="api.example.com",
+                method="POST" if is_needle else "GET",
+                path_shape="/api/v1/early-needle" if is_needle else f"/api/v1/noise/{idx}",
+                status=201 if is_needle else 200,
+                content_type="application/json",
+                body_hash=f"h{idx}",
+                body_len=16,
+                flow_file_ref="",
+                entities_json="{}",
+                scope_status="in_scope",
+                unreliable=0,
+            )
+        )
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
+    res = gw.handle_rpc({"token": tok, "op": "obs", "action": "list", "filter": "early-needle", "limit": 10})
+    assert res["ok"] is True
+    found_ids = [r["flow_id"] for r in res["observations"]]
+    assert found_ids == ["flow_scan_0001", "flow_scan_0000"], f"Filter missed flows older than 500: {found_ids}"

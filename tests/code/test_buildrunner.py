@@ -321,3 +321,85 @@ def test_real_scope_found_through_bwrap_capped_and_oom_seen(tmp_path: Path, oom_
             proc.wait()
         srv.close()
         shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def test_scopewatch_preserves_oom_on_partial_enodev_and_parent_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When OOMPolicy=stop unlinks a scope right as oom_kill increments, ScopeWatch must:
+    (a) read memory.events first and never discard it if a sibling fd returns ENODEV, and
+    (b) fall back to parent slice memory.events oom_kill delta when the leaf hit its cap and disappeared."""
+    import errno
+    import os
+
+    # Regular tmpfs files aren't kernfs virtual files; stub os.write on peak reset so it raises EINVAL like older kernels
+    real_write = os.write
+    monkeypatch.setattr(
+        "hackbot.surfaces.code.buildrunner.os.write",
+        lambda fd, data: (_ for _ in ()).throw(OSError(errno.EINVAL, "not kernfs")) if data == b"reset\n" else real_write(fd, data),
+    )
+
+    parent = tmp_path / "hackbot-builds.slice"
+    scope = parent / "run-test.scope"
+    scope.mkdir(parents=True)
+    (parent / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 2\n")
+    (scope / "memory.peak").write_text(f"{16 * MIB}\n")
+    (scope / "memory.swap.peak").write_text("0\n")
+    (scope / "memory.current").write_text(f"{16 * MIB}\n")
+    (scope / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+    (scope / "memory.max").write_text(f"{64 * MIB}\n")
+
+    # Case A: memory.events reads oom_kill=1, then memory.max raises ENODEV mid-sample
+    watch_a = ScopeWatch.open(scope)
+    try:
+        (scope / "memory.peak").write_text(f"{64 * MIB}\n")
+        (scope / "memory.events").write_text("low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\n")
+        orig_read_a = watch_a._read
+
+        def _partial_enodev(name: str) -> str | None:
+            if name == "memory.max":
+                raise OSError(errno.ENODEV, "No such device")
+            return orig_read_a(name)
+
+        watch_a._read = _partial_enodev  # type: ignore[method-assign]
+        stats_a = watch_a.sample()
+        assert stats_a.gone is True and stats_a.oom_kills == 1 and stats_a.peak_bytes == 64 * MIB, stats_a
+    finally:
+        watch_a.close()
+
+    # Case B: leaf hits max=1, then systemd rmdirs scope before leaf oom_kill=1 is read,
+    # while Linux cgroup v2 synchronously propagated oom_kill +1 to parent slice.
+    (scope / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+    watch_b = ScopeWatch.open(scope)
+    try:
+        (scope / "memory.peak").write_text(f"{63 * MIB}\n")
+        (scope / "memory.events").write_text("low 0\nhigh 0\nmax 1\noom 0\noom_kill 0\n")
+        pre = watch_b.sample()
+        assert pre.max_events == 1 and pre.oom_kills == 0
+
+        (parent / "memory.events").write_text("low 0\nhigh 0\nmax 1\noom 1\noom_kill 3\n")
+
+        def _all_enodev(name: str) -> str | None:
+            raise OSError(errno.ENODEV, "No such device")
+
+        watch_b._read = _all_enodev  # type: ignore[method-assign]
+        stats_b = watch_b.sample()
+        assert stats_b.gone is True and stats_b.max_events == 1 and stats_b.oom_kills >= 1, stats_b
+    finally:
+        watch_b.close()
+
+    # Case C (negative control): scope exits cleanly (never hit cap) while a sibling OOM bumps parent oom_kill -> must NOT false-positive!
+    (scope / "memory.peak").write_text(f"{8 * MIB}\n")
+    (scope / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+    watch_c = ScopeWatch.open(scope)
+    try:
+        (parent / "memory.events").write_text("low 0\nhigh 0\nmax 2\noom 2\noom_kill 4\n")
+
+        def _clean_enodev(name: str) -> str | None:
+            raise OSError(errno.ENODEV, "No such device")
+
+        watch_c._read = _clean_enodev  # type: ignore[method-assign]
+        stats_c = watch_c.sample()
+        assert stats_c.gone is True and stats_c.oom_kills == 0, f"False-positive parent OOM on clean scope: {stats_c}"
+    finally:
+        watch_c.close()

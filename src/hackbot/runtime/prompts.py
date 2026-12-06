@@ -171,12 +171,13 @@ def first_message(
         names = skills_for(role)
         parts.append("Your skills are below; you don't need to load them. " + ", ".join(names) + ".")
         parts += [f"<skill name=\"{n}\">\n{skill_text(cfg, n)}\n</skill>" for n in names]
+    src_path = str(target["source_path"] or "").strip()
     envelope: dict[str, Any] = {
         "run_id": run_id,
         "role": role,
         "target_id": target["target_id"],
         "surface_type": target["surface_type"],
-        "target_path": str(target["source_path"]),
+        **({"target_path": src_path} if src_path and surface not in ("web", "mobile") else {}),
         **({"work_path": str(work_path)} if work_path else {}),
         # Agents 3 and 4 get no shared folder: the scout's notes there can carry agent 2's verdicts.
         **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker") else {}),

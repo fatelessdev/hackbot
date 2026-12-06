@@ -1046,20 +1046,23 @@ class GatewayHandler(V7Ops):
             return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
         limit = max(1, min(int(payload.get("limit", 50)), 200))
         flt = str(payload.get("filter") or "").strip()
-        rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=500 if flt else limit)]
         if flt:
             try:
                 pat = re.compile(flt, re.I)
-                rows = [
-                    r for r in rows
-                    if pat.search(f"{r.get('flow_id', '')} {r.get('actor_profile', '')} {r.get('method', '')} {r.get('host', '')}{r.get('path_shape', '')} {r.get('status', '')}")
-                ][:limit]
+                matcher = lambda hay: pat.search(hay) is not None  # noqa: E731
             except re.error:
                 low = flt.lower()
-                rows = [
-                    r for r in rows
-                    if low in f"{r.get('flow_id', '')} {r.get('actor_profile', '')} {r.get('method', '')} {r.get('host', '')}{r.get('path_shape', '')} {r.get('status', '')}".lower()
-                ][:limit]
+                matcher = lambda hay: low in hay.lower()  # noqa: E731
+            rows: list[dict[str, Any]] = []
+            for r in self.store.iter_observations(tid):
+                d = {k: v for k, v in dict(r).items() if k != "flow_file_ref"}
+                hay = f"{d.get('flow_id', '')} {d.get('actor_profile', '')} {d.get('method', '')} {d.get('host', '')}{d.get('path_shape', '')} {d.get('status', '')}"
+                if matcher(hay):
+                    rows.append(d)
+                    if len(rows) >= limit:
+                        break
+        else:
+            rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=limit)]
         return {"ok": True, "observations": rows}
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:

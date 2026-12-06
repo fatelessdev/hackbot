@@ -242,11 +242,12 @@ class ScopeWatch:
     milliseconds of an OOM kill.
     """
 
-    _FILES = ("memory.peak", "memory.swap.peak", "memory.current", "memory.events", "memory.max")
+    _FILES = ("memory.events", "memory.peak", "memory.swap.peak", "memory.current", "memory.max")
 
     def __init__(self, scope: Path) -> None:
         self.scope = scope
         self._fds: dict[str, int] = {}
+        self._parent_events_fd = -1
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._wake_r, self._wake_w = -1, -1
@@ -254,6 +255,7 @@ class ScopeWatch:
         self.peak_is_local = False
         self._baseline_oom = 0
         self._baseline_max = 0
+        self._baseline_parent_oom = 0
         self._last: ScopeStats | None = None
 
     @classmethod
@@ -268,6 +270,16 @@ class ScopeWatch:
                     if exc.errno == errno.ENOENT and name == "memory.swap.peak":
                         continue
                     raise
+            # Open parent slice memory.events so if OOMPolicy=stop rmdirs this scope before our
+            # Python thread acquires the GIL to read leaf memory.events, we can confirm a cap-hitting
+            # OOM kill via cgroup v2's synchronous hierarchical oom_kill propagation.
+            parent_events_path = scope.parent / "memory.events"
+            try:
+                watch._parent_events_fd = os.open(parent_events_path, os.O_RDONLY | os.O_CLOEXEC)
+                p_events = _parse_flat_keyed(os.pread(watch._parent_events_fd, 4096, 0).decode())
+                watch._baseline_parent_oom = p_events.get("oom_kill", 0)
+            except OSError:
+                watch._parent_events_fd = -1
             local = True
             for name in ("memory.peak", "memory.swap.peak"):
                 fd = watch._fds.get(name)
@@ -293,40 +305,72 @@ class ScopeWatch:
             return None
         return os.pread(fd, 4096, 0).decode()
 
+    def _read_parent_oom_delta(self) -> int:
+        if self._parent_events_fd < 0:
+            return 0
+        try:
+            p_events = _parse_flat_keyed(os.pread(self._parent_events_fd, 4096, 0).decode())
+            return max(0, p_events.get("oom_kill", 0) - self._baseline_parent_oom)
+        except OSError:
+            return 0
+
     def sample(self) -> ScopeStats:
-        """Read the scope now; when it is gone, return the last good sample marked ``gone``."""
+        """Read the scope now; read `memory.events` first and never discard partial reads on ENODEV."""
         with self._lock:
             if self._closed or (self._last is not None and self._last.gone):
                 assert self._last is not None
                 return self._last
-            try:
-                peak = self._read("memory.peak")
-                swap_peak = self._read("memory.swap.peak")
-                current = self._read("memory.current")
-                events = _parse_flat_keyed(self._read("memory.events") or "")
-                mmax = self._read("memory.max")
-            except OSError:
-                last = self._last
-                self._last = ScopeStats(
-                    peak_bytes=last.peak_bytes if last else None,
-                    swap_peak_bytes=last.swap_peak_bytes if last else None,
-                    current_bytes=None,
-                    oom_kills=last.oom_kills if last else 0,
-                    max_events=last.max_events if last else 0,
-                    memory_max=last.memory_max if last else None,
-                    gone=True,
-                    sampled_at=last.sampled_at if last else time.time(),
+            last = self._last
+            saw_gone = False
+            raw: dict[str, str | None] = {}
+            for name in self._FILES:
+                try:
+                    raw[name] = self._read(name)
+                except OSError:
+                    saw_gone = True
+
+            events = _parse_flat_keyed(raw["memory.events"] or "") if raw.get("memory.events") is not None else None
+            oom_kills = last.oom_kills if last else 0
+            max_events = last.max_events if last else 0
+            if events is not None:
+                oom_kills = max(oom_kills, max(0, events.get("oom_kill", 0) - self._baseline_oom))
+                max_events = max(max_events, max(0, events.get("max", 0) - self._baseline_max))
+
+            peak_bytes = last.peak_bytes if last else None
+            if raw.get("memory.peak") is not None:
+                val = int(raw["memory.peak"])  # type: ignore[arg-type]
+                peak_bytes = val if peak_bytes is None else max(peak_bytes, val)
+
+            swap_peak_bytes = last.swap_peak_bytes if last else None
+            if raw.get("memory.swap.peak") is not None:
+                val = int(raw["memory.swap.peak"])  # type: ignore[arg-type]
+                swap_peak_bytes = val if swap_peak_bytes is None else max(swap_peak_bytes, val)
+
+            memory_max = last.memory_max if last else None
+            if raw.get("memory.max") is not None:
+                memory_max = _parse_limit(raw["memory.max"])  # type: ignore[arg-type]
+
+            if saw_gone:
+                # If this scope hit its cap (`max_events > 0` or peak >= 95% of cap) and disappeared before
+                # leaf `memory.events` could be read with `oom_kill`, check the parent slice's hierarchical counter.
+                hit_cap = max_events > 0 or (
+                    peak_bytes is not None and memory_max is not None and peak_bytes >= NEAR_CAP_FRACTION * memory_max
                 )
-                return self._last
+                if oom_kills == 0 and hit_cap:
+                    oom_kills = max(oom_kills, self._read_parent_oom_delta())
+                current_bytes = None
+            else:
+                current_bytes = int(raw["memory.current"]) if raw.get("memory.current") is not None else None
+
             self._last = ScopeStats(
-                peak_bytes=int(peak) if peak is not None else None,
-                swap_peak_bytes=int(swap_peak) if swap_peak is not None else None,
-                current_bytes=int(current) if current is not None else None,
-                oom_kills=max(0, events.get("oom_kill", 0) - self._baseline_oom),
-                max_events=max(0, events.get("max", 0) - self._baseline_max),
-                memory_max=_parse_limit(mmax) if mmax is not None else None,
-                gone=False,
-                sampled_at=time.time(),
+                peak_bytes=peak_bytes,
+                swap_peak_bytes=swap_peak_bytes,
+                current_bytes=current_bytes,
+                oom_kills=oom_kills,
+                max_events=max_events,
+                memory_max=memory_max,
+                gone=saw_gone,
+                sampled_at=time.time() if not saw_gone else (last.sampled_at if last else time.time()),
             )
             return self._last
 
@@ -375,13 +419,14 @@ class ScopeWatch:
         return stats
 
     def _close_fds(self) -> None:
-        for fd in list(self._fds.values()) + [self._wake_r, self._wake_w]:
+        for fd in list(self._fds.values()) + [self._parent_events_fd, self._wake_r, self._wake_w]:
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
         self._fds.clear()
+        self._parent_events_fd = -1
         self._wake_r = self._wake_w = -1
 
 
@@ -1010,9 +1055,10 @@ class BuildAdmission:
 
     def _record(self, grant: Grant, stats: ScopeStats | None, exit_code: int | None) -> ReleaseResult:
         cap = grant.caps.memory_max
+        effective_cap = min(cap, stats.memory_max) if (stats and stats.memory_max) else cap
         peak = stats.peak_bytes if stats else None
         oom = bool(stats and stats.oom_kills > 0)
-        if not oom and exit_code is None and peak is not None and peak >= NEAR_CAP_FRACTION * cap:
+        if not oom and exit_code is None and peak is not None and peak >= NEAR_CAP_FRACTION * effective_cap:
             oom = True
         killed = oom or exit_code is None
         old = self.profiles.get(grant.target_id, grant.command_key)

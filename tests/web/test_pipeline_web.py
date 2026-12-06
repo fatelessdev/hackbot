@@ -475,3 +475,95 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
     assert sb["proxyCaFile"] == str(shared / "proxy-ca-bundle.pem")
     assert sb["proxyNoProxy"] == ""
     assert sb["surface"] == "web"
+
+
+def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Web roles mount `notes` + `shared`, never `work/<tid>-<role>/target`; Pointer Envelope must not advertise nonexistent paths."""
+    import asyncio
+    from hackbot.core.paths import notes_path, work_path
+    from hackbot.runtime.runner import Launcher
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    shared = Path(store.get_target(tid)["shared_folder"])
+    (shared / "proxy.json").write_text(
+        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(shared / "proxy-ca-bundle.pem")}),
+        encoding="utf-8",
+    )
+    seed_run(store, run_id="run_env_deep", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_env_deep"),
+        title="IDOR read",
+        locations=["GET /api/v1/x"],
+        shipped_version="live",
+        attacker_story="cross-tenant read",
+    )
+    store.set_candidate_status(cid, "tiebreak")
+
+    captured: list[tuple[str, str, str]] = []
+
+    class _FakeIpc:
+        async def create_chat(self, _proj, _cwd, harness, _model, _r, prompt, **_kw):
+            captured.append((harness, _cwd, prompt))
+            return {"chatId": f"chat_env_{len(captured)}"}
+
+        async def list_sessions(self):
+            return []
+
+    launcher = Launcher(store, _FakeIpc(), tmp_cfg)
+    for role, harness, model in (
+        ("web_deep", "acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash"),
+        ("final_gate", "acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash"),
+        ("final_gate", "agy", "gemini-4-neon-high"),
+    ):
+        run, tok = launcher.new_run(tid, role, harness, model)
+        if role == "final_gate":
+            prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), run)
+        asyncio.run(launcher.launch(store.get_run(str(run["run_id"])), tok))
+
+    assert len(captured) == 3
+    for (role, _, _), (harness, _cwd, prompt) in zip(
+        (("web_deep", "", ""), ("final_gate", "", ""), ("final_gate", "", "")),
+        captured,
+    ):
+        marker = "Pointer Envelope:\n```json\n"
+        assert marker in prompt
+        env_raw = prompt.split(marker, 1)[1].split("\n```", 1)[0]
+        env = json.loads(env_raw)
+        assert "work_path" not in env, f"{role}/{harness} advertised unmounted work_path: {env}"
+        assert "target_path" not in env, f"{role}/{harness} advertised empty target_path: {env}"
+        assert env["notes_folder"] == str(notes_path(tmp_cfg, tid, role))
+        assert not work_path(tmp_cfg, tid, role).exists(), f"Should not create unused target/ dir for web {role}"
+
+
+def test_dispatch_web_target_respawns_after_errored_hunter_runs(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    """If Stage-1 hunters were hard-failed (`errored`, e.g. web_proxy_dead), resume must respawn them rather than marking target done."""
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    seed_run(store, run_id="run_c_done", target_id=tid, role="cartographer")
+    store.update_run_status("run_c_done", "done", ended=True)
+    seed_run(store, run_id="run_b_err", target_id=tid, role="web_broad")
+    store.update_run_status("run_b_err", "errored", ended=True)
+    seed_run(store, run_id="run_d_err", target_id=tid, role="web_deep")
+    store.update_run_status("run_d_err", "errored", ended=True)
+
+    class _FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[str] = []
+            self.outbox: list[tuple[str, str, str]] = []
+
+        def new_run(self, t_id: str, role: str) -> Any:
+            self.spawned.append(role)
+            seed_run(store, run_id=f"run_respawn_{role}_{len(self.spawned)}", target_id=t_id, role=role)
+            return store.live_run(t_id, role)
+
+    orch = _FakeOrch()
+    dispatch_web_target(orch, tid)
+    assert "web_broad" in orch.spawned and "web_deep" in orch.spawned
+    assert store.get_target(tid)["status"] != "done"

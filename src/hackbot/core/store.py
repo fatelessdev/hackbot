@@ -1261,6 +1261,15 @@ class HuntStore:
     def list_observations(self, target_id: str, *, limit: int = 100) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM observations WHERE target_id=? ORDER BY ts DESC LIMIT ?", (target_id, limit))
 
+    def iter_observations(self, target_id: str):
+        """Stream all observations for *target_id* newest-first (no 500-row truncation for `--filter`)."""
+        cur = self.conn.execute("SELECT * FROM observations WHERE target_id=? ORDER BY ts DESC", (target_id,))
+        while True:
+            batch = cur.fetchmany(256)
+            if not batch:
+                break
+            yield from batch
+
     def insert_actor_object(self, obj: ActorObject) -> None:
         self.conn.execute(
             """

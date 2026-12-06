@@ -77,6 +77,8 @@ MISSION_MODE_V2 = "v2"
 CAP_TOKEN_KEY = "hbCapToken"
 HACKBOT_HQ_SECTION_ID = "sec_hackbot_hq"
 HACKBOT_HQ_SECTION_NAME = HACKBOT_HQ_SECTION
+# websockets defaults to 1 MiB (1,048,576 bytes), which drops large WatchDocMessages snapshots with 1009.
+DEFAULT_IPC_MAX_SIZE_BYTES = 32 * 1024 * 1024
 
 
 class IpcError(Exception):
@@ -554,12 +556,14 @@ class DaemonIpcClient:
         ports: tuple[int, ...] | None = None,
         token: str | None = None,
         request_timeout_s: float = 30.0,
+        max_size: int | None = DEFAULT_IPC_MAX_SIZE_BYTES,
     ) -> None:
         self.config = config or get_config()
         self.host = host or self.config.ipc_host
         self.ports = ports or (self.config.ipc_port, self.config.ipc_fallback_port)
         self._token = token
         self.request_timeout_s = request_timeout_s
+        self.max_size = max_size
         self.connected_url: str | None = None
         self._device_id: str | None = None
         self._ws: Any = None
@@ -587,9 +591,9 @@ class DaemonIpcClient:
             try:
                 # websockets >=14 uses additional_headers; <=13 uses extra_headers
                 try:
-                    ws = await websockets.connect(url, additional_headers=headers, open_timeout=5)
+                    ws = await websockets.connect(url, additional_headers=headers, open_timeout=5, max_size=self.max_size)
                 except TypeError:
-                    ws = await websockets.connect(url, extra_headers=headers, open_timeout=5)
+                    ws = await websockets.connect(url, extra_headers=headers, open_timeout=5, max_size=self.max_size)
                 self._ws = ws
                 self.connected_url = url
                 self._reader = asyncio.create_task(self._read_loop())

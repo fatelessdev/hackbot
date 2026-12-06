@@ -195,15 +195,18 @@ class Launcher:
             # The gateway tells the lead from its subagents by this id, so it must be known before the lead's first call.
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=str(res.get("sessionId") or "") or None, session_title=title)
         elif on_host(str(run["harness"])):
-            work = work_path(self.cfg, tid, role)
+            is_web = str(t["surface_type"]) in ("web", "mobile")
+            work = None if is_web else work_path(self.cfg, tid, role)
             notes = notes_path(self.cfg, tid, role)
+            if work is not None:
+                work.mkdir(parents=True, exist_ok=True)
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
             write_token_file(token_file(self.cfg, tid, role, str(run["run_id"])), token)
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 inline_skills=True,
             )
-            if role == "final_gate" and str(t["surface_type"]) in ("web", "mobile") and run["current_cand_id"] is not None:
+            if role == "final_gate" and is_web and run["current_cand_id"] is not None:
                 cand = self.store.get_candidate(int(run["current_cand_id"]))
                 if cand is not None:
                     web_pipe = load_surface_module("web", "pipeline")
@@ -218,9 +221,11 @@ class Launcher:
             chat_id = str(res.get("chatId") or "")
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_title=title)
         else:
-            work = work_path(self.cfg, tid, role)
+            is_web = str(t["surface_type"]) in ("web", "mobile")
+            work = None if is_web else work_path(self.cfg, tid, role)
             notes = notes_path(self.cfg, tid, role)
-            work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
+            if work is not None:
+                work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
