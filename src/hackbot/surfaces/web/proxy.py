@@ -73,6 +73,8 @@ _HOP_BY_HOP = frozenset(
     }
 )
 _MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MiB per request/response
+_MAX_AUTO_INFERRED_SESSIONS = 12  # Cap auto-registered script-managed principals to prevent fuzz bloat
+_EXTRA_AUTH_HEADERS = ("x-api-key", "x-auth-token", "x-session-token")
 log = logging.getLogger("hackbot.proxy")
 
 
@@ -589,36 +591,93 @@ class WebScopeProxy:
         return out, actor, None
 
     def _infer_direct_actor(self, hdrs: dict[str, str]) -> str:
-        """Attribute direct requests carrying Authorization/Cookie to a matching stored actor or stable `auth_<hash8>`."""
+        """Attribute direct requests carrying auth headers/cookies to a matching stored actor or stable `auth_<hash8>`."""
         auth_val = ""
         cookie_val = ""
+        extra_auth: list[tuple[str, str]] = []
         for k, v in hdrs.items():
             kl = k.lower()
-            if kl == "authorization" and v.strip():
-                auth_val = v.strip()
-            elif kl == "cookie" and v.strip():
-                cookie_val = v.strip()
-        if not auth_val and not cookie_val:
+            sv = v.strip()
+            if not sv:
+                continue
+            if kl == "authorization":
+                auth_val = sv
+            elif kl == "cookie":
+                cookie_val = sv
+            elif kl in _EXTRA_AUTH_HEADERS:
+                extra_auth.append((kl, sv))
+        if not auth_val and not cookie_val and not extra_auth:
             return "direct"
         # First match against stored SQLite sessions for this target
         try:
             req_cookies = _parse_cookie_header(cookie_val) if cookie_val else {}
             req_bearer = auth_val[7:].strip() if auth_val.lower().startswith("bearer ") else ""
+            extra_map = dict(extra_auth)
             for sess in self.store.list_sessions(self.target_id):
                 profile = str(sess["actor_profile"])
                 if req_bearer and sess["jwt_raw"] and str(sess["jwt_raw"]).strip() == req_bearer:
                     return profile
                 sh = dict(safe_json_loads(sess["headers_json"], {}) or {})
                 for hk, hv in sh.items():
-                    if str(hk).lower() == "authorization" and auth_val and str(hv).strip() == auth_val:
+                    hkl = str(hk).lower()
+                    if hkl == "authorization" and auth_val and str(hv).strip() == auth_val:
+                        return profile
+                    if hkl in extra_map and str(hv).strip() == extra_map[hkl]:
                         return profile
                 sc = dict(safe_json_loads(sess["cookies_json"], {}) or {})
                 if sc and req_cookies and all(req_cookies.get(str(ck)) == str(cv) for ck, cv in sc.items()):
                     return profile
         except Exception:
             pass
-        material = f"auth={auth_val}|cookie={cookie_val}"
+        extra_str = "|".join(f"{k}={v}" for k, v in sorted(extra_auth))
+        material = f"auth={auth_val}|cookie={cookie_val}|extra={extra_str}"
         return f"auth_{sha256_text(material)[:8]}"
+
+    def _auto_register_inferred_actor(self, actor: str, hdrs: dict[str, str]) -> None:
+        """Auto-save a 2xx-verified script-managed credential (`auth_<hash8>`) into SQLite `sessions`
+        (capped at `_MAX_AUTO_INFERRED_SESSIONS`) so `hb session list`, `hb sweep --mode authz-matrix`,
+        and AttackGraph auth-unknown resolution work even when agents use custom `api.py` helpers."""
+        if not actor.startswith("auth_"):
+            return
+        try:
+            if self.store.get_session(self.target_id, actor) is not None:
+                return
+            existing_auto = sum(
+                1 for s in self.store.list_sessions(self.target_id) if str(s["actor_profile"]).startswith("auth_")
+            )
+            if existing_auto >= _MAX_AUTO_INFERRED_SESSIONS:
+                return
+            cookies: dict[str, str] = {}
+            saved_hdrs: dict[str, str] = {}
+            jwt_raw: str | None = None
+            for k, v in hdrs.items():
+                kl = k.lower()
+                sv = v.strip()
+                if not sv:
+                    continue
+                if kl == "cookie":
+                    cookies.update(_parse_cookie_header(sv))
+                elif kl == "authorization":
+                    saved_hdrs["Authorization"] = sv
+                    if sv.lower().startswith("bearer "):
+                        jwt_raw = sv[7:].strip() or None
+                elif kl in _EXTRA_AUTH_HEADERS:
+                    saved_hdrs[k] = sv
+            if not cookies and not saved_hdrs and not jwt_raw:
+                return
+            self.store.save_session(
+                self.target_id,
+                actor,
+                cookies=cookies,
+                headers=saved_hdrs,
+                jwt_raw=jwt_raw,
+                status="valid",
+            )
+            from hackbot.surfaces.web import ops as web_ops
+
+            web_ops.sync_ag_on_session_set(self.store, self.target_id)
+        except Exception:
+            pass
 
     def _persist_flow(
         self,
@@ -800,6 +859,8 @@ class WebScopeProxy:
                     self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
             else:
                 self._auth_fail_streak[actor] = 0
+        elif actor.startswith("auth_") and 200 <= status < 300:
+            self._auto_register_inferred_actor(actor, fwd_headers)
 
         flow_id = self._persist_flow(
             actor=actor,

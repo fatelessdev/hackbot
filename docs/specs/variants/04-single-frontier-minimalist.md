@@ -8,8 +8,9 @@
 ## 1. Exact Delta Over Shared Templates
 Takes `eval1-blindtest-flash/BASELINES.md` (where bare Frontier crushed a 17-agent pipeline) to its cleanest extreme — **zero multi-agent hunting coordination tax**:
 
-1. **Step 0 — 0-Token Deterministic Host Recon Engine (~3 min, pure Python):**
-   - Runs scope/Anti-AI check, `subfinder`/`pd-httpx`/`katana`, passive `gau`, `agent-browser` actor login (`--headed` human `handoff` if CAPTCHA/SSO), automated link/SPA crawl, `.js.map` + `wakaru` + `jsluice` + offline GraphQL extraction, `soft404`, and baseline GET `authz-matrix` → writes `surface-dossier.md` (`<= 200` lines) + `auto-signals.json`.
+1. **Step 0 — 0-Token Deterministic Host Recon + Conditional `site-repo/` Decompile (`surfaces/web/site_repo.py`):**
+   - Runs scope/Anti-AI check, `subfinder`/`gau`, curated `.well-known` + `robots.txt`/entrypage HTML discovery, `agent-browser` SPA load, `.js.map` + `wakaru` + `jsluice` + offline GraphQL extraction → writes `surface-dossier.md` (`<= 200` lines), `auto-signals.json`, and `work/<tid>/site-repo/`.
+   - **Conditional 0-RPS offline `web_broad` pre-pass (`should_run_offline_decompile()`):** Runs ONLY when real JS/WASM client files exist (`ssr_fallback == False`), writing ranked code-backed leads to `<shared>/attack-targets.md`; skipped completely (`0` tokens / `0s`) on SSR/API-only targets.
 2. **Step 1 — ONE Unbroken Frontier Hunter (`Opus 4.8`, Native CodeMode `hb_*` tools):**
    - Starts warm on Turn 1 reading `surface-dossier.md` + `auto-signals.json`.
    - Explores complex stateful flows, runs FK-grafting, OAuth/JWT/GraphQL/race/OOB tests, chains primitives **organically in one unbroken mental model**, and proves findings inline with verified gateway `flow_id`s.

@@ -37,7 +37,7 @@
 - [`variants/03-droid-native-mission-lead.md`](variants/03-droid-native-mission-lead.md) — Opus 4.8 Droid Mission Lead + Thin Host Gate (Template 0 + partial Template 1).
 - [`variants/04-single-frontier-minimalist.md`](variants/04-single-frontier-minimalist.md) — 0-Token Deterministic Recon + 1 Unbroken Opus Session (Template 0 + partial Template 1).
 - [`variants/05-adversarial-2tier-jury.md`](variants/05-adversarial-2tier-jury.md) — 2-Tier Flash→Opus-Split Jury + Single Fresh Neon Gate (Template 0 + Template 1).
-- [`variants/06-decompile-first-web-as-repo.md`](variants/06-decompile-first-web-as-repo.md) — Decompile-First "Web-as-a-Repo" (`site-repo/` white-box `Read`/`Grep` → 1-shot live proof; Template 0 + partial Template 1).
+- [`variants/06-decompile-first-web-as-repo.md`](variants/06-decompile-first-web-as-repo.md) — Decompile-First "Web-as-a-Repo" *(promoted into Template 0 `surfaces/web/site_repo.py` in Turn 36; conditional 0-RPS pass inherited by both `var-04-solo` and `var-07-graph`; standalone worktree retired)*.
 - [`variants/07-hypothesis-graph-sprints.md`](variants/07-hypothesis-graph-sprints.md) — SQLite AttackGraph + Evidence/Unknowns Stateless 15-Turn Micro-Sprints (Template 0 ONLY; replaces Template 1).
 
 ---
