@@ -563,7 +563,10 @@ def test_dispatch_web_target_respawns_after_errored_hunter_runs(store: HuntStore
             seed_run(store, run_id=f"run_respawn_{role}_{len(self.spawned)}", target_id=t_id, role=role)
             return store.live_run(t_id, role)
 
+    from hackbot.surfaces.web import pipeline as web_pipe
+
     orch = _FakeOrch()
-    dispatch_web_target(orch, tid)
+    dispatch_fn = getattr(web_pipe, "_dispatch_template1_web_target", web_pipe.dispatch_web_target)
+    dispatch_fn(orch, tid)
     assert "web_broad" in orch.spawned and "web_deep" in orch.spawned
     assert store.get_target(tid)["status"] != "done"
