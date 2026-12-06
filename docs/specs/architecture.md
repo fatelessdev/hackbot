@@ -113,7 +113,7 @@ Until Bounty #1 funds a `\$5/mo` Mullvad VPN, all live web traffic flows nativel
 
 ### 3.3 Complete Web Offensive Toolkit (All Worthwhile Dropped `v1–v5.1` Primitives Restored)
 1. **Multi-Actor AuthZ Matrix & Body/GraphQL FK-Grafting (`hb sweep`):**
-   - `hb sweep authz-matrix <url> [--method M] [--body-file F]`: diffs `unauth`, `user_a`, `user_b`, `admin` with volatile-field masking (`timestamp`, `request_id`, `csrf`) and `soft404` baseline detection.
+   - `hb sweep authz-matrix <url> [--method M] [--body-file F]`: dynamically diffs `unauth` plus all registered named target actor sessions (e.g. `user_a`, `user_b`, `user_c`, `staff`, `admin`) with volatile-field masking (`timestamp`, `request_id`, `csrf`) and `soft404` baseline detection.
    - `hb sweep fk-graft <flow_id> --from-actor user_a --as-actor user_b`: takes a **captured valid** `POST`/`PUT`/`PATCH`/`DELETE`/GraphQL request of `user_b`, grafts `user_a`'s `entity_type`-matched IDs from `actor_objects` into URL params, JSON body fields, and GraphQL variables (`*_id`, `org_id`, `project_id`, `attachment_ids`, `template_id`), and automatically performs **canary read-back** under `user_a` to detect real cross-tenant mutation (eliminating HTTP-200 silent no-op false positives!).
    - `hb sweep id-swap`: preserves URL-template swaps alongside full body/GraphQL grafting.
 2. **Out-Of-Band Canary Service (`hb oob`):**

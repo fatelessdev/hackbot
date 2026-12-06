@@ -118,6 +118,7 @@ def build_droid_session(
     workstream_profile: str | None = None,
     disable_builtin_skills: bool | None = None,
     hb_sandbox: dict[str, Any] | None = None,
+    hb_stop_hook: dict[str, Any] | None = None,
     hb_pre_compact_hook: dict[str, Any] | None = None,
     orchestrator_compaction_token_limit: int | None = None,
 ) -> dict[str, Any]:
@@ -152,6 +153,8 @@ def build_droid_session(
         out["hbCapToken"] = str(hb_cap_token)
     if hb_sandbox:
         out["hbSandbox"] = dict(hb_sandbox)  # ADR-0011: network, program cache, tools, hosts file, surface
+    if hb_stop_hook:
+        out["hbStopHook"] = dict(hb_stop_hook)
     if hb_pre_compact_hook:
         out["hbPreCompactHook"] = dict(hb_pre_compact_hook)
     if orchestrator_compaction_token_limit is not None:
@@ -176,6 +179,8 @@ def _normalize_droid_session(ds: dict[str, Any] | None) -> dict[str, Any] | None
         "workstream_profile": "workstreamProfile",
         "disable_builtin_skills": "disableBuiltinSkills",
         "hb_sandbox": "hbSandbox",
+        "hb_stop_hook": "hbStopHook",
+        "hb_pre_compact_hook": "hbPreCompactHook",
     }
     norm = {snake.get(k, k): v for k, v in ds.items()}
     mode = norm.get("toolExecutionMode")
@@ -219,6 +224,7 @@ def build_airgap_droid_session(
     droid_shield_enabled: bool = False,
     hb_cap_token: str | None = None,
     hb_sandbox: dict[str, Any] | None = None,
+    hb_stop_hook: dict[str, Any] | None = None,
     hb_pre_compact_hook: dict[str, Any] | None = None,
     enable_native_web_tools: bool = False,
     allow_live_web_tools: bool = True,
@@ -242,6 +248,7 @@ def build_airgap_droid_session(
         script_mode=sm,
         hb_cap_token=hb_cap_token,
         hb_sandbox=hb_sandbox,
+        hb_stop_hook=hb_stop_hook,
         hb_pre_compact_hook=hb_pre_compact_hook,
         workstream_profile=WORKSTREAM_PROFILE_HQ,
         disable_builtin_skills=True,
@@ -261,6 +268,7 @@ def build_workstream_launch_options(
     allowed_skills: list[str] | None = None,
     hb_cap_token: str | None = None,
     hb_sandbox: dict[str, Any] | None = None,
+    hb_stop_hook: dict[str, Any] | None = None,
     hb_pre_compact_hook: dict[str, Any] | None = None,
     orchestrator_compaction_token_limit: int | None = None,
     enable_native_web_tools: bool = False,

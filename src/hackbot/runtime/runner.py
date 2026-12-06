@@ -43,6 +43,7 @@ TITLES = {
     "final_gate": "Stage 3 (final_gate)",
 }
 STOP_HOOK_TIMEOUT_S = 600  # the coverage check lists and reads every file of a big target
+WEB_COVERAGE_HOOK_TIMEOUT_S = 30  # soft web coverage reads SQLite + shared/js/
 PRECOMPACT_HOOK_TIMEOUT_S = 15
 
 
@@ -75,11 +76,14 @@ def hb_command() -> str:
     return str(beside) if beside.is_file() else shutil.which("hb") or "hb"
 
 
-def coverage_hook_command(cfg: HackbotConfig, target_id: str) -> str:
+def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | None = None) -> str:
     """Daemon runs the hook in its own environment, which has none of Hackbot's settings: name the store and folders
     this orchestrator uses, or the hook would open the default store and never find the target."""
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
-    return shlex.join(["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id])
+    cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id]
+    if role:
+        cmd.extend(["--role", role])
+    return shlex.join(cmd)
 
 
 def token_file(cfg: HackbotConfig, target_id: str, role: str, run_id: str | None = None) -> Path:
@@ -268,9 +272,9 @@ class Launcher:
                     "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
                     "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
                     "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
-                    "- **Multi-actor sessions (works inside your sandbox):** Register each test account session via "
-                    "`hb session set user_a --cookies-json '{\"session\":\"...\"}'` (or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
-                    "then pass `-H 'X-HB-Actor: user_a'` / `-H 'X-HB-Actor: user_b'` / `-H 'X-HB-Actor: unauth'`. "
+                    "- **Multi-actor sessions (works inside your sandbox):** Register as many distinct named test accounts as needed via "
+                    "`hb session set <actor> --cookies-json '{\"session\":\"...\"}'` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
+                    "then pass `-H 'X-HB-Actor: <actor>'` or `-H 'X-HB-Actor: unauth'`. "
                     "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
                     f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
                     "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
@@ -281,12 +285,23 @@ class Launcher:
                 err = await asyncio.to_thread(seeds.sync_role_cache, self.cfg.var_dir, program_of(self.store, tid), Path(str(sandbox["cacheDir"])))
                 if err:
                     self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
+            attach_web_stop_hook = (
+                str(t["surface_type"]) in ("web", "mobile")
+                and role in ("web_deep", "web_broad")
+                and role_opts.get("allow_live_web_tools", True) is not False
+                and role_opts.get("enable_stop_hook", True) is not False
+            )
             ds = build_airgap_droid_session(
                 role=role,
                 allowed_skills=prompts.skills_for(role),
                 script_mode=str(run["script_mode"]),
                 hb_cap_token=token,
                 hb_sandbox=dict(sandbox),
+                hb_stop_hook=(
+                    {"command": coverage_hook_command(self.cfg, tid, role=role), "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S}
+                    if attach_web_stop_hook
+                    else None
+                ),
                 hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
                 enable_native_web_tools=str(t["surface_type"]) in ("web", "mobile"),
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),

@@ -68,7 +68,7 @@ HB_EXAMPLES["tiebreaker"] = [
     'hb verdict <N> proved ... --report <notes folder>/report-<N>.md --file approve --reason "..."',
 ]
 _WEB_HUNTER_EXAMPLES = [
-    'hb session set user_a --cookies-json \'{"session":"..."}\' && hb session check   # register/verify actor sessions inside sandbox',
+    'hb session set user_a --cookies-json \'{"session":"..."}\' && hb session check   # register/verify any named actor slug (user_a, user_b, user_c, staff, ...)',
     'curl -si -H "X-HB-Actor: user_b" "<in-scope-url>"   # HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE auto-exported (never bypass proxy)',
     "hb scope && hb session list && hb obj list",
     'hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',

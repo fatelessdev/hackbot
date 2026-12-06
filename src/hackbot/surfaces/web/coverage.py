@@ -34,7 +34,10 @@ _NOISE_PATH_RE = re.compile(
 _CORE_ACTORS = ("unauth", "user_a", "user_b")
 
 
-def state_path(var_dir: Path, target_id: str) -> Path:
+def state_path(var_dir: Path, target_id: str, *, role: str | None = None) -> Path:
+    if role:
+        safe_role = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(role).strip())
+        return Path(var_dir) / f"web-coverage-{target_id}-{safe_role}.json"
     return Path(var_dir) / f"web-coverage-{target_id}.json"
 
 
@@ -161,17 +164,30 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     }
 
 
-def evaluate_web_coverage(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
-    """Soft coverage gate: at most one advisory stop when gaps exist; second stop lets scouting finish."""
+def evaluate_web_coverage(
+    cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
+) -> dict[str, Any]:
+    """Soft coverage gate: at most one advisory stop when gaps or unfiled findings exist; second stop lets hunting finish."""
     inv = inventory_web_surface(store, target_id)
-    sp = state_path(cfg.var_dir, target_id)
+    sp = state_path(cfg.var_dir, target_id, role=role)
     st = _load_state(sp)
     stops = int(st.get("stops", 0)) + 1
     st["stops"] = stops
     _save_state(sp, st)
 
     gaps_list = list(inv["unread"])
-    if not gaps_list:
+    cands_count = len(store.list_candidates(target_id))
+    has_probing = bool(inv["probed_route_groups"] or inv["probed_hosts"])
+    t = store.get_target(target_id)
+    shared = Path(str(t["shared_folder"])) if (t is not None and t["shared_folder"]) else None
+    has_parked_prims = bool(
+        shared is not None
+        and (shared / "primitives.md").is_file()
+        and "VERIFIED(" in (shared / "primitives.md").read_text(encoding="utf-8", errors="replace")
+    )
+    unfiled_advisory = cands_count == 0 and (has_probing or has_parked_prims)
+
+    if not gaps_list and not unfiled_advisory:
         store.set_scout_ended(target_id, {"unread": [], "reasons": ""})
         return {"ok": True, "block": False, "advisory": False, "unread": [], "inventory": inv}
 
@@ -183,10 +199,15 @@ def evaluate_web_coverage(cfg: "HackbotConfig", store: "HuntStore", target_id: s
             parts.append(f"untouched API route groups ({len(inv['untouched_route_groups'])}): {', '.join(inv['untouched_route_groups'][:12])}")
         if inv["untouched_actors"]:
             parts.append(f"untested actor profiles: {', '.join(inv['untouched_actors'])}")
+        if unfiled_advisory:
+            parts.append(
+                "0 candidates filed despite active probing — if you proved any vulnerability, "
+                "file it immediately via `hb candidate add` + `hb verdict` (or park verified sub-bar primitives in `<shared>/primitives.md`)"
+            )
         reason = (
             "Soft web coverage advisory (first stop): "
             + "; ".join(parts)
-            + ". Probe the high-value untouched areas or record why they are gated in unknowns[] before stopping again."
+            + ". Probe the high-value untouched areas, file any proved findings, or record why areas are gated in unknowns[] before stopping again."
         )
         return {
             "ok": True,

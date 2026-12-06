@@ -18,9 +18,10 @@ Look for complementary pairs where Primitive A's output satisfies Primitive B's 
 - Permissive CORS + subdomain/sibling XSS → **Cross-Origin Session/Token Read**.
 - Open Redirect on `*.trusted.com` + allowlisted URL-parser SSRF (`unproved`) → **Full SSRF (`hb oob`)**.
 - Admin-only Stored XSS (`policy`) + CSRF/BFLA on admin endpoint → **Privilege Escalation**.
+- Unchecked/unbound field, signer, or parser differential on a benign object/class → immediately cross-product against **every privileged/reserved object class, actor role, and state transition**.
 
 ## 2. `guard-holds` Sibling & Version Sweeping
-Every `guard-holds` entry proves an **inline** check rather than global middleware. Use `hb sweep` and auto-proxied `curl` to test every sibling path where a developer likely forgot that check:
+Every `guard-holds` entry proves an **inline** check rather than global middleware. Stop brute-forcing a static `401`/`403` gate once structural checks fail (`hb fact add`), and instead use `hb sweep` (auto-diffing `unauth` + all registered named actors) and auto-proxied `curl` to test every sibling path where a developer likely forgot that check:
 - API version drift (`v2` guarded → check `v1`, `beta`, `internal`, `mobile` routes in `var/twins/`).
 - Alternate verbs & entrypoints (`GET` guarded → check `POST`/`PATCH`, `/export`, `/bulk`, `/batch`, `/preview`, `/webhook`, GraphQL mutations, and nested resolvers).
 - Workflow transitions (`hb sweep <workflow_id> --mode workflow` Step-Skip / Replay-After-Revoke).

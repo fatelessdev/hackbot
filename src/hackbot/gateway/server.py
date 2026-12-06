@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - depends on the host install
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation
-from hackbot.core.store import HuntStore
+from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
@@ -980,10 +980,13 @@ class GatewayHandler(V7Ops):
             findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
             return {"ok": True, "findings": [asdict(f) for f in findings]}
         if mode == "matrix":
-            actors = tuple(payload.get("actors") or ("user_a", "user_b", "admin"))
+            stored_actors = [str(r["actor_profile"]) for r in self.store.list_sessions(tid)]
+            actors = tuple(payload.get("actors") or (stored_actors if stored_actors else ("user_a", "user_b", "admin")))
             return {"ok": True, **self.sweeper.diff_status_matrix(url, method, actors, caller)}
         if mode == "authz-matrix":
-            actors = tuple(payload.get("actors") or ("unauth", "user_a", "user_b", "admin"))
+            stored_actors = [str(r["actor_profile"]) for r in self.store.list_sessions(tid)]
+            default_actors = ("unauth", *stored_actors) if stored_actors else ("unauth", "user_a", "user_b", "admin")
+            actors = tuple(payload.get("actors") or default_actors)
             return {"ok": True, **self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)}
         if mode == "fk-graft":
             return {"ok": True, **self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)}
@@ -1129,11 +1132,11 @@ class GatewayHandler(V7Ops):
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_set refused (run belongs to {tid}, not {target_hint})"}
-        actor = str(payload.get("actor") or payload.get("actor_profile") or "").strip()
-        if not actor:
-            return {"ok": False, "error": "session_set requires a non-empty actor name (e.g. user_a, user_b)"}
-        if actor.lower() in ("direct", "unauth"):
-            return {"ok": False, "error": f"actor {actor!r} is reserved for unauthenticated/direct traffic; use e.g. user_a or user_b"}
+        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
+        try:
+            actor = validate_actor_profile(raw_actor)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         try:
             cookies, headers, jwt_raw = normalize_session_credentials(
                 payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
@@ -1184,9 +1187,9 @@ class GatewayHandler(V7Ops):
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_check refused (run belongs to {tid}, not {target_hint})"}
         res = self._op_session_list(run, payload)
-        actor_filter = str(payload.get("actor") or payload.get("actor_profile") or "").strip()
+        actor_filter = str(payload.get("actor") or payload.get("actor_profile") or "").strip().lower()
         if actor_filter:
-            res["sessions"] = [s for s in res["sessions"] if s["actor_profile"] == actor_filter]
+            res["sessions"] = [s for s in res["sessions"] if str(s["actor_profile"]).lower() == actor_filter]
         return res
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:

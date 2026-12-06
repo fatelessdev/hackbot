@@ -284,9 +284,10 @@ class ParameterSweeper:
                 "flow_id": reply.get("flow_id"),
                 "signals": reply.get("signals", []),
             }
-        owner_sig = sigs.get("user_a")
+        owner_actor = "user_a" if "user_a" in sigs else next((a for a in actors if a != "unauth" and a in sigs), None)
+        owner_sig = sigs.get(owner_actor) if owner_actor else None
         for act, row in rows.items():
-            if act == "user_a" or "error" in row:
+            if act == owner_actor or "error" in row:
                 continue
             if owner_sig and row.get("body_sig") == owner_sig and 200 <= int(row.get("status", 0)) < 300:
                 row["same_as_owner"] = True

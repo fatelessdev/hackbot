@@ -157,7 +157,7 @@ agent-browser --proxy "$HB_PROXY_URL" open https://target.example
 
 # Multi-Actor AuthZ Matrix, Soft404, Body/GraphQL FK-Grafting & Workflow Breaker (surfaces/web/sweep.py + workflow.py)
 hb sweep soft404 <base_url> --actor <actor>
-hb sweep authz-matrix <url> [--method M] [--body-file F] [--actors unauth,user_a,user_b,admin]
+hb sweep authz-matrix <url> [--method M] [--body-file F] [--actors unauth,user_a,user_b,...]
 hb sweep fk-graft <flow_id> --from-actor user_a --as-actor user_b [--verify-canary]
 hb sweep id-swap <url_template> --owner user_a --probe user_b [--method GET]
 hb sweep workflow <wf_id>                         # Add-On A: Step-Skip / Out-of-Order / Replay-After-Revoke / Actor-Swap
@@ -222,10 +222,10 @@ Once the Web Hunter Workstream finishes **and** Pass A (`verifier`) settles ever
 3. Any new chained/variant candidate proved by Opus 4.8 goes straight to **Stage 3 (`final_gate` = Neon)** tagged `origin_tag = "opus_chainer"`.
 4. **Optional Neon 1-Turn Ideation:** If Opus Pass B yields `0` new proved chains AND the ledger has `>= 3` real primitives, host sends `settled-ledger.md` to a single read-only Neon turn (`prompts-web.md` §6), which returns `0–3` JSON chain hypotheses; if non-empty, Opus 4.8 runs one bounded proof pass in `bwrap`, and any proved chain routes to Neon Final Gate tagged `origin_tag = "neon_ideated_opus_proved"`.
 
-### 3.6 Soft Web Surface Coverage Hook (`surfaces/web/coverage.py`)
-Replaces git file coverage for `surface_type == "web"`:
-- Inventories discovered in-scope hosts (`hosts.txt`), normalized API route groups (`routes.txt` + `observations`, filtering `.css`, `.png`, `.jpg`, `.svg`, `.woff*`, `.ico`, analytics/healthchecks), GraphQL ops (`graphql_ops.txt`), JS bundles (`shared/js/`), and active auth roles (`unauth`, `user_a`, `user_b`, `admin`).
-- On the Lead's first stop with zero active subagents, sends **at most one soft advisory** naming untouched hosts, major API route groups, or untested actor profiles. Second stop ends scouting and logs remaining gaps to HQ.
+### 3.6 Soft Web Surface Coverage Hook (`surfaces/web/coverage.py`) & Advisory Mid-Turn Watchdog (`surfaces/web/watchdog.py`)
+Replaces git file coverage for `surface_type == "web"` and prevents long single-turn fixation spirals:
+- **Soft Web Coverage `hbStopHook` (`cli.py:coverage-hook --role <role>`, wired in `runner.py` for live `web_deep`/`web_broad` hunters unless opted out via `variant_role_options` such as `var-06` offline `web_broad` or `var-07` short sprints):** Inventories discovered in-scope hosts (`hosts.txt`), normalized API route groups (`routes.txt` + `observations`, filtering `.css`, `.png`, `.jpg`, `.svg`, `.woff*`, `.ico`, analytics/healthchecks), GraphQL ops (`graphql_ops.txt`), JS bundles (`shared/js/`), and all registered named actor profiles (`sessions`, unbounded validated slugs). On a role's first stop with untouched surface or `0` filed candidates despite active probing, emits **at most one soft advisory** (`{"decision": "block", "reason": ...}`); second stop (or clean covered target with `>= 1` candidate) always ends cleanly and records remaining gaps to HQ.
+- **Purely Advisory Mid-Turn Behavioral Watchdog (`surfaces/web/watchdog.py` + `orchestrator.py` + `proxy.py` + `store.py:compact_brief`):** Inspects SQLite telemetry on orchestrator ticks for busy web hunters and delivers a non-blocking native Droid `steer` (`kind: "steer"`) ONLY on strict compound stuck signatures (`static_gate_fixation`: `>= 25` identical `401`/`403`/`405`/`422` body hashes in 10m with `0` new candidates/facts and `< 2` new `2xx` routes; `blind_404_spray`: `>= 60` `404`s at `>= 85%` share in 3m with `0` new candidates/facts; `stalled_progress_checkpoint`: `>= 15m` + `>= 150` obs with `0` new candidates/facts and `< 2` new `2xx` routes), rate-limited by a 10m global cooldown, 30m per-gate dedup, and 6-steer lifetime cap. `WebScopeProxy` appends a non-blocking `X-HB-Advisory` header at `>= 25` identical 4xx bodies in 180s (zero blocking), and `hb compact-brief` preserves elapsed/budget, top `2xx` endpoints, repeated `4xx` gates, and parked `primitives.md` entries across compaction.
 
 ### 3.7 Orchestrator Durability, Lifecycle & Control-Plane Resilience (`runtime/{orchestrator,runner,ipc,gate}.py`)
 1. **Disable Droid-Shield in airgap sessions (`ipc.py`):** Default `droid_shield_enabled: bool = False` in `build_airgap_droid_session` / `build_workstream_launch_options` so disposable web JWTs/cookies never stall headless runs on interactive secret prompts (redaction stays at `core/redact.py` and the gateway).

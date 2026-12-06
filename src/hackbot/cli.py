@@ -356,15 +356,14 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
 
 
 def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> dict[str, Any] | None:
-    """The scout lead's Droid `Stop` hook, run by Daemon on the host (spec §3.5). Reads the hook's JSON on stdin;
-    returns `{"decision": "block", "reason": ...}` or None to let the turn end. Never raises: a broken check must
-    not keep the lead from stopping."""
+    """Surface-aware Droid `Stop` hook, run by Daemon on the host (spec §3.5 / implementation.md §3.6).
+    Reads the hook's JSON on stdin; returns `{"decision": "block", "reason": ...}` or None to let the turn end.
+    Never raises: a broken check must not keep a hunter from stopping."""
     if client.cap_token:
         raise HbError("hb coverage-hook runs on the host, not in a sandbox")
-    from hackbot.surfaces.registry import load_surface_module
-    coverage = load_surface_module("code", "coverage")
     from hackbot.core.store import HuntStore
     from hackbot.core.util import parse_iso_ts, utc_now_iso
+    from hackbot.surfaces.registry import driver_for, load_surface_module
 
     try:
         hook = json.loads(sys.stdin.read() or "{}")
@@ -375,8 +374,39 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         t = store.get_target(args.target)
-        if t is None or not lead_sid:
+        if t is None:
             return None
+        surface = str(t["surface_type"])
+        if surface in ("web", "mobile"):
+            role = str(getattr(args, "role", None) or "").strip() or None
+            result = driver_for(surface).coverage_check(cfg, store, args.target, role=role)
+            if result.get("block"):
+                store.append_event(
+                    "coverage_block",
+                    {
+                        "target_id": args.target,
+                        "surface": surface,
+                        "role": role,
+                        "unread": len(result.get("unread") or []),
+                    },
+                )
+                return {
+                    "decision": "block",
+                    "reason": str(result.get("reason") or "Soft web coverage advisory"),
+                }
+            store.append_event(
+                "web_coverage_done",
+                {
+                    "target_id": args.target,
+                    "surface": surface,
+                    "role": role,
+                    "unread": len(result.get("unread") or []),
+                },
+            )
+            return None
+        if not lead_sid:
+            return None
+        coverage = load_surface_module("code", "coverage")
         state_path = coverage.state_path(cfg.var_dir, args.target)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -652,7 +682,7 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
             )
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
-    from hackbot.core.store import HuntStore
+    from hackbot.core.store import HuntStore, validate_actor_profile
     from hackbot.gateway.server import normalize_session_credentials
 
     cfg.ensure_dirs()
@@ -676,7 +706,11 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
         if args.sub == "set":
             if not args.actor:
                 raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value]")
-            target_id, actor = args.target_or_actor, args.actor
+            target_id = args.target_or_actor
+            try:
+                actor = validate_actor_profile(args.actor)
+            except ValueError as exc:
+                raise HbError(str(exc)) from exc
             try:
                 cookies, headers, jwt_raw = normalize_session_credentials(
                     args.cookies_json,
@@ -706,7 +740,8 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 raise HbError("usage on host: hb session check <target> [--actor ...]")
             rows = store.list_sessions(args.target)
             if args.actor:
-                rows = [r for r in rows if str(r["actor_profile"]) == str(args.actor)]
+                want = str(args.actor).strip().lower()
+                rows = [r for r in rows if str(r["actor_profile"]).lower() == want]
             return {
                 "ok": True,
                 "target_id": args.target,
@@ -1017,8 +1052,9 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     bd = _add("build", help="Run a build or test command with memory admission: hb build -- <command>")
     bd.add_argument("command", nargs=argparse.REMAINDER)
 
-    ch = _add("coverage-hook", help="The lead's stop hook (host only; reads Droid's hook JSON on stdin)")
+    ch = _add("coverage-hook", help="Surface-aware coverage stop hook (host only; reads Droid's hook JSON on stdin)")
     ch.add_argument("--target", required=True)
+    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad) for per-role stop state")
 
     # static (host-run, sandboxed, serialized)
     sa = _add("static", help="Run a host-sandboxed static analyzer over a workspace subpath")

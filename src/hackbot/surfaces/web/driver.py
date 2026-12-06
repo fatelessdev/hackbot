@@ -158,10 +158,12 @@ class WebSurfaceDriver:
             prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
         for role in WEB_ROLES:
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-        # Reset soft web coverage stop counter on fresh hunt/rerun
+        # Reset soft web coverage stop counters (target-level + per-role) on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
 
         cov_state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
+        for p_cov in Path(cfg.var_dir).glob(f"web-coverage-{target_id}-*.json"):
+            p_cov.unlink(missing_ok=True)
 
         # Seed hosts sidecar from explicit scope URLs so Stage 0 starts warm immediately
         p = store.get_program(str(t["program_id"]))
@@ -317,10 +319,12 @@ class WebSurfaceDriver:
             out["origin_tag"] = str(payload["origin_tag"]).strip()
         return out
 
-    def coverage_check(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
+    def coverage_check(
+        self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
+    ) -> dict[str, Any]:
         from hackbot.surfaces.web.coverage import evaluate_web_coverage
 
-        return evaluate_web_coverage(cfg, store, target_id)
+        return evaluate_web_coverage(cfg, store, target_id, role=role)
 
     def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
         p = notes_path(cfg, target_id, role)

@@ -74,7 +74,7 @@ class Run:
 class SessionRecord:
     session_id: str
     target_id: str
-    actor_profile: str  # user_a | user_b | admin
+    actor_profile: str  # validated named principal slug (e.g. user_a, user_b, user_c, staff, admin)
     updated_at: str
     cookies_json: str = "{}"
     headers_json: str = "{}"

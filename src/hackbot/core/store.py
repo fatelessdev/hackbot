@@ -24,6 +24,24 @@ ROLES: tuple[str, ...] = (
 )
 VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "unproved")
+ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
+
+
+def validate_actor_profile(actor: str) -> str:
+    """Validate and normalize a named actor profile slug (1-48 chars, excluding reserved `direct`/`unauth`)."""
+    norm = (actor or "").strip().lower()
+    if not norm:
+        raise ValueError("actor profile must be a non-empty slug (e.g. user_a, user_b, user_c, staff, tenant_b)")
+    if norm in RESERVED_ACTOR_PROFILES:
+        raise ValueError(
+            f"actor {actor!r} is reserved for unauthenticated/direct traffic; choose a named principal (e.g. user_a, user_b, user_c)"
+        )
+    if not ACTOR_PROFILE_RE.match(norm):
+        raise ValueError(
+            f"invalid actor profile {actor!r}: use 1-48 lowercase letters, digits, '_', '-', or '.' starting with a letter/digit (e.g. user_c, registrar, org_b)"
+        )
+    return norm
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS programs (
@@ -95,11 +113,15 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    actor_profile TEXT NOT NULL CHECK (actor_profile IN ('user_a','user_b','admin')),
+    actor_profile TEXT NOT NULL CHECK (
+        length(trim(actor_profile)) BETWEEN 1 AND 48
+        AND lower(actor_profile) NOT IN ('direct', 'unauth')
+    ),
     cookies_json TEXT NOT NULL DEFAULT '{}',
     headers_json TEXT NOT NULL DEFAULT '{}',
     jwt_raw TEXT,
     expires_at TEXT,
+    status TEXT NOT NULL DEFAULT 'valid',
     updated_at TEXT NOT NULL,
     UNIQUE (target_id, actor_profile)
 );
@@ -459,6 +481,7 @@ class HuntStore:
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
         self._add_columns()
+        self._upgrade_sessions_constraint()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -495,6 +518,50 @@ class HuntStore:
             for name, decl in columns:
                 if name not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+    def _upgrade_sessions_constraint(self) -> None:
+        """Rebuild legacy `sessions` tables that still carry the 3-actor `IN ('user_a','user_b','admin')` CHECK."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "actor_profile IN ('user_a','user_b','admin')" not in ddl and "actor_profile IN ('user_a', 'user_b', 'admin')" not in ddl:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE sessions__v8_actors (
+                    session_id TEXT PRIMARY KEY,
+                    target_id TEXT NOT NULL REFERENCES targets(target_id),
+                    actor_profile TEXT NOT NULL CHECK (
+                        length(trim(actor_profile)) BETWEEN 1 AND 48
+                        AND lower(actor_profile) NOT IN ('direct', 'unauth')
+                    ),
+                    cookies_json TEXT NOT NULL DEFAULT '{}',
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    jwt_raw TEXT,
+                    expires_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'valid',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (target_id, actor_profile)
+                );
+                INSERT INTO sessions__v8_actors(
+                    session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                )
+                SELECT session_id, target_id, lower(trim(actor_profile)), cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                FROM sessions;
+                DROP TABLE sessions;
+                ALTER TABLE sessions__v8_actors RENAME TO sessions;
+                COMMIT;
+                """
+            )
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
 
     def close(self) -> None:
         self.conn.close()
@@ -1129,8 +1196,8 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 40) -> str:
-        """<= 40-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
+    def compact_brief(self, target_id: str, *, max_lines: int = 55) -> str:
+        """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
             return f"TARGET: {target_id} (not found)"
@@ -1140,6 +1207,18 @@ class HuntStore:
         ]
         if p:
             lines.append(f"PROGRAM: {p['handle']} ({p['platform']}) anti_ai={p['anti_ai_status']} max_rps={p['max_rps']}")
+        active_runs = self.list_runs(target_id=target_id, status="running")
+        if active_runs:
+            starts = []
+            for r in active_runs:
+                try:
+                    starts.append(datetime.fromisoformat(str(r["started_at"]).replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    continue
+            if starts:
+                elapsed_m = max(0.0, (datetime.now(timezone.utc).timestamp() - min(starts)) / 60.0)
+                budget_m = int(getattr(self.config, "max_hunt_minutes", 240))
+                lines.append(f"BUDGET: elapsed={elapsed_m:.1f}m / {budget_m}m")
         sess = self._all("SELECT actor_profile, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
         if sess:
             lines.append("SESSIONS: " + ", ".join(f"{r['actor_profile']}(upd={str(r['updated_at'])[:19]})" for r in sess))
@@ -1156,6 +1235,8 @@ class HuntStore:
         cands = self.list_candidates(target_id)
         if cands:
             lines.append("CANDIDATES: " + "; ".join(f"#{c['cand_id']}[{c['status']}] {str(c['title'])[:48]}" for c in cands[:10]))
+        else:
+            lines.append("CANDIDATES: none filed yet (file proved bugs immediately via hb candidate add + hb verdict)")
         wfs = self.list_workflows(target_id)
         if wfs:
             lines.append("WORKFLOWS: " + ", ".join(f"{w['workflow_id']}({w['name']})" for w in wfs[:5]))
@@ -1163,6 +1244,33 @@ class HuntStore:
         if probes:
             hits = self.list_oob_hits(target_id=target_id)
             lines.append(f"OOB: {len(probes)} probes, {len(hits)} hits")
+        ok_eps = self._all(
+            "SELECT method, path_shape, COUNT(*) AS c FROM observations "
+            "WHERE target_id=? AND status BETWEEN 200 AND 299 "
+            "GROUP BY method, path_shape ORDER BY c ASC, MAX(ts) DESC LIMIT 8",
+            (target_id,),
+        )
+        if ok_eps:
+            lines.append("OBSERVED_2XX: " + ", ".join(f"{r['method']} {r['path_shape']}({r['c']}x)" for r in ok_eps))
+        rep_err = self._all(
+            "SELECT method, path_shape, status, COUNT(*) AS c FROM observations "
+            "WHERE target_id=? AND status IN (401, 403, 405, 422) "
+            "GROUP BY method, path_shape, status, body_hash HAVING c >= 15 ORDER BY c DESC LIMIT 5",
+            (target_id,),
+        )
+        if rep_err:
+            lines.append(
+                "REPEATED_4XX (avoid re-bruting): "
+                + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
+            )
+        shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+        if shared_dir is not None:
+            prim_file = shared_dir / "primitives.md"
+            if prim_file.is_file():
+                for raw in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = raw.strip()
+                    if ln and "VERIFIED(" in ln and len(lines) < max_lines - 1:
+                        lines.append("PRIMITIVE: " + ln.lstrip("-* ").strip()[:140])
         facts = self._all(
             "SELECT fact_kind, summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 15",
             (t["program_id"], target_id),
@@ -1175,6 +1283,8 @@ class HuntStore:
 
     # ------------------------------------------------- sessions & actor_objects
     def upsert_session(self, s: SessionRecord) -> None:
+        data = asdict(s)
+        data["actor_profile"] = validate_actor_profile(str(data["actor_profile"]))
         self.conn.execute(
             """
             INSERT INTO sessions(
@@ -1190,7 +1300,7 @@ class HuntStore:
                 status=excluded.status,
                 updated_at=excluded.updated_at
             """,
-            asdict(s),
+            data,
         )
         self.conn.commit()
 
@@ -1205,11 +1315,12 @@ class HuntStore:
         expires_at: str | None = None,
         status: str = "valid",
     ) -> None:
+        norm_actor = validate_actor_profile(actor_profile)
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
                 target_id=target_id,
-                actor_profile=actor_profile,
+                actor_profile=norm_actor,
                 cookies_json=safe_json_dumps(cookies or {}),
                 headers_json=safe_json_dumps(headers or {}),
                 jwt_raw=jwt_raw,
@@ -1220,7 +1331,8 @@ class HuntStore:
         )
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM sessions WHERE target_id=? AND actor_profile=?", (target_id, actor_profile))
+        norm = (actor_profile or "").strip().lower()
+        return self._one("SELECT * FROM sessions WHERE target_id=? AND lower(actor_profile)=?", (target_id, norm))
 
     def list_sessions(self, target_id: str | None = None) -> list[sqlite3.Row]:
         if target_id:
@@ -1228,9 +1340,10 @@ class HuntStore:
         return self._all("SELECT * FROM sessions ORDER BY target_id, actor_profile")
 
     def set_session_status(self, target_id: str, actor_profile: str, status: str) -> None:
+        norm = (actor_profile or "").strip().lower()
         self.conn.execute(
-            "UPDATE sessions SET status=?, updated_at=? WHERE target_id=? AND actor_profile=?",
-            (status, utc_now_iso(), target_id, actor_profile),
+            "UPDATE sessions SET status=?, updated_at=? WHERE target_id=? AND lower(actor_profile)=?",
+            (status, utc_now_iso(), target_id, norm),
         )
         self.conn.commit()
 

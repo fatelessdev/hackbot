@@ -194,6 +194,7 @@ class Orchestrator:
         self.unstuck: set[tuple[str, str]] = set()
         self.send_failures: dict[str, int] = {}
         self.retry_after: dict[str, float] = {}
+        self._web_watchdog_state: dict[str, dict[str, Any]] = {}
         self._hydrate_sync_state()
         self._recovered = False
         self._web_proxies: dict[str, Any] = {}
@@ -732,6 +733,31 @@ class Orchestrator:
             for p in family
         )
 
+    async def _maybe_steer_web_hunter(self, run: Any, now: float) -> None:
+        """Purely advisory mid-turn steer for busy web hunters caught in a verified fixation/spray/stall spiral."""
+        rid = str(run["run_id"])
+        tid = str(run["target_id"])
+        role = str(run["role"])
+        chat_id = str(run["chat_id"] or "")
+        if not chat_id:
+            return
+        try:
+            watchdog = load_surface_module("web", "watchdog")
+            state = self._web_watchdog_state.setdefault(rid, {})
+            decision = watchdog.evaluate_web_hunter_steer(self.store, self.cfg, run, now=now, state=state)
+            if decision is None:
+                return
+            trigger, prompt = decision
+            await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
+            self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
+            self.store.append_event(
+                "hunter_steered",
+                {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
+            )
+            log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
+        except Exception as exc:
+            log.warning("hunter_steer_failed run=%s error=%s", rid, exc)
+
     async def _watch_agent(self, run: Any, session: dict[str, Any] | None, now: float) -> None:
         rid = str(run["run_id"])
         role = str(run["role"])
@@ -743,9 +769,11 @@ class Orchestrator:
             end = turn_end(session)
             pending_outbox = any(item[1] == rid for item in self.outbox)
             if end is None:
+                if busy(session):
+                    await self._maybe_steer_web_hunter(run, now)
+                    return
                 if (
-                    busy(session)
-                    or asking(session)
+                    asking(session)
                     or rid in self.retry_after
                     or pending_outbox
                     or now - _ts(str(run["last_progress_at"])) < self.cfg.stall_timeout_seconds

@@ -20,6 +20,7 @@ redirect hop, and WebSocket upgrade:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import datetime as dt
 import gzip
@@ -32,6 +33,7 @@ import socket
 import ssl
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urljoin, urlparse
@@ -43,6 +45,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from hackbot.core.models import Observation
+from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
 from hackbot.surfaces.web.scope import ScopeChecker
@@ -419,6 +422,7 @@ class WebScopeProxy:
         self.guard = RateAndWafGuard(cfg)
         self._auth_fail_streak: dict[str, int] = {}
         self._session_seen_updated: dict[str, str] = {}
+        self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
         self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
         self._server: asyncio.AbstractServer | None = None
         self._client: httpx.AsyncClient | None = None
@@ -524,10 +528,15 @@ class WebScopeProxy:
 
         # Explicit unauthenticated actor: strip any ambient auth/cookie headers.
         if actor.lower() == "unauth":
+            actor = "unauth"
             for k in [hk for hk in out if hk.lower() in ("cookie", "authorization")]:
                 out.pop(k, None)
         # Named actor session injection (`curl -H "X-HB-Actor: user_b" ...`)
-        elif actor != "direct":
+        elif actor.lower() != "direct":
+            try:
+                actor = validate_actor_profile(actor)
+            except ValueError as exc:
+                return out, actor, f"invalid_actor_name: {exc}"
             sess = self.store.get_session(self.target_id, actor)
             if sess is None:
                 has_manual_cred = any(k.lower() in ("cookie", "authorization") for k in out)
@@ -701,7 +710,9 @@ class WebScopeProxy:
 
         fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers)
         if sess_err:
-            writer.write(_build_json_response(401, "Unauthorized", {"ok": False, "error": sess_err}))
+            err_status = 400 if sess_err.startswith("invalid_actor") else 401
+            err_reason = "Bad Request" if err_status == 400 else "Unauthorized"
+            writer.write(_build_json_response(err_status, err_reason, {"ok": False, "error": sess_err}))
             await writer.drain()
             return False
 
@@ -765,6 +776,20 @@ class WebScopeProxy:
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id!
         extra_out: list[tuple[str, str]] = [("X-HB-Flow-Id", flow_id)]
+        if status in (401, 403, 405, 422):
+            body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))[:16]
+            now_m = time.monotonic()
+            adv_key = (host, method, path_shape, status, body_hash)
+            dq = self._repeat_err_window.setdefault(adv_key, collections.deque())
+            dq.append(now_m)
+            while dq and (now_m - dq[0]) > 180.0:
+                dq.popleft()
+            if len(self._repeat_err_window) > 512:
+                stale = [k for k, v in self._repeat_err_window.items() if not v or (now_m - v[-1]) > 180.0]
+                for k in stale:
+                    self._repeat_err_window.pop(k, None)
+            if len(dq) >= 25:
+                extra_out.append(("X-HB-Advisory", f"repeated_4xx_body; count={len(dq)}; gate_unchanged"))
         if status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
             next_url = urljoin(url, resp.headers["location"])
             if not self.checker.check_url(next_url).allowed:

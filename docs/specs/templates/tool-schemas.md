@@ -126,7 +126,7 @@ export const hbSweepSchema = z.object({
   url: z.string().optional().describe('Endpoint URL or URL template with {id}'),
   method: z.string().optional().describe('HTTP method'),
   body_file: z.string().optional().describe('Request body file for authz_matrix'),
-  actors: z.array(z.string()).optional().describe('Actors to compare (default: unauth, user_a, user_b, admin)'),
+  actors: z.array(z.string()).optional().describe('Actors to compare (default: unauth plus all registered target actor sessions)'),
   flow_id: z.string().optional().describe('Captured valid write/GraphQL flow_id (for fk_graft)'),
   from_actor: z.string().optional().describe('Victim owner whose actor_objects IDs are grafted (user_a)'),
   as_actor: z.string().optional().describe('Attacker executing the mutated request (user_b)'),
@@ -140,7 +140,7 @@ export const hbSweepTool = createTool({
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
   displayName: 'Hackbot Sweep (AuthZ / FK-Graft / Workflow)',
   description:
-    'Deterministic multi-actor authorization and workflow testing: authz_matrix (diff unauth/user_a/user_b/admin), fk_graft (graft victim entity IDs into attacker POST/PATCH/GraphQL bodies + automatic canary read-back), workflow (Step-Skip, Out-of-Order, Replay-After-Revoke, Mid-Flow Actor Swap), soft404, and error_precedence.',
+    'Deterministic multi-actor authorization and workflow testing: authz_matrix (diff unauth + all registered target actor sessions), fk_graft (graft victim entity IDs into attacker POST/PATCH/GraphQL bodies + automatic canary read-back), workflow (Step-Skip, Out-of-Order, Replay-After-Revoke, Mid-Flow Actor Swap), soft404, and error_precedence.',
   deferred: true,
   executionLocation: ToolExecutionLocation.Client,
   modelResultBudgetBytes: MODEL_TEXT_BUDGET_BYTES,
