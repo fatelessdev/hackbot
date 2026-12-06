@@ -1,16 +1,18 @@
 """Shared 0-RPS Decompile-First 'Web-as-a-Repo' module (`surfaces/web/site_repo.py`).
 
-Materializes a clean browsable local virtual codebase at `work/<tid>/site-repo/`:
+Materializes a clean browsable local virtual codebase INSIDE `<shared>/site-repo/`
+(automatically bind-mounted inside every role's `bwrap` sandbox):
   - `site-repo/manifest.json` (hosts, roles, tech stack, `ssr_fallback`, explicit `unknowns[]`)
   - `site-repo/src/{sourcemap-recovered,unbundled,wasm}/`
   - `site-repo/api/{routes.json,graphql-schema.graphql,openapi-inferred.json,protobuf/,flows-by-endpoint/}`
   - `site-repo/ui/{react-tree.json,event-listeners.json,feature-flags.json,webmcp-tools.json}`
   - `site-repo/evidence-index.json` (summary-first retained index)
 
-Used conditionally by Template 0 variants (`var-04-solo` and `var-07-graph`): when real JS/WASM
-source files exist (`should_run_offline_decompile(meta) == True`), an offline 0-RPS `web_broad`
-audit writes ranked `<shared>/attack-targets.md`; on SSR/API-only targets (`ssr_fallback == True`),
-offline `web_broad` is skipped at 0 tokens / 0 seconds.
+Used conditionally by Template 0 variants (`var-04-solo` and `var-07-graph`): when nontrivial
+client code exists (`should_run_offline_decompile(meta) == True`: sourcemaps, WASM, GraphQL ops,
+static white-box leads, or `>= 16 KB` of JS), an offline 0-RPS `web_broad` audit writes ranked
+`<shared>/attack-targets.md`; on SSR/API-only or trivial-script targets, offline `web_broad` is
+skipped at 0 tokens / 0 seconds while `<shared>/site-repo/` remains readable to `web_deep`.
 """
 
 from __future__ import annotations
@@ -37,15 +39,35 @@ _DOM_SINK_RE = re.compile(r"""(?:dangerouslySetInnerHTML|\.innerHTML\s*=|documen
 _OBFUSCATED_RE = re.compile(r"""(?:_0x[0-9a-f]{4,}|\\x[0-9a-f]{2}(?:\\x[0-9a-f]{2}){8,})""", re.I)
 
 
-def site_repo_path(cfg: "HackbotConfig", target_id: str) -> Path:
-    return cfg.work_dir / target_id / "site-repo"
+MIN_OFFLINE_DECOMPILE_BYTES = 16_384
+
+
+def site_repo_path(cfg: "HackbotConfig", target_id: str, *, shared: Path | None = None) -> Path:
+    """Canonical sandbox-visible location for `site-repo/` (strictly inside `<shared>/`)."""
+    base = Path(shared) if shared is not None else (cfg.work_dir / target_id / "shared")
+    return base / "site-repo"
 
 
 def should_run_offline_decompile(meta: dict[str, Any] | None) -> bool:
-    """True ONLY when real JS/WASM client source files were recovered (skip on SSR/API-only targets)."""
-    if not isinstance(meta, dict):
+    """True ONLY when nontrivial client code justifies a separate 0-RPS offline `web_broad` session.
+
+    Skips pure SSR/API targets AND server-rendered apps that only ship a tiny vanilla helper script
+    (e.g., a 1 KB login-form submit handler with 0 sourcemaps, 0 WASM, 0 GraphQL ops, and 0 static
+    white-box leads) so `web_deep` starts immediately while still having `<shared>/site-repo/` on disk.
+    """
+    if not isinstance(meta, dict) or bool(meta.get("ssr_fallback", True)):
         return False
-    return not bool(meta.get("ssr_fallback", True))
+    counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
+    if int(counts.get("sourcemap_files") or 0) > 0:
+        return True
+    if int(counts.get("wasm_files") or 0) > 0:
+        return True
+    if int(counts.get("graphql_ops") or 0) > 0:
+        return True
+    if int(meta.get("whitebox_leads") or counts.get("whitebox_leads") or 0) > 0:
+        return True
+    total_bytes = int(meta.get("total_src_bytes") or counts.get("total_src_bytes") or 0)
+    return total_bytes >= MIN_OFFLINE_DECOMPILE_BYTES
 
 
 def materialize_site_repo(
@@ -56,7 +78,7 @@ def materialize_site_repo(
     init_git_repo: bool = False,
     ui_artifacts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Phase 0 (0 LLM tokens): materialize `work/<tid>/site-repo/` from `<shared>/js/`, observations/HARs, and twins."""
+    """Phase 0 (0 LLM tokens): materialize `<shared>/site-repo/` from `<shared>/js/`, observations/HARs, and twins."""
     t = store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")
@@ -69,7 +91,7 @@ def materialize_site_repo(
         prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
     js_dir = shared / "js"
 
-    repo = site_repo_path(cfg, target_id)
+    repo = site_repo_path(cfg, target_id, shared=shared)
     src_sm = repo / "src" / "sourcemap-recovered"
     src_unb = repo / "src" / "unbundled"
     src_wasm = repo / "src" / "wasm"
@@ -172,13 +194,23 @@ def materialize_site_repo(
 
     # 5. Offline white-box scan for `<shared>/attack-targets.md` (0 RPS!)
     findings = scan_site_repo_targets(repo, gql_ops=gql_ops)
+    total_src_bytes = sum(sf.stat().st_size for sf in all_src_files if sf.is_file())
     ssr_fallback = len(all_src_files) == 0
     if ssr_fallback:
-        unknowns.append("Minimal or zero frontend JS bundles recovered; switching to SSR/API-first mode (`site-repo/api/`).")
+        unknowns.append("Minimal or zero frontend JS bundles recovered; switching to SSR/API-first mode (`shared/site-repo/api/`).")
 
     sessions = store.conn.execute("SELECT actor_profile FROM sessions WHERE target_id=?", (target_id,)).fetchall()
     roles = sorted({str(r["actor_profile"]) for r in sessions})
 
+    counts = {
+        "sourcemap_files": len(recovered_files),
+        "unbundled_files": len(unbundled_files),
+        "wasm_files": len(wasm_files),
+        "total_src_bytes": total_src_bytes,
+        "routes": len(routes),
+        "graphql_ops": len(gql_ops),
+        "whitebox_leads": len(findings),
+    }
     manifest = {
         "generated_at": utc_now_iso(),
         "variant": str(getattr(cfg, "web_variant", "template-0")),
@@ -187,14 +219,7 @@ def materialize_site_repo(
         "hosts": hosts,
         "roles": roles,
         "ssr_fallback": ssr_fallback,
-        "counts": {
-            "sourcemap_files": len(recovered_files),
-            "unbundled_files": len(unbundled_files),
-            "wasm_files": len(wasm_files),
-            "routes": len(routes),
-            "graphql_ops": len(gql_ops),
-            "whitebox_leads": len(findings),
-        },
+        "counts": counts,
         "unknowns": unknowns,
     }
     (repo / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -224,6 +249,8 @@ def materialize_site_repo(
         "manifest_path": str(repo / "manifest.json"),
         "attack_targets_path": str(attack_targets_path),
         "ssr_fallback": ssr_fallback,
+        "counts": counts,
+        "total_src_bytes": total_src_bytes,
         "whitebox_leads": len(findings),
         "unknowns": unknowns,
         "llm_tokens_used": 0,
@@ -284,21 +311,6 @@ def write_attack_targets_md(
     return dest
 
 
-def start_decompile_target(orch: Any, target_id: str) -> None:
-    """Variant 06 startup: live 0-token Stage-0 (when enabled) -> Phase 0 `site-repo/` -> offline 0-RPS `web_broad`."""
-    if getattr(orch.cfg, "stage0_live_collect", False):
-        from hackbot.surfaces.web.stage0 import collect_live_stage0
-
-        collect_live_stage0(
-            orch.store,
-            orch.cfg,
-            target_id,
-            allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
-        )
-    materialize_site_repo(orch.store, orch.cfg, target_id)
-    orch.new_run(target_id, "web_broad")
-
-
 def build_decompile_first_message(
     cfg: "HackbotConfig",
     store: "HuntStore",
@@ -307,76 +319,25 @@ def build_decompile_first_message(
     target: Any,
     base_text: str,
 ) -> str | None:
-    """Variant 06 role-specific white-box briefs for offline `web_broad` and 1-shot live `web_deep`."""
+    """Opening brief for the conditional 0-RPS offline `web_broad` white-box JS audit."""
     del store
     role = str(run["role"])
+    if role != "web_broad":
+        return None
     tid = str(target["target_id"])
     shared = Path(str(target["shared_folder"]))
-    repo = site_repo_path(cfg, tid)
+    repo = site_repo_path(cfg, tid, shared=shared)
     targets_md = shared / "attack-targets.md"
-    if role == "web_broad":
-        preview = targets_md.read_text(encoding="utf-8", errors="replace")[:3500] if targets_md.is_file() else ""
-        return (
-            base_text
-            + "\n\n---\n"
-            + "## Variant 06 — Offline 0-RPS White-Box Audit (`site-repo/`)\n"
-            + f"- You have **ZERO live HTTP/browser tools** (strict 0 RPS; do NOT run `curl`, `agent-browser`, or `hb oob`). "
-            + f"Keep this offline audit concise (`<= 6` tool steps, target `< 45s`) so `web_deep` can start live proofs right away.\n"
-            + f"- Audit `{repo}` (`manifest.json`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
-            + f"- Update `{targets_md}` with ranked, code-backed leads citing exact `site-repo/src/<file>:<line>` hits, "
-            + "authz seams, dark-launch feature flags, GraphQL mutations, and DOM sinks for `web_deep` to verify in 1 shot, then stop.\n\n"
-            + preview
-            + "\n"
-        )
-    if role == "web_deep":
-        preview = targets_md.read_text(encoding="utf-8", errors="replace")[:4500] if targets_md.is_file() else ""
-        return (
-            base_text
-            + "\n\n---\n"
-            + "## Variant 06 — Surgical 1-Shot Live Verification\n"
-            + f"- Execute high-precision live proofs from `{targets_md}` (backed by `{repo}`) directly via `curl`/`python3`/`agent-browser` (`HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE` are auto-exported) and `hb` CLI (`hb jwt`, `hb race`, `hb sweep`, `hb oob`).\n"
-            + "- **File each proved finding immediately** (`hb candidate add` + `hb verdict <N> <notes>/verdict-<N>.md`) with verified `flow_id`s and negative controls before moving to the next seam.\n\n"
-            + preview
-            + "\n"
-        )
-    return None
-
-
-def dispatch_decompile_target(orch: Any, target_id: str) -> None:
-    """Variant 06 dispatch: offline `web_broad` analyst (0 RPS) -> surgical 1-shot `web_deep` -> Fresh `final_gate`."""
-    store: HuntStore = orch.store
-    t = store.get_target(target_id)
-    if t is None:
-        return
-    shared = Path(str(t["shared_folder"]))
-    targets_ready = (shared / "attack-targets.md").is_file()
-
-    runs = store.list_runs(target_id=target_id)
-    analyst_live = store.live_run(target_id, "web_broad")
-    has_deep = any(r["role"] == "web_deep" and str(r["status"]) in ("running", "done") for r in runs)
-    if targets_ready and analyst_live is None and not has_deep:
-        orch.new_run(target_id, "web_deep")
-
-    cands = store.list_candidates(target_id)
-    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
-    if tiebreaks:
-        from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
-
-        fg_live = store.live_run(target_id, "final_gate")
-        if fg_live is None:
-            fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
-            if fg_run is not None:
-                prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_run)
-        elif fg_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(fg_live):
-            msg = prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_live)
-            orch.post(fg_live, msg)
-
-    deep_live = store.live_run(target_id, "web_deep")
-    has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in store.list_runs(target_id=target_id))
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained
-
-    producers_done = analyst_live is None and deep_live is None and has_done_deep
-    if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
-        if str(t["status"]) != "done":
-            store.set_target_status(target_id, "done")
-            store.append_event("target_done", {"target_id": target_id, "variant": "var-06-decompile"})
+    preview = targets_md.read_text(encoding="utf-8", errors="replace")[:3500] if targets_md.is_file() else ""
+    return (
+        base_text
+        + "\n\n---\n"
+        + "## Offline 0-RPS White-Box Audit (`shared/site-repo/`)\n"
+        + "- You have **ZERO live HTTP/browser tools** (strict 0 RPS; do NOT run `curl`, `agent-browser`, or `hb oob`). "
+        + "Keep this offline audit concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
+        + f"- Audit `{repo}` (`manifest.json`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
+        + f"- Update `{targets_md}` with ranked, code-backed leads citing exact `shared/site-repo/src/<file>:<line>` hits, "
+        + "authz seams, dark-launch feature flags, GraphQL mutations, and DOM sinks for live verification, then stop.\n\n"
+        + preview
+        + "\n"
+    )

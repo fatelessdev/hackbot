@@ -205,6 +205,84 @@ def test_site_repo_conditional_gate_skips_ssr_only_targets(tmp_path: Path) -> No
     meta = site_repo.materialize_site_repo(store, cfg, "tgt_ssr")
     assert meta["ssr_fallback"] is True
     assert site_repo.should_run_offline_decompile(meta) is False
+    assert Path(meta["site_repo"]).is_relative_to(shared)
+
+
+def test_site_repo_is_inside_sandbox_shared_mount_and_skips_trivial_js(tmp_path: Path) -> None:
+    """Sandbox Visibility Invariant + Trivial-JS Gate (Tarnbuckle repro).
+
+    1. `site-repo/` MUST live inside `<shared>/site-repo/` so `bwrap` (which mounts only `shared/`
+       and `notes/<role>/`) can actually read it.
+    2. Turn-1 offline brief MUST cite that mounted path and MUST NOT leak retired `Variant 06` text.
+    3. A tiny 1 KB vanilla form-submit JS file (0 sourcemaps, 0 WASM, 0 GraphQL, 0 whitebox leads)
+       MUST still materialize `<shared>/site-repo/` at 0 tokens, while returning
+       `should_run_offline_decompile(meta) is False` so `web_deep` starts immediately.
+    4. A real SPA bundle (`>= 16 KB`) MUST trigger `should_run_offline_decompile(meta) is True`.
+    """
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path)
+    now = utc_now_iso()
+    store.upsert_program(
+        Program(
+            program_id="prg_tb",
+            handle="tarnbuckle-repro",
+            platform="oss",
+            scope_json=json.dumps({"include": ["https://tb.example.test/"], "exclude": []}),
+            approved_scope_hash="h_tb",
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+        )
+    )
+    shared = cfg.work_dir / "tgt_tb" / "shared"
+    js_dir = shared / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    # Exact Tarnbuckle-class 1 KB vanilla login form glue (no hidden routes / flags / sinks / GraphQL)
+    (js_dir / "app.js").write_text(
+        "document.addEventListener('DOMContentLoaded', () => {\n"
+        "  const f = document.getElementById('login-form');\n"
+        "  if (f) f.addEventListener('submit', (e) => { e.preventDefault(); fetch(f.action, {method:'POST'}); });\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    store.upsert_target(
+        Target(
+            target_id="tgt_tb",
+            program_id="prg_tb",
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path="https://tb.example.test/",
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+    meta = site_repo.materialize_site_repo(store, cfg, "tgt_tb")
+    repo = Path(meta["site_repo"])
+    assert repo == shared / "site-repo"
+    assert repo.is_relative_to(shared), "site-repo MUST sit inside bwrap-mounted shared/"
+    assert (repo / "src" / "unbundled" / "app.js").is_file()
+    assert meta["ssr_fallback"] is False
+    assert int(meta["total_src_bytes"]) < site_repo.MIN_OFFLINE_DECOMPILE_BYTES
+    assert site_repo.should_run_offline_decompile(meta) is False
+
+    # Turn-1 brief (when web_broad runs) must cite the mounted shared/site-repo path and zero "Variant 06" text
+    t_row = store.get_target("tgt_tb")
+    brief = site_repo.build_decompile_first_message(
+        cfg, store, run={"role": "web_broad"}, target=t_row, base_text="BASE"
+    )
+    assert brief is not None
+    assert str(repo) in brief
+    assert "Variant 06" not in brief
+    # Dead Variant 06 dispatchers must not exist
+    assert not hasattr(site_repo, "start_decompile_target")
+    assert not hasattr(site_repo, "dispatch_decompile_target")
+
+    # Adding a real >= 16 KB SPA bundle flips should_run_offline_decompile -> True
+    (js_dir / "bundle.js").write_text("var x = '" + ("a" * site_repo.MIN_OFFLINE_DECOMPILE_BYTES) + "';\n", encoding="utf-8")
+    meta_spa = site_repo.materialize_site_repo(store, cfg, "tgt_tb")
+    assert site_repo.should_run_offline_decompile(meta_spa) is True
 
 
 def test_bb_web_chain_skill_has_zero_eval_overfitting() -> None:

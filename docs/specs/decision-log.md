@@ -450,6 +450,20 @@
   - **PASS:** (1) `test_proxy_infers_actor_from_direct_auth_headers_and_matches_stored_sessions` proves `2xx` direct Bearer auto-registers `auth_<hash8>` into `sessions`, resolves `ag_unknowns`, and enforces the `12`-principal fuzz cap; (2) `test_invariant_8_live_budget_extension_file_updates_graph_deadline` proves live `60m -> 90m -> 0 (unlimited)` budget sync; (3) `evals/bbarena-ctf/test_harness.py` passes; (4) `git worktree list` confirms `var-06-decompile` removed; (5) full `pytest` passes across `exp/v8-template-0`, `var-04-solo`, and `var-07-graph`; (6) `/opt/hb-tools/bin/hb` rebuilt.
   - **FAIL:** Any red test, any `401/403` fuzz token polluting `sessions`, any early `var-07-graph` cutoff after `+30m` extension, or any dirty git state.
 
+## Turn 38 — Live Tarnbuckle `bwrap` Bugfix: Move `site-repo/` Inside `<shared>/site-repo/`, Gate Trivial JS, Delete Dead Var-06 Code
+- **Primary Evidence (Live Tarnbuckle `var-04-solo` Run, `PID 1090456`):**
+  1. **Unmounted `site-repo/` Outside `bwrap`:** `site_repo.py:41` materialized `work/<tid>/site-repo/` as a sibling of `work/<tid>/shared/`, while `hackbot-airgap` `bwrap` binds only `shared/` and `notes/<role>/` (+ `/opt/hb-cache` read-only). Every offline `web_broad` session hit `ENOENT`/invisible directory when trying to audit `site-repo/`.
+  2. **Pointless Offline `web_broad` on 1 KB Vanilla Form Script:** Tarnbuckle's `site-repo/manifest.json` had `unbundled_files=1`, `total_src_bytes=1051` (a 20-line signup/login `fetch()` script), `sourcemap_files=0`, `wasm_files=0`, `graphql_ops=0`, `whitebox_leads=0` — yet `not ssr_fallback` spawned an entire offline `web_broad` LLM session anyway.
+  3. **Stale `"Variant 06"` Prompt & Dead Dispatchers:** `build_decompile_first_message()` still emitted `"## Variant 06 — Offline 0-RPS White-Box Audit"` and `site_repo.py` still carried dead `start_decompile_target()` / `dispatch_decompile_target()`.
+- **Structural Fixes (`surfaces/web/site_repo.py`, `skills/bb-web-{hunt,spa-xss}/SKILL.md`, `docs/specs/variants/{04,06}*.md`, `tests/web/test_template0_v8_upgrades.py`):**
+  1. Moved `site_repo_path()` strictly inside `<shared>/site-repo/` (`shared / "site-repo"`) — automatically mounted inside `bwrap` for every role with zero extra sandbox mounts.
+  2. Upgraded `should_run_offline_decompile(meta)` to require nontrivial client code (`sourcemap_files > 0`, `wasm_files > 0`, `graphql_ops > 0`, `whitebox_leads > 0`, or `total_src_bytes >= 16_384`), skipping offline `web_broad` on trivial `< 16 KB` helper scripts while still keeping `<shared>/site-repo/` materialized for `web_deep`.
+  3. Deleted dead Variant-06-only `start_decompile_target()`, `dispatch_decompile_target()`, dead `web_deep` branch, and stale `"Variant 06"` prompt header.
+  4. Added Sandbox Visibility Invariant + Trivial-JS Gate test (`test_site_repo_is_inside_sandbox_shared_mount_and_skips_trivial_js`).
+- **Turn 38 External Check — PASS:**
+  - **PASS:** `test_site_repo_is_inside_sandbox_shared_mount_and_skips_trivial_js` proves `site-repo` lives inside `<shared>/site-repo/`, prompt contains `0` `"Variant 06"` strings, dead Var-06 functions are absent, 1 KB vanilla form JS returns `should_run_offline_decompile == False`, and `>= 16 KB` SPA returns `True`; full `pytest` + `test_architecture_boundaries.py` pass across `exp/v8-template-0`, `var-04-solo`, and `var-07-graph`; `/opt/hb-tools/bin/hb` rebuilt.
+  - **FAIL:** Any path handed to an agent outside `bwrap`-mounted `shared/`/`notes/`, any `"Variant 06"` prompt leak, or any red test in any worktree.
+
 ---
 
 ## External Check (Pass / Fail Criterion)

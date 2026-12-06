@@ -8,7 +8,7 @@ enabled: true
 
 # `bb-web-spa-xss` — Decompiled SPA, DOM-XSS & Dark-Launch Micro-Skill
 
-1. **Offline Decompiled Code Audit (`0 RPS`):** Use `Read`/`Grep` and `ast-grep` (`sg`) on `<shared>/js/` (or `site-repo/src/`) to locate:
+1. **Offline Decompiled Code Audit (`0 RPS`):** Use `Read`/`Grep` and `ast-grep` (`sg`) on `<shared>/js/` (or `<shared>/site-repo/src/`) to locate:
    - Hidden `/api/internal/*`, `/beta/*`, `/v1/*` routes and client-only permission gates (`if (user.role === 'admin')`).
    - DOM sinks: `dangerouslySetInnerHTML`, `innerHTML`, `eval`, `document.write`, `location.href =`, `window.open`.
    - `window.addEventListener('message', ...)` handlers missing strict `event.origin === ...` checks.

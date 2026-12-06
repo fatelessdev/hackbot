@@ -20,7 +20,7 @@ Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops
   - Deferred tools (load via `ToolSearch` or run `hb` CLI): `hb_sweep_authz_fk_workflow` (`hb sweep`), `hb_race_burst` (`hb race`), `hb_oob_canary` (`hb oob`), `hb_js_decompile` (`hb js mirror|decompile|extract`).
   - Offline CLIs: `hb jwt inspect --actor user_a` (only when `hb session list` shows `auth_kind: jwt`), `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`, `hb proto decode <flow_id|path>`.
   - Store helper files/scripts in `<notes folder>/scratch/` rather than `/tmp` (`/tmp` is ephemeral inside shell commands); never inspect `var/flows/`, `var/twins/`, or `/opt/hb-tools/bin/hb`.
-- **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
+- **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `<shared>/site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
 
 ## 3. High-Value Seams, Active Chaining & Proof Bar
 1. **Multi-tenant AuthZ & FK-Grafting:** Register every distinct tenant/role via `hb session set <actor>` and seed disposable objects (`hb obj add`) early so `hb sweep --mode authz-matrix` auto-diffs `unauth` + all registered principals and `fk-graft` tests body/GraphQL IDs (`org_id`, `project_id`, `noteId`, `attachment_ids`) with canary read-back (`CANARY_LEAK`), ignoring `EMPTY_200_NOOP`.
