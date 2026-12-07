@@ -12,10 +12,26 @@
 | **[01: Evolved CLI Harness](01-evolved-cli-harness.md)** | `exp/v8-var-01-cli` | **100%** | **100%** | `hb` CLI only (minimal Droid patch: `profile.ts`, local listener, `droidShield=false`) |
 | **[02: Native Droid CodeMode](02-native-droid-codemode.md)** | `exp/v8-var-02-codemode` | **100%** | **100%** | Registers **8 native `hb_*` Droid tools** (`4` core + `4` deferred `ToolSearch`) + `StructuredOutput` |
 | **[03: Droid-Native Mission Lead](03-droid-native-mission-lead.md)** | `exp/v8-var-03-mission` | **100%** | **Partial** *(keeps `PreCompact` + Host Neon Gate; replaces Python stages)* | **Opus 4.8 Droid Workstream Lead** (`SpawnAgent`/`SendMessage`/`Loop`) + thin Host Gate |
-| **[04: Single-Frontier Minimalist](04-single-frontier-minimalist.md)** | `exp/v8-var-04-solo` *(active)* | **100%** *(incl. conditional `site-repo/` offline decompile)* | **Partial** *(keeps `PreCompact` + Host Neon Gate; drops Cartographer/Verifier)* | **0-token Python recon + conditional 0-RPS `site-repo/` audit (only if JS exists)** → **1 unbroken Opus 4.8 CodeMode session** → Fresh Neon Gate |
+| **[04: Single-Frontier Minimalist](04-single-frontier-minimalist.md)** | `exp/v8-var-04-solo` *(active — unified winner)* | **100%** *(incl. conditional `site-repo/` offline decompile)* | **Partial** *(keeps `PreCompact` + Host Neon Gate; drops Cartographer/Verifier)* | **0-token Python recon + conditional 0-RPS `site-repo/` audit (only if nontrivial JS exists)** → **1 unbroken Frontier CodeMode session** → Fresh Neon Gate |
 | **[05: Adversarial 2-Tier Jury](05-adversarial-2tier-jury.md)** | `exp/v8-var-05-jury` | **100%** | **100%** *(overrides Stage 2 verification)* | **Tier-1 Cheap 3-Model Flash Jury** → Opus live evidence ONLY on splits → **Single Fresh Neon Gate** |
-| **[06: Decompile-First "Web-as-a-Repo"](06-decompile-first-web-as-repo.md)** | *(Promoted into Template 0; worktree retired in Turn 36)* | **100% (Merged into Template 0)** | **N/A** | Offline JS/WASM/GraphQL/HAR decompilation (`surfaces/web/site_repo.py`) + conditional 0-RPS `web_broad` (`should_run_offline_decompile()`) inherited automatically by both `var-04-solo` and `var-07-graph` |
-| **[07: Hypothesis-Graph Micro-Sprints](07-hypothesis-graph-sprints.md)** | `exp/v8-var-07-graph` *(active)* | **100%** *(incl. `site-repo/` + live `hb_state` graph ops)* | **0% (Replaced)** *(keeps ONLY Fresh Neon Gate invariant)* | Live host-synced **SQLite AttackGraph** driving stateless **behavior-bounded subsystem sprints** + event-driven `chain-synthesis` (no turn caps, no dead Template-1 code) |
+| **[06: Decompile-First "Web-as-a-Repo"](06-decompile-first-web-as-repo.md)** | *(DROPPED — folded into Template 0 in Turn 36/37)* | **100% (Merged into Template 0)** | **N/A** | Offline JS/WASM/GraphQL/HAR decompilation (`surfaces/web/site_repo.py`) + conditional 0-RPS `web_broad` (`should_run_offline_decompile()`) inherited automatically by `var-04-solo` |
+| **[07: Hypothesis-Graph Micro-Sprints](07-hypothesis-graph-sprints.md)** | *(DROPPED — retired in Turn 42)* | **Retired** | **Retired** | Live host-synced SQLite AttackGraph driving stateless subsystem sprints + event-driven `chain-synthesis` (see Dropped Variants below) |
+
+---
+
+## Dropped / Retired Variants & Why
+
+### Variant 06 — Decompile-First "Web-as-a-Repo" (`var-06-decompile`) — **DROPPED (Turn 36/37, Folded into Template 0)**
+- **Why it was dropped as a standalone variant:**
+  1. **Absorbed into Template 0 (made standalone worktree redundant):** Its core contribution — materializing mirrored JS/sourcemaps/WASM/GraphQL into `<shared>/site-repo/` (`surfaces/web/site_repo.py`) and auditing it offline at 0 RPS — wasn't a competing agent loop; it was a shared Stage-0 capability that every live web hunter benefits from. We merged `site_repo.py` into Template 0 so `var-04-solo` gets it automatically.
+  2. **Wasted turns on server-side apps:** Running an unconditional offline `web_broad` pass on server-rendered apps with trivial `< 16 KB` vanilla scripts (e.g., Tarnbuckle's 1 KB login helper) burned an entire LLM session for zero leads. In Template 0 it is now strictly gated by `should_run_offline_decompile(meta)` (runs only when sourcemaps, WASM, GraphQL ops, white-box leads, or `>= 16 KB` of client JS exist).
+
+### Variant 07 — Hypothesis-Graph Micro-Sprints (`var-07-graph`) — **DROPPED (Turn 42, Worktree & Code Deleted)**
+- **Why it was dropped:** Even after fixing the Turn 41 `110k` pre-compaction rotation bug, empirical benchmarking across Gablewrick, Tarnblisset, and Tarnbuckle showed `var-07-graph` lost cleanly to unified Solo (`0/4` flags on Tarnbuckle post-fix vs Solo's `2/4`), driven by three structural Bitter-Lesson flaws:
+  1. **Chain-synthesis starvation:** Recording any primitive or minor observation immediately enqueued a high-priority `chain-synthesis` sprint, starving core first-pass checks (OOB callbacks, race bursts, deep endpoint testing) so they never even ran.
+  2. **20–30% context re-read tax per rotation:** Every fresh micro-sprint had to re-read notes, re-discover app structure, and frequently re-tested mechanisms earlier sprints had already ruled out.
+  3. **Mid-test cutoffs & unnecessary complexity:** Forced sprint boundaries interrupted active exploit probes mid-flight, whereas Solo ran single unbroken sessions up to `398k` context tokens cleanly (with Droid's native `PreCompact` hook + `hb compact-brief` handling compaction automatically when needed).
+- **What we kept instead:** Zero custom rotation orchestrator — just unified Solo (`var-04-solo`) + native dead-end logging (`hb fact add ruled_out|gate`) surfaced automatically in `hb compact-brief`.
 
 ---
 

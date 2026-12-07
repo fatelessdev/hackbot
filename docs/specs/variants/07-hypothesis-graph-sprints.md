@@ -1,6 +1,7 @@
 # Variant 07: Hypothesis-Graph & Evidence-Ledger Micro-Sprints (Stateless Graph Scaffolding)
 
-> **Git Branch / Worktree:** `exp/v8-var-07-graph`  
+> **Status (Turn 42 — DROPPED / Retired):** Retired after empirical BB Arena benchmarking showed it lost cleanly to unified Solo (`var-04-solo`) even after fixing the Turn 41 `110k` rotation bug (0/4 on Tarnbuckle vs Solo's 2/4), due to `chain-synthesis` sprint starvation, 20–30% context re-reading tax on every rotation, and mid-probe cutoffs. Worktree `/home/fate1ess/hackbot-worktrees/var-07-graph`, branch `exp/v8-var-07-graph`, and dead graph-rotation code in `orchestrator.py` have been deleted; see [`README.md`](README.md#dropped--retired-variants--why).
+> **Historical Branch / Worktree:** `exp/v8-var-07-graph` *(deleted)*  
 > **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **0% Template 1** (**Completely replaces** Template 1's long conversational sessions, `PreCompact`, and fixed stages with a SQLite `AttackGraph` + stateless wall-clock-bounded subsystem sprints; retains ONLY Template 0's Fresh Neon Final Gate & separation-of-powers invariant!)
 
 ---
