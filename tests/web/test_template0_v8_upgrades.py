@@ -106,7 +106,7 @@ def test_proxy_infers_actor_from_direct_auth_headers_and_matches_stored_sessions
     """Direct traffic carrying Authorization/Cookie must attribute to stored actor or stable `auth_<hash8>`."""
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
-    store = HuntStore(cfg.db_path)
+    store = HuntStore(cfg.db_path, config=cfg)
     now = utc_now_iso()
     scope_obj = {"include": ["https://px.example.test/"], "exclude": []}
     store.upsert_program(
@@ -174,7 +174,7 @@ def test_proxy_infers_actor_from_direct_auth_headers_and_matches_stored_sessions
 def test_site_repo_conditional_gate_skips_ssr_only_targets(tmp_path: Path) -> None:
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
-    store = HuntStore(cfg.db_path)
+    store = HuntStore(cfg.db_path, config=cfg)
     now = utc_now_iso()
     store.upsert_program(
         Program(
@@ -221,7 +221,7 @@ def test_site_repo_is_inside_sandbox_shared_mount_and_skips_trivial_js(tmp_path:
     """
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
-    store = HuntStore(cfg.db_path)
+    store = HuntStore(cfg.db_path, config=cfg)
     now = utc_now_iso()
     store.upsert_program(
         Program(
@@ -301,7 +301,7 @@ def test_coverage_hook_gives_one_soft_advisory_when_sqlite_primitives_unchained(
 
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
-    store = HuntStore(cfg.db_path)
+    store = HuntStore(cfg.db_path, config=cfg)
     now = utc_now_iso()
     store.upsert_program(
         Program(
@@ -402,3 +402,223 @@ def test_coverage_hook_gives_one_soft_advisory_when_sqlite_primitives_unchained(
     assert "unchained" in first["reason"].lower()
     second = evaluate_web_coverage(cfg, store, "tgt_cp", role="web_deep")
     assert second["block"] is False
+
+
+def test_launcher_persists_session_id_on_both_on_host_and_airgap_branches(tmp_path: Path) -> None:
+    """Turn 41: Launcher.launch persists `sessionId` (when returned) on both `on_host` and airgap branches."""
+    import asyncio
+    from hackbot.runtime.runner import Launcher
+
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    now = utc_now_iso()
+    store.upsert_program(
+        Program(
+            program_id="prg_sid",
+            handle="sid-app",
+            platform="oss",
+            scope_json=json.dumps({"include": ["https://sid.example.test/"], "exclude": []}),
+            approved_scope_hash="h_sid",
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+        )
+    )
+    shared = cfg.work_dir / "tgt_sid" / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_target(
+        Target(
+            target_id="tgt_sid",
+            program_id="prg_sid",
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path="https://sid.example.test/",
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+
+    class _FakeIpc:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def create_chat(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.n += 1
+            return {"chatId": f"chat_{self.n}", "sessionId": f"sess_{self.n}"}
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def list_chats(self) -> list[dict[str, Any]]:
+            return []
+
+    launcher = Launcher(store, _FakeIpc(), cfg)
+
+    # 1. Airgap web branch (`droid`)
+    run_airgap, tok_airgap = launcher.new_run("tgt_sid", "web_deep", "droid", "custom:deepseek")
+    asyncio.run(launcher.launch(run_airgap, tok_airgap))
+    got_airgap = store.get_run(str(run_airgap["run_id"]))
+    assert got_airgap is not None
+    assert got_airgap["chat_id"] == "chat_1"
+    assert got_airgap["session_id"] == "sess_1"
+
+    # 2. on_host branch (`antigravity`)
+    run_host, tok_host = launcher.new_run("tgt_sid", "final_gate", "antigravity", "gemini-4-neon")
+    asyncio.run(launcher.launch(run_host, tok_host))
+    got_host = store.get_run(str(run_host["run_id"]))
+    assert got_host is not None
+    assert got_host["chat_id"] == "chat_2"
+    assert got_host["session_id"] == "sess_2"
+
+
+def test_orchestrator_async_session_id_token_count_precompact_steer_and_hard_rotation(tmp_path: Path) -> None:
+    """Turn 41: real Zeron `create_chat()` returns only `chatId` (no `sessionId`); Orchestrator must resolve
+    Droid's async `session_id` via `cap_token_hash` or `WatchChats.harnessSessionId`, read live context tokens,
+    steer at >=110k (`pre_compaction_handoff`), and hard-rotate if the sprint climbs past >=145k or ignores the steer."""
+    import asyncio
+    import hashlib
+    from hackbot.core.models import Run
+    from hackbot.runtime.orchestrator import Orchestrator
+
+    sessions_dir = tmp_path / "factory-sessions"
+    class _GraphCfg(HackbotConfig):
+        web_variant: str = "var-07-graph"
+
+    cfg = _GraphCfg(
+        data_dir=tmp_path / "data",
+        var_dir=tmp_path / "var",
+        work_dir=tmp_path / "work",
+        droid_sessions_dir=sessions_dir,
+    )
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    now = utc_now_iso()
+    store.upsert_program(
+        Program(
+            program_id="prg_rot",
+            handle="rot-app",
+            platform="oss",
+            scope_json=json.dumps({"include": ["https://rot.example.test/"], "exclude": []}),
+            approved_scope_hash="h_rot",
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+        )
+    )
+    shared = cfg.work_dir / "tgt_rot" / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_target(
+        Target(
+            target_id="tgt_rot",
+            program_id="prg_rot",
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path="https://rot.example.test/",
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+
+    cap_tok = "hb_live_cap_token_for_rot_test"
+    store.insert_run(
+        Run(
+            run_id="run_rot_1",
+            target_id="tgt_rot",
+            role="web_deep",
+            harness="droid",
+            model_id="m",
+            model_family="deepseek",
+            script_mode="on",
+            status="running",
+            chat_id="chat_rot_1",
+            session_id=None,  # Realistic: Zeron create_chat() returns chatId only!
+            last_progress_at=now,
+            started_at=now,
+            cap_token_hash=hashlib.sha256(cap_tok.encode("utf-8")).hexdigest(),
+        )
+    )
+
+    # Write Droid's `.settings.json` under the role's notes slug directory with matching hbCapToken + 115k ctx tokens
+    notes_dir = cfg.work_dir / "tgt_rot" / "notes" / "web_deep"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    slug_dir = sessions_dir / str(notes_dir).replace("/", "-")
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    sf = slug_dir / "sess_async_1.settings.json"
+    sf.write_text(
+        json.dumps(
+            {
+                "hbCapToken": cap_tok,
+                "lastCallTokenUsage": {"inputTokens": 90_000, "cacheReadTokens": 25_000},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeIpc:
+        def __init__(self) -> None:
+            self.commands: list[tuple[str, dict[str, Any]]] = []
+            self.chats: list[dict[str, Any]] = []
+
+        async def command(self, chat_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
+            self.commands.append((chat_id, cmd))
+            return {"ok": True}
+
+        async def list_chats(self) -> list[dict[str, Any]]:
+            return list(self.chats)
+
+    ipc = _FakeIpc()
+    orch = Orchestrator(store, ipc, config=cfg, target_ids=["tgt_rot"], notifier=lambda *a: None)
+    run = store.get_run("run_rot_1")
+    assert run is not None and run["session_id"] is None
+
+    # 1. First steer check resolves session_id asynchronously, persists it in SQLite, reads 115k tokens, and steers!
+    asyncio.run(orch._maybe_steer_web_hunter(run, now=1_000_000.0))
+    refreshed = store.get_run("run_rot_1")
+    assert refreshed is not None and refreshed["session_id"] == "sess_async_1"
+    assert orch._droid_session_context_tokens(refreshed) == 115_000
+    assert len(ipc.commands) == 1 and ipc.commands[0][1]["kind"] == "steer"
+    assert "115,000" in ipc.commands[0][1]["prompt"]
+    events = [json.loads(ln) for ln in cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e.get("kind") == "hunter_steered" and e.get("trigger") == "pre_compaction_handoff" for e in events)
+
+    # 2. If the sprint ignores the soft steer and climbs to 150k tokens, hard rotation backstop interrupts & closes it!
+    sf.write_text(
+        json.dumps(
+            {
+                "hbCapToken": cap_tok,
+                "lastCallTokenUsage": {"inputTokens": 10_000, "cacheReadTokens": 140_000},
+            }
+        ),
+        encoding="utf-8",
+    )
+    asyncio.run(orch._maybe_steer_web_hunter(refreshed, now=1_000_030.0))
+    assert any(cmd["kind"] == "interrupt" for _, cmd in ipc.commands)
+    assert store.get_run("run_rot_1")["status"] == "done"
+    events2 = [json.loads(ln) for ln in cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e.get("kind") == "graph_sprint_rotated" and e.get("reason") == "pre_compaction_hard_limit_150000" for e in events2)
+
+    # 3. Also verify WatchChats `harnessSessionId` resolution path when `.settings.json` has no hbCapToken (e.g. on_host)
+    store.insert_run(
+        Run(
+            run_id="run_rot_2",
+            target_id="tgt_rot",
+            role="web_deep",
+            harness="droid",
+            model_id="m",
+            model_family="deepseek",
+            script_mode="on",
+            status="running",
+            chat_id="chat_rot_2",
+            session_id=None,
+            last_progress_at=now,
+            started_at=now,
+            cap_token_hash="unmatched_hash",
+        )
+    )
+    ipc.chats.append({"id": "chat_rot_2", "harnessSessionId": "sess_from_watchchats"})
+    resolved2 = asyncio.run(orch._ensure_run_session_id(store.get_run("run_rot_2")))
+    assert resolved2 == "sess_from_watchchats"
+    assert store.get_run("run_rot_2")["session_id"] == "sess_from_watchchats"

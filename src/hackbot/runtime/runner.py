@@ -223,7 +223,8 @@ class Launcher:
                 kind="detached", title=title, access="full-access",
             )
             chat_id = str(res.get("chatId") or "")
-            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_title=title)
+            session_id = str(res.get("sessionId") or res.get("harnessSessionId") or "") or None
+            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=session_id, session_title=title)
         else:
             is_web = str(t["surface_type"]) in ("web", "mobile")
             work = None if is_web else work_path(self.cfg, tid, role)
@@ -313,7 +314,8 @@ class Launcher:
                 sandbox=DEFAULT_SANDBOX_LEVEL,
             )
             chat_id = str(res.get("chatId") or "")
-            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_title=title)
+            session_id = str(res.get("sessionId") or res.get("harnessSessionId") or "") or None
+            self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=session_id, session_title=title)
         if not chat_id:
             raise RuntimeError(f"Daemon started no chat for {role}")
         try:  # only where it sits in the sidebar

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
-from hackbot.core.paths import work_path
+from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.gateway.server import send_discord_webhook
@@ -735,13 +736,70 @@ class Orchestrator:
             for p in family
         )
 
-    def _droid_session_context_tokens(self, run: Any) -> int:
+    def _droid_session_slug_dir(self, run: Any) -> Path | None:
+        """Return `~/.factory/sessions/<cwd-slug>` for *run*'s notes directory when it exists on disk."""
+        try:
+            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]))
+            slug = str(npath).replace("/", "-")
+            cand = self.cfg.droid_sessions_dir / slug
+            return cand if cand.is_dir() else None
+        except Exception:
+            return None
+
+    async def _ensure_run_session_id(self, run: Any) -> str:
+        """Resolve and persist Droid's `session_id` for *run* when `create_chat` did not return one synchronously.
+
+        Zeron's `Mutate(op="createChat")` + `QueueCommand` returns only `chatId`; Droid mints the
+        underlying session UUID asynchronously (`harnessSessionId` in Zeron `WatchChats`, and
+        `<session_id>.settings.json` with matching `sha256(hbCapToken) == runs.cap_token_hash`).
+        """
+        existing = str(run["session_id"] or "").strip()
+        if existing:
+            return existing
+        rid = str(run["run_id"])
+        cap_hash = str(run["cap_token_hash"] or "").strip()
+        resolved = ""
+
+        # 1. Fast 0-RPC local match via unique per-run `hbCapToken` inside Droid's `.settings.json`.
+        if cap_hash and self.cfg.droid_sessions_dir.is_dir():
+            slug_dir = self._droid_session_slug_dir(run)
+            search_files = list(slug_dir.glob("*.settings.json")) if slug_dir is not None else list(self.cfg.droid_sessions_dir.rglob("*.settings.json"))
+            for sf in search_files:
+                try:
+                    data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    continue
+                tok = str(data.get("hbCapToken") or "") if isinstance(data, dict) else ""
+                if tok and hashlib.sha256(tok.encode("utf-8")).hexdigest() == cap_hash:
+                    resolved = sf.stem.removesuffix(".settings")
+                    break
+
+        # 2. Live Zeron `WatchChats` lookup (`chat["harnessSessionId"]`) for non-airgap or early-turn runs.
+        if not resolved and run["chat_id"] and hasattr(self.ipc, "list_chats"):
+            chat_id = str(run["chat_id"])
+            with contextlib.suppress(Exception):
+                chats = await self.ipc.list_chats()
+                for c in chats or ():
+                    if isinstance(c, dict) and (c.get("id") == chat_id or c.get("chatId") == chat_id):
+                        cand = str(c.get("harnessSessionId") or c.get("sessionId") or "").strip()
+                        if cand:
+                            resolved = cand
+                        break
+
+        if resolved:
+            self.store.set_run_session(rid, session_id=resolved)
+        return resolved
+
+    def _droid_session_context_tokens(self, run: Any, *, session_id: str | None = None) -> int:
         """Read latest context fill (`inputTokens + cacheReadTokens`) from Droid's session `.settings.json`."""
-        sess_id = str(run["session_id"] or "").strip()
+        sess_id = str(session_id or run["session_id"] or "").strip()
         if not sess_id:
             return 0
         try:
-            for sf in self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"):
+            slug_dir = self._droid_session_slug_dir(run)
+            direct = (slug_dir / f"{sess_id}.settings.json") if slug_dir is not None else None
+            candidates = [direct] if (direct is not None and direct.is_file()) else list(self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"))
+            for sf in candidates:
                 data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
                 last = data.get("lastCallTokenUsage") or {}
                 if isinstance(last, dict):
@@ -793,21 +851,43 @@ class Orchestrator:
             state = self._web_watchdog_state.setdefault(rid, {})
             is_graph = str(getattr(self.cfg, "web_variant", "")) == "var-07-graph"
 
-            # Boundary 3 (var-07-graph pre-compaction handoff): checkpoint before context compaction hits (~110k tokens).
-            if is_graph and not state.get("precompact_sent"):
-                ctx_tokens = self._droid_session_context_tokens(run)
-                if ctx_tokens >= 110_000:
-                    state["precompact_sent"] = True
-                    state["last_steer_ts"] = now
-                    close_prompt = (
-                        f"[Graph Pre-Compaction Handoff] Context window reached {ctx_tokens:,} tokens. "
-                        "Before compaction can occur, record any confirmed primitives/ruled-out mechanisms via `hb graph` / `hb fact add`, "
-                        "emit your single fenced ```json outcome block (`PROVED|FALSIFIED|PARTIAL_PRIMITIVE|BLOCKED_NEEDING`), and end this turn now "
-                        "so the Graph Scheduler can hand off to a fresh session."
-                    )
-                    await self.ipc.command(chat_id, {"kind": "steer", "prompt": close_prompt})
-                    self.store.append_event("hunter_steered", {"run_id": rid, "target_id": tid, "role": role, "trigger": "pre_compaction_handoff"})
-                    return
+            # Always resolve & persist Droid's async session_id (`harnessSessionId` / `.settings.json`) for live telemetry.
+            sess_id = await self._ensure_run_session_id(run)
+
+            # Boundary 3 (var-07-graph pre-compaction handoff + hard rotation backstop):
+            # - Soft checkpoint steer at >= 110k context tokens (before compaction hits).
+            # - Hard rotation if the sprint ignores the soft steer and reaches >= 145k tokens or > 120s past steer.
+            if is_graph:
+                ctx_tokens = self._droid_session_context_tokens(run, session_id=sess_id)
+                if not state.get("precompact_sent"):
+                    if ctx_tokens >= 110_000:
+                        state["precompact_sent"] = True
+                        state["precompact_sent_ts"] = now
+                        state["last_steer_ts"] = now
+                        close_prompt = (
+                            f"[Graph Pre-Compaction Handoff] Context window reached {ctx_tokens:,} tokens. "
+                            "Before compaction can occur, record any confirmed primitives/ruled-out mechanisms via `hb graph` / `hb fact add`, "
+                            "emit your single fenced ```json outcome block (`PROVED|FALSIFIED|PARTIAL_PRIMITIVE|BLOCKED_NEEDING`), and end this turn now "
+                            "so the Graph Scheduler can hand off to a fresh session."
+                        )
+                        await self.ipc.command(chat_id, {"kind": "steer", "prompt": close_prompt})
+                        self.store.append_event(
+                            "hunter_steered",
+                            {"run_id": rid, "target_id": tid, "role": role, "trigger": "pre_compaction_handoff", "ctx_tokens": ctx_tokens},
+                        )
+                        log.info(
+                            "hunter_steered target=%s run=%s role=%s trigger=pre_compaction_handoff ctx_tokens=%d",
+                            tid,
+                            rid,
+                            role,
+                            ctx_tokens,
+                        )
+                        return
+                else:
+                    sent_ts = float(state.get("precompact_sent_ts") or now)
+                    if ctx_tokens >= 145_000 or (now - sent_ts) >= 120.0:
+                        await self._rotate_graph_sprint(run, reason=f"pre_compaction_hard_limit_{ctx_tokens}")
+                        return
 
             decision = watchdog.evaluate_web_hunter_steer(self.store, self.cfg, run, now=now, state=state)
             if decision is None:
