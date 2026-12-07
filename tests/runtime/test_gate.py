@@ -166,3 +166,22 @@ def test_cli_status_json(tmp_path: Path) -> None:
     st = subprocess.run([sys.executable, "-m", "hackbot", "status", "--json"], cwd=repo_root, env=env, capture_output=True, text=True, check=True)
     out = json.loads(st.stdout)
     assert out["ok"] is True and out["candidates"] == [] and out["reports"] == []
+
+
+def test_reconcile_expired_records_terminal_outcome_once_when_auto_submit_disabled(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    rid = _report(store, minutes=0, platform="hackerone", filing=("approve", None))
+    store.conn.execute("UPDATE reports SET auto_submit_after=? WHERE report_id=?", (utc_now_iso(-5), rid))
+    store.conn.commit()
+    filer = gate.Filer(store, tmp_cfg, submitter=FakeSubmitter())  # type: ignore[arg-type]
+
+    first = filer.reconcile_expired(auto_submit_enabled=False)
+    second = filer.reconcile_expired(auto_submit_enabled=False)
+    assert first == [{"report_id": rid, "outcome": "expired", "reason": "auto_submit_disabled"}]
+    assert second == []
+    rep = store.get_report(rid)
+    assert "auto-submit disabled" in str(rep["submit_note"])
+    events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    exp_events = [e for e in events if e.get("kind") == "auto_submit_expired"]
+    assert len(exp_events) == 1 and exp_events[0]["report_id"] == rid

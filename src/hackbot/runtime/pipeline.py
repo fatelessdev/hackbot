@@ -225,9 +225,12 @@ def record_verdict(
 def record_filing(store: HuntStore, report_id: str, decision: str, why: str | None, severity: str) -> str:
     """Agent 4's word on whether its report may be filed. The host still holds what is under the target's bar;
     nothing is filed before the Operator's ten minutes pass (`gate.Filer`)."""
+    from hackbot.runtime.gate import PLATFORMS
+
     rep = store.get_report(report_id)
     cand = store.get_candidate(int(rep["cand_id"]))
     tgt = store.get_target(str(cand["target_id"]))
+    prog = store.get_program(str(tgt["program_id"])) if tgt is not None else None
     floor = severity_floor(str(tgt["campaign_mode"]))
     allowed = ("medium", "high", "critical") if floor == "Medium+" else ("low", "medium", "high", "critical")
     verdict, note = ("SUBMIT_APPROVED", None) if decision == "approve" else ("HOLD", (why or "").strip())
@@ -235,6 +238,7 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         verdict, note = "HOLD", "Not cleared to file: the report is empty."
     if verdict == "SUBMIT_APPROVED" and severity not in allowed:
         verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
+    platform = str(prog["platform"]) if prog is not None else ""
     if verdict == "SUBMIT_APPROVED":
         store.set_final_look(
             report_id, verdict=verdict, note=None,
@@ -242,6 +246,14 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         )
     else:
         store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+    if verdict != "SUBMIT_APPROVED" or platform not in PLATFORMS:
+        store.clear_auto_submit_after(report_id)
+        skip_reason = (
+            "held_for_operator"
+            if verdict != "SUBMIT_APPROVED"
+            else f"non_bounty_platform_{platform or 'none'}"
+        )
+        store.append_event("auto_submit_skipped", {"report_id": report_id, "reason": skip_reason})
     store.append_event("final_look", {"report_id": report_id, "verdict": verdict})
     return "; cleared to file after the Operator's ten minutes" if verdict == "SUBMIT_APPROVED" else f"; held for the Operator: {note}"
 

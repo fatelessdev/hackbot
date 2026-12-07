@@ -19,7 +19,7 @@ Host Stage 0 already collected scoped routes, JS bundles/sourcemaps, GraphQL ops
   - Core tools (always loaded in `Script`): `tools.hb_state` (`status`, `scope`, `obs_get`, `obs_list`, `fact_*`, `obj_*`, `session_set`, `session_check`, `session_list`, `evidence_index`) and `tools.hb_finding` (`candidate_*`, `verdict_set`). (`Script` uses Web globals like `atob`/`TextEncoder`, no Node `Buffer` — use `hb jwt` or `python3` for base64/binary.)
   - Deferred tools (load via `ToolSearch` or run `hb` CLI): `hb_sweep_authz_fk_workflow` (`hb sweep`), `hb_race_burst` (`hb race`), `hb_oob_canary` (`hb oob`), `hb_js_decompile` (`hb js mirror|decompile|extract`).
   - Offline CLIs: `hb jwt inspect --actor user_a` (only when `hb session list` shows `auth_kind: jwt`), `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'`, `hb proto decode <flow_id|path>`.
-  - Store helper files/scripts in `<notes folder>/scratch/` rather than `/tmp` (`/tmp` is ephemeral inside shell commands); never inspect `var/flows/`, `var/twins/`, or `/opt/hb-tools/bin/hb`.
+  - Store helper files/scripts in `<notes folder>/scratch/` for Read/Write tools (shell `/tmp` persists per role in `<notes>/.tmp`); never inspect `var/flows/`, `var/twins/`, or `/opt/hb-tools/bin/hb`.
 - **Offline analysis (`0 RPS`):** Use `Read`/`Grep`/`Glob` and `rg`/`ast-grep` on `<shared>/js/` (or `<shared>/site-repo/`). Load matching `bb-web-*` micro-skills when GraphQL, OAuth/SSO, React/SPA, races/SSRF, or JWT/Protobuf appear.
 
 ## 3. High-Value Seams, Active Chaining & Proof Bar

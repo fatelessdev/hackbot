@@ -179,7 +179,7 @@ hb js extract                                     # jsluice + ast-grep + offline
 
 # Offline JWT/JOSE & Protobuf/gRPC Analysis (0 RPS)
 hb jwt inspect [--actor <actor> | <token>]
-hb jwt tamper [--actor <actor> | <token>] --mode <alg_none|hs256|kid|jku|claim> [--claims-json '{...}']
+hb jwt tamper [--actor <actor> | <token>] --mode <alg_none|hs256|kid|jku|claim> [--claims-json '{...}'] [--jku-url <url>]
 hb proto decode <flow_id|data>                    # blackboxprotobuf schema-free decode
 
 # Host Stage 0 Deterministic Collector (subfinder + passive gau + curated .well-known/OpenAPI + Browser A + JS unpack)

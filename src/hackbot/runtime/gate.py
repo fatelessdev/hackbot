@@ -68,6 +68,39 @@ class Filer:
                 self.notifier("Hackbot couldn't file a report", {"report_id": rep["report_id"], "error": str(exc)})
         return done
 
+    def reconcile_expired(self, *, auto_submit_enabled: bool = True) -> list[dict[str, Any]]:
+        """Record a deterministic terminal outcome whenever a pending report's `auto_submit_after` deadline
+        has passed without a submission (never leave expired deadlines silently pending with no event)."""
+        now_ts = parse_iso_ts(utc_now_iso())
+        outcomes: list[dict[str, Any]] = []
+        for rep in self.store.list_reports(operator_status="pending"):
+            due = rep["auto_submit_after"]
+            if not due or rep["submit_note"]:
+                continue
+            if now_ts < parse_iso_ts(str(due)):
+                continue
+            rid = str(rep["report_id"])
+            if rep["neon_verdict"] != "SUBMIT_APPROVED":
+                reason = f"neon_verdict_{str(rep['neon_verdict'] or 'none').lower()}"
+                self.store.clear_auto_submit_after(rid)
+                self.store.append_event("auto_submit_skipped", {"report_id": rid, "reason": reason})
+                outcomes.append({"report_id": rid, "outcome": "skipped", "reason": reason})
+                continue
+            _rep, _cand, _tgt, prog, _v = _context(self.store, rid)
+            platform = str(prog["platform"]) if prog is not None else ""
+            if platform not in PLATFORMS:
+                reason = f"non_bounty_platform_{platform or 'none'}"
+                self.store.clear_auto_submit_after(rid)
+                self.store.append_event("auto_submit_skipped", {"report_id": rid, "reason": reason})
+                outcomes.append({"report_id": rid, "outcome": "skipped", "reason": reason})
+                continue
+            if not auto_submit_enabled:
+                note = "Auto-submit deadline passed with auto-submit disabled; waiting for Operator."
+                self.store.set_submit_note(rid, note)
+                self.store.append_event("auto_submit_expired", {"report_id": rid, "reason": "auto_submit_disabled"})
+                outcomes.append({"report_id": rid, "outcome": "expired", "reason": "auto_submit_disabled"})
+        return outcomes
+
     def _file(self, rep: Any, prog: Any, v: Any) -> dict[str, Any]:
         rid = str(rep["report_id"])
         # Said first: if this process dies after the click, the note stops a second report. Claimed in one statement,

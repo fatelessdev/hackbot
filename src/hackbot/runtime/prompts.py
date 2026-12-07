@@ -83,7 +83,7 @@ HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N>",
     "hb obs get <flow_id>   # returns full unredacted headers & body directly (never read var/flows/ or /opt/hb-tools/bin/hb)",
-    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved (keep scratch files in <notes folder>/scratch/, not /tmp)',
+    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved (keep Read/Write scratch files in <notes folder>/scratch/)',
 ]
 HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate show <N>",

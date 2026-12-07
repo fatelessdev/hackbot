@@ -250,6 +250,7 @@ class Orchestrator:
         self._follow()  # the person's latest word, read again right before anything is filed
         if self.hunting and self.auto_submit:
             await asyncio.to_thread(self.filer.file_due)
+        await asyncio.to_thread(self.filer.reconcile_expired, auto_submit_enabled=bool(self.hunting and self.auto_submit))
 
     def _follow(self) -> None:
         """Hackbot HQ's settings, read each turn. Pausing starts nothing new; it never stops a running agent."""

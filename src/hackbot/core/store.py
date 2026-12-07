@@ -1041,7 +1041,7 @@ class HuntStore:
 
     # ------------------------------------------------------------------ reports
     def add_report(
-        self, *, cand_id: int, written_by: str, title: str, markdown: str, self_proved: bool, auto_submit_after: str
+        self, *, cand_id: int, written_by: str, title: str, markdown: str, self_proved: bool, auto_submit_after: str | None
     ) -> str:
         rid = new_ulid("rep_")
         self.conn.execute(
@@ -1112,6 +1112,10 @@ class HuntStore:
 
     def set_submit_note(self, report_id: str, note: str) -> None:
         self.conn.execute("UPDATE reports SET submit_note=? WHERE report_id=?", (note, report_id))
+        self.conn.commit()
+
+    def clear_auto_submit_after(self, report_id: str) -> None:
+        self.conn.execute("UPDATE reports SET auto_submit_after=NULL WHERE report_id=?", (report_id,))
         self.conn.commit()
 
     # --------------------------------------------------- v8 OOB probes & hits

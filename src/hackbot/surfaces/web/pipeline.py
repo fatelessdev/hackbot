@@ -9,6 +9,7 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core import cvss
 from hackbot.core.paths import notes_path
 from hackbot.core.redact import redact_text
 from hackbot.core.store import HuntStore
@@ -20,6 +21,55 @@ if TYPE_CHECKING:
 
 WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "jury", "chainer", "final_gate"})
 _VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
+_CVSS_IN_TEXT_RE = re.compile(r"CVSS:3\.1/[A-Za-z0-9:/]+")
+
+
+def _sync_report_cvss_metadata(
+    markdown: str,
+    *,
+    severity: str,
+    cvss_vector: str,
+    cwe: str,
+    decision: str,
+    hold_reason: str | None,
+) -> str:
+    """Ensure every finalized web report markdown body carries the authoritative Final Gate CVSS 3.1
+    vector + score, severity, CWE, and Neon HOLD/rescoring rationale so readers never miss them."""
+    body = markdown.rstrip()
+    norm_vec = ""
+    score_str = ""
+    if cvss_vector.strip():
+        try:
+            norm_vec = cvss.normalize(cvss_vector)
+            score_str = f"{cvss.base_score(norm_vec):.1f}"
+        except cvss.CvssError:
+            norm_vec = cvss_vector.strip()
+
+    existing_vecs = set(_CVSS_IN_TEXT_RE.findall(body))
+    needs_scoring = bool(norm_vec and (norm_vec not in existing_vecs or len(existing_vecs - {norm_vec}) > 0))
+    if not existing_vecs and not norm_vec and (severity or cwe):
+        needs_scoring = True
+
+    lines: list[str] = []
+    if needs_scoring:
+        parts: list[str] = []
+        if severity:
+            parts.append(f"**Severity:** {severity}")
+        if norm_vec:
+            score_part = f" ({score_str})" if score_str else ""
+            parts.append(f"**CVSS 3.1:** `{norm_vec}`{score_part}")
+        if cwe:
+            parts.append(f"**CWE:** {cwe}")
+        if parts:
+            lines.append("- " + " | ".join(parts))
+
+    clean_hold = " ".join(str(hold_reason or "").split()).strip()
+    if decision == "hold" and clean_hold and clean_hold not in body:
+        lines.append(f"- **Final Gate Decision:** HOLD — {clean_hold}")
+
+    if not lines:
+        return markdown
+    return f"{body}\n\n## Final Gate Scoring\n" + "\n".join(lines) + "\n"
 
 
 def record_web_verdict(
@@ -97,7 +147,15 @@ def record_web_verdict(
     filed = ""
     if route.needs_report and report is not None and filing is not None:
         decision, hold_reason = filing
-        title, markdown = redact_text(report[0]), redact_text(report[1])
+        synced_md = _sync_report_cvss_metadata(
+            report[1],
+            severity=str(fields.get("severity") or "").strip(),
+            cvss_vector=str(fields.get("cvss_vector") or "").strip(),
+            cwe=str(fields.get("cwe") or "").strip(),
+            decision=decision,
+            hold_reason=hold_reason,
+        )
+        title, markdown = redact_text(report[0]), redact_text(synced_md)
         rid = store.add_report(
             cand_id=cand_id,
             written_by=str(route.final_by or "final_gate"),
@@ -186,8 +244,8 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full unredacted headers & bodies; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/` rather than `/tmp`). "
-        f"Tighten `{rep_file}` if needed, then write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
+        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full unredacted headers & bodies; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/` for Read/Write tools). "
+        f"Tighten `{rep_file}` if needed (include your final Severity, CVSS 3.1 vector, and CWE in the report body), then write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
         f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: high`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
         f"and run `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold --hold-reason \"...\"`, or `hb verdict {cid} drop --rule ... --reason \"...\"`)."
     )

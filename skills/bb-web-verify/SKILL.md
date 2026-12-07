@@ -15,7 +15,7 @@ Protect researcher Signal and Reputation. Treat every hunter claim as guilty unt
 2. **Negative Control:** Evidence proves the resource/action is not intentionally public, self-owned, or a harmless `EMPTY_200_NOOP` (e.g., `user_a` read-back proves `user_b`'s mutation persisted; unauth/baseline returns `401`/`403`).
 3. **Scope, Exclusions & `Judged by its Patch`:** Check `hb scope`. Ask: *what is the real fix?* Drop if the fix is an excluded class (missing headers/CSP/HSTS, self-XSS, clickjacking, logout CSRF, email enumeration, rate-limit/DoS, admin-trust, intended multi-tenant visibility).
 4. **Observed-Impact CVSS 3.1 Only:** Score `C`/`I`/`A`/`S:C` strictly from what the proof directly demonstrated — never from hypothetical downstream impact (e.g., bare OOB DNS ping alone is NOT High SSRF without internal data/action proof). Reflect real `AV`/`AC`/`PR`/`UI`.
-5. **Re-Probe & Scratch Discipline:** Pass A replays **at most once** only when safe/idempotent (`final_gate` is strictly read-only). Put temp notes/scripts inside `<notes folder>/scratch/`, never `/tmp`.
+5. **Re-Probe & Scratch Discipline:** Pass A replays **at most once** only when safe/idempotent (`final_gate` is strictly read-only). Put temp notes/scripts inside `<notes folder>/scratch/` for Read/Write tools (shell `/tmp` maps to `<notes>/.tmp`).
 
 ## 2. Verdicts & `primitive_summary` Discipline (Pass A)
 Submit via `hb verdict <N> <notes>/verdict-<N>.md`:
@@ -26,7 +26,7 @@ Submit via `hb verdict <N> <notes>/verdict-<N>.md`:
 
 ## 3. Final Filing Gate (`final_gate` — Fresh Neon Per Finding)
 1. Audit raw evidence independently via `hb scope`, `hb candidate show <N>`, and `hb obs get <flow_id>` — do not trust upstream prose.
-2. Confirm strict redaction (zero local paths, zero live tokens/emails) in `report-<N>.md` and triager-ready reproduction steps.
+2. Confirm strict redaction (zero local paths, zero live tokens/emails), authoritative Severity/CVSS 3.1/CWE in `report-<N>.md`, and triager-ready reproduction steps.
 3. Decide & run `hb verdict <N> verdict-<N>.md` with YAML frontmatter (`verdict`, `proof_flows`, `control_flows`, `severity`, `cvss`, `cwe`, `reason`):
    - `--report report-<N>.md --file approve` **only** if you would stake your own reputation on filing as-is before the 10-minute auto-submit timer.
    - `--report report-<N>.md --file hold --hold-reason "..."` for any policy ambiguity, possible duplicate, or borderline impact.

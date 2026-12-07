@@ -570,3 +570,60 @@ def test_dispatch_web_target_respawns_after_errored_hunter_runs(store: HuntStore
     dispatch_fn(orch, tid)
     assert "web_broad" in orch.spawned and "web_deep" in orch.spawned
     assert store.get_target(tid)["status"] != "done"
+
+
+def test_final_gate_hold_report_syncs_authoritative_cvss_and_clears_auto_submit_deadline(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    deep_run = seed_run(store, run_id="run_deep_cvss", target_id=tid, role="web_deep")
+    fg_run = seed_run(store, run_id="run_fg_cvss", target_id=tid, role="final_gate")
+    deep_run = store.get_run("run_deep_cvss")
+    fg_run = store.get_run("run_fg_cvss")
+
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=deep_run,
+        title="Cleartext session cookie over HTTP",
+        locations=["GET /api/v1/me"],
+        shipped_version="live",
+        attacker_story="Cookie accepted over HTTP",
+    )
+    record_web_verdict(
+        store,
+        deep_run,
+        cid,
+        "proved",
+        "Upstream proof",
+        severity="medium",
+        cvss_vector="CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:N",  # 6.8
+        cwe="CWE-614",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_1"], "control_flows": ["flow_2"]}),
+    )
+    store.set_current_cand("run_fg_cvss", cid)
+    record_web_verdict(
+        store,
+        store.get_run("run_fg_cvss"),
+        cid,
+        "proved",
+        "Reads only; reduced integrity to N",
+        report=("Cleartext session cookie over HTTP", "# Cleartext session cookie over HTTP\n\n## Summary\nReads only."),
+        filing=("hold", "Hardening class; CVSS reduced from 6.8 to 5.3."),
+        severity="medium",
+        cvss_vector="CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:N/A:N",  # 5.3
+        cwe="CWE-614",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_1"], "control_flows": ["flow_2"]}),
+    )
+
+    rep = store.report_for(cid)
+    assert rep is not None
+    assert rep["neon_verdict"] == "HOLD"
+    assert rep["auto_submit_after"] is None
+    assert "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:N/A:N" in rep["markdown"]
+    assert "(5.3)" in rep["markdown"]
+    assert "HOLD" in rep["markdown"]
+    assert "CWE-614" in rep["markdown"]
+    events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    ev_reasons = [e.get("reason") for e in events if e.get("kind") == "auto_submit_skipped"]
+    assert "held_for_operator" in ev_reasons

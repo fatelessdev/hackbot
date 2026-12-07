@@ -176,6 +176,8 @@ def test_oob_allocates_a_canary_and_polls_new_interactions_once(
         probe_id = allocated["probe_id"]
         canary1 = allocated["canary_host"]
         assert canary1.endswith(".dcb317ts9rg8mbcav6sg346ij5xxt14aj.oast.fun")
+        assert allocated["canary_https_url"] == f"https://{canary1}"
+        assert "--noproxy" not in allocated["hint"]
 
         allocated2 = gw.handle_rpc({"token": tok, "op": "oob_new", "label": "webhook"})
         assert allocated2["ok"] is True
@@ -268,6 +270,39 @@ def test_jwt_inspect_flags_and_tamper_variants(store: HuntStore, tmp_cfg: Hackbo
     claim_payload = tam["variants"]["claim"]["token"].split(".")[1]
     decoded = json.loads(base64.urlsafe_b64decode(claim_payload + "=" * (-len(claim_payload) % 4)))
     assert decoded["role"] == "admin"
+    assert "jku" not in tam["variants"]
+    assert any("hb oob new" in w for w in tam["warnings"])
+
+
+def test_jwt_jku_uses_registered_oob_canary_and_has_no_unregistered_fallback(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    gw = _mkgw(store, tmp_cfg)
+    token = _jwt({"alg": "RS256", "jku": "https://target.example.com/jwks.json", "typ": "JWT"}, {"sub": "u1"})
+
+    # Without any registered OOB probe or --jku-url, jku tamper fails loudly instead of inventing CANARY.oast.fun
+    missing = gw.handle_rpc({"token": tok, "op": "jwt", "action": "tamper", "jwt": token, "mode": "jku"})
+    assert missing["ok"] is False
+    assert any("hb oob new" in w for w in missing["warnings"])
+
+    # Once a live OOB probe is registered in SQLite, jwt tamper resolves its canary_host automatically
+    store.add_oob_probe(
+        target_id=tid,
+        run_id="run_wb",
+        label="jwt-jku",
+        canary_host="p123456abcdef.dcb3bp8ib7grueiph460s1fjmtbbm6h8w.oast.me",
+    )
+    resolved = gw.handle_rpc({"token": tok, "op": "jwt", "action": "tamper", "jwt": token, "mode": "jku"})
+    assert resolved["ok"] is True
+    assert resolved["variants"]["jku"]["jku_url"] == "https://p123456abcdef.dcb3bp8ib7grueiph460s1fjmtbbm6h8w.oast.me/jwks.json"
+    jku_hdr = json.loads(
+        base64.urlsafe_b64decode(
+            resolved["variants"]["jku"]["token"].split(".")[0] + "=" * (-len(resolved["variants"]["jku"]["token"].split(".")[0]) % 4)
+        )
+    )
+    assert jku_hdr["jku"] == "https://p123456abcdef.dcb3bp8ib7grueiph460s1fjmtbbm6h8w.oast.me/jwks.json"
 
 
 # --------------------------------------------------------------------------- Protobuf

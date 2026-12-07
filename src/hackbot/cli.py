@@ -379,7 +379,9 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         surface = str(t["surface_type"])
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
-            result = driver_for(surface).coverage_check(cfg, store, args.target, role=role)
+            result = driver_for(surface).coverage_check(
+                cfg, store, args.target, role=role, transcript_path=hook.get("transcript_path")
+            )
             if result.get("block"):
                 store.append_event(
                     "coverage_block",
@@ -388,6 +390,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                         "surface": surface,
                         "role": role,
                         "unread": len(result.get("unread") or []),
+                        "open_todos": len(result.get("open_todos") or []),
                     },
                 )
                 return {
@@ -401,6 +404,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                     "surface": surface,
                     "role": role,
                     "unread": len(result.get("unread") or []),
+                    "open_todos": len(result.get("open_todos") or []),
                 },
             )
             return None
@@ -906,6 +910,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "claim"))
     jwt_t.add_argument("--claims-json", default=None)
     jwt_t.add_argument("--pubkey-file", default=None)
+    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku (defaults to latest hb oob probe)")
 
     pr_p = _add("proto", help="Offline Protobuf/gRPC wire decoder")
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
@@ -1208,6 +1213,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             mode=args.mode,
             claims=claims,
             pubkey_file=_abs(args.pubkey_file),
+            jku_url=args.jku_url,
         )
     if cmd == "proto":
         return cl.call("proto", action="decode", data=args.data)

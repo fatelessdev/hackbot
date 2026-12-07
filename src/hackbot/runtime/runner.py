@@ -278,7 +278,7 @@ class Launcher:
                     "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
                     f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
                     "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
-                    "- **Never bypass the proxy** (`--noproxy` / unsetting `HTTP_PROXY`): if the proxy refuses connections, report the failure immediately and stop.\n"
+                    "- **Never bypass the proxy** (never unset proxy env vars, pass proxy-bypass flags, or open direct socket/TLS connections such as `openssl`): if the proxy refuses connections, report the failure immediately and stop.\n"
                 )
             if str(t["surface_type"]) in ("code", "web3"):
                 seeds = load_surface_module("code", "seeds")

@@ -320,11 +320,17 @@ class WebSurfaceDriver:
         return out
 
     def coverage_check(
-        self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        *,
+        role: str | None = None,
+        transcript_path: str | Path | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web.coverage import evaluate_web_coverage
 
-        return evaluate_web_coverage(cfg, store, target_id, role=role)
+        return evaluate_web_coverage(cfg, store, target_id, role=role, transcript_path=transcript_path)
 
     def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
         p = notes_path(cfg, target_id, role)

@@ -271,10 +271,11 @@ def handle_oob_op(
             "probe_id": probe_id,
             "canary_host": canary_host,
             "canary_url": f"http://{canary_host}",
+            "canary_https_url": f"https://{canary_host}",
             "hint": (
-                f"Host interactsh-client is live and registered. Embed {canary_host} (or http://{canary_host}) "
-                f"in target inputs only — do NOT curl the canary yourself or bypass the proxy (--noproxy) — "
-                f"then run: hb oob poll {probe_id}"
+                f"Host interactsh-client is live and registered. Embed {canary_host} (or http://{canary_host} / "
+                f"https://{canary_host}) in target inputs only — never probe the canary yourself or bypass the proxy "
+                f"(no direct curl, unsetting proxy env, or direct socket/TLS tools) — then run: hb oob poll {probe_id}"
             ),
         }
 

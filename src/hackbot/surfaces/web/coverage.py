@@ -11,13 +11,14 @@ Replaces git-file line coverage for `surface_type == "web"`:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from hackbot.core.util import canonical_path_shape, safe_json_loads
+from hackbot.core.util import canonical_path_shape, parse_iso_ts, safe_json_loads
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -78,6 +79,68 @@ def _load_state(path: Path) -> dict[str, Any]:
 def _save_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def extract_open_todos(transcript_path: str | Path | None) -> list[dict[str, str]]:
+    """Return latest `in_progress` or `pending` todos from a Droid session JSONL transcript."""
+    if not transcript_path:
+        return []
+    p = Path(transcript_path)
+    if not p.is_file():
+        return []
+    latest_todos: list[Any] = []
+    try:
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if '"todo_state"' not in line:
+                continue
+            rec = safe_json_loads(line, None)
+            if not isinstance(rec, dict) or rec.get("type") != "todo_state":
+                continue
+            todos_obj = rec.get("todos")
+            if isinstance(todos_obj, dict) and isinstance(todos_obj.get("todos"), list):
+                latest_todos = todos_obj["todos"]
+            elif isinstance(todos_obj, list):
+                latest_todos = todos_obj
+    except OSError:
+        return []
+    open_items: list[dict[str, str]] = []
+    for item in latest_todos:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        content = " ".join(str(item.get("content") or "").split()).strip()
+        if status in ("in_progress", "pending") and content:
+            open_items.append({"status": status, "content": content[:140]})
+    return open_items
+
+
+def _remaining_hunt_minutes(
+    cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
+) -> float | None:
+    """Return remaining hunt budget in minutes if a live budget is active, else None."""
+    budget_m = float(getattr(cfg, "max_hunt_minutes", 0) or 0)
+    budget_file = Path(cfg.var_dir) / "max-hunt-minutes"
+    if budget_file.is_file():
+        try:
+            budget_m = float(budget_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pass
+    if budget_m <= 0:
+        return None
+    run = store.live_run(target_id, role) if role else None
+    if run is None:
+        runs = store.list_runs(target_id=target_id)
+        if role:
+            runs = [r for r in runs if str(r["role"]) == role]
+        run = runs[-1] if runs else None
+    if run is None or not run["started_at"]:
+        return None
+    try:
+        started = parse_iso_ts(str(run["started_at"]))
+    except ValueError:
+        return None
+    elapsed_m = max(0.0, (datetime.now(timezone.utc) - started).total_seconds() / 60.0)
+    return max(0.0, budget_m - elapsed_m)
 
 
 def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
@@ -165,9 +228,14 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
 
 
 def evaluate_web_coverage(
-    cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
+    cfg: "HackbotConfig",
+    store: "HuntStore",
+    target_id: str,
+    *,
+    role: str | None = None,
+    transcript_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Soft coverage gate: at most one advisory stop when gaps or unfiled findings exist; second stop lets hunting finish."""
+    """Soft coverage gate: at most one advisory stop when gaps, unfiled findings, or open todos exist; second stop lets hunting finish."""
     inv = inventory_web_surface(store, target_id)
     sp = state_path(cfg.var_dir, target_id, role=role)
     st = _load_state(sp)
@@ -176,6 +244,7 @@ def evaluate_web_coverage(
     _save_state(sp, st)
 
     gaps_list = list(inv["unread"])
+    open_todos = extract_open_todos(transcript_path)
     cands = store.list_candidates(target_id)
     cands_count = len(cands)
     approved_cands = sum(1 for c in cands if str(c["status"]) == "reported")
@@ -209,9 +278,9 @@ def evaluate_web_coverage(
     unfiled_advisory = cands_count == 0 and (has_probing or has_parked_prims)
     unchained_prim_advisory = has_parked_prims and approved_cands == 0 and cands_count > 0
 
-    if not gaps_list and not unfiled_advisory and not unchained_prim_advisory:
-        store.set_scout_ended(target_id, {"unread": [], "reasons": ""})
-        return {"ok": True, "block": False, "advisory": False, "unread": [], "inventory": inv}
+    if not gaps_list and not unfiled_advisory and not unchained_prim_advisory and not open_todos:
+        store.set_scout_ended(target_id, {"unread": [], "open_todos": [], "reasons": ""})
+        return {"ok": True, "block": False, "advisory": False, "unread": [], "open_todos": [], "inventory": inv}
 
     if stops == 1:
         parts: list[str] = []
@@ -231,6 +300,14 @@ def evaluate_web_coverage(
                 "recorded primitive(s) remain unchained with 0 approved reports — revisit parked primitives "
                 "and cross-tenant / secondary-actor seams before ending the hunt"
             )
+        if open_todos:
+            todo_preview = "; ".join(f"[{td['status']}] {td['content']}" for td in open_todos[:3])
+            rem_m = _remaining_hunt_minutes(cfg, store, target_id, role=role)
+            budget_note = f" (~{rem_m:.0f}m remaining in hunt budget)" if rem_m is not None and rem_m >= 2.0 else ""
+            parts.append(
+                f"{len(open_todos)} open todo(s){budget_note}: {todo_preview} — "
+                "keep probing or explicitly complete/cancel open todos with the verified blocker"
+            )
         reason = (
             "Soft web coverage advisory (first stop): "
             + "; ".join(parts)
@@ -243,13 +320,18 @@ def evaluate_web_coverage(
             "stop_count": stops,
             "reason": reason,
             "unread": gaps_list,
+            "open_todos": open_todos,
             "inventory": inv,
         }
 
-    # Second stop: allow ending and log remaining gaps for HQ visibility.
+    # Second stop: allow ending and log remaining gaps + open todos for HQ visibility.
     store.set_scout_ended(
         target_id,
-        {"unread": gaps_list, "reasons": "Logged on second stop (soft web surface coverage)"},
+        {
+            "unread": gaps_list,
+            "open_todos": open_todos,
+            "reasons": "Logged on second stop (soft web surface coverage)",
+        },
     )
     return {
         "ok": True,
@@ -257,5 +339,6 @@ def evaluate_web_coverage(
         "advisory": False,
         "stop_count": stops,
         "unread": gaps_list,
+        "open_todos": open_todos,
         "inventory": inv,
     }

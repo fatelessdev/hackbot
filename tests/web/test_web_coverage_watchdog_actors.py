@@ -753,3 +753,61 @@ def test_item_c_legacy_3_actor_sqlite_db_migrates_in_place_preserving_existing_s
         assert rows_after == {"user_a", "user_b", "admin", "user_c", "registrar"}
     finally:
         store.close()
+
+
+def test_item_a_coverage_hook_blocks_once_when_todo_in_progress_even_with_zero_unread(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _pid, tid = _make_web(store, prog_id="prg_todo", tid="tgt_todo", handle="todoapp")
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    store.save_session(tid, "user_a", cookies={"s": "a"}, headers={})
+    _insert_obs(store, tid, flow_id="flow_t1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/items", actor="user_a")
+    _insert_obs(store, tid, flow_id="flow_t2", ts=utc_now_iso(), host="api.example.com", path="/api/v1/items", actor="unauth")
+    seed_run(store, run_id="run_todo_deep", target_id=tid, role="web_deep")
+    run = store.get_run("run_todo_deep")
+    store.add_candidate(
+        target_id=tid,
+        reporter=run,
+        title="Filed finding",
+        locations=["GET /api/v1/items"],
+        shipped_version="live",
+        attacker_story="proved",
+    )
+
+    transcript = tmp_path / "web_deep_transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "message", "message": {"role": "assistant", "content": []}})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "todo_state",
+                "todos": {
+                    "todos": [
+                        {"id": "1", "status": "completed", "content": "Map endpoints"},
+                        {"id": "2", "status": "in_progress", "content": "Trade-officer role escalation blocker"},
+                    ]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HACKBOT_DATA_DIR", str(tmp_cfg.data_dir))
+    monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
+    monkeypatch.setenv("HACKBOT_WORK_DIR", str(tmp_cfg.work_dir))
+    monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(transcript)})))
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert out1["decision"] == "block"
+    assert "Trade-officer role escalation blocker" in out1["reason"]
+
+    # Second stop allows ending and persists open_todos into coverage_gaps_json
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(transcript)})))
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    assert capsys.readouterr().out.strip() == ""
+    gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
+    assert len(gaps["open_todos"]) == 1
+    assert gaps["open_todos"][0]["status"] == "in_progress"
