@@ -473,26 +473,22 @@ def test_launcher_persists_session_id_on_both_on_host_and_airgap_branches(tmp_pa
     assert got_host["session_id"] == "sess_2"
 
 
-def test_orchestrator_async_session_id_token_count_precompact_steer_and_hard_rotation(tmp_path: Path) -> None:
-    """Turn 41: real Zeron `create_chat()` returns only `chatId` (no `sessionId`); Orchestrator must resolve
-    Droid's async `session_id` via `cap_token_hash` or `WatchChats.harnessSessionId`, read live context tokens,
-    steer at >=110k (`pre_compaction_handoff`), and hard-rotate if the sprint climbs past >=145k or ignores the steer."""
+def test_orchestrator_async_session_id_telemetry_and_multipath_410_dead_target_breaker(tmp_path: Path) -> None:
+    """Turn 42: Orchestrator resolves Droid's async `session_id` (`hbCapToken` or `WatchChats.harnessSessionId`),
+    reads live context tokens cleanly, ignores single-path 410s, and pauses targets only on >=5 consecutive
+    410 Gone responses across >=2 distinct paths."""
     import asyncio
     import hashlib
-    from hackbot.core.models import Run
+    from hackbot.core.models import Observation, Run
     from hackbot.runtime.orchestrator import Orchestrator
 
     sessions_dir = tmp_path / "factory-sessions"
-    class _GraphCfg(HackbotConfig):
-        web_variant: str = "var-07-graph"
-
-    cfg = _GraphCfg(
+    cfg = HackbotConfig(
         data_dir=tmp_path / "data",
         var_dir=tmp_path / "var",
         work_dir=tmp_path / "work",
         droid_sessions_dir=sessions_dir,
     )
-    cfg.web_variant = "var-07-graph"
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     now = utc_now_iso()
@@ -542,7 +538,6 @@ def test_orchestrator_async_session_id_token_count_precompact_steer_and_hard_rot
         )
     )
 
-    # Write Droid's `.settings.json` under the role's notes slug directory with matching hbCapToken + 115k ctx tokens
     notes_dir = cfg.work_dir / "tgt_rot" / "notes" / "web_deep"
     notes_dir.mkdir(parents=True, exist_ok=True)
     slug_dir = sessions_dir / str(notes_dir).replace("/", "-")
@@ -575,31 +570,67 @@ def test_orchestrator_async_session_id_token_count_precompact_steer_and_hard_rot
     run = store.get_run("run_rot_1")
     assert run is not None and run["session_id"] is None
 
-    # 1. First steer check resolves session_id asynchronously, persists it in SQLite, reads 115k tokens, and steers!
-    asyncio.run(orch._maybe_steer_web_hunter(run, now=1_000_000.0))
+    # 1. Single-path 410s (deprecated endpoint on a live site) must NEVER pause the target!
+    now_ts = 1_700_000_000.0
+    from datetime import datetime, timezone
+
+    def _iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for i in range(5):
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_410_single_{i}",
+                ts=_iso(now_ts - 20 + i),
+                target_id="tgt_rot",
+                actor_profile="user_a",
+                host="rot.example.test",
+                method="GET",
+                path_shape="/api/v1/deprecated",
+                status=410,
+                content_type="application/json",
+                body_hash="gone1",
+                body_len=16,
+                flow_file_ref="/dev/null",
+                entities_json="{}",
+                scope_status="in_scope",
+                unreliable=0,
+            )
+        )
+    asyncio.run(orch._maybe_steer_web_hunter(run, now=now_ts))
     refreshed = store.get_run("run_rot_1")
     assert refreshed is not None and refreshed["session_id"] == "sess_async_1"
     assert orch._droid_session_context_tokens(refreshed) == 115_000
-    assert len(ipc.commands) == 1 and ipc.commands[0][1]["kind"] == "steer"
-    assert "115,000" in ipc.commands[0][1]["prompt"]
-    events = [json.loads(ln) for ln in cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert any(e.get("kind") == "hunter_steered" and e.get("trigger") == "pre_compaction_handoff" for e in events)
+    assert store.get_target("tgt_rot")["status"] == "scouting"
+    assert ipc.commands == []
 
-    # 2. If the sprint ignores the soft steer and climbs to 150k tokens, hard rotation backstop interrupts & closes it!
-    sf.write_text(
-        json.dumps(
-            {
-                "hbCapToken": cap_tok,
-                "lastCallTokenUsage": {"inputTokens": 10_000, "cacheReadTokens": 140_000},
-            }
-        ),
-        encoding="utf-8",
-    )
-    asyncio.run(orch._maybe_steer_web_hunter(refreshed, now=1_000_030.0))
-    assert any(cmd["kind"] == "interrupt" for _, cmd in ipc.commands)
-    assert store.get_run("run_rot_1")["status"] == "done"
-    events2 = [json.loads(ln) for ln in cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert any(e.get("kind") == "graph_sprint_rotated" and e.get("reason") == "pre_compaction_hard_limit_150000" for e in events2)
+    # 2. Multi-path consecutive 410s (>=5 across >=2 distinct paths) trip the general dead-target breaker!
+    for i, path in enumerate(("/api/v1/me", "/api/v1/projects", "/api/v1/me", "/dashboard", "/api/v1/orders")):
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_410_multi_{i}",
+                ts=_iso(now_ts + 1 + i),
+                target_id="tgt_rot",
+                actor_profile="user_a",
+                host="rot.example.test",
+                method="GET",
+                path_shape=path,
+                status=410,
+                content_type="application/json",
+                body_hash="gone2",
+                body_len=16,
+                flow_file_ref="/dev/null",
+                entities_json="{}",
+                scope_status="in_scope",
+                unreliable=0,
+            )
+        )
+    asyncio.run(orch._maybe_steer_web_hunter(refreshed, now=now_ts + 10.0))
+    assert store.get_target("tgt_rot")["status"] == "paused"
+    assert len(ipc.commands) == 1 and ipc.commands[0][1]["kind"] == "steer"
+    assert "410 Gone" in ipc.commands[0][1]["prompt"]
+    events = [json.loads(ln) for ln in cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e.get("kind") == "target_gone_410" for e in events)
 
     # 3. Also verify WatchChats `harnessSessionId` resolution path when `.settings.json` has no hbCapToken (e.g. on_host)
     store.insert_run(

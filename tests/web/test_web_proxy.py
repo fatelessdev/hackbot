@@ -661,3 +661,84 @@ def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
         up["https_srv"].shutdown()
         up["oos_srv"].shutdown()
         up["up_ca"].cleanup()
+
+
+def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path: Path) -> None:
+    """Real loopback wire test: WebScopeProxy MUST decode zstd + gzip responses transparently,
+    drop unsupported `br` from outgoing Accept-Encoding, and normalize persisted flow headers
+    so clients and `hb obs get` never see undecoded binary or stale `Content-Encoding`."""
+    from compression import zstd as stdlib_zstd
+    import gzip
+
+    seen_accept_encodings: list[str] = []
+
+    class CompressedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            ae = self.headers.get("Accept-Encoding") or ""
+            seen_accept_encodings.append(ae)
+            if self.path == "/zstd":
+                raw = stdlib_zstd.compress(b'{"endpoint":"zstd","ok":true,"secret_field":"visible"}')
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "zstd")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/gzip":
+                raw = gzip.compress(b'{"endpoint":"gzip","ok":true}')
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), CompressedHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="comp-lab", urls=[base_url])["target"]
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=True)
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                r_z = client.get(f"{base_url}/zstd", headers={"Accept-Encoding": "gzip, deflate, br, zstd"})
+                assert r_z.status_code == 200
+                assert r_z.json() == {"endpoint": "zstd", "ok": True, "secret_field": "visible"}
+                assert "content-encoding" not in {k.lower() for k in r_z.headers}
+                fid_z = r_z.headers["X-HB-Flow-Id"]
+
+                r_g = client.get(f"{base_url}/gzip", headers={"Accept-Encoding": "gzip, deflate, br, zstd"})
+                assert r_g.status_code == 200
+                assert r_g.json() == {"endpoint": "gzip", "ok": True}
+                fid_g = r_g.headers["X-HB-Flow-Id"]
+
+            # Outgoing Accept-Encoding must never advertise unsupported brotli when brotli is absent
+            assert all("br" not in ae.lower().split(", ") for ae in seen_accept_encodings)
+            assert all("zstd" in ae.lower() for ae in seen_accept_encodings)
+
+            # Persisted flows carry decoded UTF-8 JSON and normalized headers (no stale content-encoding!)
+            for fid, expected_ep, expected_ce in ((fid_z, "zstd", "zstd"), (fid_g, "gzip", "gzip")):
+                obs = store.get_observation(fid)
+                assert obs is not None
+                with gzip.open(str(obs["flow_file_ref"]), "rt", encoding="utf-8") as gz:
+                    flow = json.loads(gz.read())
+                assert json.loads(flow["response_body"])["endpoint"] == expected_ep
+                rh_low = {k.lower(): v for k, v in flow["response_headers"].items()}
+                assert "content-encoding" not in rh_low
+                assert rh_low.get("x-hb-upstream-content-encoding") == expected_ce
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        srv.shutdown()

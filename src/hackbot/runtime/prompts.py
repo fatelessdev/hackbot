@@ -68,13 +68,16 @@ HB_EXAMPLES["tiebreaker"] = [
     'hb verdict <N> proved ... --report <notes folder>/report-<N>.md --file approve --reason "..."',
 ]
 _WEB_HUNTER_EXAMPLES = [
-    'hb session set user_a --cookies-json \'{"session":"..."}\' && hb session check   # register/verify any named actor slug (user_a, user_b, user_c, staff, ...)',
-    'curl -si -H "X-HB-Actor: user_b" "<in-scope-url>"   # HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE auto-exported (never bypass proxy)',
-    "hb scope && hb session list && hb obj list",
+    'hb req GET "<in-scope-url>" --actor user_a   # clean JSON via WebScopeProxy (auto-sets flow_id, Content-Type, strips CDN noise; supports --json, --form, --csrf-from)',
+    'hb session import user_a --from-flow <login_flow_id>   # OR hb session set user_a --cookies-json \'{"session":"..."}\' && hb session check',
+    "hb scope && hb session list && hb obj list && hb obs list --summary",
+    'hb probe "<base-url>" --actor user_a --paths admin,debug,export   # scoped RPS-paced path/mutation/header prober with auto soft-404 collapse',
+    'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction)',
     'hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
+    'hb oob new --label ssrf && hb oob poll --wait 10',
     'hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
-    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML frontmatter: verdict: proved, proof_flows: [flow_...], control_flows: [flow_...], severity: medium, cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe: CWE-639, reason: "..."',
+    'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..."',
 ]
 HB_EXAMPLES["cartographer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["web_broad"] = _WEB_HUNTER_EXAMPLES
@@ -82,13 +85,13 @@ HB_EXAMPLES["web_deep"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N>",
-    "hb obs get <flow_id>   # returns full unredacted headers & body directly (never read var/flows/ or /opt/hb-tools/bin/hb)",
-    'hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved (keep Read/Write scratch files in <notes folder>/scratch/)',
+    "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full headers/body; never read var/flows/ or /opt/hb-tools/bin/hb)",
+    'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
 ]
 HB_EXAMPLES["final_gate"] = [
-    "hb scope && hb candidate show <N>",
-    "hb obs get <flow_id>   # returns full unredacted headers & body directly (never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
-    'hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: high, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
+    "hb scope && hb candidate list && hb candidate show <N>",
+    "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full unredacted headers & body; never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
+    'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical matching CVSS>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]
 
 
@@ -160,6 +163,8 @@ def first_message(
     for key, value in fills.items():
         text = text.replace(key, value)
     parts = [text]
+    if is_web and role in ("web_deep", "verifier", "chainer", "final_gate") and WEB_SECTION["report"] in texts:
+        parts.append("Report format (§8):\n" + texts[WEB_SECTION["report"]])
     if role == "scout_lead":
         sub = texts[SECTION["scout_sub"]]
         for key in ("<target path>", "<shared folder>"):

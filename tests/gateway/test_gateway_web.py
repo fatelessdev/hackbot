@@ -426,7 +426,7 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
     assert obs_g["ok"] is True and "flow_file_ref" not in obs_g["observation"]
     obs_l = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "limit": 10})
     assert obs_l["ok"] is True and all("flow_file_ref" not in row for row in obs_l["observations"])
-    for col in ("routes", "graphql_ops", "flags", "sinks", "flows", "objects", "unknowns", "hypotheses"):
+    for col in ("routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "hypotheses"):
         ei = gw.handle_rpc({"token": tok_fg, "op": "evidence_index", "collection": col, "limit": 100})
         assert ei["ok"] is True and ei["limit"] == 100
 

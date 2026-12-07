@@ -808,38 +808,8 @@ class Orchestrator:
             pass
         return 0
 
-    async def _rotate_graph_sprint(self, run: Any, *, reason: str) -> None:
-        """Cleanly interrupt a stuck or near-compaction Variant 07 sprint and commit a `BLOCKED_NEEDING` checkpoint."""
-        rid = str(run["run_id"])
-        tid = str(run["target_id"])
-        chat_id = str(run["chat_id"] or "")
-        if chat_id:
-            with contextlib.suppress(Exception):
-                await self.ipc.command(chat_id, {"kind": "interrupt"})
-        t = self.store.get_target(tid)
-        facts = (
-            [str(r["summary"]) for r in self.store.search_facts("*", program_id=str(t["program_id"]), limit=8)]
-            if t is not None
-            else []
-        )
-        checkpoint = json.dumps(
-            {
-                "outcome": "BLOCKED_NEEDING",
-                "summary": f"Sprint rotated cleanly by behavioral boundary ({reason}).",
-                "ruled_out": facts[:4],
-                "needs": [f"Alternative mechanism past {reason}"],
-            }
-        )
-        web_pipe = load_surface_module("web", "pipeline")
-        if hasattr(web_pipe, "on_web_run_turn_end"):
-            web_pipe.on_web_run_turn_end(self, run, f"```json\n{checkpoint}\n```")
-        else:
-            self.store.update_run_status(rid, "done", ended=True)
-        self.store.append_event("graph_sprint_rotated", {"run_id": rid, "target_id": tid, "reason": reason})
-        log.info("graph_sprint_rotated target=%s run=%s reason=%s", tid, rid, reason)
-
     async def _maybe_steer_web_hunter(self, run: Any, now: float) -> None:
-        """Behavioral mid-turn steer for busy web hunters (advisory in solo; checkpoint/rotation boundaries in var-07-graph)."""
+        """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
         rid = str(run["run_id"])
         tid = str(run["target_id"])
         role = str(run["role"])
@@ -849,62 +819,30 @@ class Orchestrator:
         try:
             watchdog = load_surface_module("web", "watchdog")
             state = self._web_watchdog_state.setdefault(rid, {})
-            is_graph = str(getattr(self.cfg, "web_variant", "")) == "var-07-graph"
 
             # Always resolve & persist Droid's async session_id (`harnessSessionId` / `.settings.json`) for live telemetry.
-            sess_id = await self._ensure_run_session_id(run)
+            await self._ensure_run_session_id(run)
 
-            # Boundary 3 (var-07-graph pre-compaction handoff + hard rotation backstop):
-            # - Soft checkpoint steer at >= 110k context tokens (before compaction hits).
-            # - Hard rotation if the sprint ignores the soft steer and reaches >= 145k tokens or > 120s past steer.
-            if is_graph:
-                ctx_tokens = self._droid_session_context_tokens(run, session_id=sess_id)
-                if not state.get("precompact_sent"):
-                    if ctx_tokens >= 110_000:
-                        state["precompact_sent"] = True
-                        state["precompact_sent_ts"] = now
-                        state["last_steer_ts"] = now
-                        close_prompt = (
-                            f"[Graph Pre-Compaction Handoff] Context window reached {ctx_tokens:,} tokens. "
-                            "Before compaction can occur, record any confirmed primitives/ruled-out mechanisms via `hb graph` / `hb fact add`, "
-                            "emit your single fenced ```json outcome block (`PROVED|FALSIFIED|PARTIAL_PRIMITIVE|BLOCKED_NEEDING`), and end this turn now "
-                            "so the Graph Scheduler can hand off to a fresh session."
-                        )
-                        await self.ipc.command(chat_id, {"kind": "steer", "prompt": close_prompt})
-                        self.store.append_event(
-                            "hunter_steered",
-                            {"run_id": rid, "target_id": tid, "role": role, "trigger": "pre_compaction_handoff", "ctx_tokens": ctx_tokens},
-                        )
-                        log.info(
-                            "hunter_steered target=%s run=%s role=%s trigger=pre_compaction_handoff ctx_tokens=%d",
-                            tid,
-                            rid,
-                            role,
-                            ctx_tokens,
-                        )
-                        return
-                else:
-                    sent_ts = float(state.get("precompact_sent_ts") or now)
-                    if ctx_tokens >= 145_000 or (now - sent_ts) >= 120.0:
-                        await self._rotate_graph_sprint(run, reason=f"pre_compaction_hard_limit_{ctx_tokens}")
-                        return
+            # General dead-target breaker: >=5 consecutive HTTP 410 Gone across >=2 distinct paths in last 3m.
+            gone = watchdog.is_target_gone_410(self.store, tid, now=now)
+            if gone is not None and not state.get("gone_410_paused"):
+                state["gone_410_paused"] = True
+                self.store.update_target_status(tid, "paused")
+                self.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
+                log.warning("target_gone_410 target=%s run=%s paths=%s", tid, rid, gone["distinct_paths"])
+                stop_prompt = (
+                    f"[Target Unavailable — 410 Gone] {gone['consecutive_410']} consecutive requests across "
+                    f"multiple paths ({', '.join(gone['distinct_paths'][:4])}) returned HTTP 410 Gone. "
+                    "Target has been paused so you do not waste turns against an unavailable host. "
+                    "File any already-proved findings now and wrap up."
+                )
+                await self.ipc.command(chat_id, {"kind": "steer", "prompt": stop_prompt})
+                return
 
             decision = watchdog.evaluate_web_hunter_steer(self.store, self.cfg, run, now=now, state=state)
             if decision is None:
                 return
             trigger, prompt = decision
-            steer_n = int(state.get("steer_count") or 1)
-
-            # Boundary 2 (var-07-graph fixation circuit-breaker): steer #2 asks to close & rotate; steer #3 rotates cleanly.
-            if is_graph and steer_n >= 3:
-                await self._rotate_graph_sprint(run, reason=f"watchdog_{trigger}_steer_{steer_n}")
-                return
-            if is_graph and steer_n == 2:
-                prompt = (
-                    f"[Graph Sprint Checkpoint & Rotate] {trigger}: you have hit repeated low-entropy walls on this hypothesis. "
-                    "Do NOT keep retrying the same gate. Record every ruled-out mechanism and open blocker via `hb graph` or your final "
-                    "fenced ```json block (`BLOCKED_NEEDING` or `FALSIFIED`), and end this turn immediately so the Graph Scheduler can pivot to the next highest-EV node."
-                )
 
             await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
             self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)

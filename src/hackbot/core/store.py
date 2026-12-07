@@ -162,7 +162,7 @@ CREATE TABLE IF NOT EXISTS facts (
     program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT REFERENCES targets(target_id),
     commit_sha TEXT,
-    fact_kind TEXT NOT NULL CHECK (fact_kind IN ('policy','waf','patched','sibling','architecture','auth','unknown','primitive')),
+    fact_kind TEXT NOT NULL CHECK (length(trim(fact_kind)) BETWEEN 1 AND 32),
     summary TEXT NOT NULL,
     proof_flow_id TEXT REFERENCES observations(flow_id),
     superseded_by TEXT REFERENCES facts(fact_id),
@@ -483,6 +483,7 @@ class HuntStore:
         self.conn.executescript(SCHEMA_SQL)
         self._add_columns()
         self._upgrade_sessions_constraint()
+        self._upgrade_facts_constraint()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -519,6 +520,57 @@ class HuntStore:
             for name, decl in columns:
                 if name not in have:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+    def _upgrade_facts_constraint(self) -> None:
+        """Rebuild legacy `facts` tables carrying the old 8-value `fact_kind IN (...)` CHECK constraint."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='facts'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "fact_kind IN (" not in ddl:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                DROP TRIGGER IF EXISTS facts_ai;
+                DROP TRIGGER IF EXISTS facts_ad;
+                DROP TRIGGER IF EXISTS facts_au;
+                CREATE TABLE facts__v8_kinds (
+                    fact_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
+                    target_id TEXT REFERENCES targets(target_id),
+                    commit_sha TEXT,
+                    fact_kind TEXT NOT NULL CHECK (length(trim(fact_kind)) BETWEEN 1 AND 32),
+                    summary TEXT NOT NULL,
+                    proof_flow_id TEXT REFERENCES observations(flow_id),
+                    superseded_by TEXT REFERENCES facts(fact_id),
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO facts__v8_kinds SELECT * FROM facts;
+                DROP TABLE facts;
+                ALTER TABLE facts__v8_kinds RENAME TO facts;
+                INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
+                CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+                    INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
+                    VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
+                END;
+                CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+                    INSERT INTO facts_fts(facts_fts, rowid, fact_id, program_id, target_id, fact_kind, summary)
+                    VALUES ('delete', old.rowid, old.fact_id, old.program_id, old.target_id, old.fact_kind, old.summary);
+                END;
+                CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+                    INSERT INTO facts_fts(facts_fts, rowid, fact_id, program_id, target_id, fact_kind, summary)
+                    VALUES ('delete', old.rowid, old.fact_id, old.program_id, old.target_id, old.fact_kind, old.summary);
+                    INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
+                    VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
+                END;
+                COMMIT;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
 
     def _upgrade_sessions_constraint(self) -> None:
         """Rebuild legacy `sessions` tables that still carry the 3-actor `IN ('user_a','user_b','admin')` CHECK."""
@@ -1224,9 +1276,18 @@ class HuntStore:
                 elapsed_m = max(0.0, (datetime.now(timezone.utc).timestamp() - min(starts)) / 60.0)
                 budget_m = int(getattr(self.config, "max_hunt_minutes", 240))
                 lines.append(f"BUDGET: elapsed={elapsed_m:.1f}m / {budget_m}m")
-        sess = self._all("SELECT actor_profile, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
+        sess = self._all("SELECT actor_profile, status, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
         if sess:
-            lines.append("SESSIONS: " + ", ".join(f"{r['actor_profile']}(upd={str(r['updated_at'])[:19]})" for r in sess))
+            named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]
+            inferred_n = len(sess) - len(named)
+            parts_s = [
+                f"{r['actor_profile']}({r['status']},upd={str(r['updated_at'])[:19]})"
+                for r in named
+            ]
+            if inferred_n:
+                parts_s.append(f"+{inferred_n} inferred auth_*")
+            if parts_s:
+                lines.append("SESSIONS: " + ", ".join(parts_s))
         objs = self.list_actor_objects(target_id)
         if objs:
             lines.append(
@@ -1277,7 +1338,14 @@ class HuntStore:
                     if ln and "VERIFIED(" in ln and len(lines) < max_lines - 1:
                         lines.append("PRIMITIVE: " + ln.lstrip("-* ").strip()[:140])
         facts = self._all(
-            "SELECT fact_kind, summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 15",
+            """
+            SELECT fact_kind, summary FROM facts
+            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
+            ORDER BY CASE fact_kind WHEN 'ruled_out' THEN 0 WHEN 'gate' THEN 1 WHEN 'primitive' THEN 2
+                                    WHEN 'policy' THEN 3 WHEN 'waf' THEN 4 ELSE 5 END,
+                     created_at DESC
+            LIMIT 18
+            """,
             (t["program_id"], target_id),
         )
         for f in facts:

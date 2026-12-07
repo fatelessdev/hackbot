@@ -8,7 +8,7 @@ Materializes a clean browsable local virtual codebase INSIDE `<shared>/site-repo
   - `site-repo/ui/{react-tree.json,event-listeners.json,feature-flags.json,webmcp-tools.json}`
   - `site-repo/evidence-index.json` (summary-first retained index)
 
-Used conditionally by Template 0 variants (`var-04-solo` and `var-07-graph`): when nontrivial
+Used conditionally by Template 0 / unified Solo (`var-04-solo`): when nontrivial
 client code exists (`should_run_offline_decompile(meta) == True`: sourcemaps, WASM, GraphQL ops,
 static white-box leads, or `>= 16 KB` of JS), an offline 0-RPS `web_broad` audit writes ranked
 `<shared>/attack-targets.md`; on SSR/API-only or trivial-script targets, offline `web_broad` is

@@ -26,16 +26,16 @@ from hackbot.core.models import FACT_KINDS
 from hackbot.core.util import safe_json_dumps
 
 
-OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0}
+OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
-    "sweep", "obs", "obj",
+    "req", "probe", "report", "sweep", "obs", "obj",
     "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "graph",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "sweep", "obs", "obj", "race", "oob",
+    "req", "probe", "report", "sweep", "obs", "obj", "race", "oob",
     "js", "jwt", "proto", "evidence-index", "session", "graph",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
@@ -653,10 +653,156 @@ def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
+def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """First-class scoped HTTP request helper through `HTTP_PROXY`/`HTTPS_PROXY` + `SSL_CERT_FILE`.
+
+    Strips HTTP CONNECT preambles and CDN noise headers, parses `X-HB-Flow-Id`, auto-sets `Content-Type`
+    for `--json`/`--form`, optionally fetches a CSRF token (`--csrf-from`), and returns compact JSON.
+    """
+    import re
+    from urllib.parse import urljoin
+
+    import httpx
+    from hackbot.surfaces.web.ops import strip_cdn_noise_headers
+
+    method = str(args.method).upper()
+    url = str(args.url).strip()
+    headers = _parse_headers(args.header)
+    if args.actor:
+        headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
+        headers["X-HB-Actor"] = str(args.actor).strip()
+
+    body: str | None = None
+    if args.json is not None:
+        body = str(args.json)
+        if not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/json"
+    elif args.form is not None:
+        body = str(args.form)
+        if not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+    else:
+        body = _read_body_arg(args.body, args.body_file, bool(args.json_stdin))
+        if body is not None and not any(k.lower() == "content-type" for k in headers):
+            if body.lstrip().startswith(("{", "[")):
+                headers["Content-Type"] = "application/json"
+
+    ssl_cert = os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+    verify: bool | str = ssl_cert if (ssl_cert and Path(ssl_cert).is_file()) else True
+    timeout_s = max(1.0, min(float(args.timeout), 120.0))
+    max_body = max(256, min(int(args.max_body), 131_072))
+
+    try:
+        with httpx.Client(
+            verify=verify,
+            follow_redirects=bool(args.follow),
+            timeout=timeout_s,
+            trust_env=True,
+        ) as client:
+            if args.csrf_from:
+                csrf_url = urljoin(url, str(args.csrf_from))
+                csrf_hdrs = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+                c_resp = client.get(csrf_url, headers=csrf_hdrs)
+                csrf_tok: str | None = None
+                c_text = c_resp.text or ""
+                if c_text.lstrip().startswith("{"):
+                    try:
+                        cj = json.loads(c_text)
+                        if isinstance(cj, dict):
+                            for k in ("csrfToken", "csrf_token", "_csrf", "csrf", "token"):
+                                if isinstance(cj.get(k), str) and cj[k].strip():
+                                    csrf_tok = cj[k].strip()
+                                    break
+                    except ValueError:
+                        pass
+                if not csrf_tok:
+                    m_meta = re.search(
+                        r'<meta[^>]+name=["\'][^"\']*csrf[^"\']*["\'][^>]+content=["\']([^"\']+)["\']',
+                        c_text,
+                        re.I,
+                    )
+                    m_inp = re.search(
+                        r'<input[^>]+name=["\'][^"\']*csrf[^"\']*["\'][^>]+value=["\']([^"\']+)["\']',
+                        c_text,
+                        re.I,
+                    )
+                    if m_meta:
+                        csrf_tok = m_meta.group(1).strip()
+                    elif m_inp:
+                        csrf_tok = m_inp.group(1).strip()
+                if not csrf_tok:
+                    for ck_name, ck_val in c_resp.cookies.items():
+                        if any(tok in ck_name.lower() for tok in ("csrf", "xsrf")) and ck_val:
+                            csrf_tok = str(ck_val)
+                            break
+                if csrf_tok:
+                    csrf_header = str(args.csrf_header or "X-CSRF-Token")
+                    headers = {k: v for k, v in headers.items() if k.lower() != csrf_header.lower()}
+                    headers[csrf_header] = csrf_tok
+                if c_resp.cookies:
+                    extra_cookie = "; ".join(f"{k}={v}" for k, v in c_resp.cookies.items())
+                    existing_cookie = next((v for k, v in headers.items() if k.lower() == "cookie"), "")
+                    headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
+                    headers["Cookie"] = f"{existing_cookie}; {extra_cookie}" if existing_cookie else extra_cookie
+
+            resp = client.request(
+                method,
+                url,
+                headers=headers,
+                content=body.encode("utf-8") if body is not None else None,
+            )
+    except httpx.HTTPError as exc:
+        return {"ok": False, "error": f"request failed: {exc}"}
+
+    raw_hdrs: dict[str, str] = {}
+    for k, v in resp.headers.items():
+        raw_hdrs[str(k)] = str(v)
+    set_cookies = resp.headers.get_list("set-cookie")
+    flow_id = resp.headers.get("x-hb-flow-id")
+    proxy_err = resp.headers.get("x-hb-proxy-error")
+    disp_hdrs = raw_hdrs if args.raw_headers else strip_cdn_noise_headers(raw_hdrs)
+    text_body = resp.text
+    truncated = len(text_body) > max_body
+    out: dict[str, Any] = {
+        "ok": not bool(proxy_err),
+        **({"error": proxy_err} if proxy_err else {}),
+        "flow_id": flow_id,
+        "actor": args.actor,
+        "method": method,
+        "url": url,
+        "final_url": str(resp.url),
+        "status": int(resp.status_code),
+        "content_type": resp.headers.get("content-type"),
+        "location": resp.headers.get("location"),
+        "allow": resp.headers.get("allow"),
+        "set_cookies": set_cookies,
+        "headers": disp_hdrs,
+        "body_len": len(resp.content),
+        "body_truncated": truncated,
+        "body": text_body[:max_body],
+    }
+    return out
+
+
+def _report_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    from hackbot.surfaces.web.ops import lint_report_text
+
+    if args.sub == "lint":
+        path = Path(str(args.file))
+        if not path.is_file():
+            return {"ok": False, "error": f"report file not found: {path}"}
+        res = lint_report_text(path.read_text(encoding="utf-8", errors="replace"))
+        res["file"] = str(path)
+        return res
+    raise HbError(f"unknown report subcommand {args.sub!r}")
+
+
 def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         if args.sub == "list":
             return cl.call("session_list")
+        if args.sub == "import":
+            return cl.call("session_import", actor=args.actor, flow_id=args.from_flow)
         if args.sub == "set":
             if args.actor is not None:
                 target_hint: str | None = args.target_or_actor
@@ -786,9 +932,9 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
             or (in_sandbox and name in HOST_ONLY_COMMANDS)
         )
         if hidden:
-            kwargs.pop("help", None)
-        else:
-            visible_cmds.append(name)
+            # Omit hidden commands from the subparser completely so sandboxed agents never see host-only choices in errors.
+            return argparse.ArgumentParser(prog=f"hb {name}", add_help=False)
+        visible_cmds.append(name)
         return sub.add_parser(name, **kwargs)
 
     # daemon & status
@@ -852,6 +998,43 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
 
+    # req (first-class scoped HTTP helper via WebScopeProxy)
+    rq = _add("req", help="Send one scoped HTTP request via WebScopeProxy and return clean JSON (flow_id, status, headers, body)")
+    rq.add_argument("method", help="HTTP verb (GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD)")
+    rq.add_argument("url", help="In-scope target URL")
+    rq.add_argument("--actor", default=None, help="Named actor profile (sends X-HB-Actor)")
+    rq.add_argument("--json", default=None, help="JSON request body (auto-sets Content-Type: application/json)")
+    rq.add_argument("--form", default=None, help="Form-encoded request body (auto-sets Content-Type: application/x-www-form-urlencoded)")
+    rq.add_argument("--body", default=None, help="Raw request body string")
+    rq.add_argument("--body-file", default=None, help="Read request body from file")
+    rq.add_argument("--json-stdin", action="store_true", help="Read request body from stdin")
+    rq.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+    rq.add_argument("--csrf-from", default=None, help="Pre-GET relative path or URL to extract CSRF token + cookie")
+    rq.add_argument("--csrf-header", default="X-CSRF-Token", help="Header name for --csrf-from token")
+    rq.add_argument("--follow", action="store_true", help="Follow HTTP redirects")
+    rq.add_argument("--timeout", type=float, default=20.0)
+    rq.add_argument("--max-body", type=int, default=8192)
+    rq.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
+
+    # probe (scoped RPS-paced path/mutation/header prober with soft-404 collapse)
+    pb = _add("probe", help="Scoped RPS-paced batch prober (paths with soft-404 collapse, JSON mutations, or header values)")
+    pb.add_argument("url", help="Target URL or base URL")
+    pb.add_argument("-X", "--method", default="GET")
+    pb.add_argument("--actor", default="user_a")
+    pb.add_argument("--paths", default=None, help="Comma-separated paths/segments to probe (auto-collapses soft-404/wildcard baselines)")
+    pb.add_argument("--paths-file", default=None, help="Newline-separated file of paths to probe")
+    pb.add_argument("--mutations-json", default=None, help="JSON list of mutation objects to replay against url")
+    pb.add_argument("--base-body-json", default=None, help="Base JSON object merged with each mutation")
+    pb.add_argument("--header-name", default=None, help="Header name to fuzz with --values")
+    pb.add_argument("--values", default=None, help="Comma-separated header values for --header-name")
+    pb.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+
+    # report lint
+    rp = _add("report", help="Lint a draft/final vulnerability report before filing")
+    rp_sub = rp.add_subparsers(dest="sub", required=True)
+    rp_l = rp_sub.add_parser("lint", help="Check report for local paths, pseudo-headers, raw tokens/cookies, or private keys")
+    rp_l.add_argument("file", help="Path to markdown report file")
+
     # sweep
     sw = _add("sweep", help="Multi-actor authorization, FK-graft, soft404, or workflow sweep")
     sw.add_argument("target", help="URL, flow_id, or workflow_id depending on --mode")
@@ -863,6 +1046,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("-X", "--method", default="GET")
     sw.add_argument("--actor-owner", default="user_a")
     sw.add_argument("--actor-probe", default="user_b")
+    sw.add_argument("--actors", default=None, help="Comma-separated actors for matrix/authz-matrix (e.g. unauth,user_a,user_b)")
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
@@ -879,12 +1063,14 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rc_race.add_argument("--count", type=int, default=8)
 
     # oob
-    oob = _add("oob", help="Host-managed Interactsh OOB canary allocator & poller")
+    oob = _add("oob", help="Host-managed Interactsh OOB canary allocator, lister & poller")
     oob_sub = oob.add_subparsers(dest="sub", required=True)
     oob_n = oob_sub.add_parser("new")
     oob_n.add_argument("--label", default="")
+    oob_sub.add_parser("list", help="List allocated OOB probes, hit counts, and last poll time")
     oob_p = oob_sub.add_parser("poll")
     oob_p.add_argument("probe_id", nargs="?", default=None)
+    oob_p.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds (0..60) polling every 2s until a hit arrives")
 
     # js
     js = _add("js", help="Offline JS mirror, source-map/wakaru decompile, and AST extraction")
@@ -922,18 +1108,28 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_sub = ob.add_subparsers(dest="sub", required=True)
     ob_l = ob_sub.add_parser("list")
     ob_l.add_argument("--limit", type=int, default=50)
+    ob_l.add_argument("--offset", type=int, default=0)
     ob_l.add_argument("--filter", default=None, help="Case-insensitive regex/substring filter")
+    ob_l.add_argument("--path", default=None, help="Path substring/regex filter")
+    ob_l.add_argument("--status", default=None, help="HTTP status filter (e.g. 200, 2xx, 403,500)")
+    ob_l.add_argument("--method", default=None, help="HTTP verb filter (GET, POST, ...)")
+    ob_l.add_argument("--actor", default=None, help="Actor profile filter")
+    ob_l.add_argument("--since", default=None, help="ISO timestamp prefix filter (ts >= since)")
+    ob_l.add_argument("--body-grep", default=None, help="Regex/substring match inside stored response bodies")
+    ob_l.add_argument("--summary", action="store_true", help="Group counts by (method, path_shape, actor, status)")
     ob_g = ob_sub.add_parser("get")
-    ob_g.add_argument("flow_id")
+    ob_g.add_argument("flow_ids", nargs="+", help="One or more flow_ids to inspect")
+    ob_g.add_argument("--brief", action="store_true", help="Compact summary without verbose headers")
+    ob_g.add_argument("--body", action="store_true", help="Return response body only")
+    ob_g.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
+    _EI_COLLECTIONS = ("routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "hypotheses")
     ei = _add(
         "evidence-index",
-        help="Paginated structured query over routes, graphql_ops, flags, sinks, flows, objects, unknowns, hypotheses",
+        help="Paginated structured query over routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, hypotheses",
     )
-    ei.add_argument(
-        "collection",
-        choices=("routes", "graphql_ops", "flags", "sinks", "flows", "objects", "unknowns", "hypotheses"),
-    )
+    ei.add_argument("collection", nargs="?", default=None, choices=_EI_COLLECTIONS)
+    ei.add_argument("--collection", dest="collection_opt", default=None, choices=_EI_COLLECTIONS)
     ei.add_argument("--filter", default=None)
     ei.add_argument("--offset", type=int, default=0)
     ei.add_argument("--limit", type=int, default=25)
@@ -975,7 +1171,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     itk_s.add_argument("--query", default=None)
     itk_s.add_argument("--limit", type=int, default=25)
 
-    ses = _add("session", help="Manage actor sessions (set/check/list; works in sandbox via gateway and on host)")
+    ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
     ses_l = ses_sub.add_parser("list")
     ses_l.add_argument("--target", default=None)
@@ -984,21 +1180,28 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_s.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
     ses_s.add_argument("--cookies-json", default=None)
     ses_s.add_argument("-H", "--header", action="append", default=[])
+    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
+    ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
+    ses_i.add_argument("--from-flow", required=True, help="Captured login/auth flow_id from hb req / hb obs")
     ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (target optional in sandbox)")
     ses_c.add_argument("target", nargs="?", default=None)
     ses_c.add_argument("--actor", default=None)
 
     # fact
-    fc = _add("fact", help="Read Target Brief, search, or record durable facts")
+    fc = _add("fact", help="Read Target Brief, search, or record durable facts (incl. ruled_out / gate dead-ends)")
     fc_sub = fc.add_subparsers(dest="sub", required=True)
     fc_sub.add_parser("brief")
     fc_a = fc_sub.add_parser("add")
-    fc_a.add_argument("fact_kind", choices=FACT_KINDS, help="one of: " + ", ".join(FACT_KINDS))
-    fc_a.add_argument("summary")
+    fc_a.add_argument("fact_kind", nargs="?", default=None, choices=FACT_KINDS, help="one of: " + ", ".join(FACT_KINDS))
+    fc_a.add_argument("summary", nargs="?", default=None)
+    fc_a.add_argument("--kind", dest="kind_opt", default=None, choices=FACT_KINDS)
+    fc_a.add_argument("--summary", dest="summary_opt", default=None)
     fc_a.add_argument("--commit", default=None)
     fc_a.add_argument("--flow", default=None)
     fc_l = fc_sub.add_parser("list")
     fc_l.add_argument("query", nargs="?", default="*")
+    fc_s = fc_sub.add_parser("search", help="Search recorded facts")
+    fc_s.add_argument("query", nargs="?", default="*")
 
     # obj
     oj = _add("obj", help="Actor-owned object registry")
@@ -1166,8 +1369,34 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return _run_orchestrator(args, config)
     if cmd == "status":
         return _host_status(config, cl)
+    if cmd == "req":
+        return _req_cmd(args)
+    if cmd == "report":
+        return _report_cmd(args)
+    if cmd == "probe":
+        paths_list: list[str] | None = None
+        if args.paths_file:
+            paths_list = [ln.strip() for ln in Path(args.paths_file).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        elif args.paths:
+            paths_list = [p.strip() for p in str(args.paths).split(",") if p.strip()]
+        mutations_val = json.loads(args.mutations_json) if args.mutations_json else None
+        base_body_val = json.loads(args.base_body_json) if args.base_body_json else None
+        values_list = [v.strip() for v in str(args.values).split(",") if v.strip()] if args.values else None
+        return cl.call(
+            "probe",
+            url=args.url,
+            method=args.method,
+            actor=args.actor,
+            paths=paths_list,
+            mutations=mutations_val,
+            base_body=base_body_val,
+            header_name=args.header_name,
+            values=values_list,
+            headers=_parse_headers(args.header) or None,
+        )
     if cmd == "sweep":
         is_flow = str(args.target or "").startswith("flow_")
+        actors_list = [a.strip() for a in str(args.actors).split(",") if a.strip()] if getattr(args, "actors", None) else None
         return cl.call(
             "sweep",
             url="" if is_flow else args.target,
@@ -1177,6 +1406,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             method=args.method,
             actor_owner=args.actor_owner,
             actor_probe=args.actor_probe,
+            actors=actors_list,
             field=args.field,
             canary=args.canary,
         )
@@ -1194,7 +1424,9 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "oob":
         if args.sub == "new":
             return cl.call("oob_new", label=args.label)
-        return cl.call("oob_poll", probe_id=args.probe_id)
+        if args.sub == "list":
+            return cl.call("oob_list")
+        return cl.call("oob_poll", probe_id=args.probe_id, wait_seconds=float(getattr(args, "wait", 0.0) or 0.0))
     if cmd == "js":
         if args.sub == "mirror":
             return cl.call("js_mirror", url=args.url, actor=args.actor)
@@ -1219,10 +1451,35 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return cl.call("proto", action="decode", data=args.data)
     if cmd == "obs":
         if args.sub == "get":
-            return cl.call("obs", action="get", flow_id=args.flow_id)
-        return cl.call("obs", action="list", limit=args.limit, filter=getattr(args, "filter", None))
+            fids = list(args.flow_ids)
+            return cl.call(
+                "obs",
+                action="get",
+                flow_id=fids[0],
+                flow_ids=fids if len(fids) > 1 else None,
+                brief=bool(args.brief),
+                body_only=bool(args.body),
+                raw_headers=bool(args.raw_headers),
+            )
+        return cl.call(
+            "obs",
+            action="list",
+            limit=args.limit,
+            offset=args.offset,
+            filter=getattr(args, "filter", None),
+            path=getattr(args, "path", None),
+            status=getattr(args, "status", None),
+            method=getattr(args, "method", None),
+            actor=getattr(args, "actor", None),
+            since=getattr(args, "since", None),
+            body_grep=getattr(args, "body_grep", None),
+            summary=bool(getattr(args, "summary", False)),
+        )
     if cmd == "evidence-index":
-        return cl.call("evidence_index", collection=args.collection, filter=args.filter, offset=args.offset, limit=args.limit)
+        col = args.collection_opt or args.collection
+        if not col:
+            raise HbError("hb evidence-index requires a collection (routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|hypotheses)")
+        return cl.call("evidence_index", collection=col, filter=args.filter, offset=args.offset, limit=args.limit)
     if cmd == "graph":
         if args.sub == "summary":
             return cl.call("graph_summary", hypothesis_id=args.hypothesis_id)
@@ -1238,8 +1495,12 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if args.sub == "brief":
             return cl.call("fact", action="brief")
         if args.sub == "add":
+            kind = args.kind_opt or args.fact_kind
+            summary = args.summary_opt or args.summary
+            if not kind or not summary:
+                raise HbError("usage: hb fact add <kind> <summary>  OR  hb fact add --kind <kind> --summary <summary>")
             return cl.call(
-                "fact", action="add", fact_kind=args.fact_kind, summary=args.summary, commit_sha=args.commit, proof_flow_id=args.flow
+                "fact", action="add", fact_kind=kind, summary=summary, commit_sha=args.commit, proof_flow_id=args.flow
             )
         return cl.call("fact", action="list", query=args.query)
     if cmd == "obj":
@@ -1373,7 +1634,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         res = dispatch(args, cl)
         sys.stdout.write(safe_json_dumps(res) + "\n")
-        return 0
+        return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
     except HbError as exc:
         sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
         return 1
@@ -1382,5 +1643,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+def entrypoint(argv: Sequence[str] | None = None) -> None:
+    """Zipapp/console entrypoint that propagates `main()`'s integer exit code via `SystemExit`."""
+    raise SystemExit(main(argv))
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    entrypoint()

@@ -34,9 +34,20 @@ import ssl
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urljoin, urlparse
+
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:  # pragma: no cover - Python < 3.14
+    _stdlib_zstd = None  # type: ignore[assignment]
+
+try:
+    import brotli as _brotli
+except ImportError:
+    _brotli = None  # type: ignore[assignment]
 
 import httpx
 from cryptography import x509
@@ -75,7 +86,82 @@ _HOP_BY_HOP = frozenset(
 _MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MiB per request/response
 _MAX_AUTO_INFERRED_SESSIONS = 12  # Cap auto-registered script-managed principals to prevent fuzz bloat
 _EXTRA_AUTH_HEADERS = ("x-api-key", "x-auth-token", "x-session-token")
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_GZIP_MAGIC = b"\x1f\x8b"
+_SUPPORTED_ENCODINGS = tuple(
+    enc
+    for enc, ok in (
+        ("gzip", True),
+        ("deflate", True),
+        ("zstd", _stdlib_zstd is not None),
+        ("br", _brotli is not None),
+    )
+    if ok
+)
+_SUPPORTED_ACCEPT_ENCODING = ", ".join(_SUPPORTED_ENCODINGS)
 log = logging.getLogger("hackbot.proxy")
+
+
+def _normalize_accept_encoding(raw: str) -> str:
+    """Restrict outgoing Accept-Encoding strictly to encodings the proxy actually decodes."""
+    low = (raw or "").strip().lower()
+    if low == "identity":
+        return "identity"
+    return _SUPPORTED_ACCEPT_ENCODING
+
+
+def _ensure_decoded_body(raw_body: bytes, content_encoding: str) -> tuple[bytes, bool]:
+    """Guarantee decoded bytes for gzip/deflate/zstd/br (and magic-sniffed zstd/gzip).
+
+    Returns `(body_bytes, decoded_ok)`. When `decoded_ok` is False (unsupported encoding),
+    the caller MUST preserve `Content-Encoding` rather than handing undecoded binary as plaintext.
+    """
+    if not raw_body:
+        return raw_body, True
+    encodings = [e.strip().lower() for e in (content_encoding or "").split(",") if e.strip() and e.strip().lower() != "identity"]
+    if not encodings:
+        # Defensive sniff: some origins emit zstd/gzip bytes without a header or after httpx pass-through
+        if raw_body.startswith(_ZSTD_MAGIC) and _stdlib_zstd is not None:
+            try:
+                return _stdlib_zstd.decompress(raw_body)[:_MAX_BODY_BYTES], True
+            except Exception:
+                return raw_body, False
+        return raw_body, True
+
+    cur = raw_body
+    for enc in reversed(encodings):
+        if enc in ("gzip", "x-gzip"):
+            if cur.startswith(_GZIP_MAGIC):
+                try:
+                    cur = gzip.decompress(cur)[:_MAX_BODY_BYTES]
+                except Exception:
+                    return raw_body, False
+            # Else httpx already decompressed gzip into resp.content
+        elif enc == "deflate":
+            # httpx already decodes standard deflate; leave intact unless clearly zlib-framed
+            try:
+                if len(cur) >= 2 and cur[0] == 0x78 and cur[1] in (0x01, 0x5E, 0x9C, 0xDA):
+                    cur = zlib.decompress(cur)[:_MAX_BODY_BYTES]
+            except Exception:
+                pass
+        elif enc == "zstd":
+            if _stdlib_zstd is None:
+                return raw_body, False
+            if cur.startswith(_ZSTD_MAGIC):
+                try:
+                    cur = _stdlib_zstd.decompress(cur)[:_MAX_BODY_BYTES]
+                except Exception:
+                    return raw_body, False
+        elif enc == "br":
+            if _brotli is None:
+                return raw_body, False
+            try:
+                cur = _brotli.decompress(cur)[:_MAX_BODY_BYTES]
+            except Exception:
+                return raw_body, False
+        else:
+            return raw_body, False
+    return cur, True
 
 
 class _NoOpCookieJar(http.cookiejar.CookieJar):
@@ -526,7 +612,12 @@ class WebScopeProxy:
             if low == "x-hb-actor":
                 actor = v.strip() or "direct"
                 continue
+            if low == "accept-encoding":
+                out["Accept-Encoding"] = _normalize_accept_encoding(v)
+                continue
             out[k] = v
+        if not any(k.lower() == "accept-encoding" for k in out):
+            out["Accept-Encoding"] = _SUPPORTED_ACCEPT_ENCODING
 
         # Explicit unauthenticated actor: strip any ambient auth/cookie headers.
         if actor.lower() == "unauth":
@@ -827,8 +918,16 @@ class WebScopeProxy:
             await writer.drain()
             return False
 
-        resp_body = resp.content[:_MAX_BODY_BYTES]
-        resp_hdrs = {k: v for k, v in resp.headers.items()}
+        orig_ce = resp.headers.get("content-encoding", "").strip()
+        resp_body, decoded_ok = _ensure_decoded_body(resp.content[:_MAX_BODY_BYTES], orig_ce)
+        resp_hdrs: dict[str, str] = {}
+        for k, v in resp.headers.items():
+            low = k.lower()
+            if decoded_ok and low in ("content-encoding", "transfer-encoding"):
+                continue
+            resp_hdrs[k] = v
+        if orig_ce and decoded_ok:
+            resp_hdrs["X-HB-Upstream-Content-Encoding"] = orig_ce
         status = int(resp.status_code)
 
         # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=2 distinct 429 paths in 60s)
@@ -897,7 +996,9 @@ class WebScopeProxy:
         out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
         for k, v in resp.headers.multi_items():
             low = k.lower()
-            if low in _HOP_BY_HOP or low in ("content-length", "content-encoding"):
+            if low in _HOP_BY_HOP or low == "content-length":
+                continue
+            if decoded_ok and low == "content-encoding":
                 continue
             out_lines.append(f"{k}: {v}")
         for k, v in extra_out:

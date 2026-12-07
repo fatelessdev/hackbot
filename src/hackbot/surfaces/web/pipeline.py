@@ -156,6 +156,11 @@ def record_web_verdict(
             hold_reason=hold_reason,
         )
         title, markdown = redact_text(report[0]), redact_text(synced_md)
+        # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
+        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=title, markdown=markdown)
+        if title and title != str(cand["title"]):
+            store.conn.execute("UPDATE candidates SET title=?, updated_at=? WHERE cand_id=?", (title, utc_now_iso(), int(cand_id)))
+            store.conn.commit()
         rid = store.add_report(
             cand_id=cand_id,
             written_by=str(route.final_by or "final_gate"),
@@ -244,9 +249,9 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Inspect `hb scope`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <flow_id>` (returns full unredacted headers & bodies; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/` for Read/Write tools). "
-        f"Tighten `{rep_file}` if needed (include your final Severity, CVSS 3.1 vector, and CWE in the report body), then write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
-        f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: high`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
+        f"Inspect `hb scope`, `hb candidate list`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <id1> <id2> --brief` (or full `hb obs get <flow_id>`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/` for Read/Write tools). "
+        f"Tighten `{rep_file}` if needed (include your final Severity, CVSS 3.1 vector, and CWE in the report body, then run `hb report lint {rep_file}` to verify zero leaked paths/tokens), then write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
+        f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: <low|medium|high|critical matching CVSS>`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
         f"and run `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold --hold-reason \"...\"`, or `hb verdict {cid} drop --rule ... --reason \"...\"`)."
     )
 

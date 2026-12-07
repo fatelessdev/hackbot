@@ -123,6 +123,11 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
     handler._race_cooldown[host] = now
 
+    # Auto-infer JSON Content-Type when caller passes a JSON object/array body without explicit Content-Type
+    if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+        if not any(k.lower() == "content-type" for k in extra_headers):
+            extra_headers["Content-Type"] = "application/json"
+
     headers, expired = handler.assemble_session_headers(prog, target_id, actor, extra_headers)
     if expired:
         return {"ok": False, "error": expired}
@@ -152,11 +157,16 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     }
 
     results: list[dict[str, Any]] = []
+    success_body_hashes: set[str] = set()
     for i, resp in enumerate(raw):
         if isinstance(resp, BaseException):
             results.append({"index": i, "error": str(resp)})
             continue
         status = int(resp.get("status", 0))
+        rbody = str(resp.get("body", ""))
+        bhash = sha256_text(rbody)[:16]
+        if 200 <= status < 300:
+            success_body_hashes.add(bhash)
         flow_id = _persist_race_flow(
             handler, target_id, str(run["role"]), actor, method, url, headers, body, resp, burst_meta=burst_meta
         )
@@ -165,13 +175,17 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
                 "index": i,
                 "status": status,
                 "flow_id": flow_id,
-                "size_bytes": len(str(resp.get("body", "")).encode("utf-8")),
+                "size_bytes": len(rbody.encode("utf-8")),
+                "body_hash": bhash,
+                "body_preview": " ".join(rbody[:180].split()),
             }
         )
 
     signals: list[str] = []
     if len(success) >= 2:
         signals.append(f"RACE_MULTI_SUCCESS:{len(success)}")
+    if len(success_body_hashes) >= 2:
+        signals.append(f"RACE_DISTINCT_2XX_BODIES:{len(success_body_hashes)}")
     handler.store.append_event(
         "race_burst",
         {"target_id": target_id, "url": url, "count": count, "spread_ms": spread_ms, "success": len(success)},
@@ -185,6 +199,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "within_window": spread_ms < MAX_SPREAD_MS,
         "statuses": statuses,
         "success_count": len(success),
+        "distinct_2xx_bodies": len(success_body_hashes),
         "signals": signals,
         "results": results,
     }
@@ -269,7 +284,16 @@ def _persist_race_flow(
     with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
         gz.write(
             json.dumps(
-                {"url": url, "method": method, "actor": actor, "request_body": body, "race_burst": meta, "source": "race", **resp},
+                {
+                    "url": url,
+                    "method": method,
+                    "actor": actor,
+                    "request_headers": dict(headers),
+                    "request_body": body,
+                    "race_burst": meta,
+                    "source": "race",
+                    **resp,
+                },
                 ensure_ascii=True,
             )
         )

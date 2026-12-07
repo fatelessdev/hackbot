@@ -26,6 +26,7 @@ export const hbStateSchema = z.object({
     'obj_add',
     'obj_list',
     'session_set',
+    'session_import',
     'session_check',
     'session_list',
     'evidence_index',
@@ -38,7 +39,7 @@ export const hbStateSchema = z.object({
   ]),
   kind: z.string().optional(),
   text: z.string().optional(),
-  summary: z.string().optional(),
+  summary: z.union([z.string(), z.boolean()]).optional(),
   actor: z.string().optional(),
   cookies: z.record(z.string()).optional(),
   headers: z.record(z.string()).optional(),
@@ -47,6 +48,14 @@ export const hbStateSchema = z.object({
   value: z.string().optional(),
   canary: z.string().optional(),
   flow_id: z.string().optional(),
+  flow_ids: z.array(z.string()).optional(),
+  brief: z.boolean().optional(),
+  body_only: z.boolean().optional(),
+  raw_headers: z.boolean().optional(),
+  path: z.string().optional(),
+  method: z.string().optional(),
+  since: z.string().optional(),
+  body_grep: z.string().optional(),
   hypothesis_id: z.string().optional(),
   subsystem: z.string().optional(),
   claim: z.string().optional(),
@@ -57,7 +66,7 @@ export const hbStateSchema = z.object({
   ruled_out: z.array(z.string()).optional(),
   unknown_id: z.string().optional(),
   area: z.string().optional(),
-  collection: z.enum(['routes', 'graphql_ops', 'flags', 'sinks', 'flows', 'objects', 'unknowns', 'hypotheses']).optional(),
+  collection: z.enum(['routes', 'graphql_ops', 'feature_flags', 'sinks', 'flows', 'objects', 'unknowns', 'hypotheses']).optional(),
   filter: z.string().optional(),
   offset: z.number().int().min(0).optional(),
   limit: z.number().int().min(1).max(100).optional(),
@@ -204,9 +213,10 @@ export const hbRaceTool = createTool({
 ### 5. `hb_oob_canary` (`id: 'hb-oob-canary'`)
 ```ts
 export const hbOobSchema = z.object({
-  op: z.enum(['new', 'poll']),
+  op: z.enum(['new', 'list', 'poll']),
   label: z.string().optional().describe('Short label for new canary (e.g. ssrf-webhook, pdf-render)'),
   probe_id: z.string().optional().describe('Allocated probe_id to poll for DNS/HTTP/SMTP hits'),
+  wait_seconds: z.number().min(0).max(60).optional().describe('Optional wait seconds (0..60) polling every 2s until a hit arrives'),
 });
 
 export const hbOobTool = createTool({

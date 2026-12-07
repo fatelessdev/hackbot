@@ -129,8 +129,29 @@ class Fact:
     superseded_by: str | None = None
 
 
-# facts.fact_kind (v8 DDL)
-FACT_KINDS: tuple[str, ...] = ("policy", "waf", "patched", "sibling", "architecture", "auth", "unknown", "primitive")
+# facts.fact_kind (v8 DDL — covers general web/code/API bounty taxonomy plus ruled-out dead ends)
+FACT_KINDS: tuple[str, ...] = (
+    "policy",
+    "waf",
+    "patched",
+    "sibling",
+    "architecture",
+    "auth",
+    "authz",
+    "idor",
+    "ssrf",
+    "sqli",
+    "xss",
+    "massassign",
+    "workflow",
+    "crypto",
+    "endpoint",
+    "sink",
+    "gate",
+    "ruled_out",
+    "unknown",
+    "primitive",
+)
 
 
 def severity_floor(campaign_mode: str) -> str:

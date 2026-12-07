@@ -255,7 +255,11 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         )
         store.append_event("auto_submit_skipped", {"report_id": report_id, "reason": skip_reason})
     store.append_event("final_look", {"report_id": report_id, "verdict": verdict})
-    return "; cleared to file after the Operator's ten minutes" if verdict == "SUBMIT_APPROVED" else f"; held for the Operator: {note}"
+    if verdict == "SUBMIT_APPROVED":
+        if platform in PLATFORMS and rep["auto_submit_after"]:
+            return f"; cleared to file (auto-submit after {rep['auto_submit_after']})"
+        return "; cleared to file (saved locally; manual submission)"
+    return f"; held for the Operator: {note}"
 
 
 # ---------------------------------------------------------------- rerun matching

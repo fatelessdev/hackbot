@@ -26,6 +26,8 @@ import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.util import utc_now_iso
+
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
@@ -279,8 +281,33 @@ def handle_oob_op(
             ),
         }
 
-    # oob_poll
+    if op == "oob_list":
+        rows = list(store.list_oob_probes(target_id))
+        items = []
+        for pr in rows:
+            pid = str(pr["probe_id"])
+            host = str(pr["canary_host"])
+            items.append(
+                {
+                    "probe_id": pid,
+                    "label": str(pr["label"] or ""),
+                    "canary_host": host,
+                    "canary_url": f"http://{host}",
+                    "canary_https_url": f"https://{host}",
+                    "created_at": str(pr["created_at"]),
+                    "hit_count": len(store.list_oob_hits(probe_id=pid)),
+                }
+            )
+        return {
+            "ok": True,
+            "daemon_alive": mgr.is_alive(),
+            "oob_server": mgr.base_domain,
+            "probes": items,
+        }
+
+    # oob_poll (supports optional wait_seconds <= 60s for async SSRF/webhook callbacks)
     probe_id = payload.get("probe_id")
+    wait_seconds = max(0.0, min(float(payload.get("wait_seconds") or 0.0), 60.0))
     if probe_id:
         probe = store.get_oob_probe(str(probe_id))
         probes = [probe] if probe is not None and str(probe["target_id"]) == target_id else []
@@ -289,38 +316,45 @@ def handle_oob_op(
     else:
         probes = list(store.list_oob_probes(target_id))
 
+    deadline = time.monotonic() + wait_seconds
     all_hits: list[dict[str, Any]] = []
     new_count = 0
-    for probe in probes:
-        pid = str(probe["probe_id"])
-        existing = store.list_oob_hits(probe_id=pid)
-        seen = {(str(h["protocol"]), str(h["remote_ip"]), str(h["raw_request"])) for h in existing}
-        for raw in read_interactions(config, probe):
-            hit = _normalize_hit(raw)
-            key = (hit["protocol"], hit["remote_ip"], hit["raw_request"])
-            if key in seen:
-                continue
-            seen.add(key)
-            hit_id = store.add_oob_hit(
-                probe_id=pid,
-                target_id=target_id,
-                protocol=hit["protocol"],
-                remote_ip=hit["remote_ip"],
-                raw_request=hit["raw_request"],
-            )
-            new_count += 1
-            all_hits.append({"hit_id": hit_id, "probe_id": pid, "canary_host": str(probe["canary_host"]), **hit})
-        for h in existing:
-            all_hits.append(
-                {
-                    "hit_id": str(h["hit_id"]),
-                    "probe_id": pid,
-                    "canary_host": str(probe["canary_host"]),
-                    "protocol": str(h["protocol"]),
-                    "remote_ip": str(h["remote_ip"]),
-                    "raw_request": str(h["raw_request"])[:2000],
-                }
-            )
+    while True:
+        all_hits = []
+        new_count = 0
+        for probe in probes:
+            pid = str(probe["probe_id"])
+            existing = store.list_oob_hits(probe_id=pid)
+            seen = {(str(h["protocol"]), str(h["remote_ip"]), str(h["raw_request"])) for h in existing}
+            for raw in read_interactions(config, probe):
+                hit = _normalize_hit(raw)
+                key = (hit["protocol"], hit["remote_ip"], hit["raw_request"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                hit_id = store.add_oob_hit(
+                    probe_id=pid,
+                    target_id=target_id,
+                    protocol=hit["protocol"],
+                    remote_ip=hit["remote_ip"],
+                    raw_request=hit["raw_request"],
+                )
+                new_count += 1
+                all_hits.append({"hit_id": hit_id, "probe_id": pid, "canary_host": str(probe["canary_host"]), **hit})
+            for h in existing:
+                all_hits.append(
+                    {
+                        "hit_id": str(h["hit_id"]),
+                        "probe_id": pid,
+                        "canary_host": str(probe["canary_host"]),
+                        "protocol": str(h["protocol"]),
+                        "remote_ip": str(h["remote_ip"]),
+                        "raw_request": str(h["raw_request"])[:2000],
+                    }
+                )
+        if new_count > 0 or time.monotonic() >= deadline or not probes:
+            break
+        time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
     if new_count:
         store.append_event("oob_hits", {"target_id": target_id, "new": new_count})
 
@@ -334,6 +368,7 @@ def handle_oob_op(
                 + "; allocate a fresh probe via `hb oob new` to restart the listener"
             ),
             "daemon_alive": False,
+            "last_poll_at": utc_now_iso(),
             "hits": all_hits,
             "new": new_count,
             "probes_polled": len(probes),
@@ -342,6 +377,7 @@ def handle_oob_op(
         "ok": True,
         "daemon_alive": daemon_alive,
         "oob_server": mgr.base_domain,
+        "last_poll_at": utc_now_iso(),
         "hits": all_hits,
         "new": new_count,
         "probes_polled": len(probes),

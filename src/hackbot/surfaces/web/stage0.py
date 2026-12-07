@@ -303,18 +303,19 @@ def collect_live_stage0(
             return None
 
     if enable_network:
-        # 1. Passive subdomain & historical URL discovery on public domains (never loopback)
-        public_domains = list(dict.fromkeys([*wildcard_domains, *[h for h in seed_hosts if not _is_loopback_host(h)]]))
+        # 1. Passive subdomain discovery ONLY on wildcard scopes (`*.example.com`, never exact-host or loopback)
+        public_wildcards = [d for d in wildcard_domains if not _is_loopback_host(d)]
+        public_domains = list(dict.fromkeys([*public_wildcards, *[h for h in seed_hosts if not _is_loopback_host(h)]]))
         subfinder = _resolve_bin(cfg.subfinder_bin)
-        if subfinder and public_domains:
-            for dom in public_domains[:2]:
+        if subfinder and public_wildcards:
+            for dom in public_wildcards[:2]:
                 try:
                     for host in _run_passive_cmd([subfinder, "-silent", "-d", dom])[:100]:
                         if checker.check_url(f"https://{host}").allowed and host not in discovered_hosts:
                             discovered_hosts.append(host)
                 except Exception as exc:
                     unknowns.append(f"subfinder failed on {dom}: {exc}")
-        elif public_domains and not subfinder:
+        elif public_wildcards and not subfinder:
             unknowns.append("subfinder not available: passive subdomain discovery skipped")
 
         gau = _resolve_bin(cfg.gau_bin)
@@ -355,6 +356,48 @@ def collect_live_stage0(
                                 robots_entrypages.append(ep)
                 if not is_local:
                     time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
+
+        # 2b. Scoped shallow Katana crawl (depth 2, JS endpoint extraction, RPS-capped, 20s duration cap)
+        katana = _resolve_bin(cfg.katana_bin)
+        if katana and seed_urls:
+            for base in seed_urls[:2]:
+                if not checker.check_url(base).allowed:
+                    continue
+                is_local = _is_loopback_host(urlparse(base).hostname or "")
+                eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+                k_argv = [
+                    katana,
+                    "-u",
+                    base,
+                    "-d",
+                    "2",
+                    "-jc",
+                    "-ct",
+                    "15s" if is_local else "20s",
+                    "-timeout",
+                    "8",
+                    "-c",
+                    "4" if is_local else "2",
+                    "-rl",
+                    str(eff_rl),
+                    "-ef",
+                    "png,jpg,jpeg,gif,svg,css,ico,woff,woff2",
+                    "-silent",
+                ]
+                for hk, hv in req_headers.items():
+                    k_argv.extend(["-H", f"{hk}: {hv}"])
+                try:
+                    for raw_u in _run_passive_cmd(k_argv, timeout_s=30.0)[:200]:
+                        if not checker.check_url(raw_u).allowed:
+                            continue
+                        pu = urlparse(raw_u)
+                        path = pu.path or "/"
+                        if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
+                            discovered_js_urls.append(raw_u)
+                        elif path not in discovered_routes:
+                            discovered_routes.append(path)
+                except Exception as exc:
+                    unknowns.append(f"katana crawl failed on {base}: {exc}")
 
         # 3. Real Browser A SPA load (captures rendered DOM, HAR 1.2 flows, JS bundles, cookies)
         broker = BrowserABroker(store, config=cfg)

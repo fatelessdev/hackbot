@@ -52,9 +52,25 @@ def _parse_ts(raw: Any) -> float:
 
 
 def _underexplored_2xx_endpoints(store: "HuntStore", target_id: str, *, until_iso: str, limit: int = 8) -> list[str]:
+    # Exclude SPA catch-all HTML routes (same text/html body_hash returned across >= 3 distinct path_shapes).
+    catchall_hashes = {
+        str(r["body_hash"])
+        for r in store.conn.execute(
+            """
+            SELECT body_hash
+            FROM observations
+            WHERE target_id = ? AND ts <= ? AND status BETWEEN 200 AND 299
+              AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
+              AND body_hash IS NOT NULL AND body_hash != ''
+            GROUP BY body_hash
+            HAVING COUNT(DISTINCT path_shape) >= 3
+            """,
+            (target_id, until_iso),
+        ).fetchall()
+    }
     rows = store.conn.execute(
         """
-        SELECT method, path_shape, COUNT(*) AS c
+        SELECT method, path_shape, body_hash, COUNT(*) AS c
         FROM observations
         WHERE target_id = ? AND ts <= ? AND status BETWEEN 200 AND 299
           AND path_shape NOT LIKE '%.css' AND path_shape NOT LIKE '%.png'
@@ -63,9 +79,53 @@ def _underexplored_2xx_endpoints(store: "HuntStore", target_id: str, *, until_is
         ORDER BY c ASC, MAX(ts) DESC
         LIMIT ?
         """,
-        (target_id, until_iso, limit),
+        (target_id, until_iso, limit * 3),
     ).fetchall()
-    return [f"{r['method']} {r['path_shape']} ({int(r['c'])}x)" for r in rows]
+    out: list[str] = []
+    for r in rows:
+        if str(r["body_hash"] or "") in catchall_hashes and str(r["path_shape"] or "") != "/":
+            continue
+        out.append(f"{r['method']} {r['path_shape']} ({int(r['c'])}x)")
+        if len(out) >= limit:
+            break
+    return out
+
+
+def is_target_gone_410(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    now: float,
+    window_s: float = 180.0,
+    min_consecutive: int = 5,
+    min_distinct_paths: int = 2,
+) -> dict[str, Any] | None:
+    """General dead-target detector: triggers ONLY when the >=5 most recent requests within 3m are ALL
+    HTTP 410 Gone across >=2 distinct paths (never fires on a single deprecated endpoint returning 410)."""
+    since_iso = _iso_from_ts(max(0.0, now - window_s))
+    now_iso = _iso_from_ts(now)
+    recent = store.conn.execute(
+        """
+        SELECT status, path_shape, host, ts
+        FROM observations
+        WHERE target_id = ? AND ts >= ? AND ts <= ?
+        ORDER BY ts DESC, rowid DESC
+        LIMIT ?
+        """,
+        (target_id, since_iso, now_iso, min_consecutive),
+    ).fetchall()
+    if len(recent) < min_consecutive:
+        return None
+    if not all(int(r["status"] or 0) == 410 for r in recent):
+        return None
+    distinct_paths = sorted({str(r["path_shape"] or "/") for r in recent})
+    if len(distinct_paths) < min_distinct_paths:
+        return None
+    return {
+        "consecutive_410": len(recent),
+        "distinct_paths": distinct_paths,
+        "host": str(recent[0]["host"] or ""),
+    }
 
 
 def _new_2xx_endpoints_between(store: "HuntStore", target_id: str, *, since_iso: str, until_iso: str) -> int:
@@ -133,7 +193,7 @@ def _format_steer_prompt(
             "1) Ensure every distinct proved vulnerability is filed immediately (`hb candidate add` + `hb verdict`) and park partial primitives in `<shared>/primitives.md`."
         )
     lines.append(
-        "2) Stop repeating unchanged 401/403/404 requests against a static gate; record what is ruled out via `hb fact add`."
+        "2) Stop repeating unchanged 401/403/404 requests against a static gate; record what is ruled out via `hb fact add ruled_out \"...\"`."
     )
     lines.append(
         "3) Pivot to a different mechanism: read observed 2xx response bodies/docs, cross-product any unchecked/unbound field or parser anomaly across privileged classes/roles, or run `hb sweep` / `hb race` / `hb oob`."

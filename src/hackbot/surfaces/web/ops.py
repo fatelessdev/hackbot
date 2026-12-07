@@ -208,6 +208,52 @@ def compute_auto_signals(
     return signals
 
 
+CDN_NOISE_HEADERS: frozenset[str] = frozenset(
+    {
+        "report-to",
+        "nel",
+        "cf-ray",
+        "cf-cache-status",
+        "alt-svc",
+        "server-timing",
+        "expect-ct",
+        "priority",
+        "x-amz-cf-id",
+        "x-amz-cf-pop",
+        "x-served-by",
+        "x-cache",
+        "x-cache-hits",
+        "x-timer",
+    }
+)
+
+
+def strip_cdn_noise_headers(headers: dict[str, Any]) -> dict[str, Any]:
+    """Drop verbose CDN telemetry headers (Cloudflare report-to/nel/cf-ray, CloudFront/Fastly noise) for compact display."""
+    return {k: v for k, v in (headers or {}).items() if str(k).lower() not in CDN_NOISE_HEADERS}
+
+
+_LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("local_path", re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/opt/hb-tools|/var/flows|/tmp/hb-)")),
+    ("pseudo_header", re.compile(r"\bX-HB-(?:Actor|Flow-Id)\s*:", re.I)),
+    ("raw_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("raw_bearer", re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)),
+    ("raw_cookie", re.compile(r"\b(?:Cookie|Set-Cookie)\s*:\s*[^\n]*(?:session|sid|token|auth)=[A-Za-z0-9._~+/=-]{16,}", re.I)),
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+)
+
+
+def lint_report_text(markdown: str) -> dict[str, Any]:
+    """Check a draft/final vulnerability report for leaked local paths, pseudo-headers, raw tokens/cookies, and private keys."""
+    findings: list[dict[str, Any]] = []
+    for lineno, line in enumerate((markdown or "").splitlines(), 1):
+        for kind, pat in _LINT_PATTERNS:
+            m = pat.search(line)
+            if m:
+                findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
+    return {"ok": len(findings) == 0, "clean": len(findings) == 0, "issue_count": len(findings), "issues": findings}
+
+
 def filter_security_headers(headers: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in (headers or {}).items():
@@ -270,19 +316,27 @@ def page_evidence_index(
     offset: int = 0,
     limit: int = 25,
 ) -> dict[str, Any]:
-    """REA summary-first retained evidence index paging (`routes|graphql_ops|flags|sinks|unknowns`)."""
+    """REA summary-first retained evidence index paging (`routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|hypotheses`)."""
     t = store.get_target(target_id)
     if t is None:
         return {"ok": False, "error": f"target {target_id} not found"}
     p = store.get_program(str(t["program_id"]))
-    items: list[str] = []
-    if collection == "unknowns":
+    lim = max(1, min(int(limit), 100))
+    off = max(0, int(offset))
+
+    if collection == "flows":
+        # Full SQL-backed count & pagination (no silent 500-row cap!)
+        all_rows = list(store.iter_observations(target_id))
+        items = [
+            f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
+            for r in all_rows
+        ]
+    elif collection == "unknowns":
         rows = store.conn.execute(
             "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
             (t["program_id"], target_id),
         ).fetchall()
         items = [str(r["summary"]) for r in rows]
-        # Also include any unknowns recorded in site-repo or shared evidence-index.json
         idx_path = Path(str(t["shared_folder"])) / "evidence-index.json"
         if idx_path.is_file():
             data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
@@ -290,11 +344,9 @@ def page_evidence_index(
                 s = str(u).strip()
                 if s and s not in items:
                     items.append(s)
-    elif collection in ("routes", "graphql_ops", "flags", "sinks") and p is not None:
-        items = store.read_twin_sidecar(str(p["handle"]), collection)
-    elif collection == "flows":
-        obs = store.list_observations(target_id, limit=500)
-        items = [f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)" for r in obs]
+    elif collection in ("routes", "graphql_ops", "feature_flags", "sinks") and p is not None:
+        sidecar_key = "flags" if collection == "feature_flags" else collection
+        items = store.read_twin_sidecar(str(p["handle"]), sidecar_key)
     elif collection == "objects":
         objs = store.list_actor_objects(target_id)
         items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]
@@ -309,7 +361,10 @@ def page_evidence_index(
         else:
             items = []
     else:
-        return {"ok": False, "error": f"invalid collection {collection!r}"}
+        return {
+            "ok": False,
+            "error": f"invalid collection {collection!r}; choose from routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, hypotheses",
+        }
 
     if filter_str:
         try:
@@ -319,8 +374,6 @@ def page_evidence_index(
             needle = filter_str.lower()
             items = [x for x in items if needle in x.lower()]
     total = len(items)
-    lim = max(1, min(int(limit), 100))
-    off = max(0, int(offset))
     page = items[off : off + lim]
     return {
         "ok": True,

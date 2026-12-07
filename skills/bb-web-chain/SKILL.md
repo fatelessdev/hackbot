@@ -21,11 +21,11 @@ Look for complementary pairs where Primitive A's output satisfies Primitive B's 
 - Unchecked input, missing binding, or parser/validator differential on a benign action → immediately test the same gap across **privileged roles, restricted actions, and sensitive state transitions**.
 
 ## 2. `guard-holds` Sibling & Version Sweeping
-Every `guard-holds` entry proves an **inline** check rather than global middleware. Stop brute-forcing a static `401`/`403` gate once structural checks fail (`hb fact add`), and instead use `hb sweep` (auto-diffing `unauth` + all registered named actors) and auto-proxied `curl` to test every sibling path where a developer likely forgot that check:
-- API version drift (`v2` guarded → check `v1`, `beta`, `internal`, `mobile` routes in `var/twins/`).
+Every `guard-holds` entry proves an **inline** check rather than global middleware. Stop brute-forcing a static `401`/`403` gate once structural checks fail (`hb fact add ruled_out "..."`), and instead use `hb sweep` (auto-diffing `unauth` + all valid named actors), `hb probe`, and `hb req` to test every sibling path where a developer likely forgot that check:
+- API version drift (`v2` guarded → check `v1`, `beta`, `internal`, `mobile` routes via `hb evidence-index routes`).
 - Alternate verbs & entrypoints (`GET` guarded → check `POST`/`PATCH`, `/export`, `/bulk`, `/batch`, `/preview`, `/webhook`, GraphQL mutations, and nested resolvers).
 - Workflow transitions (`hb sweep <workflow_id> --mode workflow` Step-Skip / Replay-After-Revoke).
 
 ## 3. Proof & Filing
-- Actively prove every hypothesized chain live through auto-proxied `curl`/`python3`/`agent-browser --proxy "$HB_PROXY_URL"` and `hb sweep` / `hb race` / `hb oob`.
-- File **only** genuinely distinct new chains or newly broken sibling endpoints (`chain_of: [id1, id2]`) via `hb candidate add` + `hb verdict <N>` with full `flow_id`s, negative control, and draft `report-<N>.md` (routed to `final_gate`). Never re-file duplicates.
+- Actively prove every hypothesized chain live through `hb req`, `curl`/`python3`/`agent-browser --proxy "$HB_PROXY_URL"`, `hb probe`, `hb sweep`, `hb race`, and `hb oob`.
+- File **only** genuinely distinct new chains or newly broken sibling endpoints (`chain_of: [id1, id2]`) via `hb candidate add` + `hb verdict <N>` with full `flow_id`s, negative control, and linted draft `report-<N>.md` (routed to `final_gate`). Never re-file duplicates.

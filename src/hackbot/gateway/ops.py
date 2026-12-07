@@ -35,18 +35,19 @@ HUNTER_ROLES = frozenset({"scout_lead", "scout_sub", "cartographer", "web_broad"
 _COMMON = frozenset({
     "status", "scope", "fact", "fact_add", "fact_list", "obs", "obs_get", "obs_list",
     "evidence_index", "compact_brief", "session_list", "session_check", "graph_summary",
+    "oob_list",
 })
 _WEB_HUNTER_OPS = _COMMON | {
     "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
-    "sweep", "race", "oob_new", "oob_poll",
+    "sweep", "probe", "race", "oob_new", "oob_poll",
     "js_mirror", "js_decompile", "js_extract",
-    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set",
+    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import",
     "hyp_add", "hyp_update", "prim_add", "unknown_resolve",
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., Variant 06 offline `web_broad`,
 # `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
-LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "race", "oob_new", "js_mirror"})
+LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "race", "oob_new", "js_mirror"})
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
 ROLE_OPS: dict[str, frozenset[str]] = {
     "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
@@ -300,6 +301,11 @@ class V7Ops:
                             if v[k] is not None
                         }
                         if full
+                        else {}
+                    ),
+                    **(
+                        {"proof_artifacts": safe_json_loads(v["proof_artifacts_json"], {})}
+                        if (full and v["proof_artifacts_json"] is not None)
                         else {}
                     ),
                 }

@@ -646,6 +646,8 @@ class GatewayHandler(V7Ops):
                 return getattr(self, f"_op_{op}")(run, payload)
             if op == "sweep":
                 return self._op_sweep(run, payload)
+            if op == "probe":
+                return self._op_probe(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
             if op == "obs_get":
@@ -671,9 +673,11 @@ class GatewayHandler(V7Ops):
                 return self._op_session_list(run, payload)
             if op == "session_set":
                 return self._op_session_set(run, payload)
+            if op == "session_import":
+                return self._op_session_import(run, payload)
             if op == "session_check":
                 return self._op_session_check(run, payload)
-            if op in ("oob_new", "oob_poll"):
+            if op in ("oob_new", "oob_poll", "oob_list"):
                 return self._op_oob(run, op, payload)
             if op in ("js_mirror", "js_decompile", "js_extract"):
                 return self._op_js(run, op, payload)
@@ -990,16 +994,32 @@ class GatewayHandler(V7Ops):
             findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
             return {"ok": True, "findings": [asdict(f) for f in findings]}
         if mode == "matrix":
-            stored_actors = [str(r["actor_profile"]) for r in self.store.list_sessions(tid)]
+            stored_actors = [
+                str(r["actor_profile"])
+                for r in self.store.list_sessions(tid)
+                if not str(r["actor_profile"]).startswith("auth_")
+                and (str(r["status"]) if "status" in r.keys() else "valid") != "expired"
+            ]
             actors = tuple(payload.get("actors") or (stored_actors if stored_actors else ("user_a", "user_b", "admin")))
             return {"ok": True, **self.sweeper.diff_status_matrix(url, method, actors, caller)}
         if mode == "authz-matrix":
-            stored_actors = [str(r["actor_profile"]) for r in self.store.list_sessions(tid)]
+            stored_actors = [
+                str(r["actor_profile"])
+                for r in self.store.list_sessions(tid)
+                if not str(r["actor_profile"]).startswith("auth_")
+                and (str(r["status"]) if "status" in r.keys() else "valid") != "expired"
+            ]
             default_actors = ("unauth", *stored_actors) if stored_actors else ("unauth", "user_a", "user_b", "admin")
             actors = tuple(payload.get("actors") or default_actors)
             return {"ok": True, **self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)}
         if mode == "fk-graft":
-            return {"ok": True, **self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)}
+            res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
+            if not res.get("grafted_fields"):
+                res["warning"] = (
+                    f"no matching {owner!r} object fields found in request body; nothing was grafted "
+                    "(verify `hb obj list` and `--actor-owner`)"
+                )
+            return {"ok": True, **res}
         if mode == "soft404":
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=owner)}
         if mode == "error-precedence":
@@ -1011,72 +1031,451 @@ class GatewayHandler(V7Ops):
             )
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
+    def _op_probe(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Scoped, RPS-paced batch prober (JSON mutations, path discovery with soft-404/wildcard collapse, or header fuzzing)."""
+        tid = str(run["target_id"])
+        base_url = str(payload.get("url") or "").strip()
+        if not base_url:
+            return {"ok": False, "error": "probe requires a target `url`"}
+        method = str(payload.get("method") or "GET").upper()
+        actor = str(payload.get("actor") or "user_a")
+        base_body = payload.get("base_body")
+        extra_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else None
+
+        def paced_call(
+            a: str,
+            m: str,
+            u: str,
+            b: Any = None,
+            hdrs: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            body = b if (b is None or isinstance(b, str)) else json.dumps(b)
+            merged_hdrs = dict(extra_headers or {})
+            if hdrs:
+                merged_hdrs.update(hdrs)
+            if body is not None and not any(k.lower() == "content-type" for k in merged_hdrs):
+                if body.lstrip().startswith(("{", "[")):
+                    merged_hdrs["Content-Type"] = "application/json"
+            res = self._execute_scoped_http(
+                run,
+                tid,
+                a,
+                m,
+                u,
+                body,
+                extra_headers=merged_hdrs or None,
+                follow_redirects=False,
+            )
+            if res.get("ok") is False and res.get("error") == "host_rate_limit":
+                wait_s = float(res.get("retry_after_s") or 0.0)
+                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
+                    time.sleep(wait_s + 0.05)
+                    res = self._execute_scoped_http(
+                        run,
+                        tid,
+                        a,
+                        m,
+                        u,
+                        body,
+                        extra_headers=merged_hdrs or None,
+                        follow_redirects=False,
+                    )
+            return res
+
+        # Mode 1: JSON body mutation replay (`ParameterSweeper.replay_set`)
+        mutations = payload.get("mutations")
+        if isinstance(mutations, list) and mutations:
+            capped = [m for m in mutations[:30] if isinstance(m, dict)]
+            if not capped:
+                return {"ok": False, "error": "mutations must be a non-empty list of JSON objects"}
+            eff_method = method if method != "GET" else "POST"
+            outcomes = self.sweeper.replay_set(
+                base_url,
+                eff_method,
+                actor,
+                capped,
+                lambda a, m, u, b: paced_call(a, m, u, b),
+                base_body=base_body if isinstance(base_body, dict) else None,
+            )
+            return {
+                "ok": True,
+                "mode": "mutations",
+                "url": base_url,
+                "method": eff_method,
+                "actor": actor,
+                "total_sent": len(outcomes),
+                "outcomes": outcomes,
+            }
+
+        # Mode 2: Header value probing with no-header baseline collapse
+        header_name = str(payload.get("header_name") or "").strip()
+        values = payload.get("values")
+        if header_name and isinstance(values, list) and values:
+            base_res = paced_call(actor, method, base_url, base_body)
+            if base_res.get("ok") is False and base_res.get("flow_id") is None:
+                return {"ok": False, "error": str(base_res.get("error") or "baseline request failed")}
+            base_status = int(base_res.get("status", 0))
+            base_sig = _web_sweep.body_signature(_web_sweep.receipt_body(base_res))
+            interesting: list[dict[str, Any]] = []
+            collapsed = 0
+            stopped_reason: str | None = None
+            sent = 0
+            for raw_val in values[:25]:
+                val = str(raw_val)
+                res = paced_call(actor, method, base_url, base_body, {header_name: val})
+                sent += 1
+                if res.get("ok") is False and res.get("flow_id") is None:
+                    err = str(res.get("error") or "")
+                    if any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                        stopped_reason = err
+                        break
+                    interesting.append({"value": val, "error": err})
+                    continue
+                st = int(res.get("status", 0))
+                rbody = _web_sweep.receipt_body(res)
+                sig = _web_sweep.body_signature(rbody)
+                if st == base_status and sig == base_sig:
+                    collapsed += 1
+                else:
+                    interesting.append(
+                        {
+                            "value": val,
+                            "status": st,
+                            "body_len": len(rbody),
+                            "flow_id": res.get("flow_id"),
+                            "preview": " ".join(rbody[:240].split()),
+                            "signals": res.get("signals", []),
+                        }
+                    )
+            return {
+                "ok": True,
+                "mode": "headers",
+                "url": base_url,
+                "method": method,
+                "actor": actor,
+                "header_name": header_name,
+                "baseline": {"status": base_status, "flow_id": base_res.get("flow_id")},
+                "total_sent": sent,
+                "collapsed_baseline_count": collapsed,
+                "interesting": interesting,
+                **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+            }
+
+        # Mode 3: Scoped path discovery with per-parent soft-404 / parameterized-route wildcard collapse
+        paths = payload.get("paths")
+        if isinstance(paths, list) and paths:
+            parsed_base = urlparse(base_url)
+            origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+            base_prefix = parsed_base.path.rstrip("/")
+            resolved_urls: list[str] = []
+            for p in paths[:40]:
+                ps = str(p).strip()
+                if not ps:
+                    continue
+                if ps.startswith(("http://", "https://")):
+                    resolved_urls.append(ps)
+                elif ps.startswith("/"):
+                    resolved_urls.append(f"{origin}{ps}")
+                else:
+                    resolved_urls.append(f"{origin}{base_prefix}/{ps}")
+            # Calibrate nonexistent baseline per unique parent directory so catch-all SPA / `{id}` wildcard routes collapse automatically.
+            parent_baselines: dict[str, tuple[int, str]] = {}
+            interesting = []
+            collapsed = 0
+            stopped_reason = None
+            sent = 0
+            for target_url in resolved_urls:
+                up = urlparse(target_url)
+                parent = (up.path.rsplit("/", 1)[0] or "") if "/" in up.path else ""
+                bkey = f"{up.scheme}://{up.netloc}{parent}"
+                if bkey not in parent_baselines:
+                    bogus_url = f"{bkey}/hb-nonexistent-9c3f1a"
+                    bres = paced_call(actor, method, bogus_url, None)
+                    if bres.get("ok") is False and bres.get("flow_id") is None:
+                        err = str(bres.get("error") or "")
+                        if any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                            stopped_reason = err
+                            break
+                        parent_baselines[bkey] = (-1, "")
+                    else:
+                        parent_baselines[bkey] = (
+                            int(bres.get("status", 0)),
+                            _web_sweep.body_signature(_web_sweep.receipt_body(bres)),
+                        )
+                res = paced_call(actor, method, target_url, base_body)
+                sent += 1
+                if res.get("ok") is False and res.get("flow_id") is None:
+                    err = str(res.get("error") or "")
+                    if any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                        stopped_reason = err
+                        break
+                    interesting.append({"url": target_url, "error": err})
+                    continue
+                st = int(res.get("status", 0))
+                rbody = _web_sweep.receipt_body(res)
+                sig = _web_sweep.body_signature(rbody)
+                b_st, b_sig = parent_baselines.get(bkey, (-1, ""))
+                if st == b_st and sig == b_sig:
+                    collapsed += 1
+                    continue
+                if st == 404 and b_st == 404:
+                    collapsed += 1
+                    continue
+                interesting.append(
+                    {
+                        "url": target_url,
+                        "status": st,
+                        "body_len": len(rbody),
+                        "flow_id": res.get("flow_id"),
+                        "preview": " ".join(rbody[:240].split()),
+                        "signals": res.get("signals", []),
+                    }
+                )
+            return {
+                "ok": True,
+                "mode": "paths",
+                "base_url": base_url,
+                "method": method,
+                "actor": actor,
+                "total_sent": sent,
+                "collapsed_baseline_count": collapsed,
+                "interesting": interesting,
+                **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+            }
+
+        return {"ok": False, "error": "probe requires one of: `paths`, `mutations`, or `header_name` + `values`"}
+
+    def _read_obs_flow(
+        self,
+        tid: str,
+        fid: str,
+        *,
+        brief: bool = False,
+        body_only: bool = False,
+        raw_headers: bool = False,
+    ) -> dict[str, Any] | None:
+        row = self.store.get_observation(fid)
+        if not row or row["target_id"] != tid:
+            return None
+        obs_dict = dict(row)
+        web_ops = load_surface_module("web", "ops")
+        flow_payload: dict[str, Any] = {}
+        fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
+        max_chars = 32_768
+        raw_req_str: str | None = None
+        raw_resp_str = ""
+        truncated = False
+        if fpath.is_file():
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    raw = json.loads(gz.read())
+                if isinstance(raw, dict):
+                    req_body = raw.get("request_body")
+                    resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                    raw_req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
+                    raw_resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
+                    truncated = (len(raw_resp_str) > max_chars) or (raw_req_str is not None and len(raw_req_str) > max_chars)
+                    req_hdrs = raw.get("request_headers")
+                    resp_hdrs = raw.get("response_headers") or raw.get("headers")
+                    resp_hdrs_dict = dict(resp_hdrs) if isinstance(resp_hdrs, dict) else {}
+                    if not raw_headers:
+                        resp_hdrs_dict = web_ops.strip_cdn_noise_headers(resp_hdrs_dict)
+                    flow_payload = {
+                        "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+                        "method": raw.get("method") or obs_dict["method"],
+                        "actor": raw.get("actor") or obs_dict["actor_profile"],
+                        "status": raw.get("status", obs_dict["status"]),
+                        "source": raw.get("source") or raw.get("via"),
+                        "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
+                        "request_body": raw_req_str[:max_chars] if raw_req_str is not None else None,
+                        "response_headers": resp_hdrs_dict,
+                        "response_body": raw_resp_str[:max_chars],
+                        "body_truncated": truncated,
+                        **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
+                    }
+            except (OSError, ValueError):
+                flow_payload = {}
+        entities = safe_json_loads(obs_dict.get("entities_json"), {})
+        obs_dict.pop("flow_file_ref", None)
+        if body_only:
+            return {
+                "ok": True,
+                "flow_id": fid,
+                "status": flow_payload.get("status", obs_dict["status"]),
+                "content_type": obs_dict.get("content_type"),
+                "body_len": obs_dict.get("body_len"),
+                "body_truncated": truncated,
+                "body": raw_resp_str[:max_chars],
+            }
+        if brief:
+            resp_hdrs_map = flow_payload.get("response_headers") or {}
+            return {
+                "ok": True,
+                "flow_id": fid,
+                "ts": obs_dict.get("ts"),
+                "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
+                "method": flow_payload.get("method", obs_dict.get("method")),
+                "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+                "status": flow_payload.get("status", obs_dict.get("status")),
+                "content_type": obs_dict.get("content_type"),
+                "body_len": obs_dict.get("body_len"),
+                "location": header_get(resp_hdrs_map, "location"),
+                "set_cookie": header_get(resp_hdrs_map, "set-cookie"),
+                "request_body_preview": (raw_req_str[:300] if raw_req_str else None),
+                "response_body_preview": " ".join(raw_resp_str[:500].split()),
+                "signals": entities.get("signals", []) if isinstance(entities, dict) else [],
+            }
+        return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
+
+    @staticmethod
+    def _match_status_filter(status: int, status_filter: str) -> bool:
+        for part in str(status_filter).split(","):
+            tok = part.strip().lower()
+            if not tok:
+                continue
+            if len(tok) == 3 and tok.endswith("xx") and tok[0].isdigit():
+                lo = int(tok[0]) * 100
+                if lo <= status < lo + 100:
+                    return True
+            elif tok.isdigit() and status == int(tok):
+                return True
+        return False
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         if action == "get":
-            fid = str(payload["flow_id"])
-            row = self.store.get_observation(fid)
-            if not row or row["target_id"] != tid:
+            brief = bool(payload.get("brief"))
+            body_only = bool(payload.get("body_only"))
+            raw_headers = bool(payload.get("raw_headers"))
+            flow_ids = payload.get("flow_ids")
+            if isinstance(flow_ids, list) and len(flow_ids) > 1:
+                items: list[dict[str, Any]] = []
+                missing: list[str] = []
+                for fid in flow_ids[:25]:
+                    got = self._read_obs_flow(tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers)
+                    if got is None:
+                        missing.append(str(fid))
+                    else:
+                        items.append(got)
+                return {"ok": len(items) > 0, "flows": items, "missing": missing, **({"error": f"flows not found: {missing}"} if not items else {})}
+            fid = str(flow_ids[0]) if (isinstance(flow_ids, list) and flow_ids) else str(payload.get("flow_id") or "")
+            if not fid:
+                return {"ok": False, "error": "obs get requires flow_id"}
+            got = self._read_obs_flow(tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers)
+            if got is None:
                 return {"ok": False, "error": f"flow {fid} not found"}
-            obs_dict = dict(row)
-            flow_payload: dict[str, Any] = {}
-            fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
-            max_chars = 32_768
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        req_body = raw.get("request_body")
-                        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
-                        resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
-                        truncated = (len(resp_str) > max_chars) or (req_str is not None and len(req_str) > max_chars)
-                        # Return verbatim target request/response headers (incl. Authorization/Cookie/Set-Cookie) so
-                        # verifier/final_gate can audit JWT alg:none, OAuth, and cookie-flag exploits; outgoing filed
-                        # reports are still scrubbed by `redact_text` in `record_web_verdict`.
-                        req_hdrs = raw.get("request_headers")
-                        resp_hdrs = raw.get("response_headers") or raw.get("headers")
-                        flow_payload = {
-                            "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
-                            "method": raw.get("method") or obs_dict["method"],
-                            "actor": raw.get("actor") or obs_dict["actor_profile"],
-                            "status": raw.get("status", obs_dict["status"]),
-                            "source": raw.get("source") or raw.get("via"),
-                            "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
-                            "request_body": req_str[:max_chars] if req_str is not None else None,
-                            "response_headers": dict(resp_hdrs) if isinstance(resp_hdrs, dict) else {},
-                            "response_body": resp_str[:max_chars],
-                            "body_truncated": truncated,
-                            **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
-                        }
-                except (OSError, ValueError):
-                    flow_payload = {}
-            entities = safe_json_loads(obs_dict.get("entities_json"), {})
-            # Never expose host-only `var/flows/*.json.gz` paths inside agent responses; `flow` already carries full data.
-            obs_dict.pop("flow_file_ref", None)
-            return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
+            return got
+
         limit = max(1, min(int(payload.get("limit", 50)), 200))
+        offset = max(0, int(payload.get("offset", 0)))
         flt = str(payload.get("filter") or "").strip()
-        if flt:
+        path_flt = str(payload.get("path") or "").strip()
+        status_flt = str(payload.get("status") or "").strip() if payload.get("status") is not None else ""
+        method_flt = str(payload.get("method") or "").strip().upper()
+        actor_flt = str(payload.get("actor") or "").strip().lower()
+        since_flt = str(payload.get("since") or "").strip()
+        body_grep = str(payload.get("body_grep") or "").strip()
+        summary_mode = bool(payload.get("summary"))
+
+        def _compile(pattern: str) -> Callable[[str], bool]:
             try:
-                pat = re.compile(flt, re.I)
-                matcher = lambda hay: pat.search(hay) is not None  # noqa: E731
+                rx = re.compile(pattern, re.I)
+                return lambda hay: rx.search(hay) is not None
             except re.error:
-                low = flt.lower()
-                matcher = lambda hay: low in hay.lower()  # noqa: E731
-            rows: list[dict[str, Any]] = []
-            for r in self.store.iter_observations(tid):
-                d = {k: v for k, v in dict(r).items() if k != "flow_file_ref"}
-                hay = f"{d.get('flow_id', '')} {d.get('actor_profile', '')} {d.get('method', '')} {d.get('host', '')}{d.get('path_shape', '')} {d.get('status', '')}"
-                if matcher(hay):
-                    rows.append(d)
-                    if len(rows) >= limit:
-                        break
-        else:
+                low = pattern.lower()
+                return lambda hay: low in hay.lower()
+
+        flt_fn = _compile(flt) if flt else None
+        path_fn = _compile(path_flt) if path_flt else None
+        body_fn = _compile(body_grep) if body_grep else None
+
+        has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
+        if not has_any_filter:
             rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=limit)]
-        return {"ok": True, "observations": rows}
+            return {"ok": True, "observations": rows}
+
+        matched: list[dict[str, Any]] = []
+        summary_buckets: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        scanned_bodies = 0
+        for r in self.store.iter_observations(tid):
+            d_full = dict(r)
+            if method_flt and str(d_full.get("method") or "").upper() != method_flt:
+                continue
+            if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
+                continue
+            if status_flt and not self._match_status_filter(int(d_full.get("status") or 0), status_flt):
+                continue
+            if since_flt and str(d_full.get("ts") or "") < since_flt:
+                continue
+            full_path = f"{d_full.get('host', '')}{d_full.get('path_shape', '')}"
+            if path_fn and not path_fn(str(d_full.get("path_shape") or "")) and not path_fn(full_path):
+                continue
+            if flt_fn:
+                hay = f"{d_full.get('flow_id', '')} {d_full.get('actor_profile', '')} {d_full.get('method', '')} {full_path} {d_full.get('status', '')}"
+                if not flt_fn(hay):
+                    continue
+            if body_fn:
+                scanned_bodies += 1
+                if scanned_bodies > 500:
+                    break
+                fpath = Path(str(d_full.get("flow_file_ref") or ""))
+                body_text = ""
+                if fpath.is_file():
+                    try:
+                        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                            raw = json.loads(gz.read())
+                        if isinstance(raw, dict):
+                            rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                            body_text = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                    except (OSError, ValueError):
+                        body_text = ""
+                if not body_fn(body_text):
+                    continue
+            d_clean = {k: v for k, v in d_full.items() if k != "flow_file_ref"}
+            if summary_mode:
+                skey = (
+                    str(d_clean.get("method") or ""),
+                    str(d_clean.get("path_shape") or ""),
+                    str(d_clean.get("actor_profile") or ""),
+                    int(d_clean.get("status") or 0),
+                )
+                b = summary_buckets.get(skey)
+                if b is None:
+                    summary_buckets[skey] = {
+                        "method": skey[0],
+                        "path_shape": skey[1],
+                        "actor": skey[2],
+                        "status": skey[3],
+                        "count": 1,
+                        "latest_flow_id": d_clean.get("flow_id"),
+                        "max_body_len": int(d_clean.get("body_len") or 0),
+                    }
+                else:
+                    b["count"] += 1
+                    b["max_body_len"] = max(b["max_body_len"], int(d_clean.get("body_len") or 0))
+            else:
+                matched.append(d_clean)
+
+        if summary_mode:
+            groups = sorted(summary_buckets.values(), key=lambda x: (-x["count"], x["path_shape"], x["method"]))
+            return {
+                "ok": True,
+                "summary": groups[offset : offset + limit],
+                "total_groups": len(groups),
+                "offset": offset,
+                "limit": limit,
+            }
+        total = len(matched)
+        page = matched[offset : offset + limit]
+        return {
+            "ok": True,
+            "observations": page,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + limit < total,
+        }
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
@@ -1208,6 +1607,117 @@ class GatewayHandler(V7Ops):
             "header_names": header_names,
             "has_jwt": bool(jwt_raw),
         }
+
+    def _op_session_import(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Import actor session credentials directly from a captured flow_id (Set-Cookie / JSON bearer token / request auth)."""
+        tid = str(run["target_id"])
+        target_hint = str(payload.get("target_id") or "").strip()
+        if target_hint.startswith("tgt_") and target_hint != tid:
+            return {"ok": False, "error": f"cross-target session_import refused (run belongs to {tid}, not {target_hint})"}
+        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
+        try:
+            actor = validate_actor_profile(raw_actor)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        fid = str(payload.get("flow_id") or "").strip()
+        if not fid:
+            return {"ok": False, "error": "session_import requires `flow_id`"}
+        obs = self.store.get_observation(fid)
+        if not obs or str(obs["target_id"]) != tid:
+            return {"ok": False, "error": f"flow {fid!r} not found for this target"}
+        fpath = Path(str(obs["flow_file_ref"] or ""))
+        if not fpath.is_file():
+            return {"ok": False, "error": f"flow file for {fid!r} is missing"}
+        try:
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                raw = json.loads(gz.read())
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"failed reading flow {fid!r}: {exc}"}
+
+        cookies: dict[str, str] = {}
+        headers: dict[str, str] = {}
+        jwt_raw: str | None = None
+        extracted_from: list[str] = []
+
+        resp_hdrs = raw.get("response_headers") or raw.get("headers") or {}
+        req_hdrs = raw.get("request_headers") or {}
+        if isinstance(resp_hdrs, dict):
+            for hk, hv in resp_hdrs.items():
+                if str(hk).lower() != "set-cookie":
+                    continue
+                vals = hv if isinstance(hv, list) else [str(hv)]
+                for sc in vals:
+                    # Handle comma-joined or single Set-Cookie values carefully (Expires=..., GMT contains a comma).
+                    for part in re.split(r",\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)", str(sc)):
+                        pair = part.split(";", 1)[0].strip()
+                        ck, sep, cv = pair.partition("=")
+                        ck = ck.strip()
+                        if sep and ck and cv.strip():
+                            cookies[ck] = cv.strip()
+                if cookies:
+                    extracted_from.append("response.set-cookie")
+
+        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
+        if isinstance(resp_body, str) and resp_body.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(resp_body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                candidates = [parsed]
+                for subk in ("data", "auth", "session", "result", "user"):
+                    if isinstance(parsed.get(subk), dict):
+                        candidates.append(parsed[subk])
+                for obj in candidates:
+                    for tk in ("access_token", "accessToken", "token", "jwt", "id_token", "idToken", "session_token"):
+                        tv = obj.get(tk)
+                        if isinstance(tv, str) and len(tv.strip()) >= 12:
+                            tok = tv.strip()
+                            headers["Authorization"] = f"Bearer {tok}"
+                            if tok.count(".") >= 2:
+                                jwt_raw = tok
+                            extracted_from.append(f"response.json.{tk}")
+                            break
+                    if "Authorization" in headers:
+                        break
+
+        if not cookies and not headers and isinstance(req_hdrs, dict):
+            for hk, hv in req_hdrs.items():
+                low = str(hk).lower()
+                if low == "cookie":
+                    for part in str(hv).split(";"):
+                        ck, sep, cv = part.partition("=")
+                        ck = ck.strip()
+                        if sep and ck and cv.strip():
+                            cookies[ck] = cv.strip()
+                    if cookies:
+                        extracted_from.append("request.cookie")
+                elif low == "authorization" and str(hv).strip():
+                    headers["Authorization"] = str(hv).strip()
+                    if str(hv).lower().startswith("bearer "):
+                        cand = str(hv)[7:].strip()
+                        if cand.count(".") >= 2:
+                            jwt_raw = cand
+                    extracted_from.append("request.authorization")
+
+        if not cookies and not headers and not jwt_raw:
+            return {
+                "ok": False,
+                "error": f"no Set-Cookie, JSON bearer token, or request auth found in {fid!r}",
+            }
+        res = self._op_session_set(
+            run,
+            {
+                "actor": actor,
+                "cookies": cookies,
+                "headers": headers,
+                "jwt_raw": jwt_raw,
+            },
+        )
+        if res.get("ok"):
+            res["flow_id"] = fid
+            res["extracted_from"] = extracted_from
+        return res
 
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
