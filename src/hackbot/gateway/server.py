@@ -478,7 +478,14 @@ class GatewayHandler(V7Ops):
         self.heavy_compute = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
+        # Lazy host-managed `interactsh-client` lifecycle manager (started on first `oob_new`).
+        self._oob_manager: Any = None
         self.init_v7()
+
+    def close(self) -> None:
+        if self._oob_manager is not None:
+            self._oob_manager.stop()
+            self._oob_manager = None
 
     def _default_http_transport(
         self,
@@ -1219,7 +1226,9 @@ class GatewayHandler(V7Ops):
 
     def _op_oob(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         oob_mod = load_surface_module("web", "oob")
-        return oob_mod.handle_oob_op(self.store, self.config, run, op, payload)
+        if self._oob_manager is None:
+            self._oob_manager = oob_mod.InteractshManager(self.config)
+        return oob_mod.handle_oob_op(self.store, self.config, run, op, payload, manager=self._oob_manager)
 
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         js_mod = load_surface_module("web", "js_intel")
@@ -1429,6 +1438,7 @@ class GatewayServer:
         if self._seed_loop is not None:
             self._seed_loop.cancel()
             self._seed_loop = None
+        self.handler.close()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()

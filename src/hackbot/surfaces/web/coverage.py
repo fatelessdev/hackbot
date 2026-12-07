@@ -176,18 +176,40 @@ def evaluate_web_coverage(
     _save_state(sp, st)
 
     gaps_list = list(inv["unread"])
-    cands_count = len(store.list_candidates(target_id))
+    cands = store.list_candidates(target_id)
+    cands_count = len(cands)
+    approved_cands = sum(1 for c in cands if str(c["status"]) == "reported")
     has_probing = bool(inv["probed_route_groups"] or inv["probed_hosts"])
     t = store.get_target(target_id)
     shared = Path(str(t["shared_folder"])) if (t is not None and t["shared_folder"]) else None
     has_parked_prims = bool(
         shared is not None
         and (shared / "primitives.md").is_file()
-        and "VERIFIED(" in (shared / "primitives.md").read_text(encoding="utf-8", errors="replace")
+        and any(
+            not ln.lstrip().startswith("#") and "VERIFIED(" in ln
+            for ln in (shared / "primitives.md").read_text(encoding="utf-8", errors="replace").splitlines()
+        )
     )
+    if not has_parked_prims and t is not None:
+        prim_fact = store.conn.execute(
+            "SELECT 1 FROM facts WHERE program_id = ? AND (target_id IS NULL OR target_id = ?) "
+            "AND fact_kind = 'primitive' AND superseded_by IS NULL LIMIT 1",
+            (str(t["program_id"]), target_id),
+        ).fetchone()
+        has_parked_prims = prim_fact is not None
+    if not has_parked_prims:
+        has_ag_prims = store.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ag_primitives'"
+        ).fetchone()
+        if has_ag_prims is not None:
+            ag_prim = store.conn.execute(
+                "SELECT 1 FROM ag_primitives WHERE target_id = ? LIMIT 1", (target_id,)
+            ).fetchone()
+            has_parked_prims = ag_prim is not None
     unfiled_advisory = cands_count == 0 and (has_probing or has_parked_prims)
+    unchained_prim_advisory = has_parked_prims and approved_cands == 0 and cands_count > 0
 
-    if not gaps_list and not unfiled_advisory:
+    if not gaps_list and not unfiled_advisory and not unchained_prim_advisory:
         store.set_scout_ended(target_id, {"unread": [], "reasons": ""})
         return {"ok": True, "block": False, "advisory": False, "unread": [], "inventory": inv}
 
@@ -203,6 +225,11 @@ def evaluate_web_coverage(
             parts.append(
                 "0 candidates filed despite active probing — if you proved any vulnerability, "
                 "file it immediately via `hb candidate add` + `hb verdict` (or park verified sub-bar primitives in `<shared>/primitives.md`)"
+            )
+        elif unchained_prim_advisory:
+            parts.append(
+                "recorded primitive(s) remain unchained with 0 approved reports — revisit parked primitives "
+                "and cross-tenant / secondary-actor seams before ending the hunt"
             )
         reason = (
             "Soft web coverage advisory (first stop): "

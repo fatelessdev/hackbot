@@ -292,3 +292,113 @@ def test_bb_web_chain_skill_has_zero_eval_overfitting() -> None:
     for banned in ("signer", "signed artifact", "reserved object class", "safeguarding", "registrar"):
         assert banned not in low, f"Found eval-specific overfitting phrase {banned!r} in bb-web-chain/SKILL.md"
     assert len(txt.splitlines()) <= 55
+
+
+def test_coverage_hook_gives_one_soft_advisory_when_sqlite_primitives_unchained(tmp_path: Path) -> None:
+    """Repro of Tarnbuckle 62m early exit: SQLite primitive fact + 1 unapproved candidate -> 1 soft advisory."""
+    from hackbot.core.models import Fact, Observation, Run
+    from hackbot.surfaces.web.coverage import evaluate_web_coverage
+
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path)
+    now = utc_now_iso()
+    store.upsert_program(
+        Program(
+            program_id="prg_cp",
+            handle="cov-prim",
+            platform="oss",
+            scope_json=json.dumps({"include": ["https://cp.example.test/"], "exclude": []}),
+            approved_scope_hash="h_cp",
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+        )
+    )
+    shared = cfg.work_dir / "tgt_cp" / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_target(
+        Target(
+            target_id="tgt_cp",
+            program_id="prg_cp",
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path="https://cp.example.test/",
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+    store.save_session("tgt_cp", "user_a", cookies={"s": "a"}, headers={})
+    store.insert_observation(
+        Observation(
+            flow_id="flow_cp_1",
+            ts=now,
+            target_id="tgt_cp",
+            actor_profile="user_a",
+            host="cp.example.test",
+            method="GET",
+            path_shape="/api/items",
+            status=200,
+            body_hash="h1",
+            body_len=10,
+            flow_file_ref="f1",
+            scope_status="in_scope",
+        )
+    )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_cp_2",
+            ts=now,
+            target_id="tgt_cp",
+            actor_profile="unauth",
+            host="cp.example.test",
+            method="GET",
+            path_shape="/api/items",
+            status=401,
+            body_hash="h2",
+            body_len=10,
+            flow_file_ref="f2",
+            scope_status="in_scope",
+        )
+    )
+    store.insert_run(
+        Run(
+            run_id="run_cp",
+            target_id="tgt_cp",
+            role="web_deep",
+            harness="droid",
+            model_id="m",
+            model_family="deepseek",
+            script_mode="on",
+            status="running",
+            last_progress_at=now,
+            started_at=now,
+            cap_token_hash="th",
+        )
+    )
+    store.add_candidate(
+        target_id="tgt_cp",
+        reporter=store.get_run("run_cp"),
+        title="Unapproved claim",
+        locations=["POST /api/items"],
+        shipped_version="live",
+        attacker_story="story",
+    )
+    store.insert_fact(
+        Fact(
+            fact_id="fct_cp_1",
+            program_id="prg_cp",
+            target_id="tgt_cp",
+            fact_kind="primitive",
+            summary="Partner policy bypass creates client record",
+            proof_flow_id="flow_cp_1",
+            created_at=now,
+        )
+    )
+
+    first = evaluate_web_coverage(cfg, store, "tgt_cp", role="web_deep")
+    assert first["block"] is True and first["advisory"] is True
+    assert "unchained" in first["reason"].lower()
+    second = evaluate_web_coverage(cfg, store, "tgt_cp", role="web_deep")
+    assert second["block"] is False

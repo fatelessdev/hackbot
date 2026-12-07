@@ -124,29 +124,118 @@ def test_race_burst_is_within_the_window_and_then_cools_down(store: HuntStore, t
 
 
 # --------------------------------------------------------------------------- OOB
-def test_oob_allocates_a_canary_and_polls_new_interactions_once(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+def _write_fake_interactsh(bin_path: Path, registered_domain: str = "dcb317ts9rg8mbcav6sg346ij5xxt14aj.oast.fun") -> Path:
+    script = (
+        "#!/usr/bin/env python3\n"
+        "import json, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "psf = args[args.index('-psf') + 1] if '-psf' in args else ''\n"
+        "out = args[args.index('-o') + 1] if '-o' in args else ''\n"
+        f"dom = {registered_domain!r}\n"
+        "uid = dom.split('.', 1)[0]\n"
+        "if psf:\n"
+        "    Path(psf).write_text(dom + '\\n', encoding='utf-8')\n"
+        "if out:\n"
+        "    # Emit bare-domain startup DNS noise just like real interactsh-client v1.4.1\n"
+        "    with open(out, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'protocol': 'dns', 'unique-id': uid, 'full-id': uid, 'remote-address': '198.51.100.1', 'raw-request': f'A? {dom}'}) + '\\n')\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    bin_path.write_text(script, encoding="utf-8")
+    bin_path.chmod(0o755)
+    return bin_path
+
+
+def test_oob_allocates_a_canary_and_polls_new_interactions_once(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
     _prog, tid = seed_web_target(store)
     tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+
+    # 1. Missing binary fails loudly (NEVER fabricates an unregistered .oast.fun host!)
+    tmp_cfg.interactsh_bin = str(tmp_path / "missing-interactsh-client")
+    gw_missing = _mkgw(store, tmp_cfg)
+    try:
+        err = gw_missing.handle_rpc({"token": tok, "op": "oob_new", "label": "pdf-export"})
+        assert err["ok"] is False and err["daemon_alive"] is False
+        assert "oob_daemon_unavailable" in err["error"]
+    finally:
+        gw_missing.close()
+
+    # 2. Live interactsh-client lifecycle: allocates unique sub-labels over one daemon, filters startup
+    #    bare-domain noise, isolates probes, matches sub-subdomain exfil, and fails loudly if daemon dies.
+    fake_bin = _write_fake_interactsh(tmp_path / "fake-interactsh-client")
+    tmp_cfg.interactsh_bin = str(fake_bin)
     gw = _mkgw(store, tmp_cfg)
+    try:
+        allocated = gw.handle_rpc({"token": tok, "op": "oob_new", "label": "pdf-export"})
+        assert allocated["ok"] is True and allocated["daemon_alive"] is True
+        probe_id = allocated["probe_id"]
+        canary1 = allocated["canary_host"]
+        assert canary1.endswith(".dcb317ts9rg8mbcav6sg346ij5xxt14aj.oast.fun")
 
-    allocated = gw.handle_rpc({"token": tok, "op": "oob_new", "label": "pdf-export"})
-    assert allocated["ok"] is True
-    probe_id = allocated["probe_id"]
-    assert allocated["canary_host"].endswith(".oast.fun")
+        allocated2 = gw.handle_rpc({"token": tok, "op": "oob_new", "label": "webhook"})
+        assert allocated2["ok"] is True
+        probe_id_2 = allocated2["probe_id"]
+        canary2 = allocated2["canary_host"]
+        assert canary2 != canary1
 
-    session = Path(tmp_cfg.var_dir) / "oob" / f"{probe_id}.jsonl"
-    session.parent.mkdir(parents=True, exist_ok=True)
-    session.write_text(
-        json.dumps({"protocol": "dns", "remote-address": "203.0.113.9", "raw-request": "A? canary.oast.fun"}) + "\n",
-        encoding="utf-8",
-    )
+        # Bare-domain startup DNS noise must NEVER leak into probe hits
+        initial = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        assert initial["ok"] is True and initial["daemon_alive"] is True and initial["hits"] == []
 
-    polled = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
-    assert polled["ok"] is True and polled["new"] == 1
-    assert polled["hits"][0]["protocol"] == "dns" and polled["hits"][0]["remote_ip"] == "203.0.113.9"
+        sub1 = canary1.split(".", 1)[0]
+        uid = "dcb317ts9rg8mbcav6sg346ij5xxt14aj"
+        interactions = Path(tmp_cfg.var_dir) / "oob" / "interactions.jsonl"
+        with interactions.open("a", encoding="utf-8") as fh:
+            # Exact hit for probe 1
+            fh.write(
+                json.dumps(
+                    {
+                        "protocol": "http",
+                        "unique-id": uid,
+                        "full-id": f"{sub1}.{uid}",
+                        "remote-address": "203.0.113.9",
+                        "raw-request": f"GET /ssrf HTTP/1.1\r\nHost: {canary1}\r\n\r\n",
+                    }
+                )
+                + "\n"
+            )
+            # Sub-subdomain DNS exfil hit for probe 1
+            fh.write(
+                json.dumps(
+                    {
+                        "protocol": "dns",
+                        "unique-id": uid,
+                        "full-id": f"exfil-token.{sub1}.{uid}",
+                        "remote-address": "203.0.113.10",
+                        "raw-request": f"A? exfil-token.{canary1}",
+                    }
+                )
+                + "\n"
+            )
 
-    again = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
-    assert again["new"] == 0 and len(again["hits"]) == 1  # de-duped, still surfaced
+        polled = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        assert polled["ok"] is True and polled["new"] == 2 and len(polled["hits"]) == 2
+        assert {h["protocol"] for h in polled["hits"]} == {"http", "dns"}
+
+        # Probe 2 stays completely isolated (0 cross-contaminated hits)
+        polled2 = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id_2})
+        assert polled2["ok"] is True and polled2["new"] == 0 and polled2["hits"] == []
+
+        again = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        assert again["ok"] is True and again["new"] == 0 and len(again["hits"]) == 2  # de-duped, still surfaced
+
+        # If daemon dies, oob_poll fails loudly instead of silently pretending `hits: []`
+        gw._oob_manager.stop()
+        dead = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        assert dead["ok"] is False and dead["daemon_alive"] is False
+        assert "oob_daemon_not_running" in dead["error"]
+    finally:
+        gw.close()
 
 
 # --------------------------------------------------------------------------- JWT
