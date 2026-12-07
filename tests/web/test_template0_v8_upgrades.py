@@ -492,6 +492,7 @@ def test_orchestrator_async_session_id_token_count_precompact_steer_and_hard_rot
         work_dir=tmp_path / "work",
         droid_sessions_dir=sessions_dir,
     )
+    cfg.web_variant = "var-07-graph"
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     now = utc_now_iso()
