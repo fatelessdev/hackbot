@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hackbot.core.util import safe_json_loads, utc_now_iso
-from hackbot.surfaces.web import js_intel
+from hackbot.surfaces.web import html_forms, js_intel, schema
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -176,11 +176,35 @@ def materialize_site_repo(
         "\n\n".join(f"# {o['type']} {o['name']}\n{o['snippet']}" for o in gql_ops) + ("\n" if gql_ops else ""),
         encoding="utf-8",
     )
-    openapi_paths = {r: {"get": {"summary": "Inferred endpoint"}} for r in routes[:200]}
-    (api_dir / "openapi-inferred.json").write_text(
-        json.dumps({"openapi": "3.0.3", "info": {"title": handle, "version": "inferred"}, "paths": openapi_paths}, indent=2),
-        encoding="utf-8",
+    # Extract HTML forms from recorded HTML observations and merge with Stage-0 forms.json
+    obs_forms: list[dict[str, Any]] = []
+    for obs in store.list_observations(target_id, limit=250):
+        ct = str(obs["content_type"] or "").lower()
+        if "html" not in ct:
+            continue
+        fpath = Path(str(obs["flow_file_ref"] or ""))
+        if not fpath.is_file():
+            continue
+        try:
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                raw = json.loads(gz.read())
+            if isinstance(raw, dict):
+                rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                if isinstance(rb, str) and "<form" in rb.lower():
+                    p_url = str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}")
+                    obs_forms.extend(html_forms.extract_forms_and_links(p_url, rb)["forms"])
+        except (OSError, ValueError):
+            continue
+    html_forms.write_forms_artifact(shared, obs_forms)
+    merged_forms = html_forms.read_forms_artifact(shared)
+    learned_openapi = schema.learn_openapi_from_observations(
+        store,
+        target_id,
+        handle=handle,
+        extra_routes=routes,
+        forms=merged_forms,
     )
+    (api_dir / "openapi-inferred.json").write_text(json.dumps(learned_openapi, indent=2) + "\n", encoding="utf-8")
     for ep, entries in list(flows_by_ep.items())[:100]:
         slug = re.sub(r"[^A-Za-z0-9._-]", "_", ep)[:80]
         (api_flows / f"{slug}.json").write_text(json.dumps({"endpoint": ep, "flows": entries[:25]}, indent=2), encoding="utf-8")

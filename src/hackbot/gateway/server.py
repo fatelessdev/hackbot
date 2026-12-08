@@ -648,6 +648,8 @@ class GatewayHandler(V7Ops):
                 return self._op_sweep(run, payload)
             if op == "probe":
                 return self._op_probe(run, payload)
+            if op == "crawl":
+                return self._op_crawl(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
             if op == "obs_get":
@@ -660,9 +662,6 @@ class GatewayHandler(V7Ops):
                 return self._op_fact(run, {**payload, "action": "add", "fact_kind": payload.get("kind") or payload.get("fact_kind") or "architecture", "summary": payload.get("text") or payload.get("summary") or ""})
             if op == "fact_list":
                 return self._op_fact(run, {**payload, "action": "list"})
-            if op in ("graph_summary", "hyp_add", "hyp_update", "prim_add", "unknown_resolve"):
-                web_ops = load_surface_module("web", "ops")
-                return web_ops.handle_live_graph_op(self.store, self.config, str(run["target_id"]), op, payload)
             if op == "obj":
                 return self._op_obj(run, payload)
             if op == "obj_add":
@@ -1029,7 +1028,24 @@ class GatewayHandler(V7Ops):
             return wf_mod.run_workflow_sweep(
                 self.store, tid, {**payload, "actor_owner": owner, "actor_probe": probe}, caller
             )
+        if mode == "autorize":
+            probe_actors = tuple(payload.get("actors") or ("unauth", probe))
+            return {
+                "ok": True,
+                **self.sweeper.autorize_replay(
+                    tid,
+                    caller,
+                    owner_actor=owner,
+                    probe_actors=probe_actors,
+                    limit=int(payload.get("limit") or 25),
+                    path_filter=str(payload.get("path_filter") or "").strip() or None,
+                ),
+            }
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
+
+    def _op_crawl(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        crawl_mod = load_surface_module("web", "crawl")
+        return crawl_mod.crawl_authenticated(self, run, payload)
 
     def _op_probe(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Scoped, RPS-paced batch prober (JSON mutations, path discovery with soft-404/wildcard collapse, or header fuzzing)."""
@@ -1243,7 +1259,51 @@ class GatewayHandler(V7Ops):
                 **({"stopped_reason": stopped_reason} if stopped_reason else {}),
             }
 
-        return {"ok": False, "error": "probe requires one of: `paths`, `mutations`, or `header_name` + `values`"}
+        # Mode 4: Arjun-style batched binary-search parameter miner (`query`, `json`, or `both`)
+        mine_mode = str(payload.get("mine_params") or "").strip().lower()
+        if mine_mode in ("query", "json", "both"):
+            param_names = payload.get("param_names") if isinstance(payload.get("param_names"), list) else None
+            locations = ("query", "json") if mine_mode == "both" else (mine_mode,)
+            all_discovered: list[dict[str, Any]] = []
+            total_reqs = 0
+            per_loc: dict[str, Any] = {}
+            stopped_reason = None
+            for loc in locations:
+                mres = _web_sweep.mine_parameters(
+                    base_url,
+                    lambda a, m, u, b: paced_call(a, m, u, b),
+                    method=method,
+                    actor=actor,
+                    location=loc,
+                    param_names=param_names,
+                    base_body=base_body if isinstance(base_body, dict) else None,
+                )
+                if not mres.get("ok"):
+                    return mres
+                total_reqs += int(mres.get("requests_sent") or 0)
+                all_discovered.extend(mres.get("discovered") or [])
+                per_loc[loc] = {
+                    "params_tested": mres.get("params_tested"),
+                    "requests_sent": mres.get("requests_sent"),
+                    "discovered_count": len(mres.get("discovered") or []),
+                }
+                if mres.get("stopped_reason"):
+                    stopped_reason = str(mres["stopped_reason"])
+                    break
+            return {
+                "ok": True,
+                "mode": "mine_params",
+                "mine_location": mine_mode,
+                "url": base_url,
+                "method": method,
+                "actor": actor,
+                "requests_sent": total_reqs,
+                "per_location": per_loc,
+                "discovered": all_discovered,
+                **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+            }
+
+        return {"ok": False, "error": "probe requires one of: `paths`, `mutations`, `mine_params`, or `header_name` + `values`"}
 
     def _read_obs_flow(
         self,
@@ -1503,15 +1563,6 @@ class GatewayHandler(V7Ops):
                 created_at=utc_now_iso(),
             )
             self.store.insert_fact(fact)
-            if str(t["surface_type"]) in ("web", "mobile"):
-                web_ops = load_surface_module("web", "ops")
-                web_ops.sync_ag_on_fact_add(
-                    self.store,
-                    tid,
-                    fact_kind=kind,
-                    summary=str(payload["summary"]),
-                    flow_id=str(flow) if flow else None,
-                )
             return {"ok": True, "fact_id": fact.fact_id}
         rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]))
         return {"ok": True, "facts": [dict(r) for r in rows]}
@@ -1575,8 +1626,6 @@ class GatewayHandler(V7Ops):
             status="valid",
         )
         self._auth_fail_streak.pop((tid, actor), None)
-        web_ops = load_surface_module("web", "ops")
-        web_ops.sync_ag_on_session_set(self.store, tid)
         t_row = self.store.get_target(tid)
         if t_row is not None and t_row["shared_folder"]:
             try:

@@ -399,3 +399,265 @@ class ParameterSweeper:
         if observed["bogus_id"]["status"] in (404, 400):
             order.append("object_lookup")
         return {"url": url, "probes": observed, "gate_order_hint": order}
+
+    # ------------------------------------------------- v8 autorize replay
+    def autorize_replay(
+        self,
+        target_id: str,
+        http_caller: HttpCallFn,
+        *,
+        owner_actor: str = "user_a",
+        probe_actors: tuple[str, ...] = ("unauth", "user_b"),
+        limit: int = 25,
+        path_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """Autorize-style automatic cross-actor replay of `owner_actor`'s observed 2xx GET endpoints.
+
+        Skips static assets and identical-body SPA catch-all HTML routes, replays each distinct
+        observed 2xx endpoint as `probe_actors` (default: `unauth`, `user_b`), diffs masked
+        `body_signature` against `owner_actor`'s baseline, and returns suspicious authz findings.
+        """
+        import gzip
+
+        skip_ext = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
+        lim = max(1, min(int(limit), 50))
+        flt_rx = re.compile(path_filter, re.I) if path_filter else None
+
+        # Identify SPA catch-all HTML hashes so we never flag catch-all shells
+        catchall_hashes = {
+            str(r["body_hash"])
+            for r in self.store.conn.execute(
+                """
+                SELECT body_hash FROM observations
+                WHERE target_id = ? AND status BETWEEN 200 AND 299
+                  AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
+                  AND body_hash IS NOT NULL AND body_hash != ''
+                GROUP BY body_hash
+                HAVING COUNT(DISTINCT path_shape) >= 3
+                """,
+                (target_id,),
+            ).fetchall()
+        }
+
+        rows = self.store.conn.execute(
+            """
+            SELECT flow_id, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref
+            FROM observations
+            WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?)
+              AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
+            ORDER BY ts DESC
+            LIMIT 400
+            """,
+            (target_id, owner_actor),
+        ).fetchall()
+
+        seen_eps: set[tuple[str, str]] = set()
+        candidates: list[dict[str, Any]] = []
+        for r in rows:
+            ps = str(r["path_shape"] or "/")
+            if ps.lower().endswith(skip_ext):
+                continue
+            if str(r["body_hash"] or "") in catchall_hashes and ps != "/":
+                continue
+            if flt_rx and not flt_rx.search(ps):
+                continue
+            ekey = (str(r["host"]), ps)
+            if ekey in seen_eps:
+                continue
+            seen_eps.add(ekey)
+            raw_url = f"https://{r['host']}{ps}"
+            owner_sig = ""
+            fpath = Path(str(r["flow_file_ref"] or ""))
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                        raw = json.loads(gz.read())
+                    if isinstance(raw, dict):
+                        raw_url = str(raw.get("url") or raw_url)
+                        rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                        if isinstance(rb, str):
+                            owner_sig = body_signature(rb)
+                except (OSError, ValueError):
+                    pass
+            candidates.append(
+                {
+                    "url": raw_url,
+                    "path_shape": ps,
+                    "owner_flow_id": str(r["flow_id"]),
+                    "owner_status": int(r["status"]),
+                    "owner_body_len": int(r["body_len"] or 0),
+                    "owner_sig": owner_sig,
+                }
+            )
+            if len(candidates) >= lim:
+                break
+
+        suspicious: list[dict[str, Any]] = []
+        checked = 0
+        stopped_reason: str | None = None
+        for ep in candidates:
+            checked += 1
+            ep_results: dict[str, Any] = {}
+            flagged = False
+            for act in probe_actors:
+                if act.lower() == owner_actor.lower():
+                    continue
+                rep = http_caller(act, "GET", ep["url"], None)
+                if rep.get("ok") is False and rep.get("flow_id") is None:
+                    err = str(rep.get("error") or "")
+                    ep_results[act] = {"error": err}
+                    if any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                        stopped_reason = err
+                        break
+                    continue
+                st = int(rep.get("status") or 0)
+                rbody = receipt_body(rep)
+                sig = body_signature(rbody)
+                same = bool(ep["owner_sig"] and sig == ep["owner_sig"] and 200 <= st < 300)
+                ep_results[act] = {
+                    "status": st,
+                    "body_len": len(rbody),
+                    "flow_id": rep.get("flow_id"),
+                    "same_as_owner": same,
+                    "signals": rep.get("signals", []),
+                }
+                if 200 <= st < 300 and (same or len(rbody.strip()) > 2):
+                    flagged = True
+            if stopped_reason:
+                break
+            if flagged:
+                suspicious.append(
+                    {
+                        "url": ep["url"],
+                        "path_shape": ep["path_shape"],
+                        "owner_flow_id": ep["owner_flow_id"],
+                        "owner_status": ep["owner_status"],
+                        "results": ep_results,
+                    }
+                )
+        return {
+            "owner_actor": owner_actor,
+            "probe_actors": list(probe_actors),
+            "endpoints_checked": checked,
+            "suspicious_count": len(suspicious),
+            "clean_count": max(0, checked - len(suspicious)),
+            "suspicious": suspicious,
+            **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+        }
+
+
+# Curated high-signal general web parameter wordlist for Arjun-style batched parameter mining.
+CURATED_PARAM_NAMES: tuple[str, ...] = (
+    "role", "admin", "is_admin", "isAdmin", "debug", "org_id", "tenant_id", "user_id",
+    "account_id", "owner_id", "team_id", "workspace_id", "client_id", "project_id", "parent_id",
+    "status", "state", "price", "amount", "discount", "credit", "quota", "plan", "tier",
+    "verified", "approved", "active", "enabled", "permissions", "scopes", "group",
+    "redirect", "next", "return_to", "callback", "url", "webhook", "target", "dest",
+    "email", "username", "password", "token", "api_key", "secret", "code", "invite_code",
+    "fields", "include", "expand", "filter", "sort", "limit", "offset", "format", "export",
+    "dry_run", "internal", "test", "beta", "version", "id", "uuid", "slug", "file", "path",
+    "template", "lang", "locale",
+)
+
+
+def mine_parameters(
+    url: str,
+    http_caller: HttpCallFn,
+    *,
+    method: str = "GET",
+    actor: str = "user_a",
+    location: str = "query",
+    param_names: list[str] | None = None,
+    base_body: dict[str, Any] | None = None,
+    chunk_size: int = 15,
+) -> dict[str, Any]:
+    """Arjun-style binary-search batched parameter discovery (O(k log N) requests).
+
+    Tests chunks of `chunk_size` candidate parameter names in `query` and/or `json` body against a
+    clean baseline `(status, body_signature)`. Only chunks that change status/body or reflect a
+    probe marker are recursively bisected down to the exact individual parameter(s).
+    """
+    from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+    names = [str(n).strip() for n in (param_names or list(CURATED_PARAM_NAMES)) if str(n).strip()][:80]
+    eff_method = method.upper()
+    if location == "json" and eff_method == "GET":
+        eff_method = "POST"
+
+    def _call_with(batch: dict[str, str]) -> dict[str, Any]:
+        if location == "query":
+            pu = urlparse(url)
+            q_pairs = parse_qsl(pu.query, keep_blank_values=True)
+            q_pairs.extend(batch.items())
+            u2 = urlunparse(pu._replace(query=urlencode(q_pairs)))
+            return http_caller(actor, eff_method, u2, base_body)
+        payload = dict(base_body or {})
+        payload.update(batch)
+        return http_caller(actor, eff_method, url, payload)
+
+    base_res = _call_with({})
+    if base_res.get("ok") is False and base_res.get("flow_id") is None:
+        return {"ok": False, "error": str(base_res.get("error") or "baseline request failed")}
+    base_status = int(base_res.get("status") or 0)
+    base_body_text = receipt_body(base_res)
+    base_sig = body_signature(base_body_text)
+
+    discovered: list[dict[str, Any]] = []
+    requests_sent = 1
+    stopped_reason: str | None = None
+
+    def _probe_chunk(chunk: list[str], depth: int = 0) -> None:
+        nonlocal requests_sent, stopped_reason
+        if not chunk or stopped_reason or depth > 8:
+            return
+        batch = {k: f"hbpm{idx}x9" for idx, k in enumerate(chunk)}
+        res = _call_with(batch)
+        requests_sent += 1
+        if res.get("ok") is False and res.get("flow_id") is None:
+            err = str(res.get("error") or "")
+            if any(tok in err for tok in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                stopped_reason = err
+            return
+        st = int(res.get("status") or 0)
+        rbody = receipt_body(res)
+        sig = body_signature(rbody)
+        reflected = [k for k, v in batch.items() if v in rbody and v not in base_body_text]
+        changed = (st != base_status) or (sig != base_sig) or bool(reflected)
+        if not changed:
+            return
+        if len(chunk) == 1:
+            discovered.append(
+                {
+                    "param": chunk[0],
+                    "location": location,
+                    "status": st,
+                    "baseline_status": base_status,
+                    "reflected": bool(reflected),
+                    "body_len": len(rbody),
+                    "flow_id": res.get("flow_id"),
+                    "preview": " ".join(rbody[:200].split()),
+                }
+            )
+            return
+        mid = len(chunk) // 2
+        _probe_chunk(chunk[:mid], depth + 1)
+        _probe_chunk(chunk[mid:], depth + 1)
+
+    step = max(4, min(int(chunk_size), 20))
+    for i in range(0, len(names), step):
+        if stopped_reason:
+            break
+        _probe_chunk(names[i : i + step])
+
+    return {
+        "ok": True,
+        "location": location,
+        "method": eff_method,
+        "url": url,
+        "actor": actor,
+        "params_tested": len(names),
+        "requests_sent": requests_sent,
+        "baseline": {"status": base_status, "flow_id": base_res.get("flow_id")},
+        "discovered": discovered,
+        **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+    }

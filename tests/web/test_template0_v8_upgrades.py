@@ -152,17 +152,10 @@ def test_proxy_infers_actor_from_direct_auth_headers_and_matches_stored_sessions
     _h4, a4, e4 = proxy._merge_actor_and_required_headers([("Authorization", "Bearer tok_script_carol")])
     assert e2 is None and a2.startswith("auth_") and a2 == a3 and a2 != a4
 
-    # 4. 2xx-verified script-managed principal auto-registers into SQLite `sessions` & resolves open `auth` unknowns
-    store.conn.execute(
-        "INSERT INTO ag_unknowns(unknown_id, target_id, area, reason, resolved, created_at) VALUES (?,?,?,?,0,?)",
-        ("unk_auth_1", "tgt_px", "auth", "No authenticated sessions stored yet", now),
-    )
-    store.conn.commit()
+    # 4. 2xx-verified script-managed principal auto-registers into SQLite `sessions`
     proxy._auto_register_inferred_actor(a2, {"Authorization": "Bearer tok_script_bob"})
     saved = store.get_session("tgt_px", a2)
     assert saved is not None and saved["jwt_raw"] == "tok_script_bob"
-    unk_row = store.conn.execute("SELECT resolved FROM ag_unknowns WHERE unknown_id='unk_auth_1'").fetchone()
-    assert int(unk_row["resolved"]) == 1
 
     # 5. Subsequent direct requests with that same token resolve to the stored session profile, and cap at 12 prevents fuzz bloat
     for idx in range(20):

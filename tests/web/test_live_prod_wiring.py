@@ -343,14 +343,15 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         # (b) web report file is preserved on disk (never unlinked by verdict)
         assert rep.is_file(), "Web report markdown file should stay durable on disk after filing"
 
-        # (c) evidence_index supports `hypotheses` (using hypothesis_id/subsystem/claim) AND regex `|` filters
-        store.conn.execute(
-            "INSERT INTO ag_hypotheses(hypothesis_id,target_id,subsystem,claim,status,priority,evidence_ids_json,created_at,updated_at) "
-            "VALUES ('hyp_1','tgt_gw','billing','Coupon race bypass','open',0.9,'[]','2026-11-28T00:00:00Z','2026-11-28T00:00:00Z')"
+        # (c) evidence_index supports `forms` (from site-repo/api/forms.json) AND regex `|` filters
+        from hackbot.surfaces.web import html_forms
+
+        html_forms.write_forms_artifact(
+            cfg.work_dir / "tgt_gw" / "shared",
+            [{"method": "POST", "action_path": "/api/v1/coupon/redeem", "fields": [{"name": "code", "type": "text"}], "hidden_fields": ["_csrf"]}],
         )
-        store.conn.commit()
-        ei_hyp = gw.handle_rpc({"token": tok_deep, "op": "evidence_index", "collection": "hypotheses"})
-        assert ei_hyp["ok"] and len(ei_hyp["items"]) == 1 and "hyp_1" in ei_hyp["items"][0], ei_hyp
+        ei_forms = gw.handle_rpc({"token": tok_deep, "op": "evidence_index", "collection": "forms"})
+        assert ei_forms["ok"] and len(ei_forms["items"]) == 1 and "/api/v1/coupon/redeem" in ei_forms["items"][0], ei_forms
         ei_rx = gw.handle_rpc({"token": tok_deep, "op": "evidence_index", "collection": "flows", "filter": "coupon|redeem|wallet"})
         assert ei_rx["ok"] and ei_rx["total"] >= 1, ei_rx
 

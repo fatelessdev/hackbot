@@ -764,9 +764,6 @@ class WebScopeProxy:
                 jwt_raw=jwt_raw,
                 status="valid",
             )
-            from hackbot.surfaces.web import ops as web_ops
-
-            web_ops.sync_ag_on_session_set(self.store, self.target_id)
         except Exception:
             pass
 

@@ -69,9 +69,10 @@ HB_EXAMPLES["tiebreaker"] = [
 ]
 _WEB_HUNTER_EXAMPLES = [
     'hb req GET "<in-scope-url>" --actor user_a   # clean JSON via WebScopeProxy (auto-sets flow_id, Content-Type, strips CDN noise; supports --json, --form, --csrf-from)',
-    'hb session import user_a --from-flow <login_flow_id>   # OR hb session set user_a --cookies-json \'{"session":"..."}\' && hb session check',
+    'hb session import user_a --from-flow <login_flow_id> && hb crawl --actor user_a   # import creds zero-argv + map all logged-in pages, HTML forms, and learned OpenAPI schemas',
     "hb scope && hb session list && hb obj list && hb obs list --summary",
-    'hb probe "<base-url>" --actor user_a --paths admin,debug,export   # scoped RPS-paced path/mutation/header prober with auto soft-404 collapse',
+    'hb sweep --mode autorize --actor-owner user_a --actor-probe user_b   # Autorize-style auto-replay of user_a 2xx endpoints as unauth & user_b',
+    'hb probe "<url>" --actor user_a --mine-params both   # Arjun-style binary-search param miner (or --paths admin,debug for soft-404-collapsed path discovery)',
     'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction)',
     'hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',

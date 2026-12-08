@@ -32,7 +32,7 @@ from urllib.parse import urljoin, urlparse
 
 from hackbot.core.models import Observation
 from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
-from hackbot.surfaces.web import js_intel
+from hackbot.surfaces.web import html_forms, js_intel
 from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
 from hackbot.surfaces.web.driver import compile_surface_dossier
 from hackbot.surfaces.web.scope import ScopeChecker
@@ -52,6 +52,8 @@ _WELL_KNOWN_PATHS: tuple[str, ...] = (
     "/swagger.json",
     "/api/openapi.json",
     "/api-docs",
+    "/docs",
+    "/help",
     "/.well-known/openid-configuration",
     "/.well-known/jwks.json",
     "/.well-known/assetlinks.json",
@@ -221,6 +223,68 @@ def _extract_entrypage_urls(base_url: str, *, html_text: str = "", robots_text: 
     return out
 
 
+def _probe_hosts_pd_httpx(
+    pd_bin: str,
+    urls: list[str],
+    *,
+    req_headers: dict[str, str],
+    rate_limit: int,
+    timeout_s: float = 25.0,
+) -> list[dict[str, Any]]:
+    """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
+    to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
+    if not urls:
+        return []
+    argv = [
+        pd_bin,
+        "-silent",
+        "-json",
+        "-td",
+        "-title",
+        "-status-code",
+        "-server",
+        "-content-length",
+        "-nc",
+        "-t",
+        "8",
+        "-rl",
+        str(max(1, int(rate_limit))),
+        "-timeout",
+        "8",
+    ]
+    for hk, hv in req_headers.items():
+        argv.extend(["-H", f"{hk}: {hv}"])
+    proc = subprocess.run(
+        argv,
+        input="\n".join(urls) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    out: list[dict[str, Any]] = []
+    for ln in (proc.stdout or "").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("url"):
+            out.append(
+                {
+                    "url": str(row.get("url")),
+                    "host": str(row.get("host") or urlparse(str(row.get("url"))).hostname or ""),
+                    "status": int(row.get("status_code") or 0),
+                    "title": str(row.get("title") or "")[:140],
+                    "server": str(row.get("webserver") or ""),
+                    "content_length": int(row.get("content_length") or 0),
+                    "tech": [str(x) for x in (row.get("tech") or [])][:25],
+                }
+            )
+    return out
+
+
 def collect_live_stage0(
     store: "HuntStore",
     cfg: "HackbotConfig",
@@ -229,7 +293,7 @@ def collect_live_stage0(
     allow_local_fixture_scope: bool = False,
     enable_network: bool = True,
     max_seed_pages: int = 3,
-    max_well_known: int = 10,
+    max_well_known: int = 12,
     max_js_mirror: int = 30,
 ) -> dict[str, Any]:
     """Run 0-LLM-token deterministic Stage-0 collection into `<shared>/` + SQLite + twin sidecars."""
@@ -256,6 +320,9 @@ def collect_live_stage0(
     discovered_hosts: list[str] = list(seed_hosts)
     discovered_routes: list[str] = []
     discovered_js_urls: list[str] = []
+    discovered_forms: list[dict[str, Any]] = []
+    live_hosts: list[dict[str, Any]] = []
+    tech_stack: list[str] = []
     unknowns: list[str] = []
     well_known_hits: list[dict[str, Any]] = []
     browser_pages: list[dict[str, Any]] = []
@@ -334,6 +401,40 @@ def collect_live_stage0(
                 except Exception as exc:
                     unknowns.append(f"gau failed on {dom}: {exc}")
 
+        # 1b. Live host & Wappalyzer tech probing via `pd-httpx` (strictly pre-filtered by ScopeChecker + public-IP SSRF guard)
+        pd_httpx = _resolve_bin(cfg.pd_httpx_bin)
+        probe_candidates: list[str] = []
+        for u in seed_urls[:10]:
+            if u not in probe_candidates:
+                probe_candidates.append(u)
+        for h in discovered_hosts[:50]:
+            hu = f"https://{h}"
+            if hu not in probe_candidates and not any((urlparse(x).hostname or "").lower() == h for x in probe_candidates):
+                probe_candidates.append(hu)
+        safe_probe_urls: list[str] = []
+        for pu in probe_candidates:
+            if not checker.check_url(pu).allowed:
+                continue
+            if not allow_local_fixture_scope:
+                try:
+                    _verify_host_public(pu)
+                except Exception:
+                    continue
+            safe_probe_urls.append(pu)
+        if pd_httpx and safe_probe_urls:
+            is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
+            rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+            try:
+                live_hosts = _probe_hosts_pd_httpx(pd_httpx, safe_probe_urls, req_headers=req_headers, rate_limit=rl)
+                tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
+                tech_stack = sorted(tech_set)[:40]
+                for row in live_hosts:
+                    lu = str(row.get("url") or "").rstrip("/")
+                    if lu and lu not in seed_urls and checker.check_url(lu).allowed and 200 <= int(row.get("status") or 0) < 400:
+                        seed_urls.append(lu)
+            except Exception as exc:
+                unknowns.append(f"pd-httpx live probe failed: {exc}")
+
         # 2. Curated .well-known & API schema probes (strictly scoped, respectful pacing on public hosts)
         robots_entrypages: list[str] = []
         for base in seed_urls[:2]:
@@ -354,6 +455,13 @@ def collect_live_stage0(
                         for ep in _extract_entrypage_urls(base, robots_text=body):
                             if checker.check_url(ep).allowed and ep not in robots_entrypages:
                                 robots_entrypages.append(ep)
+                    elif "html" in str(resp.get("content_type") or "").lower() or "<form" in body.lower():
+                        parsed_wk = html_forms.extract_forms_and_links(wk_url, body)
+                        if parsed_wk["forms"]:
+                            discovered_forms = html_forms.merge_forms(discovered_forms, parsed_wk["forms"])
+                        for lk in parsed_wk["links"]:
+                            if checker.check_url(lk).allowed and lk not in robots_entrypages:
+                                robots_entrypages.append(lk)
                 if not is_local:
                     time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
 
@@ -451,21 +559,31 @@ def collect_live_stage0(
             final_u, resp = _fetch_html_following_redirects(seed)
             if resp and 200 <= int(resp.get("status") or 0) < 300:
                 body = str(resp.get("body") or "")
-                for js_u in _extract_script_urls(final_u, body):
+                parsed_html = html_forms.extract_forms_and_links(final_u, body)
+                if parsed_html["forms"]:
+                    discovered_forms = html_forms.merge_forms(discovered_forms, parsed_html["forms"])
+                for js_u in [*_extract_script_urls(final_u, body), *parsed_html["scripts"]]:
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
                         discovered_js_urls.append(js_u)
-                for ep in _extract_entrypage_urls(final_u, html_text=body):
+                for ep in [*_extract_entrypage_urls(final_u, html_text=body), *parsed_html["links"]]:
                     if checker.check_url(ep).allowed and ep not in html_entrypages:
                         html_entrypages.append(ep)
 
-        for ep_url in html_entrypages[:6]:
+        for ep_url in html_entrypages[:10]:
             final_u, resp = _fetch_html_following_redirects(ep_url)
             if resp and 200 <= int(resp.get("status") or 0) < 300:
                 ep_path = urlparse(final_u).path or "/"
                 if ep_path not in discovered_routes:
                     discovered_routes.append(ep_path)
                 body = str(resp.get("body") or "")
-                for js_u in _extract_script_urls(final_u, body):
+                parsed_ep = html_forms.extract_forms_and_links(final_u, body)
+                if parsed_ep["forms"]:
+                    discovered_forms = html_forms.merge_forms(discovered_forms, parsed_ep["forms"])
+                    for frm in parsed_ep["forms"]:
+                        ap = str(frm.get("action_path") or "")
+                        if ap and ap not in discovered_routes:
+                            discovered_routes.append(ap)
+                for js_u in [*_extract_script_urls(final_u, body), *parsed_ep["scripts"]]:
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
                         discovered_js_urls.append(js_u)
 
@@ -575,6 +693,10 @@ def collect_live_stage0(
                 if tag not in sinks:
                     sinks.append(tag)
 
+    # Persist extracted HTML forms into `<shared>/site-repo/api/forms.json`
+    forms_path = html_forms.write_forms_artifact(shared, discovered_forms)
+    merged_forms = html_forms.read_forms_artifact(shared)
+
     # Merge into twin sidecars + write evidence-index.json + compile surface-dossier.md
     if discovered_hosts:
         store.merge_twin_sidecar(handle, "hosts", discovered_hosts)
@@ -592,7 +714,11 @@ def collect_live_stage0(
         "llm_tokens_used": 0,
         "network_enabled": enable_network,
         "hosts": discovered_hosts[:100],
+        "live_hosts": live_hosts[:50],
+        "tech_stack": tech_stack,
         "routes": discovered_routes[:200],
+        "forms_count": len(merged_forms),
+        "forms_path": str(forms_path),
         "graphql_ops": gql_ops[:100],
         "sinks": sinks[:100],
         "well_known_hits": well_known_hits,
@@ -610,7 +736,10 @@ def collect_live_stage0(
         {
             "target_id": target_id,
             "hosts": len(discovered_hosts),
+            "live_hosts": len(live_hosts),
+            "tech_stack": len(tech_stack),
             "routes": len(discovered_routes),
+            "forms": len(merged_forms),
             "mirrored_js": len(mirrored_js),
             "sourcemaps_unpacked": sourcemaps_unpacked,
             "graphql_ops": len(gql_ops),
@@ -622,7 +751,11 @@ def collect_live_stage0(
         "target_id": target_id,
         "llm_tokens_used": 0,
         "hosts": len(discovered_hosts),
+        "live_hosts": len(live_hosts),
+        "tech_stack": tech_stack,
         "routes": len(discovered_routes),
+        "forms": len(merged_forms),
+        "forms_path": str(forms_path),
         "well_known_hits": len(well_known_hits),
         "browser_pages": browser_pages,
         "mirrored_js": len(mirrored_js),

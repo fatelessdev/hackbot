@@ -335,6 +335,7 @@ class HackbotConfig:
     subfinder_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_SUBFINDER_BIN", f"{HB_TOOLS_BIN}/subfinder"))
     gau_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_GAU_BIN", f"{HB_TOOLS_BIN}/gau"))
     katana_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_KATANA_BIN", f"{HB_TOOLS_BIN}/katana"))
+    pd_httpx_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_PD_HTTPX_BIN", f"{HB_TOOLS_BIN}/pd-httpx"))
     agent_browser_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_AGENT_BROWSER_BIN", f"{HB_TOOLS_BIN}/agent-browser"))
     browse_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_BROWSE_BIN", str(Path.home() / ".local" / "bin" / "browse")))
     interactsh_bin: str = field(default_factory=lambda: os.environ.get("HACKBOT_INTERACTSH_BIN", f"{HB_TOOLS_BIN}/interactsh-client"))

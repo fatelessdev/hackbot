@@ -266,15 +266,6 @@ def evaluate_web_coverage(
             (str(t["program_id"]), target_id),
         ).fetchone()
         has_parked_prims = prim_fact is not None
-    if not has_parked_prims:
-        has_ag_prims = store.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ag_primitives'"
-        ).fetchone()
-        if has_ag_prims is not None:
-            ag_prim = store.conn.execute(
-                "SELECT 1 FROM ag_primitives WHERE target_id = ? LIMIT 1", (target_id,)
-            ).fetchone()
-            has_parked_prims = ag_prim is not None
     unfiled_advisory = cands_count == 0 and (has_probing or has_parked_prims)
     unchained_prim_advisory = has_parked_prims and approved_cands == 0 and cands_count > 0
 

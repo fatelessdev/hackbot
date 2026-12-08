@@ -59,14 +59,23 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     workflows = store.list_workflows(target_id)
 
     unknowns: list[str] = []
+    tech_stack: list[str] = []
     idx_path = shared / "evidence-index.json"
     if idx_path.is_file():
         idx = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
         if isinstance(idx, dict):
+            tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
             for u in idx.get("unknowns") or []:
                 s = str(u).strip()
                 if s and s not in unknowns:
                     unknowns.append(s)
+    from hackbot.surfaces.web import html_forms
+
+    forms_list = html_forms.read_forms_artifact(shared)
+    forms_preview = ", ".join(
+        f"`{f.get('method', 'GET')} {f.get('action_path', '/')}`({len(f.get('fields') or [])} fields)"
+        for f in forms_list[:10]
+    ) or "*(none observed yet — run `hb crawl --actor user_a` after login)*"
     if not sessions:
         unknowns.append("No authenticated actor sessions stored yet (user_a/user_b) — use Browser A login/handoff before authz tests.")
     if not routes and not gql_ops:
@@ -120,9 +129,11 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             else []
         ),
         "",
-        "## 3. Discovered Hosts, Routes, GraphQL, Sinks & Workflows",
+        "## 3. Discovered Hosts, Tech Stack, Routes, Forms, GraphQL, Sinks & Workflows",
         f"- **Hosts ({len(hosts)}):** {', '.join(f'`{h}`' for h in hosts[:20]) or '*(pending)*'}",
+        f"- **Tech Stack ({len(tech_stack)}):** {', '.join(f'`{x}`' for x in tech_stack[:20]) or '*(none fingerprinted)*'}",
         f"- **Routes ({len(routes)}):** {', '.join(f'`{r}`' for r in routes[:25]) or '*(pending)*'}",
+        f"- **HTML Forms ({len(forms_list)}):** {forms_preview} *(full details in `<shared>/site-repo/api/forms.json` or `hb evidence-index forms`)*",
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
         f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
@@ -131,10 +142,10 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
         "",
         "## 5. Priority Seams to Attack Next",
-        "- Multi-tenant AuthZ & FK-grafting (`hb sweep` + native `curl`/`python3` with `-H 'X-HB-Actor: user_b'`; proxy env is auto-exported).",
-        "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`, test `alg_none` + elevated claims on every admin/staff route) & state-machine step-skipping.",
-        "- Offline decompiled JS/SPA dark-launch flags & DOM sinks (`<shared>/js/`).",
-        "- Bounded TOCTOU race bursts (`hb race <url> --actor user_a --count 8 --body '...'`) & blind SSRF/OOB callbacks (`hb oob new|poll`).",
+        "- After login, run `hb crawl --actor user_a` to map all authenticated pages, links, `<form>` inputs, and learned OpenAPI schemas in 1 call.",
+        "- Multi-tenant AuthZ & Autorize diffing (`hb sweep --mode autorize --actor-owner user_a --actor-probe user_b`, `hb sweep --mode authz-matrix`, `fk-graft`, and `hb req --actor user_b`).",
+        "- Parameter & route discovery (`hb probe <url> --actor user_a --mine-params both` / `--paths ...`).",
+        "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`), bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`).",
     ]
     shared.mkdir(parents=True, exist_ok=True)
     dossier_path = shared / "surface-dossier.md"

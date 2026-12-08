@@ -23,9 +23,8 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
         "programs", "targets", "runs", "sessions", "observations", "actor_objects",
         "facts", "candidates", "verdicts", "reports",
         "oob_probes", "oob_hits", "workflows",
-        "ag_assets", "ag_evidence", "ag_unknowns", "ag_hypotheses", "ag_primitives",
     }
-    assert expected <= tables and not {"hypotheses", "claims", "asks"} & tables
+    assert expected <= tables and not {"hypotheses", "claims", "asks", "ag_hypotheses", "ag_primitives"} & tables
     assert "facts_fts" in tables
 
     # Seed program and target directly in HuntStore

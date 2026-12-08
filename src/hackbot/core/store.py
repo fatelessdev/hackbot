@@ -317,58 +317,6 @@ CREATE TABLE IF NOT EXISTS workflows (
     updated_at TEXT NOT NULL
 );
 
--- Variant 07 AttackGraph tables (shared Schema v8 foundation)
-CREATE TABLE IF NOT EXISTS ag_assets (
-    asset_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    kind TEXT NOT NULL,
-    locator TEXT NOT NULL,
-    meta_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ag_evidence (
-    evidence_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    flow_id TEXT,
-    kind TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    meta_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ag_unknowns (
-    unknown_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    area TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    resolved INTEGER NOT NULL DEFAULT 0 CHECK (resolved IN (0,1)),
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ag_hypotheses (
-    hypothesis_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    subsystem TEXT NOT NULL,
-    claim TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open',
-    priority REAL NOT NULL DEFAULT 0.5,
-    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ag_primitives (
-    primitive_id TEXT PRIMARY KEY,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    kind TEXT NOT NULL,
-    gives_json TEXT NOT NULL DEFAULT '[]',
-    summary TEXT NOT NULL,
-    flow_id TEXT,
-    cand_id INTEGER,
-    created_at TEXT NOT NULL
-);
-
 CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);

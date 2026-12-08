@@ -26,17 +26,17 @@ from hackbot.core.models import FACT_KINDS
 from hackbot.core.util import safe_json_dumps
 
 
-OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.0}
+OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
-    "req", "probe", "report", "sweep", "obs", "obj",
-    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "graph",
+    "req", "probe", "crawl", "report", "sweep", "obs", "obj",
+    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "req", "probe", "report", "sweep", "obs", "obj", "race", "oob",
-    "js", "jwt", "proto", "evidence-index", "session", "graph",
+    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "oob",
+    "js", "jwt", "proto", "evidence-index", "session",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
 BUILD_POLL_S = 0.5
@@ -1016,18 +1016,27 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rq.add_argument("--max-body", type=int, default=8192)
     rq.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
-    # probe (scoped RPS-paced path/mutation/header prober with soft-404 collapse)
-    pb = _add("probe", help="Scoped RPS-paced batch prober (paths with soft-404 collapse, JSON mutations, or header values)")
+    # probe (scoped RPS-paced path/mutation/header prober + Arjun-style param miner)
+    pb = _add("probe", help="Scoped RPS-paced batch prober (paths with soft-404 collapse, --mine-params, JSON mutations, or header values)")
     pb.add_argument("url", help="Target URL or base URL")
     pb.add_argument("-X", "--method", default="GET")
     pb.add_argument("--actor", default="user_a")
     pb.add_argument("--paths", default=None, help="Comma-separated paths/segments to probe (auto-collapses soft-404/wildcard baselines)")
     pb.add_argument("--paths-file", default=None, help="Newline-separated file of paths to probe")
+    pb.add_argument("--mine-params", default=None, choices=("query", "json", "both"), help="Arjun-style binary-search parameter name miner")
+    pb.add_argument("--params", default=None, help="Optional comma-separated custom parameter names for --mine-params")
     pb.add_argument("--mutations-json", default=None, help="JSON list of mutation objects to replay against url")
     pb.add_argument("--base-body-json", default=None, help="Base JSON object merged with each mutation")
     pb.add_argument("--header-name", default=None, help="Header name to fuzz with --values")
     pb.add_argument("--values", default=None, help="Comma-separated header values for --header-name")
     pb.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+
+    # crawl (authenticated scoped BFS HTML/form/link/schema crawler)
+    cr = _add("crawl", help="Authenticated scoped BFS crawler mapping logged-in pages, HTML forms/inputs, and learned OpenAPI schemas")
+    cr.add_argument("url", nargs="?", default=None, help="Optional start URL (defaults to target base URL)")
+    cr.add_argument("--actor", default="user_a", help="Registered actor session to crawl as (default: user_a)")
+    cr.add_argument("--max-pages", type=int, default=25, help="Max pages to crawl (1..50; default: 25)")
+    cr.add_argument("--max-depth", type=int, default=2, help="Max BFS link depth (0..3; default: 2)")
 
     # report lint
     rp = _add("report", help="Lint a draft/final vulnerability report before filing")
@@ -1036,17 +1045,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rp_l.add_argument("file", help="Path to markdown report file")
 
     # sweep
-    sw = _add("sweep", help="Multi-actor authorization, FK-graft, soft404, or workflow sweep")
-    sw.add_argument("target", help="URL, flow_id, or workflow_id depending on --mode")
+    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, or workflow sweep")
+    sw.add_argument("target", nargs="?", default="", help="URL, flow_id, or workflow_id (optional for --mode autorize)")
     sw.add_argument(
         "--mode",
         default="id_swap",
-        choices=("id_swap", "matrix", "authz-matrix", "fk-graft", "soft404", "error-precedence", "workflow"),
+        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow"),
     )
     sw.add_argument("-X", "--method", default="GET")
     sw.add_argument("--actor-owner", default="user_a")
     sw.add_argument("--actor-probe", default="user_b")
-    sw.add_argument("--actors", default=None, help="Comma-separated actors for matrix/authz-matrix (e.g. unauth,user_a,user_b)")
+    sw.add_argument("--actors", default=None, help="Comma-separated actors for matrix/authz-matrix/autorize (e.g. unauth,user_b)")
+    sw.add_argument("--limit", type=int, default=25, help="Max observed endpoints for --mode autorize")
+    sw.add_argument("--path-filter", default=None, help="Optional regex path filter for --mode autorize")
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
@@ -1123,39 +1134,16 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_g.add_argument("--body", action="store_true", help="Return response body only")
     ob_g.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
-    _EI_COLLECTIONS = ("routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "hypotheses")
+    _EI_COLLECTIONS = ("routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms")
     ei = _add(
         "evidence-index",
-        help="Paginated structured query over routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, hypotheses",
+        help="Paginated structured query over routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms",
     )
     ei.add_argument("collection", nargs="?", default=None, choices=_EI_COLLECTIONS)
     ei.add_argument("--collection", dest="collection_opt", default=None, choices=_EI_COLLECTIONS)
     ei.add_argument("--filter", default=None)
     ei.add_argument("--offset", type=int, default=0)
     ei.add_argument("--limit", type=int, default=25)
-
-    gr_p = _add("graph", help="Read/update the live AttackGraph in SQLite (summary, hyp-add, hyp-update, prim-add, unknown-resolve)")
-    gr_sub = gr_p.add_subparsers(dest="sub", required=True)
-    gr_sum = gr_sub.add_parser("summary")
-    gr_sum.add_argument("--hypothesis-id", default=None)
-    gr_ha = gr_sub.add_parser("hyp-add")
-    gr_ha.add_argument("--subsystem", required=True)
-    gr_ha.add_argument("--claim", required=True)
-    gr_ha.add_argument("--priority", type=float, default=0.75)
-    gr_ha.add_argument("--need", action="append", default=[])
-    gr_hu = gr_sub.add_parser("hyp-update")
-    gr_hu.add_argument("hypothesis_id")
-    gr_hu.add_argument("--status", default=None)
-    gr_hu.add_argument("--priority", type=float, default=None)
-    gr_hu.add_argument("--ruled-out", action="append", default=None)
-    gr_pa = gr_sub.add_parser("prim-add")
-    gr_pa.add_argument("--kind", default="primitive")
-    gr_pa.add_argument("--summary", required=True)
-    gr_pa.add_argument("--gives", action="append", default=[])
-    gr_pa.add_argument("--flow-id", default=None)
-    gr_ur = gr_sub.add_parser("unknown-resolve")
-    gr_ur.add_argument("--unknown-id", default=None)
-    gr_ur.add_argument("--area", default=None)
 
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
@@ -1382,17 +1370,28 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         mutations_val = json.loads(args.mutations_json) if args.mutations_json else None
         base_body_val = json.loads(args.base_body_json) if args.base_body_json else None
         values_list = [v.strip() for v in str(args.values).split(",") if v.strip()] if args.values else None
+        param_names_list = [x.strip() for x in str(args.params).split(",") if x.strip()] if getattr(args, "params", None) else None
         return cl.call(
             "probe",
             url=args.url,
             method=args.method,
             actor=args.actor,
             paths=paths_list,
+            mine_params=getattr(args, "mine_params", None),
+            param_names=param_names_list,
             mutations=mutations_val,
             base_body=base_body_val,
             header_name=args.header_name,
             values=values_list,
             headers=_parse_headers(args.header) or None,
+        )
+    if cmd == "crawl":
+        return cl.call(
+            "crawl",
+            url=args.url,
+            actor=args.actor,
+            max_pages=args.max_pages,
+            max_depth=args.max_depth,
         )
     if cmd == "sweep":
         is_flow = str(args.target or "").startswith("flow_")
@@ -1407,6 +1406,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             actor_owner=args.actor_owner,
             actor_probe=args.actor_probe,
             actors=actors_list,
+            limit=getattr(args, "limit", 25),
+            path_filter=getattr(args, "path_filter", None),
             field=args.field,
             canary=args.canary,
         )
@@ -1478,19 +1479,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "evidence-index":
         col = args.collection_opt or args.collection
         if not col:
-            raise HbError("hb evidence-index requires a collection (routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|hypotheses)")
+            raise HbError("hb evidence-index requires a collection (routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|forms)")
         return cl.call("evidence_index", collection=col, filter=args.filter, offset=args.offset, limit=args.limit)
-    if cmd == "graph":
-        if args.sub == "summary":
-            return cl.call("graph_summary", hypothesis_id=args.hypothesis_id)
-        if args.sub == "hyp-add":
-            return cl.call("hyp_add", subsystem=args.subsystem, claim=args.claim, priority=args.priority, needs=args.need)
-        if args.sub == "hyp-update":
-            return cl.call("hyp_update", hypothesis_id=args.hypothesis_id, status=args.status, priority=args.priority, ruled_out=args.ruled_out)
-        if args.sub == "prim-add":
-            return cl.call("prim_add", kind=args.kind, summary=args.summary, gives=args.gives, flow_id=args.flow_id)
-        if args.sub == "unknown-resolve":
-            return cl.call("unknown_resolve", unknown_id=args.unknown_id, area=args.area)
     if cmd == "fact":
         if args.sub == "brief":
             return cl.call("fact", action="brief")
