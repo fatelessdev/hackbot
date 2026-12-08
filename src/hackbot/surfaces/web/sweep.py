@@ -451,6 +451,11 @@ class ParameterSweeper:
             (target_id, owner_actor),
         ).fetchall()
 
+        # Collapse prefixed resource IDs (e.g. Stripe `cus_9f8a7b6c`, `inv_01`, `client_5a61469b`, `quote_00`)
+        # strictly for endpoint deduplication so Autorize replays 1 concrete URL per unique route shape
+        # instead of burning `limit` on 20 instances of the same resource path.
+        prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
+
         seen_eps: set[tuple[str, str]] = set()
         candidates: list[dict[str, Any]] = []
         for r in rows:
@@ -461,7 +466,8 @@ class ParameterSweeper:
                 continue
             if flt_rx and not flt_rx.search(ps):
                 continue
-            ekey = (str(r["host"]), ps)
+            dedup_ps = prefixed_id_re.sub("{id}", ps)
+            ekey = (str(r["host"]), dedup_ps)
             if ekey in seen_eps:
                 continue
             seen_eps.add(ekey)
@@ -554,6 +560,7 @@ CURATED_PARAM_NAMES: tuple[str, ...] = (
     "verified", "approved", "active", "enabled", "permissions", "scopes", "group",
     "redirect", "next", "return_to", "callback", "url", "webhook", "target", "dest",
     "email", "username", "password", "token", "api_key", "secret", "code", "invite_code",
+    "referral_code", "partner_code", "coupon", "promo_code", "currency", "quantity", "qty",
     "fields", "include", "expand", "filter", "sort", "limit", "offset", "format", "export",
     "dry_run", "internal", "test", "beta", "version", "id", "uuid", "slug", "file", "path",
     "template", "lang", "locale",
