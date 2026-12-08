@@ -305,7 +305,7 @@ def rerun_check(store: HuntStore, target_id: str, locations: list[str], new_evid
     now = safe_json_loads(t["commit_shas_json"], {})
     mine = [parse_location(loc) for loc in locations]
     for earlier in store.list_candidates(target_id):
-        if earlier["status"] not in ("reported", "closed"):
+        if earlier["status"] not in ("reported", "held", "closed"):
             continue
         theirs = [parse_location(loc) for loc in safe_json_loads(earlier["locations_json"], [])]
         overlap = [(p, a, b) for p, a, b in mine for q, c, d in theirs if p == q and a <= d and c <= b]

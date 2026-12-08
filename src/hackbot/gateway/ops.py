@@ -277,7 +277,7 @@ class V7Ops:
         if run is not None and self._blind(run, cand):
             n = int(cand["cand_id"])
             out["earlier_work"] = f"hidden until you record your own reading with `hb prior {n}`"
-        elif run is not None and str(run["role"]) in HUNTER_ROLES and str(cand["status"]) not in ("closed", "reported", "unproved"):
+        elif run is not None and str(run["role"]) in HUNTER_ROLES and str(cand["status"]) not in ("closed", "reported", "held", "unproved"):
             # after-r1 §1–§2: hide mid-run drops/verdicts from hunters until finalized.
             out["status"] = "being judged"
             out["verdicts"] = []
@@ -456,12 +456,42 @@ class V7Ops:
         feedback = [
             self._feedback_line(v)
             for v in fb_rows
-            if str(self.store.get_candidate(int(v["cand_id"]))["status"]) in ("closed", "reported", "unproved")
+            if str(self.store.get_candidate(int(v["cand_id"]))["status"]) in ("closed", "reported", "held", "unproved")
         ]
         out_res: dict[str, Any] = {"ok": True, "cand_id": cand_id, "feedback": feedback}
         if advisory:
             out_res["advisory"] = advisory[:3]
+        budget = self._run_budget_info(run)
+        if budget is not None:
+            out_res["budget"] = budget
         return out_res
+
+    def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
+        """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
+        budget_m = float(getattr(self.config, "max_hunt_minutes", 0) or 0)
+        budget_file = Path(self.config.var_dir) / "max-hunt-minutes"
+        if budget_file.is_file():
+            try:
+                budget_m = float(budget_file.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                pass
+        if budget_m <= 0:
+            return None
+        started_raw = run.get("started_at")
+        if not started_raw:
+            return None
+        try:
+            from datetime import datetime, timezone
+            from hackbot.core.util import parse_iso_ts
+
+            elapsed_m = max(0.0, (datetime.now(timezone.utc) - parse_iso_ts(str(started_raw))).total_seconds() / 60.0)
+        except ValueError:
+            return None
+        return {
+            "elapsed_m": round(elapsed_m, 1),
+            "budget_m": round(budget_m, 1),
+            "remaining_m": round(max(0.0, budget_m - elapsed_m), 1),
+        }
 
     # -------------------------------------------------------------------- scope
     def _op_scope(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -627,7 +657,16 @@ class V7Ops:
             except pipeline.VerdictRefused as exc:
                 return {"ok": False, "error": str(exc)}
             # Keep web report markdown files on disk so hunters and final_gate never hit missing/vanished draft files.
-            return {"ok": True, "message": message}
+            out_v: dict[str, Any] = {"ok": True, "message": message}
+            if verdict == "proved" and role in ("web_deep", "chainer", "verifier") and report is None:
+                out_v["warning"] = (
+                    "no --report attached; final_gate will only see your short candidate story "
+                    "(pass --report <notes>/report-<slug>.md)"
+                )
+            budget = self._run_budget_info(run)
+            if budget is not None:
+                out_v["budget"] = budget
+            return out_v
 
         workcopy = load_surface_module("code", "workcopy")
         # The cheap refusals first: a proof's change set is captured and dry-run only for a verdict that can stand.

@@ -243,25 +243,71 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("truncated_hex", re.compile(r"\b[0-9a-f]{4,}\.\.\.[0-9a-f]{3,}\b", re.I)),
 )
 _CVSS_VEC_RE = re.compile(r"\bCVSS:3\.[01]/[A-Z:/]+\b")
+_CVSS_LINE_SCORE_RE = re.compile(
+    r"\b(CVSS:3\.[01]/[A-Z:/]+)`?\s*(?:[=:\-—]\s*(?:\*\*)?|\(\s*(?:\*\*)?)(\d{1,2}\.\d)(?:\*\*)?"
+)
 _DECLARED_SEV_RE = re.compile(r"(?im)^[\s>*-]*(?:\*\*)?severity(?:\*\*)?\s*[:\-—]\s*(?:\*\*)?(low|medium|high|critical)\b")
+
+_HIGH_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("PRIVATE_KEY_LEAK", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("API_SECRET_KEY", re.compile(r"\b(?:ghp_[A-Za-z0-9]{30,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35})\b")),
+    ("SQL_ERROR_LEAK", re.compile(r"(?:SQLSTATE\[|sqlite3\.OperationalError|psycopg2\.|java\.sql\.SQLException|MySQLSyntaxErrorException)", re.I)),
+    ("STACK_TRACE_LEAK", re.compile(r"Traceback \(most recent call last\):")),
+    ("TOKEN_ENVELOPE", re.compile(r"\b[A-Z][A-Z0-9_]{1,11}\{[A-Za-z0-9_-]{12,64}\}")),
+)
+
+
+def extract_high_signal_markers(body_text: str) -> list[str]:
+    """Extract generic high-signal response markers (secrets, private keys, stack/SQL leaks, token envelopes)."""
+    if not body_text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    sample = body_text[:65_536]
+    for kind, pat in _HIGH_SIGNAL_PATTERNS:
+        for m in pat.finditer(sample):
+            val = m.group(0)
+            tag = f"{kind}:{val[:48]}" if kind == "TOKEN_ENVELOPE" else kind
+            if tag not in seen:
+                seen.add(tag)
+                out.append(tag)
+                if len(out) >= 8:
+                    return out
+    return out
 
 
 def lint_report_text(markdown: str) -> dict[str, Any]:
-    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, CVSS/severity mismatch, and §8 sections."""
+    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, CVSS score/severity mismatch, and §8 sections."""
     text = markdown or ""
     findings: list[dict[str, Any]] = []
+    from hackbot.core import cvss as _cvss
+
     for lineno, line in enumerate(text.splitlines(), 1):
         for kind, pat in _LINT_PATTERNS:
             m = pat.search(line)
             if m:
                 findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
+        for cm in _CVSS_LINE_SCORE_RE.finditer(line):
+            vec_s, score_s = cm.group(1), cm.group(2)
+            try:
+                expected = _cvss.base_score(vec_s)
+                written = float(score_s)
+                if abs(written - expected) >= 0.05:
+                    findings.append(
+                        {
+                            "line": lineno,
+                            "kind": "cvss_score_mismatch",
+                            "match": f"prose score {written:.1f} != authoritative {expected:.1f} for {vec_s}",
+                        }
+                    )
+            except _cvss.CvssError:
+                pass
 
     # Cross-check CVSS 3.1 vector vs declared Severity label when both appear in the report (parity with hb verdict)
     vec_m = _CVSS_VEC_RE.search(text)
     sev_m = _DECLARED_SEV_RE.search(text)
     if vec_m and sev_m:
-        from hackbot.core import cvss as _cvss
-
         declared_sev = sev_m.group(1).lower()
         why = _cvss.check(declared_sev, vec_m.group(0))
         if why:

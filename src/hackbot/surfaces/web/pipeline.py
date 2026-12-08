@@ -124,7 +124,8 @@ def record_web_verdict(
             route = pipeline.Route("unproved", role)
     else:  # final_gate
         if verdict == "proved":
-            route = pipeline.Route("reported", "final_gate", needs_report=True)
+            is_hold = bool(filing is not None and filing[0] == "hold")
+            route = pipeline.Route("held" if is_hold else "reported", "final_gate", needs_report=True)
         elif verdict == "unproved":
             route = pipeline.Route("unproved", "final_gate")
         else:
@@ -227,6 +228,7 @@ def _build_final_gate_evidence_pack(
 
     cid = int(cand["cand_id"])
     cand_locs = {str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()}
+    cand_flows = {str(f).strip() for f in (*proof_flows, *control_flows) if str(f).strip()}
     overlaps: list[dict[str, Any]] = []
     for other in store.list_candidates(target_id):
         ocid = int(other["cand_id"])
@@ -234,8 +236,48 @@ def _build_final_gate_evidence_pack(
             continue
         olocs = {str(x).strip().lower() for x in safe_json_loads(other["locations_json"], []) if str(x).strip()}
         shared_locs = sorted(cand_locs & olocs)
-        if shared_locs:
-            overlaps.append({"cand_id": ocid, "title": str(other["title"]), "status": str(other["status"]), "shared_locations": shared_locs})
+        oflows: set[str] = set()
+        for ov in store.list_verdicts(ocid):
+            opa = safe_json_loads(ov["proof_artifacts_json"], {})
+            if isinstance(opa, dict):
+                for fk in ("proof_flows", "control_flows"):
+                    for fid_item in (opa.get(fk) or []):
+                        if str(fid_item).strip():
+                            oflows.add(str(fid_item).strip())
+        shared_flows = sorted(cand_flows & oflows)
+        if shared_locs or shared_flows:
+            overlaps.append(
+                {
+                    "cand_id": ocid,
+                    "title": str(other["title"]),
+                    "status": str(other["status"]),
+                    **({"shared_locations": shared_locs} if shared_locs else {}),
+                    **({"shared_flows": shared_flows} if shared_flows else {}),
+                }
+            )
+
+    def _redact_cookie_headers(hdrs: dict[str, Any]) -> dict[str, Any]:
+        """Redact live Cookie / Set-Cookie secret values in evidence packs while preserving cookie names and flags."""
+        out: dict[str, Any] = {}
+        for k, v in (hdrs or {}).items():
+            kl = str(k).lower()
+            sv = str(v)
+            if kl == "cookie":
+                parts = []
+                for seg in sv.split(";"):
+                    name, eq, _val = seg.strip().partition("=")
+                    if eq and name:
+                        parts.append(f"{name}=[REDACTED]")
+                out[k] = "; ".join(parts) if parts else "[REDACTED]"
+            elif kl == "set-cookie":
+                segs = sv.split(";")
+                first_name, eq, _val = segs[0].strip().partition("=")
+                attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
+                red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
+                out[k] = f"{red}; {attrs}" if attrs else red
+            else:
+                out[k] = v
+        return out
 
     def _load_flow(fid: str) -> dict[str, Any]:
         obs = store.get_observation(fid)
@@ -257,8 +299,10 @@ def _build_final_gate_evidence_pack(
                     sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
                     req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
                     resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                    req_hdrs = web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {})
-                    resp_hdrs = web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+                    req_hdrs = _redact_cookie_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
+                    resp_hdrs = _redact_cookie_headers(
+                        web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+                    )
             except (OSError, ValueError):
                 pass
         ent = safe_json_loads(obs["entities_json"], {})
@@ -338,7 +382,7 @@ def prepare_final_gate_candidate(
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
         f"Start by reading `{pack_path}` and `{rep_file}` (plus `hb scope` and `hb candidate show {cid}`; fetch additional flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md` or `shared/primitives.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
-        f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause, (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss`), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS/Severity). "
+        f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check any overlapping_candidates shared locations/flows), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
         f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
         f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: <low|medium|high|critical matching CVSS>`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "

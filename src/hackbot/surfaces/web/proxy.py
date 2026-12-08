@@ -511,6 +511,7 @@ class WebScopeProxy:
         self._auth_fail_streak: dict[str, int] = {}
         self._session_seen_updated: dict[str, str] = {}
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
+        self._seen_signals: set[str] = set()
         self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
         self._server: asyncio.AbstractServer | None = None
         self._client: httpx.AsyncClient | None = None
@@ -778,7 +779,7 @@ class WebScopeProxy:
         status: int,
         resp_headers: dict[str, str],
         resp_body: bytes,
-    ) -> str:
+    ) -> tuple[str, list[str]]:
         flow_id = new_ulid("flow_")
         self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
         fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
@@ -807,6 +808,10 @@ class WebScopeProxy:
         from hackbot.surfaces.web import ops as web_ops
 
         auto_ids = web_ops.extract_auto_ids(status, body_text, ct)
+        markers = web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else []
+        entities_obj: dict[str, Any] = {"auto_ids": auto_ids}
+        if markers:
+            entities_obj["signals"] = markers
         obs = Observation(
             flow_id=flow_id,
             ts=utc_now_iso(),
@@ -819,18 +824,18 @@ class WebScopeProxy:
             content_type=ct,
             body_hash=sha256_text(body_text)[:16],
             body_len=len(resp_body),
-            entities_json=json.dumps({"auto_ids": auto_ids}, ensure_ascii=True),
+            entities_json=json.dumps(entities_obj, ensure_ascii=True),
             flow_file_ref=str(fpath),
             scope_status="in_scope",
         )
         self.store.insert_observation(obs)
-        # Passively harvest resource IDs returned in authenticated 2xx JSON responses into `actor_objects`
-        # so `hb obj list` and `hb sweep --mode fk-graft` work automatically with zero manual `hb obj add`.
+        # Passively harvest resource IDs returned in named authenticated 2xx JSON responses into `actor_objects`
+        # (excluding `unauth`, unattributed `direct`, and ephemeral `auth_*` sessions) so `hb obj list` and `fk-graft` stay clean.
         if (
             auto_ids
             and 200 <= status < 300
             and actor
-            and actor.lower() != "unauth"
+            and actor.lower() not in ("unauth", "direct")
             and not actor.lower().startswith("auth_")
         ):
             try:
@@ -887,7 +892,7 @@ class WebScopeProxy:
                 )
             except Exception:
                 pass
-        return flow_id
+        return flow_id, markers
 
     async def _forward_http(
         self,
@@ -1032,7 +1037,7 @@ class WebScopeProxy:
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
-        flow_id = self._persist_flow(
+        flow_id, markers = self._persist_flow(
             actor=actor,
             method=method,
             url=url,
@@ -1043,8 +1048,14 @@ class WebScopeProxy:
             resp_body=resp_body,
         )
 
-        # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id!
+        # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id and high-signal markers!
         extra_out: list[tuple[str, str]] = [("X-HB-Flow-Id", flow_id)]
+        if markers:
+            extra_out.append(("X-HB-Signals", ", ".join(markers[:4])))
+            new_markers = [m for m in markers if m not in self._seen_signals]
+            if new_markers:
+                self._seen_signals.update(new_markers)
+                extra_out.append(("X-HB-New-Signal", ", ".join(new_markers[:3])))
         if status in (401, 403, 405, 422):
             body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))[:16]
             now_m = time.monotonic()

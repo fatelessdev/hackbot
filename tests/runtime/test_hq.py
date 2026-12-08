@@ -40,7 +40,7 @@ def test_hq_shows_the_queue_reports_and_what_waits_for_you(store: HuntStore, tmp
 
     s = hq.snapshot(store, tmp_cfg)
     (t,) = s["targets"]
-    assert t["queue"] == {"queued": 1, "proving": 0, "checking": 0, "tiebreak": 0, "closed": 1, "reported": 1, "unproved": 1}
+    assert t["queue"] == {"queued": 1, "proving": 0, "checking": 0, "tiebreak": 0, "closed": 1, "reported": 1, "held": 0, "unproved": 1}
     assert t["scout"]["unread"] == 1 and t["for_you"] == 1
     assert [(w["kind"], w["candidate"]) for w in s["waiting"]] == [("split", store.get_report(rid)["cand_id"])]
     assert s["waiting"][0]["filing"]["state"] == "yours" and s["week"]["candidates"] == 4 and s["loop"]["alive"]

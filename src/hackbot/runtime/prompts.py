@@ -78,7 +78,7 @@ _WEB_HUNTER_EXAMPLES = [
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
     'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
-    'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..."',
+    'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..."',
 ]
 HB_EXAMPLES["cartographer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["web_broad"] = _WEB_HUNTER_EXAMPLES
@@ -87,13 +87,13 @@ HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full headers/body; never read var/flows/ or /opt/hb-tools/bin/hb)",
-    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & deterministic CVSS 3.1 calculator',
+    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
 ]
 HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full unredacted headers & body; never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
-    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & deterministic CVSS 3.1 calculator',
+    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical matching CVSS>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]
 

@@ -50,7 +50,7 @@ DOING = {
 }
 STAGES = {  # a candidate's status, in words
     "queued": "waiting for agent 2", "proving": "agent 2 is proving it", "checking": "agent 3 is checking it",
-    "tiebreak": "agent 4 is checking it last", "closed": "dropped", "reported": "report written", "unproved": "nobody could prove it",
+    "tiebreak": "agent 4 is checking it last", "closed": "dropped", "reported": "report written", "held": "held for operator review", "unproved": "nobody could prove it",
 }
 RULES = {  # why a candidate was dropped (`hb verdict drop --rule`)
     "bar": "below the program's bar", "drop-list": "on the program's list of things it won't pay for", "scope": "out of scope",
@@ -300,8 +300,8 @@ def activity(store: HuntStore, cfg: HackbotConfig, *, limit: int = 3) -> list[di
 def week(store: HuntStore) -> dict[str, Any]:
     since = parse_iso_ts(utc_now_iso()) - timedelta(days=7)
     rows = [c for t in store.list_targets() for c in store.list_candidates(str(t["target_id"])) if parse_iso_ts(str(c["created_at"])) >= since]
-    count = {s: sum(1 for c in rows if c["status"] == s) for s in ("closed", "reported", "unproved")}
-    return {"candidates": len(rows), "dropped": count["closed"], "reported": count["reported"], "unproved": count["unproved"],
+    count = {s: sum(1 for c in rows if c["status"] == s) for s in ("closed", "reported", "held", "unproved")}
+    return {"candidates": len(rows), "dropped": count["closed"], "reported": count["reported"], "held": count["held"], "unproved": count["unproved"],
             "open": len(rows) - sum(count.values())}
 
 
@@ -320,7 +320,7 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "hunting": tid in settings["hunting"],
         "paused": (str(paused.get(tid) or "") or "Paused") if t["status"] == "paused" else "",
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
-        "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "unproved")},
+        "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
         "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "captcha_paused")),
         "age": _age(t["updated_at"]),
@@ -363,7 +363,7 @@ def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
     if not t:
         raise KeyError(f"target {target_id} not found")
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
-    order = {"tiebreak": 0, "checking": 1, "proving": 2, "queued": 3, "reported": 4, "unproved": 5, "closed": 6}
+    order = {"tiebreak": 0, "checking": 1, "proving": 2, "queued": 3, "held": 4, "reported": 5, "unproved": 6, "closed": 7}
     cands = sorted((_candidate_row(store, c) for c in store.list_candidates(target_id)), key=lambda c: (order.get(str(c["status"]), 9), -int(c["id"])))
     runs = [r for r in reversed(store.list_runs(target_id=target_id)) if r["role"] != "scout_sub"]
     notes, learned = [], []

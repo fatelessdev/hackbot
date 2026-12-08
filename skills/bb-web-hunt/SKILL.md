@@ -31,4 +31,4 @@ Host Stage 0 already collected scoped routes, captured HTML doc/entry pages (`<s
 
 ## 4. Immediate Inline Filing (Never Batch Until the End)
 - Every finding needs recorded proxy/gateway `flow_id`s (or `oob_hit_id`/screenshot) **plus** a **negative control** `flow_id`.
-- **File EACH proved finding immediately** before starting the next seam: write `<notes>/report-<slug>.md`, run `hb report lint <notes>/report-<slug>.md`, then `hb candidate add <file.md>` + `hb verdict <N> <notes>/verdict-<N>.md`. Park real sub-bar primitives in `<shared>/primitives.md` as 1-line `VERIFIED(flow_id)` notes and revisit them to chain higher impact.
+- **File EACH proved finding immediately** before starting the next seam: write `<notes>/report-<slug>.md`, run `hb report lint <notes>/report-<slug>.md`, then `hb candidate add <file.md>` + `hb verdict <N> <notes>/verdict-<N>.md --report <notes>/report-<slug>.md` (passes your draft directly to `final_gate`). Park real sub-bar primitives in `<shared>/primitives.md` as 1-line `VERIFIED(flow_id)` notes and revisit them to chain higher impact.

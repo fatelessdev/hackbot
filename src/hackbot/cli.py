@@ -718,10 +718,13 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
             trust_env=True,
         ) as client:
             if args.csrf_from:
+                from urllib.parse import parse_qsl, quote_plus
+
                 csrf_url = urljoin(url, str(args.csrf_from))
                 csrf_hdrs = {k: v for k, v in headers.items() if k.lower() != "content-type"}
                 c_resp = client.get(csrf_url, headers=csrf_hdrs)
                 csrf_tok: str | None = None
+                csrf_field_name: str | None = None
                 c_text = c_resp.text or ""
                 if c_text.lstrip().startswith("{"):
                     try:
@@ -730,24 +733,32 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
                             for k in ("csrfToken", "csrf_token", "_csrf", "csrf", "token"):
                                 if isinstance(cj.get(k), str) and cj[k].strip():
                                     csrf_tok = cj[k].strip()
+                                    csrf_field_name = k
                                     break
                     except ValueError:
                         pass
                 if not csrf_tok:
                     m_meta = re.search(
-                        r'<meta[^>]+name=["\'][^"\']*csrf[^"\']*["\'][^>]+content=["\']([^"\']+)["\']',
+                        r'<meta[^>]+name=["\']([^"\']*csrf[^"\']*)["\'][^>]+content=["\']([^"\']+)["\']',
                         c_text,
                         re.I,
                     )
-                    m_inp = re.search(
-                        r'<input[^>]+name=["\'][^"\']*csrf[^"\']*["\'][^>]+value=["\']([^"\']+)["\']',
+                    m_inp1 = re.search(
+                        r'<input[^>]+name=["\']([^"\']*(?:csrf|xsrf|authenticity_token|_token)[^"\']*)["\'][^>]+value=["\']([^"\']+)["\']',
                         c_text,
                         re.I,
                     )
-                    if m_meta:
-                        csrf_tok = m_meta.group(1).strip()
-                    elif m_inp:
-                        csrf_tok = m_inp.group(1).strip()
+                    m_inp2 = re.search(
+                        r'<input[^>]+value=["\']([^"\']+)["\'][^>]+name=["\']([^"\']*(?:csrf|xsrf|authenticity_token|_token)[^"\']*)["\']',
+                        c_text,
+                        re.I,
+                    )
+                    if m_inp1:
+                        csrf_field_name, csrf_tok = m_inp1.group(1).strip(), m_inp1.group(2).strip()
+                    elif m_inp2:
+                        csrf_tok, csrf_field_name = m_inp2.group(1).strip(), m_inp2.group(2).strip()
+                    elif m_meta:
+                        csrf_field_name, csrf_tok = m_meta.group(1).strip(), m_meta.group(2).strip()
                 if not csrf_tok:
                     for ck_name, ck_val in c_resp.cookies.items():
                         if any(tok in ck_name.lower() for tok in ("csrf", "xsrf")) and ck_val:
@@ -757,6 +768,13 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
                     csrf_header = str(args.csrf_header or "X-CSRF-Token")
                     headers = {k: v for k, v in headers.items() if k.lower() != csrf_header.lower()}
                     headers[csrf_header] = csrf_tok
+                    ct_val = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+                    if args.form is not None or "application/x-www-form-urlencoded" in ct_val.lower():
+                        field = csrf_field_name or "_csrf"
+                        existing_keys = {k for k, _ in parse_qsl(body or "", keep_blank_values=True)}
+                        if field not in existing_keys:
+                            pair = f"{quote_plus(field)}={quote_plus(csrf_tok)}"
+                            body = f"{body}&{pair}" if body else pair
                 if c_resp.cookies:
                     extra_cookie = "; ".join(f"{k}={v}" for k, v in c_resp.cookies.items())
                     existing_cookie = next((v for k, v in headers.items() if k.lower() == "cookie"), "")
@@ -778,6 +796,8 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     set_cookies = resp.headers.get_list("set-cookie")
     flow_id = resp.headers.get("x-hb-flow-id")
     proxy_err = resp.headers.get("x-hb-proxy-error")
+    hb_signals_raw = resp.headers.get("x-hb-signals") or ""
+    hb_signals = [s.strip() for s in hb_signals_raw.split(",") if s.strip()]
     disp_hdrs = raw_hdrs if args.raw_headers else strip_cdn_noise_headers(raw_hdrs)
     text_body = resp.text
     if not proxy_err and flow_id is None and text_body.lstrip().startswith("{"):
@@ -792,6 +812,7 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
         "ok": not bool(proxy_err),
         **({"error": proxy_err, "proxy_blocked": True} if proxy_err else {}),
         "flow_id": flow_id,
+        **({"signals": hb_signals} if hb_signals else {}),
         "actor": args.actor,
         "method": method,
         "url": url,

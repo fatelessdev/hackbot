@@ -212,7 +212,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     chain_of_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
         'queued','proving','checking','tiebreak','verifying','final_gate',
-        'closed','reported','unproved')),
+        'closed','reported','held','unproved')),
     final_by TEXT CHECK (final_by IN ('checker','tiebreaker','verifier','final_gate')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -431,6 +431,7 @@ class HuntStore:
         self.conn.executescript(SCHEMA_SQL)
         self._add_columns()
         self._upgrade_sessions_constraint()
+        self._upgrade_candidates_status_constraint()
         self._upgrade_facts_constraint()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
@@ -514,6 +515,49 @@ class HuntStore:
                     INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
                     VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
                 END;
+                COMMIT;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_candidates_status_constraint(self) -> None:
+        """Rebuild legacy `candidates` tables missing `'held'` in the status CHECK constraint."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='candidates'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "'held'" in ddl:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE candidates__v8_held (
+                    cand_id INTEGER PRIMARY KEY,
+                    target_id TEXT NOT NULL REFERENCES targets(target_id),
+                    reporter_run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    reporter_session_id TEXT NOT NULL,
+                    reporter_title TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    locations_json TEXT NOT NULL,
+                    shipped_version TEXT NOT NULL,
+                    repo_commits_json TEXT NOT NULL DEFAULT '{}',
+                    attacker_story TEXT NOT NULL,
+                    already_checked TEXT NOT NULL DEFAULT '',
+                    new_evidence TEXT NOT NULL DEFAULT '',
+                    chain_of_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                        'queued','proving','checking','tiebreak','verifying','final_gate',
+                        'closed','reported','held','unproved')),
+                    final_by TEXT CHECK (final_by IN ('checker','tiebreaker','verifier','final_gate')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO candidates__v8_held SELECT * FROM candidates;
+                DROP TABLE candidates;
+                ALTER TABLE candidates__v8_held RENAME TO candidates;
                 COMMIT;
                 """
             )
@@ -947,7 +991,7 @@ class HuntStore:
 
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
-            "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','unproved')",
+            "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','held','unproved')",
             (target_id,),
         )
         return int(row["c"]) if row else 0
@@ -987,7 +1031,7 @@ class HuntStore:
         rows = self._all(
             """
             SELECT v.*, c.title AS cand_title FROM verdicts v JOIN candidates c ON c.cand_id = v.cand_id
-            WHERE c.reporter_run_id=? AND c.status IN ('closed','reported','unproved')
+            WHERE c.reporter_run_id=? AND c.status IN ('closed','reported','held','unproved')
               AND (? IS NULL OR v.created_at > ?)
             ORDER BY v.created_at ASC, v.rowid ASC
             """,
@@ -1266,6 +1310,27 @@ class HuntStore:
         )
         if ok_eps:
             lines.append("OBSERVED_2XX: " + ", ".join(f"{r['method']} {r['path_shape']}({r['c']}x)" for r in ok_eps))
+        sig_rows = self._all(
+            "SELECT flow_id, path_shape, entities_json FROM observations "
+            "WHERE target_id=? AND entities_json LIKE '%\"signals\"%' ORDER BY ts DESC LIMIT 30",
+            (target_id,),
+        )
+        if sig_rows:
+            sig_items: list[str] = []
+            seen_sigs: set[str] = set()
+            for sr in sig_rows:
+                ent = safe_json_loads(sr["entities_json"], {})
+                for sg in (ent.get("signals") or []) if isinstance(ent, dict) else []:
+                    sgs = str(sg)
+                    if sgs and sgs not in seen_sigs:
+                        seen_sigs.add(sgs)
+                        sig_items.append(f"{sgs}@{sr['path_shape']}({sr['flow_id']})")
+                        if len(sig_items) >= 6:
+                            break
+                if len(sig_items) >= 6:
+                    break
+            if sig_items:
+                lines.append("HIGH_SIGNALS: " + "; ".join(sig_items))
         rep_err = self._all(
             "SELECT method, path_shape, status, COUNT(*) AS c FROM observations "
             "WHERE target_id=? AND status IN (401, 403, 405, 422) "

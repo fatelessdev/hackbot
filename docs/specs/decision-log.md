@@ -608,6 +608,27 @@
 
 ---
 
+## Turn 48 — Gen 5 Tarnbuckle 4/4 Deep Audit Fixes: Draft Handoff, Authoritative CVSS Lint, Flow-Overlap & Redacted Evidence Packs, Proxy High-Signal Tap, Form `--csrf-from`, Budget Readout & Distinct `held` Status
+- **Primary Evidence (Gen 5 `tarnbuckle` `var-04-solo` `4/4` Hard Clear in `47.4m`, 3 Parallel Haiku 5.5 Audits + Raw Transcripts/DB/Evidence Packs archived in `evals/bbarena-ctf/archive/gen5-v8-turn47/tarnbuckle-var04-solo-deepseek-v4.1-flash-20261208-154516/summaries/`):**
+  1. **Orphaned Hunter §8 Drafts (`prompts.py:81`, `prompts-web.md:38`, `skills/bb-web-hunt/SKILL.md:34`, `solo.py:218`):** All 4 hunter instructions omitted `--report <notes>/report-<slug>.md` on `hb verdict`, leaving `drafts` empty so `final_gate` received 6-line fallback stubs and had to rewrite all 4 reports from scratch.
+  2. **Wrong Hand-Computed CVSS Scores in `final_gate`:** `final_gate` wrote a buggy Python shim omitting CVSS 3.1's `S:C ×1.08` factor (`4.6` vs `5.0`, `5.9` vs `6.4`) and falsely blamed `hb cvss`; `hb report lint` only checked the severity band, not numeric prose scores.
+  3. **Evidence Pack Overlap & Cookie Hygiene (`surfaces/web/pipeline.py`):** `_build_final_gate_evidence_pack` compared only `locations_json` (missing Cand 3 & Cand 4 sharing two proof flows) and wrote plaintext `Cookie`/`Set-Cookie` values into `evidence-*.json`.
+  4. **Proxy Object Pollution & Discarded High-Signal HTML Responses (`surfaces/web/{proxy,ops}.py`, `core/store.py`):** Proxy passively harvested unauthenticated `direct` signup IDs into `actor_objects`; raw Python helper scripts discarded HTML bodies 4× after scraping `_csrf`/`href=`, missing a captured officer-only token.
+  5. **HTML Form `--csrf-from` Failures & Hunter Clock Drift (`cli.py`, `gateway/ops.py`):** `hb req --csrf-from` injected only `X-CSRF-Token` header (never the matched `<input name>` into `--form`), returning `400` 3× and pushing the hunter into raw Python scripts; without a server-side budget readout on filing calls, the hunter hallucinated `+24m` of clock drift (`~80m` vs `55.9m`) and stopped with `29m` left.
+  6. **Indistinguishable `HOLD` vs `SUBMIT_APPROVED` Candidate State (`core/store.py`, `surfaces/web/pipeline.py`, `runtime/{pipeline,hq}.py`, `gateway/ops.py`):** Both set `candidates.status = 'reported'`.
+- **General Real-World Fixes Applied (Zero Lab Overfitting, Zero Fallbacks):**
+  1. **Draft Handoff:** Updated `prompts.py`, `prompts-web.md`, `skills/bb-web-hunt/SKILL.md`, and `var-04-solo` `solo.py` to pass `--report <notes>/report-<slug>.md` on `hb verdict`; `_op_verdict` emits an explicit `warning` if a web hunter/verifier submits `proved` without `--report`.
+  2. **Authoritative CVSS & Prose-Score Lint:** Upgraded `lint_report_text()` (`surfaces/web/ops.py`) with hard `cvss_score_mismatch` validation (`abs(written - authoritative) >= 0.05`); explicitly documented `hb cvss` as authoritative in `prompts.py`, `prompts-web.md`, `skills/bb-web-verify/SKILL.md`, and `prepare_final_gate_candidate()`.
+  3. **Flow-Overlap Detection & Cookie Redaction in `evidence-<N>.json`:** `_build_final_gate_evidence_pack()` now flags both `shared_locations` and `shared_flows` across candidates and redacts `Cookie`/`Set-Cookie` secret values (`name=[REDACTED]`, preserving names & security flags).
+  4. **Clean Passive Object Harvesting & Generic High-Signal Proxy Tap:** `WebScopeProxy` excludes `direct` alongside `unauth`/`auth_*` from `actor_objects`, runs generic `extract_high_signal_markers()` (private keys, cloud/API keys, SQL/Python/Java errors, structured token envelopes), persists `signals` into `entities_json`, stamps `X-HB-Signals` / `X-HB-New-Signal`, and surfaces `HIGH_SIGNALS:` in `compact_brief()` and `signals` in `hb req`.
+  5. **HTML Form `--csrf-from` Injection & Authoritative Budget Readout:** `hb req --csrf-from` captures `<input name>` + `value` (both attribute orders) and injects `<field>=<tok>` into `--form` bodies alongside `X-CSRF-Token`; `_op_candidate_add` and `_op_verdict` attach server-side `budget: {elapsed_m, budget_m, remaining_m}`.
+  6. **Distinct `held` Candidate Status + Eval Archiver:** Added `'held'` to `candidates.status` CHECK (with atomic in-place `_upgrade_candidates_status_constraint()` migration), routed `final_gate --file hold` to `status='held'`, updated `store.py`/`gateway/ops.py`/`runtime/pipeline.py`/`runtime/hq.py`, and bumped `evals/bbarena-ctf/run_ctf.py` `DEFAULT_GENERATION = "gen5-v8-turn47"` + archiving `evidence-*.json`.
+- **Turn 48 External Check — PASS:**
+  - **PASS:** (1) All 3 new Turn 48 regression tests in `tests/web/test_gen4_regressions.py` + `tests/test_architecture_boundaries.py` + full `pytest` pass on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (2) `evals/bbarena-ctf/test_harness.py` passes; (3) all 8 `skills/bb-web-*/SKILL.md` pass Droid YAML/200-char/line budgets; (4) `git diff -- src/ skills/` has `0` lab-specific strings; (5) `/opt/hb-tools/bin/hb` rebuilt with `/opt/hb-tools/venv/bin/python`.
+  - **FAIL:** Any red test, any prose CVSS score mismatch passing lint, any `evidence-<N>.json` leaking plaintext cookies or missing `shared_flows`, any `direct` signup ID entering `actor_objects`, any `--file hold` leaving `status == 'reported'`, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

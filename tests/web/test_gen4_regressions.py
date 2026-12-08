@@ -1130,3 +1130,286 @@ def test_turn47_req_validation_probe_truncation_early_stop_and_obs_fidelity(
 
     ol = gw.handle_rpc({"token": tok, "op": "obs", "action": "list", "body_grep": "unique_req_needle_987"})
     assert ol["ok"] is True and len(ol["observations"]) == 1 and ol["observations"][0]["flow_id"] == "flow_reqgrep_1"
+
+
+def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import gzip
+    import sqlite3
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://t48-handoff.example/", run_id="run_t48_deep")
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    for fid in ("flow_t48_p", "flow_t48_c"):
+        fpath = tmp_cfg.flows_dir / f"{fid}.json.gz"
+        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+            gz.write(json.dumps({"url": "https://t48-handoff.example/api/x", "method": "POST", "status": 200, "response_body": "{}"}))
+        store.insert_observation(
+            Observation(
+                flow_id=fid, ts=utc_now_iso(), target_id=tid, actor_profile="user_a",
+                host="t48-handoff.example", method="POST", path_shape="/api/x", status=200,
+                content_type="application/json", body_hash=f"h_{fid}", body_len=2,
+                flow_file_ref=str(fpath), entities_json="{}", scope_status="in_scope",
+            )
+        )
+
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
+    # 1. candidate_add returns server-side budget clock
+    c1 = gw.handle_rpc({
+        "token": tok, "op": "candidate_add", "title": "Full Draft Bug",
+        "at": ["POST /api/x"], "version": "live", "story": "Short story",
+    })
+    assert c1["ok"] is True and "budget" in c1 and c1["budget"]["budget_m"] > 0
+
+    notes = tmp_cfg.work_dir / tid / "notes" / "web_deep"
+    notes.mkdir(parents=True, exist_ok=True)
+    rep1 = notes / "report-1-full.md"
+    rep1.write_text(
+        "# Full Draft Bug\n\n## Severity\nSeverity: Medium\nCVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N = 5.0\nCWE-639\n\n"
+        "## Steps to Reproduce\n1. Send POST /api/x\n\n## Negative Control\n403 denied\n\n## Impact\nCross-tenant read.\n",
+        encoding="utf-8",
+    )
+    # Passing --report stores the full draft for final_gate (no warning)
+    v1 = gw.handle_rpc({
+        "token": tok, "op": "verdict", "cand_id": c1["cand_id"], "verdict": "proved",
+        "reason": "Proved", "proof_flows": ["flow_t48_p"], "control_flows": ["flow_t48_c"],
+        "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N", "cwe": "CWE-639",
+        "report": str(rep1),
+    })
+    assert v1["ok"] is True and "warning" not in v1 and "budget" in v1
+
+    # Omitting --report warns the hunter clearly
+    c2 = gw.handle_rpc({
+        "token": tok, "op": "candidate_add", "title": "No Report Bug",
+        "at": ["POST /api/y"], "version": "live", "story": "Short story 2",
+    })
+    v2 = gw.handle_rpc({
+        "token": tok, "op": "verdict", "cand_id": c2["cand_id"], "verdict": "proved",
+        "reason": "Proved", "proof_flows": ["flow_t48_p"], "control_flows": ["flow_t48_c"],
+        "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N", "cwe": "CWE-639",
+    })
+    assert v2["ok"] is True and "no --report attached" in str(v2.get("warning", ""))
+
+    # final_gate receives full 8-section draft for c1 and sets status='held' on --file hold
+    fg_tok = "tok_t48_fg"
+    store.insert_run(
+        Run(
+            run_id="run_t48_fg", target_id=tid, role="final_gate", harness="droid",
+            model_id="test", model_family="gemini", script_mode="on", status="running",
+            cap_token_hash=hash_cap_token(fg_tok), started_at=utc_now_iso(), last_progress_at=utc_now_iso(),
+        )
+    )
+    prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(c1["cand_id"]), store.get_run("run_t48_fg"))
+    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{c1['cand_id']}.md"
+    assert "## Steps to Reproduce" in fg_rep.read_text(encoding="utf-8")
+
+    fg_v = gw.handle_rpc({
+        "token": fg_tok, "op": "verdict", "cand_id": c1["cand_id"], "verdict": "proved",
+        "reason": "Needs stronger pre/post read", "proof_flows": ["flow_t48_p"], "control_flows": ["flow_t48_c"],
+        "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N", "cwe": "CWE-639",
+        "report": str(fg_rep), "file": "hold", "hold_reason": "Missing pre-escalation read",
+    })
+    assert fg_v["ok"] is True and "-> held" in fg_v["message"]
+    assert store.get_candidate(c1["cand_id"])["status"] == "held"
+    assert store.report_for(c1["cand_id"])["neon_verdict"] == "HOLD"
+
+    # Legacy DB missing 'held' in candidates CHECK constraint migrates cleanly on HuntStore init
+    leg_db = tmp_path / "legacy_held.sqlite"
+    c_leg = sqlite3.connect(leg_db)
+    c_leg.execute(
+        """
+        CREATE TABLE candidates (
+            cand_id INTEGER PRIMARY KEY, target_id TEXT NOT NULL, reporter_run_id TEXT NOT NULL,
+            reporter_session_id TEXT NOT NULL, reporter_title TEXT NOT NULL, title TEXT NOT NULL,
+            locations_json TEXT NOT NULL, shipped_version TEXT NOT NULL,
+            repo_commits_json TEXT NOT NULL DEFAULT '{}', attacker_story TEXT NOT NULL,
+            already_checked TEXT NOT NULL DEFAULT '', new_evidence TEXT NOT NULL DEFAULT '',
+            chain_of_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                'queued','proving','checking','tiebreak','verifying','final_gate','closed','reported','unproved')),
+            final_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        """
+    )
+    c_leg.commit()
+    c_leg.close()
+    migrated = HuntStore(leg_db, config=tmp_cfg)
+    ddl = migrated.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='candidates'").fetchone()[0]
+    assert "'held'" in ddl
+
+
+def test_turn48_cvss_score_mismatch_lint_and_evidence_pack_flow_overlap_cookie_redact(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import gzip
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+
+    # 1. lint_report_text catches wrong prose CVSS scores (4.6 vs 5.0 and 5.9 vs 6.4)
+    bad_c3 = web_ops.lint_report_text(
+        "# Finding\n\n- **Severity:** Medium\n- **CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N` = 4.6\n"
+    )
+    assert bad_c3["ok"] is False
+    assert any(i["kind"] == "cvss_score_mismatch" and "4.6" in i["match"] and "5.0" in i["match"] for i in bad_c3["issues"])
+
+    bad_c4 = web_ops.lint_report_text(
+        "# Finding\n\n- **Severity:** Medium\n- **CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N` (5.9)\n"
+    )
+    assert bad_c4["ok"] is False
+    assert any(i["kind"] == "cvss_score_mismatch" and "5.9" in i["match"] and "6.4" in i["match"] for i in bad_c4["issues"])
+
+    good_c3 = web_ops.lint_report_text(
+        "# Finding\n\n- **Severity:** Medium\n- **CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N` = 5.0\n"
+    )
+    assert good_c3["ok"] is True
+
+    # 2. evidence-<N>.json detects shared_flows across disjoint locations AND redacts Cookie/Set-Cookie values
+    tid, _tok = _seed_target_and_run(store, tmp_cfg, "https://t48-pack.example/", run_id="run_t48_pk")
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    fpath = tmp_cfg.flows_dir / "flow_shared_1.json.gz"
+    with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+        gz.write(
+            json.dumps(
+                {
+                    "url": "https://t48-pack.example/api/pack",
+                    "method": "GET",
+                    "actor": "user_c",
+                    "status": 200,
+                    "request_headers": {"Cookie": "session=supersecretcookie123456; theme=dark"},
+                    "response_headers": {"Set-Cookie": "session=newsecret987654; Path=/; HttpOnly; Secure"},
+                    "response_body": '{"ok":true}',
+                }
+            )
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_shared_1", ts=utc_now_iso(), target_id=tid, actor_profile="user_c",
+            host="t48-pack.example", method="GET", path_shape="/api/pack", status=200,
+            content_type="application/json", body_hash="hs1", body_len=11,
+            flow_file_ref=str(fpath), entities_json="{}", scope_status="in_scope",
+        )
+    )
+    run_row = store.get_run("run_t48_pk")
+    cid1 = store.add_candidate(
+        target_id=tid, reporter=run_row, title="Endpoint A", locations=["POST /api/a"],
+        shipped_version="live", attacker_story="Story A",
+    )
+    cid2 = store.add_candidate(
+        target_id=tid, reporter=run_row, title="Endpoint B", locations=["POST /api/b"],
+        shipped_version="live", attacker_story="Story B",
+    )
+    for cid in (cid1, cid2):
+        store.add_verdict(
+            cand_id=cid, run=run_row, verdict="proved", reason="Proved",
+            proof_artifacts_json=json.dumps({"proof_flows": ["flow_shared_1"], "control_flows": []}),
+            severity="medium", cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N", cwe="CWE-639",
+        )
+    store.insert_run(
+        Run(
+            run_id="run_t48_pk_fg", target_id=tid, role="final_gate", harness="droid",
+            model_id="test", model_family="gemini", script_mode="on", status="running",
+            cap_token_hash=hash_cap_token("tok_t48_pk_fg"), started_at=utc_now_iso(), last_progress_at=utc_now_iso(),
+        )
+    )
+    prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid2), store.get_run("run_t48_pk_fg"))
+    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
+    assert any(o["cand_id"] == cid1 and "flow_shared_1" in o.get("shared_flows", []) for o in ev["overlapping_candidates"])
+    pf = ev["proof_flows"][0]
+    assert "supersecretcookie123456" not in json.dumps(pf)
+    assert "newsecret987654" not in json.dumps(pf)
+    assert pf["request_headers"]["Cookie"] == "session=[REDACTED]; theme=[REDACTED]"
+    assert pf["response_headers"]["Set-Cookie"] == "session=[REDACTED]; Path=/; HttpOnly; Secure"
+
+
+def test_turn48_proxy_excludes_direct_objects_surfaces_high_signals_and_csrf_form_inject(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_forms: list[str] = []
+
+    class AppHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/form":
+                body = b'<html><form><input value="tok_abc_999" type="hidden" name="_csrf"></form></html>'
+                ct = "text/html"
+            elif self.path == "/account":
+                body = b'<html><p>Notice: PROOF{0123456789abcdef0123456789abcdef}</p></html>'
+                ct = "text/html"
+            else:
+                body = json.dumps({"account_id": "acct_direct_999"}).encode()
+                ct = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(n).decode("utf-8", errors="replace")
+            seen_forms.append(raw)
+            if "_csrf=tok_abc_999" in raw:
+                body = b'{"ok":true}'
+                self.send_response(200)
+            else:
+                body = b'{"error":"csrf_missing"}'
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), AppHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tid, _tok = _seed_target_and_run(store, tmp_cfg, base_url, run_id="run_t48_px")
+        store.save_session(tid, "user_a", cookies={"sid": "alice"}, headers={}, status="valid")
+        proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
+
+        async def _run() -> dict[str, str]:
+            await proxy.start()
+            try:
+                import httpx
+
+                async with httpx.AsyncClient(proxy=proxy.url, trust_env=False) as client:
+                    # Unattributed direct JSON must NOT harvest into actor_objects
+                    r_dir = await client.get(f"{base_url}/api/signup")
+                    assert r_dir.status_code == 200
+                    # High-signal marker in HTML body stamps X-HB-Signals & X-HB-New-Signal
+                    r_acc = await client.get(f"{base_url}/account", headers={"X-HB-Actor": "user_a"})
+                    assert r_acc.status_code == 200
+                    hdrs = {k.lower(): v for k, v in r_acc.headers.items()}
+                    # Second fetch of same marker keeps X-HB-Signals but does NOT re-emit X-HB-New-Signal
+                    r_acc2 = await client.get(f"{base_url}/account", headers={"X-HB-Actor": "user_a"})
+                    assert "x-hb-signals" in {k.lower() for k in r_acc2.headers}
+                    assert "x-hb-new-signal" not in {k.lower() for k in r_acc2.headers}
+                    return hdrs
+            finally:
+                await proxy.stop()
+
+        acc_hdrs = asyncio.run(_run())
+        assert "TOKEN_ENVELOPE:PROOF{0123456789abcdef0123456789abcdef}" in acc_hdrs.get("x-hb-signals", "")
+        assert "TOKEN_ENVELOPE:PROOF{0123456789abcdef0123456789abcdef}" in acc_hdrs.get("x-hb-new-signal", "")
+
+        # direct signup ID was excluded from actor_objects
+        objs = store.list_actor_objects(tid)
+        assert not any(r["actor"] == "direct" for r in objs)
+
+        # compact_brief surfaces HIGH_SIGNALS even if a script discarded the HTML body
+        brief = store.compact_brief(tid)
+        assert "HIGH_SIGNALS:" in brief and "PROOF{0123456789abcdef0123456789abcdef}" in brief
+
+        # hb req --csrf-from injects matched HTML input field (_csrf=tok_abc_999) into --form body!
+        monkeypatch.delenv("HTTP_PROXY", raising=False)
+        monkeypatch.delenv("HTTPS_PROXY", raising=False)
+        parser = build_parser()
+        parsed = parser.parse_args(["req", "POST", f"{base_url}/submit", "--form", "pref=paper", "--csrf-from", "/form"])
+        res = _req_cmd(parsed)
+        assert res["ok"] is True and res["status"] == 200
+        assert any("_csrf=tok_abc_999" in f and "pref=paper" in f for f in seen_forms)
+    finally:
+        srv.shutdown()
+        srv.server_close()
