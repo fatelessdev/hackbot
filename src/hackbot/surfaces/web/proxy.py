@@ -512,6 +512,7 @@ class WebScopeProxy:
         self._session_seen_updated: dict[str, str] = {}
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
         self._seen_signals: set[str] = set()
+        self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
         self._server: asyncio.AbstractServer | None = None
         self._client: httpx.AsyncClient | None = None
@@ -779,7 +780,7 @@ class WebScopeProxy:
         status: int,
         resp_headers: dict[str, str],
         resp_body: bytes,
-    ) -> tuple[str, list[str]]:
+    ) -> tuple[str, list[str], dict[str, list[str]] | None]:
         flow_id = new_ulid("flow_")
         self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
         fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
@@ -809,9 +810,21 @@ class WebScopeProxy:
 
         auto_ids = web_ops.extract_auto_ids(status, body_text, ct)
         markers = web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else []
+        delta: dict[str, list[str]] | None = None
+        if 200 <= status < 300 and body_text.strip():
+            exact_key = ((pu.hostname or "").lower(), method.upper(), pu.path or "/")
+            cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
+            base = self._path_baselines.get(exact_key)
+            if base is None:
+                if len(self._path_baselines) < 256 and (cur_units or cur_links):
+                    self._path_baselines[exact_key] = (set(cur_units), set(cur_links))
+            else:
+                delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links)
         entities_obj: dict[str, Any] = {"auto_ids": auto_ids}
         if markers:
             entities_obj["signals"] = markers
+        if delta:
+            entities_obj["delta"] = delta
         obs = Observation(
             flow_id=flow_id,
             ts=utc_now_iso(),
@@ -892,7 +905,7 @@ class WebScopeProxy:
                 )
             except Exception:
                 pass
-        return flow_id, markers
+        return flow_id, markers, delta
 
     async def _forward_http(
         self,
@@ -1037,7 +1050,7 @@ class WebScopeProxy:
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
-        flow_id, markers = self._persist_flow(
+        flow_id, markers, delta = self._persist_flow(
             actor=actor,
             method=method,
             url=url,
@@ -1048,7 +1061,7 @@ class WebScopeProxy:
             resp_body=resp_body,
         )
 
-        # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id and high-signal markers!
+        # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!
         extra_out: list[tuple[str, str]] = [("X-HB-Flow-Id", flow_id)]
         if markers:
             extra_out.append(("X-HB-Signals", ", ".join(markers[:4])))
@@ -1056,6 +1069,15 @@ class WebScopeProxy:
             if new_markers:
                 self._seen_signals.update(new_markers)
                 extra_out.append(("X-HB-New-Signal", ", ".join(new_markers[:3])))
+        if delta:
+            d_parts: list[str] = []
+            if delta.get("new_links"):
+                d_parts.append("links=" + ",".join(delta["new_links"][:4]))
+            if delta.get("new_lines"):
+                d_parts.append("lines=" + " | ".join(delta["new_lines"][:3]))
+            delta_hdr = " ; ".join(d_parts).encode("ascii", errors="ignore").decode("ascii").replace("\r", " ").replace("\n", " ")[:300]
+            if delta_hdr:
+                extra_out.append(("X-HB-Delta", delta_hdr))
         if status in (401, 403, 405, 422):
             body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))[:16]
             now_m = time.monotonic()

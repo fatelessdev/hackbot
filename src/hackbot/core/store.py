@@ -1331,6 +1331,30 @@ class HuntStore:
                     break
             if sig_items:
                 lines.append("HIGH_SIGNALS: " + "; ".join(sig_items))
+        delta_rows = self._all(
+            "SELECT flow_id, path_shape, entities_json FROM observations "
+            "WHERE target_id=? AND entities_json LIKE '%\"delta\"%' ORDER BY ts DESC LIMIT 12",
+            (target_id,),
+        )
+        if delta_rows:
+            d_items: list[str] = []
+            seen_d: set[str] = set()
+            for dr in delta_rows:
+                ent = safe_json_loads(dr["entities_json"], {})
+                delta = ent.get("delta") if isinstance(ent, dict) else None
+                if not isinstance(delta, dict):
+                    continue
+                preview = "; ".join(
+                    [*(delta.get("new_links") or [])[:2], *(delta.get("new_lines") or [])[:2]]
+                )[:120]
+                key = f"{dr['path_shape']}:{preview}"
+                if preview and key not in seen_d:
+                    seen_d.add(key)
+                    d_items.append(f"{dr['path_shape']}({dr['flow_id']}): {preview}")
+                    if len(d_items) >= 4:
+                        break
+            if d_items:
+                lines.append("RESPONSE_DELTAS: " + " | ".join(d_items))
         rep_err = self._all(
             "SELECT method, path_shape, status, COUNT(*) AS c FROM observations "
             "WHERE target_id=? AND status IN (401, 403, 405, 422) "

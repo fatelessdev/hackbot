@@ -798,6 +798,7 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     proxy_err = resp.headers.get("x-hb-proxy-error")
     hb_signals_raw = resp.headers.get("x-hb-signals") or ""
     hb_signals = [s.strip() for s in hb_signals_raw.split(",") if s.strip()]
+    hb_delta = (resp.headers.get("x-hb-delta") or "").strip()
     disp_hdrs = raw_hdrs if args.raw_headers else strip_cdn_noise_headers(raw_hdrs)
     text_body = resp.text
     if not proxy_err and flow_id is None and text_body.lstrip().startswith("{"):
@@ -813,6 +814,7 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
         **({"error": proxy_err, "proxy_blocked": True} if proxy_err else {}),
         "flow_id": flow_id,
         **({"signals": hb_signals} if hb_signals else {}),
+        **({"delta": hb_delta} if hb_delta else {}),
         "actor": args.actor,
         "method": method,
         "url": url,

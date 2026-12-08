@@ -629,6 +629,23 @@
 
 ---
 
+## Turn 49 — Stateful Semantic Response-Delta Tap, Cache-Header Oracle Restoration, Archived `hbCapToken` Scrubbing & Stage-0 Micro-Skill Hints
+- **Primary Evidence (Full Scrubber/Truncator Audit Across Hackbot & Droid + Micro-Skill Audit):**
+  1. **Regex-Only Leak Scanning Cannot Cover Unknown Formats:** Hardcoded regex lists miss custom app leaks (new role banners, newly unlocked admin links, victim PII, stored XSS, unknown token formats). Keying semantic text/link baselines by `(host, method, exact_path)` inside `WebScopeProxy` detects ANY newly appearing content block or link on an already-observed endpoint with zero regex dependence and zero cross-ID noise.
+  2. **Real-World Web Cache Poisoning / Deception Blind Spot (`surfaces/web/ops.py`):** `CDN_NOISE_HEADERS` stripped `cf-cache-status`, `x-cache`, and `x-cache-hits` by default on `hb req` and `hb obs get`.
+  3. **Archived `hbCapToken` Hygiene (`evals/bbarena-ctf/run_ctf.py`):** `archive_completed_run()` copied Droid `*.settings.json` verbatim with plaintext `hbCapToken`.
+  4. **Micro-Skill Discoverability & Stale Path (`skills/bb-web-graphql/SKILL.md`, `surfaces/web/driver.py`):** `bb-web-graphql` still referenced forbidden `var/twins/`, and `0/5` micro-skills were loaded across Gen 4/5 even when JWT/GraphQL/OAuth surfaces existed.
+- **Changes Applied (Zero Lab Overfitting, Zero Fallbacks):**
+  1. **Stateful Semantic Response-Delta Tap (`surfaces/web/{ops,proxy}.py`, `cli.py`, `core/store.py`, `skills/bb-web-hunt/SKILL.md`):** Added `extract_semantic_units()` + `compute_response_delta()` (strips rotating hidden `_csrf` inputs & volatile JSON keys, requires `>= 30%` baseline overlap to ignore unrelated templates), wired per-`(host, method, exact_path)` baselines into `WebScopeProxy._persist_flow()` (`entities_json["delta"]`, `X-HB-Delta` header), surfaced `delta` on `hb req` and `RESPONSE_DELTAS:` in `compact_brief()`, and added a 1-line reminder in `bb-web-hunt` to log `X-HB-Flow-Id`/`X-HB-Signals`/`X-HB-Delta` in ad-hoc scripts.
+  2. **Restored Cache-Oracle Headers (`surfaces/web/ops.py`):** Removed `cf-cache-status`, `x-cache`, and `x-cache-hits` from `CDN_NOISE_HEADERS` (while keeping `report-to`, `nel`, `cf-ray`, `alt-svc`, `server-timing`, `x-amz-cf-id`, `x-timer` stripped).
+  3. **Scrubbed Archived `hbCapToken` (`evals/bbarena-ctf/run_ctf.py` + 9 existing archived `*.settings.json`):** `archive_completed_run()` redacts `hbCapToken` to `"[REDACTED]"` on copy; scrubbed all 9 existing archived `*.settings.json` files on disk.
+  4. **1-Line Stage-0 Micro-Skill Recommendations & `bb-web-graphql` Fix (`surfaces/web/driver.py`, `skills/bb-web-graphql/SKILL.md`):** Emits 1 concise `Recommended Micro-Skills` line in `surface-dossier.md` ONLY when deterministic Stage-0 signals match (`0` lines otherwise); replaced forbidden `var/twins/` in `bb-web-graphql` with `<shared>/site-repo/api/graphql-schema.graphql` (`hb evidence-index graphql_ops`).
+- **Turn 49 External Check — PASS:**
+  - **PASS:** (1) `test_turn49_cdn_cache_headers_preserved_semantic_delta_tap_and_stage0_microskill_hint` + `tests/test_architecture_boundaries.py` + `tests/web/test_gen4_regressions.py` + `tests/runtime/test_prompts.py` pass on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (2) `evals/bbarena-ctf/test_harness.py` passes & `grep` confirms `0` unredacted `hbCapToken` values in archived `*.settings.json`; (3) all 8 `skills/bb-web-*/SKILL.md` pass Droid budgets with `0` lab-specific strings in `src/`/`skills/`; (4) `/opt/hb-tools/bin/hb` rebuilt.
+  - **FAIL:** Any red test, any stripped `CF-Cache-Status`/`X-Cache`, any false delta on rotating `_csrf` or unrelated templates, any unredacted `hbCapToken` in archives, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

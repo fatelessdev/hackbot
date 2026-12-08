@@ -111,6 +111,26 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         ", ".join(f"`{pg.get('path', '/')}` -> `{pg.get('file', '')}`" for pg in captured_pages[:10] if isinstance(pg, dict))
         or "*(none captured)*"
     )
+    # Deterministic Stage-0 micro-skill recommendations (only emitted when matching stack signals exist; 0 lines when none match)
+    rec_skills: list[str] = []
+    routes_low = " ".join(routes).lower()
+    pages_low = " ".join(str(pg.get("path", "")) for pg in captured_pages if isinstance(pg, dict)).lower()
+    has_jwt_sess = any(describe_session_auth(s).get("auth_kind") == "jwt" for s in sessions)
+    if has_jwt_sess or any(k in routes_low or k in pages_low for k in ("jwks", "/keys", "/token", "grpc", ".wasm")):
+        rec_skills.append("`bb-web-jwt-proto` (JWT/JWKS/Protobuf/WASM detected)")
+    if gql_ops or "/graphql" in routes_low:
+        rec_skills.append("`bb-web-graphql` (GraphQL surface detected)")
+    if any(k in routes_low or k in pages_low for k in ("openid-configuration", "/oauth", "/authorize", "/callback", "/saml", "sso")):
+        rec_skills.append("`bb-web-oauth` (OAuth/OIDC/SSO surface detected)")
+    if sinks or sum(p.stat().st_size for p in (shared / "js").glob("*.js") if p.is_file()) >= 50_000 if (shared / "js").is_dir() else bool(sinks):
+        rec_skills.append("`bb-web-spa-xss` (SPA/DOM sinks detected)")
+    if any(k in routes_low for k in ("webhook", "coupon", "redeem", "credit", "quota", "export", "import", "pdf")):
+        rec_skills.append("`bb-web-races-ssrf` (race/SSRF/import surface detected)")
+    rec_skill_line = (
+        [f"- **Recommended Micro-Skills (Stage-0 stack match):** load {', '.join(rec_skills)}."]
+        if rec_skills
+        else []
+    )
     lines: list[str] = [
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
@@ -154,6 +174,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
         "",
         "## 5. Priority Seams to Attack Next",
+        *rec_skill_line,
         "- After login, run `hb crawl --actor user_a` to map all authenticated pages, links, `<form>` inputs, and learned OpenAPI schemas in 1 call.",
         "- Multi-tenant AuthZ & Autorize diffing (`hb sweep --mode autorize --actor-owner user_a --actor-probe user_b`, `hb sweep --mode authz-matrix`, `fk-graft`, and `hb req --actor user_b`).",
         "- Parameter & route discovery (`hb probe <url> --actor user_a --mine-params both` / `--paths ...`).",

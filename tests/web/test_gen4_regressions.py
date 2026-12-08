@@ -1413,3 +1413,125 @@ def test_turn48_proxy_excludes_direct_objects_surfaces_high_signals_and_csrf_for
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_turn49_cdn_cache_headers_preserved_semantic_delta_tap_and_stage0_microskill_hint(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+
+    # 1. strip_cdn_noise_headers preserves Web Cache Deception/Poisoning oracle headers while stripping CDN telemetry
+    hdrs = {
+        "CF-Cache-Status": "HIT",
+        "X-Cache": "Hit from cloudfront",
+        "X-Cache-Hits": "3",
+        "CF-Ray": "abc123",
+        "Report-To": '{"group":"cf-nel"}',
+        "NEL": '{"success_fraction":0}',
+        "X-Timer": "S12345",
+        "Content-Type": "text/html",
+    }
+    clean = web_ops.strip_cdn_noise_headers(hdrs)
+    assert clean.get("CF-Cache-Status") == "HIT"
+    assert clean.get("X-Cache") == "Hit from cloudfront"
+    assert clean.get("X-Cache-Hits") == "3"
+    assert "CF-Ray" not in clean and "Report-To" not in clean and "NEL" not in clean and "X-Timer" not in clean
+
+    # 2. Stateful semantic response-delta tap catches UNKNOWN-format leaks & new links with zero regexes,
+    #    ignores rotating hidden _csrf tokens, and ignores unrelated templates (<30% overlap).
+    call_idx = {"n": 0}
+
+    class DeltaHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            call_idx["n"] += 1
+            n = call_idx["n"]
+            if n == 1:
+                body = (
+                    b'<html><body><nav><a href="/home">Home</a><a href="/account">Account</a></nav>'
+                    b'<h1>My Account</h1><p>Member since 2024</p><p>Plan: Standard</p>'
+                    b'<form><input type="hidden" name="_csrf" value="aaaa1111bbbb2222"></form></body></html>'
+                )
+            elif n == 2:
+                # Only hidden _csrf changed -> must NOT emit delta
+                body = (
+                    b'<html><body><nav><a href="/home">Home</a><a href="/account">Account</a></nav>'
+                    b'<h1>My Account</h1><p>Member since 2024</p><p>Plan: Standard</p>'
+                    b'<form><input type="hidden" name="_csrf" value="cccc3333dddd4444"></form></body></html>'
+                )
+            elif n == 3:
+                # Unknown-format leak + newly unlocked admin link (NO regex covers "ZULU-99-OMEGA"!)
+                body = (
+                    b'<html><body><nav><a href="/home">Home</a><a href="/account">Account</a></nav>'
+                    b'<h1>My Account</h1><p>Member since 2024</p><p>Plan: Standard</p>'
+                    b'<p>Elevated operator panel: <a href="/admin/console">Console</a></p>'
+                    b'<p>Internal clearance code: ZULU-99-OMEGA</p>'
+                    b'<form><input type="hidden" name="_csrf" value="eeee5555ffff6666"></form></body></html>'
+                )
+            else:
+                # Completely different error template (<30% overlap) -> must NOT spam delta
+                body = b'<html><body><h1>Maintenance</h1><p>Service temporarily unavailable</p><p>Retry later</p><p>Status 503 page</p></body></html>'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), DeltaHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tid, _tok = _seed_target_and_run(store, tmp_cfg, base_url, run_id="run_t49_delta")
+        store.save_session(tid, "user_a", cookies={"sid": "alice"}, headers={}, status="valid")
+        proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
+
+        async def _run() -> list[dict[str, str]]:
+            await proxy.start()
+            try:
+                import httpx
+
+                out_hdrs: list[dict[str, str]] = []
+                async with httpx.AsyncClient(proxy=proxy.url, trust_env=False) as client:
+                    for _ in range(4):
+                        r = await client.get(f"{base_url}/account", headers={"X-HB-Actor": "user_a"})
+                        assert r.status_code == 200
+                        out_hdrs.append({k.lower(): v for k, v in r.headers.items()})
+                return out_hdrs
+            finally:
+                await proxy.stop()
+
+        hdrs_list = asyncio.run(_run())
+        assert "x-hb-delta" not in hdrs_list[0]  # baseline capture
+        assert "x-hb-delta" not in hdrs_list[1]  # rotating _csrf only -> silent
+        assert "x-hb-delta" in hdrs_list[2]
+        assert "/admin/console" in hdrs_list[2]["x-hb-delta"]
+        assert "ZULU-99-OMEGA" in hdrs_list[2]["x-hb-delta"]
+        assert "x-hb-delta" not in hdrs_list[3]  # unrelated template (<30% overlap) -> silent
+
+        brief = store.compact_brief(tid)
+        assert "RESPONSE_DELTAS:" in brief
+        assert "/admin/console" in brief and "ZULU-99-OMEGA" in brief
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. Stage-0 dossier emits 1-line Recommended Micro-Skills ONLY when matching stack signals exist
+    tid_m, _ = _seed_target_and_run(store, tmp_cfg, "https://jwt-app.example/", run_id="run_t49_ms")
+    store.save_session(
+        tid_m, "user_a", cookies={}, headers={},
+        jwt_raw="eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig123456", status="valid",
+    )
+    dpath = compile_surface_dossier(store, tid_m, tmp_cfg.work_dir / tid_m / "shared")
+    dtext = dpath.read_text(encoding="utf-8")
+    assert "Recommended Micro-Skills" in dtext and "`bb-web-jwt-proto`" in dtext
+
+    # Plain app with no specialist stack emits 0 micro-skill lines
+    tid_p, _ = _seed_target_and_run(store, tmp_cfg, "https://plain-ssr.example/", run_id="run_t49_plain")
+    dplain = compile_surface_dossier(store, tid_p, tmp_cfg.work_dir / tid_p / "shared").read_text(encoding="utf-8")
+    assert "Recommended Micro-Skills" not in dplain
+
+    # 4. bb-web-graphql skill has zero forbidden var/twins/ references
+    gql_skill = (Path(__file__).resolve().parents[2] / "skills" / "bb-web-graphql" / "SKILL.md").read_text(encoding="utf-8")
+    assert "var/twins/" not in gql_skill

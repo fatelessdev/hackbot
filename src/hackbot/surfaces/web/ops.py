@@ -213,7 +213,6 @@ CDN_NOISE_HEADERS: frozenset[str] = frozenset(
         "report-to",
         "nel",
         "cf-ray",
-        "cf-cache-status",
         "alt-svc",
         "server-timing",
         "expect-ct",
@@ -221,15 +220,13 @@ CDN_NOISE_HEADERS: frozenset[str] = frozenset(
         "x-amz-cf-id",
         "x-amz-cf-pop",
         "x-served-by",
-        "x-cache",
-        "x-cache-hits",
         "x-timer",
     }
 )
 
 
 def strip_cdn_noise_headers(headers: dict[str, Any]) -> dict[str, Any]:
-    """Drop verbose CDN telemetry headers (Cloudflare report-to/nel/cf-ray, CloudFront/Fastly noise) for compact display."""
+    """Drop verbose CDN telemetry headers while preserving security-relevant cache headers (cf-cache-status, x-cache, x-cache-hits)."""
     return {k: v for k, v in (headers or {}).items() if str(k).lower() not in CDN_NOISE_HEADERS}
 
 
@@ -275,6 +272,116 @@ def extract_high_signal_markers(body_text: str) -> list[str]:
                 if len(out) >= 8:
                     return out
     return out
+
+
+_HTML_SCRIPT_STYLE_RE = re.compile(r"(?is)<(?:script|style)[^>]*>.*?</(?:script|style)>")
+_HTML_HIDDEN_INPUT_RE = re.compile(r"(?i)<input\b[^>]*type=[\"']hidden[\"'][^>]*>")
+_HTML_BLOCK_BREAK_RE = re.compile(r"(?i)</?(?:p|div|li|tr|td|th|h[1-6]|br|section|article|main|header|footer|pre)\b[^>]*>")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_HREF_RE = re.compile(r"""(?i)\b(?:href|action)=["']([^"'#]{1,200})["']""")
+_VOLATILE_JSON_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:ts|time|timestamp|datetime|date|created|createdat|updated|updatedat|modified|"
+    r"expires?|exp|iat|nbf|nonce|csrf|xsrf|request_?id|req_?id|trace_?id|span_?id|etag|jti|seq|cursor)(?:$|_)"
+)
+_PURE_NOISE_LINE_RE = re.compile(r"^(?:[0-9a-f-]{16,}|[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.Z+-]+|\d+)$", re.I)
+
+
+def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list[str], list[str]]:
+    """Extract normalized semantic text blocks (or JSON leaf pairs) and links for baseline-vs-response delta detection.
+
+    Catches *any* newly appearing banner, notice, admin link, leaked PII/secret field, or injected XSS text
+    on an already-observed endpoint without relying on brittle format regexes.
+    """
+    sample = (body_text or "")[:65_536]
+    if not sample.strip():
+        return [], []
+    ct = (content_type or "").lower()
+    units: list[str] = []
+    seen_u: set[str] = set()
+    links: list[str] = []
+    seen_l: set[str] = set()
+
+    if "json" in ct or sample.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(sample)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            def _walk(node: Any, prefix: str = "", depth: int = 0) -> None:
+                if depth > 4 or len(units) >= 120:
+                    return
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        ks = str(k)
+                        if _VOLATILE_JSON_KEY_RE.search(ks):
+                            continue
+                        p = f"{prefix}.{ks}" if prefix else ks
+                        if isinstance(v, (dict, list)):
+                            _walk(v, p, depth + 1)
+                        elif v is not None:
+                            s = f"{p}={str(v).strip()[:160]}"
+                            if s not in seen_u:
+                                seen_u.add(s)
+                                units.append(s)
+                elif isinstance(node, list):
+                    for idx, item in enumerate(node[:20]):
+                        _walk(item, f"{prefix}[{idx}]", depth + 1)
+
+            _walk(parsed)
+            return units, []
+
+    for lm in _HTML_HREF_RE.finditer(sample):
+        href = lm.group(1).strip()
+        if href and not href.startswith(("javascript:", "mailto:", "data:")) and href not in seen_l:
+            seen_l.add(href)
+            links.append(href)
+            if len(links) >= 60:
+                break
+
+    cleaned = _HTML_SCRIPT_STYLE_RE.sub("\n", sample)
+    cleaned = _HTML_HIDDEN_INPUT_RE.sub("", cleaned)
+    cleaned = _HTML_BLOCK_BREAK_RE.sub("\n", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    for raw_ln in cleaned.splitlines():
+        ln = " ".join(raw_ln.split()).strip()
+        if len(ln) < 6 or _PURE_NOISE_LINE_RE.match(ln):
+            continue
+        clipped = ln[:180]
+        if clipped not in seen_u:
+            seen_u.add(clipped)
+            units.append(clipped)
+            if len(units) >= 120:
+                break
+    return units, links
+
+
+def compute_response_delta(
+    baseline_units: set[str],
+    baseline_links: set[str],
+    cur_units: list[str],
+    cur_links: list[str],
+) -> dict[str, list[str]] | None:
+    """Return genuinely new semantic text blocks or links relative to the endpoint's baseline response.
+
+    Requires >= 30% unit overlap with the baseline when the baseline is multi-line so a completely
+    different template (e.g. login redirect vs dashboard) does not produce noisy diffs.
+    """
+    new_lines = [u for u in cur_units if u not in baseline_units]
+    new_links = [l for l in cur_links if l not in baseline_links]
+    if not new_lines and not new_links:
+        return None
+    if len(baseline_units) >= 4 and cur_units:
+        overlap = sum(1 for u in cur_units if u in baseline_units) / max(1, min(len(baseline_units), len(cur_units)))
+        if overlap < 0.30:
+            return None
+    if len(new_lines) > 12 and not new_links:
+        new_lines = new_lines[:4]
+    out: dict[str, list[str]] = {}
+    if new_lines:
+        out["new_lines"] = new_lines[:6]
+    if new_links:
+        out["new_links"] = new_links[:6]
+    return out or None
 
 
 def lint_report_text(markdown: str) -> dict[str, Any]:
