@@ -664,6 +664,21 @@
 
 ---
 
+## Turn 51 — Strict Anti-Overfit & Anti-Mid-Hunt-Steering Cleanup (`TOKEN_ENVELOPE`, `/_log`, & Mid-Run Filing Alert Removal)
+- **Primary Audit Findings (Operator Review of Turn 50):**
+  1. **Zero CTF Tailoring (`surfaces/web/{ops,proxy}.py`):** `TOKEN_ENVELOPE` (`WORD{...}`) disproportionately helped CTF/benchmark flag formats over standard real-world targets, and skipping `/_log` in `proxy.py` was inspired by Tarnbuckle's callback log endpoint (and empirically redundant: `0` extra `2xx` delta hits without it!).
+  2. **Zero Mid-Hunt Steering (`gateway/{ops,server}.py`):** Attaching `unreviewed_proxy_alerts` onto `hb candidate add` and `hb verdict` receipts risks pulling hunters off active chains mid-research (same anti-steering principle as `after-r1 §1–§2`).
+- **Changes Applied:**
+  1. Deleted `TOKEN_ENVELOPE` (and `_TOKEN_ENV_NORM_RE`) from `surfaces/web/ops.py` — `_HIGH_SIGNAL_PATTERNS` now contains strictly real-world leak markers (`PRIVATE_KEY_LEAK`, `AWS_ACCESS_KEY`, `API_SECRET_KEY`, `SQL_ERROR_LEAK`, `STACK_TRACE_LEAK`). Ranked `link_alerts` by `(-len(new_links), -len(new_lines))` so larger unlocked navigation jumps rank first generically.
+  2. Deleted the `/_log` path exclusion from `surfaces/web/proxy.py`.
+  3. Deleted `_pop_unreviewed_proxy_alerts()` / `unreviewed_proxy_alerts` injection from `hb candidate add` & `hb verdict` (`gateway/ops.py`) and `_surfaced_alert_flows` (`gateway/server.py`) — keeping alert delivery strictly on the **Pre-Stop Safety Net (`coverage.py` Stop #1)** (zero mid-hunt distraction) plus passive `X-HB-Signals`/`X-HB-Delta` headers and `compact_brief()`.
+  4. Deleted 3 empty `0`-byte root-level `hunt.sqlite` stubs in `evals/bbarena-ctf/archive/gen4-v8-seamless/` (all real `dbs/hunt.sqlite` files untouched).
+- **Turn 51 External Check — PASS:**
+  - **PASS:** (1) Replaying all `1,296` real Tarnbuckle flows with **zero** `TOKEN_ENVELOPE` and **zero** `/_log` filter produces `12/1,296` generic deltas and still ranks missed `flow_01M9AN3EPCGC7BPCFTABRPHSR9` (4 newly unlocked links) at **Rank #1** in `coverage.py` Stop #1; (2) `test_turn50_*` proves `candidate_add` emits no mid-hunt alerts while Stop #1 blocks until `hb obs get` inspects the flow; (3) full `pytest` passes on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (4) `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any `TOKEN_ENVELOPE` or `/_log` special-case surviving, any `unreviewed_proxy_alerts` emitted mid-hunt on filing calls, or any red test.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

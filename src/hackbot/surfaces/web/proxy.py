@@ -812,12 +812,7 @@ class WebScopeProxy:
         markers = web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else []
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
-        if (
-            method.upper() == "GET"
-            and 200 <= status < 300
-            and body_text.strip()
-            and not req_path.rstrip("/").endswith("/_log")
-        ):
+        if method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
             exact_key = ((pu.hostname or "").lower(), "GET", req_path)
             cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
             base = self._path_baselines.get(exact_key)

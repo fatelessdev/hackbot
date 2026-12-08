@@ -478,9 +478,8 @@ class GatewayHandler(V7Ops):
         self.heavy_compute = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
-        # Track flows inspected via `hb obs get` and proxy alerts already surfaced in mid-run receipts.
+        # Track flows inspected via `hb obs get` so the Stop #1 coverage gate knows which alerts were already reviewed.
         self._inspected_flows: dict[str, set[str]] = {}
-        self._surfaced_alert_flows: dict[str, set[str]] = {}
         # Lazy host-managed `interactsh-client` lifecycle manager (started on first `oob_new`).
         self._oob_manager: Any = None
         self.init_v7()

@@ -464,28 +464,7 @@ class V7Ops:
         budget = self._run_budget_info(run)
         if budget is not None:
             out_res["budget"] = budget
-        if is_web:
-            alerts = self._pop_unreviewed_proxy_alerts(run, limit=3)
-            if alerts:
-                out_res["unreviewed_proxy_alerts"] = alerts
         return out_res
-
-    def _pop_unreviewed_proxy_alerts(self, run: dict[str, Any], *, limit: int = 3) -> list[dict[str, Any]]:
-        """Return up to `limit` newly captured unreviewed high-signal/delta proxy flows for web hunters (surfaced once mid-run)."""
-        if str(run.get("role") or "") not in HUNTER_ROLES:
-            return []
-        tid = str(run["target_id"])
-        web_ops = load_surface_module("web", "ops")
-        inspected_mem = getattr(self, "_inspected_flows", {}).get(tid, set())
-        surfaced_map: dict[str, set[str]] = getattr(self, "_surfaced_alert_flows", {})
-        surfaced_mem = surfaced_map.get(tid, set())
-        seen = set(inspected_mem) | set(surfaced_mem) | web_ops.load_inspected_flows(self.config.var_dir, tid)
-        alerts = web_ops.find_unreviewed_proxy_alerts(
-            self.store, tid, seen_flow_ids=seen, require_strong_delta=True, limit=limit
-        )
-        if alerts and isinstance(surfaced_map, dict):
-            surfaced_map.setdefault(tid, set()).update(str(a["flow_id"]) for a in alerts)
-        return alerts
 
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
         """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
@@ -687,9 +666,6 @@ class V7Ops:
             budget = self._run_budget_info(run)
             if budget is not None:
                 out_v["budget"] = budget
-            alerts = self._pop_unreviewed_proxy_alerts(run, limit=3)
-            if alerts:
-                out_v["unreviewed_proxy_alerts"] = alerts
             return out_v
 
         workcopy = load_surface_module("code", "workcopy")

@@ -1335,7 +1335,7 @@ def test_turn48_proxy_excludes_direct_objects_surfaces_high_signals_and_csrf_for
                 body = b'<html><form><input value="tok_abc_999" type="hidden" name="_csrf"></form></html>'
                 ct = "text/html"
             elif self.path == "/account":
-                body = b'<html><p>Notice: PROOF{0123456789abcdef0123456789abcdef}</p></html>'
+                body = b'<html><p>Debug config leaked: AKIAIOSFODNN7EXAMPLE</p></html>'
                 ct = "text/html"
             else:
                 body = json.dumps({"account_id": "acct_direct_999"}).encode()
@@ -1391,8 +1391,8 @@ def test_turn48_proxy_excludes_direct_objects_surfaces_high_signals_and_csrf_for
                 await proxy.stop()
 
         acc_hdrs = asyncio.run(_run())
-        assert "TOKEN_ENVELOPE:PROOF{0123456789abcdef0123456789abcdef}" in acc_hdrs.get("x-hb-signals", "")
-        assert "TOKEN_ENVELOPE:PROOF{0123456789abcdef0123456789abcdef}" in acc_hdrs.get("x-hb-new-signal", "")
+        assert "AWS_ACCESS_KEY" in acc_hdrs.get("x-hb-signals", "")
+        assert "AWS_ACCESS_KEY" in acc_hdrs.get("x-hb-new-signal", "")
 
         # direct signup ID was excluded from actor_objects
         objs = store.list_actor_objects(tid)
@@ -1400,7 +1400,7 @@ def test_turn48_proxy_excludes_direct_objects_surfaces_high_signals_and_csrf_for
 
         # compact_brief surfaces HIGH_SIGNALS even if a script discarded the HTML body
         brief = store.compact_brief(tid)
-        assert "HIGH_SIGNALS:" in brief and "PROOF{0123456789abcdef0123456789abcdef}" in brief
+        assert "HIGH_SIGNALS:" in brief and "AWS_ACCESS_KEY" in brief
 
         # hb req --csrf-from injects matched HTML input field (_csrf=tok_abc_999) into --form body!
         monkeypatch.delenv("HTTP_PROXY", raising=False)
@@ -1581,7 +1581,7 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
     d_role = web_ops.compute_response_delta(jbase, set(), ju4, [], mutate_baseline=True)
     assert d_role is not None and any("role=officer" in x for x in d_role.get("new_lines", []))
 
-    # 2. Active alert delivery: candidate_add receipt attaches unreviewed_proxy_alerts ONCE; Stop #1 blocks until hb obs get inspects it
+    # 2. Zero mid-hunt steering on candidate_add; Stop #1 safety net catches unreviewed alerts cleanly until hb obs get inspects them
     tid, tok = _seed_target_and_run(store, tmp_cfg, "https://alerts-t50.example/", run_id="run_t50_alerts")
     store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={}, status="valid")
     tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -1589,7 +1589,7 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
 
     fpath = tmp_cfg.flows_dir / "flow_01T50ALERT000000000000001.json.gz"
     with gzip.open(fpath, "wt", encoding="utf-8") as gz:
-        gz.write(json.dumps({"url": "https://alerts-t50.example/account", "method": "GET", "status": 200, "response_body": "<p>PROOF{abcdef1234567890}</p>"}))
+        gz.write(json.dumps({"url": "https://alerts-t50.example/account", "method": "GET", "status": 200, "response_body": "<p>Key: AKIAIOSFODNN7EXAMPLE</p>"}))
     store.insert_observation(
         Observation(
             flow_id="flow_01T50ALERT000000000000001",
@@ -1606,8 +1606,8 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
             flow_file_ref=str(fpath),
             entities_json=json.dumps(
                 {
-                    "signals": ["TOKEN_ENVELOPE:PROOF{abcdef1234567890}"],
-                    "delta": {"new_links": ["/admin/console"], "new_lines": ["Operator notice: PROOF{abcdef1234567890}"]},
+                    "signals": ["AWS_ACCESS_KEY"],
+                    "delta": {"new_links": ["/admin/console", "/admin/users"], "new_lines": ["Elevated admin panel"]},
                 }
             ),
             scope_status="in_scope",
@@ -1624,22 +1624,10 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
         }
     )
     assert c1["ok"] is True
-    assert len(c1.get("unreviewed_proxy_alerts") or []) == 1
-    assert c1["unreviewed_proxy_alerts"][0]["flow_id"] == "flow_01T50ALERT000000000000001"
+    # Must NOT inject unreviewed_proxy_alerts mid-hunt (prevents steering the hunter mid-chain!)
+    assert "unreviewed_proxy_alerts" not in c1
 
-    # Second candidate_add must NOT spam the exact same already-surfaced flow mid-run
-    c2 = gw.handle_rpc(
-        {
-            "token": tok,
-            "op": "candidate_add",
-            "title": "Finding 2",
-            "at": ["POST /api/other"],
-            "story": "Unrelated finding 2.",
-        }
-    )
-    assert c2["ok"] is True and not c2.get("unreviewed_proxy_alerts")
-
-    # Stop #1 coverage hook STILL blocks because agent has not yet called `hb obs get` or cited the flow!
+    # Stop #1 coverage hook catches the unreviewed flow right before quitting!
     cov_before = evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep")
     assert cov_before["block"] is True
     assert "flow_01T50ALERT000000000000001" in cov_before["reason"]

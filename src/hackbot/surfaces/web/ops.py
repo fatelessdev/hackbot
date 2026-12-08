@@ -251,26 +251,22 @@ _HIGH_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("API_SECRET_KEY", re.compile(r"\b(?:ghp_[A-Za-z0-9]{30,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35})\b")),
     ("SQL_ERROR_LEAK", re.compile(r"(?:SQLSTATE\[|sqlite3\.OperationalError|psycopg2\.|java\.sql\.SQLException|MySQLSyntaxErrorException)", re.I)),
     ("STACK_TRACE_LEAK", re.compile(r"Traceback \(most recent call last\):")),
-    ("TOKEN_ENVELOPE", re.compile(r"\b[A-Z][A-Z0-9_]{1,11}\{[A-Za-z0-9_-]{12,64}\}")),
 )
 
 
 def extract_high_signal_markers(body_text: str) -> list[str]:
-    """Extract generic high-signal response markers (secrets, private keys, stack/SQL leaks, token envelopes)."""
+    """Extract generic real-world high-signal response markers (private keys, cloud/API secrets, SQL/stack traces)."""
     if not body_text:
         return []
     out: list[str] = []
     seen: set[str] = set()
     sample = body_text[:65_536]
     for kind, pat in _HIGH_SIGNAL_PATTERNS:
-        for m in pat.finditer(sample):
-            val = m.group(0)
-            tag = f"{kind}:{val[:48]}" if kind == "TOKEN_ENVELOPE" else kind
-            if tag not in seen:
-                seen.add(tag)
-                out.append(tag)
-                if len(out) >= 8:
-                    return out
+        if pat.search(sample) and kind not in seen:
+            seen.add(kind)
+            out.append(kind)
+            if len(out) >= 8:
+                return out
     return out
 
 
@@ -287,7 +283,6 @@ _ROLE_ENUM_JSON_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:role|roles|status|state|tier|plan|level|scope|scopes|perm|perms|permission|permissions|access|privilege|kind|type)(?:$|_)"
 )
 _PURE_NOISE_LINE_RE = re.compile(r"^(?:[0-9a-f-]{16,}|[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.Z+-]+|\d+)$", re.I)
-_TOKEN_ENV_NORM_RE = re.compile(r"\b([A-Z][A-Z0-9_]{1,11})\{[A-Za-z0-9_-]{12,64}\}")
 _DYN_ID_NORM_RE = re.compile(
     r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{2,12}_[0-9a-f]{6,}|[0-9a-f]{16,}|\d{3,})\b",
     re.I,
@@ -296,9 +291,8 @@ _FLOW_ID_REF_RE = re.compile(r"\bflow_[0-9A-Za-z]{10,}\b")
 
 
 def _norm_unit_template(text: str) -> str:
-    """Normalize dynamic per-user IDs / hex / counters into templates while preserving token envelope tags."""
-    s = _TOKEN_ENV_NORM_RE.sub(r"\1{<TOK>}", text)
-    return _DYN_ID_NORM_RE.sub("<ID>", s)
+    """Normalize dynamic per-user IDs / UUIDs / hex / counters into templates."""
+    return _DYN_ID_NORM_RE.sub("<ID>", text)
 
 
 def _norm_link_template(href: str) -> str:
@@ -570,6 +564,7 @@ def find_unreviewed_proxy_alerts(
         else:
             other_alerts.append(item)
 
+    link_alerts.sort(key=lambda a: (-len(a.get("new_links") or []), -len(a.get("new_lines") or [])))
     combined = [*sig_alerts, *link_alerts, *other_alerts]
     return combined[: max(1, int(limit))]
 
