@@ -68,16 +68,16 @@ HB_EXAMPLES["tiebreaker"] = [
     'hb verdict <N> proved ... --report <notes folder>/report-<N>.md --file approve --reason "..."',
 ]
 _WEB_HUNTER_EXAMPLES = [
-    'hb req GET "<in-scope-url>" --actor user_a   # clean JSON via WebScopeProxy (auto-sets flow_id, Content-Type, strips CDN noise; supports --json, --form, --csrf-from)',
-    'hb session import user_a --from-flow <login_flow_id> && hb crawl --actor user_a   # import creds zero-argv + map all logged-in pages, HTML forms, and learned OpenAPI schemas',
-    "hb scope && hb session list && hb obj list && hb obs list --summary",
-    'hb sweep --mode autorize --actor-owner user_a --actor-probe user_b   # Autorize-style auto-replay of user_a 2xx endpoints as unauth & user_b',
+    'hb req GET "<in-scope-url>" --actor user_a   # clean JSON via WebScopeProxy (auto-sets flow_id, Content-Type, strips CDN noise; supports --json, --form, --stdin, --csrf-from)',
+    'hb session import user_a --from-flow <login_flow_id> && hb crawl --actor user_a   # import creds zero-argv (or hb session set <actor> --cookies-stdin) + map logged-in pages, HTML forms, and OpenAPI schemas',
+    "hb scope && hb session list && hb obj list && hb evidence-index && hb obs list --summary   # obs list also supports --path, --status, --actor, --body-grep",
+    'hb sweep --mode autorize --actor-owner user_a --actor-probe user_b   # Autorize-style auto-replay of user_a 2xx endpoints as unauth & user_b (also --mode authz-matrix|fk-graft|workflow)',
     'hb probe "<url>" --actor user_a --mine-params both   # Arjun-style binary-search param miner (or --paths admin,debug for soft-404-collapsed path discovery)',
     'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction)',
-    'hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
+    'hb jwt inspect --token <jwt> && hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
-    'hb oob new --label ssrf && hb oob poll --wait 10',
-    'hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
+    'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
+    'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
     'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..."',
 ]
 HB_EXAMPLES["cartographer"] = _WEB_HUNTER_EXAMPLES
@@ -85,13 +85,15 @@ HB_EXAMPLES["web_broad"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["web_deep"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
-    "hb scope && hb candidate list && hb candidate show <N>",
+    "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full headers/body; never read var/flows/ or /opt/hb-tools/bin/hb)",
+    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & deterministic CVSS 3.1 calculator',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
 ]
 HB_EXAMPLES["final_gate"] = [
-    "hb scope && hb candidate list && hb candidate show <N>",
+    "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full unredacted headers & body; never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
+    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & deterministic CVSS 3.1 calculator',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical matching CVSS>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]
 

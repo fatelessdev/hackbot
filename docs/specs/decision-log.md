@@ -577,6 +577,15 @@
 
 ---
 
+## Turn 46 — 1:1 Prompt & Spec Sync for All Gen 4 CLI Tools (`prompts.py`, `prompts-web.md`, `solo.py`, `AGENTS.md`)
+- **Primary Evidence:** Prompt/skill coverage audit over `var-04-solo` surfaced 6 Gen 4 tools/flags present in `bb-web-hunt`/`bb-web-verify` but missing from `prompts.py` `HB_EXAMPLES`, `docs/specs/prompts-web.md`, and `solo.py:217` (`hb cvss`, `hb jwt inspect --token`, `hb evidence-index`, `hb req --stdin`, `hb session set --cookies-stdin`, `hb oob list`, `hb obs list --body-grep`), plus stale `DeepSeek V4.1 Flash High` wording in `AGENTS.md` (actual setting is `max` reasoning).
+- **Changes Applied:** Synced `src/hackbot/runtime/prompts.py` (`_WEB_HUNTER_EXAMPLES`, `verifier`, `final_gate`), `docs/specs/prompts-web.md` (§3 & §7), `AGENTS.md` (line 65), and `var-04-solo` `surfaces/web/solo.py` (`hb evidence-index`), and rebuilt `/opt/hb-tools/bin/hb`.
+- **Turn 46 External Check — PASS:**
+  - **PASS:** Prompt coverage audit confirms every Gen 4 tool/flag appears in `prompts.py` `HB_EXAMPLES` + `docs/specs/prompts-web.md` + `skills/bb-web-*/SKILL.md` + `solo.py`; `/opt/hb-tools/bin/hb` rebuilt with `/opt/hb-tools/venv/bin/python`; `tests/test_architecture_boundaries.py`, `tests/web/test_gen4_regressions.py`, and `tests/web/test_harness_overhaul_v8.py` pass across both `exp/v8-template-0` and `exp/v8-var-04-solo`.
+  - **FAIL:** Any missing Gen 4 tool in `HB_EXAMPLES`, any failing test, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
