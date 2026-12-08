@@ -832,14 +832,39 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
-def _report_cmd(args: argparse.Namespace) -> dict[str, Any]:
-    from hackbot.surfaces.web.ops import lint_report_text
+def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[str, Any]:
+    from hackbot.surfaces.web.ops import _FLOW_ID_REF_RE, lint_report_text
 
     if args.sub == "lint":
         path = Path(str(args.file))
         if not path.is_file():
             return {"ok": False, "error": f"report file not found: {path}"}
-        res = lint_report_text(path.read_text(encoding="utf-8", errors="replace"))
+        md = path.read_text(encoding="utf-8", errors="replace")
+        existing_flow_ids: set[str] | None = None
+        cited = list(dict.fromkeys(_FLOW_ID_REF_RE.findall(md)))[:50]
+        if cited and cl is not None and cl.cap_token:
+            found_ids: set[str] = set()
+            checked_ok = False
+            for off in range(0, len(cited), 25):
+                batch = cited[off : off + 25]
+                try:
+                    resp = cl.call("obs", action="get", flow_ids=batch, brief=True)
+                    checked_ok = True
+                    if isinstance(resp, dict):
+                        if resp.get("flow_id"):
+                            found_ids.add(str(resp["flow_id"]))
+                        for fl in resp.get("flows") or []:
+                            if isinstance(fl, dict) and fl.get("flow_id"):
+                                found_ids.add(str(fl["flow_id"]))
+                except HbError:
+                    # Single-flow obs get returns ok=False when not found; treat as verified missing.
+                    checked_ok = True
+                except Exception:
+                    checked_ok = False
+                    break
+            if checked_ok:
+                existing_flow_ids = found_ids
+        res = lint_report_text(md, existing_flow_ids=existing_flow_ids)
         res["file"] = str(path)
         return res
     raise HbError(f"unknown report subcommand {args.sub!r}")
@@ -1420,7 +1445,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "req":
         return _req_cmd(args)
     if cmd == "report":
-        return _report_cmd(args)
+        return _report_cmd(args, cl)
     if cmd == "cvss":
         from hackbot.core import cvss as cvss_mod
 
@@ -1696,7 +1721,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(decision) + "\n")
             return 0
         res = dispatch(args, cl)
-        sys.stdout.write(safe_json_dumps(res) + "\n")
+        out_json = json.dumps(res, ensure_ascii=True) if args.cmd == "crawl" else safe_json_dumps(res)
+        sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
     except HbError as exc:
         sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")

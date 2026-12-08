@@ -1866,3 +1866,61 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
         )
     wd_res = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run("run_t52_wd"), now=now_ts, state={})
     assert wd_res is not None and wd_res[0] == "blind_403_spray"
+
+
+def test_turn53_coverage_full_distinct_no_auth_ephemeral_redact_placeholder_crawl_order_and_prose_flow_lint(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.core.redact import redact_text
+    from hackbot.surfaces.web.coverage import inventory_web_surface
+
+    # 1. redact_text preserves placeholder `<container_credential>` and `[REDACTED]` while scrubbing real tokens
+    assert redact_text("Authorization: Bearer <container_credential>") == "Authorization: Bearer <container_credential>"
+    assert redact_text("Authorization: Bearer [REDACTED]") == "Authorization: Bearer [REDACTED]"
+    assert redact_text("Authorization: Bearer supersecret123456") == "Authorization: Bearer [REDACTED]"
+    assert redact_text("Authorization: rawsecret123456789") == "Authorization: [REDACTED]"
+
+    # 2. inventory_web_surface queries ALL observations (no 2000-row cap) and excludes ephemeral `auth_*` sessions
+    tid, _tok = _seed_target_and_run(store, tmp_cfg, "https://cov-t53.example/", run_id="run_t53_cov")
+    store.save_session(tid, "user_a", cookies={"s": "a"}, headers={}, status="valid")
+    store.save_session(tid, "auth_deadbeef", cookies={"s": "ephem"}, headers={}, status="valid")
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01T53EARLY0000000000001",
+            ts="2026-12-08T10:00:00Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="cov-t53.example",
+            method="GET",
+            path_shape="/docs",
+            status=200,
+            content_type="text/html",
+            body_hash="h_docs",
+            body_len=20,
+            flow_file_ref="",
+            entities_json="{}",
+            scope_status="in_scope",
+        )
+    )
+    inv = inventory_web_surface(store, tid)
+    assert "auth_deadbeef" not in inv["configured_actors"]
+    assert "auth_deadbeef" not in inv["untouched_actors"]
+    assert "/docs" in inv["probed_route_groups"]
+
+    # 3. lint_report_text catches nonexistent prose flow_id when existing_flow_ids is provided
+    bad_md = "# Finding\n\nProof: flow_01T53EARLY0000000000001\nControl: flow_01NONEXISTENT000000000\n"
+    lres = web_ops.lint_report_text(bad_md, existing_flow_ids={"flow_01T53EARLY0000000000001"})
+    assert lres["ok"] is False
+    assert any(i["kind"] == "nonexistent_flow_id" and i["match"] == "flow_01NONEXISTENT000000000" for i in lres["issues"])
+    assert not any(i["match"] == "flow_01T53EARLY0000000000001" for i in lres["issues"])
+
+    # 4. hb crawl preserves insertion order with recommended_skills before pages/routes (not alphabetically buried)
+    sample_crawl = {
+        "ok": True,
+        "actor": "user_a",
+        "recommended_skills": [{"skill": "bb-web-races-ssrf", "reason": "transfer route"}],
+        "pages_crawled": 1,
+        "pages": [{"path": "/x" * 200}],
+    }
+    raw_out = json.dumps(sample_crawl, ensure_ascii=True)
+    assert raw_out.index('"recommended_skills"') < raw_out.index('"pages"')

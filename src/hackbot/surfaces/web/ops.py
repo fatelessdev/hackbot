@@ -712,8 +712,8 @@ def recommend_micro_skills(
     return recs
 
 
-def lint_report_text(markdown: str) -> dict[str, Any]:
-    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, CVSS score/severity mismatch, and §8 sections."""
+def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None) -> dict[str, Any]:
+    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, nonexistent flow IDs, CVSS score/severity mismatch, and §8 sections."""
     text = markdown or ""
     findings: list[dict[str, Any]] = []
     from hackbot.core import cvss as _cvss
@@ -723,6 +723,11 @@ def lint_report_text(markdown: str) -> dict[str, Any]:
             m = pat.search(line)
             if m:
                 findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
+        if existing_flow_ids is not None:
+            for fm in _FLOW_ID_REF_RE.finditer(line):
+                fid = fm.group(0)
+                if fid not in existing_flow_ids:
+                    findings.append({"line": lineno, "kind": "nonexistent_flow_id", "match": fid})
         for cm in _CVSS_LINE_SCORE_RE.finditer(line):
             vec_s, score_s = cm.group(1), cm.group(2)
             try:

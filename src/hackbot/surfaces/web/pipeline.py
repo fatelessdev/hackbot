@@ -388,12 +388,16 @@ def _build_final_gate_evidence_pack(
         }
 
     draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
+    target_flow_ids = {
+        str(r["flow_id"])
+        for r in store.conn.execute("SELECT flow_id FROM observations WHERE target_id=?", (target_id,)).fetchall()
+    }
     pack = {
         "cand_id": cid,
         "title": str(cand["title"]),
         "locations": sorted(cand_locs),
         "overlapping_candidates": overlaps,
-        "draft_lint": web_ops.lint_report_text(draft_text),
+        "draft_lint": web_ops.lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],
         "control_flows": [_load_flow(fid) for fid in control_flows],
     }

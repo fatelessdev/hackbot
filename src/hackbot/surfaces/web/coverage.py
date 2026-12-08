@@ -177,7 +177,10 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     probed_hosts: set[str] = set()
     probed_groups: set[str] = set()
     probed_actors: set[str] = set()
-    for obs in store.list_observations(target_id, limit=2000):
+    for obs in store.conn.execute(
+        "SELECT DISTINCT host, actor_profile, path_shape FROM observations WHERE target_id=?",
+        (target_id,),
+    ).fetchall():
         host = str(obs["host"] or "").lower()
         actor = str(obs["actor_profile"] or "").lower()
         path = str(obs["path_shape"] or "")
@@ -194,7 +197,10 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             probed_actors.add(actor)
 
     configured_actors: set[str] = set()
-    for row in store.conn.execute("SELECT actor_profile FROM sessions WHERE target_id=?", (target_id,)).fetchall():
+    for row in store.conn.execute(
+        "SELECT actor_profile FROM sessions WHERE target_id=? AND LOWER(actor_profile) NOT LIKE 'auth_%'",
+        (target_id,),
+    ).fetchall():
         configured_actors.add(str(row["actor_profile"]).lower())
     expected_actors = configured_actors | ({"unauth"} if probed_hosts else set())
 

@@ -695,6 +695,23 @@
 
 ---
 
+## Turn 53 — Thornquist R2 Micro-Bug Polish: Unbounded Coverage Inventory, Clean Placeholder Redaction, Top-of-Crawl JSON Order & Prose `flow_id` Linting
+- **Primary Evidence (Gen 6 Thornquist R2 Deep Audit — `64e75d5`, `2,644` obs):**
+  1. `coverage.py:180` used `list_observations(limit=2000)` and included ephemeral `auth_*` auto-sessions in `configured_actors`, causing Stop #1 (`L624`) to drop the earliest 644 rows and falsely flag already-probed `/docs`/`/login`/`/signup`/`/api/v1/status` + 9 `auth_*` sessions.
+  2. `core/redact.py:11` backtracked `(bearer\s+)?` when followed by `<...>` or `[REDACTED]`, mangling `Authorization: Bearer <container_credential>` into `Authorization: [REDACTED] <container_credential>`.
+  3. `cli.py:1699` called `safe_json_dumps(res)` (`sort_keys=True`), alphabetically re-sorting `hb crawl` JSON and burying `recommended_skills` mid-object.
+  4. `hb report lint` did not verify prose `flow_...` references against SQLite, letting malformed `flow_01M9BGTWF2X2QEFR7AFJT787X` remain in `report-2.md`.
+- **Changes Applied:**
+  1. `surfaces/web/coverage.py`: Replaced `list_observations(limit=2000)` with unbounded `SELECT DISTINCT host, actor_profile, path_shape` and excluded `LOWER(actor_profile) NOT LIKE 'auth_%'` from `configured_actors`.
+  2. `core/redact.py`: Split scheme-bearing vs raw `Authorization` regexes with `(?!\[REDACTED\]|<[^>]+>)` lookaheads so placeholders & already-redacted headers stay untouched while real tokens are redacted cleanly.
+  3. `cli.py`: Preserved insertion order (`json.dumps(..., ensure_ascii=True)`) for `hb crawl` output so `ok`/`actor`/`recommended_skills` always appear first.
+  4. `surfaces/web/{ops,pipeline}.py` & `cli.py`: Added `existing_flow_ids` validation (`kind: "nonexistent_flow_id"`) to `lint_report_text()`, wired into both `_build_final_gate_evidence_pack()` and `_report_cmd()` (batching cited IDs through existing `obs get --brief`).
+- **Turn 53 External Check — PASS:**
+  - **PASS:** (1) Replay against Thornquist R2's actual `2,644`-row `hunt.sqlite` drops false untouched routes (`/docs`/`/login`/`/signup`/`/api/v1/status`) and `9` ephemeral `auth_*` actors to `0`, and `lint_report_text` catches `flow_01M9BGTWF2X2QEFR7AFJT787X` in R2's actual `report-2.md`; (2) `test_turn53_*` + `pytest` pass on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (3) `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any red test, any `auth_*` actor flagged in `inventory_web_surface`, any mangled `Bearer <placeholder>`, or any missed nonexistent prose `flow_id`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
