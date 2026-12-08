@@ -478,6 +478,9 @@ class GatewayHandler(V7Ops):
         self.heavy_compute = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
+        # Track flows inspected via `hb obs get` and proxy alerts already surfaced in mid-run receipts.
+        self._inspected_flows: dict[str, set[str]] = {}
+        self._surfaced_alert_flows: dict[str, set[str]] = {}
         # Lazy host-managed `interactsh-client` lifecycle manager (started on first `oob_new`).
         self._oob_manager: Any = None
         self.init_v7()
@@ -1379,6 +1382,13 @@ class GatewayHandler(V7Ops):
             return None
         obs_dict = dict(row)
         web_ops = load_surface_module("web", "ops")
+        seen_t = self._inspected_flows.setdefault(tid, set())
+        if fid not in seen_t:
+            seen_t.add(fid)
+            try:
+                web_ops.record_inspected_flow(self.config.var_dir, tid, fid)
+            except OSError:
+                pass
         flow_payload: dict[str, Any] = {}
         fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
         max_chars = 32_768
@@ -1721,6 +1731,8 @@ class GatewayHandler(V7Ops):
                 "has_jwt": bool(jwt_raw),
             },
         )
+        jp_mod = load_surface_module("web", "jwt_proto")
+        auth_meta = jp_mod.describe_session_auth({"jwt_raw": jwt_raw, "headers_json": json.dumps(headers)})
         log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, bool(jwt_raw))
         return {
             "ok": True,
@@ -1730,6 +1742,11 @@ class GatewayHandler(V7Ops):
             "cookie_names": cookie_names,
             "header_names": header_names,
             "has_jwt": bool(jwt_raw),
+            **(
+                {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
+                if auth_meta.get("auth_kind") == "jwt"
+                else {}
+            ),
         }
 
     def _op_session_import(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:

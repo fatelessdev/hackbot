@@ -111,24 +111,17 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         ", ".join(f"`{pg.get('path', '/')}` -> `{pg.get('file', '')}`" for pg in captured_pages[:10] if isinstance(pg, dict))
         or "*(none captured)*"
     )
-    # Deterministic Stage-0 micro-skill recommendations (only emitted when matching stack signals exist; 0 lines when none match)
-    rec_skills: list[str] = []
-    routes_low = " ".join(routes).lower()
-    pages_low = " ".join(str(pg.get("path", "")) for pg in captured_pages if isinstance(pg, dict)).lower()
-    has_jwt_sess = any(describe_session_auth(s).get("auth_kind") == "jwt" for s in sessions)
-    if has_jwt_sess or any(k in routes_low or k in pages_low for k in ("jwks", "/keys", "/token", "grpc", ".wasm")):
-        rec_skills.append("`bb-web-jwt-proto` (JWT/JWKS/Protobuf/WASM detected)")
-    if gql_ops or "/graphql" in routes_low:
-        rec_skills.append("`bb-web-graphql` (GraphQL surface detected)")
-    if any(k in routes_low or k in pages_low for k in ("openid-configuration", "/oauth", "/authorize", "/callback", "/saml", "sso")):
-        rec_skills.append("`bb-web-oauth` (OAuth/OIDC/SSO surface detected)")
-    if sinks or sum(p.stat().st_size for p in (shared / "js").glob("*.js") if p.is_file()) >= 50_000 if (shared / "js").is_dir() else bool(sinks):
-        rec_skills.append("`bb-web-spa-xss` (SPA/DOM sinks detected)")
-    if any(k in routes_low for k in ("webhook", "coupon", "redeem", "credit", "quota", "export", "import", "pdf")):
-        rec_skills.append("`bb-web-races-ssrf` (race/SSRF/import surface detected)")
+    # High-precision deterministic micro-skill recommendations (only emitted when hard wire/artifact proof matches)
+    from hackbot.surfaces.web import ops as web_ops
+
+    rec_items = web_ops.recommend_micro_skills(store, target_id, shared=shared, forms=forms_list)
     rec_skill_line = (
-        [f"- **Recommended Micro-Skills (Stage-0 stack match):** load {', '.join(rec_skills)}."]
-        if rec_skills
+        [
+            "- **Recommended Micro-Skills (stack match):** load "
+            + ", ".join(f"`{r['skill']}` ({r['reason']})" for r in rec_items)
+            + "."
+        ]
+        if rec_items
         else []
     )
     lines: list[str] = [
@@ -202,12 +195,14 @@ class WebSurfaceDriver:
             prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
         for role in WEB_ROLES:
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-        # Reset soft web coverage stop counters (target-level + per-role) on fresh hunt/rerun
+        # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
+        from hackbot.surfaces.web.ops import inspected_flows_path
 
         cov_state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
         for p_cov in Path(cfg.var_dir).glob(f"web-coverage-{target_id}-*.json"):
             p_cov.unlink(missing_ok=True)
+        inspected_flows_path(cfg.var_dir, target_id).unlink(missing_ok=True)
 
         # Seed hosts sidecar from explicit scope URLs so Stage 0 starts warm immediately
         p = store.get_program(str(t["program_id"]))

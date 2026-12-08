@@ -268,13 +268,42 @@ def evaluate_web_coverage(
         has_parked_prims = prim_fact is not None
     unfiled_advisory = cands_count == 0 and (has_probing or has_parked_prims)
     unchained_prim_advisory = has_parked_prims and approved_cands == 0 and cands_count > 0
+    from hackbot.surfaces.web import ops as web_ops
 
-    if not gaps_list and not unfiled_advisory and not unchained_prim_advisory and not open_todos:
+    inspected = web_ops.load_inspected_flows(cfg.var_dir, target_id)
+    unreviewed_alerts = web_ops.find_unreviewed_proxy_alerts(
+        store, target_id, seen_flow_ids=inspected, require_strong_delta=True, limit=5
+    )
+
+    if not gaps_list and not unfiled_advisory and not unchained_prim_advisory and not open_todos and not unreviewed_alerts:
         store.set_scout_ended(target_id, {"unread": [], "open_todos": [], "reasons": ""})
-        return {"ok": True, "block": False, "advisory": False, "unread": [], "open_todos": [], "inventory": inv}
+        return {
+            "ok": True,
+            "block": False,
+            "advisory": False,
+            "unread": [],
+            "open_todos": [],
+            "unreviewed_alerts": [],
+            "inventory": inv,
+        }
 
     if stops == 1:
         parts: list[str] = []
+        if unreviewed_alerts:
+            previews: list[str] = []
+            for al in unreviewed_alerts[:3]:
+                bits: list[str] = []
+                if al.get("signals"):
+                    bits.append("signals=" + ",".join(al["signals"][:2]))
+                if al.get("new_links"):
+                    bits.append("new_links=" + ",".join(al["new_links"][:3]))
+                if al.get("new_lines"):
+                    bits.append("new_lines=" + " | ".join(al["new_lines"][:2]))
+                previews.append(f"{al['flow_id']} ({al['method']} {al['path']}: {'; '.join(bits)[:160]})")
+            parts.append(
+                f"{len(unreviewed_alerts)} unreviewed high-signal / response-delta flow(s) — "
+                f"inspect via `hb obs get` before stopping: " + "; ".join(previews)
+            )
         if inv["untouched_hosts"]:
             parts.append(f"untouched hosts ({len(inv['untouched_hosts'])}): {', '.join(inv['untouched_hosts'][:10])}")
         if inv["untouched_route_groups"]:
@@ -302,7 +331,7 @@ def evaluate_web_coverage(
         reason = (
             "Soft web coverage advisory (first stop): "
             + "; ".join(parts)
-            + ". Probe the high-value untouched areas, file any proved findings, or record why areas are gated in unknowns[] before stopping again."
+            + ". Probe the high-value untouched areas, inspect unreviewed flows, file any proved findings, or record why areas are gated in unknowns[] before stopping again."
         )
         return {
             "ok": True,
@@ -312,6 +341,7 @@ def evaluate_web_coverage(
             "reason": reason,
             "unread": gaps_list,
             "open_todos": open_todos,
+            "unreviewed_alerts": unreviewed_alerts,
             "inventory": inv,
         }
 
@@ -321,6 +351,7 @@ def evaluate_web_coverage(
         {
             "unread": gaps_list,
             "open_todos": open_todos,
+            "unreviewed_alerts": [a["flow_id"] for a in unreviewed_alerts],
             "reasons": "Logged on second stop (soft web surface coverage)",
         },
     )
@@ -331,5 +362,6 @@ def evaluate_web_coverage(
         "stop_count": stops,
         "unread": gaps_list,
         "open_todos": open_todos,
+        "unreviewed_alerts": unreviewed_alerts,
         "inventory": inv,
     }

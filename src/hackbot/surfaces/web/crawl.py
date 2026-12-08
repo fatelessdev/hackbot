@@ -179,6 +179,9 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
     except Exception:
         pass
 
+    from hackbot.surfaces.web import ops as web_ops
+
+    rec_skills = web_ops.recommend_micro_skills(handler.store, tid, shared=shared, forms=all_forms)
     forms_preview = [
         {
             "method": f.get("method"),
@@ -201,5 +204,6 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
         "forms_path": str(forms_path),
         "openapi_path": str(openapi_path),
         "flow_ids": flow_ids,
+        **({"recommended_skills": rec_skills} if rec_skills else {}),
         **({"stopped_reason": stopped_reason} if stopped_reason else {}),
     }

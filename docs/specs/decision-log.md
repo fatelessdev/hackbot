@@ -646,6 +646,24 @@
 
 ---
 
+## Turn 50 — Active Proxy Alert Delivery (Stop #1 Safety Net + Filing Receipts), Monotonic Structural Delta (27× Noise Cut) & High-Precision Micro-Skill Recommender
+- **Primary Evidence (Real-Log Replay Across All 4 Archived Gen 4/5 Runs + `1,296` Tarnbuckle Flows):**
+  1. **Passive Storage ≠ Active Delivery:** Turn 48/49 stored `signals`/`delta` in SQLite and `compact_brief()`, but if a hunter uses raw Python scripts, discards HTML bodies, never compacts (`0` compactions in Tarnbuckle), and never calls `hb compact-brief`, it never sees captured signals/deltas before stopping.
+  2. **Turn 49 Raw Delta Noise on Real Traffic:** Replaying all `1,296` real Tarnbuckle flows triggered `322` delta hits due to per-user IDs (`acct_*`, `client_*`), JSON string value churn (`consent_note`), `POST` echoes, `/_log` tails, and non-monotonic baselines re-firing repeatedly.
+  3. **Substring Micro-Skill False Positives:** Loose substrings like `"/token"` and unverified `sessions.jwt_raw` (which can hold opaque Bearer tokens, as on Tarnbuckle's `auth_56de175a`) mis-recommend `bb-web-jwt-proto`.
+- **Changes Applied (Zero Lab Overfitting, Zero Fallbacks):**
+  1. **Monotonic ID-Normalized Structural Delta (`surfaces/web/{ops,proxy}.py`):** Upgraded `extract_semantic_units()` + `compute_response_delta()` to normalize dynamic IDs (`UUID`, `prefix_<hex>`, `16+` hex, `3+` digits) in both text lines and canonical links (`_norm_unit_template`/`_norm_link_template`), track JSON structural key/state transitions (`empty`/`set`, booleans, role/status enums) instead of raw value churn, restrict proxy deltas to `GET` `2xx` responses (skipping `/_log`), and monotonically merge newly seen templates into endpoint baselines (`mutate_baseline=True`). On `1,296` real Tarnbuckle flows, hits drop **`322 → 12` (`0.9%`)** with `0` false positives while catching every real state transition and all 4 newly unlocked officer links + Flag 4.
+  2. **Active Alert Delivery (`surfaces/web/{ops,coverage}.py`, `gateway/{server,ops}.py`, `surfaces/web/driver.py`):**
+     - Added `find_unreviewed_proxy_alerts()` + durable `inspected-flows-<target_id>.txt` tracking recorded on every `hb obs get` (`_read_obs_flow`) and cleared on fresh `WebSurfaceDriver.prepare()`.
+     - **Pre-Stop Safety Net (`coverage.py`):** On Stop #1, blocks exit once whenever unreviewed `signals` or strong `delta` flows remain uncited and uninspected, printing exact `flow_id`s, paths, links, and line previews (proven on Tarnbuckle replay to surface missed `flow_01M9AN3EPCGC7BPCFTABRPHSR9` at rank #1, clearing to `0` once inspected).
+     - **Mid-Run Delivery (`gateway/ops.py`):** Attaches up to 3 compact `unreviewed_proxy_alerts` directly onto `hb candidate add` and `hb verdict` receipts for web hunters (surfaced once per flow, never spammed).
+  3. **High-Precision Micro-Skill Recommender (`surfaces/web/{ops,driver,crawl}.py`, `gateway/server.py`):** Added single-source-of-truth `recommend_micro_skills()` backed by hard wire/artifact evidence (decoded 3-part JWT via `describe_session_auth()["auth_kind"] == "jwt"`, JWKS `/keys`, gRPC/Protobuf/WASM, GraphQL ops/introspection/`/graphql`, OAuth/OIDC/SAML paths, JS sinks/`>= 50 KB` bundles, explicit URL/webhook form fields & quota/credit/import/export routes). Emitted in `surface-dossier.md`, `hb crawl` JSON (`recommended_skills`), and `hb session set`/`hb session import` JSON (`recommended_skill: "bb-web-jwt-proto"`).
+- **Turn 50 External Check — PASS:**
+  - **PASS:** (1) Real-log replay on all `1,296` Tarnbuckle flows hits `4/4` unique high-signal markers, `12/1,296` monotonic structural deltas (`0` false positives), blocks Stop #1 with `flow_01M9AN3EPCGC7BPCFTABRPHSR9` at rank #1, and clears to `0` after inspection; (2) real-DB replay across all 4 archived labs outputs exact ground-truth skills (`Ferrymoor R2` → `bb-web-jwt-proto` + `bb-web-races-ssrf`; `Gablewrick` → `[]`; `Tarnblisset` → `bb-web-races-ssrf`; `Tarnbuckle` → `bb-web-races-ssrf`, `0` false JWT); (3) `test_turn50_*` + full `pytest` pass on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (4) `/opt/hb-tools/bin/hb` rebuilt and `0` lab-specific strings in `src/`/`skills/`.
+  - **FAIL:** Any red test, any per-user ID delta churn, any unreviewed Stop #1 bypass, any false `bb-web-jwt-proto` on opaque Bearer tokens, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -283,22 +283,48 @@ _VOLATILE_JSON_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:ts|time|timestamp|datetime|date|created|createdat|updated|updatedat|modified|"
     r"expires?|exp|iat|nbf|nonce|csrf|xsrf|request_?id|req_?id|trace_?id|span_?id|etag|jti|seq|cursor)(?:$|_)"
 )
+_ROLE_ENUM_JSON_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:role|roles|status|state|tier|plan|level|scope|scopes|perm|perms|permission|permissions|access|privilege|kind|type)(?:$|_)"
+)
 _PURE_NOISE_LINE_RE = re.compile(r"^(?:[0-9a-f-]{16,}|[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.Z+-]+|\d+)$", re.I)
+_TOKEN_ENV_NORM_RE = re.compile(r"\b([A-Z][A-Z0-9_]{1,11})\{[A-Za-z0-9_-]{12,64}\}")
+_DYN_ID_NORM_RE = re.compile(
+    r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{2,12}_[0-9a-f]{6,}|[0-9a-f]{16,}|\d{3,})\b",
+    re.I,
+)
+_FLOW_ID_REF_RE = re.compile(r"\bflow_[0-9A-Za-z]{10,}\b")
 
 
-def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list[str], list[str]]:
-    """Extract normalized semantic text blocks (or JSON leaf pairs) and links for baseline-vs-response delta detection.
+def _norm_unit_template(text: str) -> str:
+    """Normalize dynamic per-user IDs / hex / counters into templates while preserving token envelope tags."""
+    s = _TOKEN_ENV_NORM_RE.sub(r"\1{<TOK>}", text)
+    return _DYN_ID_NORM_RE.sub("<ID>", s)
 
-    Catches *any* newly appearing banner, notice, admin link, leaked PII/secret field, or injected XSS text
-    on an already-observed endpoint without relying on brittle format regexes.
+
+def _norm_link_template(href: str) -> str:
+    raw = (href or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://")):
+        pu = urlparse(raw)
+        path_norm = _DYN_ID_NORM_RE.sub("{id}", canonical_path_shape(pu.path or "/"))
+        return f"{(pu.hostname or '').lower()}{path_norm}"
+    return _DYN_ID_NORM_RE.sub("{id}", canonical_path_shape(raw.split("?", 1)[0]))
+
+
+def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Extract normalized `(template_key, display_text)` semantic units and links for monotonic delta detection.
+
+    Normalizes dynamic IDs (`acct_*`, UUIDs, hex, counters) so per-actor IDs do not churn, and tracks JSON
+    structural key/state transitions (`empty` <-> `set`, booleans, role/status enums) instead of raw text churn.
     """
     sample = (body_text or "")[:65_536]
     if not sample.strip():
         return [], []
     ct = (content_type or "").lower()
-    units: list[str] = []
+    units: list[tuple[str, str]] = []
     seen_u: set[str] = set()
-    links: list[str] = []
+    links: list[tuple[str, str]] = []
     seen_l: set[str] = set()
 
     if "json" in ct or sample.lstrip().startswith(("{", "[")):
@@ -307,6 +333,11 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
         except ValueError:
             parsed = None
         if parsed is not None:
+            def _add_unit(tpl: str, disp: str) -> None:
+                if tpl not in seen_u and len(units) < 120:
+                    seen_u.add(tpl)
+                    units.append((tpl, disp[:180]))
+
             def _walk(node: Any, prefix: str = "", depth: int = 0) -> None:
                 if depth > 4 or len(units) >= 120:
                     return
@@ -316,27 +347,42 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
                         if _VOLATILE_JSON_KEY_RE.search(ks):
                             continue
                         p = f"{prefix}.{ks}" if prefix else ks
-                        if isinstance(v, (dict, list)):
+                        if isinstance(v, dict):
+                            _add_unit(f"json:{p}:dict", f"{p}={{...}}")
                             _walk(v, p, depth + 1)
-                        elif v is not None:
-                            s = f"{p}={str(v).strip()[:160]}"
-                            if s not in seen_u:
-                                seen_u.add(s)
-                                units.append(s)
+                        elif isinstance(v, list):
+                            st = "nonempty" if len(v) > 0 else "empty"
+                            _add_unit(f"json:{p}:list={st}", f"{p}=[{len(v)} items]")
+                            if v:
+                                _walk(v[0], f"{p}[]", depth + 1)
+                        elif isinstance(v, bool):
+                            _add_unit(f"json:{p}:bool={str(v).lower()}", f"{p}={str(v).lower()}")
+                        elif v is None or (isinstance(v, str) and not v.strip()):
+                            _add_unit(f"json:{p}:empty", f"{p}=empty")
+                        else:
+                            vs = str(v).strip()
+                            if _ROLE_ENUM_JSON_KEY_RE.search(ks) and len(vs) <= 40:
+                                _add_unit(f"json:{p}={_norm_unit_template(vs).lower()}", f"{p}={vs}")
+                            else:
+                                _add_unit(f"json:{p}:set", f"{p}={vs[:140]}")
                 elif isinstance(node, list):
-                    for idx, item in enumerate(node[:20]):
-                        _walk(item, f"{prefix}[{idx}]", depth + 1)
+                    st = "nonempty" if len(node) > 0 else "empty"
+                    _add_unit(f"json:{prefix or 'root'}:list={st}", f"{prefix or 'root'}=[{len(node)} items]")
+                    if node:
+                        _walk(node[0], f"{prefix}[]", depth + 1)
 
             _walk(parsed)
             return units, []
 
     for lm in _HTML_HREF_RE.finditer(sample):
         href = lm.group(1).strip()
-        if href and not href.startswith(("javascript:", "mailto:", "data:")) and href not in seen_l:
-            seen_l.add(href)
-            links.append(href)
-            if len(links) >= 60:
-                break
+        if href and not href.startswith(("javascript:", "mailto:", "data:")):
+            ltpl = _norm_link_template(href)
+            if ltpl and ltpl not in seen_l:
+                seen_l.add(ltpl)
+                links.append((ltpl, href[:160]))
+                if len(links) >= 60:
+                    break
 
     cleaned = _HTML_SCRIPT_STYLE_RE.sub("\n", sample)
     cleaned = _HTML_HIDDEN_INPUT_RE.sub("", cleaned)
@@ -347,9 +393,10 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
         if len(ln) < 6 or _PURE_NOISE_LINE_RE.match(ln):
             continue
         clipped = ln[:180]
-        if clipped not in seen_u:
-            seen_u.add(clipped)
-            units.append(clipped)
+        tpl = _norm_unit_template(clipped)
+        if tpl not in seen_u:
+            seen_u.add(tpl)
+            units.append((tpl, clipped))
             if len(units) >= 120:
                 break
     return units, links
@@ -358,22 +405,31 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
 def compute_response_delta(
     baseline_units: set[str],
     baseline_links: set[str],
-    cur_units: list[str],
-    cur_links: list[str],
+    cur_units: list[tuple[str, str]],
+    cur_links: list[tuple[str, str]],
+    *,
+    mutate_baseline: bool = True,
 ) -> dict[str, list[str]] | None:
-    """Return genuinely new semantic text blocks or links relative to the endpoint's baseline response.
+    """Return genuinely new structural text blocks or links relative to an endpoint's monotonic baseline.
 
-    Requires >= 30% unit overlap with the baseline when the baseline is multi-line so a completely
-    different template (e.g. login redirect vs dashboard) does not produce noisy diffs.
+    Requires >= 30% template overlap with the baseline when the baseline is multi-line so unrelated templates
+    (e.g. login redirect or error page) neither fire noisy diffs nor pollute the baseline.
+    When `mutate_baseline=True` (default), newly seen templates are merged into the baseline so each
+    structural state transition fires at most once per endpoint.
     """
-    new_lines = [u for u in cur_units if u not in baseline_units]
-    new_links = [l for l in cur_links if l not in baseline_links]
-    if not new_lines and not new_links:
+    new_u = [(t, d) for t, d in cur_units if t not in baseline_units]
+    new_l = [(t, d) for t, d in cur_links if t not in baseline_links]
+    if not new_u and not new_l:
         return None
     if len(baseline_units) >= 4 and cur_units:
-        overlap = sum(1 for u in cur_units if u in baseline_units) / max(1, min(len(baseline_units), len(cur_units)))
+        overlap = sum(1 for t, _ in cur_units if t in baseline_units) / max(1, min(len(baseline_units), len(cur_units)))
         if overlap < 0.30:
             return None
+    if mutate_baseline:
+        baseline_units.update(t for t, _ in new_u)
+        baseline_links.update(t for t, _ in new_l)
+    new_lines = [d for _, d in new_u]
+    new_links = [d for _, d in new_l]
     if len(new_lines) > 12 and not new_links:
         new_lines = new_lines[:4]
     out: dict[str, list[str]] = {}
@@ -382,6 +438,283 @@ def compute_response_delta(
     if new_links:
         out["new_links"] = new_links[:6]
     return out or None
+
+
+def inspected_flows_path(var_dir: Path, target_id: str) -> Path:
+    return Path(var_dir) / f"inspected-flows-{target_id}.txt"
+
+
+def load_inspected_flows(var_dir: Path, target_id: str) -> set[str]:
+    p = inspected_flows_path(var_dir, target_id)
+    if not p.is_file():
+        return set()
+    try:
+        return {ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()}
+    except OSError:
+        return set()
+
+
+def record_inspected_flow(var_dir: Path, target_id: str, flow_id: str) -> None:
+    fid = (flow_id or "").strip()
+    if not fid:
+        return
+    p = inspected_flows_path(var_dir, target_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(fid + "\n")
+
+
+def find_unreviewed_proxy_alerts(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    seen_flow_ids: set[str] | None = None,
+    require_strong_delta: bool = False,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Return unreviewed high-signal / response-delta proxy flows never inspected via `hb obs get` or cited in a verdict."""
+    cited_flows: set[str] = set(seen_flow_ids or set())
+    for row in store.conn.execute(
+        """
+        SELECT v.proof_artifacts_json, v.reason
+        FROM verdicts v
+        JOIN candidates c ON c.cand_id = v.cand_id
+        WHERE c.target_id = ?
+        """,
+        (target_id,),
+    ).fetchall():
+        for blob in (row["proof_artifacts_json"], row["reason"]):
+            if blob:
+                cited_flows.update(_FLOW_ID_REF_RE.findall(str(blob)))
+
+    obs_rows = store.conn.execute(
+        """
+        SELECT flow_id, ts, actor_profile, method, path_shape, content_type, entities_json
+        FROM observations
+        WHERE target_id = ?
+          AND (entities_json LIKE '%"signals"%' OR entities_json LIKE '%"delta"%')
+        ORDER BY ts ASC
+        """,
+        (target_id,),
+    ).fetchall()
+    if not obs_rows:
+        return []
+
+    # Any high-signal marker already covered by a cited/inspected flow should not re-alert on duplicate flows.
+    covered_signals: set[str] = set()
+    for r in obs_rows:
+        if str(r["flow_id"]) in cited_flows:
+            ent = safe_json_loads(r["entities_json"], {})
+            if isinstance(ent, dict):
+                for sg in ent.get("signals") or []:
+                    covered_signals.add(str(sg))
+
+    sig_alerts: list[dict[str, Any]] = []
+    link_alerts: list[dict[str, Any]] = []
+    other_alerts: list[dict[str, Any]] = []
+    seen_sigs: set[str] = set()
+    seen_delta_keys: set[str] = set()
+
+    for r in obs_rows:
+        fid = str(r["flow_id"])
+        if fid in cited_flows:
+            continue
+        ent = safe_json_loads(r["entities_json"], {})
+        if not isinstance(ent, dict):
+            continue
+        raw_sigs = [str(s) for s in (ent.get("signals") or []) if str(s) and str(s) not in covered_signals]
+        fresh_sigs = [s for s in raw_sigs if s not in seen_sigs]
+        delta = ent.get("delta") if isinstance(ent.get("delta"), dict) else None
+        new_links = [str(x) for x in (delta.get("new_links") or []) if str(x)] if delta else []
+        new_lines = [str(x) for x in (delta.get("new_lines") or []) if str(x)] if delta else []
+        is_json = "json" in str(r["content_type"] or "").lower()
+
+        if fresh_sigs:
+            seen_sigs.update(fresh_sigs)
+            item: dict[str, Any] = {
+                "flow_id": fid,
+                "method": str(r["method"]),
+                "path": str(r["path_shape"]),
+                "actor": str(r["actor_profile"]),
+                "signals": fresh_sigs[:4],
+            }
+            if new_links:
+                item["new_links"] = new_links[:4]
+            if new_lines:
+                item["new_lines"] = new_lines[:3]
+            sig_alerts.append(item)
+            continue
+
+        if not delta or (not new_links and not new_lines):
+            continue
+        # Strong delta = newly unlocked links OR a new non-JSON (HTML/text) semantic line.
+        is_strong = bool(new_links) or (not is_json and bool(new_lines))
+        if require_strong_delta and not is_strong:
+            continue
+        dkey = f"{r['path_shape']}|{'|'.join(new_links[:3])}|{'|'.join(_norm_unit_template(x) for x in new_lines[:2])}"
+        if dkey in seen_delta_keys:
+            continue
+        seen_delta_keys.add(dkey)
+        item = {
+            "flow_id": fid,
+            "method": str(r["method"]),
+            "path": str(r["path_shape"]),
+            "actor": str(r["actor_profile"]),
+        }
+        if new_links:
+            item["new_links"] = new_links[:4]
+        if new_lines:
+            item["new_lines"] = new_lines[:3]
+        if new_links:
+            link_alerts.append(item)
+        else:
+            other_alerts.append(item)
+
+    combined = [*sig_alerts, *link_alerts, *other_alerts]
+    return combined[: max(1, int(limit))]
+
+
+_SSRF_FORM_FIELDS: frozenset[str] = frozenset(
+    {
+        "url", "website", "webhook", "webhook_url", "callback", "callback_url",
+        "target_url", "import_url", "fetch_url", "pdf_url", "image_url", "avatar_url",
+        "endpoint", "redirect_url", "source_url", "feed_url", "remote_url",
+    }
+)
+_RACE_SSRF_PATH_RE = re.compile(
+    r"(?:^|/)(?:webhooks?|coupons?|redeem|vouchers?|credits?|quotas?|balances?|"
+    r"transfers?|withdraw(?:als?)?|exports?|imports?|bundles?|pdf|render|preview|proxy)(?:/|$)",
+    re.I,
+)
+_OAUTH_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.well-known/openid-configuration|oauth2?/(?:authorize|token|callback)|"
+    r"oidc(?:/|$)|saml2?(?:/|$)|sso/callback)(?:/|$|\?)",
+    re.I,
+)
+_GRAPHQL_PATH_RE = re.compile(r"(?:^|/)(?:graphql|gql)(?:/|$)", re.I)
+
+
+def recommend_micro_skills(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    shared: Path | None = None,
+    forms: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """High-precision deterministic micro-skill recommendations backed by hard wire/artifact evidence."""
+    t = store.get_target(target_id)
+    if t is None:
+        return []
+    p = store.get_program(str(t["program_id"]))
+    handle = str(p["handle"]) if p else target_id
+    if shared is None and t["shared_folder"]:
+        shared = Path(str(t["shared_folder"]))
+
+    routes = store.read_twin_sidecar(handle, "routes")
+    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
+    sinks = store.read_twin_sidecar(handle, "sinks")
+
+    if forms is None and shared is not None:
+        from hackbot.surfaces.web import html_forms
+
+        forms = html_forms.read_forms_artifact(shared)
+    forms = forms or []
+
+    # 1. Inspect stored sessions via strict 3-part JWT parser (never fires on opaque Bearer tokens!)
+    from hackbot.surfaces.web.jwt_proto import describe_session_auth
+
+    sessions = store.conn.execute(
+        "SELECT actor_profile, headers_json, jwt_raw FROM sessions WHERE target_id=?",
+        (target_id,),
+    ).fetchall()
+    jwt_actors = [str(s["actor_profile"]) for s in sessions if describe_session_auth(s).get("auth_kind") == "jwt"]
+
+    # 2. Inspect observed HTTP traffic (2xx/3xx paths, content-types, signals)
+    obs_rows = store.conn.execute(
+        "SELECT path_shape, status, content_type, entities_json FROM observations WHERE target_id=? LIMIT 2000",
+        (target_id,),
+    ).fetchall()
+    obs_paths = [str(r["path_shape"] or "") for r in obs_rows if 200 <= int(r["status"] or 0) < 400]
+    obs_cts = [str(r["content_type"] or "").lower() for r in obs_rows]
+    all_paths = list(dict.fromkeys([*routes, *obs_paths]))
+
+    # Check Stage-0 captured pages for JWKS/OIDC JSON or .wasm artifacts
+    captured_pages: list[dict[str, Any]] = []
+    if shared is not None:
+        pages_idx = shared / "site-repo" / "pages" / "index.json"
+        if pages_idx.is_file():
+            pdata = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {})
+            if isinstance(pdata, dict) and isinstance(pdata.get("pages"), list):
+                captured_pages = [pg for pg in pdata["pages"] if isinstance(pg, dict)]
+    page_paths = [str(pg.get("path") or "") for pg in captured_pages]
+    all_paths_with_pages = list(dict.fromkeys([*all_paths, *page_paths]))
+
+    recs: list[dict[str, str]] = []
+
+    # Skill 1: bb-web-jwt-proto (decoded 3-part JWT, JWKS /keys, gRPC/Protobuf, or WASM)
+    jwt_reasons: list[str] = []
+    if jwt_actors:
+        jwt_reasons.append(f"decoded JWT session ({', '.join(jwt_actors[:3])})")
+    if any("jwks" in rp.lower() or rp.lower().rstrip("/").endswith("/keys") for rp in all_paths_with_pages):
+        jwt_reasons.append("JWKS/keys endpoint")
+    if any("grpc" in ct or "protobuf" in ct or "application/wasm" in ct for ct in obs_cts):
+        jwt_reasons.append("gRPC/Protobuf/WASM wire content-type")
+    if any(rp.lower().endswith(".wasm") for rp in all_paths_with_pages) or (
+        shared is not None and (shared / "js").is_dir() and any((shared / "js").glob("*.wasm"))
+    ):
+        jwt_reasons.append("WASM artifact")
+    if jwt_reasons:
+        recs.append({"skill": "bb-web-jwt-proto", "reason": "; ".join(jwt_reasons[:2])})
+
+    # Skill 2: bb-web-graphql (GraphQL ops, introspection signal, or /graphql JSON endpoint)
+    gql_reasons: list[str] = []
+    if gql_ops:
+        gql_reasons.append(f"{len(gql_ops)} GraphQL op(s)")
+    if any(_GRAPHQL_PATH_RE.search(rp) for rp in all_paths_with_pages):
+        gql_reasons.append("/graphql route")
+    if any('"GRAPHQL_INTROSPECTION_OPEN"' in str(r["entities_json"] or "") for r in obs_rows):
+        gql_reasons.append("open GraphQL introspection")
+    if gql_reasons:
+        recs.append({"skill": "bb-web-graphql", "reason": "; ".join(gql_reasons[:2])})
+
+    # Skill 3: bb-web-oauth (OIDC discovery, OAuth authorize/token/callback, SAML/SSO)
+    oauth_matches = [rp for rp in all_paths_with_pages if _OAUTH_PATH_RE.search(rp)]
+    if oauth_matches:
+        recs.append({"skill": "bb-web-oauth", "reason": f"OAuth/OIDC/SSO endpoint ({oauth_matches[0]})"})
+
+    # Skill 4: bb-web-spa-xss (JS sinks or >= 50 KB JS bundle corpus)
+    js_bytes = 0
+    if shared is not None:
+        for js_dir in (shared / "js", shared / "site-repo" / "js"):
+            if js_dir.is_dir():
+                js_bytes += sum(f.stat().st_size for f in js_dir.glob("*.js") if f.is_file())
+    if sinks or js_bytes >= 50_000:
+        why = f"{len(sinks)} JS sink(s)" if sinks else f"{js_bytes // 1024} KB JS bundle corpus"
+        recs.append({"skill": "bb-web-spa-xss", "reason": why})
+
+    # Skill 5: bb-web-races-ssrf (explicit URL/webhook form input OR quota/credit/import/export/webhook route)
+    race_ssrf_reasons: list[str] = []
+    ssrf_fields_found: list[str] = []
+    for frm in forms:
+        for fld in frm.get("fields") or []:
+            if isinstance(fld, dict):
+                fname = str(fld.get("name") or "").strip().lower()
+                if fname in _SSRF_FORM_FIELDS and fname not in ssrf_fields_found:
+                    ssrf_fields_found.append(fname)
+    if ssrf_fields_found:
+        race_ssrf_reasons.append(f"URL/webhook form field ({', '.join(ssrf_fields_found[:3])})")
+    rs_routes: list[str] = []
+    for rp in all_paths_with_pages:
+        if _RACE_SSRF_PATH_RE.search(rp):
+            norm_rp = _norm_link_template(rp)
+            if norm_rp not in rs_routes:
+                rs_routes.append(norm_rp)
+    if rs_routes:
+        race_ssrf_reasons.append(f"stateful/import/export route ({', '.join(rs_routes[:2])})")
+    if race_ssrf_reasons:
+        recs.append({"skill": "bb-web-races-ssrf", "reason": "; ".join(race_ssrf_reasons[:2])})
+
+    return recs
 
 
 def lint_report_text(markdown: str) -> dict[str, Any]:

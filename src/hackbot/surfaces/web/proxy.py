@@ -811,15 +811,24 @@ class WebScopeProxy:
         auto_ids = web_ops.extract_auto_ids(status, body_text, ct)
         markers = web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else []
         delta: dict[str, list[str]] | None = None
-        if 200 <= status < 300 and body_text.strip():
-            exact_key = ((pu.hostname or "").lower(), method.upper(), pu.path or "/")
+        req_path = pu.path or "/"
+        if (
+            method.upper() == "GET"
+            and 200 <= status < 300
+            and body_text.strip()
+            and not req_path.rstrip("/").endswith("/_log")
+        ):
+            exact_key = ((pu.hostname or "").lower(), "GET", req_path)
             cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
             base = self._path_baselines.get(exact_key)
             if base is None:
                 if len(self._path_baselines) < 256 and (cur_units or cur_links):
-                    self._path_baselines[exact_key] = (set(cur_units), set(cur_links))
+                    self._path_baselines[exact_key] = (
+                        {tpl for tpl, _ in cur_units},
+                        {tpl for tpl, _ in cur_links},
+                    )
             else:
-                delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links)
+                delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links, mutate_baseline=True)
         entities_obj: dict[str, Any] = {"auto_ids": auto_ids}
         if markers:
             entities_obj["signals"] = markers

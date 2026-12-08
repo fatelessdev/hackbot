@@ -1535,3 +1535,150 @@ def test_turn49_cdn_cache_headers_preserved_semantic_delta_tap_and_stage0_micros
     # 4. bb-web-graphql skill has zero forbidden var/twins/ references
     gql_skill = (Path(__file__).resolve().parents[2] / "skills" / "bb-web-graphql" / "SKILL.md").read_text(encoding="utf-8")
     assert "var/twins/" not in gql_skill
+
+
+def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microskills(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web.coverage import evaluate_web_coverage
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+
+    # 1. Monotonic ID-normalized structural delta ignores per-user IDs & JSON value churn, fires once per structural change
+    u1, l1 = web_ops.extract_semantic_units(
+        '<html><body><h1>Account</h1><p>ID: acct_1111aaaa2222</p><a href="/clients/client_1111aaaa2222">Client</a>'
+        '<p>Member since 2024</p><p>Plan: Standard</p><p>Region: EU</p></body></html>',
+        "text/html",
+    )
+    base_u = {t for t, _ in u1}
+    base_l = {t for t, _ in l1}
+    # Different user's acct_* & client_* IDs must NOT emit delta
+    u2, l2 = web_ops.extract_semantic_units(
+        '<html><body><h1>Account</h1><p>ID: acct_9999ffff8888</p><a href="/clients/client_9999ffff8888">Client</a>'
+        '<p>Member since 2024</p><p>Plan: Standard</p><p>Region: EU</p></body></html>',
+        "text/html",
+    )
+    assert web_ops.compute_response_delta(base_u, base_l, u2, l2, mutate_baseline=True) is None
+    # Newly unlocked admin link + role banner fires ONCE, then monotonic baseline silences repeat fetches
+    u3, l3 = web_ops.extract_semantic_units(
+        '<html><body><h1>Account</h1><p>ID: acct_9999ffff8888</p><a href="/clients/client_9999ffff8888">Client</a>'
+        '<a href="/admin/console">Console</a><p>Member since 2024</p><p>Plan: Standard</p><p>Region: EU</p>'
+        '<p>Operator notice: ZULU-99-OMEGA</p></body></html>',
+        "text/html",
+    )
+    d_first = web_ops.compute_response_delta(base_u, base_l, u3, l3, mutate_baseline=True)
+    assert d_first is not None and "/admin/console" in d_first.get("new_links", [])
+    assert any("ZULU-99-OMEGA" in x for x in d_first.get("new_lines", []))
+    assert web_ops.compute_response_delta(base_u, base_l, u3, l3, mutate_baseline=True) is None
+
+    # JSON structural delta: empty -> set fires once; subsequent arbitrary text edits do NOT churn; role enum change DOES fire
+    ju1, _ = web_ops.extract_semantic_units('{"role":"member","note":"","code":null,"items":[]}', "application/json")
+    jbase = {t for t, _ in ju1}
+    ju2, _ = web_ops.extract_semantic_units('{"role":"member","note":"first edit","code":null,"items":[]}', "application/json")
+    assert web_ops.compute_response_delta(jbase, set(), ju2, [], mutate_baseline=True) is not None
+    ju3, _ = web_ops.extract_semantic_units('{"role":"member","note":"second edit","code":null,"items":[]}', "application/json")
+    assert web_ops.compute_response_delta(jbase, set(), ju3, [], mutate_baseline=True) is None
+    ju4, _ = web_ops.extract_semantic_units('{"role":"officer","note":"second edit","code":null,"items":[]}', "application/json")
+    d_role = web_ops.compute_response_delta(jbase, set(), ju4, [], mutate_baseline=True)
+    assert d_role is not None and any("role=officer" in x for x in d_role.get("new_lines", []))
+
+    # 2. Active alert delivery: candidate_add receipt attaches unreviewed_proxy_alerts ONCE; Stop #1 blocks until hb obs get inspects it
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://alerts-t50.example/", run_id="run_t50_alerts")
+    store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={}, status="valid")
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    import gzip
+
+    fpath = tmp_cfg.flows_dir / "flow_01T50ALERT000000000000001.json.gz"
+    with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps({"url": "https://alerts-t50.example/account", "method": "GET", "status": 200, "response_body": "<p>PROOF{abcdef1234567890}</p>"}))
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01T50ALERT000000000000001",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_a",
+            host="alerts-t50.example",
+            method="GET",
+            path_shape="/account",
+            status=200,
+            content_type="text/html",
+            body_hash="h_alert_1",
+            body_len=30,
+            flow_file_ref=str(fpath),
+            entities_json=json.dumps(
+                {
+                    "signals": ["TOKEN_ENVELOPE:PROOF{abcdef1234567890}"],
+                    "delta": {"new_links": ["/admin/console"], "new_lines": ["Operator notice: PROOF{abcdef1234567890}"]},
+                }
+            ),
+            scope_status="in_scope",
+        )
+    )
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
+    c1 = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "candidate_add",
+            "title": "Finding 1",
+            "at": ["POST /api/prefs"],
+            "story": "Unrelated finding 1.",
+        }
+    )
+    assert c1["ok"] is True
+    assert len(c1.get("unreviewed_proxy_alerts") or []) == 1
+    assert c1["unreviewed_proxy_alerts"][0]["flow_id"] == "flow_01T50ALERT000000000000001"
+
+    # Second candidate_add must NOT spam the exact same already-surfaced flow mid-run
+    c2 = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "candidate_add",
+            "title": "Finding 2",
+            "at": ["POST /api/other"],
+            "story": "Unrelated finding 2.",
+        }
+    )
+    assert c2["ok"] is True and not c2.get("unreviewed_proxy_alerts")
+
+    # Stop #1 coverage hook STILL blocks because agent has not yet called `hb obs get` or cited the flow!
+    cov_before = evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep")
+    assert cov_before["block"] is True
+    assert "flow_01T50ALERT000000000000001" in cov_before["reason"]
+    assert len(cov_before.get("unreviewed_alerts") or []) == 1
+
+    # Inspecting the flow via `hb obs get` records it durably so unreviewed_alerts clears to 0!
+    obs_res = gw.handle_rpc({"token": tok, "op": "obs", "action": "get", "flow_id": "flow_01T50ALERT000000000000001"})
+    assert obs_res["ok"] is True
+    assert web_ops.find_unreviewed_proxy_alerts(
+        store, tid, seen_flow_ids=web_ops.load_inspected_flows(tmp_cfg.var_dir, tid), require_strong_delta=True
+    ) == []
+
+    # 3. High-precision micro-skills: opaque Bearer token & /api/csrf-token do NOT trigger bb-web-jwt-proto;
+    #    real 3-part JWT on `hb session set` DOES return recommended_skill="bb-web-jwt-proto";
+    #    HTML form with `website` input DOES trigger bb-web-races-ssrf.
+    tid_ms, tok_ms = _seed_target_and_run(store, tmp_cfg, "https://ms-t50.example/", run_id="run_t50_ms")
+    gw_ms = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
+    s_opaque = gw_ms.handle_rpc(
+        {"token": tok_ms, "op": "session_set", "actor": "user_a", "jwt_raw": "opaque_random_token_not_jwt_12345"}
+    )
+    assert s_opaque["ok"] is True and "recommended_skill" not in s_opaque
+    store.merge_twin_sidecar(str(store.get_program(str(store.get_target(tid_ms)["program_id"]))["handle"]), "routes", ["/api/csrf-token"])
+    assert web_ops.recommend_micro_skills(store, tid_ms) == []
+
+    s_jwt = gw_ms.handle_rpc(
+        {
+            "token": tok_ms,
+            "op": "session_set",
+            "actor": "user_b",
+            "jwt_raw": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MiJ9.sig123456",
+        }
+    )
+    assert s_jwt["ok"] is True and s_jwt.get("recommended_skill") == "bb-web-jwt-proto"
+    recs_with_form = web_ops.recommend_micro_skills(
+        store,
+        tid_ms,
+        forms=[{"method": "POST", "action_path": "/profile", "fields": [{"name": "website", "type": "url"}]}],
+    )
+    rec_names = [r["skill"] for r in recs_with_form]
+    assert "bb-web-jwt-proto" in rec_names and "bb-web-races-ssrf" in rec_names
+    dtext = compile_surface_dossier(store, tid_ms, tmp_cfg.work_dir / tid_ms / "shared").read_text(encoding="utf-8")
+    assert "`bb-web-jwt-proto`" in dtext
