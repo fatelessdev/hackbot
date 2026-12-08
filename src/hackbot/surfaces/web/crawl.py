@@ -195,6 +195,7 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
     return {
         "ok": True,
         "actor": actor,
+        **({"recommended_skills": rec_skills} if rec_skills else {}),
         "pages_crawled": len(crawled_pages),
         "pages": crawled_pages,
         "routes_discovered": discovered_routes,
@@ -204,6 +205,5 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
         "forms_path": str(forms_path),
         "openapi_path": str(openapi_path),
         "flow_ids": flow_ids,
-        **({"recommended_skills": rec_skills} if rec_skills else {}),
         **({"stopped_reason": stopped_reason} if stopped_reason else {}),
     }

@@ -881,6 +881,9 @@ class GatewayHandler(V7Ops):
         )
         body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
 
+        ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
+        if signals:
+            ent_payload["signals"] = signals
         obs = Observation(
             flow_id=flow_id,
             ts=utc_now_iso(),
@@ -894,7 +897,7 @@ class GatewayHandler(V7Ops):
             body_hash=body_hash,
             body_len=len(resp_body.encode("utf-8")),
             flow_file_ref=str(flow_path),
-            entities_json=safe_json_dumps({"auto_ids": auto_ids, "signals": signals, "elapsed_ms": elapsed_ms}),
+            entities_json=safe_json_dumps(ent_payload),
             scope_status="in_scope",
             unreliable=1 if is_waf else 0,
         )

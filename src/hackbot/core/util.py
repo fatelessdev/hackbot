@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_PREFIX_HEX_ID_RE = re.compile(r"^[a-zA-Z]{1,16}[_-][0-9a-fA-F]{8,}$")
 _INT_RE = re.compile(r"^\d+$")
 
 
@@ -78,6 +79,8 @@ def canonical_path_shape(url_or_path: str) -> str:
             segs.append(":uuid")
         elif _HEX_RE.match(seg):
             segs.append(":hex")
+        elif _PREFIX_HEX_ID_RE.match(seg):
+            segs.append(":id")
         else:
             segs.append(seg)
     return "/" + "/".join(segs)

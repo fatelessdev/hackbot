@@ -999,8 +999,9 @@ class WebScopeProxy:
                 content=body if body else None,
             )
         except Exception as exc:
-            log.warning("upstream_error target=%s method=%s url=%s error=%s", self.target_id, method, url, exc)
-            writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": f"upstream_error: {exc}"}))
+            err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            log.warning("upstream_error target=%s method=%s url=%s error=%s", self.target_id, method, url, err_detail)
+            writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": f"upstream_error: {err_detail}"}))
             await writer.drain()
             return False
 

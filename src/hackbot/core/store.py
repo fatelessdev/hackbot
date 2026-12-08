@@ -260,11 +260,12 @@ CREATE TABLE IF NOT EXISTS priors (
 );
 
 CREATE TABLE IF NOT EXISTS drafts (
-    cand_id INTEGER PRIMARY KEY REFERENCES candidates(cand_id),
+    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     title TEXT NOT NULL,
     markdown TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (cand_id, run_id)
 );
 
 CREATE TABLE IF NOT EXISTS reports (
@@ -432,6 +433,7 @@ class HuntStore:
         self._add_columns()
         self._upgrade_sessions_constraint()
         self._upgrade_candidates_status_constraint()
+        self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
@@ -558,6 +560,37 @@ class HuntStore:
                 INSERT INTO candidates__v8_held SELECT * FROM candidates;
                 DROP TABLE candidates;
                 ALTER TABLE candidates__v8_held RENAME TO candidates;
+                COMMIT;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_drafts_pk(self) -> None:
+        """Rebuild legacy `drafts` tables with single-column `cand_id` PK so per-role drafts are preserved."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='drafts'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "PRIMARY KEY (cand_id, run_id)" in ddl:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE drafts__v8_hist (
+                    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    title TEXT NOT NULL,
+                    markdown TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (cand_id, run_id)
+                );
+                INSERT INTO drafts__v8_hist(cand_id, run_id, title, markdown, created_at)
+                SELECT cand_id, run_id, title, markdown, created_at FROM drafts;
+                DROP TABLE drafts;
+                ALTER TABLE drafts__v8_hist RENAME TO drafts;
                 COMMIT;
                 """
             )
@@ -1081,7 +1114,19 @@ class HuntStore:
         self.conn.commit()
 
     def get_draft(self, cand_id: int) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM drafts WHERE cand_id=?", (int(cand_id),))
+        return self._one(
+            "SELECT * FROM drafts WHERE cand_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (int(cand_id),),
+        )
+
+    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
+        return self._all(
+            """
+            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
+            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
+            """,
+            (int(cand_id),),
+        )
 
     # ------------------------------------------------------------------ reports
     def add_report(

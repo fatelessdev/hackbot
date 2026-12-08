@@ -31,13 +31,17 @@ GATE_DEDUP_SECONDS = 1800.0
 MAX_WATCHDOG_STEERS_PER_RUN = 6
 
 FIXATION_WINDOW_SECONDS = 600.0
-FIXATION_MIN_REPEAT = 25
+FIXATION_MIN_REPEAT = 20
 FIXATION_AGNOSTIC_MIN_REPEAT = 50
 FIXATION_STATUSES = (401, 403, 405, 422)
 
 SPRAY_WINDOW_SECONDS = 180.0
 SPRAY_MIN_404S = 60
 SPRAY_MIN_RATIO = 0.85
+
+FORBIDDEN_SPRAY_WINDOW_SECONDS = 300.0
+FORBIDDEN_SPRAY_MIN_403S = 40
+FORBIDDEN_SPRAY_MIN_RATIO = 0.70
 
 CHECKPOINT_MIN_ELAPSED_SECONDS = 900.0
 CHECKPOINT_MIN_OBS = 150
@@ -275,10 +279,12 @@ def evaluate_web_hunter_steer(
     ).fetchall()
     for row in fix_rows:
         base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}"
+        ep_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|4xx"
         gate_key = f"{base_gate_key}|{row['body_hash']}"
         if (
             (gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS)
             or (base_gate_key in steered_gates and (now - steered_gates[base_gate_key]) < GATE_DEDUP_SECONDS)
+            or (ep_gate_key in steered_gates and (now - steered_gates[ep_gate_key]) < GATE_DEDUP_SECONDS)
         ):
             continue
         # Anchor progress check on the exact tail window spanning the 25 most recent identical errors
@@ -324,22 +330,22 @@ def evaluate_web_hunter_steer(
         )
         steered_gates[gate_key] = now
         steered_gates[base_gate_key] = now
+        steered_gates[ep_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
         state["last_checkpoint_obs"] = total_obs
         state["last_checkpoint_ts"] = now
         return "static_gate_fixation", prompt
 
-    # ------------------------------------------------------------------ 1b. Body-hash-agnostic gate fixation
-    # Catches repeated 401/403/405/422 loops where each response carries a unique request_id, timestamp,
-    # or echoed parameter that defeats exact body_hash grouping.
+    # ------------------------------------------------------------------ 1b. Body-hash-agnostic & combined-4xx gate fixation
+    # Catches repeated 401/403/405/422 loops on the same endpoint even across varying bodies or mixed 403/422 rejections.
     agnostic_rows = store.conn.execute(
         """
-        SELECT host, method, path_shape, status, COUNT(*) AS c
+        SELECT host, method, path_shape, COUNT(*) AS c
         FROM observations
         WHERE target_id = ? AND ts >= ? AND ts <= ?
           AND status IN (401, 403, 405, 422)
-        GROUP BY host, method, path_shape, status
+        GROUP BY host, method, path_shape
         HAVING c >= ?
         ORDER BY c DESC
         LIMIT 3
@@ -347,7 +353,7 @@ def evaluate_web_hunter_steer(
         (tid, fix_since_iso, now_iso, FIXATION_AGNOSTIC_MIN_REPEAT),
     ).fetchall()
     for row in agnostic_rows:
-        base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}"
+        base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|4xx"
         gate_key = f"{base_gate_key}|*"
         if (
             (gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS)
@@ -358,7 +364,7 @@ def evaluate_web_hunter_steer(
             """
             SELECT ts FROM observations
             WHERE target_id = ? AND ts >= ? AND ts <= ?
-              AND host = ? AND method = ? AND path_shape = ? AND status = ?
+              AND host = ? AND method = ? AND path_shape = ? AND status IN (401, 403, 405, 422)
             ORDER BY ts DESC
             LIMIT 1 OFFSET ?
             """,
@@ -369,7 +375,6 @@ def evaluate_web_hunter_steer(
                 row["host"],
                 row["method"],
                 row["path_shape"],
-                int(row["status"]),
                 FIXATION_AGNOSTIC_MIN_REPEAT - 1,
             ),
         ).fetchone()
@@ -382,8 +387,8 @@ def evaluate_web_hunter_steer(
         untouched = inventory_web_surface(store, tid).get("unread") or []
         prompt = _format_steer_prompt(
             headline=(
-                f"{row['method']} {row['path_shape']} returned HTTP {int(row['status'])} "
-                f"({int(row['c'])}x in the last 10m across varying response bodies) with no new findings, facts, or 2xx surface."
+                f"{row['method']} {row['path_shape']} returned HTTP 401/403/405/422 "
+                f"({int(row['c'])}x in the last 10m) with no new findings, facts, or 2xx surface."
             ),
             elapsed_min=elapsed_s / 60.0,
             budget_min=budget_min,
@@ -395,11 +400,59 @@ def evaluate_web_hunter_steer(
         )
         steered_gates[gate_key] = now
         steered_gates[base_gate_key] = now
+        steered_gates[ep_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
         state["last_checkpoint_obs"] = total_obs
         state["last_checkpoint_ts"] = now
         return "gate_status_fixation", prompt
+
+    # ------------------------------------------------------------------ 2a. Blind 403 path/object-guessing spray
+    f403_since_iso = _iso_from_ts(max(run_start_ts, now - FORBIDDEN_SPRAY_WINDOW_SECONDS))
+    f403_row = store.conn.execute(
+        """
+        SELECT host, COUNT(*) AS tot,
+               SUM(CASE WHEN status = 403 THEN 1 ELSE 0 END) AS c403
+        FROM observations
+        WHERE target_id = ? AND ts >= ? AND ts <= ?
+        GROUP BY host
+        ORDER BY c403 DESC
+        LIMIT 1
+        """,
+        (tid, f403_since_iso, now_iso),
+    ).fetchone()
+    if f403_row is not None:
+        h_tot = int(f403_row["tot"] or 0)
+        h_403 = int(f403_row["c403"] or 0)
+        f403_key = f"{f403_row['host']}|*|403_spray"
+        if (
+            h_403 >= FORBIDDEN_SPRAY_MIN_403S
+            and h_tot > 0
+            and (h_403 / h_tot) >= FORBIDDEN_SPRAY_MIN_RATIO
+            and not (f403_key in steered_gates and (now - steered_gates[f403_key]) < GATE_DEDUP_SECONDS)
+            and not _has_recent_candidates_or_facts(store, tid, program_id, since_iso=f403_since_iso, until_iso=now_iso)
+        ):
+            ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
+            untouched = inventory_web_surface(store, tid).get("unread") or []
+            prompt = _format_steer_prompt(
+                headline=(
+                    f"{h_403}/{h_tot} requests ({int(round(100 * h_403 / h_tot))}%) to {f403_row['host']} in the last 5m "
+                    f"returned HTTP 403 with no new findings or facts — stop guessing gated paths/IDs and pivot to an untested seam."
+                ),
+                elapsed_min=elapsed_s / 60.0,
+                budget_min=budget_min,
+                total_obs=total_obs,
+                cands_total=cands_total,
+                facts_total=facts_total,
+                ok_eps=ok_eps,
+                untouched=list(untouched),
+            )
+            steered_gates[f403_key] = now
+            state["last_steer_ts"] = now
+            state["steer_count"] = steer_count + 1
+            state["last_checkpoint_obs"] = total_obs
+            state["last_checkpoint_ts"] = now
+            return "blind_403_spray", prompt
 
     # ------------------------------------------------------------------ 2. Blind 404 route-spray spiral
     spray_since_iso = _iso_from_ts(max(run_start_ts, now - SPRAY_WINDOW_SECONDS))

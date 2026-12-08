@@ -223,12 +223,48 @@ def _build_final_gate_evidence_pack(
     """Deterministically pre-assemble `<notes/final_gate>/evidence-<N>.json` so `final_gate`
     reads all cited flows, lint precheck, and potential duplicate overlap in ONE file read."""
     import gzip
+    import re
 
     from hackbot.surfaces.web import ops as web_ops
+
+    _OBJ_ID_RE = re.compile(r"\b[a-z]{2,12}_[0-9a-f]{8,}\b")
+    _SECRET_BODY_KEYS = frozenset(
+        {
+            "container_credential", "password", "passwd", "secret", "api_key", "apikey",
+            "access_token", "refresh_token", "client_secret", "private_key", "session_token",
+        }
+    )
+
+    def _extract_flow_object_ids(flow_ids: set[str]) -> set[str]:
+        found: set[str] = set()
+        for fid in flow_ids:
+            obs = store.get_observation(fid)
+            if not obs:
+                continue
+            found.update(_OBJ_ID_RE.findall(str(obs["path_shape"] or "")))
+            ent = safe_json_loads(obs["entities_json"], {})
+            if isinstance(ent, dict):
+                for item in ent.get("auto_ids") or []:
+                    if isinstance(item, dict):
+                        val = str(item.get("value") or "")
+                        if _OBJ_ID_RE.fullmatch(val):
+                            found.add(val)
+            fpath = Path(str(obs["flow_file_ref"] or ""))
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                        raw = json.loads(gz.read())
+                    if isinstance(raw, dict):
+                        found.update(_OBJ_ID_RE.findall(str(raw.get("url") or "")))
+                        found.update(_OBJ_ID_RE.findall(str(raw.get("response_body") or "")[:8192]))
+                except (OSError, ValueError):
+                    pass
+        return found
 
     cid = int(cand["cand_id"])
     cand_locs = {str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()}
     cand_flows = {str(f).strip() for f in (*proof_flows, *control_flows) if str(f).strip()}
+    cand_objs = _extract_flow_object_ids(cand_flows)
     overlaps: list[dict[str, Any]] = []
     for other in store.list_candidates(target_id):
         ocid = int(other["cand_id"])
@@ -245,7 +281,8 @@ def _build_final_gate_evidence_pack(
                         if str(fid_item).strip():
                             oflows.add(str(fid_item).strip())
         shared_flows = sorted(cand_flows & oflows)
-        if shared_locs or shared_flows:
+        shared_objs = sorted(cand_objs & _extract_flow_object_ids(oflows)) if (cand_objs and oflows) else []
+        if shared_locs or shared_flows or len(shared_objs) >= 2:
             overlaps.append(
                 {
                     "cand_id": ocid,
@@ -253,11 +290,12 @@ def _build_final_gate_evidence_pack(
                     "status": str(other["status"]),
                     **({"shared_locations": shared_locs} if shared_locs else {}),
                     **({"shared_flows": shared_flows} if shared_flows else {}),
+                    **({"shared_objects": shared_objs[:10]} if len(shared_objs) >= 2 else {}),
                 }
             )
 
-    def _redact_cookie_headers(hdrs: dict[str, Any]) -> dict[str, Any]:
-        """Redact live Cookie / Set-Cookie secret values in evidence packs while preserving cookie names and flags."""
+    def _redact_evidence_headers(hdrs: dict[str, Any]) -> dict[str, Any]:
+        """Redact live Cookie / Set-Cookie / Authorization / API-key secret values in evidence packs while preserving names & schemes."""
         out: dict[str, Any] = {}
         for k, v in (hdrs or {}).items():
             kl = str(k).lower()
@@ -275,9 +313,35 @@ def _build_final_gate_evidence_pack(
                 attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
                 red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
                 out[k] = f"{red}; {attrs}" if attrs else red
+            elif kl in ("authorization", "proxy-authorization"):
+                parts = sv.strip().split(None, 1)
+                out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"
+            elif kl in ("x-api-key", "x-auth-token"):
+                out[k] = "[REDACTED]"
             else:
                 out[k] = v
         return out
+
+    def _redact_evidence_body(body: str | None) -> str | None:
+        if not body:
+            return body
+        stripped = body.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                return body
+            def _scrub(node: Any) -> Any:
+                if isinstance(node, dict):
+                    return {
+                        k: ("[REDACTED]" if str(k).strip().lower() in _SECRET_BODY_KEYS and v not in (None, "") else _scrub(v))
+                        for k, v in node.items()
+                    }
+                if isinstance(node, list):
+                    return [_scrub(x) for x in node]
+                return node
+            return json.dumps(_scrub(parsed), ensure_ascii=True)
+        return body
 
     def _load_flow(fid: str) -> dict[str, Any]:
         obs = store.get_observation(fid)
@@ -299,13 +363,15 @@ def _build_final_gate_evidence_pack(
                     sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
                     req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
                     resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                    req_hdrs = _redact_cookie_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
-                    resp_hdrs = _redact_cookie_headers(
+                    req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
+                    resp_hdrs = _redact_evidence_headers(
                         web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
                     )
             except (OSError, ValueError):
                 pass
         ent = safe_json_loads(obs["entities_json"], {})
+        clean_req = _redact_evidence_body(req_body)
+        clean_resp = _redact_evidence_body(resp_body) or ""
         return {
             "flow_id": fid,
             "ts": obs["ts"],
@@ -316,9 +382,9 @@ def _build_final_gate_evidence_pack(
             "body_len": len(resp_body.encode("utf-8")),
             "signals": ent.get("signals", []) if isinstance(ent, dict) else [],
             "request_headers": req_hdrs,
-            "request_body": req_body[:16_384] if req_body is not None else None,
+            "request_body": clean_req[:16_384] if clean_req is not None else None,
             "response_headers": resp_hdrs,
-            "response_body": resp_body[:16_384],
+            "response_body": clean_resp[:16_384],
         }
 
     draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
@@ -388,6 +454,30 @@ def prepare_final_gate_candidate(
         f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: <low|medium|high|critical matching CVSS>`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
         f"and run `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold --hold-reason \"...\"`, or `hb verdict {cid} drop --rule ... --reason \"...\"`)."
     )
+
+
+def dispatch_fresh_final_gate(
+    orch: Any,
+    target_id: str,
+    tiebreaks: list[Any],
+    *,
+    label: str = "",
+) -> None:
+    """Enforce Fresh Judge Per Finding: close any drained `final_gate` session and spawn a fresh session per candidate."""
+    store: HuntStore = orch.store
+    fg_live = store.live_run(target_id, "final_gate")
+    if fg_live is not None and fg_live["current_cand_id"] is None:
+        is_idle = True if not getattr(orch, "idle", None) else bool(orch.idle(fg_live))
+        if is_idle:
+            rid = str(fg_live["run_id"])
+            store.update_run_status(rid, "done", ended=True)
+            if hasattr(orch, "outbox"):
+                orch.outbox.append(("end", rid, ""))
+            fg_live = None
+    if tiebreaks and fg_live is None:
+        fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
+        if fg_run is not None:
+            prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_run, label=label)
 
 
 def close_idle_final_gate_if_drained(
@@ -688,16 +778,8 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
             store.set_current_cand(str(ver_live["run_id"]), cid)
             orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
 
-    # 3. Lazily spawn Fresh Neon final_gate when tiebreak candidates exist (assign #1 immediately for Turn 1)
-    if tiebreaks:
-        fg_live = store.live_run(target_id, "final_gate")
-        if fg_live is None:
-            fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
-            if fg_run is not None:
-                prepare_final_gate_candidate(store, cfg, target_id, tiebreaks[0], fg_run)
-        elif fg_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(fg_live):
-            msg = prepare_final_gate_candidate(store, cfg, target_id, tiebreaks[0], fg_live)
-            orch.post(fg_live, msg)
+    # 3. Lazily spawn a Fresh Neon final_gate session per tiebreak candidate (zero cross-candidate context leakage)
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
 
     # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))

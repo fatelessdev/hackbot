@@ -171,7 +171,11 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         "- After login, run `hb crawl --actor user_a` to map all authenticated pages, links, `<form>` inputs, and learned OpenAPI schemas in 1 call.",
         "- Multi-tenant AuthZ & Autorize diffing (`hb sweep --mode autorize --actor-owner user_a --actor-probe user_b`, `hb sweep --mode authz-matrix`, `fk-graft`, and `hb req --actor user_b`).",
         "- Parameter & route discovery (`hb probe <url> --actor user_a --mine-params both` / `--paths ...`).",
-        "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`), bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`).",
+        (
+            "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`), bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`)."
+            if any(r["skill"] == "bb-web-jwt-proto" for r in rec_items)
+            else "- State-machine / workflow bypasses, bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`)."
+        ),
     ]
     shared.mkdir(parents=True, exist_ok=True)
     dossier_path = shared / "surface-dossier.md"

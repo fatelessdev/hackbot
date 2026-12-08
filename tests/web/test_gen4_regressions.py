@@ -1670,3 +1670,199 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
     assert "bb-web-jwt-proto" in rec_names and "bb-web-races-ssrf" in rec_names
     dtext = compile_surface_dossier(store, tid_ms, tmp_cfg.work_dir / tid_ms / "shared").read_text(encoding="utf-8")
     assert "`bb-web-jwt-proto`" in dtext
+
+
+def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_history(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import gzip
+    from hackbot.core.redact import redact_text
+    from hackbot.core.util import canonical_path_shape
+    from hackbot.surfaces.web import pipeline as web_pipe
+    from hackbot.surfaces.web import watchdog
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+
+    # 1. canonical_path_shape normalizes prefixed hex IDs (box-*, br_*, conn_*) without breaking short slugs
+    assert canonical_path_shape("/box-39c82b9ffbfebb6c4e6f/index.json") == "/:id/index.json"
+    assert canonical_path_shape("/branches/br_64a66b360fabdecc/releases") == "/branches/:id/releases"
+    assert canonical_path_shape("/api/v1/status") == "/api/v1/status"
+    assert canonical_path_shape("/v1-beta/items") == "/v1-beta/items"
+
+    # 2. Unicode ellipsis `…` caught by lint_report_text & cleanly redacted by redact_text (no mangled `[REDACTED]…6c95`)
+    u_lint = web_ops.lint_report_text("# T\nDigest: 7a4b\u20266c95\n")
+    assert u_lint["ok"] is False and any(i["kind"] == "truncated_hex" for i in u_lint["issues"])
+    red = redact_text("Authorization: Bearer 7a4b\u20266c95\n")
+    assert "Authorization: Bearer [REDACTED]" in red and "\u20266c95" not in red
+
+    # 3. surface-dossier.md §5 omits `hb jwt inspect|tamper` when no JWT/JWKS exists
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://t52-app.example/", run_id="run_t52_main")
+    dtext = compile_surface_dossier(store, tid, tmp_cfg.work_dir / tid / "shared").read_text(encoding="utf-8")
+    assert "hb jwt inspect|tamper" not in dtext
+
+    # 4. evidence-<N>.json redacts Authorization, X-API-Key, Cookie, and JSON container_credential,
+    #    and detects shared_objects overlap across candidates even when endpoints & flows differ!
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    f1 = tmp_cfg.flows_dir / "flow_01T52EV10000000000000001.json.gz"
+    f2 = tmp_cfg.flows_dir / "flow_01T52EV20000000000000002.json.gz"
+    with gzip.open(f1, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps({
+            "url": "https://t52-app.example/connections/conn_496378a1cb77d3c2/reauthorise",
+            "method": "POST",
+            "status": 200,
+            "request_headers": {"Authorization": "Bearer supersecretbearer123456", "X-API-Key": "k_live_999", "Cookie": "sid=abc123"},
+            "request_body": json.dumps({"container_credential": "cred_secret_999", "binding_digest": "abc"}),
+            "response_headers": {},
+            "response_body": json.dumps({"job": {"id": "job_62551a15fc7979ba", "connection_id": "conn_496378a1cb77d3c2"}}),
+        }))
+    with gzip.open(f2, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps({
+            "url": "https://t52-app.example/connections/jobs",
+            "method": "GET",
+            "status": 200,
+            "request_headers": {"Authorization": "Bearer othersecret789012"},
+            "request_body": None,
+            "response_headers": {},
+            "response_body": json.dumps({"jobs": [{"id": "job_62551a15fc7979ba", "connection_id": "conn_496378a1cb77d3c2"}]}),
+        }))
+    for fid, path_s, fpath in [
+        ("flow_01T52EV10000000000000001", "/connections/:id/reauthorise", f1),
+        ("flow_01T52EV20000000000000002", "/connections/jobs", f2),
+    ]:
+        store.insert_observation(
+            Observation(
+                flow_id=fid,
+                ts=utc_now_iso(),
+                target_id=tid,
+                actor_profile="user_a",
+                host="t52-app.example",
+                method="GET",
+                path_shape=path_s,
+                status=200,
+                content_type="application/json",
+                body_hash=fid[-8:],
+                body_len=120,
+                flow_file_ref=str(fpath),
+                entities_json="{}",
+                scope_status="in_scope",
+            )
+        )
+    run_row = store.get_run("run_t52_main")
+    assert run_row is not None
+    cid1 = store.add_candidate(
+        target_id=tid, reporter=run_row, title="Cand 1", locations=["POST /connections/:id/reauthorise"],
+        shipped_version="live", attacker_story="Takeover.", already_checked="", new_evidence="", chain_of=[],
+    )
+    store.add_verdict(
+        cand_id=cid1, run=run_row, verdict="proved", reason="Proved.",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_01T52EV10000000000000001"], "control_flows": []}),
+    )
+    cid2 = store.add_candidate(
+        target_id=tid, reporter=run_row, title="Cand 2", locations=["GET /connections/jobs"],
+        shipped_version="live", attacker_story="Global jobs.", already_checked="", new_evidence="", chain_of=[],
+    )
+    store.add_verdict(
+        cand_id=cid2, run=run_row, verdict="proved", reason="Proved.",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_01T52EV20000000000000002"], "control_flows": []}),
+    )
+    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate"
+    fg_notes.mkdir(parents=True, exist_ok=True)
+    rep1 = fg_notes / f"report-{cid1}.md"
+    rep1.write_text("# Report 1\n", encoding="utf-8")
+    p1, _ = web_pipe._build_final_gate_evidence_pack(
+        store, tid, store.get_candidate(cid1), rep1, ["flow_01T52EV10000000000000001"], [], fg_notes
+    )
+    ev1 = json.loads(p1.read_text(encoding="utf-8"))
+    pf1 = ev1["proof_flows"][0]
+    assert pf1["request_headers"]["Authorization"] == "Bearer [REDACTED]"
+    assert pf1["request_headers"]["X-API-Key"] == "[REDACTED]"
+    assert pf1["request_headers"]["Cookie"] == "sid=[REDACTED]"
+    assert "cred_secret_999" not in (pf1["request_body"] or "") and "[REDACTED]" in (pf1["request_body"] or "")
+    assert any(o["cand_id"] == cid2 and "conn_496378a1cb77d3c2" in (o.get("shared_objects") or []) for o in ev1["overlapping_candidates"])
+
+    # 5. drafts table preserves BOTH web_deep and final_gate drafts (PRIMARY KEY (cand_id, run_id))
+    fg_run = Run(
+        run_id="run_t52_fg",
+        target_id=tid,
+        role="final_gate",
+        harness="droid",
+        model_id="test",
+        model_family="gemini",
+        script_mode="on",
+        status="running",
+        cap_token_hash=hash_cap_token("tok_t52_fg"),
+        started_at=utc_now_iso(),
+        last_progress_at=utc_now_iso(),
+    )
+    store.insert_run(fg_run)
+    store.set_draft(cand_id=cid1, run_id="run_t52_main", title="Hunter Draft", markdown="# Hunter\nbody")
+    store.set_draft(cand_id=cid1, run_id="run_t52_fg", title="Final Gate Draft", markdown="# Gate\nbody")
+    assert store.get_draft(cid1)["title"] == "Final Gate Draft"
+    assert len(store.list_drafts(cid1)) == 2
+
+    # 6. dispatch_fresh_final_gate closes completed idle final_gate and spawns a brand-new run for cand 2
+    store.set_candidate_status(cid2, "tiebreak")
+    spawned: list[str] = []
+
+    class _FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.outbox: list[tuple[str, str, str]] = []
+
+        def idle(self, _run: Any) -> bool:
+            return True
+
+        def new_run(self, target_id: str, role: str) -> Any:
+            rid = f"run_t52_fg_fresh_{len(spawned) + 1}"
+            spawned.append(rid)
+            store.insert_run(
+                Run(
+                    run_id=rid, target_id=target_id, role=role, harness="droid", model_id="test",
+                    model_family="gemini", script_mode="on", status="running",
+                    cap_token_hash=hash_cap_token(f"tok_{rid}"), started_at=utc_now_iso(), last_progress_at=utc_now_iso(),
+                )
+            )
+            return store.get_run(rid)
+
+    orch = _FakeOrch()
+    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid2)], label="solo")
+    assert store.get_run("run_t52_fg")["status"] == "done"
+    assert len(spawned) == 1 and store.get_run(spawned[0])["current_cand_id"] == cid2
+
+    # 7. GatewayHandler._execute_scoped_http omits empty `"signals": []` from entities_json
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=lambda *a, **k: {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok":true}'},
+        dns_resolver=lambda host, port=443, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    r_clean = gw._execute_scoped_http(dict(run_row), tid, "unauth", "GET", "https://t52-app.example/ping", None)
+    assert r_clean["ok"] is True
+    obs_ping = store.get_observation(r_clean["flow_id"])
+    assert '"signals"' not in str(obs_ping["entities_json"])
+
+    # 8. Watchdog blind_403_spray catches host-level 403 path guessing
+    tid_w, _ = _seed_target_and_run(store, tmp_cfg, "https://store-t52.example/", run_id="run_t52_wd")
+    now_ts = 1_800_000_000.0
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id='run_t52_wd'", (watchdog._iso_from_ts(now_ts - 600),))
+    for idx in range(42):
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_01T52WD{idx:018d}",
+                ts=watchdog._iso_from_ts(now_ts - 120 + idx),
+                target_id=tid_w,
+                actor_profile="user_a",
+                host="store-t52.example",
+                method="GET",
+                path_shape=f"/guess-{idx}/index.json",
+                status=403,
+                content_type="application/json",
+                body_hash="h403",
+                body_len=32,
+                flow_file_ref="",
+                entities_json="{}",
+                scope_status="in_scope",
+            )
+        )
+    wd_res = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run("run_t52_wd"), now=now_ts, state={})
+    assert wd_res is not None and wd_res[0] == "blind_403_spray"
