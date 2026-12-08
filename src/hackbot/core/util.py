@@ -97,3 +97,35 @@ def safe_json_loads(raw: str | None, default: Any = None) -> Any:
         return json.loads(raw)
     except ValueError:
         return default
+
+
+def resolve_hunt_budget_minutes(cfg: Any) -> float | None:
+    """Return authoritative active hunt budget in minutes (`var/max-hunt-minutes` overrides config)."""
+    budget_m = float(getattr(cfg, "max_hunt_minutes", 0) or 0)
+    var_dir = getattr(cfg, "var_dir", None)
+    if var_dir:
+        budget_file = Path(var_dir) / "max-hunt-minutes"
+        if budget_file.is_file():
+            try:
+                budget_m = float(budget_file.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                pass
+    return budget_m if budget_m > 0 else None
+
+
+def compute_run_budget(cfg: Any, started_at: str | None, *, now: datetime | None = None) -> dict[str, float] | None:
+    """Compute canonical `{elapsed_m, budget_m, remaining_m}` for a run from its start timestamp."""
+    budget_m = resolve_hunt_budget_minutes(cfg)
+    if budget_m is None or not started_at:
+        return None
+    try:
+        started = parse_iso_ts(str(started_at))
+    except ValueError:
+        return None
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    elapsed_m = max(0.0, (ref_now - started).total_seconds() / 60.0)
+    return {
+        "elapsed_m": round(elapsed_m, 1),
+        "budget_m": round(budget_m, 1),
+        "remaining_m": round(max(0.0, budget_m - elapsed_m), 1),
+    }

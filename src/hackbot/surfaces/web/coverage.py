@@ -118,15 +118,8 @@ def _remaining_hunt_minutes(
     cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
 ) -> float | None:
     """Return remaining hunt budget in minutes if a live budget is active, else None."""
-    budget_m = float(getattr(cfg, "max_hunt_minutes", 0) or 0)
-    budget_file = Path(cfg.var_dir) / "max-hunt-minutes"
-    if budget_file.is_file():
-        try:
-            budget_m = float(budget_file.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            pass
-    if budget_m <= 0:
-        return None
+    from hackbot.core.util import compute_run_budget
+
     run = store.live_run(target_id, role) if role else None
     if run is None:
         runs = store.list_runs(target_id=target_id)
@@ -135,12 +128,8 @@ def _remaining_hunt_minutes(
         run = runs[-1] if runs else None
     if run is None or not run["started_at"]:
         return None
-    try:
-        started = parse_iso_ts(str(run["started_at"]))
-    except ValueError:
-        return None
-    elapsed_m = max(0.0, (datetime.now(timezone.utc) - started).total_seconds() / 60.0)
-    return max(0.0, budget_m - elapsed_m)
+    budget = compute_run_budget(cfg, str(run["started_at"]))
+    return float(budget["remaining_m"]) if budget is not None else None
 
 
 def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:

@@ -1924,3 +1924,50 @@ def test_turn53_coverage_full_distinct_no_auth_ephemeral_redact_placeholder_craw
     }
     raw_out = json.dumps(sample_crawl, ensure_ascii=True)
     assert raw_out.index('"recommended_skills"') < raw_out.index('"pages"')
+
+
+def test_turn54_unified_budget_helper_exposed_on_authenticated_status_and_candidate_list(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from hackbot.core.util import compute_run_budget, resolve_hunt_budget_minutes
+    from hackbot.surfaces.web.coverage import _remaining_hunt_minutes
+
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://budget-t54.example/", run_id="run_t54_budget")
+    # Pin started_at to exactly 20 minutes ago and write dynamic var/max-hunt-minutes override = 85
+    started_20m_ago = (datetime.now(timezone.utc) - timedelta(minutes=20)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (started_20m_ago, "run_t54_budget"))
+    store.conn.commit()
+    tmp_cfg.var_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_cfg.var_dir / "max-hunt-minutes").write_text("85\n", encoding="utf-8")
+
+    # 1. Single-source helper respects var/max-hunt-minutes over default config
+    assert resolve_hunt_budget_minutes(tmp_cfg) == 85.0
+    snap = compute_run_budget(tmp_cfg, started_20m_ago)
+    assert snap is not None
+    assert snap["budget_m"] == 85.0
+    assert 19.8 <= snap["elapsed_m"] <= 20.5
+    assert 64.5 <= snap["remaining_m"] <= 65.2
+
+    # 2. Gateway RPC: unauthenticated host status omits budget; authenticated status & candidate_list include it
+    gw = GatewayHandler(store)
+    host_status = gw.handle_rpc({"op": "status"})
+    assert host_status["ok"] is True
+    assert "budget" not in host_status
+
+    auth_status = gw.handle_rpc({"op": "status", "token": tok})
+    assert auth_status["ok"] is True
+    assert auth_status["budget"]["budget_m"] == 85.0
+    assert 19.8 <= auth_status["budget"]["elapsed_m"] <= 20.5
+    assert 64.5 <= auth_status["budget"]["remaining_m"] <= 65.2
+
+    cand_list = gw.handle_rpc({"op": "candidate_list", "token": tok})
+    assert cand_list["ok"] is True
+    assert cand_list["budget"]["budget_m"] == 85.0
+    assert 64.5 <= cand_list["budget"]["remaining_m"] <= 65.2
+
+    # 3. compact_brief() & coverage._remaining_hunt_minutes() agree on the live 85m override
+    brief = store.compact_brief(tid)
+    assert "/ 85.0m (remaining=" in brief
+    rem = _remaining_hunt_minutes(tmp_cfg, store, tid, role="web_deep")
+    assert rem is not None and 64.5 <= rem <= 65.2

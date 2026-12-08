@@ -237,7 +237,9 @@ def evaluate_web_hunter_steer(
     run_start_iso = _iso_from_ts(run_start_ts)
     now_iso = _iso_from_ts(now)
     elapsed_s = now - run_start_ts
-    budget_min = max(1, int(getattr(cfg, "max_hunt_minutes", 240)))
+    from hackbot.core.util import resolve_hunt_budget_minutes
+
+    budget_min = max(1, int(round(resolve_hunt_budget_minutes(cfg) or 240)))
 
     total_obs_row = store.conn.execute(
         "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ?",

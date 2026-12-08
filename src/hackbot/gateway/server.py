@@ -643,7 +643,7 @@ class GatewayHandler(V7Ops):
     def _dispatch_sync(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             if op == "status":
-                return self._op_status(payload)
+                return self._op_status(payload, run=run)
             if op in self.V7_SYNC_OPS:
                 return getattr(self, f"_op_{op}")(run, payload)
             if op == "sweep":
@@ -692,14 +692,19 @@ class GatewayHandler(V7Ops):
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
             return {"ok": False, "error": str(exc)}
 
-    def _op_status(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Host counters only. Anything holding the socket may ask, a blind reviewer's sandbox included:
-        targets, runs and candidates are read by the host from the database (``hb status``, ``hb hq``)."""
-        return {
+    def _op_status(self, payload: dict[str, Any], *, run: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Host counters plus the authenticated caller's own hunt budget. Unauthenticated socket callers
+        (``hb hq`` / host checks) receive host counters only."""
+        out: dict[str, Any] = {
             "ok": True,
             "vpn_mode": self.config.vpn_mode,
             "frozen_hosts": self.guard.frozen_hosts(),
         }
+        if run is not None:
+            budget = self._run_budget_info(run)
+            if budget is not None:
+                out["budget"] = budget
+        return out
 
     def _execute_scoped_http(
         self,

@@ -377,7 +377,11 @@ class V7Ops:
                 status=str(payload["status"]) if payload.get("status") else None,
                 reporter_run_id=str(run["run_id"]) if payload.get("mine") else None,
             )
-            return {"ok": True, "candidates": [self._candidate_view(r, full=False, run=run) for r in rows]}
+            out_list: dict[str, Any] = {"ok": True, "candidates": [self._candidate_view(r, full=False, run=run) for r in rows]}
+            budget = self._run_budget_info(run)
+            if budget is not None:
+                out_list["budget"] = budget
+            return out_list
         if action == "amend":
             cid = payload.get("cand_id") or payload.get("candidate_id")
             cand = self._own_candidate(run, cid)
@@ -468,30 +472,9 @@ class V7Ops:
 
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
         """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
-        budget_m = float(getattr(self.config, "max_hunt_minutes", 0) or 0)
-        budget_file = Path(self.config.var_dir) / "max-hunt-minutes"
-        if budget_file.is_file():
-            try:
-                budget_m = float(budget_file.read_text(encoding="utf-8").strip())
-            except (OSError, ValueError):
-                pass
-        if budget_m <= 0:
-            return None
-        started_raw = run.get("started_at")
-        if not started_raw:
-            return None
-        try:
-            from datetime import datetime, timezone
-            from hackbot.core.util import parse_iso_ts
+        from hackbot.core.util import compute_run_budget
 
-            elapsed_m = max(0.0, (datetime.now(timezone.utc) - parse_iso_ts(str(started_raw))).total_seconds() / 60.0)
-        except ValueError:
-            return None
-        return {
-            "elapsed_m": round(elapsed_m, 1),
-            "budget_m": round(budget_m, 1),
-            "remaining_m": round(max(0.0, budget_m - elapsed_m), 1),
-        }
+        return compute_run_budget(self.config, run.get("started_at"))
 
     # -------------------------------------------------------------------- scope
     def _op_scope(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:

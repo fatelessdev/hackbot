@@ -1303,16 +1303,25 @@ class HuntStore:
             lines.append(f"PROGRAM: {p['handle']} ({p['platform']}) anti_ai={p['anti_ai_status']} max_rps={p['max_rps']}")
         active_runs = self.list_runs(target_id=target_id, status="running")
         if active_runs:
-            starts = []
+            earliest_iso: str | None = None
+            earliest_ts: float | None = None
             for r in active_runs:
+                raw_ts = str(r["started_at"] or "")
                 try:
-                    starts.append(datetime.fromisoformat(str(r["started_at"]).replace("Z", "+00:00")).timestamp())
+                    ts_val = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
                 except ValueError:
                     continue
-            if starts:
-                elapsed_m = max(0.0, (datetime.now(timezone.utc).timestamp() - min(starts)) / 60.0)
-                budget_m = int(getattr(self.config, "max_hunt_minutes", 240))
-                lines.append(f"BUDGET: elapsed={elapsed_m:.1f}m / {budget_m}m")
+                if earliest_ts is None or ts_val < earliest_ts:
+                    earliest_ts = ts_val
+                    earliest_iso = raw_ts
+            if earliest_iso:
+                from hackbot.core.util import compute_run_budget
+
+                b = compute_run_budget(self.config, earliest_iso)
+                if b is not None:
+                    lines.append(
+                        f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
+                    )
         sess = self._all("SELECT actor_profile, status, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
         if sess:
             named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]
