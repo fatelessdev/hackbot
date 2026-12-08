@@ -210,6 +210,88 @@ def _stage_final_gate_artifacts(
     return staged, proof_flows, control_flows
 
 
+def _build_final_gate_evidence_pack(
+    store: HuntStore,
+    target_id: str,
+    cand: sqlite3.Row,
+    rep_file: Path,
+    proof_flows: list[str],
+    control_flows: list[str],
+    fg_notes: Path,
+) -> tuple[Path, list[dict[str, Any]]]:
+    """Deterministically pre-assemble `<notes/final_gate>/evidence-<N>.json` so `final_gate`
+    reads all cited flows, lint precheck, and potential duplicate overlap in ONE file read."""
+    import gzip
+
+    from hackbot.surfaces.web import ops as web_ops
+
+    cid = int(cand["cand_id"])
+    cand_locs = {str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()}
+    overlaps: list[dict[str, Any]] = []
+    for other in store.list_candidates(target_id):
+        ocid = int(other["cand_id"])
+        if ocid == cid:
+            continue
+        olocs = {str(x).strip().lower() for x in safe_json_loads(other["locations_json"], []) if str(x).strip()}
+        shared_locs = sorted(cand_locs & olocs)
+        if shared_locs:
+            overlaps.append({"cand_id": ocid, "title": str(other["title"]), "status": str(other["status"]), "shared_locations": shared_locs})
+
+    def _load_flow(fid: str) -> dict[str, Any]:
+        obs = store.get_observation(fid)
+        if not obs or str(obs["target_id"]) != target_id:
+            return {"flow_id": fid, "error": "not_found"}
+        fpath = Path(str(obs["flow_file_ref"] or ""))
+        req_body = None
+        resp_body = ""
+        req_hdrs: dict[str, Any] = {}
+        resp_hdrs: dict[str, Any] = {}
+        url = f"https://{obs['host']}{obs['path_shape']}"
+        if fpath.is_file():
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    raw = json.loads(gz.read())
+                if isinstance(raw, dict):
+                    url = str(raw.get("url") or url)
+                    rb = raw.get("request_body")
+                    sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                    req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
+                    resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
+                    req_hdrs = web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {})
+                    resp_hdrs = web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+            except (OSError, ValueError):
+                pass
+        ent = safe_json_loads(obs["entities_json"], {})
+        return {
+            "flow_id": fid,
+            "ts": obs["ts"],
+            "actor": obs["actor_profile"],
+            "method": obs["method"],
+            "url": url,
+            "status": int(obs["status"]),
+            "body_len": len(resp_body.encode("utf-8")),
+            "signals": ent.get("signals", []) if isinstance(ent, dict) else [],
+            "request_headers": req_hdrs,
+            "request_body": req_body[:16_384] if req_body is not None else None,
+            "response_headers": resp_hdrs,
+            "response_body": resp_body[:16_384],
+        }
+
+    draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
+    pack = {
+        "cand_id": cid,
+        "title": str(cand["title"]),
+        "locations": sorted(cand_locs),
+        "overlapping_candidates": overlaps,
+        "draft_lint": web_ops.lint_report_text(draft_text),
+        "proof_flows": [_load_flow(fid) for fid in proof_flows],
+        "control_flows": [_load_flow(fid) for fid in control_flows],
+    }
+    pack_path = fg_notes / f"evidence-{cid}.json"
+    pack_path.write_text(json.dumps(pack, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    return pack_path, overlaps
+
+
 def prepare_final_gate_candidate(
     store: HuntStore,
     cfg: "HackbotConfig",
@@ -220,7 +302,7 @@ def prepare_final_gate_candidate(
     label: str = "",
 ) -> str:
     """Assign a `tiebreak` candidate to `final_gate`, materialize `notes/final_gate/report-<N>.md`,
-    and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
+    pre-assemble `evidence-<N>.json`, and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
     fg_notes = notes_path(cfg, target_id, "final_gate")
@@ -238,19 +320,27 @@ def prepare_final_gate_candidate(
                 encoding="utf-8",
             )
     staged_artifacts, proof_flows, control_flows = _stage_final_gate_artifacts(store, cfg, target_id, cid, fg_notes)
-    extras: list[str] = []
+    pack_path, overlaps = _build_final_gate_evidence_pack(
+        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes
+    )
+    extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + lint + overlap check): `{pack_path}`."]
     if proof_flows:
         extras.append(f"Proof flows: {', '.join(proof_flows)}.")
     if control_flows:
         extras.append(f"Control flows: {', '.join(control_flows)}.")
+    if overlaps:
+        ov_str = ", ".join(f"cand #{o['cand_id']} ({o['title']})" for o in overlaps[:3])
+        extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check whether this is a distinct root cause or should use `--duplicate-of` / `--file hold`.")
     if staged_artifacts:
         extras.append(f"Staged proof artifacts (readable in your notes folder): {', '.join(staged_artifacts)}.")
     extra_str = (" " + " ".join(extras)) if extras else ""
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Inspect `hb scope`, `hb candidate list`, `hb candidate show {cid}`, `hb obj list`, and `hb obs get <id1> <id2> --brief` (or full `hb obs get <flow_id>`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/` for Read/Write tools). "
-        f"Tighten `{rep_file}` if needed (include your final Severity, CVSS 3.1 vector, and CWE in the report body, then run `hb report lint {rep_file}` to verify zero leaked paths/tokens), then write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
+        f"Start by reading `{pack_path}` and `{rep_file}` (plus `hb scope` and `hb candidate show {cid}`; fetch additional flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md` or `shared/primitives.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
+        f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause, (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss`), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS/Severity). "
+        f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
+        f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
         f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: <low|medium|high|critical matching CVSS>`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
         f"and run `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold --hold-reason \"...\"`, or `hb verdict {cid} drop --rule ... --reason \"...\"`)."
     )

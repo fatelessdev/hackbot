@@ -568,6 +568,14 @@ class V7Ops:
             payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
 
         verdict = str(payload.get("verdict") or payload.get("decision") or "")
+        if vfile and not verdict:
+            return {
+                "ok": False,
+                "error": (
+                    f"verdict file {Path(str(vfile)).name!r} is missing YAML frontmatter (`--- ... ---`) "
+                    "with `verdict: proved|drop|unproved`"
+                ),
+            }
         fields: dict[str, Any] = {}
         if payload.get("primitive_summary"):
             fields["primitive_summary"] = str(payload["primitive_summary"]).strip()

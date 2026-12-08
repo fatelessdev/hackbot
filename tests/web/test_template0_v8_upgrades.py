@@ -96,7 +96,9 @@ def test_stage0_follows_robots_entrypages_and_discovers_subpath_js(tmp_path: Pat
         res = collect_live_stage0(store, cfg, "tgt_s0", allow_local_fixture_scope=True, enable_network=True)
         assert res["mirrored_js"] >= 2, f"Expected both /static/app.js and /static/auth.js mirrored, got {res}"
         repo_meta = site_repo.materialize_site_repo(store, cfg, "tgt_s0")
-        assert site_repo.should_run_offline_decompile(repo_meta) is True
+        # Turn 47: tiny (< 50 KB) JS with generic /api/v1/* must NOT spin up offline web_broad;
+        # Stage-0 still mirrors the scripts into site-repo for web_deep to read directly.
+        assert site_repo.should_run_offline_decompile(repo_meta) is False
     finally:
         srv.shutdown()
         srv.server_close()
@@ -210,7 +212,7 @@ def test_site_repo_is_inside_sandbox_shared_mount_and_skips_trivial_js(tmp_path:
     3. A tiny 1 KB vanilla form-submit JS file (0 sourcemaps, 0 WASM, 0 GraphQL, 0 whitebox leads)
        MUST still materialize `<shared>/site-repo/` at 0 tokens, while returning
        `should_run_offline_decompile(meta) is False` so `web_deep` starts immediately.
-    4. A real SPA bundle (`>= 16 KB`) MUST trigger `should_run_offline_decompile(meta) is True`.
+    4. A real SPA bundle (`>= 50 KB`) MUST trigger `should_run_offline_decompile(meta) is True`.
     """
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
@@ -272,7 +274,7 @@ def test_site_repo_is_inside_sandbox_shared_mount_and_skips_trivial_js(tmp_path:
     assert not hasattr(site_repo, "start_decompile_target")
     assert not hasattr(site_repo, "dispatch_decompile_target")
 
-    # Adding a real >= 16 KB SPA bundle flips should_run_offline_decompile -> True
+    # Adding a real >= 50 KB SPA bundle flips should_run_offline_decompile -> True
     (js_dir / "bundle.js").write_text("var x = '" + ("a" * site_repo.MIN_OFFLINE_DECOMPILE_BYTES) + "';\n", encoding="utf-8")
     meta_spa = site_repo.materialize_site_repo(store, cfg, "tgt_tb")
     assert site_repo.should_run_offline_decompile(meta_spa) is True

@@ -995,12 +995,17 @@ class GatewayHandler(V7Ops):
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         def caller(a: str, m: str, u: str, b: Any) -> dict[str, Any]:
             body = b if (b is None or isinstance(b, str)) else json.dumps(b)
-            res = self._execute_scoped_http(run, tid, a, m, u, body)
+            extra_hdrs = (
+                {"Content-Type": "application/json"}
+                if isinstance(body, str) and body.lstrip().startswith(("{", "["))
+                else None
+            )
+            res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
             if res.get("ok") is False and res.get("error") == "host_rate_limit":
                 wait_s = float(res.get("retry_after_s") or 0.0)
                 if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
                     time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(run, tid, a, m, u, body)
+                    res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
             return res
 
         if mode in ("id_swap", "matrix", "authz-matrix", "fk-graft", "soft404", "error-precedence") and not url.strip():
@@ -1040,11 +1045,21 @@ class GatewayHandler(V7Ops):
             return {"ok": True, **res}
         if mode == "fk-graft":
             res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
-            if not res.get("grafted_fields"):
-                res["warning"] = (
-                    f"no matching {owner!r} object fields found in request body; nothing was grafted "
-                    "(verify `hb obj list` and `--actor-owner`)"
-                )
+            if res.get("skipped") or not res.get("grafted_fields"):
+                return {
+                    **res,
+                    "ok": False,
+                    "error": (
+                        f"no matching {owner!r} object fields found in request body; nothing was grafted "
+                        "(verify `hb obj list` and `--actor-owner`)"
+                    ),
+                }
+            if int(res.get("status") or 0) == 415:
+                return {
+                    **res,
+                    "ok": False,
+                    "error": "fk-graft target returned HTTP 415 Unsupported Media Type; payload was not parsed",
+                }
             return {"ok": True, **res}
         if mode == "soft404":
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=owner)}
@@ -1158,6 +1173,8 @@ class GatewayHandler(V7Ops):
         header_name = str(payload.get("header_name") or "").strip()
         values = payload.get("values")
         if header_name and isinstance(values, list) and values:
+            supplied = len(values)
+            truncated = supplied > 25
             base_res = paced_call(actor, method, base_url, base_body)
             if base_res.get("ok") is False and base_res.get("flow_id") is None:
                 return {"ok": False, "error": str(base_res.get("error") or "baseline request failed")}
@@ -1183,6 +1200,9 @@ class GatewayHandler(V7Ops):
                 sig = _web_sweep.body_signature(rbody)
                 if st == base_status and sig == base_sig:
                     collapsed += 1
+                    if base_status == 401 and collapsed >= 3 and not interesting:
+                        stopped_reason = "auth_gated_early_stop"
+                        break
                 else:
                     interesting.append(
                         {
@@ -1203,6 +1223,8 @@ class GatewayHandler(V7Ops):
                 **({"auth_override": True} if has_auth_override else {}),
                 "header_name": header_name,
                 "baseline": {"status": base_status, "flow_id": base_res.get("flow_id")},
+                "supplied": supplied,
+                "truncated": truncated,
                 "total_sent": sent,
                 "collapsed_baseline_count": collapsed,
                 "interesting": interesting,
@@ -1212,6 +1234,8 @@ class GatewayHandler(V7Ops):
         # Mode 3: Scoped path discovery with per-parent soft-404 / parameterized-route wildcard collapse
         paths = payload.get("paths")
         if isinstance(paths, list) and paths:
+            supplied = len(paths)
+            truncated = supplied > 40
             parsed_base = urlparse(base_url)
             origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
             base_prefix = parsed_base.path.rstrip("/")
@@ -1286,6 +1310,8 @@ class GatewayHandler(V7Ops):
                 "method": method,
                 "actor": actor_label,
                 **({"auth_override": True} if has_auth_override else {}),
+                "supplied": supplied,
+                "truncated": truncated,
                 "total_sent": sent,
                 "collapsed_baseline_count": collapsed,
                 "interesting": interesting,
@@ -1358,6 +1384,7 @@ class GatewayHandler(V7Ops):
         max_chars = 32_768
         raw_req_str: str | None = None
         raw_resp_str = ""
+        actual_body_len: Any = obs_dict.get("body_len")
         truncated = False
         if fpath.is_file():
             try:
@@ -1368,6 +1395,7 @@ class GatewayHandler(V7Ops):
                     resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
                     raw_req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
                     raw_resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
+                    actual_body_len = len(raw_resp_str.encode("utf-8"))
                     truncated = (len(raw_resp_str) > max_chars) or (raw_req_str is not None and len(raw_req_str) > max_chars)
                     req_hdrs = raw.get("request_headers")
                     resp_hdrs = raw.get("response_headers") or raw.get("headers")
@@ -1375,10 +1403,12 @@ class GatewayHandler(V7Ops):
                     if not raw_headers:
                         resp_hdrs_dict = web_ops.strip_cdn_noise_headers(resp_hdrs_dict)
                     flow_payload = {
+                        "ts": obs_dict.get("ts"),
                         "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
                         "method": raw.get("method") or obs_dict["method"],
                         "actor": raw.get("actor") or obs_dict["actor_profile"],
                         "status": raw.get("status", obs_dict["status"]),
+                        "body_len": actual_body_len,
                         "source": raw.get("source") or raw.get("via"),
                         "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
                         "request_body": raw_req_str[:max_chars] if raw_req_str is not None else None,
@@ -1397,7 +1427,7 @@ class GatewayHandler(V7Ops):
                 "flow_id": fid,
                 "status": flow_payload.get("status", obs_dict["status"]),
                 "content_type": obs_dict.get("content_type"),
-                "body_len": obs_dict.get("body_len"),
+                "body_len": actual_body_len,
                 "body_truncated": truncated,
                 "body": raw_resp_str[:max_chars],
             }
@@ -1412,7 +1442,7 @@ class GatewayHandler(V7Ops):
                 "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
                 "status": flow_payload.get("status", obs_dict.get("status")),
                 "content_type": obs_dict.get("content_type"),
-                "body_len": obs_dict.get("body_len"),
+                "body_len": actual_body_len,
                 "location": header_get(resp_hdrs_map, "location"),
                 "set_cookie": header_get(resp_hdrs_map, "set-cookie"),
                 "request_body_preview": (raw_req_str[:300] if raw_req_str else None),
@@ -1511,7 +1541,7 @@ class GatewayHandler(V7Ops):
                     continue
             if body_fn:
                 scanned_bodies += 1
-                if scanned_bodies > 500:
+                if scanned_bodies > 1500:
                     break
                 fpath = Path(str(d_full.get("flow_file_ref") or ""))
                 body_text = ""
@@ -1521,7 +1551,10 @@ class GatewayHandler(V7Ops):
                             raw = json.loads(gz.read())
                         if isinstance(raw, dict):
                             rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                            body_text = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                            req_b = raw.get("request_body")
+                            resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                            req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
+                            body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
                     except (OSError, ValueError):
                         body_text = ""
                 if not body_fn(body_text):

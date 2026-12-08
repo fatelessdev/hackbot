@@ -295,6 +295,11 @@ class WebSurfaceDriver:
             raise ValueError(
                 "proved web verdict requires control_flows (negative control) or explicit no_control_reason"
             )
+        overlap = sorted(set(proof_flows) & set(control_flows))
+        if overlap:
+            raise ValueError(
+                f"proof_flows and control_flows must be disjoint; overlapping flow_id(s): {', '.join(overlap)}"
+            )
 
         for fid in proof_flows + control_flows:
             obs = store.get_observation(fid)

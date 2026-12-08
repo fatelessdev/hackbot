@@ -454,7 +454,9 @@ def collect_live_stage0(
             else:
                 ext = ".html"
             pages_dir.mkdir(parents=True, exist_ok=True)
-            out_file = pages_dir / f"{slug[:80]}{ext}"
+            base_slug = slug[:80]
+            fname = base_slug if base_slug.lower().endswith(ext) else f"{base_slug}{ext}"
+            out_file = pages_dir / fname
             out_file.write_text(body_text[:131_072], encoding="utf-8", errors="replace")
             captured_pages.append(
                 {

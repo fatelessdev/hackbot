@@ -586,6 +586,28 @@
 
 ---
 
+## Turn 47 — Gen 4 Tarnblisset + Cross-Run Stage-3 `final_gate` Audits & Structural Harness/Verifier Fixes
+- **Primary Evidence (All 3 Gen 4 Runs — Ferrymoor R2, Gablewrick, Tarnblisset — + 7 Parallel Open-Ended Haiku 5.5 Audits archived in `evals/bbarena-ctf/archive/gen4-v8-seamless/*/summaries/` and `docs/research/gen4-final-gate-cross-run-audit.md`):**
+  1. **Offline `web_broad` Anchoring Confirmed 3/3 Runs (`site_repo.py`):** All three small-JS runs (`2.7 KB`, `4.2 KB`, `6.9 KB`) triggered `web_broad` solely via `if whitebox_leads > 0: return True` matching generic `/api/v1/*` (`_HIDDEN_ROUTE_RE` `v\d+`), spending `2.2–5.2m` writing speculative `"Rung 1 / Rung 2 / Suggested rung path"` guesses that misled `web_deep` (e.g., Tarnblisset buried the real Rung 1 bundle-wrapping primitive at `#6` labeled `"Rung 2"`).
+  2. **Stage-3 `final_gate` Systemic Friction Across All 3 Runs:** (a) No pre-assembled evidence pack (`15–50` tool calls & up to `33` throwaway `python3` parsers per run); (b) Tarnblisset Cand 2 drifted into an unbounded `/transfers`/`/centres` hunt and timed out with no verdict; (c) `hb report lint` passed drafts with truncated hex (`9307...e10c`), `Severity: Low` + `CVSS 4.3` mismatch, and missing §8 sections; (d) `hb verdict` allowed control flows inside `proof_flows` and gave opaque `unknown verdict ''` on missing `---` fences; (e) duplicate/dependent candidates were not surfaced in the assignment prompt; (f) `hb obs get` omitted `ts` on `flow` and disagreed on `body_len`, while `hb obs list --body-grep` scanned only 500 response bodies and ignored `request_body`.
+  3. **Passive Discovery & Tool Precision Gaps:** `hb obj list` stayed empty unless hunters manually ran `hb obj add`, causing `fk-graft` to return `415` + misleading `ok: True, cross_tenant_write: False`; `stage0.py` wrote `robots.txt.txt`; `race.py` fired `RACE_MULTI_SUCCESS` on 8× `{"replacement_available": false}`; `autorize_replay` flagged public JSON `/api/v1/health` as suspicious; `hb req` accepted invalid `--json 'undefined'` and silent conflicting body flags; `hb probe` silently truncated `> 25`/`> 40` inputs and spent 25 requests against identical `401` gates.
+- **General Structural Fixes Applied (Zero Lab Overfitting, Zero Fallbacks):**
+  1. **Gate & Neutralize `web_broad` (`surfaces/web/site_repo.py`):** Raised `MIN_OFFLINE_DECOMPILE_BYTES = 50_000`, removed `v\d+` from `_HIDDEN_ROUTE_RE` and the `whitebox_leads > 0` bypass, and rewrote `build_decompile_first_message()` to require a strictly factual, unranked code/doc inventory (explicitly forbidding `Rung N` guesses or speculative exploit narratives).
+  2. **Deterministic Stage-3 `final_gate` Evidence Pack & Verifier Guardrails (`surfaces/web/{pipeline,ops,driver}.py`, `gateway/ops.py`, `skills/bb-web-verify/SKILL.md`):**
+     - `prepare_final_gate_candidate()` writes `<notes/final_gate>/evidence-<N>.json` pre-loading `proof_flows`/`control_flows`, `draft_lint`, and `overlapping_candidates` (shared flows/targets/supersedes), and instructs `final_gate` to stay focused (`<= 12` calls, `--file hold` on borderline impact, never anchor on `shared/attack-targets.md` or `shared/primitives.md`).
+     - `lint_report_text()` enforces `truncated_hex` and `cvss_severity_mismatch` (parity with `hb verdict`) and emits advisory §8 `warnings`.
+     - `validate_proof()` rejects `proof_flows` ∩ `control_flows` overlap; `_op_verdict()` returns a clear error when YAML `---` frontmatter fences are missing.
+  3. **Passive Object Harvesting & Tool Precision (`surfaces/web/{proxy,stage0,race,sweep}.py`, `gateway/server.py`, `cli.py`):**
+     - `WebScopeProxy` passively populates `actor_objects` from authenticated `2xx` JSON `auto_ids` (`0` manual `hb obj add` calls needed).
+     - `stage0.py` fixes `robots.txt.txt` → `robots.txt`; `race.py` suppresses `RACE_MULTI_SUCCESS` on negative noop `2xx` JSON; `sweep.py` classifies unauth public JSON endpoints under `public_count` and sets `skipped: True, cross_tenant_write: None` on empty `fk_graft`.
+     - `gateway/server.py`: `_op_sweep` auto-sets `Content-Type: application/json` for JSON bodies and fails loud on skipped/`415` `fk-graft`; `_op_probe` reports `supplied`/`truncated` and early-stops after 3 identical `401` header-probe collapses; `_read_obs_flow` adds `ts` + accurate `body_len` on `flow`; `_op_obs --body-grep` scans up to `1500` flows across both `request_body` and `response_body`.
+     - `cli.py`: `hb req` rejects conflicting body flags and invalid `--json` payloads before sending, and bumps `--max-body` default from `8192` → `16384`.
+- **Turn 47 External Check — PASS:**
+  - **PASS:** (1) All new Turn 47 regression tests in `tests/web/test_gen4_regressions.py` + updated `tests/web/test_template0_v8_upgrades.py` + `tests/test_architecture_boundaries.py` + full `pytest` pass on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (2) `/opt/hb-tools/bin/hb` rebuilt with `/opt/hb-tools/venv/bin/python`; (3) all 8 `skills/bb-web-*/SKILL.md` pass Droid YAML/200-char/line budgets (`bb-web-verify` `<= 55` lines).
+  - **FAIL:** Any red test, any `< 50 KB` site triggering `web_broad`, any `final_gate` candidate missing `evidence-<N>.json`, any `hb req --json 'undefined'` accepted, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -672,9 +672,27 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
         headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
         headers["X-HB-Actor"] = str(args.actor).strip()
 
+    body_sources = sum(
+        bool(x)
+        for x in (
+            args.json is not None,
+            args.form is not None,
+            args.body is not None,
+            args.body_file is not None,
+            bool(args.json_stdin),
+        )
+    )
+    if body_sources > 1:
+        raise HbError("conflicting body flags: pass only one of --json, --form, --body, --body-file, or --stdin")
+
     body: str | None = None
     if args.json is not None:
-        body = str(args.json)
+        raw_json = str(args.json)
+        try:
+            json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise HbError(f"invalid --json payload: {exc.msg} (use --body for raw non-JSON strings)") from exc
+        body = raw_json
         if not any(k.lower() == "content-type" for k in headers):
             headers["Content-Type"] = "application/json"
     elif args.form is not None:
@@ -1027,7 +1045,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rq.add_argument("--csrf-header", default="X-CSRF-Token", help="Header name for --csrf-from token")
     rq.add_argument("--follow", action="store_true", help="Follow HTTP redirects")
     rq.add_argument("--timeout", type=float, default=20.0)
-    rq.add_argument("--max-body", type=int, default=8192)
+    rq.add_argument("--max-body", type=int, default=16384)
     rq.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
     # probe (scoped RPS-paced path/mutation/header prober + Arjun-style param miner)

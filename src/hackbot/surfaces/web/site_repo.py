@@ -8,11 +8,12 @@ Materializes a clean browsable local virtual codebase INSIDE `<shared>/site-repo
   - `site-repo/ui/{react-tree.json,event-listeners.json,feature-flags.json,webmcp-tools.json}`
   - `site-repo/evidence-index.json` (summary-first retained index)
 
-Used conditionally by Template 0 / unified Solo (`var-04-solo`): when nontrivial
-client code exists (`should_run_offline_decompile(meta) == True`: sourcemaps, WASM, GraphQL ops,
-static white-box leads, or `>= 16 KB` of JS), an offline 0-RPS `web_broad` audit writes ranked
-`<shared>/attack-targets.md`; on SSR/API-only or trivial-script targets, offline `web_broad` is
-skipped at 0 tokens / 0 seconds while `<shared>/site-repo/` remains readable to `web_deep`.
+Used conditionally by Template 0 / unified Solo (`var-04-solo`): when genuinely large or
+complex client code exists (`should_run_offline_decompile(meta) == True`: sourcemaps, WASM,
+GraphQL ops, or `>= 50 KB` of JS), an offline 0-RPS `web_broad` audit writes a strictly factual,
+unranked surface map in `<shared>/attack-targets.md`; on SSR/API-only or small-script targets
+(`< 50 KB`), offline `web_broad` is skipped at 0 tokens / 0 seconds while `<shared>/site-repo/`
+(including captured `pages/`) remains directly readable to `web_deep`.
 """
 
 from __future__ import annotations
@@ -32,14 +33,14 @@ if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 
-_HIDDEN_ROUTE_RE = re.compile(r"""["'`](/api/(?:internal|admin|debug|v\d+|private|staff|beta)/[A-Za-z0-9_./{}:-]+)["'`]""")
+_HIDDEN_ROUTE_RE = re.compile(r"""["'`](/api/(?:internal|admin|debug|private|staff|beta)/[A-Za-z0-9_./{}:-]+)["'`]""")
 _FLAG_RE = re.compile(r"""(?:__FEATURE_FLAGS__|__FLAGS__|featureFlags|isFeatureEnabled|useFlag)[^;\n]{0,120}""")
 _CLIENT_ROLE_RE = re.compile(r"""(?:isAdmin|role\s*===?\s*["'](?:admin|staff|owner|superadmin)["']|hasRole\s*\()""")
 _DOM_SINK_RE = re.compile(r"""(?:dangerouslySetInnerHTML|\.innerHTML\s*=|document\.write\s*\(|postMessage\s*\(|eval\s*\()""")
 _OBFUSCATED_RE = re.compile(r"""(?:_0x[0-9a-f]{4,}|\\x[0-9a-f]{2}(?:\\x[0-9a-f]{2}){8,})""", re.I)
 
 
-MIN_OFFLINE_DECOMPILE_BYTES = 16_384
+MIN_OFFLINE_DECOMPILE_BYTES = 50_000
 
 
 def site_repo_path(cfg: "HackbotConfig", target_id: str, *, shared: Path | None = None) -> Path:
@@ -49,11 +50,11 @@ def site_repo_path(cfg: "HackbotConfig", target_id: str, *, shared: Path | None 
 
 
 def should_run_offline_decompile(meta: dict[str, Any] | None) -> bool:
-    """True ONLY when nontrivial client code justifies a separate 0-RPS offline `web_broad` session.
+    """True ONLY when genuinely large/complex client code justifies a separate 0-RPS offline `web_broad` session.
 
-    Skips pure SSR/API targets AND server-rendered apps that only ship a tiny vanilla helper script
-    (e.g., a 1 KB login-form submit handler with 0 sourcemaps, 0 WASM, 0 GraphQL ops, and 0 static
-    white-box leads) so `web_deep` starts immediately while still having `<shared>/site-repo/` on disk.
+    Skips pure SSR/API targets AND apps with small client scripts (`< 50 KB`, 0 sourcemaps, 0 WASM,
+    0 GraphQL ops) so `web_deep` starts immediately with `<shared>/site-repo/` (including `pages/`)
+    and avoids offline speculation/anchoring bias.
     """
     if not isinstance(meta, dict) or bool(meta.get("ssr_fallback", True)):
         return False
@@ -63,8 +64,6 @@ def should_run_offline_decompile(meta: dict[str, Any] | None) -> bool:
     if int(counts.get("wasm_files") or 0) > 0:
         return True
     if int(counts.get("graphql_ops") or 0) > 0:
-        return True
-    if int(meta.get("whitebox_leads") or counts.get("whitebox_leads") or 0) > 0:
         return True
     total_bytes = int(meta.get("total_src_bytes") or counts.get("total_src_bytes") or 0)
     return total_bytes >= MIN_OFFLINE_DECOMPILE_BYTES
@@ -356,12 +355,12 @@ def build_decompile_first_message(
     return (
         base_text
         + "\n\n---\n"
-        + "## Offline 0-RPS White-Box Audit (`shared/site-repo/`)\n"
+        + "## Offline 0-RPS Factual Surface Map (`shared/site-repo/`)\n"
         + "- You have **ZERO live HTTP/browser tools** (strict 0 RPS; do NOT run `curl`, `agent-browser`, or `hb oob`). "
-        + "Keep this offline audit concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
-        + f"- Audit `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
-        + f"- Update `{targets_md}` with ranked, code-backed leads citing exact `shared/site-repo/src/<file>:<line>` hits, "
-        + "authz seams, dark-launch feature flags, GraphQL mutations, and DOM sinks for live verification, then stop.\n\n"
+        + "Keep this offline index concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
+        + f"- Index `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
+        + f"- Update `{targets_md}` with a **strictly factual, unranked code & doc inventory**: endpoints, HTTP methods, request/response field names, auth headers, feature flags, GraphQL ops, DOM sinks, and verbatim doc quotes with exact `file:line` citations.\n"
+        + "- **DO NOT speculate offline:** NEVER invent milestone/rung numbers (`Rung 1/2/3/4`), NEVER label any lead 'most likely' or 'intended privileged channel', and NEVER prescribe untested copy-paste JSON/header exploit payloads (leave all prioritization and payload construction to live `web_deep`).\n\n"
         + preview
         + "\n"
     )

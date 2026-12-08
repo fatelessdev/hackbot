@@ -636,3 +636,497 @@ def test_stage0_persists_well_known_docs_html_to_site_repo_pages(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_turn47_web_broad_50kb_gate_and_factual_prompt(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.surfaces.web import site_repo
+
+    tid, _tok = _seed_target_and_run(store, tmp_cfg, "https://small-js.example/", run_id="run_t47_broad")
+    js_dir = tmp_cfg.work_dir / tid / "shared" / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    # 6 KB script mentioning /api/v1/* (similar to Tarnblisset/Gablewrick/Ferrymoor) must NOT trigger web_broad
+    (js_dir / "app.js").write_text(
+        "async function load(){ return fetch('/api/v1/cases'); }\n" + ("// pad\n" * 600),
+        encoding="utf-8",
+    )
+    meta = site_repo.materialize_site_repo(store, tmp_cfg, tid)
+    assert meta["total_src_bytes"] < site_repo.MIN_OFFLINE_DECOMPILE_BYTES
+    assert site_repo.MIN_OFFLINE_DECOMPILE_BYTES == 50_000
+    assert site_repo.should_run_offline_decompile(meta) is False
+
+    # Factual prompt explicitly forbids Rung guesses / exploit rankings
+    t_row = store.get_target(tid)
+    brief = site_repo.build_decompile_first_message(
+        tmp_cfg, store, run={"role": "web_broad"}, target=t_row, base_text="BASE"
+    )
+    assert brief is not None
+    assert "DO NOT speculate offline" in brief and "Rung 1/2/3/4" in brief
+    assert "factual" in brief.lower()
+
+    # >= 50 KB SPA bundle triggers web_broad
+    (js_dir / "vendor.js").write_text("const BIG = '" + ("x" * 52_000) + "';\n", encoding="utf-8")
+    meta_big = site_repo.materialize_site_repo(store, tmp_cfg, tid)
+    assert site_repo.should_run_offline_decompile(meta_big) is True
+
+
+def test_turn47_proxy_passively_harvests_actor_objects(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    class ApiHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps({"case_id": "case_9a8b7c6d", "document_id": "doc_11223344"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tid, _tok = _seed_target_and_run(store, tmp_cfg, base_url, run_id="run_t47_obj")
+        store.save_session(tid, "user_a", cookies={"sid": "alice"}, headers={}, status="valid")
+        proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
+
+        async def _run() -> None:
+            await proxy.start()
+            try:
+                import httpx
+
+                async with httpx.AsyncClient(proxy=proxy.url, trust_env=False) as client:
+                    r1 = await client.get(f"{base_url}/api/v1/cases", headers={"X-HB-Actor": "user_a"})
+                    assert r1.status_code == 200
+                    # Unauth traffic must NOT harvest into actor_objects
+                    r2 = await client.get(f"{base_url}/api/v1/public", headers={"X-HB-Actor": "unauth"})
+                    assert r2.status_code == 200
+            finally:
+                await proxy.stop()
+
+        asyncio.run(_run())
+        objs = store.list_actor_objects(tid)
+        by_actor = {(r["actor"], r["value"]) for r in objs}
+        assert ("user_a", "case_9a8b7c6d") in by_actor
+        assert ("user_a", "doc_11223344") in by_actor
+        assert not any(a == "unauth" for a, _ in by_actor)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import gzip
+    from hackbot.surfaces.web.driver import WebSurfaceDriver
+    from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
+
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://fg-t47.example/", run_id="run_t47_fg")
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    for fid, actor, status, req_b, resp_b in (
+        ("flow_proof_1", "user_b", 200, '{"id":"case_1"}', '{"secret":"leaked_value_123"}'),
+        ("flow_ctrl_1", "user_b", 403, '{"id":"case_1"}', '{"error":"forbidden"}'),
+    ):
+        fpath = tmp_cfg.flows_dir / f"{fid}.json.gz"
+        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+            gz.write(
+                json.dumps(
+                    {
+                        "url": "https://fg-t47.example/api/v1/cases/case_1",
+                        "method": "POST",
+                        "actor": actor,
+                        "status": status,
+                        "request_body": req_b,
+                        "response_body": resp_b,
+                    }
+                )
+            )
+        store.insert_observation(
+            Observation(
+                flow_id=fid,
+                ts="2026-12-08T08:00:00Z",
+                target_id=tid,
+                actor_profile=actor,
+                host="fg-t47.example",
+                method="POST",
+                path_shape="/api/v1/cases/{id}",
+                status=status,
+                content_type="application/json",
+                body_hash=f"h_{fid}",
+                body_len=6,  # intentionally stale vs actual response_body len
+                flow_file_ref=str(fpath),
+                entities_json='{"signals":["CROSS_ACTOR"]}',
+                scope_status="in_scope",
+            )
+        )
+
+    # Create two overlapping candidates sharing flow_proof_1
+    run_row = store.get_run("run_t47_fg")
+    assert run_row is not None
+    cid1 = store.add_candidate(
+        target_id=tid,
+        reporter=run_row,
+        title="Primary IDOR",
+        locations=["POST /api/v1/cases/{id}"],
+        shipped_version="live",
+        attacker_story="Cross-tenant read",
+    )
+    cid2 = store.add_candidate(
+        target_id=tid,
+        reporter=run_row,
+        title="Duplicate IDOR",
+        locations=["POST /api/v1/cases/{id}"],
+        shipped_version="live",
+        attacker_story="Cross-tenant read",
+    )
+    for cid in (cid1, cid2):
+        store.add_verdict(
+            cand_id=cid,
+            run=run_row,
+            verdict="proved",
+            reason="Proved",
+            proof_artifacts_json=json.dumps({"proof_flows": ["flow_proof_1"], "control_flows": ["flow_ctrl_1"]}),
+            severity="high",
+            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+            cwe="CWE-639",
+        )
+
+    draft_md = "# Duplicate IDOR\n\nDigest 9307...e10c leaked.\n"
+    store.set_draft(cand_id=cid2, run_id="run_t47_fg", title="Duplicate IDOR", markdown=draft_md)
+
+    fg_run = Run(
+        run_id="run_t47_fg_gate",
+        target_id=tid,
+        role="final_gate",
+        harness="droid",
+        model_id="test",
+        model_family="gemini",
+        script_mode="on",
+        status="running",
+        cap_token_hash=hash_cap_token("tok_t47_fg_gate"),
+        started_at=utc_now_iso(),
+        last_progress_at=utc_now_iso(),
+    )
+    store.insert_run(fg_run)
+    cand2_row = store.get_candidate(cid2)
+    fg_run_row = store.get_run("run_t47_fg_gate")
+    assert cand2_row is not None and fg_run_row is not None
+
+    msg = prepare_final_gate_candidate(store, tmp_cfg, tid, cand2_row, fg_run_row)
+    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json"
+    assert ev_path.is_file()
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert len(ev["proof_flows"]) == 1
+    assert ev["proof_flows"][0]["body_len"] == len('{"secret":"leaked_value_123"}')
+    assert ev["proof_flows"][0]["ts"] == "2026-12-08T08:00:00Z"
+    assert len(ev["control_flows"]) == 1
+    assert any(o["cand_id"] == cid1 for o in ev["overlapping_candidates"])
+    assert ev["draft_lint"]["ok"] is False
+    assert any(i["kind"] == "truncated_hex" for i in ev["draft_lint"]["issues"])
+    assert f"evidence-{cid2}.json" in msg and "do NOT anchor on hunter `shared/attack-targets.md`" in msg
+
+    # lint_report_text catches CVSS/Severity mismatch and warns on missing §8 sections
+    mismatch = web_ops.lint_report_text(
+        "# Finding\n\nSeverity: Low\nCVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N\n\nSummary line.\nDetail line.\n"
+    )
+    assert mismatch["ok"] is False
+    assert any(i["kind"] == "cvss_severity_mismatch" for i in mismatch["issues"])
+    assert any("missing recommended §8 section" in w for w in mismatch.get("warnings", []))
+
+    # validate_proof rejects overlap between proof_flows and control_flows
+    drv = WebSurfaceDriver()
+    with pytest.raises(ValueError, match="proof_flows and control_flows must be disjoint"):
+        drv.validate_proof(
+            tmp_cfg,
+            store,
+            run_row,
+            cand2_row,
+            {"proof_flows": ["flow_proof_1"], "control_flows": ["flow_proof_1"]},
+        )
+
+    # _op_verdict gives clear error when YAML frontmatter fences are missing
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
+    bad_v = tmp_cfg.work_dir / tid / "notes" / "web_deep" / "verdict-bad.md"
+    bad_v.parent.mkdir(parents=True, exist_ok=True)
+    bad_v.write_text("# Verdict\nNo YAML frontmatter here.\n", encoding="utf-8")
+    vres = gw.handle_rpc({"token": tok, "op": "verdict", "cand_id": cid1, "verdict_file": str(bad_v)})
+    assert vres["ok"] is False and "missing YAML frontmatter" in vres["error"]
+
+
+def test_turn47_stage0_robots_race_noop_autorize_public_json_and_fk_graft(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hackbot.surfaces.web import race as web_race
+    from hackbot.surfaces.web.sweep import ParameterSweeper
+
+    # 1. Stage-0 saves /robots.txt as robots.txt (never robots.txt.txt)
+    class RobotsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/robots.txt":
+                raw = b"User-agent: *\nDisallow: /internal\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            raw = b"<html><body>home</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RobotsHandler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tid_r, _ = _seed_target_and_run(store, tmp_cfg, base_url, run_id="run_t47_rob")
+        monkeypatch.setattr(stage0, "_resolve_bin", lambda _p: None)
+        monkeypatch.setattr(stage0.BrowserABroker, "run_action", lambda self, *a, **kw: {"ok": True, "flow_ids": [], "dom_text": ""})
+        stage0.collect_live_stage0(store, tmp_cfg, tid_r, enable_network=True, allow_local_fixture_scope=True, max_well_known=5)
+        pages_dir = tmp_cfg.work_dir / tid_r / "shared" / "site-repo" / "pages"
+        assert (pages_dir / "robots.txt").is_file()
+        assert not (pages_dir / "robots.txt.txt").exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. race.py suppresses RACE_MULTI_SUCCESS on negative noop 2xx JSON, but keeps it on genuine 2xx
+    tid_rc, tok_rc = _seed_target_and_run(store, tmp_cfg, "https://race-t47.example/", run_id="run_t47_rc")
+    store.save_session(tid_rc, "user_a", cookies={"s": "a"}, headers={}, status="valid")
+
+    async def noop_async_http(method: str, url: str, headers: dict[str, str], body: Any) -> dict[str, Any]:
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"replacement_available": false}'}
+
+    gw_noop = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        async_http_transport=noop_async_http,
+        dns_resolver=lambda host, port=443, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    rc_noop = gw_noop.handle_rpc(
+        {"token": tok_rc, "op": "race", "url": "https://race-t47.example/api/v1/replace", "method": "POST", "actor": "user_a", "count": 4}
+    )
+    assert rc_noop["ok"] is True and rc_noop["success_count"] == 4
+    assert not any(s.startswith("RACE_MULTI_SUCCESS") for s in rc_noop["signals"])
+
+    async def real_async_http(method: str, url: str, headers: dict[str, str], body: Any) -> dict[str, Any]:
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"redeemed": true, "id": 42}'}
+
+    gw_real = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        async_http_transport=real_async_http,
+        dns_resolver=lambda host, port=443, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    rc_real = gw_real.handle_rpc(
+        {"token": tok_rc, "op": "race", "url": "https://race-t47.example/api/v1/redeem", "method": "POST", "actor": "user_a", "count": 3}
+    )
+    assert rc_real["ok"] is True and any(s == "RACE_MULTI_SUCCESS:3" for s in rc_real["signals"])
+
+    # 3. autorize_replay classifies public unauth 200 JSON /api/v1/health under public_count
+    import gzip
+
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://sweeper-t47.example/", run_id="run_t47_sw")
+    store.save_session(tid, "user_a", cookies={"s": "a"}, headers={}, status="valid")
+    store.save_session(tid, "user_b", cookies={"s": "b"}, headers={}, status="valid")
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    hfpath = tmp_cfg.flows_dir / "flow_health_1.json.gz"
+    with gzip.open(hfpath, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps({"url": "https://sweeper-t47.example/api/v1/health", "method": "GET", "status": 200, "response_body": '{"status":"ok"}'}))
+    store.insert_observation(
+        Observation(
+            flow_id="flow_health_1",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_a",
+            host="sweeper-t47.example",
+            method="GET",
+            path_shape="/api/v1/health",
+            status=200,
+            content_type="application/json",
+            body_hash="hb1",
+            body_len=15,
+            flow_file_ref=str(hfpath),
+            entities_json="{}",
+            scope_status="in_scope",
+        )
+    )
+    sweeper = ParameterSweeper(store)
+
+    def health_caller(actor: str, method: str, url: str, body: Any) -> dict[str, Any]:
+        return {"ok": True, "status": 200, "body": '{"status":"ok"}', "flow_id": f"f_{actor}"}
+
+    ares = sweeper.autorize_replay(tid, health_caller, owner_actor="user_a", probe_actors=("unauth", "user_b"))
+    assert ares["public_count"] == 1 and ares["suspicious_count"] == 0
+
+    # 4. fk-graft auto-sets Content-Type: application/json and fails loud on 415
+    from hackbot.core.models import ActorObject
+
+    store.insert_actor_object(
+        ActorObject(
+            obj_id="obj_t47_1",
+            target_id=tid,
+            actor="user_a",
+            entity_type="case",
+            field_name="case_id",
+            value="case_owner_1",
+            created_at=utc_now_iso(),
+        )
+    )
+    seen_headers: list[dict[str, str]] = []
+
+    def fk_transport(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        seen_headers.append(dict(headers))
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok":true}'}
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=fk_transport,
+        dns_resolver=lambda host, port=443, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    fk_ok = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "sweep",
+            "mode": "fk-graft",
+            "url": "https://sweeper-t47.example/api/v1/transfers",
+            "method": "POST",
+            "body": '{"case_id": "case_mine"}',
+        }
+    )
+    assert fk_ok["ok"] is True and fk_ok["grafted_fields"][0]["field"] == "case_id"
+    assert fk_ok["grafted_fields"][0]["to"] == "case_owner_1"
+    assert any(h.get("Content-Type") == "application/json" for h in seen_headers)
+
+    gw_415 = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=lambda *a, **k: {"status": 415, "headers": {"content-type": "application/json"}, "body": '{"error":"unsupported"}'},
+        dns_resolver=lambda host, port=443, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    fk_415 = gw_415.handle_rpc(
+        {
+            "token": tok,
+            "op": "sweep",
+            "mode": "fk-graft",
+            "url": "https://sweeper-t47.example/api/v1/transfers",
+            "method": "POST",
+            "body": '{"case_id": "case_mine"}',
+        }
+    )
+    assert fk_415["ok"] is False and "415" in str(fk_415.get("error", ""))
+
+
+def test_turn47_req_validation_probe_truncation_early_stop_and_obs_fidelity(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import gzip
+    from hackbot.cli import HbError
+
+    parser = build_parser()
+    # 1. --max-body default bumped to 16384
+    parsed_ok = parser.parse_args(["req", "GET", "https://example.com/"])
+    assert parsed_ok.max_body == 16384
+
+    # 2. Invalid --json rejected before sending
+    parsed_bad_json = parser.parse_args(["req", "POST", "https://example.com/", "--json", "undefined"])
+    with pytest.raises(HbError, match="invalid --json payload"):
+        _req_cmd(parsed_bad_json)
+
+    # 3. Conflicting body flags rejected
+    parsed_conflict = parser.parse_args(["req", "POST", "https://example.com/", "--json", '{"a":1}', "--body", "raw"])
+    with pytest.raises(HbError, match="conflicting body flags"):
+        _req_cmd(parsed_conflict)
+
+    # 4. hb probe reports supplied/truncated and early-stops on 3 identical 401 header collapses
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://probe-t47.example/", run_id="run_t47_prb")
+    store.save_session(tid, "user_a", cookies={"s": "1"}, headers={}, status="valid")
+    calls = {"n": 0}
+
+    def auth_gated_transport(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        calls["n"] += 1
+        return {"status": 401, "headers": {"content-type": "application/json"}, "body": '{"error":"unauthorized"}'}
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=auth_gated_transport,
+        dns_resolver=lambda host, port=443, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    fake_clock = {"t": 1000.0}
+    def _tick() -> float:
+        fake_clock["t"] += 2.0
+        return fake_clock["t"]
+    gw.guard.clock = _tick
+    pr_hdr = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "probe",
+            "url": "https://probe-t47.example/api/v1/admin",
+            "header_name": "X-Role",
+            "values": [f"v{i}" for i in range(30)],
+        }
+    )
+    assert pr_hdr["ok"] is True
+    assert pr_hdr["supplied"] == 30 and pr_hdr["truncated"] is True
+    assert pr_hdr["total_sent"] == 3 and pr_hdr["stopped_reason"] == "auth_gated_early_stop"
+
+    pr_paths = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "probe",
+            "url": "https://probe-t47.example/api",
+            "paths": [f"p{i}" for i in range(45)],
+        }
+    )
+    assert pr_paths["ok"] is True and pr_paths["supplied"] == 45 and pr_paths["truncated"] is True
+
+    # 5. obs get returns ts + accurate body_len on flow, and obs list --body-grep matches request_body
+    tmp_cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    fpath = tmp_cfg.flows_dir / "flow_reqgrep_1.json.gz"
+    resp_body = '{"status":"accepted","detail":"ok"}'
+    with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+        gz.write(
+            json.dumps(
+                {
+                    "url": "https://probe-t47.example/api/v1/import",
+                    "method": "POST",
+                    "actor": "user_a",
+                    "status": 200,
+                    "request_body": '{"marker":"unique_req_needle_987"}',
+                    "response_body": resp_body,
+                }
+            )
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_reqgrep_1",
+            ts="2026-12-08T09:00:00Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="probe-t47.example",
+            method="POST",
+            path_shape="/api/v1/import",
+            status=200,
+            content_type="application/json",
+            body_hash="h_reqgrep",
+            body_len=6,
+            flow_file_ref=str(fpath),
+            entities_json="{}",
+            scope_status="in_scope",
+        )
+    )
+    og = gw.handle_rpc({"token": tok, "op": "obs", "action": "get", "flow_id": "flow_reqgrep_1"})
+    assert og["ok"] is True
+    assert og["flow"]["ts"] == "2026-12-08T09:00:00Z"
+    assert og["flow"]["body_len"] == len(resp_body.encode("utf-8"))
+
+    ol = gw.handle_rpc({"token": tok, "op": "obs", "action": "list", "body_grep": "unique_req_needle_987"})
+    assert ol["ok"] is True and len(ol["observations"]) == 1 and ol["observations"][0]["flow_id"] == "flow_reqgrep_1"

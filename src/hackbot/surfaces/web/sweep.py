@@ -309,7 +309,26 @@ class ParameterSweeper:
         """Graft `from_actor`'s foreign-key IDs into the request body, send it as `as_actor`, and read back
         for `from_actor`'s canary (the gateway's `CANARY_LEAK` signal confirms cross-tenant reach)."""
         owner_objs = self.store.list_actor_objects(target_id, actor=from_actor)
-        grafted_body, grafted_fields = graft_ids_into_body(base_body, owner_objs)
+        # Preserve dict JSON payloads so http_caller infers Content-Type: application/json cleanly
+        parsed_base = base_body
+        if isinstance(base_body, str) and base_body.lstrip().startswith(("{", "[")):
+            try:
+                parsed_base = json.loads(base_body)
+            except ValueError:
+                parsed_base = base_body
+        grafted_body, grafted_fields = graft_ids_into_body(parsed_base, owner_objs)
+        if not grafted_fields:
+            return {
+                "from_actor": from_actor,
+                "as_actor": as_actor,
+                "grafted_fields": [],
+                "flow_id": None,
+                "status": None,
+                "error": None,
+                "signals": [],
+                "skipped": True,
+                "cross_tenant_write": None,
+            }
         reply = http_caller(as_actor, base_method, base_url, grafted_body)
         out: dict[str, Any] = {
             "from_actor": from_actor,
@@ -545,7 +564,8 @@ class ParameterSweeper:
             unauth_ct = ep_cts.get("unauth", str(ep.get("content_type") or "").lower())
             is_html = "text/html" in unauth_ct or unauth_body.lstrip().lower().startswith(("<!doctype html", "<html"))
 
-            if unauth_2xx and is_html and not has_id_segment:
+            unauth_same_as_owner = bool(unauth_res and unauth_res.get("same_as_owner"))
+            if unauth_2xx and not has_id_segment and (is_html or unauth_same_as_owner):
                 public_count += 1
                 continue
 

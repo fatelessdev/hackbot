@@ -25,9 +25,10 @@ Submit via `hb verdict <N> <notes>/verdict-<N>.md`:
   - If **hallucinated / fake / nonexistent** → leave `primitive_summary = null` so fake noise NEVER reaches Pass B!
 
 ## 3. Final Filing Gate (`final_gate` — Fresh Neon Per Finding)
-1. Audit raw evidence independently via `hb scope`, `hb candidate list`, `hb candidate show <N>`, `hb obs get <id1> <id2> --brief` (omit `--brief` for full headers/body), `hb jwt inspect --token <jwt>` (read-only), and `hb cvss <vector>` — do not trust upstream prose.
-2. Run `hb report lint report-<N>.md` to confirm strict redaction (zero local paths, zero pseudo-headers, zero live tokens/emails), authoritative Severity/CVSS 3.1/CWE in `report-<N>.md`, and triager-ready reproduction steps.
-3. Write `verdict-<N>.md` with YAML frontmatter (`verdict`, `proof_flows`, `control_flows`, `severity`, `cvss`, `cwe`, `reason` — e.g. `---\nverdict: proved\nproof_flows: [flow_...]\ncontrol_flows: [flow_...]\nseverity: high\ncvss: "CVSS:3.1/..."\ncwe: CWE-...\nreason: "..."\n---`), then run `hb verdict <N> verdict-<N>.md`:
+1. Start by reading the pre-assembled `evidence-<N>.json` (contains raw `proof_flows`, `control_flows`, `draft_lint`, and `overlapping_candidates` for duplicate/chain checks). Use `hb obs get <id1> <id2>` only for extra flows not already in the pack, plus `hb scope`, `hb jwt inspect --token <jwt>`, and `hb cvss <vector>`. Do not anchor on hunter prose (`shared/attack-targets.md` or `shared/primitives.md`).
+2. Stay focused (`<= 12` tool calls): verify the specific candidate's proof, control, scope, and CVSS. If impact or policy is borderline or you start chasing unrelated routes, file `--file hold --hold-reason "..."` instead of running an open-ended hunt.
+3. Run `hb report lint report-<N>.md` to confirm strict redaction (zero local paths, zero pseudo-headers, zero live tokens/emails, zero truncated hashes), valid CVSS/Severity match, and triager-ready §8 reproduction steps.
+4. Write `verdict-<N>.md` with YAML frontmatter (`verdict`, `proof_flows`, `control_flows`, `severity`, `cvss`, `cwe`, `reason` — e.g. `---\nverdict: proved\nproof_flows: [flow_...]\ncontrol_flows: [flow_...]\nseverity: high\ncvss: "CVSS:3.1/..."\ncwe: CWE-...\nreason: "..."\n---`), then run `hb verdict <N> verdict-<N>.md`:
    - `--report report-<N>.md --file approve` **only** if you would stake your own reputation on filing as-is before the 10-minute auto-submit timer.
-   - `--report report-<N>.md --file hold --hold-reason "..."` for any policy ambiguity, possible duplicate, or borderline impact.
+   - `--report report-<N>.md --file hold --hold-reason "..."` for any policy ambiguity, possible duplicate/root-cause overlap, or borderline impact.
    - `hb verdict <N> drop --rule <rule> --reason "..."` (or `unproved --reason "..."`) if invalid or unproven.

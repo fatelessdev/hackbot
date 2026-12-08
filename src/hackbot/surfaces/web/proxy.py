@@ -824,6 +824,53 @@ class WebScopeProxy:
             scope_status="in_scope",
         )
         self.store.insert_observation(obs)
+        # Passively harvest resource IDs returned in authenticated 2xx JSON responses into `actor_objects`
+        # so `hb obj list` and `hb sweep --mode fk-graft` work automatically with zero manual `hb obj add`.
+        if (
+            auto_ids
+            and 200 <= status < 300
+            and actor
+            and actor.lower() != "unauth"
+            and not actor.lower().startswith("auth_")
+        ):
+            try:
+                from hackbot.core.models import ActorObject
+
+                existing_objs = self.store.list_actor_objects(self.target_id, actor=actor)
+                if len(existing_objs) < 100:
+                    seen_pairs = {(str(o["field_name"]), str(o["value"])) for o in existing_objs}
+                    entity_hint = next(
+                        (seg for seg in reversed((pu.path or "/").strip("/").split("/")) if seg and not seg.startswith("{")),
+                        "resource",
+                    )[:48]
+                    added_here = 0
+                    for item in auto_ids:
+                        if added_here >= 6 or len(existing_objs) + added_here >= 100:
+                            break
+                        raw_field = str(item.get("field") or "id").split(".")[-1].split("[")[0].strip()
+                        val = str(item.get("value") or "").strip()
+                        if not raw_field or len(val) < 3 or val.lower() in ("true", "false", "null", "none"):
+                            continue
+                        if (raw_field, val) in seen_pairs:
+                            continue
+                        seen_pairs.add((raw_field, val))
+                        self.store.insert_actor_object(
+                            ActorObject(
+                                obj_id=new_ulid("obj_"),
+                                target_id=self.target_id,
+                                actor=actor,
+                                entity_type=entity_hint,
+                                field_name=raw_field,
+                                value=val,
+                                parent_org_id=None,
+                                read_verify_flow_id=flow_id,
+                                canary_token=None,
+                                created_at=obs.ts,
+                            )
+                        )
+                        added_here += 1
+            except Exception:
+                pass
         # Passively stitch ID-chained multi-step workflows from native proxy traffic (Add-On A).
         if method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
             try:

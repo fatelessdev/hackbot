@@ -324,7 +324,7 @@ def test_obs_batch_filters_session_import_probe_sweep_fact_and_evidence_index(
     assert "user_a" in sw_mat["matrix"] and "unauth" in sw_mat["matrix"]
     assert "auth_inferred1" not in sw_mat["matrix"] and "user_expired" not in sw_mat["matrix"]
     fk_empty = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "fk-graft", "url": "https://api.example.com/api/v1/items", "method": "POST", "body": '{"unrelated":1}'})
-    assert fk_empty["ok"] is True and "warning" in fk_empty
+    assert fk_empty["ok"] is False and fk_empty.get("skipped") is True and fk_empty.get("cross_tenant_write") is None and "no matching" in str(fk_empty.get("error", ""))
 
     # 5. hb probe collapses soft-404/SPA wildcard paths while surfacing real /admin hit + header bypass
     p_paths = gw.handle_rpc({"token": tok, "op": "probe", "url": "https://api.example.com/api/v1", "paths": ["missing", "admin"]})

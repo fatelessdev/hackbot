@@ -156,8 +156,29 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "statuses": statuses,
     }
 
+    _NOOP_FALSE_KEYS = frozenset(
+        {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
+    )
+
+    def _is_negative_noop_2xx(rbody: str) -> bool:
+        s = (rbody or "").strip()
+        if not s or s in ("{}", "[]", "null", "false"):
+            return True
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                return False
+            if isinstance(parsed, dict):
+                if not parsed:
+                    return True
+                if any(k in parsed and parsed[k] is False for k in _NOOP_FALSE_KEYS):
+                    return True
+        return False
+
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
+    substantive_success = 0
     for i, resp in enumerate(raw):
         if isinstance(resp, BaseException):
             results.append({"index": i, "error": str(resp)})
@@ -167,6 +188,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
+            if not _is_negative_noop_2xx(rbody):
+                substantive_success += 1
         flow_id = _persist_race_flow(
             handler, target_id, str(run["role"]), actor, method, url, headers, body, resp, burst_meta=burst_meta
         )
@@ -182,8 +205,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         )
 
     signals: list[str] = []
-    if len(success) >= 2:
-        signals.append(f"RACE_MULTI_SUCCESS:{len(success)}")
+    if substantive_success >= 2:
+        signals.append(f"RACE_MULTI_SUCCESS:{substantive_success}")
     if len(success_body_hashes) >= 2:
         signals.append(f"RACE_DISTINCT_2XX_BODIES:{len(success_body_hashes)}")
     handler.store.append_event(

@@ -240,18 +240,53 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw_bearer", re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)),
     ("raw_cookie", re.compile(r"\b(?:Cookie|Set-Cookie)\s*:\s*[^\n]*(?:session|sid|token|auth)=[A-Za-z0-9._~+/=-]{16,}", re.I)),
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("truncated_hex", re.compile(r"\b[0-9a-f]{4,}\.\.\.[0-9a-f]{3,}\b", re.I)),
 )
+_CVSS_VEC_RE = re.compile(r"\bCVSS:3\.[01]/[A-Z:/]+\b")
+_DECLARED_SEV_RE = re.compile(r"(?im)^[\s>*-]*(?:\*\*)?severity(?:\*\*)?\s*[:\-—]\s*(?:\*\*)?(low|medium|high|critical)\b")
 
 
 def lint_report_text(markdown: str) -> dict[str, Any]:
-    """Check a draft/final vulnerability report for leaked local paths, pseudo-headers, raw tokens/cookies, and private keys."""
+    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, CVSS/severity mismatch, and §8 sections."""
+    text = markdown or ""
     findings: list[dict[str, Any]] = []
-    for lineno, line in enumerate((markdown or "").splitlines(), 1):
+    for lineno, line in enumerate(text.splitlines(), 1):
         for kind, pat in _LINT_PATTERNS:
             m = pat.search(line)
             if m:
                 findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
-    return {"ok": len(findings) == 0, "clean": len(findings) == 0, "issue_count": len(findings), "issues": findings}
+
+    # Cross-check CVSS 3.1 vector vs declared Severity label when both appear in the report (parity with hb verdict)
+    vec_m = _CVSS_VEC_RE.search(text)
+    sev_m = _DECLARED_SEV_RE.search(text)
+    if vec_m and sev_m:
+        from hackbot.core import cvss as _cvss
+
+        declared_sev = sev_m.group(1).lower()
+        why = _cvss.check(declared_sev, vec_m.group(0))
+        if why:
+            findings.append({"line": 0, "kind": "cvss_severity_mismatch", "match": why[:160]})
+
+    # Advisory §8 structure warnings (non-blocking for minimal snippets, surfaced clearly to hunters & final_gate)
+    low = text.lower()
+    warnings: list[str] = []
+    if len(text.splitlines()) >= 6:
+        for label, tokens in (
+            ("Severity / CVSS / CWE", ("cvss:", "cwe-")),
+            ("Steps to Reproduce", ("steps to reproduce", "reproduction")),
+            ("Negative Control", ("negative control", "control:")),
+            ("Impact", ("impact",)),
+        ):
+            if not any(tok in low for tok in tokens):
+                warnings.append(f"missing recommended §8 section: {label}")
+
+    return {
+        "ok": len(findings) == 0,
+        "clean": len(findings) == 0,
+        "issue_count": len(findings),
+        "issues": findings,
+        **({"warnings": warnings} if warnings else {}),
+    }
 
 
 def filter_security_headers(headers: dict[str, Any]) -> dict[str, str]:
