@@ -129,7 +129,9 @@ class Fact:
     superseded_by: str | None = None
 
 
-# facts.fact_kind (v8 DDL — covers general web/code/API bounty taxonomy plus ruled-out dead ends)
+import re
+
+# Recommended canonical fact_kind slugs (any clean lowercase slug matching FACT_KIND_RE is accepted).
 FACT_KINDS: tuple[str, ...] = (
     "policy",
     "waf",
@@ -145,6 +147,7 @@ FACT_KINDS: tuple[str, ...] = (
     "massassign",
     "workflow",
     "crypto",
+    "credential",
     "endpoint",
     "sink",
     "gate",
@@ -152,6 +155,15 @@ FACT_KINDS: tuple[str, ...] = (
     "unknown",
     "primitive",
 )
+FACT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def normalize_fact_kind(raw: str) -> str:
+    """Validate and normalize a durable fact_kind slug (lowercase `[a-z][a-z0-9_-]{0,31}`)."""
+    kind = str(raw or "").strip().lower()
+    if not FACT_KIND_RE.match(kind):
+        raise ValueError(f"fact_kind must be a lowercase slug (^[a-z][a-z0-9_-]{{0,31}}$), got {raw!r}")
+    return kind
 
 
 def severity_floor(campaign_mode: str) -> str:

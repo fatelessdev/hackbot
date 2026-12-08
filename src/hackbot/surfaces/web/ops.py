@@ -316,13 +316,26 @@ def page_evidence_index(
     offset: int = 0,
     limit: int = 25,
 ) -> dict[str, Any]:
-    """REA summary-first retained evidence index paging (`routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|forms`)."""
+    """REA summary-first retained evidence index paging (`all|routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|forms|pages`)."""
     t = store.get_target(target_id)
     if t is None:
         return {"ok": False, "error": f"target {target_id} not found"}
     p = store.get_program(str(t["program_id"]))
     lim = max(1, min(int(limit), 100))
     off = max(0, int(offset))
+
+    if collection == "all":
+        summary: dict[str, int] = {}
+        for col_name in ("routes", "forms", "pages", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns"):
+            sub = page_evidence_index(store, target_id, col_name, filter_str=filter_str, offset=0, limit=1)
+            summary[col_name] = int(sub.get("total") or 0) if sub.get("ok") else 0
+        return {
+            "ok": True,
+            "collection": "all",
+            "counts": summary,
+            "total": sum(summary.values()),
+            "hint": "Pass a collection name (e.g. `hb evidence-index routes|forms|pages|flows|objects|unknowns`) to inspect items.",
+        }
 
     if collection == "flows":
         # Full SQL-backed count & pagination (no silent 500-row cap!)
@@ -361,10 +374,19 @@ def page_evidence_index(
             + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
             for f in forms
         ]
+    elif collection == "pages":
+        pages_idx = Path(str(t["shared_folder"])) / "site-repo" / "pages" / "index.json"
+        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
+        pages_list = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
+        items = [
+            f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
+            for pg in pages_list
+            if isinstance(pg, dict)
+        ]
     else:
         return {
             "ok": False,
-            "error": f"invalid collection {collection!r}; choose from routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms",
+            "error": f"invalid collection {collection!r}; choose from all, routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms, pages",
         }
 
     if filter_str:

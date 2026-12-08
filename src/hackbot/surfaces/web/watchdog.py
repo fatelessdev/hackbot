@@ -73,6 +73,7 @@ def _underexplored_2xx_endpoints(store: "HuntStore", target_id: str, *, until_is
         SELECT method, path_shape, body_hash, COUNT(*) AS c
         FROM observations
         WHERE target_id = ? AND ts <= ? AND status BETWEEN 200 AND 299
+          AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
           AND path_shape NOT LIKE '%.css' AND path_shape NOT LIKE '%.png'
           AND path_shape NOT LIKE '%.ico' AND path_shape NOT LIKE '%.svg'
         GROUP BY method, path_shape

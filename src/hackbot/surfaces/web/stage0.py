@@ -554,11 +554,37 @@ def collect_live_stage0(
                 return cur_u, r
             return cur_u, None
 
+        captured_pages: list[dict[str, Any]] = []
+        pages_dir = shared / "site-repo" / "pages"
+
+        def _save_captured_page(final_u: str, status_code: int, body_text: str, content_type: str = "") -> None:
+            if not body_text or len(captured_pages) >= 20:
+                return
+            path_part = urlparse(final_u).path or "/"
+            if any(p["path"] == path_part for p in captured_pages):
+                return
+            slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", path_part.strip("/")) or "index"
+            ext = ".json" if ("json" in content_type.lower() or body_text.lstrip().startswith(("{", "["))) else ".html"
+            pages_dir.mkdir(parents=True, exist_ok=True)
+            out_file = pages_dir / f"{slug[:80]}{ext}"
+            out_file.write_text(body_text[:131_072], encoding="utf-8", errors="replace")
+            captured_pages.append(
+                {
+                    "path": path_part,
+                    "url": final_u,
+                    "status": status_code,
+                    "bytes": len(body_text.encode("utf-8", errors="replace")),
+                    "file": str(out_file.relative_to(shared)),
+                }
+            )
+
         html_entrypages: list[str] = list(robots_entrypages)
         for seed in seed_urls[:max_seed_pages]:
             final_u, resp = _fetch_html_following_redirects(seed)
             if resp and 200 <= int(resp.get("status") or 0) < 300:
                 body = str(resp.get("body") or "")
+                ct_hdr = next((str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"), "")
+                _save_captured_page(final_u, int(resp.get("status") or 200), body, ct_hdr)
                 parsed_html = html_forms.extract_forms_and_links(final_u, body)
                 if parsed_html["forms"]:
                     discovered_forms = html_forms.merge_forms(discovered_forms, parsed_html["forms"])
@@ -569,13 +595,15 @@ def collect_live_stage0(
                     if checker.check_url(ep).allowed and ep not in html_entrypages:
                         html_entrypages.append(ep)
 
-        for ep_url in html_entrypages[:10]:
+        for ep_url in html_entrypages[:12]:
             final_u, resp = _fetch_html_following_redirects(ep_url)
             if resp and 200 <= int(resp.get("status") or 0) < 300:
                 ep_path = urlparse(final_u).path or "/"
                 if ep_path not in discovered_routes:
                     discovered_routes.append(ep_path)
                 body = str(resp.get("body") or "")
+                ct_hdr = next((str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"), "")
+                _save_captured_page(final_u, int(resp.get("status") or 200), body, ct_hdr)
                 parsed_ep = html_forms.extract_forms_and_links(final_u, body)
                 if parsed_ep["forms"]:
                     discovered_forms = html_forms.merge_forms(discovered_forms, parsed_ep["forms"])
@@ -586,6 +614,13 @@ def collect_live_stage0(
                 for js_u in [*_extract_script_urls(final_u, body), *parsed_ep["scripts"]]:
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
                         discovered_js_urls.append(js_u)
+
+        if captured_pages:
+            pages_dir.mkdir(parents=True, exist_ok=True)
+            (pages_dir / "index.json").write_text(
+                json.dumps({"pages": captured_pages, "count": len(captured_pages)}, indent=2, ensure_ascii=True),
+                encoding="utf-8",
+            )
 
         # Pull any JS URLs captured in SQLite observations (e.g., HAR flows loaded dynamically by Chromium)
         for obs in store.list_observations(target_id, limit=500):

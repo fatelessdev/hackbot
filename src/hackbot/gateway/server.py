@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation
+from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
@@ -759,7 +759,14 @@ class GatewayHandler(V7Ops):
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": cur_url, "error": str(exc)})
                     return {"ok": False, "error": f"ssrf denied: {exc}", "redirect_chain": chain}
-            resp = self.http_transport(cur_method, cur_url, headers, cur_body)
+            try:
+                resp = self.http_transport(cur_method, cur_url, headers, cur_body)
+            except Exception as exc:
+                self.store.append_event(
+                    "http_transport_error",
+                    {"target_id": target_id, "actor": actor, "url": cur_url, "error": str(exc)[:240]},
+                )
+                return {"ok": False, "error": f"transport_error: {exc}", "redirect_chain": chain}
             status = int(resp.get("status", 0))
             if is_waf_response(status, str(resp.get("body", ""))) or not follow_redirects or status not in _REDIRECT_STATUSES:
                 break
@@ -807,7 +814,8 @@ class GatewayHandler(V7Ops):
                 endpoint_429 = True
                 self.store.append_event("endpoint_429_cooldown", {"target_id": target_id, "host": hop_host, "path_shape": canonical_path_shape(cur_url)})
 
-        # >= 3 consecutive 401 or login-redirect responses trip the `session_expired` circuit breaker.
+        # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
+        # this actor previously succeeded (2xx), so probing a different auth domain never bricks a valid session.
         streak_key = (target_id, actor)
         loc_hdr = header_get(resp_headers, "location") or ""
         is_auth_fail = status == 401 or (
@@ -818,12 +826,18 @@ class GatewayHandler(V7Ops):
         )
         session_tripped = False
         if sess and is_auth_fail:
-            streak = self._auth_fail_streak.get(streak_key, 0) + 1
-            self._auth_fail_streak[streak_key] = streak
-            if streak >= 3:
-                session_tripped = True
-                self.store.set_session_status(target_id, actor, "expired")
-                self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
+            prior_ok = self.store.conn.execute(
+                "SELECT 1 FROM observations WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?) "
+                "AND path_shape = ? AND status BETWEEN 200 AND 299 LIMIT 1",
+                (target_id, actor, req_path_shape),
+            ).fetchone()
+            if prior_ok is not None:
+                streak = self._auth_fail_streak.get(streak_key, 0) + 1
+                self._auth_fail_streak[streak_key] = streak
+                if streak >= 3:
+                    session_tripped = True
+                    self.store.set_session_status(target_id, actor, "expired")
+                    self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
         elif not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
 
@@ -1546,9 +1560,10 @@ class GatewayHandler(V7Ops):
         if action == "brief":
             return {"ok": True, "brief_lines": self.store.compile_target_brief(tid)}
         if action == "add":
-            kind = str(payload.get("fact_kind", "architecture"))
-            if kind not in FACT_KINDS:
-                return {"ok": False, "error": f"fact_kind must be one of: {', '.join(FACT_KINDS)} (got {kind!r})"}
+            try:
+                kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
+            except ValueError as exc:
+                return {"ok": False, "error": f"{exc} (recommended: {', '.join(FACT_KINDS)})"}
             flow = payload.get("proof_flow_id")
             if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (str(flow),)).fetchone():
                 return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}

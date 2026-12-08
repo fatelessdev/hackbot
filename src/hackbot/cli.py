@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS
+from hackbot.core.models import FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
 
@@ -30,7 +30,7 @@ OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
-    "req", "probe", "crawl", "report", "sweep", "obs", "obj",
+    "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
     "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
@@ -762,10 +762,17 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     proxy_err = resp.headers.get("x-hb-proxy-error")
     disp_hdrs = raw_hdrs if args.raw_headers else strip_cdn_noise_headers(raw_hdrs)
     text_body = resp.text
+    if not proxy_err and flow_id is None and text_body.lstrip().startswith("{"):
+        try:
+            parsed_err = json.loads(text_body)
+            if isinstance(parsed_err, dict) and parsed_err.get("ok") is False and isinstance(parsed_err.get("error"), str):
+                proxy_err = parsed_err["error"]
+        except ValueError:
+            pass
     truncated = len(text_body) > max_body
     out: dict[str, Any] = {
         "ok": not bool(proxy_err),
-        **({"error": proxy_err} if proxy_err else {}),
+        **({"error": proxy_err, "proxy_blocked": True} if proxy_err else {}),
         "flow_id": flow_id,
         "actor": args.actor,
         "method": method,
@@ -810,12 +817,13 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
             else:
                 target_hint = None
                 actor = args.target_or_actor
+            raw_cookies = sys.stdin.read().strip() if getattr(args, "cookies_stdin", False) else args.cookies_json
             try:
-                cookies = json.loads(args.cookies_json) if args.cookies_json else {}
+                cookies = json.loads(raw_cookies) if raw_cookies else {}
             except ValueError as exc:
-                raise HbError(f"invalid --cookies-json: {exc}") from exc
+                raise HbError(f"invalid --cookies-json/--cookies-stdin: {exc}") from exc
             if not isinstance(cookies, dict):
-                raise HbError("--cookies-json must be a JSON object")
+                raise HbError("--cookies-json/--cookies-stdin must be a JSON object")
             headers = _parse_headers(args.header)
             return cl.call(
                 "session_set",
@@ -861,9 +869,10 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 actor = validate_actor_profile(args.actor)
             except ValueError as exc:
                 raise HbError(str(exc)) from exc
+            raw_cookies = sys.stdin.read().strip() if getattr(args, "cookies_stdin", False) else args.cookies_json
             try:
                 cookies, headers, jwt_raw = normalize_session_credentials(
-                    args.cookies_json,
+                    raw_cookies,
                     _parse_headers(args.header),
                 )
             except (ValueError, json.JSONDecodeError) as exc:
@@ -1007,7 +1016,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rq.add_argument("--form", default=None, help="Form-encoded request body (auto-sets Content-Type: application/x-www-form-urlencoded)")
     rq.add_argument("--body", default=None, help="Raw request body string")
     rq.add_argument("--body-file", default=None, help="Read request body from file")
-    rq.add_argument("--json-stdin", action="store_true", help="Read request body from stdin")
+    rq.add_argument("--json-stdin", "--stdin", dest="json_stdin", action="store_true", help="Read request body verbatim from stdin (zero shell quoting)")
     rq.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
     rq.add_argument("--csrf-from", default=None, help="Pre-GET relative path or URL to extract CSRF token + cookie")
     rq.add_argument("--csrf-header", default="X-CSRF-Token", help="Header name for --csrf-from token")
@@ -1038,11 +1047,14 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cr.add_argument("--max-pages", type=int, default=25, help="Max pages to crawl (1..50; default: 25)")
     cr.add_argument("--max-depth", type=int, default=2, help="Max BFS link depth (0..3; default: 2)")
 
-    # report lint
+    # report lint & cvss
     rp = _add("report", help="Lint a draft/final vulnerability report before filing")
     rp_sub = rp.add_subparsers(dest="sub", required=True)
     rp_l = rp_sub.add_parser("lint", help="Check report for local paths, pseudo-headers, raw tokens/cookies, or private keys")
     rp_l.add_argument("file", help="Path to markdown report file")
+
+    cv = _add("cvss", help="Compute exact CVSS 3.1 base score and severity band from a vector")
+    cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
 
     # sweep
     sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, or workflow sweep")
@@ -1100,6 +1112,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_sub = jwt_p.add_subparsers(dest="sub", required=True)
     jwt_i = jwt_sub.add_parser("inspect")
     jwt_i.add_argument("token", nargs="?", default=None)
+    jwt_i.add_argument("--token", dest="token_opt", default=None, help="JWT string to inspect")
     jwt_i.add_argument("--actor", default=None, help="Inspect JWT from a stored actor session (e.g. user_a)")
     jwt_t = jwt_sub.add_parser("tamper")
     jwt_t.add_argument("token", nargs="?", default=None)
@@ -1134,10 +1147,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_g.add_argument("--body", action="store_true", help="Return response body only")
     ob_g.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
-    _EI_COLLECTIONS = ("routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms")
+    _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
         "evidence-index",
-        help="Paginated structured query over routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms",
+        help="Paginated structured query over all, routes, forms, pages, graphql_ops, feature_flags, sinks, flows, objects, unknowns",
     )
     ei.add_argument("collection", nargs="?", default=None, choices=_EI_COLLECTIONS)
     ei.add_argument("--collection", dest="collection_opt", default=None, choices=_EI_COLLECTIONS)
@@ -1167,6 +1180,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_s.add_argument("target_or_actor", help="Actor name in sandbox (e.g. user_a), or target_id when 2 positional args are given")
     ses_s.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
     ses_s.add_argument("--cookies-json", default=None)
+    ses_s.add_argument("--cookies-stdin", action="store_true", help="Read cookies JSON object from stdin (zero shell quoting)")
     ses_s.add_argument("-H", "--header", action="append", default=[])
     ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
     ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
@@ -1180,10 +1194,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     fc_sub = fc.add_subparsers(dest="sub", required=True)
     fc_sub.add_parser("brief")
     fc_a = fc_sub.add_parser("add")
-    fc_a.add_argument("fact_kind", nargs="?", default=None, choices=FACT_KINDS, help="one of: " + ", ".join(FACT_KINDS))
+    fc_a.add_argument("fact_kind", nargs="?", default=None, help="lowercase slug (recommended: " + ", ".join(FACT_KINDS) + ")")
     fc_a.add_argument("summary", nargs="?", default=None)
-    fc_a.add_argument("--kind", dest="kind_opt", default=None, choices=FACT_KINDS)
-    fc_a.add_argument("--summary", dest="summary_opt", default=None)
+    fc_a.add_argument("--kind", dest="kind_opt", default=None, help="lowercase fact_kind slug")
+    fc_a.add_argument("--summary", "--text", dest="summary_opt", default=None)
     fc_a.add_argument("--commit", default=None)
     fc_a.add_argument("--flow", default=None)
     fc_l = fc_sub.add_parser("list")
@@ -1361,6 +1375,16 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return _req_cmd(args)
     if cmd == "report":
         return _report_cmd(args)
+    if cmd == "cvss":
+        from hackbot.core import cvss as cvss_mod
+
+        try:
+            norm = cvss_mod.normalize(args.vector)
+            score = cvss_mod.base_score(norm)
+            sev = cvss_mod.band(score)
+        except cvss_mod.CvssError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "vector": norm, "score": score, "severity": sev}
     if cmd == "probe":
         paths_list: list[str] | None = None
         if args.paths_file:
@@ -1436,7 +1460,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return cl.call("js_extract", path=_abs(args.path), diff_prev=bool(args.diff_prev))
     if cmd == "jwt":
         if args.sub == "inspect":
-            return cl.call("jwt", action="inspect", jwt=args.token, actor=args.actor)
+            tok = getattr(args, "token_opt", None) or args.token
+            return cl.call("jwt", action="inspect", jwt=tok, actor=args.actor)
         claims = json.loads(args.claims_json) if args.claims_json else None
         return cl.call(
             "jwt",
@@ -1477,18 +1502,20 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             summary=bool(getattr(args, "summary", False)),
         )
     if cmd == "evidence-index":
-        col = args.collection_opt or args.collection
-        if not col:
-            raise HbError("hb evidence-index requires a collection (routes|graphql_ops|feature_flags|sinks|flows|objects|unknowns|forms)")
+        col = args.collection_opt or args.collection or "all"
         return cl.call("evidence_index", collection=col, filter=args.filter, offset=args.offset, limit=args.limit)
     if cmd == "fact":
         if args.sub == "brief":
             return cl.call("fact", action="brief")
         if args.sub == "add":
-            kind = args.kind_opt or args.fact_kind
+            raw_kind = args.kind_opt or args.fact_kind
             summary = args.summary_opt or args.summary
-            if not kind or not summary:
+            if not raw_kind or not summary:
                 raise HbError("usage: hb fact add <kind> <summary>  OR  hb fact add --kind <kind> --summary <summary>")
+            try:
+                kind = normalize_fact_kind(raw_kind)
+            except ValueError as exc:
+                raise HbError(str(exc)) from exc
             return cl.call(
                 "fact", action="add", fact_kind=kind, summary=summary, commit_sha=args.commit, proof_flow_id=args.flow
             )

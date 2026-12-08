@@ -355,7 +355,7 @@ class V7Ops:
         return web_ops.page_evidence_index(
             self.store,
             str(run["target_id"]),
-            str(payload.get("collection") or "routes"),
+            str(payload.get("collection") or "all"),
             filter_str=payload.get("filter"),
             offset=int(payload.get("offset") or 0),
             limit=int(payload.get("limit") or 25),

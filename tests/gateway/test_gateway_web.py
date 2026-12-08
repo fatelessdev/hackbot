@@ -117,8 +117,8 @@ def test_hb_static_mounts_nothing_from_the_operators_home(tmp_cfg: HackbotConfig
     assert "/opt/hb-tools" in mounted
 
 
-# ---------------------------------------------------------------- facts: an agent learns the allowed kinds, not a SQL error
-@pytest.mark.parametrize(("kind", "flow", "needle"), [("root_cause", None, "policy, waf, patched, sibling, architecture, auth"), ("architecture", "flow_nope", "flow_nope")])
+# ---------------------------------------------------------------- facts: clean slug validation + actionable errors
+@pytest.mark.parametrize(("kind", "flow", "needle"), [("bad kind!", None, "policy, waf, patched, sibling, architecture, auth"), ("architecture", "flow_nope", "flow_nope")])
 def test_a_bad_fact_is_refused_with_a_reason_an_agent_can_act_on(store: HuntStore, tmp_cfg: HackbotConfig, kind: str, flow: str | None, needle: str) -> None:
     seed_web_target(store)
     tok = seed_run(store, run_id="run_fact")
@@ -129,10 +129,12 @@ def test_a_bad_fact_is_refused_with_a_reason_an_agent_can_act_on(store: HuntStor
 
 def test_hb_fact_add_lists_the_allowed_kinds() -> None:
     from hackbot.cli import build_parser
+    from hackbot.core.models import normalize_fact_kind
 
-    with pytest.raises(SystemExit):
-        build_parser().parse_args(["fact", "add", "root_cause", "x"])
-    assert build_parser().parse_args(["fact", "add", "auth", "x"]).fact_kind == "auth"
+    assert build_parser().parse_args(["fact", "add", "credential", "x"]).fact_kind == "credential"
+    assert build_parser().parse_args(["fact", "add", "--kind", "auth", "--text", "x"]).summary_opt == "x"
+    with pytest.raises(ValueError):
+        normalize_fact_kind("bad kind!")
 
 
 @pytest.mark.parametrize(

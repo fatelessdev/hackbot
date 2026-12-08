@@ -359,7 +359,7 @@ def build_decompile_first_message(
         + "## Offline 0-RPS White-Box Audit (`shared/site-repo/`)\n"
         + "- You have **ZERO live HTTP/browser tools** (strict 0 RPS; do NOT run `curl`, `agent-browser`, or `hb oob`). "
         + "Keep this offline audit concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
-        + f"- Audit `{repo}` (`manifest.json`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
+        + f"- Audit `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
         + f"- Update `{targets_md}` with ranked, code-backed leads citing exact `shared/site-repo/src/<file>:<line>` hits, "
         + "authz seams, dark-launch feature flags, GraphQL mutations, and DOM sinks for live verification, then stop.\n\n"
         + preview

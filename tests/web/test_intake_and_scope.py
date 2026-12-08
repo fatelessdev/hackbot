@@ -132,6 +132,8 @@ def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore
     import httpx
     from hackbot.surfaces.web.proxy import WebScopeProxy
 
+    state = {"auth_expired": False}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -142,11 +144,22 @@ def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore
                 self.send_header("Content-Length", "22")
                 self.end_headers()
                 self.wfile.write(b'{"error":"rate limit"}')
-            elif self.path == "/auth-fail":
+            elif self.path == "/other-domain":
                 self.send_response(401)
                 self.send_header("Content-Length", "18")
                 self.end_headers()
                 self.wfile.write(b'{"error":"unauth"}')
+            elif self.path == "/auth-fail":
+                if state["auth_expired"]:
+                    self.send_response(401)
+                    self.send_header("Content-Length", "18")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"unauth"}')
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "11")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
             else:
                 self.send_response(200)
                 self.send_header("Content-Length", "11")
@@ -182,13 +195,22 @@ def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore
         assert ready.wait(timeout=5.0)
         try:
             with httpx.Client(proxy=proxy.url, timeout=10.0) as client:
-                # 1. >= 3 consecutive 401s trip session_expired for user_a!
+                # 1a. Probing a different auth domain (never 2xx for user_a) does NOT falsely brick user_a!
+                for _ in range(4):
+                    r = client.get(f"{base_url}/other-domain", headers={"X-HB-Actor": "user_a"})
+                    assert r.status_code == 401
+                assert store.get_session(tid, "user_a")["status"] == "valid"
+
+                # 1b. >= 3 consecutive 401s on a path where user_a previously got 2xx DOES trip session_expired!
+                assert client.get(f"{base_url}/auth-fail", headers={"X-HB-Actor": "user_a"}).status_code == 200
+                state["auth_expired"] = True
                 for _ in range(3):
                     r = client.get(f"{base_url}/auth-fail", headers={"X-HB-Actor": "user_a"})
                     assert r.status_code == 401
                 assert store.get_session(tid, "user_a")["status"] == "expired"
                 blocked = client.get(f"{base_url}/orders", headers={"X-HB-Actor": "user_a"})
                 assert blocked.status_code == 401 and "session_expired" in blocked.text
+                assert blocked.headers.get("x-hb-proxy-error")
 
                 # 2. Two distinct paths returning 429 within 60s escalate to 15-min host WAF freeze!
                 assert client.get(f"{base_url}/ep1").status_code == 429

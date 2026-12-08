@@ -853,7 +853,14 @@ class WebScopeProxy:
         """Enforce all 5 invariants and forward one HTTP/HTTPS request. Returns True to keep connection alive."""
         ok, err = self._check_scope_and_ssrf(url)
         if not ok:
-            writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": url}))
+            writer.write(
+                _build_json_response(
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error": err, "url": url},
+                    extra_headers={"X-HB-Proxy-Error": str(err)},
+                )
+            )
             await writer.drain()
             return False
 
@@ -867,7 +874,10 @@ class WebScopeProxy:
                     429,
                     "Too Many Requests",
                     {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen},
-                    extra_headers={"Retry-After": str(int(frozen))},
+                    extra_headers={
+                        "Retry-After": str(int(frozen)),
+                        "X-HB-Proxy-Error": f"waf_frozen ({frozen}s remaining)",
+                    },
                 )
             )
             await writer.drain()
@@ -886,7 +896,10 @@ class WebScopeProxy:
                             429,
                             "Too Many Requests",
                             {"ok": False, "error": f"{reason} ({wait_s}s remaining)", "retry_after_s": wait_s},
-                            extra_headers={"Retry-After": str(max(1, int(wait_s)))},
+                            extra_headers={
+                                "Retry-After": str(max(1, int(wait_s))),
+                                "X-HB-Proxy-Error": f"{reason} ({wait_s}s remaining)",
+                            },
                         )
                     )
                     await writer.drain()
@@ -897,7 +910,14 @@ class WebScopeProxy:
         if sess_err:
             err_status = 400 if sess_err.startswith("invalid_actor") else 401
             err_reason = "Bad Request" if err_status == 400 else "Unauthorized"
-            writer.write(_build_json_response(err_status, err_reason, {"ok": False, "error": sess_err}))
+            writer.write(
+                _build_json_response(
+                    err_status,
+                    err_reason,
+                    {"ok": False, "error": sess_err},
+                    extra_headers={"X-HB-Proxy-Error": str(sess_err)},
+                )
+            )
             await writer.drain()
             return False
 
@@ -943,17 +963,24 @@ class WebScopeProxy:
             if ep_outcome == "waf_freeze":
                 self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
 
-        # Track >= 3 consecutive 401/login-redirect circuit breaker for stored named actors
+        # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
+        # this actor previously succeeded (2xx), so probing a different auth domain never bricks a valid session.
         if actor not in ("direct", "unauth") and not actor.startswith("auth_"):
             loc = resp.headers.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:
-                streak = self._auth_fail_streak.get(actor, 0) + 1
-                self._auth_fail_streak[actor] = streak
-                if streak >= 3:
-                    self.store.set_session_status(self.target_id, actor, "expired")
-                    self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
-            else:
+                prior_ok = self.store.conn.execute(
+                    "SELECT 1 FROM observations WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?) "
+                    "AND path_shape = ? AND status BETWEEN 200 AND 299 LIMIT 1",
+                    (self.target_id, actor, path_shape),
+                ).fetchone()
+                if prior_ok is not None:
+                    streak = self._auth_fail_streak.get(actor, 0) + 1
+                    self._auth_fail_streak[actor] = streak
+                    if streak >= 3:
+                        self.store.set_session_status(self.target_id, actor, "expired")
+                        self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
+            elif 200 <= status < 400:
                 self._auth_fail_streak[actor] = 0
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)

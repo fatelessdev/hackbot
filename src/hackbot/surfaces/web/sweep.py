@@ -489,6 +489,8 @@ class ParameterSweeper:
                 {
                     "url": raw_url,
                     "path_shape": ps,
+                    "dedup_path_shape": dedup_ps,
+                    "content_type": str(r["content_type"] or ""),
                     "owner_flow_id": str(r["flow_id"]),
                     "owner_status": int(r["status"]),
                     "owner_body_len": int(r["body_len"] or 0),
@@ -499,12 +501,14 @@ class ParameterSweeper:
                 break
 
         suspicious: list[dict[str, Any]] = []
+        public_count = 0
         checked = 0
         stopped_reason: str | None = None
         for ep in candidates:
             checked += 1
             ep_results: dict[str, Any] = {}
-            flagged = False
+            ep_bodies: dict[str, str] = {}
+            ep_cts: dict[str, str] = {}
             for act in probe_actors:
                 if act.lower() == owner_actor.lower():
                     continue
@@ -520,6 +524,8 @@ class ParameterSweeper:
                 rbody = receipt_body(rep)
                 sig = body_signature(rbody)
                 same = bool(ep["owner_sig"] and sig == ep["owner_sig"] and 200 <= st < 300)
+                ep_bodies[act] = rbody
+                ep_cts[act] = str(rep.get("content_type") or ep.get("content_type") or "").lower()
                 ep_results[act] = {
                     "status": st,
                     "body_len": len(rbody),
@@ -527,10 +533,35 @@ class ParameterSweeper:
                     "same_as_owner": same,
                     "signals": rep.get("signals", []),
                 }
-                if 200 <= st < 300 and (same or len(rbody.strip()) > 2):
-                    flagged = True
             if stopped_reason:
                 break
+
+            has_id_segment = bool(
+                re.search(r"(?:\{(?:id|int|uuid)\}|:(?:num|uuid|hex|id)\b)", str(ep.get("dedup_path_shape") or ep["path_shape"]))
+            )
+            unauth_res = ep_results.get("unauth")
+            unauth_2xx = bool(unauth_res and 200 <= int(unauth_res.get("status") or 0) < 300)
+            unauth_body = ep_bodies.get("unauth", "")
+            unauth_ct = ep_cts.get("unauth", str(ep.get("content_type") or "").lower())
+            is_html = "text/html" in unauth_ct or unauth_body.lstrip().lower().startswith(("<!doctype html", "<html"))
+
+            if unauth_2xx and is_html and not has_id_segment:
+                public_count += 1
+                continue
+
+            flagged = False
+            for act, info in ep_results.items():
+                if "error" in info:
+                    continue
+                st = int(info.get("status") or 0)
+                if not (200 <= st < 300):
+                    continue
+                if act.lower() == "unauth":
+                    if len(ep_bodies.get(act, "").strip()) > 2:
+                        flagged = True
+                elif info.get("same_as_owner"):
+                    flagged = True
+
             if flagged:
                 suspicious.append(
                     {
@@ -545,8 +576,9 @@ class ParameterSweeper:
             "owner_actor": owner_actor,
             "probe_actors": list(probe_actors),
             "endpoints_checked": checked,
+            "public_count": public_count,
             "suspicious_count": len(suspicious),
-            "clean_count": max(0, checked - len(suspicious)),
+            "clean_count": max(0, checked - len(suspicious) - public_count),
             "suspicious": suspicious,
             **({"stopped_reason": stopped_reason} if stopped_reason else {}),
         }

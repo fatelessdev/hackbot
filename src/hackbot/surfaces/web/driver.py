@@ -100,6 +100,17 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             "## Program Rules & Engagement Policy",
             *clipped.splitlines()[:25],
         ]
+    pages_idx = safe_json_loads(
+        (shared / "site-repo" / "pages" / "index.json").read_text(encoding="utf-8", errors="replace")
+        if (shared / "site-repo" / "pages" / "index.json").is_file()
+        else "{}",
+        {},
+    )
+    captured_pages = pages_idx.get("pages") if isinstance(pages_idx, dict) and isinstance(pages_idx.get("pages"), list) else []
+    pages_preview = (
+        ", ".join(f"`{pg.get('path', '/')}` -> `{pg.get('file', '')}`" for pg in captured_pages[:10] if isinstance(pg, dict))
+        or "*(none captured)*"
+    )
     lines: list[str] = [
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
@@ -134,6 +145,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **Tech Stack ({len(tech_stack)}):** {', '.join(f'`{x}`' for x in tech_stack[:20]) or '*(none fingerprinted)*'}",
         f"- **Routes ({len(routes)}):** {', '.join(f'`{r}`' for r in routes[:25]) or '*(pending)*'}",
         f"- **HTML Forms ({len(forms_list)}):** {forms_preview} *(full details in `<shared>/site-repo/api/forms.json` or `hb evidence-index forms`)*",
+        f"- **Captured Pages ({len(captured_pages)}):** {pages_preview} *(read directly from `<shared>/site-repo/pages/` or `hb evidence-index pages`)*",
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
         f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
