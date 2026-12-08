@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -332,3 +333,306 @@ def test_cli_cvss_jwt_inspect_flag_and_evidence_index_default(capsys: pytest.Cap
 
     ns_ses = build_parser().parse_args(["session", "set", "user_a", "--cookies-stdin"])
     assert ns_ses.cookies_stdin is True
+
+
+# ---------------------------------------------------------------------------
+# Turn 45 regressions (Gen 4 R2 empirical audit fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_run_ctf_flag_scanner_ignores_request_body_and_dummy_flags(tmp_path: Path) -> None:
+    import gzip
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "run_ctf_mod",
+        Path("/home/fate1ess/hackbot/evals/bbarena-ctf/run_ctf.py"),
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    flows_dir = tmp_path / "flows"
+    work_dir = tmp_path / "work"
+    flows_dir.mkdir()
+    work_dir.mkdir()
+
+    dummy_flag = "BBCTF{00000000000000000000000000000000}"
+    req_only_flag = "BBCTF{1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d}"
+    real_body_flag = "BBCTF{c80cc0572c6e9491df40697fe716f0bb}"
+    real_hdr_flag = "BBCTF{22b8d549d130544095c98727cc823a12}"
+
+    # 1. Agent probe sending dummy zero flag + invented random-looking flag -> 404
+    with gzip.open(flows_dir / "flow_req_probe.json.gz", "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": f"https://lab.example/api?ref={req_only_flag}",
+                "method": "POST",
+                "status": 404,
+                "request_body": json.dumps({"ref": dummy_flag}),
+                "response_headers": {"content-type": "application/json"},
+                "response_body": '{"error":"not_found"}',
+            },
+            gz,
+        )
+
+    # 2. Agent also mentions both dummy & request-only probes in a scratch script
+    (work_dir / "probe.py").write_text(
+        f'DUMMY="{dummy_flag}"\nGUESS="{req_only_flag}"\n',
+        encoding="utf-8",
+    )
+
+    # 3. Genuine server-returned flags in response_body and response_headers
+    with gzip.open(flows_dir / "flow_real.json.gz", "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://lab.example/api/v1/session",
+                "method": "GET",
+                "status": 200,
+                "request_body": "",
+                "response_headers": {"x-milestone": real_hdr_flag},
+                "response_body": json.dumps({"signin_ref": real_body_flag}),
+            },
+            gz,
+        )
+
+    found = mod.scan_artifacts_for_flags(
+        work_dir=work_dir,
+        flows_dir=flows_dir,
+        db_path=tmp_path / "missing.db",
+    )
+    assert dummy_flag not in found
+    assert req_only_flag not in found
+    assert found[real_body_flag] == "flow:flow_real.json.gz"
+    assert found[real_hdr_flag] == "flow:flow_real.json.gz"
+
+
+def test_final_gate_jwt_inspect_allowed_but_tamper_denied(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    import base64
+
+    tid, _ = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_fg_seed")
+    tok_fg = "tok_fg_jwt"
+    now = utc_now_iso()
+    store.insert_run(
+        Run(
+            run_id="run_fg_jwt",
+            target_id=tid,
+            role="final_gate",
+            harness="droid",
+            model_id="test",
+            model_family="gemini",
+            script_mode="on",
+            status="running",
+            cap_token_hash=hash_cap_token(tok_fg),
+            started_at=now,
+            last_progress_at=now,
+        )
+    )
+    gw = GatewayHandler(store, config=tmp_cfg)
+
+    def _b64u(obj: dict[str, Any]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    sample_jwt = f"{_b64u({'alg': 'HS256', 'typ': 'JWT'})}.{_b64u({'sub': 'PA-123', 'scope': 'partner'})}.sig"
+
+    res_inspect = gw.handle_rpc({"token": tok_fg, "op": "jwt", "action": "inspect", "jwt": sample_jwt})
+    assert res_inspect["ok"] is True
+    assert res_inspect["header"]["alg"] == "HS256"
+    assert res_inspect["claims"]["sub"] == "PA-123"
+
+    res_tamper = gw.handle_rpc({"token": tok_fg, "op": "jwt", "action": "tamper", "mode": "alg_none", "jwt": sample_jwt})
+    assert res_tamper["ok"] is False
+    assert "read-only" in str(res_tamper.get("error", ""))
+
+
+def test_sweep_fails_loud_on_empty_url_or_all_actor_errors(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_sw_err")
+    gw = GatewayHandler(store, config=tmp_cfg)
+
+    empty_res = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "authz-matrix", "url": ""})
+    assert empty_res["ok"] is False
+    assert "requires a target URL" in str(empty_res.get("error", ""))
+
+    # Out-of-scope URL makes every actor fail scope check -> must return ok=False, not ok=True
+    oos_res = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "authz-matrix", "url": "https://evil.other/secret"})
+    assert oos_res["ok"] is False
+    assert "all actors errored" in str(oos_res.get("error", ""))
+
+
+def test_fact_add_deduplicates_retries_and_session_check_accepts_positional_actor(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_fact_ses")
+    gw = GatewayHandler(store, config=tmp_cfg)
+
+    f1 = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "webhook hmac rejects all variants"})
+    f2 = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "webhook hmac rejects all variants"})
+    assert f1["ok"] is True and f2["ok"] is True
+    assert f1["fact_id"] == f2["fact_id"]
+    assert f2.get("deduplicated") is True
+
+    store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={}, jwt_raw=None, status="valid")
+    store.save_session(tid, "user_b", cookies={"sid": "b"}, headers={}, jwt_raw=None, status="valid")
+    chk = gw.handle_rpc({"token": tok, "op": "session_check", "target_id": "user_b"})
+    assert chk["ok"] is True
+    assert [s["actor_profile"] for s in chk["sessions"]] == ["user_b"]
+
+
+def test_probe_custom_authorization_header_does_not_mislabel_user_a(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_probe_auth")
+    seen_headers: list[dict[str, str]] = []
+
+    def fake_transport(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        seen_headers.append(dict(headers))
+        return {"status": 200, "headers": {"Content-Type": "application/json"}, "body": '{"ok":true}'}
+
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=fake_transport, notifier=lambda *a: None, allow_local_fixture_scope=True)
+    store.save_session(tid, "user_a", cookies={"sid": "user_a_cookie"}, headers={}, jwt_raw=None, status="valid")
+
+    res = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "probe",
+            "url": "https://app.example.com/api/v1/items",
+            "mine_params": "query",
+            "param_names": ["debug"],
+            "headers": {"Authorization": "Bearer custom.jwt.tok"},
+        }
+    )
+    assert res["ok"] is True
+    assert res["actor"] == "custom_header"
+    assert res.get("auth_override") is True
+    assert seen_headers and "Cookie" not in seen_headers[0]
+    assert seen_headers[0].get("Authorization") == "Bearer custom.jwt.tok"
+
+
+def test_oob_help_lists_new_list_and_poll() -> None:
+    parser = build_parser()
+    oob_action = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "oob" in a.choices)
+    help_text = oob_action.choices["oob"].format_help()
+    assert "Allocate a new Interactsh OOB canary" in help_text
+    assert "List allocated OOB probes" in help_text
+    assert "Poll for DNS/HTTP OOB callback hits" in help_text
+
+
+def test_watchdog_dedups_static_and_agnostic_gate_steers_on_same_endpoint(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web.watchdog import evaluate_web_hunter_steer
+
+    tid, _tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_wd_dedup")
+    run = store.get_run("run_wd_dedup")
+    assert run is not None
+    # Seed 55 identical 401 observations on the same gate within 10m
+    base_ts = 1_800_000_000.0
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", ("2027-01-15T07:50:00Z", "run_wd_dedup"))
+    store.conn.commit()
+    for i in range(55):
+        ts = f"2027-01-15T07:55:{i:02d}Z"
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_wd_{i:03d}",
+                ts=ts,
+                target_id=tid,
+                actor_profile="user_a",
+                host="app.example.com",
+                method="POST",
+                path_shape="/api/hooks/bookings/{id}",
+                status=401,
+                content_type="application/json",
+                body_hash="deadbeef00000001",
+                body_len=24,
+                entities_json="{}",
+                flow_file_ref=str(tmp_cfg.flows_dir / f"flow_wd_{i:03d}.json.gz"),
+                scope_status="in_scope",
+            )
+        )
+    run = store.get_run("run_wd_dedup")
+    state: dict[str, Any] = {}
+    t1 = datetime(2027, 1, 15, 7, 57, 0, tzinfo=timezone.utc).timestamp()
+    res1 = evaluate_web_hunter_steer(store, tmp_cfg, run, now=t1, state=state)
+    assert res1 is not None and res1[0] == "static_gate_fixation"
+
+    # 11 minutes later (past cooldown, within GATE_DEDUP_SECONDS), same gate MUST NOT re-fire via gate_status_fixation!
+    for i in range(55, 85):
+        ts = f"2027-01-15T08:06:{(i - 55):02d}Z"
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_wd_{i:03d}",
+                ts=ts,
+                target_id=tid,
+                actor_profile="user_a",
+                host="app.example.com",
+                method="POST",
+                path_shape="/api/hooks/bookings/{id}",
+                status=401,
+                content_type="application/json",
+                body_hash=f"vary_{i:03d}",
+                body_len=24,
+                entities_json="{}",
+                flow_file_ref=str(tmp_cfg.flows_dir / f"flow_wd_{i:03d}.json.gz"),
+                scope_status="in_scope",
+            )
+        )
+    t2 = datetime(2027, 1, 15, 8, 8, 0, tzinfo=timezone.utc).timestamp()
+    res2 = evaluate_web_hunter_steer(store, tmp_cfg, run, now=t2, state=state)
+    assert res2 is None or res2[0] != "gate_status_fixation"
+
+
+def test_stage0_persists_well_known_docs_html_to_site_repo_pages(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            pages = {
+                "/": ("text/html", "<html><body><a href='/app'>App</a></body></html>"),
+                "/docs": ("text/html", "<html><body><h1>API Docs</h1><p>POST /api/v1/me/password</p></body></html>"),
+                "/app": ("text/html", "<html><body>App shell</body></html>"),
+            }
+            if self.path in pages:
+                ct, body = pages[self.path]
+                raw = body.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tid, _tok = _seed_target_and_run(store, tmp_cfg, base_url, run_id="run_s0_docs")
+        monkeypatch.setattr(stage0, "_resolve_bin", lambda _p: None)
+        monkeypatch.setattr(
+            stage0.BrowserABroker,
+            "run_action",
+            lambda self, *a, **kw: {"ok": True, "flow_ids": [], "dom_text": ""},
+        )
+        res = stage0.collect_live_stage0(
+            store,
+            tmp_cfg,
+            tid,
+            enable_network=True,
+            allow_local_fixture_scope=True,
+            max_well_known=20,
+        )
+        assert res["ok"] is True
+        docs_file = tmp_cfg.work_dir / tid / "shared" / "site-repo" / "pages" / "docs.html"
+        assert docs_file.is_file()
+        assert "/api/v1/me/password" in docs_file.read_text(encoding="utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()

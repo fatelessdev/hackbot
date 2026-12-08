@@ -274,8 +274,12 @@ def evaluate_web_hunter_steer(
         (tid, fix_since_iso, now_iso, FIXATION_MIN_REPEAT),
     ).fetchall()
     for row in fix_rows:
-        gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}|{row['body_hash']}"
-        if gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS:
+        base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}"
+        gate_key = f"{base_gate_key}|{row['body_hash']}"
+        if (
+            (gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS)
+            or (base_gate_key in steered_gates and (now - steered_gates[base_gate_key]) < GATE_DEDUP_SECONDS)
+        ):
             continue
         # Anchor progress check on the exact tail window spanning the 25 most recent identical errors
         tail_row = store.conn.execute(
@@ -319,6 +323,7 @@ def evaluate_web_hunter_steer(
             untouched=list(untouched),
         )
         steered_gates[gate_key] = now
+        steered_gates[base_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
         state["last_checkpoint_obs"] = total_obs
@@ -342,8 +347,12 @@ def evaluate_web_hunter_steer(
         (tid, fix_since_iso, now_iso, FIXATION_AGNOSTIC_MIN_REPEAT),
     ).fetchall()
     for row in agnostic_rows:
-        gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}|*"
-        if gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS:
+        base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}"
+        gate_key = f"{base_gate_key}|*"
+        if (
+            (gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS)
+            or (base_gate_key in steered_gates and (now - steered_gates[base_gate_key]) < GATE_DEDUP_SECONDS)
+        ):
             continue
         tail_row = store.conn.execute(
             """
@@ -385,6 +394,7 @@ def evaluate_web_hunter_steer(
             untouched=list(untouched),
         )
         steered_gates[gate_key] = now
+        steered_gates[base_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
         state["last_checkpoint_obs"] = total_obs

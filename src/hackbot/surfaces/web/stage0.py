@@ -436,6 +436,36 @@ def collect_live_stage0(
                 unknowns.append(f"pd-httpx live probe failed: {exc}")
 
         # 2. Curated .well-known & API schema probes (strictly scoped, respectful pacing on public hosts)
+        captured_pages: list[dict[str, Any]] = []
+        pages_dir = shared / "site-repo" / "pages"
+
+        def _save_captured_page(final_u: str, status_code: int, body_text: str, content_type: str = "") -> None:
+            if not body_text or len(captured_pages) >= 25:
+                return
+            path_part = urlparse(final_u).path or "/"
+            if any(p["path"] == path_part for p in captured_pages):
+                return
+            slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", path_part.strip("/")) or "index"
+            ct_low = content_type.lower()
+            if "json" in ct_low or body_text.lstrip().startswith(("{", "[")):
+                ext = ".json"
+            elif path_part.lower().endswith(".txt") or "text/plain" in ct_low:
+                ext = ".txt"
+            else:
+                ext = ".html"
+            pages_dir.mkdir(parents=True, exist_ok=True)
+            out_file = pages_dir / f"{slug[:80]}{ext}"
+            out_file.write_text(body_text[:131_072], encoding="utf-8", errors="replace")
+            captured_pages.append(
+                {
+                    "path": path_part,
+                    "url": final_u,
+                    "status": status_code,
+                    "bytes": len(body_text.encode("utf-8", errors="replace")),
+                    "file": str(out_file.relative_to(shared)),
+                }
+            )
+
         robots_entrypages: list[str] = []
         for base in seed_urls[:2]:
             is_local = _is_loopback_host(urlparse(base).hostname or "")
@@ -451,6 +481,11 @@ def collect_live_stage0(
                     well_known_hits.append({"url": wk_url, "status": status, "flow_id": fid, "bytes": len(body)})
                     if wk_path not in discovered_routes:
                         discovered_routes.append(wk_path)
+                    ct_hdr = str(resp.get("content_type") or "") or next(
+                        (str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"),
+                        "",
+                    )
+                    _save_captured_page(wk_url, status, body, ct_hdr)
                     if wk_path == "/robots.txt":
                         for ep in _extract_entrypage_urls(base, robots_text=body):
                             if checker.check_url(ep).allowed and ep not in robots_entrypages:
@@ -553,30 +588,6 @@ def collect_live_stage0(
                     continue
                 return cur_u, r
             return cur_u, None
-
-        captured_pages: list[dict[str, Any]] = []
-        pages_dir = shared / "site-repo" / "pages"
-
-        def _save_captured_page(final_u: str, status_code: int, body_text: str, content_type: str = "") -> None:
-            if not body_text or len(captured_pages) >= 20:
-                return
-            path_part = urlparse(final_u).path or "/"
-            if any(p["path"] == path_part for p in captured_pages):
-                return
-            slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", path_part.strip("/")) or "index"
-            ext = ".json" if ("json" in content_type.lower() or body_text.lstrip().startswith(("{", "["))) else ".html"
-            pages_dir.mkdir(parents=True, exist_ok=True)
-            out_file = pages_dir / f"{slug[:80]}{ext}"
-            out_file.write_text(body_text[:131_072], encoding="utf-8", errors="replace")
-            captured_pages.append(
-                {
-                    "path": path_part,
-                    "url": final_u,
-                    "status": status_code,
-                    "bytes": len(body_text.encode("utf-8", errors="replace")),
-                    "file": str(out_file.relative_to(shared)),
-                }
-            )
 
         html_entrypages: list[str] = list(robots_entrypages)
         for seed in seed_urls[:max_seed_pages]:

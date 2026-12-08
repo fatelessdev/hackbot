@@ -1003,6 +1003,9 @@ class GatewayHandler(V7Ops):
                     res = self._execute_scoped_http(run, tid, a, m, u, body)
             return res
 
+        if mode in ("id_swap", "matrix", "authz-matrix", "fk-graft", "soft404", "error-precedence") and not url.strip():
+            return {"ok": False, "error": f"sweep --mode {mode} requires a target URL or flow_id"}
+
         if mode == "id_swap":
             findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
             return {"ok": True, "findings": [asdict(f) for f in findings]}
@@ -1014,7 +1017,12 @@ class GatewayHandler(V7Ops):
                 and (str(r["status"]) if "status" in r.keys() else "valid") != "expired"
             ]
             actors = tuple(payload.get("actors") or (stored_actors if stored_actors else ("user_a", "user_b", "admin")))
-            return {"ok": True, **self.sweeper.diff_status_matrix(url, method, actors, caller)}
+            res = self.sweeper.diff_status_matrix(url, method, actors, caller)
+            rows = res.get("matrix") or {}
+            if rows and all("error" in v for v in rows.values()):
+                first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
+                return {"ok": False, "error": f"all actors errored: {first_err}", **res}
+            return {"ok": True, **res}
         if mode == "authz-matrix":
             stored_actors = [
                 str(r["actor_profile"])
@@ -1024,7 +1032,12 @@ class GatewayHandler(V7Ops):
             ]
             default_actors = ("unauth", *stored_actors) if stored_actors else ("unauth", "user_a", "user_b", "admin")
             actors = tuple(payload.get("actors") or default_actors)
-            return {"ok": True, **self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)}
+            res = self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)
+            rows = res.get("matrix") or {}
+            if rows and all("error" in v for v in rows.values()):
+                first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
+                return {"ok": False, "error": f"all actors errored: {first_err}", **res}
+            return {"ok": True, **res}
         if mode == "fk-graft":
             res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
             if not res.get("grafted_fields"):
@@ -1068,9 +1081,12 @@ class GatewayHandler(V7Ops):
         if not base_url:
             return {"ok": False, "error": "probe requires a target `url`"}
         method = str(payload.get("method") or "GET").upper()
-        actor = str(payload.get("actor") or "user_a")
+        raw_actor = str(payload.get("actor") or "").strip()
         base_body = payload.get("base_body")
         extra_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else None
+        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
+        actor = raw_actor if raw_actor else ("unauth" if has_auth_override else "user_a")
+        actor_label = "custom_header" if (has_auth_override and not raw_actor) else actor
 
         def paced_call(
             a: str,
@@ -1132,7 +1148,8 @@ class GatewayHandler(V7Ops):
                 "mode": "mutations",
                 "url": base_url,
                 "method": eff_method,
-                "actor": actor,
+                "actor": actor_label,
+                **({"auth_override": True} if has_auth_override else {}),
                 "total_sent": len(outcomes),
                 "outcomes": outcomes,
             }
@@ -1182,7 +1199,8 @@ class GatewayHandler(V7Ops):
                 "mode": "headers",
                 "url": base_url,
                 "method": method,
-                "actor": actor,
+                "actor": actor_label,
+                **({"auth_override": True} if has_auth_override else {}),
                 "header_name": header_name,
                 "baseline": {"status": base_status, "flow_id": base_res.get("flow_id")},
                 "total_sent": sent,
@@ -1266,7 +1284,8 @@ class GatewayHandler(V7Ops):
                 "mode": "paths",
                 "base_url": base_url,
                 "method": method,
-                "actor": actor,
+                "actor": actor_label,
+                **({"auth_override": True} if has_auth_override else {}),
                 "total_sent": sent,
                 "collapsed_baseline_count": collapsed,
                 "interesting": interesting,
@@ -1310,7 +1329,8 @@ class GatewayHandler(V7Ops):
                 "mine_location": mine_mode,
                 "url": base_url,
                 "method": method,
-                "actor": actor,
+                "actor": actor_label,
+                **({"auth_override": True} if has_auth_override else {}),
                 "requests_sent": total_reqs,
                 "per_location": per_loc,
                 "discovered": all_discovered,
@@ -1567,13 +1587,20 @@ class GatewayHandler(V7Ops):
             flow = payload.get("proof_flow_id")
             if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (str(flow),)).fetchone():
                 return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
+            summary_text = str(payload["summary"]).strip()
+            existing = self.store.conn.execute(
+                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? LIMIT 1",
+                (str(t["program_id"]), tid, kind, summary_text),
+            ).fetchone()
+            if existing is not None:
+                return {"ok": True, "fact_id": str(existing["fact_id"]), "deduplicated": True}
             fact = Fact(
                 fact_id=new_ulid("fact_"),
                 program_id=str(t["program_id"]),
                 target_id=tid,
                 commit_sha=payload.get("commit_sha"),
                 fact_kind=kind,
-                summary=str(payload["summary"]),
+                summary=summary_text,
                 proof_flow_id=payload.get("proof_flow_id"),
                 created_at=utc_now_iso(),
             )
@@ -1786,10 +1813,13 @@ class GatewayHandler(V7Ops):
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         target_hint = str(payload.get("target_id") or "").strip()
+        actor_raw = str(payload.get("actor") or payload.get("actor_profile") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_check refused (run belongs to {tid}, not {target_hint})"}
+        if target_hint and not target_hint.startswith("tgt_") and not actor_raw:
+            actor_raw = target_hint
         res = self._op_session_list(run, payload)
-        actor_filter = str(payload.get("actor") or payload.get("actor_profile") or "").strip().lower()
+        actor_filter = actor_raw.lower()
         if actor_filter:
             res["sessions"] = [s for s in res["sessions"] if str(s["actor_profile"]).lower() == actor_filter]
         return res
@@ -1809,6 +1839,9 @@ class GatewayHandler(V7Ops):
         return js_mod.handle_js_op(self, run, op, payload)
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "inspect").strip().lower()
+        if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "inspect":
+            return {"ok": False, "error": f"jwt {action!r} is read-only for the {run['role']} role; only jwt inspect is allowed"}
         jp_mod = load_surface_module("web", "jwt_proto")
         return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
 

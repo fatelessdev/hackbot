@@ -61,5 +61,5 @@ Apply this on every non-trivial task:
 - **Hackbot tests:** `/home/fate1ess/hackbot/.venv/bin/python -m pytest -q` (and per-worktree with `PYTHONPATH="$PWD/src"`).
 - **Boundary invariant:** `tests/test_architecture_boundaries.py`.
 - **Sandbox CLI zipapp:** Rebuild `/opt/hb-tools/bin/hb` (`python -m zipapp`) whenever `src/hackbot/` changes.
-- **Droid binary:** Test with `/usr/bin/bun test`, build with `/usr/bin/bun scripts/build.ts` (Bun 1.4.5), and atomically install to `$(readlink -f /home/fate1ess/.local/opt/daemon/current/bin/droid)` (currently `0.3.24`).
+- **Droid binary:** Test with `/usr/bin/bun test`, build with `/usr/bin/bun scripts/build.ts` (Bun 1.4.5), atomically install to `$(readlink -f /home/fate1ess/.local/opt/daemon/current/bin/droid)`, and verify Zeron's persistent `droid daemon` is not still running a `(deleted)` inode (`readlink /proc/$(pgrep -f 'droid daemon')/exe`) — restart it when idle so the new binary takes effect.
 - **Default models:** Testing runs use DeepSeek V4.1 Flash High; `HACKBOT_PROD_MODELS=1` unlocks Opus 4.8 + Gemini 4 Neon.

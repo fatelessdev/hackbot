@@ -557,6 +557,26 @@
 
 ---
 
+## Turn 45 — Gen 4 Ferrymoor R2 Empirical Audit, Operational Droid-Daemon Restart Rule & General Infra/CLI Fixes
+- **Primary Evidence (Gen 4 Ferrymoor R2 `var-04-solo`, 3 Raw Transcripts, `2,117` Flows, 4 Parallel Haiku 5.5 Audits, Live `/proc` Binary Check — archived in `docs/research/gen4-ferrymoor-r2-audit.md`):**
+  1. **Stale `droid daemon` Process Masked Turn 44 Droid Fixes:** `/proc/1636832/exe -> '/home/fate1ess/.local/opt/daemon/0.3.26/bin/droid (deleted)'` proved Zeron's persistent `droid daemon` kept running the pre-09:01 binary in memory throughout R2, explaining both the 9 `Script` `received keys: "command", "script"` rejections and the missing `.tmp/.curlrc`.
+  2. **False 4th Flag in Eval Harness (`evals/bbarena-ctf/run_ctf.py`):** `scan_artifacts_for_flags()` scanned raw gzipped flow JSON (including `request_body`), counting the agent's own dummy probe `BBCTF{00000000000000000000000000000000}` (`404 not_found`) as a captured flag (`4/4` reported vs `3/4` real).
+  3. **Pure Infrastructure/CLI Bugs Surfaced in R2 (Zero Prompt Overfitting):** (a) `final_gate` denied read-only `op=jwt` (`daemon.log` 04:06:12Z) despite `hb jwt --help` advertising `inspect`; (b) `hb sweep --mode authz-matrix` returned `ok: True` with empty URL / all actors erroring; (c) `hb oob --help` omitted help text for `new` and `poll`; (d) `watchdog.py` used separate dedup keys (`body_hash` vs `*`) between `static_gate_fixation` and `gate_status_fixation`, firing back-to-back steers on the same gate; (e) Stage-0 `_WELL_KNOWN_PATHS` fetched `/docs` (`200 text/html`) before `_save_captured_page` was defined, skipping `site-repo/pages/docs.html`; (f) `hb session check <actor>` silently ignored positional actor names in sandbox mode; (g) `hb fact add` created duplicate rows on Script retries; (h) `hb probe -H "Authorization: ..."` mislabeled `"actor": "user_a"` and mixed `user_a` cookies; (i) `final_gate` grepped for `verdict-N.md` frontmatter keys.
+- **General Fixes Applied (Zero Eval Overfitting, Zero Fallbacks):**
+  1. **Findings & Ops (`docs/research/gen4-ferrymoor-r2-audit.md`, `AGENTS.md`):** Archived R2 forensic report + non-overfit bug-hunting observations; documented the persistent `droid daemon` `(deleted)` inode check/restart requirement in `AGENTS.md` and restarted the idle daemon.
+  2. **Eval Harness (`evals/bbarena-ctf/run_ctf.py`):** `scan_artifacts_for_flags()` parses proxy flow JSON strictly on `response_body`/`response_headers` (never `request_body`/`request_headers`/`url`) and ignores request-only flags across work/SQLite artifacts.
+  3. **Gateway, Stage-0, Watchdog, CLI & Verify Skill (`src/hackbot/`, `skills/bb-web-verify/SKILL.md`):**
+     - `gateway/ops.py` & `server.py`: opened `jwt` strictly for read-only `action == "inspect"` on `verifier`/`jury`/`final_gate`; made `sweep` fail loud on empty URL or all-actor errors; deduplicated identical `fact add` retries; supported positional `<actor>` in `session_check`; labeled custom-`Authorization` `probe` calls as `custom_header` (`auth_override: True`) without leaking `user_a` cookies.
+     - `surfaces/web/stage0.py`: hoisted `_save_captured_page` so `200` well-known doc/HTML/JSON responses (e.g. `/docs`) materialize into `<shared>/site-repo/pages/`.
+     - `surfaces/web/watchdog.py`: unified `(host, method, path_shape, status)` dedup across `static_gate_fixation` and `gate_status_fixation`.
+     - `cli.py`: added `help=` descriptions for `hb oob new|poll`, defaulted `hb probe --actor` to `None`, and forwarded positional `<actor>` on `hb session check`.
+     - `skills/bb-web-verify/SKILL.md`: added read-only `hb jwt inspect` and inline `verdict-N.md` YAML frontmatter example (kept strictly within 55-line / 200-char caps; `bb-web-hunt/SKILL.md` left untouched to avoid eval coaching).
+- **Turn 45 External Check — PASS:**
+  - **PASS:** (1) All 8 new regression tests in `tests/web/test_gen4_regressions.py` + full `pytest` + `tests/test_architecture_boundaries.py` pass on both `exp/v8-template-0` and `exp/v8-var-04-solo`; (2) `/opt/hb-tools/bin/hb` rebuilt and `/opt/hb-tools/bin/hb oob --help` lists `new`, `list`, and `poll`; (3) all `skills/bb-web-*/SKILL.md` pass line/description budgets; (4) `droid daemon` runs the live on-disk binary (not `(deleted)`).
+  - **FAIL:** Any red test, any false positive on `BBCTF{0000...}` in `run_ctf.py`, any skill exceeding budget, or `droid daemon` still running a `(deleted)` binary.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

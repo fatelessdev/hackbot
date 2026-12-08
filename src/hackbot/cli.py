@@ -833,10 +833,15 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 headers=headers,
             )
         if args.sub == "check":
+            target_hint = args.target
+            actor = args.actor
+            if target_hint and not str(target_hint).startswith("tgt_") and not actor:
+                actor = str(target_hint)
+                target_hint = None
             return cl.call(
                 "session_check",
-                target_id=args.target,
-                actor=args.actor,
+                target_id=target_hint,
+                actor=actor,
             )
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
@@ -1029,7 +1034,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pb = _add("probe", help="Scoped RPS-paced batch prober (paths with soft-404 collapse, --mine-params, JSON mutations, or header values)")
     pb.add_argument("url", help="Target URL or base URL")
     pb.add_argument("-X", "--method", default="GET")
-    pb.add_argument("--actor", default="user_a")
+    pb.add_argument("--actor", default=None, help="Named actor profile (defaults to user_a unless a custom Authorization header is given)")
     pb.add_argument("--paths", default=None, help="Comma-separated paths/segments to probe (auto-collapses soft-404/wildcard baselines)")
     pb.add_argument("--paths-file", default=None, help="Newline-separated file of paths to probe")
     pb.add_argument("--mine-params", default=None, choices=("query", "json", "both"), help="Arjun-style binary-search parameter name miner")
@@ -1088,10 +1093,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     # oob
     oob = _add("oob", help="Host-managed Interactsh OOB canary allocator, lister & poller")
     oob_sub = oob.add_subparsers(dest="sub", required=True)
-    oob_n = oob_sub.add_parser("new")
+    oob_n = oob_sub.add_parser("new", help="Allocate a new Interactsh OOB canary domain/URL")
     oob_n.add_argument("--label", default="")
     oob_sub.add_parser("list", help="List allocated OOB probes, hit counts, and last poll time")
-    oob_p = oob_sub.add_parser("poll")
+    oob_p = oob_sub.add_parser("poll", help="Poll for DNS/HTTP OOB callback hits (optional probe_id and --wait)")
     oob_p.add_argument("probe_id", nargs="?", default=None)
     oob_p.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds (0..60) polling every 2s until a hit arrives")
 
@@ -1185,8 +1190,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
     ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
     ses_i.add_argument("--from-flow", required=True, help="Captured login/auth flow_id from hb req / hb obs")
-    ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (target optional in sandbox)")
-    ses_c.add_argument("target", nargs="?", default=None)
+    ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
+    ses_c.add_argument("target", nargs="?", default=None, help="Actor name in sandbox (optional), or target_id on host")
     ses_c.add_argument("--actor", default=None)
 
     # fact
