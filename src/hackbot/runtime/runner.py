@@ -163,7 +163,7 @@ class Launcher:
         brief = self.store.compile_target_brief(tid)
         shared = Path(str(t["shared_folder"]))
         title = f"[Hackbot] {TITLES[role]} {tid}"
-        reasoning = self.cfg.role_reasoning
+        reasoning = self.cfg.reasoning_for(role)
         if role == "scout_lead":
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief,
@@ -193,7 +193,7 @@ class Launcher:
                 sandbox=DEFAULT_SANDBOX_LEVEL,
                 extra_model_options={
                     "workstreamAgentModel": self.cfg.scout_sub[1],
-                    "workstreamAgentReasoning": reasoning,
+                    "workstreamAgentReasoning": self.cfg.reasoning_for("scout_sub"),
                 },
             )
             chat_id = str(res.get("chatId") or "")
@@ -236,6 +236,7 @@ class Launcher:
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 script_mode=str(run["script_mode"]),
+                inline_skills=(role == "final_gate"),
             )
             role_opts: dict[str, Any] = {}
             if str(t["surface_type"]) in ("web", "mobile"):

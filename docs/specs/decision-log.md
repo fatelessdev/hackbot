@@ -791,6 +791,23 @@
 
 ---
 
+## Turn 59 — Per-Role Reasoning Effort, Anti-Overfitting Structural Redaction, Inline `final_gate` Skill, Dual-Encoding JWT HS256, Header CVSS Lint & Run-Scoped Eval Telemetry
+- **Primary Evidence (Gen 6 Turn 58 Ferrymoor Opus 4.8 + Haiku 5.5 Gate Audit — `b8bf90c`, `2/4` flags, `6,413`-credit gate + Full Turns 48–58 Anti-Overfitting Diff Audit):**
+  1. **Single Global Reasoning Effort (`core/config.py`, `runtime/runner.py`, `evals/bbarena-ctf/run_ctf.py`):** Running Opus 4.8 hunter at `high` forced `final_gate` Haiku 5.5 down to `high` too (where it skipped loading `bb-web-verify` and missed `I:L` over-scoring).
+  2. **Overfitted Whack-a-Mole Redaction Keys & Missing camelCase (`core/redact.py`):** Auditing all Turns 48–58 diffs in `src/` and `skills/` revealed `0` lab strings in `skills/`/`surfaces/`, and ONE overfitted spot: `core/redact.py` listed lab-specific field names (`introducer_code`, `partner_code`, `invited_by`, `container_credential`) + a Ferrymoor docstring example while missing standard camelCase secrets (`accessToken`, `sessionToken`, `apiKey`, `csrfToken`).
+  3. **Single-Encoding JWT HS256 & Header CVSS Lint (`surfaces/web/jwt_proto.py`, `surfaces/web/ops.py`):** `tamper_jwt(..., mode="hs256")` emitted only raw PEM bytes (causing a 10m false-negative `ruled_out` on servers calling `.strip()`); `lint_report_text()` missed `**High — CVSS 8.2** \`CVSS:3.1/...\`` headers.
+  4. **Cross-Run Token Contamination (`evals/bbarena-ctf/run_ctf.py`):** `_collect_droid_token_usage()` globbed `~/.factory/sessions/` by worktree path + `.settings.json` `mtime`, pulling 4 earlier Haiku sessions into Opus's `results.json` (`sessions_counted: 6`, `compactions: 1` vs true `2`, `0`).
+- **Changes Applied (Zero Fallbacks, Zero CTF Overfitting):**
+  1. **Per-Role Reasoning & Inline `final_gate` Skill (`core/config.py`, `runtime/runner.py`, `evals/bbarena-ctf/run_ctf.py`):** Added `HackbotConfig.reasoning_for(role)` (`HACKBOT_<ROLE>_REASONING` > role default `final_gate`/`tiebreaker` → `max` > `role_reasoning`), wired into `runner.py` (`role` & `scout_sub`), added `--gate-reasoning` (default `max`) to `run_ctf.py`, and set `inline_skills=(role == "final_gate")` on Droid so `final_gate` always receives `bb-web-verify` on Turn 1.
+  2. **Structural Secret-Key Classifier (`core/redact.py`):** Deleted flat lab-specific `_SENSITIVE_KEYS` and Ferrymoor docstring example; replaced with case/separator-agnostic `is_sensitive_key()` handling snake_case, kebab-case, and camelCase generically while leaving benign `*_code` fields (`status_code`, `country_code`) untouched.
+  3. **Dual-Encoding HS256 & Header CVSS Lint (`surfaces/web/jwt_proto.py`, `surfaces/web/ops.py`):** Emitted `hs256_stripped` alongside `hs256` whenever a PEM file has trailing `\r`/`\n`; extended `_CVSS_SCORE_BEFORE_VEC_RE` (with literal `CVSS 3.0/3.1` guard) and `_DECLARED_SEV_RE` to cover `**High — CVSS X**` headers.
+  4. **Run-Scoped Session Collector (`evals/bbarena-ctf/run_ctf.py`):** Matched Droid sessions strictly via SQLite `runs.session_id` or `run_id` inside `.jsonl` (never `.settings.json` mtime) in both `_collect_droid_token_usage()` and `archive_completed_run()`.
+- **Turn 59 External Check — PASS:**
+  - **PASS:** (1) `test_turn59_*` proves `reasoning_for()` per-role split, `final_gate` inlined `bb-web-verify`, generic camelCase/snake_case `is_sensitive_key()` with zero benign `*_code` false positives, `hs256` + `hs256_stripped` HMAC verification, `**High — CVSS X**` lint, AND a deterministic repo-wide regex scan proving `0` CTF/lab-specific strings anywhere in `src/` or `skills/`; (2) `evals/bbarena-ctf/test_harness.py` proves touched stale `.settings.json` files are excluded from token totals and `--gate-reasoning` splits hunter vs gate effort; (3) full `pytest` passes across `exp/v8-template-0`, `var-04-solo`, and `var-08-relay` + `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any red test, any lab-specific string in `src/` or `skills/`, any stale session counted in `token_usage`, any global reasoning bleed into `final_gate`, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -298,6 +298,16 @@ class HackbotConfig:
             return "on"
         return self.default_script_mode
 
+    def reasoning_for(self, role: str) -> str:
+        """Per-role Droid reasoning effort: `HACKBOT_<ROLE>_REASONING` > role default (`final_gate`/`tiebreaker` -> `max`) > `role_reasoning`."""
+        key = f"HACKBOT_{str(role or '').strip().upper()}_REASONING"
+        env_val = os.environ.get(key, "").strip().lower()
+        if env_val in EFFORTS:
+            return env_val
+        if role in ("final_gate", "tiebreaker") and not os.environ.get("HACKBOT_ROLE_REASONING", "").strip():
+            return "max"
+        return self.role_reasoning if self.role_reasoning in EFFORTS else "high"
+
     # A report agent 4 approves is filed this long after it, unless the Operator answers first.
     auto_submit_timeout_minutes: int = 10
 

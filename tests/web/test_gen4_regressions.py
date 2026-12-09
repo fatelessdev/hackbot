@@ -2197,8 +2197,8 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
 
     # 1. Unified redaction: no duplicate _SECRET_BODY_KEYS in pipeline, scrubs JSON + HTML hidden _csrf
     assert not hasattr(web_pipe, "_SECRET_BODY_KEYS")
-    assert "token" in redact.SENSITIVE_KEYS and "_csrf" in redact.SENSITIVE_KEYS
-    assert "partner_code" in redact.SENSITIVE_KEYS and "introducer_code" in redact.SENSITIVE_KEYS
+    assert redact.is_sensitive_key("token") and redact.is_sensitive_key("_csrf")
+    assert redact.is_sensitive_key("invite_code") and redact.is_sensitive_key("accessToken")
 
     flow_json = tmp_path / "f_json.json.gz"
     with gzip.open(flow_json, "wt", encoding="utf-8") as gz:
@@ -2215,8 +2215,8 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
                         "ok": True,
                         "token": "tok_live_secret_1234567890",
                         "_csrf": "csrf_json_secret_987654",
-                        "partner_code": "PARTNER-SECRET-77",
-                        "introducer_code": "INTRO-SECRET-88",
+                        "invite_code": "INVITE-SECRET-77",
+                        "accessToken": "ACCESS-SECRET-88",
                         "public_name": "Acme Corp",
                     }
                 ),
@@ -2298,8 +2298,8 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
         "resp_cookie_9999999999",
         "tok_live_secret_1234567890",
         "csrf_json_secret_987654",
-        "PARTNER-SECRET-77",
-        "INTRO-SECRET-88",
+        "INVITE-SECRET-77",
+        "ACCESS-SECRET-88",
         "html_csrf_secret_55443322",
     ):
         assert secret not in ev_raw, f"secret leaked into evidence pack: {secret}"
@@ -2334,8 +2334,8 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
         for secret in (
             "tok_live_secret_1234567890",
             "csrf_json_secret_987654",
-            "PARTNER-SECRET-77",
-            "INTRO-SECRET-88",
+            "INVITE-SECRET-77",
+            "ACCESS-SECRET-88",
             "html_csrf_secret_55443322",
             "resp_cookie_9999999999",
         ):
@@ -2651,3 +2651,113 @@ def test_turn58_duplicate_json_key_redaction_chain_overlap_clean_hold_report_tab
     # 5. bb-web-hunt skill accurately states no `atob`
     hunt_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-hunt/SKILL.md").read_text(encoding="utf-8")
     assert "no `Buffer`, `atob`, or `URLSearchParams`" in hunt_md
+
+
+def test_turn59_per_role_reasoning_structural_redaction_hs256_stripped_header_cvss_lint_and_anti_overfit(
+    tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r"""Turn 59 regressions from Ferrymoor Opus 4.8 audit (b8bf90c) + anti-overfitting audit:
+    1) HackbotConfig.reasoning_for(role) resolves per-role effort (`HACKBOT_<ROLE>_REASONING` > role default > `role_reasoning`) so `web_deep` Opus runs at `high` while `final_gate` runs at `max`.
+    2) Droid `final_gate` inlines `bb-web-verify` into its first message (verified via runner.py source & prompts.first_message).
+    3) core/redact.py `is_sensitive_key()` handles camelCase/snake_case/kebab-case generically without lab-specific names and without redacting benign `*_code` fields (`status_code`, `country_code`).
+    4) `tamper_jwt(..., mode="hs256")` emits both raw PEM (`hs256`) and trailing-newline-stripped PEM (`hs256_stripped`) variants.
+    5) `lint_report_text()` parses `**High — CVSS 8.2** \`CVSS:3.1/...\`` headers and catches both score mismatch and severity mismatch without false-positiving `CVSS 3.1`.
+    6) Zero CTF/lab-specific strings in `src/` or `skills/`.
+    """
+    import base64
+    import hashlib
+    import hmac
+    import re
+
+    from hackbot.core import redact
+    from hackbot.runtime import prompts as rt_prompts
+    from hackbot.surfaces.web import jwt_proto
+    from hackbot.surfaces.web import ops as web_ops
+
+    # 1. Per-role reasoning resolution
+    monkeypatch.delenv("HACKBOT_ROLE_REASONING", raising=False)
+    monkeypatch.delenv("HACKBOT_WEB_DEEP_REASONING", raising=False)
+    monkeypatch.delenv("HACKBOT_FINAL_GATE_REASONING", raising=False)
+    cfg_default = HackbotConfig()
+    assert cfg_default.reasoning_for("web_deep") == "high"
+    assert cfg_default.reasoning_for("final_gate") == "max"
+    assert cfg_default.reasoning_for("tiebreaker") == "max"
+
+    monkeypatch.setenv("HACKBOT_ROLE_REASONING", "high")
+    monkeypatch.setenv("HACKBOT_FINAL_GATE_REASONING", "max")
+    monkeypatch.setenv("HACKBOT_WEB_DEEP_REASONING", "high")
+    cfg_split = HackbotConfig()
+    assert cfg_split.reasoning_for("web_deep") == "high"
+    assert cfg_split.reasoning_for("final_gate") == "max"
+    assert cfg_split.reasoning_for("scout_sub") == "high"
+
+    # 2. final_gate first_message with inline_skills=True embeds bb-web-verify directly
+    tid, _ = _seed_target_and_run(store, tmp_cfg, "https://app.test/", run_id="run_t59_fg")
+    tgt = store.get_target(tid)
+    fg_msg = rt_prompts.first_message(
+        tmp_cfg, role="final_gate", run_id="run_t59_fg", target=tgt, brief=[], notes_path=tmp_path, inline_skills=True
+    )
+    assert '<skill name="bb-web-verify">' in fg_msg and "Triager Kill Checklist" in fg_msg
+
+    # 3. Structural key classifier: camelCase/snake_case/kebab-case scrubbed; benign *_code & IDs preserved
+    for sec_key in (
+        "accessToken",
+        "refreshToken",
+        "sessionToken",
+        "csrfToken",
+        "apiKey",
+        "x-api-key",
+        "clientSecret",
+        "privateKey",
+        "setCookie",
+        "containerCredential",
+        "joinCode",
+        "inviteCode",
+        "verificationCode",
+        "otpCode",
+        "appPassword",
+    ):
+        assert redact.is_sensitive_key(sec_key), f"expected sensitive: {sec_key}"
+    for benign_key in ("status_code", "error_code", "country_code", "currency_code", "partner_id", "public_name", "action", "format"):
+        assert not redact.is_sensitive_key(benign_key), f"false positive redaction on benign key: {benign_key}"
+    red_obj = redact.redact_data({"accessToken": "tok_123", "status_code": 200, "countryCode": "GB", "containerCredential": "cred_xyz"})
+    assert red_obj == {"accessToken": "[REDACTED]", "status_code": 200, "countryCode": "GB", "containerCredential": "[REDACTED]"}
+
+    # 4. tamper_jwt hs256 emits both raw PEM and trailing-newline-stripped PEM variants
+    def _b64u(obj: dict[str, Any]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+    sample_jwt = f"{_b64u({'alg': 'RS256', 'typ': 'JWT'})}.{_b64u({'sub': 'u1'})}.sig"
+    pem_file = tmp_path / "pub.pem"
+    pem_raw = b"-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----\n"
+    pem_file.write_bytes(pem_raw)
+    t_res = jwt_proto.jwt_tamper(sample_jwt, mode="hs256", pubkey_file=str(pem_file))
+    assert t_res["ok"] is True
+    assert "hs256" in t_res["variants"] and "hs256_stripped" in t_res["variants"]
+    tok_raw = t_res["variants"]["hs256"]["token"]
+    tok_strip = t_res["variants"]["hs256_stripped"]["token"]
+    assert tok_raw != tok_strip
+    si, sig_strip = tok_strip.rsplit(".", 1)
+    expected_strip = base64.urlsafe_b64encode(hmac.new(pem_raw.rstrip(b"\r\n"), si.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+    assert sig_strip == expected_strip
+
+    # 5. lint_report_text catches `**High — CVSS X**` header score & severity mismatches cleanly
+    bad_hdr = web_ops.lint_report_text("- **High — CVSS 9.8** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    assert any(i["kind"] == "cvss_score_mismatch" for i in bad_hdr["issues"])
+    bad_sev_hdr = web_ops.lint_report_text("- **Low — CVSS 7.5** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    assert any(i["kind"] == "cvss_severity_mismatch" for i in bad_sev_hdr["issues"])
+    good_hdr = web_ops.lint_report_text("- **High — CVSS 7.5** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    assert not any(i["kind"] in ("cvss_score_mismatch", "cvss_severity_mismatch") for i in good_hdr["issues"])
+
+    # 6. Anti-overfitting invariant: zero lab-specific strings anywhere in src/ or skills/
+    repo_root = Path(__file__).resolve().parents[2]
+    banned = re.compile(
+        r"\b(?:bbctf|ctfbox|thornquist|tarnbuckle|ferrymoor|dunstickle|tarrowmead|mellowgarth|nettlewharf|introducer_code|mark_review|statement_export|signin_ref|list_ref)\b",
+        re.I,
+    )
+    for base in (repo_root / "src", repo_root / "skills"):
+        for p in base.rglob("*"):
+            if p.is_file() and p.suffix in (".py", ".md"):
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                m = banned.search(txt)
+                assert m is None, f"lab/CTF-specific string {m.group(0)!r} found in {p}"

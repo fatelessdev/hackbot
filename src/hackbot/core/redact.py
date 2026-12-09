@@ -43,41 +43,81 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_SENSITIVE_KEYS = frozenset(
+_SENSITIVE_KEY_TOKENS = frozenset(
     {
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "set_cookie",
-        "x-api-key",
-        "x-auth-token",
         "password",
         "passwd",
-        "app_password",
-        "otp_app_password",
-        "cap_token",
-        "token",
+        "passphrase",
         "secret",
-        "jwt_raw",
-        "api_key",
-        "apikey",
-        "access_token",
-        "refresh_token",
-        "private_key",
-        "client_secret",
-        "session_token",
-        "container_credential",
-        "join_code",
-        "_csrf",
-        "csrf_token",
-        "partner_code",
-        "introducer_code",
-        "invited_by",
-        "invitation_code",
-        "invite_code",
+        "token",
+        "credential",
+        "credentials",
+        "cookie",
+        "authorization",
+        "bearer",
+        "csrf",
+        "xsrf",
+        "jwt",
     }
 )
-SENSITIVE_KEYS = _SENSITIVE_KEYS
+_SENSITIVE_KEY_COMPACT = frozenset(
+    {
+        "setcookie",
+        "apikey",
+        "xapikey",
+        "privatekey",
+        "accesskey",
+        "sessionid",
+        "proxyauthorization",
+    }
+)
+_SENSITIVE_CODE_PREFIXES = frozenset(
+    {
+        "join",
+        "invite",
+        "invitation",
+        "referral",
+        "verification",
+        "verify",
+        "reset",
+        "recovery",
+        "otp",
+        "mfa",
+        "totp",
+        "auth",
+        "access",
+        "activation",
+        "enrollment",
+        "pass",
+    }
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_KEY_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Case- and separator-agnostic secret-key classifier (handles snake_case, kebab-case, camelCase).
+
+    Avoids lab-specific field names and false positives on benign `*_code` fields (e.g. `status_code`, `country_code`).
+    """
+    raw = str(key or "").strip()
+    if not raw:
+        return False
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw).lower()
+    tokens = [t for t in _KEY_TOKEN_SPLIT_RE.split(spaced) if t]
+    if not tokens:
+        return False
+    compact = "".join(tokens)
+    if compact in _SENSITIVE_KEY_COMPACT:
+        return True
+    tok_set = set(tokens)
+    if tok_set & _SENSITIVE_KEY_TOKENS:
+        return True
+    if "key" in tok_set and (tok_set & {"api", "private", "access", "signing", "encryption", "master"}):
+        return True
+    if tokens[-1] == "code" and len(tokens) >= 2 and (set(tokens[:-1]) & _SENSITIVE_CODE_PREFIXES):
+        return True
+    return False
 
 
 def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
@@ -101,7 +141,7 @@ def redact_data(obj: Any, *, extra_secrets: list[str] | None = None) -> Any:
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
-            if str(k).strip().lower() in _SENSITIVE_KEYS:
+            if is_sensitive_key(str(k)):
                 cleaned[k] = "[REDACTED]"
             else:
                 cleaned[k] = redact_data(v, extra_secrets=extra_secrets)
@@ -120,7 +160,7 @@ class _JsonObjectPairs(list):
 def _redact_json_pairs(node: Any, *, extra_secrets: list[str] | None = None) -> Any:
     if isinstance(node, _JsonObjectPairs):
         return _JsonObjectPairs(
-            (k, "[REDACTED]" if str(k).strip().lower() in _SENSITIVE_KEYS else _redact_json_pairs(v, extra_secrets=extra_secrets))
+            (k, "[REDACTED]" if is_sensitive_key(str(k)) else _redact_json_pairs(v, extra_secrets=extra_secrets))
             for k, v in node
         )
     if isinstance(node, list):
@@ -142,7 +182,7 @@ def redact_body_text(body: str | None, *, extra_secrets: list[str] | None = None
     """Single-source HTTP body redactor for verifier/evidence-pack views.
 
     Parses JSON with `object_pairs_hook=_JsonObjectPairs` so duplicate keys (e.g. parser-differential
-    PoCs like `{"action":"mark_review","action":"statement_export"}`) are preserved verbatim while
+    PoCs like `{"role":"user","role":"admin"}`) are preserved verbatim while
     every sensitive key and secret pattern is still scrubbed.
     """
     if not body:

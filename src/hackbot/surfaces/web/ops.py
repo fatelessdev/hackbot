@@ -250,10 +250,10 @@ _CVSS_LINE_SCORE_RE = re.compile(
     r"\b(CVSS:3\.[01]/[A-Z:/]+)`?\s*(?:[=:\-—,|]\s*(?:\*\*)?|\(\s*(?:\*\*)?)(\d{1,2}\.\d)(?:\*\*)?"
 )
 _CVSS_SCORE_BEFORE_VEC_RE = re.compile(
-    r"(?i)(?<!CVSS\s)(?<!CVSS:)(?<!\d)(\d{1,2}\.\d)(?:\*\*)?\s*(?:[,|/\-—:\(\[]\s*)+(?:`|\*\*)?(CVSS:3\.[01]/[A-Z:/]+)\b"
+    r"(?i)(?<!\d)(\d{1,2}\.\d)(?:\*\*)?(?:\s*(?:[,|/\-—:\(\[]\s*)+|\s+)(?:`|\*\*)?(CVSS:3\.[01]/[A-Z:/]+)\b"
 )
 _DECLARED_SEV_RE = re.compile(
-    r"(?im)^[\s>|*-]*(?:\*\*)?severity(?:\*\*)?\s*(?:[:\-—]|\|)\s*(?:\*\*)?(low|medium|high|critical)\b"
+    r"(?im)^[\s>|*-]*(?:(?:\*\*)?severity(?:\*\*)?\s*(?:[:\-—]|\|)\s*(?:\*\*)?(low|medium|high|critical)\b|(?:\*\*)?(low|medium|high|critical)\s*[\-—:(]\s*cvss\b)"
 )
 
 _HIGH_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -745,10 +745,14 @@ def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None
                 if fid not in existing_flow_ids:
                     findings.append({"line": lineno, "kind": "nonexistent_flow_id", "match": fid})
         seen_cvss_pairs: set[tuple[str, str]] = set()
-        for vec_s, score_s in [
-            *((m.group(1), m.group(2)) for m in _CVSS_LINE_SCORE_RE.finditer(line)),
-            *((m.group(2), m.group(1)) for m in _CVSS_SCORE_BEFORE_VEC_RE.finditer(line)),
-        ]:
+        cvss_pairs: list[tuple[str, str]] = [(m.group(1), m.group(2)) for m in _CVSS_LINE_SCORE_RE.finditer(line)]
+        for m in _CVSS_SCORE_BEFORE_VEC_RE.finditer(line):
+            score_s, vec_s = m.group(1), m.group(2)
+            # Ignore literal "CVSS 3.1" / "CVSS 3.0" version labels immediately preceding the vector (not a numeric score).
+            if score_s in ("3.0", "3.1") and line[: m.start(1)].rstrip().lower().endswith("cvss"):
+                continue
+            cvss_pairs.append((vec_s, score_s))
+        for vec_s, score_s in cvss_pairs:
             if (vec_s, score_s) in seen_cvss_pairs:
                 continue
             seen_cvss_pairs.add((vec_s, score_s))
@@ -770,7 +774,7 @@ def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None
     vec_m = _CVSS_VEC_RE.search(text)
     sev_m = _DECLARED_SEV_RE.search(text)
     if vec_m and sev_m:
-        declared_sev = sev_m.group(1).lower()
+        declared_sev = (sev_m.group(1) or sev_m.group(2) or "").lower()
         why = _cvss.check(declared_sev, vec_m.group(0))
         if why:
             findings.append({"line": 0, "kind": "cvss_severity_mismatch", "match": why[:160]})
