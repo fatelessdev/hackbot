@@ -253,7 +253,7 @@ async def _shared_session_burst(
         # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
         if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
             raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-        pin = f"{parsed.hostname}:{port}:{ips[0] if ':' not in ips[0] else '[' + ips[0] + ']'}"
+        pin = _srv.format_curl_resolve_pin(str(parsed.hostname), port, ips)
         async with _srv.CurlAsyncSession(
             impersonate=_srv.CURL_IMPERSONATE,
             verify=True,

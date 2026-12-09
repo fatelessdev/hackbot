@@ -251,6 +251,16 @@ def test_the_address_checked_is_the_address_used(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(gateway, "resolve_for_pin", rebinding)
     asyncio.run(gateway.async_http_request("GET", "https://api.example.com/x", {}, None))
     assert seen["curl_options"][gateway.CurlOpt.RESOLVE] == ["api.example.com:443:93.184.216.34"]
+    # Dual-stack pinning orders IPv4 first and retains all SSRF-checked IPs so blackholed IPv6 never stalls Stage 0/req/race
+    assert (
+        gateway.format_curl_resolve_pin(
+            "api.example.com",
+            443,
+            ["2606:4700:3034::ac43:c8b6", "2606:4700:3035::6815:4ccc", "172.67.200.182", "104.21.76.204"],
+        )
+        == "api.example.com:443:172.67.200.182,104.21.76.204,[2606:4700:3034::ac43:c8b6],[2606:4700:3035::6815:4ccc]"
+    )
+    assert gateway.format_curl_resolve_pin("v6only.example", 443, ["2001:db8::1"]) == "v6only.example:443:[2001:db8::1]"
 
     async def private(_h: str, _p: int) -> list[str]:
         return ["169.254.169.254"]

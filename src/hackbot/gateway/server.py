@@ -317,6 +317,15 @@ def header_get(headers: dict[str, Any], name: str) -> str | None:
     return None
 
 
+def format_curl_resolve_pin(host: str, port: int, ips: list[str]) -> str:
+    """Build a `CURLOPT_RESOLVE` entry pinning ALL SSRF-validated IPs with IPv4 first (then IPv6)
+    so libcurl's Happy Eyeballs never deadlocks on a single blackholed IPv6 address while still supporting IPv6-only hosts."""
+    deduped = list(dict.fromkeys(str(ip).strip() for ip in ips if str(ip).strip()))
+    ordered = [ip for ip in deduped if ":" not in ip] + [ip for ip in deduped if ":" in ip]
+    rendered = ",".join(ip if ":" not in ip else f"[{ip}]" for ip in ordered)
+    return f"{host}:{port}:{rendered}"
+
+
 async def resolve_for_pin(host: str, port: int) -> list[str]:
     """The addresses a request will be pinned to (tests replace this)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -350,7 +359,7 @@ async def async_http_request(
         ips = await resolve_for_pin(str(parsed.hostname), port)
         if not ips or (not allow_local_fixture_scope and any(_is_private_or_metadata_ip(ip) for ip in ips)):
             raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-        pin = f"{parsed.hostname}:{port}:{ips[0] if ':' not in ips[0] else '[' + ips[0] + ']'}"
+        pin = format_curl_resolve_pin(str(parsed.hostname), port, ips)
         async with CurlAsyncSession(
             impersonate=CURL_IMPERSONATE,
             verify=True,

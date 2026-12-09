@@ -825,6 +825,17 @@
 
 ---
 
+## Turn 61 — Dual-Stack IPv4-First `CURLOPT_RESOLVE` Pinning (`gateway/server.py`, `surfaces/web/race.py`)
+- **Primary Evidence (Live Tarnbuckle Stage-0 Stall Diagnosis):**
+  - When the host's ISP blackholed Cloudflare IPv6 (`curl -6` timed out at `3.0s`, while `curl -4` succeeded in `1.18s`), `async_http_request()` (`gateway/server.py:353`) and `surfaces/web/race.py:256` pinned `CurlOpt.RESOLVE` to **`ips[0]` ONLY** (`getaddrinfo` returns IPv6 first on Linux), discarding all IPv4 addresses and causing every Stage-0 / `hb req` / `hb crawl` / `hb race` request to burn `12–15s` in IPv6 `SYN-SENT` and fail completely.
+- **Changes Applied:**
+  - Added single-source `format_curl_resolve_pin(host, port, ips)` in `gateway/server.py` (used by both `async_http_request()` and `surfaces/web/race.py`) that pins **all** SSRF-validated IPs with IPv4 ordered first then IPv6 (`host:port:ipv4_1,ipv4_2,[ipv6_1],[ipv6_2]`), preserving strict DNS-rebinding & SSRF protection and IPv6-only target support while dropping live connect time from `100% timeout` to **`1.22s`**.
+- **Turn 61 External Check — PASS:**
+  - **PASS:** (1) Live wire test of `CurlOpt.RESOLVE` against dual-stack Cloudflare origin with blackholed IPv6 succeeds (`status=200`, `1.22s`); (2) `tests/gateway/test_gateway_web.py` + `tests/test_architecture_boundaries.py` pass across `exp/v8-template-0`, `var-04-solo`, and `var-08-relay`; (3) `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any red test, any single-`ips[0]` IPv6 pin dropping valid IPv4 addresses, or any SSRF check bypass.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
