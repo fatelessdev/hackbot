@@ -453,9 +453,15 @@ def test_sweep_fails_loud_on_empty_url_or_all_actor_errors(
     tid, tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_sw_err")
     gw = GatewayHandler(store, config=tmp_cfg)
 
+    # authz-matrix without URL auto-sweeps observed 2xx endpoints (fails loud when none exist yet)
     empty_res = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "authz-matrix", "url": ""})
     assert empty_res["ok"] is False
-    assert "requires a target URL" in str(empty_res.get("error", ""))
+    assert "no observed authenticated 2xx GET endpoints found" in str(empty_res.get("error", ""))
+
+    # Explicit-URL-only modes (e.g. id_swap) still require a target URL or flow_id
+    id_swap_empty = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "id_swap", "url": ""})
+    assert id_swap_empty["ok"] is False
+    assert "requires a target URL" in str(id_swap_empty.get("error", ""))
 
     # Out-of-scope URL makes every actor fail scope check -> must return ok=False, not ok=True
     oos_res = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "authz-matrix", "url": "https://evil.other/secret"})
@@ -2670,9 +2676,10 @@ def test_turn58_duplicate_json_key_redaction_chain_overlap_clean_hold_report_tab
     table_kinds = {i["kind"] for i in bad_table["issues"]}
     assert "cvss_score_mismatch" in table_kinds and "cvss_severity_mismatch" in table_kinds
 
-    # 5. bb-web-hunt skill accurately states no `atob`
+    # 5. bb-web-hunt skill accurately documents Script globals (atob/btoa/TextEncoder/URLSearchParams added in Turn 62; still no Buffer)
     hunt_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-hunt/SKILL.md").read_text(encoding="utf-8")
-    assert "no `Buffer`, `atob`, or `URLSearchParams`" in hunt_md
+    assert "`atob`, `btoa`, `TextEncoder`, `TextDecoder`, `URLSearchParams`" in hunt_md
+    assert "no `Buffer`" in hunt_md
 
 
 def test_turn59_per_role_reasoning_structural_redaction_hs256_stripped_header_cvss_lint_and_anti_overfit(

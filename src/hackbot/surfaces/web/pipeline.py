@@ -230,7 +230,20 @@ def _build_final_gate_evidence_pack(
     from hackbot.core.redact import redact_data
     from hackbot.surfaces.web import ops as web_ops
 
-    _OBJ_ID_RE = re.compile(r"\b[a-z]{2,12}_[0-9a-f]{8,}\b")
+    _OBJ_ID_RE = re.compile(
+        r"\b(?:[a-z]{2,12}_[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
+        re.I,
+    )
+    _INTERNAL_ID_PREFIXES = ("flow_", "run_", "tgt_", "prog_", "fact_", "obj_", "wf_", "rep_", "oob_")
+    _known_actor_vals = {
+        str(o["value"]).strip()
+        for o in store.list_actor_objects(target_id)
+        if len(str(o["value"] or "").strip()) >= 6
+    }
+
+    def _is_target_obj_id(val: str) -> bool:
+        low = val.lower()
+        return bool(val) and not low.startswith(_INTERNAL_ID_PREFIXES)
 
     def _extract_flow_object_ids(flow_ids: set[str]) -> set[str]:
         found: set[str] = set()
@@ -238,13 +251,15 @@ def _build_final_gate_evidence_pack(
             obs = store.get_observation(fid)
             if not obs:
                 continue
-            found.update(_OBJ_ID_RE.findall(str(obs["path_shape"] or "")))
+            for m in _OBJ_ID_RE.findall(str(obs["path_shape"] or "")):
+                if _is_target_obj_id(m):
+                    found.add(m)
             ent = safe_json_loads(obs["entities_json"], {})
             if isinstance(ent, dict):
                 for item in ent.get("auto_ids") or []:
                     if isinstance(item, dict):
-                        val = str(item.get("value") or "")
-                        if _OBJ_ID_RE.fullmatch(val):
+                        val = str(item.get("value") or "").strip()
+                        if val and (_OBJ_ID_RE.fullmatch(val) or val in _known_actor_vals) and _is_target_obj_id(val):
                             found.add(val)
             fpath = Path(str(obs["flow_file_ref"] or ""))
             if fpath.is_file():
@@ -252,9 +267,18 @@ def _build_final_gate_evidence_pack(
                     with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
                         raw = json.loads(gz.read())
                     if isinstance(raw, dict):
-                        found.update(_OBJ_ID_RE.findall(str(raw.get("url") or "")))
+                        url_s = str(raw.get("url") or "")
+                        req_b = raw.get("request_body")
+                        req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
                         rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        found.update(_OBJ_ID_RE.findall(str(rb or "")[:8192]))
+                        resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                        blob = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
+                        for m in _OBJ_ID_RE.findall(blob):
+                            if _is_target_obj_id(m):
+                                found.add(m)
+                        for av in _known_actor_vals:
+                            if av in blob:
+                                found.add(av)
                 except (OSError, ValueError):
                     pass
         return found
@@ -285,7 +309,7 @@ def _build_final_gate_evidence_pack(
         chain_relation = (
             "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
         )
-        if shared_locs or shared_flows or len(shared_objs) >= 2 or chain_relation:
+        if shared_locs or shared_flows or shared_objs or chain_relation:
             overlaps.append(
                 {
                     "cand_id": ocid,
@@ -294,7 +318,7 @@ def _build_final_gate_evidence_pack(
                     **({"chain_relation": chain_relation} if chain_relation else {}),
                     **({"shared_locations": shared_locs} if shared_locs else {}),
                     **({"shared_flows": shared_flows} if shared_flows else {}),
-                    **({"shared_objects": shared_objs[:10]} if len(shared_objs) >= 2 else {}),
+                    **({"shared_objects": shared_objs[:10]} if shared_objs else {}),
                 }
             )
 
@@ -375,14 +399,118 @@ def _build_final_gate_evidence_pack(
         str(r["flow_id"])
         for r in store.conn.execute("SELECT flow_id FROM observations WHERE target_id=?", (target_id,)).fetchall()
     }
+
+    # Full-entity evidence-pack selection & value-lineage: surface OTHER target flows touching the same object IDs
+    # so final_gate sees creation/write/read history across the whole entity (never blind to uncited flows).
+    related_entity_flows: list[dict[str, Any]] = []
+    value_lineage: dict[str, list[dict[str, Any]]] = {}
+    tracked_objs = sorted(cand_objs)[:12]
+    if tracked_objs:
+        all_obs = store.conn.execute(
+            """
+            SELECT flow_id, ts, actor_profile, method, host, path_shape, status, flow_file_ref
+            FROM observations
+            WHERE target_id = ?
+            ORDER BY ts ASC
+            LIMIT 1200
+            """,
+            (target_id,),
+        ).fetchall()
+        for row in all_obs:
+            rfid = str(row["flow_id"])
+            fpath = Path(str(row["flow_file_ref"] or ""))
+            url_s = f"https://{row['host']}{row['path_shape']}"
+            req_s = ""
+            resp_s = ""
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                        raw = json.loads(gz.read())
+                    if isinstance(raw, dict):
+                        url_s = str(raw.get("url") or url_s)
+                        rb = raw.get("request_body")
+                        sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                        req_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                        resp_s = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
+                except (OSError, ValueError):
+                    pass
+            hay = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
+            matched = [oid for oid in tracked_objs if oid in hay]
+            if not matched:
+                continue
+            meth = str(row["method"] or "GET").upper()
+            is_write = meth in ("POST", "PUT", "PATCH", "DELETE")
+            for oid in matched:
+                ev_list = value_lineage.setdefault(oid, [])
+                if len(ev_list) < 12:
+                    ev_list.append(
+                        {
+                            "flow_id": rfid,
+                            "ts": row["ts"],
+                            "actor": str(row["actor_profile"]),
+                            "method": meth,
+                            "path_shape": str(row["path_shape"]),
+                            "status": int(row["status"]),
+                            "op": "write" if is_write else "read",
+                            "cited": rfid in cand_flows,
+                        }
+                    )
+            if rfid not in cand_flows and len(related_entity_flows) < 25:
+                clean_req_p = (redact_body_text(req_s) or "")[:240] if req_s else None
+                clean_resp_p = " ".join((redact_body_text(resp_s) or "")[:320].split())
+                related_entity_flows.append(
+                    {
+                        "flow_id": rfid,
+                        "ts": row["ts"],
+                        "actor": str(row["actor_profile"]),
+                        "method": meth,
+                        "url": url_s,
+                        "status": int(row["status"]),
+                        "is_write": is_write,
+                        "matched_objects": matched,
+                        "request_preview": clean_req_p,
+                        "response_preview": clean_resp_p,
+                    }
+                )
+
+    # Host-side sealed-token JWT oracle pre-check for any cited flows carrying JWTs (zero secret exposure).
+    from hackbot.surfaces.web import jwt_proto
+
+    t_row = store.get_target(target_id)
+    shared_dir = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
+    jwt_inspections: list[dict[str, Any]] = []
+    for fid in list(dict.fromkeys([*proof_flows, *control_flows]))[:12]:
+        jres = jwt_proto.inspect_flow_jwts(store, target_id, fid, shared_folder=shared_dir)
+        if jres.get("ok") and int(jres.get("jwt_count") or 0) > 0:
+            jwt_inspections.append(jres)
+
+    # Per-metric CVSS evidence checklist extracted from draft vector
+    cvss_metrics_to_verify: list[str] = []
+    vec_m = _CVSS_IN_TEXT_RE.search(draft_text)
+    if vec_m:
+        try:
+            parts = dict(seg.split(":", 1) for seg in cvss.normalize(vec_m.group(0)).split("/")[1:] if ":" in seg)
+            for k in ("C", "I", "A"):
+                if parts.get(k) in ("L", "H"):
+                    cvss_metrics_to_verify.append(f"{k}:{parts[k]}")
+            if parts.get("S") == "C":
+                cvss_metrics_to_verify.append("S:C")
+        except cvss.CvssError:
+            pass
+
     pack = {
         "cand_id": cid,
         "title": str(cand["title"]),
         "locations": sorted(cand_locs),
+        "candidate_object_ids": tracked_objs,
         "overlapping_candidates": overlaps,
         "draft_lint": web_ops.lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
+        **({"cvss_metrics_to_verify": cvss_metrics_to_verify} if cvss_metrics_to_verify else {}),
+        **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],
         "control_flows": [_load_flow(fid) for fid in control_flows],
+        **({"related_entity_flows": related_entity_flows} if related_entity_flows else {}),
+        **({"value_lineage": value_lineage} if value_lineage else {}),
     }
     pack_path = fg_notes / f"evidence-{cid}.json"
     pack_path.write_text(json.dumps(pack, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
@@ -434,8 +562,8 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Start by reading `{pack_path}` and `{rep_file}` (plus `hb scope` and `hb candidate show {cid}`; fetch additional flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md` or `shared/primitives.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
-        f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check any overlapping_candidates shared locations/flows), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
+        f"Start by reading `{pack_path}` and `{rep_file}` (plus `hb scope` and `hb candidate show {cid}`; use `hb obs jwt <flow_id>` for sealed-token JWT header/claims/signature verification on redacted flows; fetch additional flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md` or `shared/primitives.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
+        f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
         f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
         f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: <low|medium|high|critical matching CVSS>`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "

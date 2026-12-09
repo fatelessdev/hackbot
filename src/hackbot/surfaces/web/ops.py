@@ -42,8 +42,19 @@ _SESSION_COOKIE_RE = re.compile(r"(?:^|[\s;,])(session|sess|sid|token|auth|jwt|c
 _NOOP_ZERO_KEYS = ("affected", "updated", "deleted", "modified", "count", "rowsAffected", "changed")
 
 
+_SUBMISSION_KNOWN_KEYS: frozenset[str] = frozenset(
+    {
+        "verdict", "decision", "title", "at", "locations", "version", "story", "reason",
+        "rule", "drop_rule", "proof_flows", "control_flows", "no_control_reason",
+        "oob_hits", "artifacts", "severity", "cvss", "cwe", "report", "report_path",
+        "file", "hold_reason", "primitive_summary", "origin_tag", "chain_of", "duplicate_of",
+    }
+)
+
+
 def parse_markdown_submission(file_path: str | Path) -> dict[str, Any]:
-    """Parse a Markdown file with optional YAML frontmatter (`---\\n...\\n---\\n<body>`) for zero-quoting ACI submission."""
+    """Parse a Markdown/YAML submission file with fenced frontmatter (`---\\n...\\n---\\n<body>`)
+    OR bare top-of-file `key: value` YAML lines (separated by a blank line or entire YAML document)."""
     raw = Path(file_path).read_text(encoding="utf-8")
     meta: dict[str, Any] = {}
     body = raw
@@ -53,6 +64,29 @@ def parse_markdown_submission(file_path: str | Path) -> dict[str, Any]:
         if isinstance(loaded, dict):
             meta = dict(loaded)
         body = m.group(2).strip()
+    else:
+        # Accept bare YAML files (leading key: value header block before blank line, or whole-file YAML)
+        stripped = raw.lstrip()
+        head, sep, rest = stripped.partition("\n\n")
+        # If there is a blank line followed by non-YAML prose, try header+body split first so YAML doesn't swallow prose
+        rest_looks_yaml = bool(rest.strip()) and bool(re.match(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:", rest.lstrip()))
+        if sep and not rest_looks_yaml:
+            candidates = [(head, rest), (stripped, "")]
+        elif sep:
+            candidates = [(stripped, ""), (head, rest)]
+        else:
+            candidates = [(stripped, "")]
+        for yaml_chunk, trailing_body in candidates:
+            if ":" not in yaml_chunk:
+                continue
+            try:
+                loaded = yaml.safe_load(yaml_chunk)
+            except yaml.YAMLError:
+                continue
+            if isinstance(loaded, dict) and any(str(k) in _SUBMISSION_KNOWN_KEYS for k in loaded):
+                meta = dict(loaded)
+                body = trailing_body.strip()
+                break
     if body:
         meta.setdefault("story", body)
         meta.setdefault("body", body)
@@ -779,9 +813,19 @@ def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None
         if why:
             findings.append({"line": 0, "kind": "cvss_severity_mismatch", "match": why[:160]})
 
-    # Advisory §8 structure warnings (non-blocking for minimal snippets, surfaced clearly to hunters & final_gate)
+    # Advisory §8 structure & CVSS flow-grounding warnings
     low = text.lower()
     warnings: list[str] = []
+    if vec_m and not _FLOW_ID_REF_RE.search(text):
+        try:
+            v_parts = dict(seg.split(":", 1) for seg in _cvss.normalize(vec_m.group(0)).split("/")[1:] if ":" in seg)
+            hi = [f"{k}:{v_parts[k]}" for k in ("C", "I", "A") if v_parts.get(k) == "H"]
+            if v_parts.get("S") == "C":
+                hi.append("S:C")
+            if hi:
+                warnings.append(f"high-impact CVSS metrics ({', '.join(hi)}) have no cited flow_id in report body")
+        except _cvss.CvssError:
+            pass
     if len(text.splitlines()) >= 6:
         for label, tokens in (
             ("Severity / CVSS / CWE", ("cvss:", "cwe-")),

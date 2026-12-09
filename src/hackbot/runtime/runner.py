@@ -257,7 +257,7 @@ class Launcher:
                         )
                 prog = self.store.get_program(str(t["program_id"]))
                 pol = str(prog["policy_text"] or "").strip() if prog else ""
-                if pol:
+                if pol and "## Program Rules & Engagement Policy" not in text:
                     text += "\n\n---\n## Program Rules & Engagement Policy\n" + pol[:2500]
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)

@@ -600,7 +600,264 @@ class ParameterSweeper:
             "suspicious_count": len(suspicious),
             "clean_count": max(0, checked - len(suspicious) - public_count),
             "suspicious": suspicious,
-            **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+            **({"stopped_reason": stopped_reason, "incomplete": True} if stopped_reason else {}),
+        }
+
+    # ---------------------------------------- v8 zero-arg auto-surface sweeps
+    def authz_matrix_auto_surface(
+        self,
+        target_id: str,
+        http_caller: HttpCallFn,
+        *,
+        owner_actor: str = "user_a",
+        actors: tuple[str, ...] = ("unauth", "user_a", "user_b", "admin"),
+        limit: int = 15,
+        path_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """Auto-target top observed authenticated 2xx endpoints from SQLite when `--url`/`--flow` is omitted."""
+        import gzip
+
+        skip_ext = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
+        lim = max(1, min(int(limit), 25))
+        flt_rx = re.compile(path_filter, re.I) if path_filter else None
+        prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
+
+        catchall_hashes = {
+            str(r["body_hash"])
+            for r in self.store.conn.execute(
+                """
+                SELECT body_hash FROM observations
+                WHERE target_id = ? AND status BETWEEN 200 AND 299
+                  AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
+                  AND body_hash IS NOT NULL AND body_hash != ''
+                GROUP BY body_hash
+                HAVING COUNT(DISTINCT path_shape) >= 3
+                """,
+                (target_id,),
+            ).fetchall()
+        }
+
+        rows = self.store.conn.execute(
+            """
+            SELECT flow_id, host, method, path_shape, status, content_type, body_hash, flow_file_ref
+            FROM observations
+            WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?)
+              AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
+            ORDER BY ts DESC
+            LIMIT 400
+            """,
+            (target_id, owner_actor),
+        ).fetchall()
+        if not rows:
+            # Fallback to any non-unauth authenticated 2xx GETs if owner_actor hasn't recorded flows yet
+            rows = self.store.conn.execute(
+                """
+                SELECT flow_id, host, method, path_shape, status, content_type, body_hash, flow_file_ref
+                FROM observations
+                WHERE target_id = ? AND LOWER(actor_profile) != 'unauth'
+                  AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
+                ORDER BY ts DESC
+                LIMIT 400
+                """,
+                (target_id,),
+            ).fetchall()
+
+        seen_eps: set[tuple[str, str]] = set()
+        urls: list[str] = []
+        for r in rows:
+            ps = str(r["path_shape"] or "/")
+            if ps.lower().endswith(skip_ext):
+                continue
+            if str(r["body_hash"] or "") in catchall_hashes and ps != "/":
+                continue
+            if flt_rx and not flt_rx.search(ps):
+                continue
+            ekey = (str(r["host"]), prefixed_id_re.sub("{id}", ps))
+            if ekey in seen_eps:
+                continue
+            seen_eps.add(ekey)
+            raw_url = f"https://{r['host']}{ps}"
+            fpath = Path(str(r["flow_file_ref"] or ""))
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                        raw = json.loads(gz.read())
+                    if isinstance(raw, dict) and raw.get("url"):
+                        raw_url = str(raw["url"])
+                except (OSError, ValueError):
+                    pass
+            urls.append(raw_url)
+            if len(urls) >= lim:
+                break
+
+        if not urls:
+            return {
+                "ok": False,
+                "auto_surface": True,
+                "error": f"no observed authenticated 2xx GET endpoints found for {owner_actor!r} (run `hb crawl --actor {owner_actor}` or pass an explicit URL/flow_id)",
+            }
+
+        results: list[dict[str, Any]] = []
+        suspicious: list[dict[str, Any]] = []
+        stopped_reason: str | None = None
+        for u in urls:
+            res = self.authz_matrix(target_id, u, http_caller, method="GET", actors=actors)
+            results.append(res)
+            mat = res.get("matrix") or {}
+            if any(
+                isinstance(v, dict) and v.get("same_as_owner")
+                for act, v in mat.items()
+                if act != owner_actor
+            ):
+                suspicious.append(res)
+            for v in mat.values():
+                if isinstance(v, dict) and v.get("error"):
+                    err = str(v["error"])
+                    if any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                        stopped_reason = err
+                        break
+            if stopped_reason:
+                break
+
+        return {
+            "ok": True,
+            "auto_surface": True,
+            "actors": list(actors),
+            "endpoints_discovered": len(urls),
+            "endpoints_checked": len(results),
+            "suspicious_count": len(suspicious),
+            "suspicious": suspicious,
+            "results": results,
+            **(
+                {
+                    "stopped_reason": stopped_reason,
+                    "incomplete": True,
+                    "warning": f"INCOMPLETE: auto authz-matrix stopped early ({stopped_reason}) after {len(results)}/{len(urls)} endpoints",
+                }
+                if stopped_reason
+                else {}
+            ),
+        }
+
+    def fk_graft_auto_surface(
+        self,
+        target_id: str,
+        http_caller: HttpCallFn,
+        *,
+        from_actor: str = "user_a",
+        as_actor: str = "user_b",
+        limit: int = 15,
+        path_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """Auto-target observed state-changing JSON flows whose bodies match `from_actor`'s registered `actor_objects`."""
+        import gzip
+
+        owner_objs = self.store.list_actor_objects(target_id, actor=from_actor)
+        if not owner_objs:
+            return {
+                "ok": False,
+                "auto_surface": True,
+                "error": f"no registered actor_objects for {from_actor!r} (seed disposable objects with `hb obj add` first)",
+            }
+        lim = max(1, min(int(limit), 25))
+        flt_rx = re.compile(path_filter, re.I) if path_filter else None
+        rows = self.store.conn.execute(
+            """
+            SELECT flow_id, host, method, path_shape, status, flow_file_ref
+            FROM observations
+            WHERE target_id = ? AND status BETWEEN 200 AND 299
+              AND UPPER(method) IN ('POST', 'PUT', 'PATCH', 'DELETE')
+            ORDER BY ts DESC
+            LIMIT 300
+            """,
+            (target_id,),
+        ).fetchall()
+
+        seen_eps: set[tuple[str, str, str]] = set()
+        candidates: list[tuple[str, str, str, Any]] = []
+        for r in rows:
+            ps = str(r["path_shape"] or "/")
+            if flt_rx and not flt_rx.search(ps):
+                continue
+            ekey = (str(r["host"]), str(r["method"]).upper(), ps)
+            if ekey in seen_eps:
+                continue
+            fpath = Path(str(r["flow_file_ref"] or ""))
+            if not fpath.is_file():
+                continue
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    raw = json.loads(gz.read())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            req_body = raw.get("request_body")
+            if not req_body:
+                continue
+            parsed_body = req_body
+            if isinstance(req_body, str) and req_body.lstrip().startswith(("{", "[")):
+                try:
+                    parsed_body = json.loads(req_body)
+                except ValueError:
+                    continue
+            if not isinstance(parsed_body, dict):
+                continue
+            _grafted_obj, grafted_fields = graft_ids_into_body(parsed_body, owner_objs)
+            if not grafted_fields:
+                continue
+            seen_eps.add(ekey)
+            candidates.append(
+                (str(r["flow_id"]), str(raw.get("url") or f"https://{r['host']}{ps}"), str(r["method"]).upper(), parsed_body)
+            )
+            if len(candidates) >= lim:
+                break
+
+        if not candidates:
+            return {
+                "ok": False,
+                "auto_surface": True,
+                "error": (
+                    f"no observed 2xx JSON write flows contain fields matching {from_actor!r}'s actor_objects "
+                    "(pass an explicit `<flow_id>` or add matching fields via `hb obj add`)"
+                ),
+            }
+
+        results: list[dict[str, Any]] = []
+        suspicious: list[dict[str, Any]] = []
+        stopped_reason: str | None = None
+        for src_fid, url, meth, body in candidates:
+            res = self.fk_graft(target_id, url, meth, body, http_caller, from_actor=from_actor, as_actor=as_actor)
+            res["source_flow_id"] = src_fid
+            res["url"] = url
+            res["method"] = meth
+            results.append(res)
+            if res.get("cross_tenant_write") or res.get("canary_leak"):
+                suspicious.append(res)
+            err = str(res.get("error") or "")
+            if err and any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                stopped_reason = err
+                break
+
+        return {
+            "ok": True,
+            "auto_surface": True,
+            "from_actor": from_actor,
+            "as_actor": as_actor,
+            "endpoints_discovered": len(candidates),
+            "endpoints_checked": len(results),
+            "suspicious_count": len(suspicious),
+            "suspicious": suspicious,
+            "results": results,
+            **(
+                {
+                    "stopped_reason": stopped_reason,
+                    "incomplete": True,
+                    "warning": f"INCOMPLETE: auto fk-graft stopped early ({stopped_reason}) after {len(results)}/{len(candidates)} write flows",
+                }
+                if stopped_reason
+                else {}
+            ),
         }
 
 
@@ -664,6 +921,7 @@ def mine_parameters(
     discovered: list[dict[str, Any]] = []
     requests_sent = 1
     stopped_reason: str | None = None
+    params_attempted = 0
 
     def _probe_chunk(chunk: list[str], depth: int = 0) -> None:
         nonlocal requests_sent, stopped_reason
@@ -706,17 +964,29 @@ def mine_parameters(
     for i in range(0, len(names), step):
         if stopped_reason:
             break
-        _probe_chunk(names[i : i + step])
+        chunk = names[i : i + step]
+        _probe_chunk(chunk)
+        if not stopped_reason:
+            params_attempted += len(chunk)
 
-    return {
+    incomplete = bool(stopped_reason)
+    out: dict[str, Any] = {
         "ok": True,
         "location": location,
         "method": eff_method,
         "url": url,
         "actor": actor,
-        "params_tested": len(names),
+        "params_total": len(names),
+        "params_tested": params_attempted if incomplete else len(names),
         "requests_sent": requests_sent,
         "baseline": {"status": base_status, "flow_id": base_res.get("flow_id")},
         "discovered": discovered,
-        **({"stopped_reason": stopped_reason} if stopped_reason else {}),
     }
+    if incomplete:
+        out["incomplete"] = True
+        out["stopped_reason"] = stopped_reason
+        out["warning"] = (
+            f"INCOMPLETE: parameter mining stopped early due to {stopped_reason} "
+            f"after {params_attempted}/{len(names)} {location} params — do NOT treat empty discovered[] as negative proof"
+        )
+    return out

@@ -667,6 +667,8 @@ class GatewayHandler(V7Ops):
                 return self._op_obs(run, {**payload, "action": "get"})
             if op == "obs_list":
                 return self._op_obs(run, {**payload, "action": "list"})
+            if op == "obs_jwt":
+                return self._op_obs(run, {**payload, "action": "jwt"})
             if op == "fact":
                 return self._op_fact(run, payload)
             if op == "fact_add":
@@ -1027,12 +1029,12 @@ class GatewayHandler(V7Ops):
                     res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
             return res
 
-        if mode in ("id_swap", "matrix", "authz-matrix", "fk-graft", "soft404", "error-precedence") and not url.strip():
+        if mode in ("id_swap", "matrix", "soft404", "error-precedence") and not url.strip():
             return {
                 "ok": False,
                 "error": (
                     f"sweep --mode {mode} requires a target URL or flow_id "
-                    "(pass `<url|flow_id>`; only `--mode autorize` and `--mode workflow` run without a target)"
+                    "(pass `<url|flow_id>`; `--mode autorize|authz-matrix|fk-graft|workflow` can run without a target)"
                 ),
             }
 
@@ -1062,6 +1064,15 @@ class GatewayHandler(V7Ops):
             ]
             default_actors = ("unauth", *stored_actors) if stored_actors else ("unauth", "user_a", "user_b", "admin")
             actors = tuple(payload.get("actors") or default_actors)
+            if not url.strip():
+                return self.sweeper.authz_matrix_auto_surface(
+                    tid,
+                    caller,
+                    owner_actor=owner,
+                    actors=actors,
+                    limit=int(payload.get("limit") or 15),
+                    path_filter=str(payload.get("path_filter") or "").strip() or None,
+                )
             res = self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)
             rows = res.get("matrix") or {}
             if rows and all("error" in v for v in rows.values()):
@@ -1069,6 +1080,15 @@ class GatewayHandler(V7Ops):
                 return {"ok": False, "error": f"all actors errored: {first_err}", **res}
             return {"ok": True, **res}
         if mode == "fk-graft":
+            if not url.strip():
+                return self.sweeper.fk_graft_auto_surface(
+                    tid,
+                    caller,
+                    from_actor=owner,
+                    as_actor=probe,
+                    limit=int(payload.get("limit") or 15),
+                    path_filter=str(payload.get("path_filter") or "").strip() or None,
+                )
             res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
             if res.get("skipped") or not res.get("grafted_fields"):
                 return {
@@ -1352,6 +1372,7 @@ class GatewayHandler(V7Ops):
             total_reqs = 0
             per_loc: dict[str, Any] = {}
             stopped_reason = None
+            incomplete_warning = None
             for loc in locations:
                 mres = _web_sweep.mine_parameters(
                     base_url,
@@ -1367,12 +1388,15 @@ class GatewayHandler(V7Ops):
                 total_reqs += int(mres.get("requests_sent") or 0)
                 all_discovered.extend(mres.get("discovered") or [])
                 per_loc[loc] = {
+                    "params_total": mres.get("params_total"),
                     "params_tested": mres.get("params_tested"),
                     "requests_sent": mres.get("requests_sent"),
                     "discovered_count": len(mres.get("discovered") or []),
+                    **({"incomplete": True, "stopped_reason": mres["stopped_reason"]} if mres.get("stopped_reason") else {}),
                 }
                 if mres.get("stopped_reason"):
                     stopped_reason = str(mres["stopped_reason"])
+                    incomplete_warning = str(mres.get("warning") or f"INCOMPLETE ({stopped_reason})")
                     break
             return {
                 "ok": True,
@@ -1385,7 +1409,15 @@ class GatewayHandler(V7Ops):
                 "requests_sent": total_reqs,
                 "per_location": per_loc,
                 "discovered": all_discovered,
-                **({"stopped_reason": stopped_reason} if stopped_reason else {}),
+                **(
+                    {
+                        "incomplete": True,
+                        "stopped_reason": stopped_reason,
+                        "warning": incomplete_warning,
+                    }
+                    if stopped_reason
+                    else {}
+                ),
             }
 
         return {"ok": False, "error": "probe requires one of: `paths`, `mutations`, `mine_params`, or `header_name` + `values`"}
@@ -1519,6 +1551,20 @@ class GatewayHandler(V7Ops):
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        if action == "jwt":
+            fid = str(payload.get("flow_id") or "").strip()
+            if not fid:
+                return {"ok": False, "error": "obs jwt requires flow_id"}
+            t_row = self.store.get_target(tid)
+            shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
+            jwt_mod = load_surface_module("web", "jwt_proto")
+            return jwt_mod.inspect_flow_jwts(
+                self.store,
+                tid,
+                fid,
+                pubkey_flow_id=str(payload.get("pubkey_flow_id") or "").strip() or None,
+                shared_folder=shared,
+            )
         if action == "get":
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))

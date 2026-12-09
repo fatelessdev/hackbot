@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,10 @@ if TYPE_CHECKING:  # pragma: no cover
     from hackbot.core.store import HuntStore
 
 _KID_INJECTION = "../../../../dev/null"
+_JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
+_PEM_PUBKEY_RE = re.compile(
+    r"-----BEGIN (?:RSA )?PUBLIC KEY-----[\s\S]{32,4096}?-----END (?:RSA )?PUBLIC KEY-----\r?\n?"
+)
 
 
 def _b64u_decode(seg: str) -> bytes:
@@ -214,6 +219,285 @@ def jwt_tamper(
     if not variants:
         return {"ok": False, "error": f"no tamper variants produced for mode {mode!r}", "warnings": warnings}
     return {"ok": True, "mode": mode, "variants": variants, "warnings": warnings}
+
+
+def _collect_flow_jwts(raw: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    """Scan a raw flow dict for distinct JWTs and all locations where each token appears."""
+    by_token: dict[str, list[str]] = {}
+
+    def _add(tok: str, loc: str) -> None:
+        t = tok.strip()
+        if not t or t.count(".") < 2:
+            return
+        locs = by_token.setdefault(t, [])
+        if loc not in locs:
+            locs.append(loc)
+
+    def _scan_headers(hdrs: Any, prefix: str) -> None:
+        if not isinstance(hdrs, dict):
+            return
+        for k, v in hdrs.items():
+            ks = str(k)
+            sv = str(v or "")
+            for m in _JWT_TOKEN_RE.finditer(sv):
+                _add(m.group(0), f"{prefix}:{ks}")
+
+    _scan_headers(raw.get("request_headers"), "request_header")
+    _scan_headers(raw.get("response_headers") or raw.get("headers"), "response_header")
+
+    for field_name, loc_name in (
+        ("request_body", "request_body"),
+        ("response_body", "response_body"),
+        ("body", "response_body"),
+    ):
+        val = raw.get(field_name)
+        if val is None:
+            continue
+        text = val if isinstance(val, str) else json.dumps(val, ensure_ascii=True)
+        for m in _JWT_TOKEN_RE.finditer(text[:65_536]):
+            _add(m.group(0), loc_name)
+
+    return list(by_token.items())
+
+
+def _extract_public_keys_from_text(text: str, source: str) -> list[tuple[str, bytes, Any]]:
+    """Extract `(source, pem_bytes, crypto_key_or_none)` candidates from PEM or JWKS text."""
+    found: list[tuple[str, bytes, Any]] = []
+    seen_pems: set[bytes] = set()
+    sample = (text or "")[:65_536]
+
+    for m in _PEM_PUBKEY_RE.finditer(sample):
+        pem_b = m.group(0).encode("utf-8", errors="ignore")
+        if pem_b not in seen_pems:
+            seen_pems.add(pem_b)
+            found.append((source, pem_b, None))
+
+    if '"keys"' in sample and ('"kty"' in sample or '"n"' in sample):
+        try:
+            doc = json.loads(sample)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("keys"), list):
+            try:
+                import jwt as pyjwt
+                from cryptography.hazmat.primitives import serialization
+            except Exception:
+                pyjwt = None
+                serialization = None
+            if pyjwt is not None:
+                for jwk in doc["keys"][:8]:
+                    if not isinstance(jwk, dict) or not jwk.get("kty"):
+                        continue
+                    try:
+                        alg_cls = pyjwt.algorithms.get_default_algorithms()
+                        kty = str(jwk.get("kty")).upper()
+                        key_obj = None
+                        if kty == "RSA" and "RS256" in alg_cls:
+                            key_obj = alg_cls["RS256"].from_jwk(json.dumps(jwk))
+                        elif kty == "EC" and "ES256" in alg_cls:
+                            key_obj = alg_cls["ES256"].from_jwk(json.dumps(jwk))
+                        if key_obj is not None:
+                            pem_b = b""
+                            if serialization is not None and hasattr(key_obj, "public_bytes"):
+                                pem_b = key_obj.public_bytes(
+                                    encoding=serialization.Encoding.PEM,
+                                    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                                )
+                            kid = str(jwk.get("kid") or "")
+                            src_lbl = f"{source}#kid={kid}" if kid else source
+                            found.append((src_lbl, pem_b, key_obj))
+                    except Exception:
+                        continue
+    return found
+
+
+def _verify_jwt_against_keys(token: str, header: dict[str, Any], keys: list[tuple[str, bytes, Any]]) -> dict[str, Any]:
+    """Host-side boolean verification of a JWT without leaking secrets or signature bytes."""
+    parts = token.strip().split(".")
+    signing_input = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else ""
+    sig = parts[2] if len(parts) >= 3 else ""
+    alg = str(header.get("alg") or "").strip()
+    alg_u = alg.upper()
+
+    ver: dict[str, Any] = {
+        "alg_is_none": alg.lower() == "none",
+        "signature_empty": not bool(sig),
+        "verified_hs256_empty_key": False,
+        "verified_hs256_raw_pem": None,
+        "verified_hs256_stripped_pem": None,
+        "verified_asymmetric": None,
+        "matched_pubkey_source": None,
+    }
+    if sig and alg_u == "HS256":
+        ver["verified_hs256_empty_key"] = hmac.compare_digest(sig, _sign_hs256(signing_input, b""))
+
+    if not keys or not sig:
+        return ver
+
+    if alg_u == "HS256":
+        raw_match = False
+        stripped_match = False
+        for src, pem_b, _key_obj in keys:
+            if not pem_b:
+                continue
+            if hmac.compare_digest(sig, _sign_hs256(signing_input, pem_b)):
+                raw_match = True
+                ver["matched_pubkey_source"] = ver["matched_pubkey_source"] or src
+            stripped = pem_b.rstrip(b"\r\n")
+            if stripped and hmac.compare_digest(sig, _sign_hs256(signing_input, stripped)):
+                stripped_match = True
+                ver["matched_pubkey_source"] = ver["matched_pubkey_source"] or src
+        if any(pem_b for _, pem_b, _ in keys):
+            ver["verified_hs256_raw_pem"] = raw_match
+            ver["verified_hs256_stripped_pem"] = stripped_match
+    elif alg_u.startswith(("RS", "ES", "PS")):
+        try:
+            import jwt as pyjwt
+        except Exception:
+            pyjwt = None
+        if pyjwt is not None:
+            asym_ok = False
+            for src, pem_b, key_obj in keys:
+                verify_key = key_obj if key_obj is not None else pem_b
+                if not verify_key:
+                    continue
+                try:
+                    pyjwt.decode(
+                        token,
+                        verify_key,
+                        algorithms=[alg_u],
+                        options={"verify_exp": False, "verify_aud": False, "verify_iss": False, "verify_nbf": False},
+                    )
+                    asym_ok = True
+                    ver["matched_pubkey_source"] = ver["matched_pubkey_source"] or src
+                    break
+                except Exception:
+                    continue
+            ver["verified_asymmetric"] = asym_ok
+    return ver
+
+
+def inspect_flow_jwts(
+    store: "HuntStore",
+    target_id: str,
+    flow_id: str,
+    *,
+    pubkey_flow_id: str | None = None,
+    shared_folder: Path | None = None,
+) -> dict[str, Any]:
+    """Sealed-token JWT oracle: inspect JWTs inside a host-stored flow and verify signatures without exposing raw tokens."""
+    obs = store.get_observation(flow_id)
+    if not obs or str(obs["target_id"]) != target_id:
+        return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
+    fpath = Path(str(obs["flow_file_ref"] or ""))
+    if not fpath.is_file():
+        return {"ok": False, "error": f"raw flow file missing for {flow_id!r}"}
+    try:
+        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+            raw = json.loads(gz.read())
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"cannot read flow {flow_id!r}: {exc}"}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": f"invalid flow payload for {flow_id!r}"}
+
+    raw_tokens = _collect_flow_jwts(raw)
+    if not raw_tokens:
+        return {"ok": True, "flow_id": flow_id, "jwt_count": 0, "tokens": []}
+
+    # Gather candidate PEM/JWKS public keys from explicit pubkey_flow_id, target 2xx key endpoints, and shared files
+    pubkeys: list[tuple[str, bytes, Any]] = []
+    seen_fids: set[str] = set()
+
+    def _load_pubkey_from_flow(pfid: str) -> None:
+        if not pfid or pfid in seen_fids:
+            return
+        seen_fids.add(pfid)
+        pobs = store.get_observation(pfid)
+        if not pobs or str(pobs["target_id"]) != target_id:
+            return
+        ppath = Path(str(pobs["flow_file_ref"] or ""))
+        if not ppath.is_file():
+            return
+        try:
+            with gzip.open(ppath, "rt", encoding="utf-8", errors="replace") as gz:
+                praw = json.loads(gz.read())
+            if isinstance(praw, dict):
+                pb = praw.get("response_body") if "response_body" in praw else praw.get("body")
+                ptext = pb if isinstance(pb, str) else (json.dumps(pb) if pb is not None else "")
+                pubkeys.extend(_extract_public_keys_from_text(ptext, pfid))
+        except (OSError, ValueError):
+            pass
+
+    if pubkey_flow_id:
+        _load_pubkey_from_flow(str(pubkey_flow_id).strip())
+
+    # Scan candidate key/jwks/pem 2xx flows on the same target (bounded for speed)
+    key_rows = store.conn.execute(
+        """
+        SELECT flow_id, path_shape, body_len
+        FROM observations
+        WHERE target_id = ? AND status BETWEEN 200 AND 299 AND COALESCE(body_len, 0) BETWEEN 64 AND 32768
+        ORDER BY ts DESC
+        LIMIT 120
+        """,
+        (target_id,),
+    ).fetchall()
+    for kr in key_rows:
+        ps = str(kr["path_shape"] or "").lower()
+        if any(tok in ps for tok in ("jwks", "keys", "pubkey", "public-key", "public_key", "cert", "pem", "openid")):
+            _load_pubkey_from_flow(str(kr["flow_id"]))
+            if len(pubkeys) >= 6:
+                break
+    # Fallback: if no explicit key endpoint matched, scan small recent 2xx flows for inline PEM/JWKS
+    if not pubkeys:
+        for kr in key_rows[:40]:
+            _load_pubkey_from_flow(str(kr["flow_id"]))
+            if len(pubkeys) >= 4:
+                break
+
+    if shared_folder is not None and shared_folder.is_dir():
+        for pattern in ("*.pem", "*jwks*.json"):
+            for cand_file in list(shared_folder.glob(pattern))[:4]:
+                try:
+                    pubkeys.extend(
+                        _extract_public_keys_from_text(cand_file.read_text(encoding="utf-8", errors="replace"), cand_file.name)
+                    )
+                except OSError:
+                    pass
+
+    tokens_out: list[dict[str, Any]] = []
+    for tok, locs in raw_tokens[:10]:
+        info = jwt_inspect(tok)
+        if not info.get("ok"):
+            continue
+        parts = tok.strip().split(".")
+        sig_len = len(parts[2]) if len(parts) >= 3 else 0
+        ver = _verify_jwt_against_keys(tok, info["header"], pubkeys)
+        tokens_out.append(
+            {
+                "locations": locs,
+                "alg": info["alg"],
+                "kid": info["kid"],
+                "header": info["header"],
+                "claims": info["claims"],
+                "has_signature": info["has_signature"],
+                "signature_len": sig_len,
+                "flags": info["flags"],
+                "verification": ver,
+            }
+        )
+
+    return {
+        "ok": True,
+        "flow_id": flow_id,
+        "method": str(raw.get("method") or obs["method"]),
+        "url": str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}"),
+        "actor": str(raw.get("actor") or obs["actor_profile"]),
+        "status": int(raw.get("status", obs["status"])),
+        "jwt_count": len(tokens_out),
+        "pubkey_sources_checked": sorted({src for src, _, _ in pubkeys})[:8],
+        "tokens": tokens_out,
+    }
 
 
 def handle_jwt_op(

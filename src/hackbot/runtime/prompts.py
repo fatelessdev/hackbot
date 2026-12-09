@@ -68,17 +68,20 @@ HB_EXAMPLES["tiebreaker"] = [
     'hb verdict <N> proved ... --report <notes folder>/report-<N>.md --file approve --reason "..."',
 ]
 _WEB_HUNTER_EXAMPLES = [
-    'hb req GET "<in-scope-url>" --actor user_a   # clean JSON via WebScopeProxy (auto-sets flow_id, Content-Type, strips CDN noise; supports --json, --form, --stdin, --csrf-from)',
+    "hb status   # check exact remaining hunt budget (elapsed_m/budget_m/remaining_m) and filed candidate counts",
+    'hb req GET "<in-scope-url>" --actor user_a -H "Accept: application/json"   # clean JSON via WebScopeProxy (also --body \'...\' | --json \'...\' | --form \'...\' | --stdin | --csrf-from)',
     'hb session import user_a --from-flow <login_flow_id> && hb crawl --actor user_a   # import creds zero-argv (or hb session set <actor> --cookies-stdin) + map logged-in pages, HTML forms, and OpenAPI schemas',
-    "hb scope && hb session list && hb obj list && hb evidence-index && hb obs list --summary   # obs list also supports --path, --status, --actor, --body-grep",
-    'hb sweep --mode autorize --actor-owner user_a --actor-probe user_b   # Autorize-style auto-replay of user_a 2xx endpoints as unauth & user_b (also --mode authz-matrix|fk-graft|workflow)',
-    'hb probe "<url>" --actor user_a --mine-params both   # Arjun-style binary-search param miner (or --paths admin,debug for soft-404-collapsed path discovery)',
-    'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction)',
-    'hb jwt inspect --token <jwt> && hb jwt tamper --actor user_a --mode alg_none --claims-json \'{"role":"admin"}\'',
+    'agent-browser --proxy "$HB_PROXY_URL" open "<in-scope-url>" && agent-browser snapshot -i   # JS-rendered / SPA / font / visual inspection (also `agent-browser screenshot <notes folder>/scratch/shot.png` + Read)',
+    "hb scope && hb session list && hb obj list && hb evidence-index && hb obs list --summary   # obs list supports --path, --status, --actor, --body-grep; use `hb obs jwt <flow_id>` for decoded JWTs",
+    'hb sweep --mode authz-matrix --actors unauth,user_a,user_b   # auto-sweeps top 2xx endpoints when URL omitted (also `--mode autorize --actor-owner user_a --actor-probe user_b`, `--mode fk-graft`, `--mode workflow`, or `<url|flow_id> --mode soft404|error-precedence`)',
+    'hb probe "<url>" --actor user_a --mine-params both   # Arjun-style param miner (check `incomplete`/`stopped_reason` before treating empty results as negative; or --paths admin,debug)',
+    'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction; requires --flow)',
+    'hb jwt inspect --actor user_a && hb jwt tamper --actor user_a --mode hs256 --pubkey-file <pem> --claims-json \'{"role":"admin"}\'   # modes: all|alg_none|hs256|kid|jku|claim',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
-    'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter: title, at (list/url), version: live, then body story',
-    'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML frontmatter fenced with --- ... ---: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..."',
+    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss',
+    'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter (or bare key: value): title, at, version: live, then body story',
+    'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason',
 ]
 HB_EXAMPLES["cartographer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["web_broad"] = _WEB_HUNTER_EXAMPLES
@@ -86,15 +89,15 @@ HB_EXAMPLES["web_deep"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
-    "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full headers/body; never read var/flows/ or /opt/hb-tools/bin/hb)",
-    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
-    'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML: verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
+    "hb obs get <flow_id1> <flow_id2> --brief && hb obs jwt <flow_id>   # batch flow summary + host-side sealed-token JWT header/claims/signature check (never read var/flows/ or /opt/hb-tools/bin/hb)",
+    'hb cvss "CVSS:3.1/..."   # authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
+    'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML (fenced --- or bare key: value): verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
 ]
 HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
-    "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full headers & body, secrets auto-redacted; never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
-    'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
-    'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML frontmatter fenced with --- ... ---: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical matching CVSS>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
+    "hb obs get <flow_id1> <flow_id2> --brief && hb obs jwt <flow_id> [--pubkey-flow <pk_flow_id>]   # batch flow inspection (secrets auto-redacted) + host-side sealed-token JWT header/claims/signature oracle (never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
+    'hb cvss "CVSS:3.1/..."   # authoritative CVSS 3.1 calculator (copy its exact score verbatim; bind every non-None C/I/A/S:C metric to a verified flow_id)',
+    'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]
 
 

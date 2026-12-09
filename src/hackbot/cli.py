@@ -1139,7 +1139,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         "target",
         nargs="?",
         default="",
-        help="URL or flow_id (required for authz-matrix, fk-graft, id_swap, matrix, soft404, error-precedence; omit for autorize/workflow)",
+        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
     )
     sw.add_argument(
         "--mode",
@@ -1150,8 +1150,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--actor-owner", default="user_a")
     sw.add_argument("--actor-probe", default="user_b")
     sw.add_argument("--actors", default=None, help="Comma-separated actors for matrix/authz-matrix/autorize (e.g. unauth,user_b)")
-    sw.add_argument("--limit", type=int, default=25, help="Max observed endpoints for --mode autorize")
-    sw.add_argument("--path-filter", default=None, help="Optional regex path filter for --mode autorize")
+    sw.add_argument("--limit", type=int, default=25, help="Max observed endpoints for auto-surface autorize/authz-matrix/fk-graft")
+    sw.add_argument("--path-filter", default=None, help="Optional regex path filter for auto-surface sweeps")
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
@@ -1228,6 +1228,12 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_g.add_argument("--brief", action="store_true", help="Compact summary without verbose headers")
     ob_g.add_argument("--body", action="store_true", help="Return response body only")
     ob_g.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
+    ob_j = ob_sub.add_parser(
+        "jwt",
+        help="Sealed-token JWT inspection on a captured flow (decodes header/claims & verifies signatures on host without exposing raw tokens)",
+    )
+    ob_j.add_argument("flow_id", help="Captured flow_id to inspect for JWTs")
+    ob_j.add_argument("--pubkey-flow", default=None, help="Optional flow_id carrying the server PEM/JWKS public key")
 
     _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
@@ -1558,6 +1564,13 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "proto":
         return cl.call("proto", action="decode", data=args.data)
     if cmd == "obs":
+        if args.sub == "jwt":
+            return cl.call(
+                "obs",
+                action="jwt",
+                flow_id=args.flow_id,
+                pubkey_flow_id=args.pubkey_flow,
+            )
         if args.sub == "get":
             fids = list(args.flow_ids)
             return cl.call(
