@@ -16,6 +16,47 @@ if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
 WEB_ROLES = ("cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate")
+POLICY_INLINE_MAX_CHARS = 4000
+POLICY_INLINE_MAX_LINES = 60
+
+
+def format_inline_policy(
+    policy_text: str,
+    *,
+    policy_file: Path | None = None,
+    max_chars: int = POLICY_INLINE_MAX_CHARS,
+    max_lines: int = POLICY_INLINE_MAX_LINES,
+) -> str:
+    """Format program policy for inline prompt/dossier use without mid-word clipping.
+
+    Always breaks cleanly on a line or whitespace boundary and appends an explicit
+    truncation pointer to `<shared>/program-policy.md` whenever clipped.
+    """
+    text = (policy_text or "").strip()
+    if not text:
+        return ""
+    truncated = False
+    clipped = text
+    if len(clipped) > max_chars:
+        truncated = True
+        cut = clipped[:max_chars]
+        nl = cut.rfind("\n")
+        sp = cut.rfind(" ")
+        if nl >= max_chars // 2:
+            clipped = cut[:nl].rstrip()
+        elif sp >= max_chars // 2:
+            clipped = cut[:sp].rstrip()
+        else:
+            clipped = cut.rstrip()
+    lines = clipped.splitlines()
+    if len(lines) > max_lines:
+        truncated = True
+        lines = lines[:max_lines]
+    out = "\n".join(lines).rstrip()
+    if truncated:
+        hint = f"`{policy_file}`" if policy_file is not None else "`<shared>/program-policy.md`"
+        out += f"\n\n*(Policy truncated at {len(out)}/{len(text)} chars — read full rules in {hint} before testing.)*"
+    return out
 
 
 def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) -> Path:
@@ -94,11 +135,14 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     policy_text = str(p["policy_text"] or "").strip() if p else ""
     policy_block: list[str] = []
     if policy_text:
-        clipped = policy_text[:1500].strip()
+        shared.mkdir(parents=True, exist_ok=True)
+        policy_file = shared / "program-policy.md"
+        policy_file.write_text(policy_text + ("\n" if not policy_text.endswith("\n") else ""), encoding="utf-8")
+        inline_policy = format_inline_policy(policy_text, policy_file=policy_file)
         policy_block = [
             "",
             "## Program Rules & Engagement Policy",
-            *clipped.splitlines()[:25],
+            *inline_policy.splitlines(),
         ]
     pages_idx = safe_json_loads(
         (shared / "site-repo" / "pages" / "index.json").read_text(encoding="utf-8", errors="replace")

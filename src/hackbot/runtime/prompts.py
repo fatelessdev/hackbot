@@ -74,7 +74,7 @@ _WEB_HUNTER_EXAMPLES = [
     'agent-browser --proxy "$HB_PROXY_URL" open "<in-scope-url>" && agent-browser snapshot -i   # JS-rendered / SPA / font / visual inspection (also `agent-browser screenshot <notes folder>/scratch/shot.png` + Read)',
     "hb scope && hb session list && hb obj list && hb evidence-index && hb obs list --summary   # obs list supports --path, --status, --actor, --body-grep; use `hb obs jwt <flow_id>` for decoded JWTs",
     'hb sweep --mode authz-matrix --actors unauth,user_a,user_b   # auto-sweeps top 2xx endpoints when URL omitted (also `--mode autorize --actor-owner user_a --actor-probe user_b`, `--mode fk-graft`, `--mode workflow`, or `<url|flow_id> --mode soft404|error-precedence`)',
-    'hb probe "<url>" --actor user_a --mine-params both   # Arjun-style param miner (check `incomplete`/`stopped_reason` before treating empty results as negative; or --paths admin,debug)',
+    'hb probe "<url>" --actor user_a --mine-params both|form|all   # Target-vocab-first, stability-gated param miner (check `incomplete`/`stopped_reason`; or --paths admin,debug)',
     'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction; requires --flow)',
     'hb jwt inspect --actor user_a && hb jwt tamper --actor user_a --mode hs256 --pubkey-file <pem> --claims-json \'{"role":"admin"}\'   # modes: all|alg_none|hs256|kid|jku|claim',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',

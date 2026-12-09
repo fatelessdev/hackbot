@@ -1363,24 +1363,40 @@ class GatewayHandler(V7Ops):
                 **({"stopped_reason": stopped_reason} if stopped_reason else {}),
             }
 
-        # Mode 4: Arjun-style batched binary-search parameter miner (`query`, `json`, or `both`)
+        # Mode 4: Arjun-style batched binary-search parameter miner (`query`, `json`, `form`, `both`, or `all`)
         mine_mode = str(payload.get("mine_params") or "").strip().lower()
-        if mine_mode in ("query", "json", "both"):
+        if mine_mode in ("query", "json", "form", "both", "all"):
             param_names = payload.get("param_names") if isinstance(payload.get("param_names"), list) else None
-            locations = ("query", "json") if mine_mode == "both" else (mine_mode,)
+            vocab_names = (
+                None
+                if param_names is not None
+                else _web_sweep.harvest_target_param_names(self.store, tid)
+            )
+            if mine_mode == "both":
+                locations: tuple[str, ...] = ("query", "json")
+            elif mine_mode == "all":
+                locations = ("query", "json", "form")
+            else:
+                locations = (mine_mode,)
             all_discovered: list[dict[str, Any]] = []
             total_reqs = 0
             per_loc: dict[str, Any] = {}
-            stopped_reason = None
-            incomplete_warning = None
+            stopped_reasons: list[str] = []
+            incomplete_warnings: list[str] = []
             for loc in locations:
+                loc_caller = (
+                    (lambda a, m, u, b: paced_call(a, m, u, b, {"Content-Type": "application/x-www-form-urlencoded"}))
+                    if loc == "form"
+                    else (lambda a, m, u, b: paced_call(a, m, u, b))
+                )
                 mres = _web_sweep.mine_parameters(
                     base_url,
-                    lambda a, m, u, b: paced_call(a, m, u, b),
+                    loc_caller,
                     method=method,
                     actor=actor,
                     location=loc,
                     param_names=param_names,
+                    vocab_names=vocab_names,
                     base_body=base_body if isinstance(base_body, dict) else None,
                 )
                 if not mres.get("ok"):
@@ -1390,14 +1406,18 @@ class GatewayHandler(V7Ops):
                 per_loc[loc] = {
                     "params_total": mres.get("params_total"),
                     "params_tested": mres.get("params_tested"),
+                    "vocab_count": mres.get("vocab_count", 0),
                     "requests_sent": mres.get("requests_sent"),
                     "discovered_count": len(mres.get("discovered") or []),
                     **({"incomplete": True, "stopped_reason": mres["stopped_reason"]} if mres.get("stopped_reason") else {}),
                 }
                 if mres.get("stopped_reason"):
-                    stopped_reason = str(mres["stopped_reason"])
-                    incomplete_warning = str(mres.get("warning") or f"INCOMPLETE ({stopped_reason})")
-                    break
+                    sr = str(mres["stopped_reason"])
+                    stopped_reasons.append(f"{loc}:{sr}")
+                    incomplete_warnings.append(str(mres.get("warning") or f"INCOMPLETE ({sr})"))
+                    # Hard-stop remaining locations on rate-limit/WAF/budget; continue across locations on per-location rejections (e.g. form CSRF vs json!)
+                    if any(tok in sr for tok in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                        break
             return {
                 "ok": True,
                 "mode": "mine_params",
@@ -1406,16 +1426,17 @@ class GatewayHandler(V7Ops):
                 "method": method,
                 "actor": actor_label,
                 **({"auth_override": True} if has_auth_override else {}),
+                "vocab_harvested_count": len(vocab_names or []),
                 "requests_sent": total_reqs,
                 "per_location": per_loc,
                 "discovered": all_discovered,
                 **(
                     {
                         "incomplete": True,
-                        "stopped_reason": stopped_reason,
-                        "warning": incomplete_warning,
+                        "stopped_reason": "; ".join(stopped_reasons),
+                        "warning": " | ".join(incomplete_warnings),
                     }
-                    if stopped_reason
+                    if stopped_reasons
                     else {}
                 ),
             }

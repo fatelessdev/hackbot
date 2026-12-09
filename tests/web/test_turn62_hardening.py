@@ -450,9 +450,9 @@ def test_turn62_zero_arg_sweep_bare_yaml_verdict_and_incomplete_mine_params(
     def rate_limited_caller(actor: str, method: str, url: str, body: Any) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        if calls == 1:
-            return {"ok": True, "status": 200, "body": '{"ok":true}', "flow_id": "flow_base"}
-        if calls == 2:
+        if calls <= 2:
+            return {"ok": True, "status": 200, "body": '{"ok":true}', "flow_id": f"flow_base_{calls}"}
+        if calls == 3:
             return {"ok": True, "status": 200, "body": '{"ok":true}', "flow_id": "flow_c1"}
         return {"ok": False, "error": "host_rate_limit", "retry_after_s": 5.0}
 

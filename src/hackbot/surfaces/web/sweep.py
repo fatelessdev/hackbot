@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import Any, Callable
 from hackbot.core.store import HuntStore
 from hackbot.core.util import sha256_text
 
-HttpCallFn = Callable[[str, str, str, dict[str, Any] | None], dict[str, Any]]
+HttpCallFn = Callable[[str, str, str, dict[str, Any] | str | None], dict[str, Any]]
 
 # Fields whose values churn per-request (never a signal of a real authorization difference between actors).
 _VOLATILE_KEY_RE = re.compile(
@@ -875,6 +876,176 @@ CURATED_PARAM_NAMES: tuple[str, ...] = (
     "template", "lang", "locale",
 )
 
+_HARVEST_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{1,48}$")
+_HARVEST_IGNORE_NAMES = frozenset(
+    {
+        "_csrf", "csrf", "csrf_token", "xsrf_token", "authenticity_token",
+        "__requestverificationtoken", "error", "errors", "message", "msg",
+        "status", "ok", "notice", "timestamp", "created_at", "updated_at",
+        "request_id", "trace_id", "detail", "details", "data", "result",
+        "results", "items", "records", "meta", "pagination", "links",
+    }
+)
+_CSRF_ERR_MARKERS = ("antiforgery", "csrf", "xsrf")
+
+
+def _collect_json_keys(obj: Any, out: list[str], *, depth: int = 0) -> None:
+    if depth > 2 or len(out) >= 200:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k).strip()
+            if ks:
+                out.append(ks)
+            if isinstance(v, (dict, list)):
+                _collect_json_keys(v, out, depth=depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:5]:
+            if isinstance(item, dict):
+                _collect_json_keys(item, out, depth=depth + 1)
+
+
+def harvest_target_param_names(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    shared: Path | None = None,
+    max_names: int = 60,
+) -> list[str]:
+    """Harvest observed target-specific parameter/field names from actor objects,
+    crawled HTML forms, inferred OpenAPI specs, and recent captured JSON flows.
+
+    Strictly general across real web/API targets (zero hardcoded domain names).
+    """
+    raw_candidates: list[str] = []
+
+    # 1. Observed entity field names in SQLite actor_objects
+    try:
+        rows = store.conn.execute(
+            "SELECT DISTINCT field_name FROM actor_objects WHERE target_id=? ORDER BY created_at DESC LIMIT 80",
+            (target_id,),
+        ).fetchall()
+        for r in rows:
+            raw_candidates.append(str(r["field_name"] or "").strip())
+    except Exception:
+        pass
+
+    # 2. Crawled HTML form inputs & inferred OpenAPI fields in <shared>/site-repo/api/
+    if shared is None:
+        t = store.get_target(target_id)
+        if t is not None and t["shared_folder"]:
+            shared = Path(str(t["shared_folder"]))
+    if shared is not None:
+        api_dir = shared / "site-repo" / "api"
+        forms_path = api_dir / "forms.json"
+        if forms_path.is_file():
+            try:
+                fdata = json.loads(forms_path.read_text(encoding="utf-8", errors="replace"))
+                forms_list = fdata.get("forms") if isinstance(fdata, dict) else fdata
+                if isinstance(forms_list, list):
+                    for fm in forms_list[:100]:
+                        if not isinstance(fm, dict):
+                            continue
+                        for fld in (fm.get("fields") or []):
+                            if isinstance(fld, dict) and fld.get("name"):
+                                raw_candidates.append(str(fld["name"]).strip())
+                            elif isinstance(fld, str):
+                                raw_candidates.append(fld.strip())
+            except Exception:
+                pass
+        oa_path = api_dir / "openapi-inferred.json"
+        if oa_path.is_file():
+            try:
+                oa = json.loads(oa_path.read_text(encoding="utf-8", errors="replace"))
+                paths_map = oa.get("paths") if isinstance(oa, dict) else None
+                if isinstance(paths_map, dict):
+                    for _p, methods in list(paths_map.items())[:120]:
+                        if not isinstance(methods, dict):
+                            continue
+                        for _m, spec in methods.items():
+                            if not isinstance(spec, dict):
+                                continue
+                            for p_item in (spec.get("parameters") or []):
+                                if isinstance(p_item, dict) and p_item.get("name"):
+                                    raw_candidates.append(str(p_item["name"]).strip())
+                            rb = spec.get("requestBody")
+                            if isinstance(rb, dict):
+                                content = rb.get("content") or {}
+                                for _ct, cspec in (content.items() if isinstance(content, dict) else []):
+                                    props = (((cspec or {}).get("schema") or {}).get("properties") or {})
+                                    if isinstance(props, dict):
+                                        raw_candidates.extend(str(k).strip() for k in props.keys())
+            except Exception:
+                pass
+
+    # 3. Recent captured JSON request/response keys from SQLite observations
+    try:
+        obs_rows = store.conn.execute(
+            "SELECT flow_file_ref FROM observations WHERE target_id=? AND status BETWEEN 200 AND 499 "
+            "AND content_type LIKE '%json%' ORDER BY ts DESC LIMIT 30",
+            (target_id,),
+        ).fetchall()
+        for r in obs_rows:
+            ref = Path(str(r["flow_file_ref"] or ""))
+            if not ref.is_file():
+                continue
+            try:
+                raw_txt = (
+                    gzip.open(ref, "rt", encoding="utf-8", errors="replace").read()
+                    if ref.suffix == ".gz"
+                    else ref.read_text(encoding="utf-8", errors="replace")
+                )
+                fobj = json.loads(raw_txt)
+            except Exception:
+                continue
+            for key in ("request_body", "response_body", "body"):
+                val = fobj.get(key)
+                if isinstance(val, str) and val.lstrip().startswith(("{", "[")):
+                    try:
+                        val = json.loads(val)
+                    except ValueError:
+                        val = None
+                if isinstance(val, (dict, list)):
+                    _collect_json_keys(val, raw_candidates)
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for name in raw_candidates:
+        if not name or name in seen or name.lower() in _HARVEST_IGNORE_NAMES:
+            continue
+        if not _HARVEST_PARAM_RE.match(name):
+            continue
+        seen.add(name)
+        cleaned.append(name)
+        if len(cleaned) >= max_names:
+            break
+    return cleaned
+
+
+def _find_volatile_json_keys(a: Any, b: Any, out: set[str], *, depth: int = 0) -> None:
+    if depth > 4:
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in set(a.keys()) | set(b.keys()):
+            if k not in a or k not in b:
+                out.add(str(k))
+            elif isinstance(a[k], dict) and isinstance(b[k], dict):
+                _find_volatile_json_keys(a[k], b[k], out, depth=depth + 1)
+            elif a[k] != b[k]:
+                out.add(str(k))
+
+
+def _strip_json_keys(obj: Any, drop: set[str], *, depth: int = 0) -> Any:
+    if depth > 6 or not drop:
+        return obj
+    if isinstance(obj, dict):
+        return {k: _strip_json_keys(v, drop, depth=depth + 1) for k, v in obj.items() if str(k) not in drop}
+    if isinstance(obj, list):
+        return [_strip_json_keys(v, drop, depth=depth + 1) for v in obj]
+    return obj
+
 
 def mine_parameters(
     url: str,
@@ -884,20 +1055,46 @@ def mine_parameters(
     actor: str = "user_a",
     location: str = "query",
     param_names: list[str] | None = None,
+    vocab_names: list[str] | None = None,
     base_body: dict[str, Any] | None = None,
     chunk_size: int = 15,
 ) -> dict[str, Any]:
     """Arjun-style binary-search batched parameter discovery (O(k log N) requests).
 
-    Tests chunks of `chunk_size` candidate parameter names in `query` and/or `json` body against a
-    clean baseline `(status, body_signature)`. Only chunks that change status/body or reflect a
-    probe marker are recursively bisected down to the exact individual parameter(s).
+    Performs a 2-request baseline stability/idempotency check before chunking:
+    - Aborts immediately on non-idempotent endpoints (`base_1.status != base_2.status`) so state-creating
+      POST endpoints (e.g. signup/order creation) are never spammed with O(2N) requests.
+    - Aborts immediately on middleware rejections (`401`/`403`/`405` or `400` CSRF errors).
+    - Masks volatile JSON fields (e.g. `request_id`/`timestamp`/`nonce`) that differ between identical
+      baselines, or switches to status+reflection diffing on dynamic non-JSON pages.
+    - Supports `query`, `json`, and `form` (`application/x-www-form-urlencoded`) locations and tests
+      target-harvested vocabulary keys ahead of generic `CURATED_PARAM_NAMES`.
     """
     from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-    names = [str(n).strip() for n in (param_names or list(CURATED_PARAM_NAMES)) if str(n).strip()][:80]
+    vocab_used = 0
+    if param_names is not None:
+        names = [str(n).strip() for n in param_names if str(n).strip()][:120]
+    else:
+        seen_p: set[str] = set()
+        merged_names: list[str] = []
+        for src_idx, src in enumerate((vocab_names or [], list(CURATED_PARAM_NAMES))):
+            for raw_n in src:
+                n = str(raw_n).strip()
+                if not n or n in seen_p:
+                    continue
+                seen_p.add(n)
+                merged_names.append(n)
+                if src_idx == 0:
+                    vocab_used += 1
+                if len(merged_names) >= 120:
+                    break
+            if len(merged_names) >= 120:
+                break
+        names = merged_names
+
     eff_method = method.upper()
-    if location == "json" and eff_method == "GET":
+    if location in ("json", "form") and eff_method == "GET":
         eff_method = "POST"
 
     def _call_with(batch: dict[str, str]) -> dict[str, Any]:
@@ -909,7 +1106,34 @@ def mine_parameters(
             return http_caller(actor, eff_method, u2, base_body)
         payload = dict(base_body or {})
         payload.update(batch)
+        if location == "form":
+            return http_caller(actor, eff_method, url, urlencode(payload))
         return http_caller(actor, eff_method, url, payload)
+
+    def _early_abort(
+        stopped_reason: str,
+        warning: str,
+        *,
+        base_status: int,
+        base_flow_id: Any,
+        requests_sent: int,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "location": location,
+            "method": eff_method,
+            "url": url,
+            "actor": actor,
+            "params_total": len(names),
+            "params_tested": 0,
+            "vocab_count": vocab_used,
+            "requests_sent": requests_sent,
+            "baseline": {"status": base_status, "flow_id": base_flow_id},
+            "discovered": [],
+            "incomplete": True,
+            "stopped_reason": stopped_reason,
+            "warning": warning,
+        }
 
     base_res = _call_with({})
     if base_res.get("ok") is False and base_res.get("flow_id") is None:
@@ -917,9 +1141,84 @@ def mine_parameters(
     base_status = int(base_res.get("status") or 0)
     base_body_text = receipt_body(base_res)
     base_sig = body_signature(base_body_text)
+    requests_sent = 1
+
+    # Immediate pre-flight guard for middleware rejections before even sending a second baseline
+    if base_status in (401, 403, 405):
+        return _early_abort(
+            f"baseline_rejected_{base_status}",
+            f"INCOMPLETE: baseline {eff_method} {url} returned HTTP {base_status} before handler logic — "
+            "verify HTTP method (`-X POST`) or actor credentials before mining parameters.",
+            base_status=base_status,
+            base_flow_id=base_res.get("flow_id"),
+            requests_sent=requests_sent,
+        )
+    if base_status == 400 and any(tok in base_body_text.lower() for tok in _CSRF_ERR_MARKERS):
+        return _early_abort(
+            "baseline_csrf_rejected",
+            f"INCOMPLETE: baseline {eff_method} {url} returned HTTP 400 CSRF/antiforgery rejection — "
+            "pass a valid CSRF token via `--base-body-json` or test `--mine-params json` before treating empty results as negative.",
+            base_status=base_status,
+            base_flow_id=base_res.get("flow_id"),
+            requests_sent=requests_sent,
+        )
+
+    # Second identical baseline to prove stability & idempotency (prevents O(2N) spam on state-creating POSTs)
+    base_res_2 = _call_with({})
+    requests_sent += 1
+    if base_res_2.get("ok") is False and base_res_2.get("flow_id") is None:
+        err2 = str(base_res_2.get("error") or "baseline_2_failed")
+        return _early_abort(
+            err2,
+            f"INCOMPLETE: second stability baseline stopped due to {err2} after 0/{len(names)} {location} params.",
+            base_status=base_status,
+            base_flow_id=base_res.get("flow_id"),
+            requests_sent=requests_sent,
+        )
+    base_status_2 = int(base_res_2.get("status") or 0)
+    base_body_text_2 = receipt_body(base_res_2)
+    base_sig_2 = body_signature(base_body_text_2)
+
+    if base_status_2 != base_status:
+        return _early_abort(
+            f"non_idempotent_baseline_{base_status}_to_{base_status_2}",
+            f"INCOMPLETE: identical baseline requests changed status ({base_status} -> {base_status_2}) on {eff_method} {url} — "
+            "aborted parameter mining to prevent non-idempotent state spam and false positives.",
+            base_status=base_status,
+            base_flow_id=base_res.get("flow_id"),
+            requests_sent=requests_sent,
+        )
+
+    volatile_json_keys: set[str] = set()
+    status_reflection_only = False
+    if base_sig_2 != base_sig:
+        try:
+            j1 = json.loads(base_body_text)
+            j2 = json.loads(base_body_text_2)
+        except ValueError:
+            j1 = j2 = None
+        if isinstance(j1, dict) and isinstance(j2, dict):
+            _find_volatile_json_keys(j1, j2, volatile_json_keys)
+            s1 = body_signature(json.dumps(_strip_json_keys(j1, volatile_json_keys), sort_keys=True))
+            s2 = body_signature(json.dumps(_strip_json_keys(j2, volatile_json_keys), sort_keys=True))
+            if s1 == s2:
+                base_sig = s1
+            else:
+                status_reflection_only = True
+        else:
+            status_reflection_only = True
+
+    def _effective_sig(raw_body: str) -> str:
+        if volatile_json_keys:
+            try:
+                parsed = json.loads(raw_body)
+                if isinstance(parsed, dict):
+                    return body_signature(json.dumps(_strip_json_keys(parsed, volatile_json_keys), sort_keys=True))
+            except ValueError:
+                pass
+        return body_signature(raw_body)
 
     discovered: list[dict[str, Any]] = []
-    requests_sent = 1
     stopped_reason: str | None = None
     params_attempted = 0
 
@@ -937,9 +1236,12 @@ def mine_parameters(
             return
         st = int(res.get("status") or 0)
         rbody = receipt_body(res)
-        sig = body_signature(rbody)
         reflected = [k for k, v in batch.items() if v in rbody and v not in base_body_text]
-        changed = (st != base_status) or (sig != base_sig) or bool(reflected)
+        if status_reflection_only:
+            changed = (st != base_status) or bool(reflected)
+        else:
+            sig = _effective_sig(rbody)
+            changed = (st != base_status) or (sig != base_sig) or bool(reflected)
         if not changed:
             return
         if len(chunk) == 1:
@@ -978,8 +1280,14 @@ def mine_parameters(
         "actor": actor,
         "params_total": len(names),
         "params_tested": params_attempted if incomplete else len(names),
+        "vocab_count": vocab_used,
         "requests_sent": requests_sent,
-        "baseline": {"status": base_status, "flow_id": base_res.get("flow_id")},
+        "baseline": {
+            "status": base_status,
+            "flow_id": base_res.get("flow_id"),
+            **({"volatile_keys_masked": sorted(volatile_json_keys)} if volatile_json_keys else {}),
+            **({"mode": "status_reflection_only"} if status_reflection_only else {}),
+        },
         "discovered": discovered,
     }
     if incomplete:

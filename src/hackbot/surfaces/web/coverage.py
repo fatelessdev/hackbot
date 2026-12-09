@@ -293,6 +293,21 @@ def _is_provider_error_stop(transcript_path: str | Path | None) -> bool:
     return False
 
 
+def is_gateway_socket_alive(socket_path: Path, *, timeout_s: float = 0.25) -> bool:
+    """Return True iff the local Hackbot gateway Unix socket accepts a connection."""
+    import socket
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect(str(socket_path))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def evaluate_web_coverage(
     cfg: "HackbotConfig",
     store: "HuntStore",
@@ -300,8 +315,19 @@ def evaluate_web_coverage(
     *,
     role: str | None = None,
     transcript_path: str | Path | None = None,
+    socket_path: Path | None = None,
 ) -> dict[str, Any]:
     """Soft coverage gate: at most one advisory stop when gaps, unfiled findings, or open todos exist; second stop lets hunting finish."""
+    if socket_path is not None and not is_gateway_socket_alive(socket_path):
+        return {
+            "ok": True,
+            "block": False,
+            "advisory": False,
+            "skipped_gateway_down": True,
+            "unread": [],
+            "open_todos": [],
+            "unreviewed_alerts": [],
+        }
     if _is_provider_error_stop(transcript_path):
         return {
             "ok": True,

@@ -79,7 +79,12 @@ def hb_command() -> str:
 def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | None = None) -> str:
     """Daemon runs the hook in its own environment, which has none of Hackbot's settings: name the store and folders
     this orchestrator uses, or the hook would open the default store and never find the target."""
-    dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
+    dirs = {
+        "HACKBOT_DATA_DIR": cfg.data_dir,
+        "HACKBOT_VAR_DIR": cfg.var_dir,
+        "HACKBOT_WORK_DIR": cfg.work_dir,
+        "HACKBOT_SOCKET": cfg.gateway_socket_path,
+    }
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id]
     if role:
         cmd.extend(["--role", role])
@@ -258,7 +263,14 @@ class Launcher:
                 prog = self.store.get_program(str(t["program_id"]))
                 pol = str(prog["policy_text"] or "").strip() if prog else ""
                 if pol and "## Program Rules & Engagement Policy" not in text:
-                    text += "\n\n---\n## Program Rules & Engagement Policy\n" + pol[:2500]
+                    web_drv = load_surface_module("web", "driver")
+                    shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else (work / "shared")
+                    policy_file = shared_dir / "program-policy.md"
+                    if shared_dir.is_dir() and not policy_file.is_file():
+                        policy_file.write_text(pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                    text += "\n\n---\n## Program Rules & Engagement Policy\n" + web_drv.format_inline_policy(
+                        pol, policy_file=policy_file if policy_file.is_file() else None
+                    )
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
             if role_opts.get("allow_live_web_tools") is False:

@@ -379,6 +379,24 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         surface = str(t["surface_type"])
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
+            sock_env = os.environ.get("HACKBOT_SOCKET")
+            sock_to_check: Path | None = (
+                Path(args.socket)
+                if getattr(args, "socket", None)
+                else (
+                    Path(sock_env)
+                    if sock_env
+                    else (cfg.gateway_socket_path if cfg.gateway_socket_path.exists() else None)
+                )
+            )
+            if sock_to_check is not None:
+                web_cov = load_surface_module("web", "coverage")
+                if not web_cov.is_gateway_socket_alive(sock_to_check):
+                    store.append_event(
+                        "web_coverage_gateway_down",
+                        {"target_id": args.target, "surface": surface, "role": role, "socket": str(sock_to_check)},
+                    )
+                    return None
             result = driver_for(surface).coverage_check(
                 cfg, store, args.target, role=role, transcript_path=hook.get("transcript_path")
             )
@@ -1109,7 +1127,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pb.add_argument("--actor", default=None, help="Named actor profile (defaults to user_a unless a custom Authorization header is given)")
     pb.add_argument("--paths", default=None, help="Comma-separated paths/segments to probe (auto-collapses soft-404/wildcard baselines)")
     pb.add_argument("--paths-file", default=None, help="Newline-separated file of paths to probe")
-    pb.add_argument("--mine-params", default=None, choices=("query", "json", "both"), help="Arjun-style binary-search parameter name miner")
+    pb.add_argument("--mine-params", default=None, choices=("query", "json", "form", "both", "all"), help="Arjun-style binary-search parameter name miner (target-vocab-first + 2-baseline stability gated)")
     pb.add_argument("--params", default=None, help="Optional comma-separated custom parameter names for --mine-params")
     pb.add_argument("--mutations-json", default=None, help="JSON list of mutation objects to replay against url")
     pb.add_argument("--base-body-json", default=None, help="Base JSON object merged with each mutation")
