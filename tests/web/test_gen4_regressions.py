@@ -2496,3 +2496,158 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
     hunt_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-hunt/SKILL.md").read_text(encoding="utf-8")
     assert "unredacted" not in verify_md.lower()
     assert "URLSearchParams" in hunt_md
+
+
+def test_turn58_duplicate_json_key_redaction_chain_overlap_clean_hold_report_table_cvss_lint_and_skill(
+    tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path
+) -> None:
+    """Turn 58 regressions from Ferrymoor Haiku 5.5 audit (7f169c8):
+    1) redact_body_text preserves duplicate JSON keys (parser-differential PoCs) and empty {} vs [] while still redacting secrets in BOTH evidence packs and final_gate obs get.
+    2) _build_final_gate_evidence_pack includes bidirectional chain_of_json candidates in overlapping_candidates.
+    3) _sync_report_cvss_metadata keeps HOLD rationale out of outbound reports.markdown (stored in reports.neon_note).
+    4) lint_report_text parses score-before-vector (**CVSS 3.1:** 9.8, `CVSS:3.1/...`) and markdown-table Severity/CVSS rows without false-positiving on `CVSS 3.1`.
+    5) bb-web-hunt/SKILL.md accurately states `Script` lacks `atob` (no false Web-global claim).
+    """
+    import gzip
+
+    from hackbot.core.redact import redact_body_text
+    from hackbot.surfaces.web import ops as web_ops
+    from hackbot.surfaces.web import pipeline as web_pipe
+
+    # 1. Pair-preserving JSON redaction: duplicate keys + empty {} vs [] + secret scrubbing
+    dup_json = '{"format":"csv","action":"mark_review","action":"statement_export","token":"tok_super_secret_12345","empty_obj":{},"empty_arr":[]}'
+    red = redact_body_text(dup_json)
+    assert red is not None
+    assert red.count('"action"') == 2
+    assert '"mark_review"' in red and '"statement_export"' in red
+    assert "tok_super_secret_12345" not in red and '"[REDACTED]"' in red
+    assert '"empty_obj": {}' in red and '"empty_arr": []' in red
+
+    tid, hunter_tok = _seed_target_and_run(store, tmp_cfg, "https://ferry.test/", run_id="run_t58_hunter")
+    hunter_run = store.get_run("run_t58_hunter")
+    gw = GatewayHandler(store)
+
+    dup_flow = tmp_path / "f_dup.json.gz"
+    with gzip.open(dup_flow, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "flow_id": "flow_01T58DUP000000000000001",
+                "method": "POST",
+                "url": "https://ferry.test/api/partner/v1/export",
+                "status": 200,
+                "request_headers": {"Authorization": "Bearer live_jwt_secret_aaaaaaaaaaaaaaaa"},
+                "request_body": dup_json,
+                "response_headers": {"Content-Type": "application/json"},
+                "response_body": '{"status":"queued","token":"resp_tok_secret_999"}',
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01T58DUP000000000000001",
+            ts="2026-12-09T09:00:00Z",
+            target_id=tid,
+            actor_profile="partner_a",
+            host="ferry.test",
+            method="POST",
+            path_shape="/api/partner/v1/export",
+            status=200,
+            content_type="application/json",
+            body_hash="h_dup",
+            body_len=48,
+            flow_file_ref=str(dup_flow),
+            entities_json="{}",
+            scope_status="in_scope",
+        )
+    )
+
+    cid1 = store.add_candidate(
+        target_id=tid, reporter=hunter_run, title="Root JWT alg confusion", locations=["/api/partner/v1/session"], shipped_version="live", attacker_story="s1"
+    )
+    cid2 = store.add_candidate(
+        target_id=tid, reporter=hunter_run, title="Chained payout read", locations=["/api/partner/v1/export"], shipped_version="live", attacker_story="s2", chain_of=[cid1]
+    )
+
+    # Evidence pack preserves BOTH action keys, scrubs secrets, AND surfaces chain_of overlap!
+    rep2 = tmp_path / "rep2.md"
+    rep2.write_text("# Chained payout read\n\nProof: flow_01T58DUP000000000000001\n", encoding="utf-8")
+    ev_path, overlaps = web_pipe._build_final_gate_evidence_pack(
+        store, tid, store.get_candidate(cid2), rep2, ["flow_01T58DUP000000000000001"], [], tmp_path
+    )
+    ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+    req_in_pack = ev_data["proof_flows"][0]["request_body"]
+    assert req_in_pack.count('"action"') == 2
+    assert '"mark_review"' in req_in_pack and '"statement_export"' in req_in_pack
+    assert "tok_super_secret_12345" not in req_in_pack
+    assert "resp_tok_secret_999" not in ev_data["proof_flows"][0]["response_body"]
+    assert any(o["cand_id"] == cid1 and o.get("chain_relation") == "chains_on" for o in overlaps)
+
+    # Reverse chain_of direction also surfaces on cid1's evidence pack
+    _, rev_overlaps = web_pipe._build_final_gate_evidence_pack(
+        store, tid, store.get_candidate(cid1), rep2, [], [], tmp_path
+    )
+    assert any(o["cand_id"] == cid2 and o.get("chain_relation") == "chained_by" for o in rev_overlaps)
+
+    # final_gate obs get ALSO preserves duplicate JSON keys while scrubbing secrets
+    fg_tok = "tok_run_t58_fg"
+    now_iso = utc_now_iso()
+    store.insert_run(
+        Run(
+            run_id="run_t58_fg",
+            target_id=tid,
+            role="final_gate",
+            harness="droid",
+            model_id="claude-haiku-5-5",
+            model_family="anthropic",
+            script_mode="off",
+            status="running",
+            cap_token_hash=hash_cap_token(fg_tok),
+            started_at=now_iso,
+            last_progress_at=now_iso,
+            current_cand_id=cid2,
+        )
+    )
+    fg_obs = gw.handle_rpc({"op": "obs", "action": "get", "token": fg_tok, "flow_id": "flow_01T58DUP000000000000001"})
+    assert fg_obs["ok"] is True
+    fg_req = fg_obs["flow"]["request_body"]
+    assert fg_req.count('"action"') == 2
+    assert '"mark_review"' in fg_req and '"statement_export"' in fg_req
+    assert "tok_super_secret_12345" not in fg_req
+    assert "resp_tok_secret_999" not in fg_obs["flow"]["response_body"]
+
+    # 3. HOLD decision keeps hold_reason in reports.neon_note, NOT inside outbound reports.markdown
+    fg_run = store.get_run("run_t58_fg")
+    clean_rep = "# Chained payout read\n\n**Severity:** High\n**CVSS 3.1:** 7.5 (`CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`)\n\nDetailed reproduction steps.\n"
+    _, route = web_pipe.record_web_verdict(
+        store,
+        fg_run,
+        cid2,
+        "proved",
+        "real chain but duplicate root cause of cand 1",
+        report=("Chained payout read", clean_rep),
+        filing=("hold", "Root cause overlaps candidate 1; merge before submitting"),
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-347",
+    )
+    assert route.status == "held"
+    stored_rep = store.report_for(cid2)
+    assert stored_rep is not None
+    assert "Final Gate Decision" not in stored_rep["markdown"]
+    assert "Root cause overlaps candidate 1" not in stored_rep["markdown"]
+    assert "Root cause overlaps candidate 1" in str(stored_rep["neon_note"] or "")
+
+    # 4. lint_report_text catches score-before-vector AND markdown-table Severity/CVSS mismatches (no false positive on `CVSS 3.1`)
+    bad_before = web_ops.lint_report_text("**Severity:** High\n**CVSS 3.1:** 9.8, `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    assert any(i["kind"] == "cvss_score_mismatch" for i in bad_before["issues"])
+    good_before = web_ops.lint_report_text("**Severity:** High\n**CVSS 3.1:** 7.5, `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    assert not any(i["kind"] in ("cvss_score_mismatch", "cvss_severity_mismatch") for i in good_before["issues"])
+    no_fp_ver = web_ops.lint_report_text("**Severity:** High\n**CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    assert not any(i["kind"] == "cvss_score_mismatch" for i in no_fp_ver["issues"])
+    bad_table = web_ops.lint_report_text("| Field | Value |\n|---|---|\n| **Severity** | Critical |\n| **CVSS 3.1** | 9.1 (`CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`) |\n")
+    table_kinds = {i["kind"] for i in bad_table["issues"]}
+    assert "cvss_score_mismatch" in table_kinds and "cvss_severity_mismatch" in table_kinds
+
+    # 5. bb-web-hunt skill accurately states no `atob`
+    hunt_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-hunt/SKILL.md").read_text(encoding="utf-8")
+    assert "no `Buffer`, `atob`, or `URLSearchParams`" in hunt_md

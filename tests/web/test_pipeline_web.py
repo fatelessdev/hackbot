@@ -622,7 +622,8 @@ def test_final_gate_hold_report_syncs_authoritative_cvss_and_clears_auto_submit_
     assert rep["auto_submit_after"] is None
     assert "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:N/A:N" in rep["markdown"]
     assert "(5.3)" in rep["markdown"]
-    assert "HOLD" in rep["markdown"]
+    assert "HOLD" not in rep["markdown"]
+    assert "Hardening class" in str(rep["neon_note"] or "")
     assert "CWE-614" in rep["markdown"]
     events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     ev_reasons = [e.get("reason") for e in events if e.get("kind") == "auto_submit_skipped"]

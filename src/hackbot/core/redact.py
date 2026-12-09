@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -110,3 +111,47 @@ def redact_data(obj: Any, *, extra_secrets: list[str] | None = None) -> Any:
     if isinstance(obj, str):
         return redact_text(obj, extra_secrets=extra_secrets)
     return obj
+
+
+class _JsonObjectPairs(list):
+    """Distinct marker for JSON objects decoded via `object_pairs_hook` so `{}` != `[]` and duplicate keys survive."""
+
+
+def _redact_json_pairs(node: Any, *, extra_secrets: list[str] | None = None) -> Any:
+    if isinstance(node, _JsonObjectPairs):
+        return _JsonObjectPairs(
+            (k, "[REDACTED]" if str(k).strip().lower() in _SENSITIVE_KEYS else _redact_json_pairs(v, extra_secrets=extra_secrets))
+            for k, v in node
+        )
+    if isinstance(node, list):
+        return [_redact_json_pairs(x, extra_secrets=extra_secrets) for x in node]
+    if isinstance(node, str):
+        return redact_text(node, extra_secrets=extra_secrets)
+    return node
+
+
+def _dump_json_pairs(node: Any) -> str:
+    if isinstance(node, _JsonObjectPairs):
+        return "{" + ", ".join(f"{json.dumps(k, ensure_ascii=True)}: {_dump_json_pairs(v)}" for k, v in node) + "}"
+    if isinstance(node, list):
+        return "[" + ", ".join(_dump_json_pairs(x) for x in node) + "]"
+    return json.dumps(node, ensure_ascii=True)
+
+
+def redact_body_text(body: str | None, *, extra_secrets: list[str] | None = None) -> str | None:
+    """Single-source HTTP body redactor for verifier/evidence-pack views.
+
+    Parses JSON with `object_pairs_hook=_JsonObjectPairs` so duplicate keys (e.g. parser-differential
+    PoCs like `{"action":"mark_review","action":"statement_export"}`) are preserved verbatim while
+    every sensitive key and secret pattern is still scrubbed.
+    """
+    if not body:
+        return body
+    if body.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(body, object_pairs_hook=_JsonObjectPairs)
+        except ValueError:
+            return redact_text(body, extra_secrets=extra_secrets)
+        if isinstance(parsed, (_JsonObjectPairs, list)):
+            return _dump_json_pairs(_redact_json_pairs(parsed, extra_secrets=extra_secrets))
+    return redact_text(body, extra_secrets=extra_secrets)

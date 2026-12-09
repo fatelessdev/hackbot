@@ -247,9 +247,14 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _CVSS_VEC_RE = re.compile(r"\bCVSS:3\.[01]/[A-Z:/]+\b")
 _CVSS_LINE_SCORE_RE = re.compile(
-    r"\b(CVSS:3\.[01]/[A-Z:/]+)`?\s*(?:[=:\-—]\s*(?:\*\*)?|\(\s*(?:\*\*)?)(\d{1,2}\.\d)(?:\*\*)?"
+    r"\b(CVSS:3\.[01]/[A-Z:/]+)`?\s*(?:[=:\-—,|]\s*(?:\*\*)?|\(\s*(?:\*\*)?)(\d{1,2}\.\d)(?:\*\*)?"
 )
-_DECLARED_SEV_RE = re.compile(r"(?im)^[\s>*-]*(?:\*\*)?severity(?:\*\*)?\s*[:\-—]\s*(?:\*\*)?(low|medium|high|critical)\b")
+_CVSS_SCORE_BEFORE_VEC_RE = re.compile(
+    r"(?i)(?<!CVSS\s)(?<!CVSS:)(?<!\d)(\d{1,2}\.\d)(?:\*\*)?\s*(?:[,|/\-—:\(\[]\s*)+(?:`|\*\*)?(CVSS:3\.[01]/[A-Z:/]+)\b"
+)
+_DECLARED_SEV_RE = re.compile(
+    r"(?im)^[\s>|*-]*(?:\*\*)?severity(?:\*\*)?\s*(?:[:\-—]|\|)\s*(?:\*\*)?(low|medium|high|critical)\b"
+)
 
 _HIGH_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PRIVATE_KEY_LEAK", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
@@ -739,8 +744,14 @@ def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None
                 fid = fm.group(0)
                 if fid not in existing_flow_ids:
                     findings.append({"line": lineno, "kind": "nonexistent_flow_id", "match": fid})
-        for cm in _CVSS_LINE_SCORE_RE.finditer(line):
-            vec_s, score_s = cm.group(1), cm.group(2)
+        seen_cvss_pairs: set[tuple[str, str]] = set()
+        for vec_s, score_s in [
+            *((m.group(1), m.group(2)) for m in _CVSS_LINE_SCORE_RE.finditer(line)),
+            *((m.group(2), m.group(1)) for m in _CVSS_SCORE_BEFORE_VEC_RE.finditer(line)),
+        ]:
+            if (vec_s, score_s) in seen_cvss_pairs:
+                continue
+            seen_cvss_pairs.add((vec_s, score_s))
             try:
                 expected = _cvss.base_score(vec_s)
                 written = float(score_s)

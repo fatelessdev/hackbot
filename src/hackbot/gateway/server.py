@@ -1445,31 +1445,17 @@ class GatewayHandler(V7Ops):
                 flow_payload = {}
         entities = safe_json_loads(obs_dict.get("entities_json"), {})
         obs_dict.pop("flow_file_ref", None)
-        def _redact_body_str(text: str | None) -> str | None:
-            if not text:
-                return text
-            from hackbot.core.redact import redact_data, redact_text
-
-            if text.lstrip().startswith(("{", "[")):
-                try:
-                    parsed = json.loads(text)
-                    if isinstance(parsed, (dict, list)):
-                        return json.dumps(redact_data(parsed), ensure_ascii=True)
-                except ValueError:
-                    pass
-            return redact_text(text)
+        from hackbot.core.redact import redact_body_text, redact_data
 
         if redact_secrets and flow_payload:
-            from hackbot.core.redact import redact_data
-
             flow_payload["request_headers"] = redact_data(flow_payload.get("request_headers") or {})
             flow_payload["response_headers"] = redact_data(flow_payload.get("response_headers") or {})
             if flow_payload.get("request_body") is not None:
-                flow_payload["request_body"] = (_redact_body_str(raw_req_str) or "")[:max_chars]
-            flow_payload["response_body"] = (_redact_body_str(raw_resp_str) or "")[:max_chars]
+                flow_payload["request_body"] = (redact_body_text(raw_req_str) or "")[:max_chars]
+            flow_payload["response_body"] = (redact_body_text(raw_resp_str) or "")[:max_chars]
 
         if body_only:
-            out_body = (_redact_body_str(raw_resp_str) or "") if redact_secrets else raw_resp_str
+            out_body = (redact_body_text(raw_resp_str) or "") if redact_secrets else raw_resp_str
             return {
                 "ok": True,
                 "flow_id": fid,
@@ -1487,8 +1473,8 @@ class GatewayHandler(V7Ops):
             if redact_secrets:
                 if sc_val:
                     sc_val = "[REDACTED]"
-                req_prev = (_redact_body_str(raw_req_str) or "")[:300] if raw_req_str else None
-                resp_prev = " ".join((_redact_body_str(raw_resp_str) or "")[:500].split())
+                req_prev = (redact_body_text(raw_req_str) or "")[:300] if raw_req_str else None
+                resp_prev = " ".join((redact_body_text(raw_resp_str) or "")[:500].split())
             return {
                 "ok": True,
                 "flow_id": fid,

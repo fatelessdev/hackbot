@@ -180,6 +180,7 @@ class Launcher:
                 hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
+            opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
             res = await self.ipc.launch_workstream(
                 project_id=None,
                 cwd=str(t["source_path"]),

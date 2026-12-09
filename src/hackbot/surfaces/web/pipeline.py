@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from hackbot.core import cvss
 from hackbot.core.paths import notes_path
-from hackbot.core.redact import redact_text
+from hackbot.core.redact import redact_body_text, redact_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
@@ -30,11 +30,9 @@ def _sync_report_cvss_metadata(
     severity: str,
     cvss_vector: str,
     cwe: str,
-    decision: str,
-    hold_reason: str | None,
 ) -> str:
     """Ensure every finalized web report markdown body carries the authoritative Final Gate CVSS 3.1
-    vector + score, severity, CWE, and Neon HOLD/rescoring rationale so readers never miss them."""
+    vector + score, severity, and CWE (internal HOLD rationales stay in `reports.neon_note`, never in submission text)."""
     body = markdown.rstrip()
     norm_vec = ""
     score_str = ""
@@ -62,10 +60,6 @@ def _sync_report_cvss_metadata(
             parts.append(f"**CWE:** {cwe}")
         if parts:
             lines.append("- " + " | ".join(parts))
-
-    clean_hold = " ".join(str(hold_reason or "").split()).strip()
-    if decision == "hold" and clean_hold and clean_hold not in body:
-        lines.append(f"- **Final Gate Decision:** HOLD — {clean_hold}")
 
     if not lines:
         return markdown
@@ -161,8 +155,6 @@ def record_web_verdict(
                 severity=str(fields.get("severity") or "").strip(),
                 cvss_vector=str(fields.get("cvss_vector") or "").strip(),
                 cwe=str(fields.get("cwe") or "").strip(),
-                decision=decision,
-                hold_reason=hold_reason,
             )
             title, markdown = redact_text(report[0]), redact_text(synced_md)
             # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
@@ -271,6 +263,7 @@ def _build_final_gate_evidence_pack(
     cand_locs = {str(x).strip().lower() for x in safe_json_loads(cand["locations_json"], []) if str(x).strip()}
     cand_flows = {str(f).strip() for f in (*proof_flows, *control_flows) if str(f).strip()}
     cand_objs = _extract_flow_object_ids(cand_flows)
+    cand_chain_of = {int(x) for x in safe_json_loads(cand["chain_of_json"], []) if str(x).isdigit()}
     overlaps: list[dict[str, Any]] = []
     for other in store.list_candidates(target_id):
         ocid = int(other["cand_id"])
@@ -288,12 +281,17 @@ def _build_final_gate_evidence_pack(
                             oflows.add(str(fid_item).strip())
         shared_flows = sorted(cand_flows & oflows)
         shared_objs = sorted(cand_objs & _extract_flow_object_ids(oflows)) if (cand_objs and oflows) else []
-        if shared_locs or shared_flows or len(shared_objs) >= 2:
+        other_chain_of = {int(x) for x in safe_json_loads(other["chain_of_json"], []) if str(x).isdigit()}
+        chain_relation = (
+            "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
+        )
+        if shared_locs or shared_flows or len(shared_objs) >= 2 or chain_relation:
             overlaps.append(
                 {
                     "cand_id": ocid,
                     "title": str(other["title"]),
                     "status": str(other["status"]),
+                    **({"chain_relation": chain_relation} if chain_relation else {}),
                     **({"shared_locations": shared_locs} if shared_locs else {}),
                     **({"shared_flows": shared_flows} if shared_flows else {}),
                     **({"shared_objects": shared_objs[:10]} if len(shared_objs) >= 2 else {}),
@@ -328,18 +326,6 @@ def _build_final_gate_evidence_pack(
                 out[k] = v
         return out
 
-    def _redact_evidence_body(body: str | None) -> str | None:
-        if not body:
-            return body
-        stripped = body.lstrip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(body)
-            except ValueError:
-                return redact_text(body)
-            return json.dumps(redact_data(parsed), ensure_ascii=True)
-        return redact_text(body)
-
     def _load_flow(fid: str) -> dict[str, Any]:
         obs = store.get_observation(fid)
         if not obs or str(obs["target_id"]) != target_id:
@@ -367,8 +353,8 @@ def _build_final_gate_evidence_pack(
             except (OSError, ValueError):
                 pass
         ent = safe_json_loads(obs["entities_json"], {})
-        clean_req = _redact_evidence_body(req_body)
-        clean_resp = _redact_evidence_body(resp_body) or ""
+        clean_req = redact_body_text(req_body)
+        clean_resp = redact_body_text(resp_body) or ""
         return {
             "flow_id": fid,
             "ts": obs["ts"],
