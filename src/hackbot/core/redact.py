@@ -35,6 +35,7 @@ _SENSITIVE_KEYS = frozenset(
         "authorization",
         "cookie",
         "set-cookie",
+        "set_cookie",
         "x-api-key",
         "x-auth-token",
         "password",
@@ -53,6 +54,7 @@ _SENSITIVE_KEYS = frozenset(
         "client_secret",
         "session_token",
         "container_credential",
+        "join_code",
     }
 )
 

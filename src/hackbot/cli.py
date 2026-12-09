@@ -841,15 +841,13 @@ def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[st
             return {"ok": False, "error": f"report file not found: {path}"}
         md = path.read_text(encoding="utf-8", errors="replace")
         existing_flow_ids: set[str] | None = None
-        cited = list(dict.fromkeys(_FLOW_ID_REF_RE.findall(md)))[:50]
+        cited = list(dict.fromkeys(_FLOW_ID_REF_RE.findall(md)))
         if cited and cl is not None and cl.cap_token:
             found_ids: set[str] = set()
-            checked_ok = False
             for off in range(0, len(cited), 25):
                 batch = cited[off : off + 25]
                 try:
                     resp = cl.call("obs", action="get", flow_ids=batch, brief=True)
-                    checked_ok = True
                     if isinstance(resp, dict):
                         if resp.get("flow_id"):
                             found_ids.add(str(resp["flow_id"]))
@@ -857,13 +855,21 @@ def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[st
                             if isinstance(fl, dict) and fl.get("flow_id"):
                                 found_ids.add(str(fl["flow_id"]))
                 except HbError:
-                    # Single-flow obs get returns ok=False when not found; treat as verified missing.
-                    checked_ok = True
-                except Exception:
-                    checked_ok = False
-                    break
-            if checked_ok:
-                existing_flow_ids = found_ids
+                    # Batch obs get returns ok=False if all (or any under strict mocks) IDs are missing;
+                    # verify individually when len(batch) > 1 so one missing ID never flags valid siblings.
+                    if len(batch) > 1:
+                        for single_id in batch:
+                            try:
+                                sresp = cl.call("obs", action="get", flow_ids=[single_id], brief=True)
+                                if isinstance(sresp, dict) and sresp.get("flow_id"):
+                                    found_ids.add(str(sresp["flow_id"]))
+                            except HbError:
+                                continue
+                            except Exception as exc:
+                                return {"ok": False, "file": str(path), "error": f"flow-ID lookup failed: {exc}"}
+                except Exception as exc:
+                    return {"ok": False, "file": str(path), "error": f"flow-ID lookup failed: {exc}"}
+            existing_flow_ids = found_ids
         res = lint_report_text(md, existing_flow_ids=existing_flow_ids)
         res["file"] = str(path)
         return res
@@ -1129,7 +1135,12 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     # sweep
     sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, or workflow sweep")
-    sw.add_argument("target", nargs="?", default="", help="URL, flow_id, or workflow_id (optional for --mode autorize)")
+    sw.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="URL or flow_id (required for authz-matrix, fk-graft, id_swap, matrix, soft404, error-precedence; omit for autorize/workflow)",
+    )
     sw.add_argument(
         "--mode",
         default="id_swap",

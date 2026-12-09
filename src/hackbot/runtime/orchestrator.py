@@ -87,8 +87,19 @@ def assistant_text(frame: Any) -> str:
 
 
 def turn_errors(frame: Any) -> list[str]:
-    """Errors in the transcript: Daemon calls a turn that hit a usage limit `completed`."""
-    return list(dict.fromkeys(_parts(frame, "error", "message")))
+    """Errors in the LATEST assistant turn only (after the last user message) so already-recovered errors
+    from earlier turns in the 60-message WatchDocMessages window never trigger phantom pauses."""
+    entries = (frame or {}).get("reset") or []
+    last_user_idx: int | None = None
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, dict) and entry.get("role") == "user":
+            last_user_idx = idx
+    tail = entries[last_user_idx + 1 :] if last_user_idx is not None else entries
+    out: list[str] = []
+    for entry in tail:
+        if isinstance(entry, dict) and entry.get("role") == "assistant":
+            out += [str(p.get("message") or "") for p in entry.get("parts") or [] if isinstance(p, dict) and p.get("kind") == "error"]
+    return list(dict.fromkeys(e for e in out if e))
 
 
 def busy(session: dict[str, Any] | None) -> bool:
@@ -713,6 +724,8 @@ class Orchestrator:
             if why:
                 await self._handle_turn_failure(run, why, kind, now)
                 return
+            if int(run["retry_count"] or 0) > 0:
+                self.store.update_run_sync(rid, retry_count=0)
         # Idle but not ended: the hook let it stop because subagents were working. Once they go quiet, wake it.
         if self._children_working(run, now) or now - _ts(end[0]) < self.cfg.lead_quiet_seconds:
             return
@@ -902,6 +915,8 @@ class Orchestrator:
             if why:
                 await self._handle_turn_failure(run, why, kind, now)
                 return
+            if int(run["retry_count"] or 0) > 0:
+                self.store.update_run_sync(rid, retry_count=0)
             frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
             web_pipe = load_surface_module("web", "pipeline")
             if hasattr(web_pipe, "on_web_run_turn_end"):
@@ -918,6 +933,8 @@ class Orchestrator:
             if why:
                 await self._handle_turn_failure(run, why, kind, now)
                 return
+            if int(run["retry_count"] or 0) > 0:
+                self.store.update_run_sync(rid, retry_count=0)
             if (rid, int(run["current_cand_id"])) in self.pipeline._nudged:
                 await self.replace(run, "it ended its turn twice without a verdict")
             elif self.pipeline.turn_ended(run):

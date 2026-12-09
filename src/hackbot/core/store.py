@@ -382,6 +382,23 @@ class _LockedConnection:
     def __init__(self, raw: sqlite3.Connection) -> None:
         self._raw = raw
         self._lock = threading.RLock()
+        self._tx_depth = 0
+
+    def __enter__(self) -> "_LockedConnection":
+        self._lock.acquire()
+        self._tx_depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._tx_depth = max(0, self._tx_depth - 1)
+            if self._tx_depth == 0:
+                if exc_type is None:
+                    self._raw.commit()
+                else:
+                    self._raw.rollback()
+        finally:
+            self._lock.release()
 
     def execute(self, sql: str, parameters: Any = ()) -> _MaterializedCursor:
         with self._lock:
@@ -400,7 +417,8 @@ class _LockedConnection:
 
     def commit(self) -> None:
         with self._lock:
-            self._raw.commit()
+            if self._tx_depth == 0:
+                self._raw.commit()
 
     def rollback(self) -> None:
         with self._lock:
@@ -1132,6 +1150,19 @@ class HuntStore:
     def add_report(
         self, *, cand_id: int, written_by: str, title: str, markdown: str, self_proved: bool, auto_submit_after: str | None
     ) -> str:
+        existing = self.report_for(cand_id)
+        if existing is not None:
+            rid = str(existing["report_id"])
+            self.conn.execute(
+                """
+                UPDATE reports
+                SET written_by=?, self_proved=?, title=?, markdown=?, auto_submit_after=?
+                WHERE report_id=?
+                """,
+                (written_by, int(bool(self_proved)), title, markdown, auto_submit_after, rid),
+            )
+            self.conn.commit()
+            return rid
         rid = new_ulid("rep_")
         self.conn.execute(
             """

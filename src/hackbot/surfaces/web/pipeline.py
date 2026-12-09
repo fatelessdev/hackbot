@@ -101,6 +101,12 @@ def record_web_verdict(
     if cand is None or str(cand["target_id"]) != str(run["target_id"]):
         raise pipeline.VerdictRefused(f"no candidate {cand_id} on this target")
 
+    cur_status = str(cand["status"])
+    if role != "final_gate" and cur_status in ("reported", "held", "closed", "unproved"):
+        raise pipeline.VerdictRefused(
+            f"candidate {cand_id} is already finalized ({cur_status}); {role} cannot reopen or re-verdict it"
+        )
+
     if role in ("verifier", "jury", "final_gate"):
         held = run["current_cand_id"]
         if held is None or int(held) != int(cand_id):
@@ -139,38 +145,42 @@ def record_web_verdict(
         if filing[0] == "hold" and not (filing[1] or "").strip():
             raise pipeline.VerdictRefused("--file hold requires --hold-reason")
 
-    store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason.strip(), **fields)
-    store.set_candidate_status(cand_id, route.status, final_by=route.final_by)
-    if run["current_cand_id"] is not None and int(run["current_cand_id"]) == int(cand_id):
-        store.set_current_cand(str(run["run_id"]), None)
-    if report is not None and not route.needs_report:
-        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
-    filed = ""
-    if route.needs_report and report is not None and filing is not None:
-        decision, hold_reason = filing
-        synced_md = _sync_report_cvss_metadata(
-            report[1],
-            severity=str(fields.get("severity") or "").strip(),
-            cvss_vector=str(fields.get("cvss_vector") or "").strip(),
-            cwe=str(fields.get("cwe") or "").strip(),
-            decision=decision,
-            hold_reason=hold_reason,
-        )
-        title, markdown = redact_text(report[0]), redact_text(synced_md)
-        # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
-        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=title, markdown=markdown)
-        if title and title != str(cand["title"]):
-            store.conn.execute("UPDATE candidates SET title=?, updated_at=? WHERE cand_id=?", (title, utc_now_iso(), int(cand_id)))
-            store.conn.commit()
-        rid = store.add_report(
-            cand_id=cand_id,
-            written_by=str(route.final_by or "final_gate"),
-            title=title,
-            markdown=markdown,
-            self_proved=bool(route.self_proved),
-            auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
-        )
-        filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
+    # Perform verdict, status, draft, and report writes atomically so a failure can never leave partial state.
+    with store.conn:
+        store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason.strip(), **fields)
+        store.set_candidate_status(cand_id, route.status, final_by=route.final_by)
+        if run["current_cand_id"] is not None and int(run["current_cand_id"]) == int(cand_id):
+            store.set_current_cand(str(run["run_id"]), None)
+        if report is not None and not route.needs_report:
+            store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+        filed = ""
+        if route.needs_report and report is not None and filing is not None:
+            decision, hold_reason = filing
+            synced_md = _sync_report_cvss_metadata(
+                report[1],
+                severity=str(fields.get("severity") or "").strip(),
+                cvss_vector=str(fields.get("cvss_vector") or "").strip(),
+                cwe=str(fields.get("cwe") or "").strip(),
+                decision=decision,
+                hold_reason=hold_reason,
+            )
+            title, markdown = redact_text(report[0]), redact_text(synced_md)
+            # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
+            store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=title, markdown=markdown)
+            if title and title != str(cand["title"]):
+                store.conn.execute(
+                    "UPDATE candidates SET title=?, updated_at=? WHERE cand_id=?",
+                    (title, utc_now_iso(), int(cand_id)),
+                )
+            rid = store.add_report(
+                cand_id=cand_id,
+                written_by=str(route.final_by or "final_gate"),
+                title=title,
+                markdown=markdown,
+                self_proved=bool(route.self_proved),
+                auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
+            )
+            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
     store.append_event("verdict", {"cand_id": int(cand_id), "role": role, "verdict": verdict, "next": route.status})
     return f"candidate {cand_id}: {verdict} recorded -> {route.status}{filed}", route
 
@@ -232,6 +242,7 @@ def _build_final_gate_evidence_pack(
         {
             "container_credential", "password", "passwd", "secret", "api_key", "apikey",
             "access_token", "refresh_token", "client_secret", "private_key", "session_token",
+            "join_code",
         }
     )
 
@@ -256,7 +267,8 @@ def _build_final_gate_evidence_pack(
                         raw = json.loads(gz.read())
                     if isinstance(raw, dict):
                         found.update(_OBJ_ID_RE.findall(str(raw.get("url") or "")))
-                        found.update(_OBJ_ID_RE.findall(str(raw.get("response_body") or "")[:8192]))
+                        rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                        found.update(_OBJ_ID_RE.findall(str(rb or "")[:8192]))
                 except (OSError, ValueError):
                     pass
         return found

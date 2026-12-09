@@ -237,7 +237,13 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw_bearer", re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)),
     ("raw_cookie", re.compile(r"\b(?:Cookie|Set-Cookie)\s*:\s*[^\n]*(?:session|sid|token|auth)=[A-Za-z0-9._~+/=-]{16,}", re.I)),
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("truncated_hex", re.compile(r"\b[0-9a-f]{4,}(?:\.\.\.|\u2026)[0-9a-f]{3,}\b", re.I)),
+    (
+        "truncated_hex",
+        re.compile(
+            r"\b(?:[0-9a-f]{4,}(?:\.\.\.|\u2026)[0-9a-f]{3,}\b|(?=[0-9a-f]*\d)[0-9a-f]{6,}(?:\.\.\.|\u2026)(?![A-Za-z0-9]))",
+            re.I,
+        ),
+    ),
 )
 _CVSS_VEC_RE = re.compile(r"\bCVSS:3\.[01]/[A-Z:/]+\b")
 _CVSS_LINE_SCORE_RE = re.compile(
@@ -720,8 +726,7 @@ def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None
 
     for lineno, line in enumerate(text.splitlines(), 1):
         for kind, pat in _LINT_PATTERNS:
-            m = pat.search(line)
-            if m:
+            for m in pat.finditer(line):
                 findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
         if existing_flow_ids is not None:
             for fm in _FLOW_ID_REF_RE.finditer(line):

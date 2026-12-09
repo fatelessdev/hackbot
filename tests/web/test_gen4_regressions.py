@@ -1971,3 +1971,201 @@ def test_turn54_unified_budget_helper_exposed_on_authenticated_status_and_candid
     assert "/ 85.0m (remaining=" in brief
     rem = _remaining_hunt_minutes(tmp_cfg, store, tid, role="web_deep")
     assert rem is not None and 64.5 <= rem <= 65.2
+
+
+def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_harvest_redaction_and_lint(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import argparse
+    import gzip
+    import pytest
+    from hackbot.cli import HbError, _report_cmd
+    from hackbot.core.redact import redact_data
+    from hackbot.runtime import pipeline as rt_pipe
+    from hackbot.runtime.orchestrator import turn_errors
+    from hackbot.surfaces.web import coverage as web_cov
+    from hackbot.surfaces.web import pipeline as web_pipe
+
+    # 1. record_web_verdict refuses hunter re-verdict on finalized candidate & add_report upserts cleanly
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "https://t55.example/", run_id="run_t55_hunter")
+    hunter_run = store.get_run("run_t55_hunter")
+    cid1 = store.add_candidate(
+        target_id=tid, reporter=hunter_run, title="Cand 1", locations=["/staff-join"],
+        shipped_version="live", attacker_story="story 1",
+    )
+    cid2 = store.add_candidate(
+        target_id=tid, reporter=hunter_run, title="Cand 2", locations=["/reauth"],
+        shipped_version="live", attacker_story="story 2",
+    )
+    fg_tok = "tok_run_t55_fg"
+    now = utc_now_iso()
+    store.insert_run(
+        Run(
+            run_id="run_t55_fg",
+            target_id=tid,
+            role="final_gate",
+            harness="droid",
+            model_id="claude-haiku-5-5",
+            model_family="anthropic",
+            script_mode="off",
+            status="running",
+            cap_token_hash=hash_cap_token(fg_tok),
+            started_at=now,
+            last_progress_at=now,
+            current_cand_id=cid1,
+        )
+    )
+    fg_run = store.get_run("run_t55_fg")
+    msg, route = web_pipe.record_web_verdict(
+        store, fg_run, cid1, "proved", "verified proof",
+        report=("Cand 1", "# Cand 1\n\nBody text long enough to pass report_body check.\n"),
+        filing=("approve", None),
+        severity="high", cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe="CWE-200",
+    )
+    assert route.status == "reported" and "reported" in msg
+    assert store.get_candidate(cid1)["status"] == "reported"
+
+    # Hunter attempting to re-verdict finalized Cand 1 must be refused without changing status!
+    with pytest.raises(rt_pipe.VerdictRefused, match="already finalized"):
+        web_pipe.record_web_verdict(store, hunter_run, cid1, "proved", "align score")
+    assert store.get_candidate(cid1)["status"] == "reported"
+
+    # Upserting report via add_report on an already-reported cand_id must NOT raise UNIQUE IntegrityError
+    rid_again = store.add_report(
+        cand_id=cid1, written_by="final_gate", title="Cand 1 Updated",
+        markdown="# Cand 1 Updated\n", self_proved=False, auto_submit_after=None,
+    )
+    assert store.report_for(cid1)["report_id"] == rid_again
+    assert store.report_for(cid1)["title"] == "Cand 1 Updated"
+
+    # 2. final_gate candidate isolation: can inspect assigned cid1, cannot inspect cid2
+    store.set_current_cand("run_t55_fg", cid1)
+    gw = GatewayHandler(store)
+    assert gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid1})["ok"] is True
+    denied = gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid2})
+    assert denied["ok"] is False and "isolation" in denied["error"]
+    listed = gw.handle_rpc({"op": "candidate_list", "token": fg_tok})
+    assert listed["ok"] is True and [c["cand_id"] for c in listed["candidates"]] == [cid1]
+
+    # 3. coverage.py skips 0-assistant / provider-outage Stop hooks without burning stops or setting scout_ended_at
+    outage_tp = tmp_path / "outage.jsonl"
+    outage_tp.write_text(
+        json.dumps({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "Start hunt"}]}})
+        + "\n"
+        + json.dumps({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "Unable to reach https://api.anthropic.com: EAI_AGAIN"}]}})
+        + "\n",
+        encoding="utf-8",
+    )
+    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", transcript_path=outage_tp)
+    assert cov_res["block"] is False and cov_res.get("skipped_provider_error") is True
+    assert not web_cov.state_path(tmp_cfg.var_dir, tid, role="web_deep").exists()
+    assert store.get_target(tid)["scout_ended_at"] is None
+
+    # 4. turn_errors scopes strictly to assistant entries AFTER the last user message
+    stale_frame = {
+        "reset": [
+            {"role": "user", "parts": [{"kind": "text", "text": "prompt"}]},
+            {"role": "assistant", "parts": [{"kind": "error", "message": "502 EAI_AGAIN"}]},
+            {"role": "user", "parts": [{"kind": "text", "text": "Retry your last step"}]},
+            {"role": "assistant", "parts": [{"kind": "text", "text": "Recovered cleanly"}]},
+        ]
+    }
+    assert turn_errors(stale_frame) == []
+    live_err_frame = {
+        "reset": [
+            {"role": "user", "parts": [{"kind": "text", "text": "Retry"}]},
+            {"role": "assistant", "parts": [{"kind": "error", "message": "502 Bad Gateway"}]},
+        ]
+    }
+    assert turn_errors(live_err_frame) == ["502 Bad Gateway"]
+
+    # 5. body-schema flow object-ID harvesting + join_code/set_cookie redaction + verifier obs get --brief redaction
+    flow_file = tmp_path / "flow_01T55BODY00000000000001.json.gz"
+    flow_payload = {
+        "url": "https://t55.example/connections/conn_11223344aabb",
+        "method": "GET",
+        "status": 200,
+        "request_body": json.dumps({"password": "SuperSecretPassword123", "join_code": "JOIN-99887766"}),
+        "response_headers": {"set-cookie": "session=rawsecretcookievalue123456; HttpOnly"},
+        "body": json.dumps({
+            "connection": {"id": "conn_11223344aabb", "branch_id": "br_99887766ccdd"},
+            "container_credential": "a" * 64,
+            "join_code": "JOIN-99887766",
+        }),
+    }
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps(flow_payload))
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01T55BODY00000000000001",
+            ts="2026-12-09T05:00:00Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="t55.example",
+            method="GET",
+            path_shape="/connections/:id",
+            status=200,
+            content_type="application/json",
+            body_hash="h_t55",
+            body_len=120,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+        )
+    )
+    redacted_obj = redact_data({"set_cookie": "s=1", "join_code": "JOIN-1234", "safe": "ok"})
+    assert redacted_obj == {"set_cookie": "[REDACTED]", "join_code": "[REDACTED]", "safe": "ok"}
+
+    # Verifier obs get --brief redacts secrets while hunter keeps raw values
+    fg_brief = gw.handle_rpc({"op": "obs", "action": "get", "token": fg_tok, "flow_id": "flow_01T55BODY00000000000001", "brief": True})
+    assert fg_brief["ok"] is True
+    assert fg_brief["set_cookie"] == "[REDACTED]"
+    assert "SuperSecretPassword123" not in (fg_brief["request_body_preview"] or "")
+    assert "JOIN-99887766" not in (fg_brief["request_body_preview"] or "")
+    assert ("a" * 64) not in (fg_brief["response_body_preview"] or "")
+    hunter_brief = gw.handle_rpc({"op": "obs", "action": "get", "token": tok, "flow_id": "flow_01T55BODY00000000000001", "brief": True})
+    assert "rawsecretcookievalue123456" in (hunter_brief["set_cookie"] or "")
+
+    # Evidence pack harvests object IDs from `body`-schema flows and redacts join_code
+    pa_json = json.dumps({"proof_flows": ["flow_01T55BODY00000000000001"]})
+    store.add_verdict(cand_id=cid2, run=hunter_run, verdict="proved", reason="reauth", proof_artifacts_json=pa_json)
+    store.add_verdict(cand_id=cid1, run=hunter_run, verdict="proved", reason="join", proof_artifacts_json=pa_json)
+    rep_file = tmp_path / "rep2.md"
+    rep_file.write_text("# Cand 2\n\nProof: flow_01T55BODY00000000000001\n", encoding="utf-8")
+    ev_path, overlaps = web_pipe._build_final_gate_evidence_pack(
+        store, tid, store.get_candidate(cid2), rep_file, ["flow_01T55BODY00000000000001"], [], tmp_path
+    )
+    ev_raw = ev_path.read_text(encoding="utf-8")
+    assert "JOIN-99887766" not in ev_raw
+    assert ("a" * 64) not in ev_raw
+    assert overlaps and "br_99887766ccdd" in overlaps[0]["shared_objects"]
+
+    # 6. lint_report_text catches prefix-only truncated hex (`84a7a26...`) without false-positiving English (`decade...`)
+    l_trunc = web_ops.lint_report_text("Digest moved `84a7a26...` -> `5e15d9d…` over a decade... cleanly.")
+    trunc_matches = [i["match"] for i in l_trunc["issues"] if i["kind"] == "truncated_hex"]
+    assert "84a7a26..." in trunc_matches and "5e15d9d…" in trunc_matches
+    assert not any("decade" in m for m in trunc_matches)
+
+    # 7. _report_cmd lint checks >50 flow IDs without false positives and fails loud on unexpected lookup error
+    fids60 = [f"flow_01T55MANY{i:015d}" for i in range(60)]
+    rep60 = tmp_path / "rep60.md"
+    rep60.write_text("# Report\n" + "\n".join(fids60) + "\n", encoding="utf-8")
+
+    class _FakeClientAllFound:
+        cap_token = "tok"
+
+        def call(self, op: str, **kw: Any) -> dict[str, Any]:
+            assert op == "obs"
+            return {"ok": True, "flows": [{"flow_id": f} for f in kw["flow_ids"]]}
+
+    class _FakeClientBoom:
+        cap_token = "tok"
+
+        def call(self, op: str, **kw: Any) -> dict[str, Any]:
+            raise RuntimeError("socket closed")
+
+    ns = argparse.Namespace(sub="lint", file=str(rep60))
+    res60 = _report_cmd(ns, _FakeClientAllFound())
+    assert res60["ok"] is True and res60["clean"] is True
+    res_boom = _report_cmd(ns, _FakeClientBoom())
+    assert res_boom["ok"] is False and "lookup failed" in res_boom["error"]

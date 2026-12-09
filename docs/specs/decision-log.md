@@ -725,6 +725,23 @@
 
 ---
 
+## Turn 55 — Opus 4.8 & Haiku 5.5 R2 Deep-Audit Harness Fixes: Verdict State Guard, Atomic Report Upsert, Verifier Isolation, Outage-Safe Coverage Hook, Latest-Turn Error Scoping, Redaction & Lint Hardening, Self-Contained Flow Archiving
+- **Primary Evidence (Gen 6 Opus 4.8 `ac95f73` & Haiku 5.5 R2 `ac95f73` Deep Audits — 6 Parallel Haiku Audits):**
+  1. `surfaces/web/pipeline.py` `record_web_verdict` lacked a candidate-status guard, letting `web_deep` silently reopen already-`reported` Cand 1 back to `tiebreak` (`05:37:22Z`), spawning a wasted 3rd `final_gate` (`13.7k` credits), and causing `reports.cand_id UNIQUE` to raise `IntegrityError` mid-write on re-approval (reproduced on DB copy).
+  2. `runtime/orchestrator.py` `turn_errors(frame)` scanned the entire 60-message `WatchDocMessages` window rather than the latest turn, falsely tripping on a 22-minute-old recovered `502 EAI_AGAIN` at `05:41:58Z` and pausing the whole target (with `retry_count` never reset on clean turns).
+  3. `surfaces/web/coverage.py` incremented `stops` and stamped `targets.scout_ended_at = 05:16:17Z` on 0-assistant-turn provider outages (`L4`/`L7`), burning Stop #1's only coverage advisory during a DNS blip and referencing nonexistent `unknowns[]`.
+  4. `surfaces/web/pipeline.py:259` read only `raw.get("response_body")` (skipping 175/672 `body`-schema `curl_cffi` flows); `gateway/ops.py` let `final_gate` read other candidates via `candidate show|list`; `core/redact.py` missed `join_code`/`set_cookie` and `gateway/server.py` `obs get --brief` printed raw secrets to verifiers; `surfaces/web/ops.py:240` missed prefix-only truncated hex (`84a7a26...`); `cli.py:844–866` truncated flow-ID lint at 50 IDs and failed open on gateway exceptions; `runtime/prompts.py` omitted `---` YAML fences on `hb verdict`; `evals/bbarena-ctf/run_ctf.py` didn't archive run flow `.json.gz` files.
+- **Changes Applied (Zero Fallbacks, Strict Invariants):**
+  1. **Verdict guard, upsert & isolation (`surfaces/web/pipeline.py`, `core/store.py`, `gateway/ops.py`):** Refused non-`final_gate` verdicts on finalized candidates (`reported|held|closed|unproved`); wrapped verdict/status/draft/report writes in `with store.conn:`; made `store.add_report()` update in-place when `cand_id` already has a report; restricted `final_gate` `candidate show|list` to its assigned `current_cand_id`.
+  2. **Outage-safe coverage & scoped errors (`surfaces/web/coverage.py`, `runtime/orchestrator.py`):** Added `_is_provider_error_stop()` so 0-assistant/provider-error stops skip incrementing `stops` and never stamp `scout_ended_at`; updated advisory to cite `hb fact add unknown "<gate>"`; scoped `turn_errors(frame)` strictly to assistant parts after the last `role == "user"` entry; reset `retry_count = 0` on clean turn completions.
+  3. **Harvest, redaction, lint & CLI ergonomics (`surfaces/web/{pipeline,ops}.py`, `core/redact.py`, `gateway/server.py`, `cli.py`, `runtime/prompts.py`):** Added `body` fallback in `_extract_flow_object_ids`; added `join_code`/`set_cookie` to `_SENSITIVE_KEYS` and `join_code` to `_SECRET_BODY_KEYS`; redacted `obs get --brief` previews/`set_cookie` for `final_gate`/`jury`; caught prefix-only truncated hex (`6+` hex chars w/ digit + `...`/`…`) without English false positives; checked ALL cited flow IDs fail-closed in `_report_cmd`; added `---` YAML fences to `hb verdict` examples and clarified `hb sweep` target requirements.
+  4. **Self-contained flow archiving (`evals/bbarena-ctf/run_ctf.py`):** Copied run-referenced `var/flows/*.json.gz` into `<archive>/<run>/flows/`.
+- **Turn 55 External Check — PASS:**
+  - **PASS:** (1) `test_turn55_*` proves every invariant above (verdict guard, report upsert, `final_gate` isolation, provider-outage Stop skip, latest-turn `turn_errors`, `body`-schema harvest, `join_code`/`set_cookie`/verifier `--brief` redaction, prefix-only truncated hex lint, `>50` flow IDs & fail-closed `_report_cmd`); (2) `evals/bbarena-ctf/test_harness.py` verifies `flows/*.json.gz` archiving; (3) full `pytest` passes on both `exp/v8-template-0` and `exp/v8-var-04-solo` (including `test_architecture_boundaries.py`); (4) `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any red test, any silent reopen of finalized candidates, any Stop increment on provider outage, any stale error in `turn_errors`, any `body`-schema skip, any fail-open lint, or worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

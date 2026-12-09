@@ -222,6 +222,77 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     }
 
 
+_PROVIDER_ERROR_MARKERS = (
+    "unable to reach",
+    "model_provider_unreachable",
+    "eai_again",
+    "api_error",
+    "rate_limit",
+    "rate limit",
+    "overloaded",
+    "bad gateway",
+    "service unavailable",
+    " 502",
+    " 503",
+    " 529",
+    " 429",
+)
+
+
+def _is_provider_error_stop(transcript_path: str | Path | None) -> bool:
+    """Return True when a Droid `Stop` hook fired on a provider outage / 0-assistant-turn failure,
+    so we never burn Stop #1's single coverage advisory or prematurely stamp `scout_ended_at`."""
+    if not transcript_path:
+        return False
+    p = Path(str(transcript_path))
+    if not p.is_file():
+        return False
+    has_assistant = False
+    last_msg_role = ""
+    last_msg_text = ""
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("type") != "message":
+                    continue
+                msg = rec.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role") or "")
+                content = msg.get("content")
+                if role == "assistant":
+                    has_assistant = True
+                if role in ("user", "assistant"):
+                    # Ignore synthetic empty user records emitted by Stop hooks themselves.
+                    text_parts: list[str] = []
+                    if isinstance(content, str):
+                        text_parts.append(content)
+                    elif isinstance(content, list):
+                        for blk in content:
+                            if isinstance(blk, dict) and blk.get("type") == "text":
+                                text_parts.append(str(blk.get("text") or ""))
+                    joined = " ".join(text_parts).strip()
+                    if joined or role == "assistant":
+                        last_msg_role = role
+                        last_msg_text = joined
+    except OSError:
+        return False
+    if not has_assistant:
+        return True
+    if last_msg_role == "user":
+        low = last_msg_text.lower()
+        if any(m in low for m in _PROVIDER_ERROR_MARKERS):
+            return True
+    return False
+
+
 def evaluate_web_coverage(
     cfg: "HackbotConfig",
     store: "HuntStore",
@@ -231,6 +302,16 @@ def evaluate_web_coverage(
     transcript_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Soft coverage gate: at most one advisory stop when gaps, unfiled findings, or open todos exist; second stop lets hunting finish."""
+    if _is_provider_error_stop(transcript_path):
+        return {
+            "ok": True,
+            "block": False,
+            "advisory": False,
+            "skipped_provider_error": True,
+            "unread": [],
+            "open_todos": [],
+            "unreviewed_alerts": [],
+        }
     inv = inventory_web_surface(store, target_id)
     sp = state_path(cfg.var_dir, target_id, role=role)
     st = _load_state(sp)
@@ -326,7 +407,7 @@ def evaluate_web_coverage(
         reason = (
             "Soft web coverage advisory (first stop): "
             + "; ".join(parts)
-            + ". Probe the high-value untouched areas, inspect unreviewed flows, file any proved findings, or record why areas are gated in unknowns[] before stopping again."
+            + ". Probe the high-value untouched areas, inspect unreviewed flows, file any proved findings, or record why areas are gated via `hb fact add unknown \"<gate>\"` before stopping again."
         )
         return {
             "ok": True,

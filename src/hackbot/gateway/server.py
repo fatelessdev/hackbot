@@ -1019,7 +1019,13 @@ class GatewayHandler(V7Ops):
             return res
 
         if mode in ("id_swap", "matrix", "authz-matrix", "fk-graft", "soft404", "error-precedence") and not url.strip():
-            return {"ok": False, "error": f"sweep --mode {mode} requires a target URL or flow_id"}
+            return {
+                "ok": False,
+                "error": (
+                    f"sweep --mode {mode} requires a target URL or flow_id "
+                    "(pass `<url|flow_id>`; only `--mode autorize` and `--mode workflow` run without a target)"
+                ),
+            }
 
         if mode == "id_swap":
             findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
@@ -1383,6 +1389,7 @@ class GatewayHandler(V7Ops):
         brief: bool = False,
         body_only: bool = False,
         raw_headers: bool = False,
+        redact_brief: bool = False,
     ) -> dict[str, Any] | None:
         row = self.store.get_observation(fid)
         if not row or row["target_id"] != tid:
@@ -1450,6 +1457,27 @@ class GatewayHandler(V7Ops):
             }
         if brief:
             resp_hdrs_map = flow_payload.get("response_headers") or {}
+            sc_val = header_get(resp_hdrs_map, "set-cookie")
+            req_prev = raw_req_str[:300] if raw_req_str else None
+            resp_prev = " ".join(raw_resp_str[:500].split())
+            if redact_brief:
+                from hackbot.core.redact import redact_data, redact_text
+
+                def _redact_preview(text: str | None) -> str | None:
+                    if not text:
+                        return text
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, (dict, list)):
+                            return json.dumps(redact_data(parsed), ensure_ascii=True)[:500]
+                    except ValueError:
+                        pass
+                    return redact_text(text)
+
+                if sc_val:
+                    sc_val = "[REDACTED]"
+                req_prev = _redact_preview(raw_req_str)[:300] if raw_req_str else None
+                resp_prev = " ".join((_redact_preview(raw_resp_str) or "")[:500].split())
             return {
                 "ok": True,
                 "flow_id": fid,
@@ -1461,9 +1489,9 @@ class GatewayHandler(V7Ops):
                 "content_type": obs_dict.get("content_type"),
                 "body_len": actual_body_len,
                 "location": header_get(resp_hdrs_map, "location"),
-                "set_cookie": header_get(resp_hdrs_map, "set-cookie"),
-                "request_body_preview": (raw_req_str[:300] if raw_req_str else None),
-                "response_body_preview": " ".join(raw_resp_str[:500].split()),
+                "set_cookie": sc_val,
+                "request_body_preview": req_prev,
+                "response_body_preview": resp_prev,
                 "signals": entities.get("signals", []) if isinstance(entities, dict) else [],
             }
         return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
@@ -1489,12 +1517,15 @@ class GatewayHandler(V7Ops):
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))
             raw_headers = bool(payload.get("raw_headers"))
+            redact_brief = brief and str(run["role"]) in ("final_gate", "jury")
             flow_ids = payload.get("flow_ids")
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
                 missing: list[str] = []
                 for fid in flow_ids[:25]:
-                    got = self._read_obs_flow(tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers)
+                    got = self._read_obs_flow(
+                        tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers, redact_brief=redact_brief
+                    )
                     if got is None:
                         missing.append(str(fid))
                     else:
@@ -1503,7 +1534,9 @@ class GatewayHandler(V7Ops):
             fid = str(flow_ids[0]) if (isinstance(flow_ids, list) and flow_ids) else str(payload.get("flow_id") or "")
             if not fid:
                 return {"ok": False, "error": "obs get requires flow_id"}
-            got = self._read_obs_flow(tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers)
+            got = self._read_obs_flow(
+                tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_brief=redact_brief
+            )
             if got is None:
                 return {"ok": False, "error": f"flow {fid} not found"}
             return got

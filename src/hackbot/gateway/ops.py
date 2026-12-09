@@ -370,6 +370,11 @@ class V7Ops:
             cand = self._own_candidate(run, cid)
             if cand is None:
                 return {"ok": False, "error": f"no candidate {cid} on this target"}
+            if str(run["role"]) == "final_gate" and run.get("current_cand_id") is not None and int(cand["cand_id"]) != int(run["current_cand_id"]):
+                return {
+                    "ok": False,
+                    "error": f"final_gate isolation: candidate {cid} is outside your assigned candidate #{run['current_cand_id']} (use overlapping_candidates in your evidence pack)",
+                }
             return {"ok": True, "candidate": self._candidate_view(cand, full=True, run=run)}
         if action == "list":
             rows = self.store.list_candidates(
@@ -377,6 +382,8 @@ class V7Ops:
                 status=str(payload["status"]) if payload.get("status") else None,
                 reporter_run_id=str(run["run_id"]) if payload.get("mine") else None,
             )
+            if str(run["role"]) == "final_gate" and run.get("current_cand_id") is not None:
+                rows = [r for r in rows if int(r["cand_id"]) == int(run["current_cand_id"])]
             out_list: dict[str, Any] = {"ok": True, "candidates": [self._candidate_view(r, full=False, run=run) for r in rows]}
             budget = self._run_budget_info(run)
             if budget is not None:
