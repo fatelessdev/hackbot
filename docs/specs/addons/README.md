@@ -1,12 +1,13 @@
 # Pluggable Add-On Modules (Independent of Scaffolding Variant)
 
-> **Architectural Rule:** These three modules are **NOT** agent scaffolding topologies (unlike `variants/01..07`). They are **host-side / offline pluggable capabilities** that attach cleanly onto *whichever* scaffolding variant wins our A/B benchmark — or can be toggled ON/OFF during A/B runs to measure their individual marginal ROI!
+> **Architectural Rule:** These four modules are **NOT** agent scaffolding topologies (unlike `variants/`). They are **host-side / offline / verification pluggable capabilities** that attach cleanly onto *whichever* scaffolding variant wins our A/B benchmark — or can be toggled ON/OFF during A/B runs to measure their individual marginal ROI!
 
 | Add-On | File | Where It Plugs In | Live Traffic / Token Cost |
 |---|---|---|---|
 | **Add-On A — Workflow State-Machine Breaker** | [`workflow-state-breaker.md`](workflow-state-breaker.md) | Host Gateway (`surfaces/web/workflow.py`) + Stage 0 / Sprint 0 | Low (`<= 0.8 RPS` bounded mutations); **0 LLM tokens** |
 | **Add-On B — Hot-Drop / Diff-First Watcher** | [`hot-drop-diff-watcher.md`](hot-drop-diff-watcher.md) | Local Droid Listener (`work/<tid>/listeners/`) + `var/twins/` | `< 0.5 RPS` periodic manifest poll; **0 LLM tokens until new code deploys** |
 | **Add-On C — Offline Failure Ratchet** | [`failure-ratchet.md`](failure-ratchet.md) | Offline post-mortem CLI (`hb ratchet`) after lab miss or live rejection | **0 live target traffic**; small offline fast-model pass |
+| **Add-On D — Adversarial 2-Tier Verification Jury** *(from retired Variant 05)* | Tracked in [`../tasks.md`](../tasks.md) (`T6.3c`) | Stage-2 verification filter (`surfaces/web/jury.py`) ahead of `final_gate` | **0 live traffic**; cheap 3-model Flash filter → Frontier escalation only on splits (`>= 50%` Frontier savings) |
 
 ---
 

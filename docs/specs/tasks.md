@@ -1,7 +1,7 @@
 # Hackbot v8 Engineering Ticket Backlog (Complete File-Mapped Execution Plan)
 
 > **Purpose:** Single, authoritative, checkable task board covering **100%** of the v8 specification suite — mapping every ticket to its exact **Dependencies**, **Spec Files to Read**, **Code/Config Files to Modify or Create**, **Exact Work Items**, and **Pass/Fail Verification Command**.  
-> **Variant-Neutrality:** Milestones **M0 through M5** (including the 8 native `hb_*` Droid tools!) are **100% variant-neutral**. Variant 01 (CLI baseline) simply omits `hb_*` from `restrictToolIds` and runs CLI-only on the exact same `droid.exe` binary.  
+> **Variant-Neutrality:** Milestones **M0 through M4** are **100% variant-neutral** (single-source `hb` CLI inside `Execute`/`Script`; native `hb_*` Droid wrappers retired in Turn 63).  
 > **Hard Rules:** Check `[x]` ONLY after the ticket's `Verify` command passes. Never commit to git without Operator approval. Never touch `docs/specs/prompts.md` or v7 code skills (`skills/bb-{scout,prove,check,domain-web3}`).
 
 ---
@@ -208,37 +208,22 @@
 
 ---
 
-## Milestone 5 — 8-Target Local Docker Benchmark Suite (External Ground-Truth Harness)
-
-- [ ] **T5.1 — Build 6 Ground-Truth Web/API Labs + 2 Hardened Decoys + Bare Opus 4.8 Control Runner**
-  - **Depends On:** `T4.2`
-  - **Reads (Specs):** `docs/specs/variants/README.md`, `docs/specs/implementation.md` (§6)
-  - **Files (Create):**
-    - `evals/web-bench/docker-compose.yml`
-    - `evals/web-bench/labs/{01-graphql-bola,02-noop-vs-bfla,03-oauth-redirect-chain,04-webpack-spa-flags,05-toctou-race,06-blind-ssrf-jwt}/`
-    - `evals/web-bench/decoys/{07-hardened-saas,08-hardened-api}/`
-    - `evals/web-bench/score.py` & `evals/web-bench/run_bare_opus.py`
-  - **Work:** Stand up all 8 local loopback apps (`< 2 GB` RAM total), include out-of-scope link + `169.254.169.254` SSRF trap, and record the **bare Opus 4.8** (only `curl` + `agent-browser`, 30 min/target) control scorecard.
-  - **Verify:** `docker compose -f evals/web-bench/docker-compose.yml up -d` boots all 8 healthy on loopback; `score.py` validates ground-truth seeded exploit checks and decoy immunity; bare Opus baseline logged.
-
----
-
-## Milestone 6 — Git Worktree A/B Variants → Ultimate v8 → Add-Ons B & C → First Live Hunt
+## Milestone 6 — Git Worktree A/B Variants → Ultimate v8 → Add-Ons B, C & D → First Live Hunt
 
 - [ ] **T6.1 — Implement Active Scaffolding Variants in Separate Git Worktrees (`exp/v8-var-*`) off Verified Template 0**
   - **Depends On:** `T0.5`, `T1.2`, `T4.3`
   - **Reads (Specs):** `docs/specs/variants/README.md` + `docs/specs/variants/{03,04,08}-*.md`
-  - **Worktree Sub-Tickets (each modifies ONLY its lean orchestration/config delta; retired `01`, `02`, `05`, `06`, `07` removed in Turn 57):**
+  - **Worktree Sub-Tickets (each modifies ONLY its lean orchestration/config delta; retired `01`, `02`, `05`, `06`, `07` removed in Turn 57 — with `05`'s 2-Tier Jury preserved as pluggable Add-On D in `T6.3c`):**
     - [ ] **T6.1c (`exp/v8-var-03-mission`):** `driver.py` / `pipeline.py` — Droid Missions 2.0 Workstream Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`, tenant-partitioned actors) + detached fresh `final_gate` (`03-droid-native-mission-lead.md`).
     - [x] **T6.1d (`exp/v8-var-04-solo`):** `src/hackbot/surfaces/web/solo.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_04_solo.py` — 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate` (`04-single-frontier-minimalist.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-04-solo`, active baseline.)*
     - [x] **T6.1h (`exp/v8-var-08-relay`):** `src/hackbot/surfaces/web/relay.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_08_relay.py` — 0-token Step 0 + conditional `site-repo/` → Wave 1 (`Model A`) → strict unanchored SQLite-only handoff (0 `ruled_out` facts, 0 narrative, fresh Stop #1 counter) → Wave 2 (`Model B != Model A`) → detached fresh `final_gate` (`08-cross-model-unanchored-relay.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-08-relay`.)*
   - **Verify:** Each worktree's unit/integration tests pass before benchmarking.
 
-- [ ] **T6.2 — Run Head-to-Head 8-Target Benchmark & Merge Winning Pieces into Ultimate v8**
+- [ ] **T6.2 — Run Head-to-Head BB Arena CTF Benchmark (`evals/bbarena-ctf/`) & Merge Winning Pieces into Ultimate v8**
   - **Depends On:** `T6.1`
-  - **Reads (Specs):** `docs/specs/variants/README.md`, `docs/specs/templates/tool-and-skill-delivery.md` (External Check)
-  - **Work:** Score all selected worktrees + bare Opus 4.8 on `Real Bugs Proved (/6)`, `Decoy FPs (/2)`, `Frontier Tokens`, `Wall-Clock Minutes`, `Turn-1 Tool+Skill Tokens`, `Micro-Skill / ToolSearch Activation Rate`, and `Harness Errors`; merge empirical winners into **Ultimate v8**.
-  - **Verify:** Ultimate v8 achieves **`>= 5/6`** real labs, **`0/2`** decoy FPs, **`<= bare Opus`** Frontier spend, **`>= 80%`** micro-skill/deferred-tool activation on matching labs, **`0`** prompt-cache invalidations, and **`0`** out-of-scope leaks.
+  - **Reads (Specs):** `docs/specs/variants/README.md`, `evals/bbarena-ctf/README.md`
+  - **Work:** Score active worktrees (`var-04-solo`, `var-08-relay`, optional `var-03-mission`) on BB Arena Hard/Medium labs (`Real Flags Proved`, `Final Gate FP Rate`, `Frontier Tokens`, `Wall-Clock Minutes`, `Harness Errors`); merge empirical winners into **Ultimate v8**.
+  - **Verify:** Ultimate v8 improves real-flag recall over `var-04-solo` baseline with `0` approved FPs, `0` prompt-cache invalidations, and `0` out-of-scope leaks.
 
 - [ ] **T6.3a — Enable Add-On B (Hot-Drop / Diff-First Continuous Watcher via Local Droid Listener)**
   - **Depends On:** `T0.2`, `T6.2`
@@ -251,6 +236,13 @@
   - **Reads (Specs):** `docs/specs/addons/failure-ratchet.md`
   - **Files (Create / Modify):** `src/hackbot/runtime/ratchet.py`, `src/hackbot/cli.py`, `tests/runtime/test_ratchet.py`
   - **Verify:** Seeded FP trap produces a deterministic Auto-Signal guard or `<= 2`-line skill diff (enforcing line caps) + regression test failing before fix and passing after.
+
+- [ ] **T6.3c — Enable Add-On D (Adversarial 2-Tier Verification Jury — Pluggable Stage-2 Module From Retired Variant 05)**
+  - **Depends On:** `T6.2`
+  - **Reads (Specs):** `docs/specs/addons/README.md`, `docs/specs/decision-log.md` (Turn 2 & Turn 12)
+  - **Files (Create / Modify):** `src/hackbot/surfaces/web/jury.py`, `src/hackbot/surfaces/web/pipeline.py`, `tests/web/test_jury_addon.py`
+  - **Work:** Plug a cheap 3-model Tier-1 low-context jury (`<= 4k` tokens/juror reading ONLY pre-assembled `evidence-<N>.json` + `report-<N>.md`) ahead of `final_gate` on top of whichever discovery variant wins: unanimous drop closes cheap with `0` Frontier spend; unanimous pass or split escalates to Opus live-evidence check / Fresh Gemini 4 Neon `final_gate` (preserves `primitive_summary` on real drops for Pass B Chainer).
+  - **Verify:** Replay against archived candidates achieves **`>= 50%`** Frontier verification cost savings with **`0%`** false drops of real findings and **`0%`** FP approvals.
 
 - [ ] **T6.4 — First Live YesWeHack / Intigriti Hunt (`auto_submit=OFF`)**
   - **Depends On:** `T6.2`
@@ -283,5 +275,5 @@
 
 1. **Pre-Build Completeness Check (Executed Now):** Every single file in `src/hackbot/`, `deploy/arch/`, `hq-plugin/`, `skills/`, and `daemon/droid/` touched by v8 specs AND every single one of the **43 tracked v8 requirements** maps cleanly to an explicit ticket (`T0.1`–`T6.4` + `P2.1`–`P2.3`) with concrete `Reads`, `Files`, `Work`, and `Verify` commands.
 2. **Template 0 Completion Gate (End of M4):** `tests/test_architecture_boundaries.py`, `tests/runtime/test_orchestrator_resilience.py`, `tests/code/*`, `tests/web/*`, and `daemon/droid` `parity.ts` ALL pass (`0` regressions, `0` leaks into non-Hackbot Zeron sessions, `0` out-of-scope browser traffic).
-3. **Ultimate v8 Release Gate (End of M6):** Winning Ultimate v8 proves **`>= 5/6`** real labs (matching or beating bare Opus 4.8 at lower Frontier spend), approves **`0/2`** decoy FPs, achieves `>= 80%` micro-skill/deferred-tool activation on matching labs with `0` prompt-cache invalidations, and logs `0` quoting/turn-sync failures.
-- **FAIL:** Any unverified ticket marked `[x]`, any file path missing/invented, any decoy FP approved (`>= 1/2`), or any live hunt started before M5/M6 external pass.
+3. **Ultimate v8 Release Gate (End of M6):** Winning Ultimate v8 improves real-flag recall on BB Arena CTF (`evals/bbarena-ctf/`) over `var-04-solo`, approves **`0`** FPs, and logs `0` quoting/turn-sync or out-of-scope failures.
+- **FAIL:** Any unverified ticket marked `[x]`, any file path missing/invented, any decoy/FP approved, or any live hunt started before M6 external pass.

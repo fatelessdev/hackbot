@@ -1,7 +1,7 @@
 # Hackbot v8 Specification Suite (Modular Templates + Separated Add-Ons + Git-Worktree A/B Variants)
 
 > **Status:** Active v8 Specification (2026-11-27)  
-> **Build Strategy:** Build **Template 0 (Shared Foundation)** ONCE, then benchmark the **7 True Scaffolding Variants** side-by-side in separate **git worktrees/branches** against the same 8-target local Docker benchmark + bare Opus 4.8 control, and merge the empirically winning combination into **Ultimate v8**.
+> **Build Strategy:** Build **Template 0 (Shared Foundation)** ONCE, then benchmark active scaffolding variants (`var-04-solo`, `var-08-relay`, optional `var-03-mission`) side-by-side in separate **git worktrees/branches** on BB Arena CTF (`evals/bbarena-ctf/`), and merge the empirically winning combination into **Ultimate v8**.
 
 ---
 
@@ -12,7 +12,7 @@
 - [`implementation.md`](implementation.md) — Exact package map, `SurfaceDriver` protocol, SQLite Schema v8, CLI/RPC/Native-Tool contracts, exact tool install manifest, all 9 §3.7 orchestration resilience fixes, `daemon-v2` delta (100% surface-agnostic `profile.ts`, local `create-listener`, `PreCompact`, `StructuredOutput`, optional 8 native `hb_*` tools), phased worktree build order.
 - [`adrs.md`](adrs.md) — Architecture Decision Records (`ADR-0001` through `ADR-0018`).
 - [`decision-log.md`](decision-log.md) — Chronological turn-by-turn decision log (Droid audit → REA audit → pruned toolkit → finalized modular spec & skills).
-- [`tasks.md`](tasks.md) — Checkable, dependency-ordered engineering ticket backlog (`M0` Droid fixes → `M1` skills → `M2–M4` Template 0 → `M5` 8-target Docker benchmark → `M6` worktree A/B variants → Ultimate v8).
+- [`tasks.md`](tasks.md) — Checkable, dependency-ordered engineering ticket backlog (`M0` Droid fixes → `M1` skills → `M2–M4` Template 0 → `M6` worktree A/B variants, Add-Ons B/C/D & Deferred Backlog → Ultimate v8).
 - [`glossary.md`](glossary.md) — Canonical v8 terminology.
 - [`prompts-web.md`](prompts-web.md) — Live Web / SPA / API runtime prompts.
 - [`prompts-mobile.md`](prompts-mobile.md) — Mobile / APK Phase-2 runtime prompts.
@@ -40,6 +40,6 @@
 ## External Check (Pass / Fail Criterion for Spec Completeness & A/B Selection)
 
 1. **Structural Spec Verification:** Every locked decision (`SurfaceDriver`, 9 resilience fixes, `agent-browser` Browser A, `@opencode/browse` Browser B, pruned toolkit with `nuclei` dropped, local `create-listener`, 2-tier jury → single Neon gate, separated `templates/` + `addons/` + `variants/`) has exactly **one** canonical home with zero contradictions across files, and `docs/specs/prompts.md` remains untouched so existing `pytest` stays green.
-2. **Empirical Selection Gate (Before Live Paid Hunts):** Run all selected variant git worktrees + **bare Opus 4.8 control** on the **8-target local Docker benchmark** (6 seeded Web/API labs incl. minified Webpack SPA + 2 hardened decoys, 30 min/target):
-   - **PASS:** Ultimate v8 proves **>= 5/6** real bugs with unforgeable gateway artifacts (matching or beating bare Opus at lower Frontier spend), approves **0/2** decoy findings (`0%` N/A rate), leaks **0** out-of-scope/RFC1918 traffic, and hits **0** shell-quoting or turn-sync harness errors.
-   - **FAIL:** Any variant or add-on that scores worse than bare Opus, approves **>= 1** decoy, or adds complexity without measurable yield/cost improvement is dropped before live YesWeHack/Intigriti hunting.
+2. **Empirical Selection Gate (Before Live Paid Hunts):** Run active variant git worktrees on BB Arena CTF (`evals/bbarena-ctf/`):
+   - **PASS:** Ultimate v8 improves real-flag recall over the `var-04-solo` baseline with unforgeable gateway artifacts, approves **0** false positives, leaks **0** out-of-scope/RFC1918 traffic, and hits **0** shell-quoting or turn-sync harness errors.
+   - **FAIL:** Any variant or add-on that lowers recall, approves false positives, or adds complexity without measurable yield/cost improvement stays disabled before live YesWeHack/Intigriti hunting.
