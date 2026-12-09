@@ -516,9 +516,18 @@ def handle_jwt_op(
             return {"ok": False, "error": f"no stored session for actor {actor!r}"}
         token = extract_jwt_from_session(sess) or ""
         if not token:
+            jwt_actors = [
+                str(r["actor_profile"])
+                for r in store.list_sessions(str(run["target_id"]))
+                if str(r["actor_profile"]) != actor and extract_jwt_from_session(r)
+            ]
+            if jwt_actors:
+                hint = f"JWT-bearing stored actors on this target: {', '.join(jwt_actors[:6])} — rerun with `--actor <actor>` or pass a raw JWT"
+            else:
+                hint = "if a separate sub-role/API issues JWTs, pass the raw JWT directly or register that actor via `hb session set`"
             return {
                 "ok": False,
-                "error": f"session for actor {actor!r} uses cookie/opaque auth and does not carry a JWT; skip hb jwt and test session/CSRF/authz directly",
+                "error": f"session for actor {actor!r} carries cookie/opaque auth (no JWT stored on this actor); {hint}",
             }
     if not token:
         return {"ok": False, "error": "jwt requires a token (pass a raw JWT or --actor <actor>)"}

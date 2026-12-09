@@ -780,6 +780,7 @@ class WebScopeProxy:
         status: int,
         resp_headers: dict[str, str],
         resp_body: bytes,
+        auth_override: bool = False,
     ) -> tuple[str, list[str], dict[str, list[str]] | None]:
         flow_id = new_ulid("flow_")
         self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -825,6 +826,8 @@ class WebScopeProxy:
             else:
                 delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links, mutate_baseline=True)
         entities_obj: dict[str, Any] = {"auto_ids": auto_ids}
+        if auth_override:
+            entities_obj["auth_override"] = True
         if markers:
             entities_obj["signals"] = markers
         if delta:
@@ -847,9 +850,10 @@ class WebScopeProxy:
         )
         self.store.insert_observation(obs)
         # Passively harvest resource IDs returned in named authenticated 2xx JSON responses into `actor_objects`
-        # (excluding `unauth`, unattributed `direct`, and ephemeral `auth_*` sessions) so `hb obj list` and `fk-graft` stay clean.
+        # (excluding `unauth`, unattributed `direct`, manual `auth_override`, and ephemeral `auth_*` sessions) so `hb obj list` and `fk-graft` stay clean.
         if (
             auto_ids
+            and not auth_override
             and 200 <= status < 300
             and actor
             and actor.lower() not in ("unauth", "direct")
@@ -979,6 +983,11 @@ class WebScopeProxy:
         stripped_unauth_auth = actor == "unauth" and any(
             k.lower() in ("cookie", "authorization") for k, _ in headers
         )
+        has_auth_override = (
+            actor not in ("direct", "unauth")
+            and not actor.startswith("auth_")
+            and any(k.lower() == "authorization" for k, _ in headers)
+        )
         if sess_err:
             err_status = 400 if sess_err.startswith("invalid_actor") else 401
             err_reason = "Bad Request" if err_status == 400 else "Unauthorized"
@@ -1037,14 +1046,16 @@ class WebScopeProxy:
                 self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
-        # this actor previously succeeded (2xx), so probing a different auth domain never bricks a valid session.
-        if actor not in ("direct", "unauth") and not actor.startswith("auth_"):
+        # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
+        # so multi-auth realms and manual JWT probes never brick a valid stored session.
+        if not has_auth_override and actor not in ("direct", "unauth") and not actor.startswith("auth_"):
             loc = resp.headers.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:
                 prior_ok = self.store.conn.execute(
                     "SELECT 1 FROM observations WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?) "
-                    "AND path_shape = ? AND status BETWEEN 200 AND 299 LIMIT 1",
+                    "AND path_shape = ? AND status BETWEEN 200 AND 299 "
+                    "AND entities_json NOT LIKE '%\"auth_override\": true%' LIMIT 1",
                     (self.target_id, actor, path_shape),
                 ).fetchone()
                 if prior_ok is not None:
@@ -1067,6 +1078,7 @@ class WebScopeProxy:
             status=status,
             resp_headers=resp_hdrs,
             resp_body=resp_body,
+            auth_override=has_auth_override,
         )
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!

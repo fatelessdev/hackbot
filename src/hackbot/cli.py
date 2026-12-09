@@ -1165,7 +1165,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow"),
     )
     sw.add_argument("-X", "--method", default="GET")
-    sw.add_argument("--actor-owner", default="user_a")
+    sw.add_argument("--actor-owner", "--actor", dest="actor_owner", default="user_a")
     sw.add_argument("--actor-probe", default="user_b")
     sw.add_argument("--actors", default=None, help="Comma-separated actors for matrix/authz-matrix/autorize (e.g. unauth,user_b)")
     sw.add_argument("--limit", type=int, default=25, help="Max observed endpoints for auto-surface autorize/authz-matrix/fk-graft")

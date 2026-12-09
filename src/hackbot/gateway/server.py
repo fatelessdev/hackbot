@@ -742,11 +742,12 @@ class GatewayHandler(V7Ops):
         if not ok:
             return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
 
+        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
         headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
         sess = self.store.get_session(target_id, actor)
         if sess:
             sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired":
+            if sess_status == "expired" and not has_auth_override:
                 return {"ok": False, "error": f"session_expired: actor {actor!r} session is expired (refresh before retrying)"}
             headers.update(safe_json_loads(sess["headers_json"], {}))
             cookies = safe_json_loads(sess["cookies_json"], {})
@@ -833,7 +834,8 @@ class GatewayHandler(V7Ops):
                 self.store.append_event("endpoint_429_cooldown", {"target_id": target_id, "host": hop_host, "path_shape": canonical_path_shape(cur_url)})
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
-        # this actor previously succeeded (2xx), so probing a different auth domain never bricks a valid session.
+        # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
+        # so multi-auth realms and manual JWT probes never brick a valid stored session.
         streak_key = (target_id, actor)
         loc_hdr = header_get(resp_headers, "location") or ""
         is_auth_fail = status == 401 or (
@@ -843,10 +845,11 @@ class GatewayHandler(V7Ops):
             for h in chain
         )
         session_tripped = False
-        if sess and is_auth_fail:
+        if sess and not has_auth_override and is_auth_fail:
             prior_ok = self.store.conn.execute(
                 "SELECT 1 FROM observations WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?) "
-                "AND path_shape = ? AND status BETWEEN 200 AND 299 LIMIT 1",
+                "AND path_shape = ? AND status BETWEEN 200 AND 299 "
+                "AND entities_json NOT LIKE '%\"auth_override\": true%' LIMIT 1",
                 (target_id, actor, req_path_shape),
             ).fetchone()
             if prior_ok is not None:
@@ -856,7 +859,7 @@ class GatewayHandler(V7Ops):
                     session_tripped = True
                     self.store.set_session_status(target_id, actor, "expired")
                     self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
-        elif not is_auth_fail and 200 <= status < 400:
+        elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
 
         flow_id = new_ulid("flow_")
@@ -898,6 +901,8 @@ class GatewayHandler(V7Ops):
         body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
 
         ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
+        if has_auth_override:
+            ent_payload["auth_override"] = True
         if signals:
             ent_payload["signals"] = signals
         obs = Observation(
@@ -1107,9 +1112,11 @@ class GatewayHandler(V7Ops):
                 }
             return {"ok": True, **res}
         if mode == "soft404":
-            return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=owner)}
+            eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
+            return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=eff_actor)}
         if mode == "error-precedence":
-            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=owner)}
+            eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
+            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=eff_actor)}
         if mode == "workflow":
             wf_mod = load_surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(
@@ -1403,20 +1410,30 @@ class GatewayHandler(V7Ops):
                     return mres
                 total_reqs += int(mres.get("requests_sent") or 0)
                 all_discovered.extend(mres.get("discovered") or [])
+                sr_raw = str(mres.get("stopped_reason") or "")
+                get_only_skip = (
+                    mine_mode in ("both", "all")
+                    and method == "GET"
+                    and loc in ("json", "form")
+                    and sr_raw == "baseline_rejected_405"
+                )
                 per_loc[loc] = {
                     "params_total": mres.get("params_total"),
                     "params_tested": mres.get("params_tested"),
                     "vocab_count": mres.get("vocab_count", 0),
                     "requests_sent": mres.get("requests_sent"),
                     "discovered_count": len(mres.get("discovered") or []),
-                    **({"incomplete": True, "stopped_reason": mres["stopped_reason"]} if mres.get("stopped_reason") else {}),
+                    **(
+                        {"skipped": True, "skipped_reason": "get_only_endpoint_405"}
+                        if get_only_skip
+                        else ({"incomplete": True, "stopped_reason": sr_raw} if sr_raw else {})
+                    ),
                 }
-                if mres.get("stopped_reason"):
-                    sr = str(mres["stopped_reason"])
-                    stopped_reasons.append(f"{loc}:{sr}")
-                    incomplete_warnings.append(str(mres.get("warning") or f"INCOMPLETE ({sr})"))
+                if sr_raw and not get_only_skip:
+                    stopped_reasons.append(f"{loc}:{sr_raw}")
+                    incomplete_warnings.append(str(mres.get("warning") or f"INCOMPLETE ({sr_raw})"))
                     # Hard-stop remaining locations on rate-limit/WAF/budget; continue across locations on per-location rejections (e.g. form CSRF vs json!)
-                    if any(tok in sr for tok in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                    if any(tok in sr_raw for tok in ("waf_frozen", "rate_limit", "budget", "session_expired")):
                         break
             return {
                 "ok": True,

@@ -894,6 +894,23 @@
 
 ---
 
+## Turn 65 — Turn-64 Live Ferrymoor Fixes: Multi-Auth `SESSION_EXPIRED` Isolation, `hb sweep --actor`/`error-precedence` Actor Routing, GET-Only `--mine-params all` Handling & Multi-Auth `hb jwt` Hints
+- **Primary Evidence (First Live Turn-64 Run — Sonnet 5.0 Ferrymoor, 3 Parallel Haiku 5.5 `high` Audits + 5-Run Cross-Verification):**
+  1. **Multi-Auth `SESSION_EXPIRED` False Cascade (`proxy.py:1045`, `server.py:847`):** Calling a foreign auth realm (`/api/partner/v1/session`) with `--actor user_a -H "Authorization: Bearer <partner_jwt>"` recorded a `200` row under `actor_profile='user_a'` without an override marker; later `hb sweep --mode authz-matrix` replayed `/api/partner/*` with `user_a`'s customer cookie (no override), matched `prior_ok`, and falsely bricked `user_a` as `expired` (`L715–790`).
+  2. **`hb sweep` Actor Routing & Argparse Ambiguity (`cli.py:1168`, `server.py:1109–1112`):** `hb sweep --actor` failed with argparse prefix ambiguity (`--actor-owner` vs `--actors`, `L891`), and `error-precedence`/`soft404` ignored `--actors partner_fg` (`L895`).
+  3. **`hb probe --mine-params all` on GET-Only Routes (`server.py:1405`):** Auto-promoted `json`/`form` `405`s marked a clean `GET` `query` mine `incomplete: true` with contradictory `-X POST` advice (`L1063`). Meanwhile `L213` confirmed `403`-vs-`200` detection (`partner`) is a real IDOR discovery and must be preserved.
+  4. **Multi-Auth `hb jwt inspect --actor` Guidance (`jwt_proto.py:518`) & Archive Policy Copy (`run_ctf.py:1125`):** `hb jwt inspect --actor user_a` said `"skip hb jwt"` even when another sub-role issued JWTs (`L150`), and `archive_completed_run()` omitted `program-policy.md`.
+- **Changes Applied (Surgical, Zero-Overfit, Real-Bounty General):**
+  1. **Multi-Auth `SESSION_EXPIRED` Isolation (`surfaces/web/proxy.py`, `gateway/server.py`):** Tagged manual `Authorization`-override flows with `"auth_override": true` in `entities_json`, skipped passive `actor_objects` harvesting and `_auth_fail_streak` increments on `auth_override` requests, excluded `"auth_override": true` rows from `prior_ok`, and allowed manual `Authorization` overrides through `_execute_scoped_http()` without blocking on an unrelated expired cookie.
+  2. **`hb sweep` `--actor` Alias & Actor Routing (`cli.py`, `gateway/server.py`):** Added `--actor` as an alias for `--actor-owner` on `hb sweep`; routed `soft404` and `error-precedence` to `(payload.get("actors") or [None])[0] or owner`.
+  3. **GET-Only `--mine-params all|both` Clean Skip (`gateway/server.py`):** When `method == "GET"` and auto-promoted `json`/`form` hits `baseline_rejected_405`, marks `per_location[loc]` as `skipped_reason: "get_only_endpoint_405"` without marking the clean `query` mine `incomplete: True`.
+  4. **Multi-Auth `hb jwt` Hint (`surfaces/web/jwt_proto.py`) & Archive Copy (`evals/bbarena-ctf/run_ctf.py`):** Lists JWT-bearing stored actors on the target instead of saying `"skip hb jwt"`; includes `program-policy.md` in `archive_completed_run()`; saved all 3 Haiku 5.5 Ferrymoor audit reports to archive `summaries/`.
+- **Turn 65 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_turn65_ferrymoor_fixes.py` proves live loopback multi-auth `WebScopeProxy` isolation (override `200` + override `401` + cookie-only foreign-realm `401` keep `user_a` `valid`, while real stored-cookie expiry still trips `expired`), `hb sweep --actor` & `error-precedence --actors`, GET-only `--mine-params all` clean 405 skip preserving real `403` param hits, and multi-auth `hb jwt` actor hint; (2) full `pytest` + `tests/test_architecture_boundaries.py` pass across `exp/v8-template-0`, `var-04-solo`, and `var-08-relay`; (3) `/opt/hb-tools/bin/hb` rebuilt via `scripts/build-hb-zipapp.sh` and verified exit code `1` on refused connections.
+  - **FAIL:** Any red test, any manual-override `200` poisoning `prior_ok` or `actor_objects`, any `--actors` ignored by `error-precedence`, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
