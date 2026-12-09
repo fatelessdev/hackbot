@@ -1674,8 +1674,13 @@ class GatewayHandler(V7Ops):
                 kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
             except ValueError as exc:
                 return {"ok": False, "error": f"{exc} (recommended: {', '.join(FACT_KINDS)})"}
-            flow = payload.get("proof_flow_id")
-            if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (str(flow),)).fetchone():
+            flow = str(payload.get("proof_flow_id") or "").strip() or None
+            if kind == "ruled_out" and str(t["surface_type"]) in ("web", "mobile") and not flow:
+                return {
+                    "ok": False,
+                    "error": "ruled_out facts on web targets require --flow <flow_id> citing the observed HTTP flow that proved the dead end",
+                }
+            if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (flow,)).fetchone():
                 return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(

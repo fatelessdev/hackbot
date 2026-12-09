@@ -468,9 +468,31 @@ def test_fact_add_deduplicates_retries_and_session_check_accepts_positional_acto
 ) -> None:
     tid, tok = _seed_target_and_run(store, tmp_cfg, "https://app.example.com", run_id="run_fact_ses")
     gw = GatewayHandler(store, config=tmp_cfg)
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01FACTDEDUP00000000001",
+            ts="2026-12-09T00:00:00Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="app.example.com",
+            method="POST",
+            path_shape="/webhook",
+            status=401,
+            content_type="application/json",
+            body_hash="h_wh",
+            body_len=20,
+            flow_file_ref="",
+            entities_json="{}",
+            scope_status="in_scope",
+        )
+    )
 
-    f1 = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "webhook hmac rejects all variants"})
-    f2 = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "webhook hmac rejects all variants"})
+    f1 = gw.handle_rpc(
+        {"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "webhook hmac rejects all variants", "proof_flow_id": "flow_01FACTDEDUP00000000001"}
+    )
+    f2 = gw.handle_rpc(
+        {"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "webhook hmac rejects all variants", "proof_flow_id": "flow_01FACTDEDUP00000000001"}
+    )
     assert f1["ok"] is True and f2["ok"] is True
     assert f1["fact_id"] == f2["fact_id"]
     assert f2.get("deduplicated") is True
@@ -2761,3 +2783,170 @@ def test_turn59_per_role_reasoning_structural_redaction_hs256_stripped_header_cv
                 txt = p.read_text(encoding="utf-8", errors="replace")
                 m = banned.search(txt)
                 assert m is None, f"lab/CTF-specific string {m.group(0)!r} found in {p}"
+
+
+def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_dedup_and_low_budget(
+    tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path
+) -> None:
+    """Turn 60 regressions from Tarnbuckle Opus 4.8 audit (4f6b32b):
+    1) WebScopeProxy stamps `X-HB-Note: stripped_manual_auth_for_unauth_actor` whenever `X-HB-Actor: unauth` strips a manual Cookie/Authorization header (omitted when clean unauth).
+    2) `hb fact add ruled_out` on web targets refuses missing `proof_flow_id` (requires `--flow <flow_id>`), while valid `--flow` succeeds and non-`ruled_out` facts still allow omitted `--flow`.
+    3) watchdog `_new_2xx_endpoints_between` collapses identical `(host, method, body_hash)` across repeated paths so static/upload 2xx floods never suppress `stalled_progress_checkpoint`.
+    4) watchdog `low_budget_checkpoint` fires once when <=15m remain with 0 candidates so agents get an ambient budget warning.
+    """
+    import asyncio
+    import http.server
+    import threading
+    import time
+
+    import httpx
+
+    from hackbot.surfaces.web import watchdog as web_wd
+    from hackbot.surfaces.web.proxy import WebScopeProxy
+
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "http://127.0.0.1/", run_id="run_t60")
+    gw = GatewayHandler(store, config=tmp_cfg)
+
+    # 1. Live loopback WebScopeProxy X-HB-Note check when X-HB-Actor: unauth strips manual Cookie
+    received_cookies: list[str | None] = []
+
+    class _EchoHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            received_cookies.append(self.headers.get("Cookie"))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: Any) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EchoHandler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    tmp_cfg.allow_local_fixture_scope = True
+
+    async def _run_proxy_checks() -> str:
+        proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
+        proxy_info = await proxy.start()
+        proxy_url = str(proxy_info["proxy_url"])
+        try:
+            async with httpx.AsyncClient(proxy=proxy_url, timeout=5.0) as client:
+                # Request A: X-HB-Actor: unauth WITH manual Cookie -> stripped AND X-HB-Note stamped!
+                resp_a = await client.get(
+                    f"http://127.0.0.1:{port}/check",
+                    headers={"X-HB-Actor": "unauth", "Cookie": "sid=leaked123"},
+                )
+                assert resp_a.status_code == 200
+                assert resp_a.headers.get("X-HB-Note") == "stripped_manual_auth_for_unauth_actor"
+                fid_a_local = resp_a.headers.get("X-HB-Flow-Id")
+                assert fid_a_local
+                assert received_cookies[-1] is None
+
+                # Request B: clean X-HB-Actor: unauth WITHOUT manual Cookie -> NO X-HB-Note!
+                resp_b = await client.get(
+                    f"http://127.0.0.1:{port}/check",
+                    headers={"X-HB-Actor": "unauth"},
+                )
+                assert resp_b.status_code == 200
+                assert resp_b.headers.get("X-HB-Note") is None
+                return fid_a_local
+        finally:
+            await proxy.stop()
+
+    try:
+        fid_a = asyncio.run(_run_proxy_checks())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. ruled_out facts require proof_flow_id on web targets; non-ruled_out facts do not
+    denied_ro = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "ungrounded guess"})
+    assert denied_ro["ok"] is False and "--flow" in denied_ro["error"]
+    ok_ro = gw.handle_rpc(
+        {"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "grounded dead end", "proof_flow_id": fid_a}
+    )
+    assert ok_ro["ok"] is True
+    ok_unk = gw.handle_rpc({"token": tok, "op": "fact", "action": "add", "fact_kind": "unknown", "summary": "open seam without flow"})
+    assert ok_unk["ok"] is True
+
+    # 3. watchdog _new_2xx_endpoints_between collapses identical (host, method, body_hash) across distinct paths
+    tid_wd, _ = _seed_target_and_run(store, tmp_cfg, "https://wd60.test/", run_id="run_t60_wd")
+    now = time.time()
+    run_start_ts = now - 1800.0  # 30m elapsed
+    run_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(run_start_ts))
+    with store.conn:
+        # Prior 2xx upload before the 15m checkpoint window
+        store.conn.execute(
+            "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+            "VALUES('flow_01T60PRIOR0000000001', ?, ?, 'user_a', 'wd60.test', 'PUT', '/pages/init', 200, 'application/json', 'same_upload_hash', 20, '', '{}', 'in_scope')",
+            (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1200)), tid_wd),
+        )
+        # 160 requests inside the 15m window including 10 PUTs on different paths with the EXACT same body_hash!
+        for i in range(160):
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 600 + i * 3))
+            if i < 10:
+                meth, path, st, bh = "PUT", f"/pages/slug_{i}", 200, "same_upload_hash"
+            else:
+                meth, path, st, bh = "GET", f"/api/item/{i}", 200, "same_get_hash"
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, ?, ?, 'user_a', 'wd60.test', ?, ?, ?, 'application/json', ?, 20, '', '{}', 'in_scope')",
+                (f"flow_01T60WIN{i:015d}", ts_iso, tid_wd, meth, path, st, bh),
+            )
+    # 10 repeated PUTs (seen before window) -> 0 new; 150 GETs with 1 shared body_hash -> 1 new (< 2!)
+    assert (
+        web_wd._new_2xx_endpoints_between(
+            store,
+            tid_wd,
+            since_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 900)),
+            until_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        )
+        == 1
+    )
+    dec_cp = web_wd.evaluate_web_hunter_steer(
+        store,
+        tmp_cfg,
+        {"run_id": "run_t60_wd", "target_id": tid_wd, "role": "web_deep", "started_at": run_start_iso},
+        now=now,
+        state={},
+    )
+    assert dec_cp is not None and dec_cp[0] == "stalled_progress_checkpoint"
+
+    # 4. watchdog low_budget_checkpoint fires ONCE when <=15m remain with 0 candidates
+    tmp_cfg.max_hunt_minutes = 60
+    tid_lb, _ = _seed_target_and_run(store, tmp_cfg, "https://lb60.test/", run_id="run_t60_lb")
+    lb_start_ts = now - (50 * 60.0)  # 50m elapsed -> 10m remaining!
+    lb_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lb_start_ts))
+    with store.conn:
+        for i in range(25):
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 300 + i * 10))
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, ?, ?, 'user_a', 'lb60.test', 'GET', ?, 200, 'application/json', ?, 20, '', '{}', 'in_scope')",
+                (f"flow_01T60LB{i:016d}", ts_iso, tid_lb, f"/api/ep/{i}", f"uniq_{i}"),
+            )
+    lb_state: dict[str, Any] = {}
+    dec_lb = web_wd.evaluate_web_hunter_steer(
+        store,
+        tmp_cfg,
+        {"run_id": "run_t60_lb", "target_id": tid_lb, "role": "web_deep", "started_at": lb_start_iso},
+        now=now,
+        state=lb_state,
+    )
+    assert dec_lb is not None and dec_lb[0] == "low_budget_checkpoint" and "10m remaining" in dec_lb[1]
+    assert lb_state.get("low_budget_steered") is True
+    # Must NOT fire a second time even after cooldown
+    assert (
+        web_wd.evaluate_web_hunter_steer(
+            store,
+            tmp_cfg,
+            {"run_id": "run_t60_lb", "target_id": tid_lb, "role": "web_deep", "started_at": lb_start_iso},
+            now=now + 700.0,
+            state=lb_state,
+        )
+        is None
+    )

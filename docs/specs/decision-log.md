@@ -808,6 +808,23 @@
 
 ---
 
+## Turn 60 — Tarnbuckle Opus 4.8 Audit Fixes: Proxy `X-HB-Note` on Unauth Strip, Evidence-Grounded `ruled_out` Facts, Body-Hash Watchdog Deduplication, Low-Budget Checkpoint & Archived SQLite Session Scrubbing
+- **Primary Evidence (Gen 6 Turn 59 Tarnbuckle Opus 4.8 Deep Audit — `4f6b32b`, `0/4` flags, `0` candidates, `85m` timeout — 2 Parallel Audits archived in `evals/bbarena-ctf/archive/gen6-v8-turn51/tarnbuckle-var04-solo-claude-plan-opus-4-8-20261209-193734/summaries/`):**
+  1. **Silent `Cookie` Strip Under `X-HB-Actor: unauth` (`surfaces/web/proxy.py:625-629`):** Opus sent manual `Cookie` headers alongside `X-HB-Actor: unauth` (`L253–273`), and `WebScopeProxy` silently stripped them, making Opus misread the resulting `401` as a server authorization block.
+  2. **Ungrounded `ruled_out` Facts (`gateway/server.py:1672-1698`):** Opus persisted a broad false-negative `ruled_out` fact (`fact_01M9DMECXE62PF1P4TT2RRMF43`) with `proof_flow_id = NULL` (`L718`).
+  3. **Watchdog Fooled by Identical-Body 2xx Uploads & Zero Low-Budget Signal (`surfaces/web/watchdog.py`):** Repeated `PUT /s/:hex/<slug>` calls returning the exact same `body_hash` (`4062edaf750fb807`) counted as distinct new `2xx` endpoints, keeping watchdog at `0` steers across `85m`, and Opus launched a `600s` sleep (`L1322`) with `~7m` left because it had `0` candidates and never called `hb status`.
+  4. **Raw Session Secrets at Rest in Archived SQLite (`evals/bbarena-ctf/run_ctf.py`):** Archived `dbs/hunt.sqlite` snapshots retained raw `sessions.cookies_json` / `headers_json` / `jwt_raw`.
+- **Changes Applied (Zero Fallbacks, 100% General / Zero CTF Overfitting):**
+  1. **Proxy Auth-Strip Notice (`surfaces/web/proxy.py`):** Stamped `X-HB-Note: stripped_manual_auth_for_unauth_actor` on responses whenever `X-HB-Actor: unauth` strips a manual `Cookie`/`Authorization` header (omitted on clean `unauth` requests; preserves strict `unauth` isolation).
+  2. **Grounded `ruled_out` Gate (`gateway/server.py`):** Required `proof_flow_id` (`--flow <flow_id>`) for `fact_kind == "ruled_out"` on web/mobile targets (non-`ruled_out` facts still allow omitted `--flow`).
+  3. **Body-Hash-Deduplicated 2xx Surface & Low-Budget Steer (`surfaces/web/watchdog.py`):** Collapsed identical `(host, method, body_hash)` signatures in `_new_2xx_endpoints_between()`, and added a one-shot `low_budget_checkpoint` steer when `<= 15m` remain with `0` candidates (`budget_min >= 30`, `total_obs >= 20`).
+  4. **Archived DB Scrubbing (`evals/bbarena-ctf/run_ctf.py`):** Added `_scrub_archived_sqlite(snap_db)` in `archive_completed_run()` to redact `sessions.{cookies_json,headers_json,jwt_raw}` in archived snapshots while preserving cookie key names and leaving live `hunt.sqlite` untouched for `--resume`.
+- **Turn 60 External Check — PASS:**
+  - **PASS:** (1) `test_turn60_*` proves live loopback `WebScopeProxy` `X-HB-Note` header on stripped manual auth vs clean `unauth`, `ruled_out` missing-`--flow` refusal on web targets, `_new_2xx_endpoints_between` body-hash collapse triggering `stalled_progress_checkpoint`, and one-shot `low_budget_checkpoint` steer; (2) `evals/bbarena-ctf/test_harness.py` verifies archived `hunt.sqlite` session scrubbing while live DB retains credentials; (3) full `pytest` passes across `exp/v8-template-0`, `var-04-solo`, and `var-08-relay` + `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any red test, any silent `Cookie` strip without `X-HB-Note`, any `ruled_out` web fact accepted with `proof_flow_id=NULL`, any repeated-body 2xx masking stall checkpoint, or any raw session cookie in archived `hunt.sqlite`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

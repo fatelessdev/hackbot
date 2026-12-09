@@ -134,21 +134,32 @@ def is_target_gone_410(
 
 
 def _new_2xx_endpoints_between(store: "HuntStore", target_id: str, *, since_iso: str, until_iso: str) -> int:
+    """Count genuinely new 2xx surface in `[since_iso, until_iso]` requiring BOTH path novelty
+    (path_shape not seen 2xx before `since_iso`) AND body novelty (identical `(host, method, body_hash)`
+    across repeated static/upload paths collapses to 1 and ignores hashes already seen before `since_iso`)."""
     rows = store.conn.execute(
         """
-        SELECT COUNT(*) FROM (
-            SELECT host, method, path_shape
-            FROM observations
-            WHERE target_id = ? AND status BETWEEN 200 AND 299 AND method NOT IN ('OPTIONS', 'HEAD') AND ts >= ? AND ts <= ?
-            GROUP BY host, method, path_shape
-            EXCEPT
-            SELECT host, method, path_shape
-            FROM observations
-            WHERE target_id = ? AND status BETWEEN 200 AND 299 AND method NOT IN ('OPTIONS', 'HEAD') AND ts < ?
-            GROUP BY host, method, path_shape
-        )
+        SELECT COUNT(DISTINCT o.host || '|' || o.method || '|' || COALESCE(NULLIF(o.body_hash, ''), o.path_shape))
+        FROM observations o
+        WHERE o.target_id = ?
+          AND o.status BETWEEN 200 AND 299
+          AND o.method NOT IN ('OPTIONS', 'HEAD')
+          AND o.ts >= ? AND o.ts <= ?
+          AND NOT EXISTS (
+              SELECT 1 FROM observations p
+              WHERE p.target_id = o.target_id
+                AND p.status BETWEEN 200 AND 299
+                AND p.method NOT IN ('OPTIONS', 'HEAD')
+                AND p.ts < ?
+                AND p.host = o.host
+                AND p.method = o.method
+                AND (
+                    p.path_shape = o.path_shape
+                    OR (o.body_hash IS NOT NULL AND o.body_hash != '' AND p.body_hash = o.body_hash)
+                )
+          )
         """,
-        (target_id, since_iso, until_iso, target_id, since_iso),
+        (target_id, since_iso, until_iso, since_iso),
     ).fetchone()
     return int(rows[0]) if rows else 0
 
@@ -528,5 +539,37 @@ def evaluate_web_hunter_steer(
                 state["last_checkpoint_obs"] = total_obs
                 state["last_checkpoint_ts"] = now
                 return "stalled_progress_checkpoint", prompt
+
+    # ------------------------------------------------------------------ 4. Low-budget 0-candidate warning (once per run)
+    remaining_s = (budget_min * 60.0) - elapsed_s
+    if (
+        budget_min >= 30
+        and 0.0 < remaining_s <= 900.0
+        and cands_total == 0
+        and total_obs >= 20
+        and not state.get("low_budget_steered")
+    ):
+        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
+        untouched = inventory_web_surface(store, tid).get("unread") or []
+        prompt = _format_steer_prompt(
+            headline=(
+                f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
+                f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
+                f"and file any proved finding immediately."
+            ),
+            elapsed_min=elapsed_s / 60.0,
+            budget_min=budget_min,
+            total_obs=total_obs,
+            cands_total=cands_total,
+            facts_total=facts_total,
+            ok_eps=ok_eps,
+            untouched=list(untouched),
+        )
+        state["low_budget_steered"] = True
+        state["last_steer_ts"] = now
+        state["steer_count"] = steer_count + 1
+        state["last_checkpoint_obs"] = total_obs
+        state["last_checkpoint_ts"] = now
+        return "low_budget_checkpoint", prompt
 
     return None

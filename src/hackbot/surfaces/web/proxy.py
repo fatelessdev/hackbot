@@ -976,6 +976,9 @@ class WebScopeProxy:
                 await asyncio.sleep(min(max(wait_s, 0.05), 1.5))
 
         fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers)
+        stripped_unauth_auth = actor == "unauth" and any(
+            k.lower() in ("cookie", "authorization") for k, _ in headers
+        )
         if sess_err:
             err_status = 400 if sess_err.startswith("invalid_actor") else 401
             err_reason = "Bad Request" if err_status == 400 else "Unauthorized"
@@ -1068,6 +1071,8 @@ class WebScopeProxy:
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!
         extra_out: list[tuple[str, str]] = [("X-HB-Flow-Id", flow_id)]
+        if stripped_unauth_auth:
+            extra_out.append(("X-HB-Note", "stripped_manual_auth_for_unauth_actor"))
         if markers:
             extra_out.append(("X-HB-Signals", ", ".join(markers[:4])))
             new_markers = [m for m in markers if m not in self._seen_signals]
