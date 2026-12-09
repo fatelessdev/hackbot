@@ -3,17 +3,17 @@
 # systemd's ~/.local/share/hackbot/hunt.sqlite or /run/hackbot/hb.sock.
 #
 # Usage:
-#   scripts/run-variant.sh <var-04-solo|var-06-decompile|var-07-graph> <hb subcommand...>
+#   scripts/run-variant.sh <var-03-mission|var-04-solo|var-08-relay> <hb subcommand...>
 # Example:
-#   scripts/run-variant.sh var-06-decompile hq add-web --handle acme --url https://app.acme.test -H "X-YesWeHack: handle"
-#   scripts/run-variant.sh var-06-decompile stage0 tgt_acme
-#   scripts/run-variant.sh var-06-decompile daemon
-#   scripts/run-variant.sh var-06-decompile orchestrator --target tgt_acme
+#   scripts/run-variant.sh var-08-relay hq add-web --handle acme --url https://app.acme.test -H "X-YesWeHack: handle"
+#   scripts/run-variant.sh var-08-relay stage0 tgt_acme
+#   scripts/run-variant.sh var-08-relay daemon
+#   scripts/run-variant.sh var-08-relay orchestrator --target tgt_acme
 
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-    echo "Usage: $0 <var-04-solo|var-06-decompile|var-07-graph> <hb args...>" >&2
+    echo "Usage: $0 <var-03-mission|var-04-solo|var-08-relay> <hb args...>" >&2
     exit 2
 fi
 
@@ -21,9 +21,9 @@ VARIANT="$1"
 shift
 
 case "$VARIANT" in
-    var-04-solo|var-06-decompile|var-07-graph) ;;
+    var-03-mission|var-04-solo|var-08-relay) ;;
     *)
-        echo "Unknown variant '$VARIANT' (expected var-04-solo, var-06-decompile, or var-07-graph)" >&2
+        echo "Unknown variant '$VARIANT' (expected var-03-mission, var-04-solo, or var-08-relay)" >&2
         exit 2
         ;;
 esac

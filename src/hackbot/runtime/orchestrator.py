@@ -338,8 +338,15 @@ class Orchestrator:
                 return harness, model
         raise RuntimeError("no replacement model left that no role on this target uses")
 
-    def new_run(self, target_id: str, role: str, *, replacing: Any = None) -> Any:
-        harness, model = self.model_for(target_id, role, replacing=replacing)
+    def new_run(
+        self,
+        target_id: str,
+        role: str,
+        *,
+        replacing: Any = None,
+        model_override: tuple[str, str] | None = None,
+    ) -> Any:
+        harness, model = model_override if model_override is not None else self.model_for(target_id, role, replacing=replacing)
         run, token = self.launcher.new_run(target_id, role, harness, model)
         self.tokens[str(run["run_id"])] = token
         self.outbox.append(("start", str(run["run_id"]), ""))

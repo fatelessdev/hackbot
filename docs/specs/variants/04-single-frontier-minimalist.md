@@ -1,34 +1,34 @@
-# Variant 04: Single-Frontier Minimalist (0-Token Deterministic Recon + 1 Unbroken Opus Hunter)
+# Variant 04: Single-Frontier Minimalist (0-Token Recon + 1 Unbroken Hunter)
 
-> **Git Branch / Worktree:** `exp/v8-var-04-solo`  
-> **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **Partial Template 1** (keeps `PreCompact` and Fresh Neon Final Gate; **eliminates** Flash Cartographer, `web_broad`, and separate Opus Verifier/Chainer stages!)
+> **Git Branch / Worktree:** `exp/v8-var-04-solo` (`/home/fate1ess/hackbot-worktrees/var-04-solo`)  
+> **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **Partial Template 1** (keeps `WebScopeProxy`, 6 native `hb_*` tools, conditional `site-repo/`, `PreCompact`, Stop #1 coverage hook, watchdog, and detached fresh `final_gate` per candidate; **eliminates** `cartographer` and separate `verifier`/`chainer` stages)
 
 ---
 
-## 1. Exact Delta Over Shared Templates
-Takes `eval1-blindtest-flash/BASELINES.md` (where bare Frontier crushed a 17-agent pipeline) to its cleanest extreme — **zero multi-agent hunting coordination tax**:
+## 1. Exact Delta Over Shared Templates (`surfaces/web/solo.py`)
+Takes `eval1-blindtest-flash/BASELINES.md` to its cleanest extreme — **zero multi-agent hunting coordination tax**:
 
-1. **Step 0 — 0-Token Deterministic Host Recon + Conditional `site-repo/` Decompile (`surfaces/web/site_repo.py`):**
-   - Runs scope/Anti-AI check, `subfinder`/`gau`, curated `.well-known` + `robots.txt`/entrypage HTML discovery, `agent-browser` SPA load, `.js.map` + `wakaru` + `jsluice` + offline GraphQL extraction → writes `surface-dossier.md` (`<= 200` lines), `auto-signals.json`, and `<shared>/site-repo/` (inside the `bwrap`-mounted shared folder).
-   - **Conditional 0-RPS offline `web_broad` pre-pass (`should_run_offline_decompile()`):** Runs ONLY when heavy client code exists (`sourcemap_files > 0` or `wasm_files > 0` or `graphql_ops > 0` or `total_src_bytes >= 50 KB`), writing a strictly factual, unranked code/doc inventory (zero speculative rung guesses) to `<shared>/attack-targets.md`; skipped completely (`0` tokens / `0s`) on SSR/API-only or `< 50 KB` JS targets while `<shared>/site-repo/` stays readable to `web_deep`.
-2. **Step 1 — ONE Unbroken Frontier Hunter (`Opus 4.8`, Native CodeMode `hb_*` tools):**
+1. **Step 0 — 0-Token Deterministic Host Recon + Conditional `site-repo/` Decompile (`surfaces/web/{stage0,site_repo}.py`):**
+   - Runs scope/Anti-AI check, `subfinder`/`gau`, curated `.well-known` + `robots.txt`/entrypage HTML discovery, `agent-browser` SPA load, `.js.map` + `wakaru` + `jsluice` + offline GraphQL extraction → writes `surface-dossier.md` (`<= 200` lines), `auto-signals.json`, and `<shared>/site-repo/`.
+   - **Conditional 0-RPS offline `web_broad` pre-pass (`should_run_offline_decompile()`):** Runs ONLY when heavy client code exists (`sourcemap_files > 0` or `wasm_files > 0` or `graphql_ops > 0` or `total_src_bytes >= 50 KB`), writing a strictly factual, unranked code/doc inventory to `<shared>/attack-targets.md`; skipped completely (`0` tokens / `0s`) on SSR/API-only or `< 50 KB` JS targets.
+2. **Step 1 — ONE Unbroken Hunter (`web_deep`, `WebScopeProxy` + 6 Native `hb_*` CodeMode Tools):**
    - Starts warm on Turn 1 reading `surface-dossier.md` + `auto-signals.json`.
-   - Explores complex stateful flows, runs FK-grafting, OAuth/JWT/GraphQL/race/OOB tests, chains primitives **organically in one unbroken mental model**, and proves findings inline with verified gateway `flow_id`s.
-   - May invoke Droid's native `tools.Task({ output: z.object(...) })` **strictly** for up to `2` bounded read-only JS-bundle triage leaves (0 network).
-   - `PreCompact` preserves SQLite state if hunt exceeds 60 min.
-3. **Step 2 — Independent Fresh Neon Final Gate (`StructuredOutput`):**
-   - Audits every proved finding against raw gateway flows + Triager Kill Checklist. If Neon marks `"needs_repro"` on a specific ambiguity, may bounce back to Opus at most **once** for a targeted negative-control proof before final `--file approve|hold`.
+   - Uses native `curl`/`python3`/`agent-browser` transparently through `WebScopeProxy` (`bwrap --unshare-all --share-net` hiding `$HOME`) alongside Template 0's **6 native `hb_*` tools** (`hb_state`, `hb_finding`, `hb_sweep_authz_fk_workflow`, `hb_race_burst`, `hb_oob_canary`, `hb_js_decompile`) and `hb` CLI (`hb req`, `hb crawl`, `hb probe`, `hb sweep`, `hb race`, `hb oob`, `hb jwt`, `hb cvss`, `hb report lint`).
+   - Explores complex stateful flows, chains primitives organically in one unbroken session, and files each proved bug immediately via `hb candidate add` + `hb verdict --report`.
+   - `PreCompact` + `hb compact-brief` preserve durable SQLite state across compactions; `watchdog.py` steers fixation/404-spray/stalls; `coverage.py` provides the Stop #1 safety net.
+3. **Step 2 — Detached Fresh `final_gate` per Candidate (`StructuredOutput` + Redacted `evidence-<N>.json`):**
+   - Every candidate gets its own fresh isolated `final_gate` session auditing pre-assembled redacted `evidence-<N>.json`, authoritative `hb cvss`, and `hb report lint`. Supports at most **1** `needs_repro` bounce back to `web_deep` (`solo_max_bounces=1`).
 
 ## 2. Hypothesis Being Tested in A/B Benchmark
-*On rate-limited (`<= 0.8 RPS`) live web targets, does a single unbroken Opus 4.8 session fed by 0-token deterministic recon outperform multi-agent pipelines in both bug yield and simplicity?*
+*On rate-limited live web targets, does a single unbroken CodeMode hunter fed by 0-token deterministic recon + conditional offline `site-repo/` decompile beat multi-agent (`var-03-mission`) and multi-wave relay (`var-08-relay`) topologies?*
 
-## 3. Known Trade-Offs vs. Other Variants
-- **Pro:** Simplest possible codebase; zero handoff amnesia; zero Flash noise flooding verification; organic real-time chaining in one brain.
-- **Con:** Opus spends some Frontier turns clicking through complex SaaS UI wizards that a cheap Flash Cartographer could have walked; narrower breadth on massive 50-subdomain scopes.
+## 3. Empirical Status & Known Trade-Offs
+- **Proven baseline:** Cleared Ferrymoor `4/4` (Medium) and Tarnbuckle `4/4` (Hard) with DeepSeek V4.1 Flash; simplest codebase (`252` LOC in `solo.py`) with `< 0.5%` tool errors.
+- **Observed Gen 6 ceiling:** Single-transcript cognitive lock-in & premature `ruled_out` closures capped Hard runs (Thornquist `1/4` Flash / `0/4` Opus, Tarnbuckle `0/4` Haiku, Tarnblisset `1/4` Flash) with `20–35m` unused budget — the exact ceiling Variant 03 and Variant 08 test against.
 
 ---
 
 ## External Check (Pass / Fail Criterion)
-Run `exp/v8-var-04-solo` on the 8-target Docker benchmark vs. bare Opus 4.8 and Variant 02:
-- **PASS:** `>= 5/6` real bugs proved (strictly beating bare Opus 4.8 thanks to Step 0 + `hb_*` primitives), `0/2` decoy FPs, and lower or equal total Frontier spend vs. Variant 02 on medium SaaS labs.
-- **FAIL:** Wastes `> 30%` of Opus turns on mechanical UI clicking/crawling or misses breadth bugs that Variant 02's `cartographer` + `web_broad` catches.
+Run `exp/v8-var-04-solo` head-to-head against `exp/v8-var-03-mission` and `exp/v8-var-08-relay` on Hard BB Arena CTF targets (Thornquist, Tarnbuckle, Tarnblisset, Gablewrick) with identical `final_gate` model, RPS, and wall-clock budget:
+- **PASS:** Matches or beats `var-03-mission` and `var-08-relay` on total flags/real bugs proved with `0` decoy FPs and strictly lower total token spend.
+- **FAIL:** Outperformed by `var-03-mission` or `var-08-relay` on Hard multi-rung recall → promote the winning topology to Ultimate v8.

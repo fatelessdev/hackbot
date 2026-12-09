@@ -225,17 +225,13 @@
 
 ## Milestone 6 — Git Worktree A/B Variants → Ultimate v8 → Add-Ons B & C → First Live Hunt
 
-- [ ] **T6.1 — Implement Scaffolding Variants in Separate Git Worktrees (`exp/v8-var-*`) off Verified Template 0**
-  - **Depends On:** `T0.5`, `T1.2`, `T4.3`, `T5.1`
-  - **Reads (Specs):** `docs/specs/variants/README.md` + `docs/specs/variants/01..07*.md`
-  - **Worktree Sub-Tickets (each modifies ONLY its lean orchestration/config delta):**
-    - [ ] **T6.1a (`exp/v8-var-01-cli`):** `config.py` / `driver.py` — omit `hb_*` from `restrictToolIds`; run CLI-only baseline (`01-evolved-cli-harness.md`).
-    - [ ] **T6.1b (`exp/v8-var-02-codemode`):** `driver.py` / `pipeline.py` — enable 8 native `hb_*` tools + `Script` CodeMode + `StructuredOutput` (`02-native-droid-codemode.md`).
-    - [ ] **T6.1c (`exp/v8-var-03-mission`):** `driver.py` / `pipeline.py` + `daemon/droid` `max_agents=4` cap — Opus 4.8 Droid Mission Lead (`SpawnAgent`/`SendMessage`/`Loop`) + thin Host Gate (`03-droid-native-mission-lead.md`).
-    - [x] **T6.1d (`exp/v8-var-04-solo`):** `src/hackbot/surfaces/web/solo.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_04_solo.py` — 0-token Python recon (`<= 200`-line dossier + `auto-signals.json`) → 1 unbroken `web_deep` CodeMode session (DeepSeek V4.1 Flash High in test mode; `HACKBOT_PROD_MODELS=1` → Opus 4.8 + Neon) → Fresh `final_gate` w/ max-1 `needs_repro` bounce (`04-single-frontier-minimalist.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-04-solo`, commit `04bd887`, all unit/boundary/resilience tests green.)*
-    - [ ] **T6.1e (`exp/v8-var-05-jury`):** `pipeline.py` — **2-Tier** cheap 3-model Flash Jury (`StructuredOutput`, 0 tool loops) → Opus live evidence ONLY on splits → Single Fresh Neon Final Gate + `provenance.json` (`05-adversarial-2tier-jury.md`).
-    - [x] **T6.1f (`exp/v8-var-06-decompile`):** `src/hackbot/surfaces/web/site_repo.py`, `driver.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_06_decompile.py` — materialize full `work/<tid>/site-repo/` virtual codebase (incl. `manifest.json`, `unknowns[]`, optional `git init` for Workstream mode, SSR fallback) → strict 0-RPS offline `web_broad` analyst → surgical 1-shot `web_deep` live proofs (DeepSeek V4.1 Flash High test default; `HACKBOT_PROD_MODELS=1` → Opus 4.8 + Neon) (`06-decompile-first-web-as-repo.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-06-decompile`, commit `0d31d70`, all unit/boundary/resilience tests green.)*
-    - [x] **T6.1g (`exp/v8-var-07-graph`):** `src/hackbot/surfaces/web/graph_runner.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_07_graph.py` — SQLite `AttackGraph` (`ag_assets`/`ag_evidence`/`ag_unknowns`/`ag_hypotheses`/`ag_primitives`) driving stateless wall-clock-bounded subsystem sprints (4h `max_hunt_minutes=240`, no turn/sprint cap) + mechanical `gives <-> needs` chain matching + falsification propagation + lossless SIGTERM crash-and-resume (DeepSeek V4.1 Flash High test default; `HACKBOT_PROD_MODELS=1` → Opus 4.8 + Neon) (`07-hypothesis-graph-sprints.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-07-graph`, commit `cca1742`, all unit/boundary/resilience tests green.)*
+- [ ] **T6.1 — Implement Active Scaffolding Variants in Separate Git Worktrees (`exp/v8-var-*`) off Verified Template 0**
+  - **Depends On:** `T0.5`, `T1.2`, `T4.3`
+  - **Reads (Specs):** `docs/specs/variants/README.md` + `docs/specs/variants/{03,04,08}-*.md`
+  - **Worktree Sub-Tickets (each modifies ONLY its lean orchestration/config delta; retired `01`, `02`, `05`, `06`, `07` removed in Turn 57):**
+    - [ ] **T6.1c (`exp/v8-var-03-mission`):** `driver.py` / `pipeline.py` — Droid Missions 2.0 Workstream Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`, tenant-partitioned actors) + detached fresh `final_gate` (`03-droid-native-mission-lead.md`).
+    - [x] **T6.1d (`exp/v8-var-04-solo`):** `src/hackbot/surfaces/web/solo.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_04_solo.py` — 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate` (`04-single-frontier-minimalist.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-04-solo`, active baseline.)*
+    - [x] **T6.1h (`exp/v8-var-08-relay`):** `src/hackbot/surfaces/web/relay.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_08_relay.py` — 0-token Step 0 + conditional `site-repo/` → Wave 1 (`Model A`) → strict unanchored SQLite-only handoff (0 `ruled_out` facts, 0 narrative, fresh Stop #1 counter) → Wave 2 (`Model B != Model A`) → detached fresh `final_gate` (`08-cross-model-unanchored-relay.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-08-relay`.)*
   - **Verify:** Each worktree's unit/integration tests pass before benchmarking.
 
 - [ ] **T6.2 — Run Head-to-Head 8-Target Benchmark & Merge Winning Pieces into Ultimate v8**

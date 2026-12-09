@@ -30,15 +30,11 @@
 - [`addons/hot-drop-diff-watcher.md`](addons/hot-drop-diff-watcher.md) — **Add-On B:** Hot-Drop / Diff-First Continuous Watcher (Local Droid Listener + AST JS/Route Diffing).
 - [`addons/failure-ratchet.md`](addons/failure-ratchet.md) — **Add-On C:** Offline Transcript/Rejection Failure Ratchet (deterministic Auto-Signal / micro-skill / regression test upgrades).
 
-### 4. True Scaffolding Variants (`variants/` — Tested in Separate Git Branches / Worktrees)
-- [`variants/README.md`](variants/README.md) — 7-Variant Comparison Matrix, exact Template 0 / Template 1 Inheritance Map, and Git Worktree A/B Protocol.
-- [`variants/01-evolved-cli-harness.md`](variants/01-evolved-cli-harness.md) — Evolved `hb` CLI Harness (Template 0 + Template 1).
-- [`variants/02-native-droid-codemode.md`](variants/02-native-droid-codemode.md) — Native Droid CodeMode (`8` typed `hb_*` tools + `ToolSearch` + `PreCompact` + `StructuredOutput`; Template 0 + Template 1).
-- [`variants/03-droid-native-mission-lead.md`](variants/03-droid-native-mission-lead.md) — Opus 4.8 Droid Mission Lead + Thin Host Gate (Template 0 + partial Template 1).
-- [`variants/04-single-frontier-minimalist.md`](variants/04-single-frontier-minimalist.md) — 0-Token Deterministic Recon + 1 Unbroken Opus Session (Template 0 + partial Template 1).
-- [`variants/05-adversarial-2tier-jury.md`](variants/05-adversarial-2tier-jury.md) — 2-Tier Flash→Opus-Split Jury + Single Fresh Neon Gate (Template 0 + Template 1).
-- [`variants/06-decompile-first-web-as-repo.md`](variants/06-decompile-first-web-as-repo.md) — Decompile-First "Web-as-a-Repo" *(promoted into Template 0 `surfaces/web/site_repo.py` in Turn 36; conditional 0-RPS pass inherited by both `var-04-solo` and `var-07-graph`; standalone worktree retired)*.
-- [`variants/07-hypothesis-graph-sprints.md`](variants/07-hypothesis-graph-sprints.md) — SQLite AttackGraph + Evidence/Unknowns Stateless 15-Turn Micro-Sprints (Template 0 ONLY; replaces Template 1).
+### 4. Active Scaffolding Variants (`variants/` — Tested in Separate Git Branches / Worktrees)
+- [`variants/README.md`](variants/README.md) — Active 3-Contender Comparison Matrix (`03`, `04`, `08`), retired-variant record (`01`/`02`/`05`/`06`/`07`), and paired BB Arena CTF A/B Protocol.
+- [`variants/03-droid-native-mission-lead.md`](variants/03-droid-native-mission-lead.md) — Droid-Native Mission Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`) + detached fresh `final_gate`.
+- [`variants/04-single-frontier-minimalist.md`](variants/04-single-frontier-minimalist.md) — Single-Frontier Minimalist (`var-04-solo`, active baseline: 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate`).
+- [`variants/08-cross-model-unanchored-relay.md`](variants/08-cross-model-unanchored-relay.md) — Cross-Model Unanchored Relay (`var-08-relay`, active new contender: Wave 1 `Model A` → strict unanchored SQLite-only handoff stripping `ruled_out` facts/narrative → Wave 2 `Model B != Model A` → detached fresh `final_gate`).
 
 ---
 
