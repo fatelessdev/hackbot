@@ -20,8 +20,7 @@
 
 ### 2. Common Templates (`templates/` — Shared Across Variants, Zero Duplication)
 - [`templates/core-foundation.md`](templates/core-foundation.md) — **Template 0 (Shared by ALL 7 Variants):** Host Gateway, SQLite v8, `agent-browser` Browser A, `@opencode/browse` Browser B, 3-Tier `\$0` Rate Policy, Pruned Web + Offline Decompilation Toolkit, Zero-Auth Intake + Anti-AI, Local `create-listener`, 9 Resilience Fixes, Slim Progressive Skills.
-- [`templates/tool-and-skill-delivery.md`](templates/tool-and-skill-delivery.md) — **Tool & Skill Delivery Matrix (Shared across Variants):** Exact 5-tier placement of every tool (Host Automatic vs. Always-Loaded Core vs. Deferred `ToolSearch` vs. Offline CLI + Micro-Skill vs. Host-Only), per-role `restrictToolIds`, and progressive skill catalog (`<= 1,000` Turn-1 tokens).
-- [`templates/tool-schemas.md`](templates/tool-schemas.md) — **Copy-Paste Ready Native `hb_*` Droid Tool Schemas:** Exact TypeScript/Zod `createTool({...})` definitions & descriptions for all 8 tools (`4` core + `4` self-describing deferred).
+- [`templates/tool-and-skill-delivery.md`](templates/tool-and-skill-delivery.md) — **Tool & Skill Delivery Matrix (Shared across Variants):** Placement of every `hb` CLI & progressive skill (native `hb_*` Droid wrappers retired in Turn 63 in favor of single-source `hb` CLI inside `Execute`/`Script`).
 - [`templates/conversational-pipeline.md`](templates/conversational-pipeline.md) — **Template 1 (Shared by Variants 1, 2, 5 in full; Variants 3, 4, 6 in part; replaced by Variant 7):** Warm-Dossier session lifecycle, `PreCompact` state snapshot, Settled Target Ledger, Fresh Opus Chainer, Fresh Neon Final Gate + 10-min auto-submit.
 
 ### 3. Separated Pluggable Add-On Modules (`addons/` — Plug Into ANY Variant)

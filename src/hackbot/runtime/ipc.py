@@ -226,7 +226,6 @@ def build_airgap_droid_session(
     hb_sandbox: dict[str, Any] | None = None,
     hb_stop_hook: dict[str, Any] | None = None,
     hb_pre_compact_hook: dict[str, Any] | None = None,
-    enable_native_web_tools: bool = False,
     allow_live_web_tools: bool = True,
 ) -> dict[str, Any]:
     """Build hardened ``hackbot-airgap`` droidSession forcing default-deny tools, zero MCP, and Droid Shield off (§3.7 #1)."""
@@ -234,7 +233,6 @@ def build_airgap_droid_session(
     tools = restrict_tool_ids_for(
         role,
         allow_subagents=allow_subagents,
-        enable_native_web_tools=enable_native_web_tools,
         allow_live_web_tools=allow_live_web_tools,
     )
     return build_droid_session(
@@ -271,11 +269,10 @@ def build_workstream_launch_options(
     hb_stop_hook: dict[str, Any] | None = None,
     hb_pre_compact_hook: dict[str, Any] | None = None,
     orchestrator_compaction_token_limit: int | None = None,
-    enable_native_web_tools: bool = False,
 ) -> dict[str, Any]:
     """Build explicit per-run parameters matching daemon-v2 ``workstream_launch.rs`` overrides."""
     sm = _normalize_script_mode(script_mode) or "off"
-    tools = restrict_tool_ids_for(role, allow_subagents=allow_subagents, enable_native_web_tools=enable_native_web_tools)
+    tools = restrict_tool_ids_for(role, allow_subagents=allow_subagents)
     ds = build_airgap_droid_session(
         role=role,
         allowed_skills=allowed_skills,
@@ -287,7 +284,6 @@ def build_workstream_launch_options(
         hb_cap_token=hb_cap_token,
         hb_sandbox=hb_sandbox,
         hb_pre_compact_hook=hb_pre_compact_hook,
-        enable_native_web_tools=enable_native_web_tools,
     )
     if orchestrator_compaction_token_limit is not None:
         ds["orchestratorCompactionTokenLimit"] = int(orchestrator_compaction_token_limit)

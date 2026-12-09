@@ -306,7 +306,6 @@ class Launcher:
                     else None
                 ),
                 hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
-                enable_native_web_tools=str(t["surface_type"]) in ("web", "mobile"),
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.

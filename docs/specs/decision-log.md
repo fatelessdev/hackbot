@@ -862,6 +862,19 @@
 
 ---
 
+## Turn 63 — Retire All 6 Native `hb_*` Droid Tool Wrappers (Single-Source `hb` CLI) & Record Deferred `web_deep` Primitive Backlog
+- **Primary Evidence (10-Run 5,958-Call Telemetry + Dual-Surface Maintenance Audit):**
+  - Across all 10 completed archived runs (`5,958` tool calls across DeepSeek Flash, Haiku 5.5, and Opus 4.8): `hb <cmd>` CLI accounted for **`3,864` calls (`97.3%`)**, always-loaded `hb_state`/`hb_finding` accounted for **`108` calls (`2.7%`)**, and all 4 deferred native Droid tools (`hb_sweep_authz_fk_workflow`, `hb_race_burst`, `hb_oob_canary`, `hb_js_decompile`) + `ToolSearch` accounted for **`0 / 5,958` (`0.0%`)**.
+  - Keeping dual surfaces (Droid TypeScript Zod schemas + `hb` Python CLI) violated `NO FALLBACKS / single source of truth`, wasted `~3,800` chars of Turn-1 context on every web session, and forced a 247 MB Droid rebuild + daemon restart on every new `hb` flag (e.g., `obs jwt`).
+- **Changes Applied (Zero Fallbacks, Full-Stack Ripple):**
+  1. **Droid (`/home/fate1ess/Projects/daemon`, committed strictly touched `droid/` files in `1bdd562f2`, rebuilt & atomically installed):** Deleted `droid/src/tools/hackbot/` (`index.ts`, `definitions.ts`, `client.ts`, `executor.ts`, `hackbotTools.test.ts`), removed `registerHackbotNativeTools()` from `droid/src/tools/tui.ts`, and removed `HACKBOT_NATIVE_TOOL_IDS` from `droid/src/sandbox/hackbotAirgapPolicy.ts` (keeping `structured-output-cli`, `tool-search-cli`, `script-cli`, and `web_search`).
+  2. **Hackbot (`src/hackbot/core/config.py`, `runtime/{ipc,runner}.py`, `skills/bb-web-hunt/SKILL.md`, `tests/web/test_live_prod_wiring.py`, `docs/specs/{README,tasks}.md`):** Deleted `NATIVE_WEB_*_TOOLS` constants and `enable_native_web_tools` toggle; deleted retired `docs/specs/templates/tool-schemas.md`; updated `bb-web-hunt/SKILL.md` to document single-source `hb` CLI cleanly; persisted the 5 deferred optional `web_deep` primitive ideas (`D1`–`D5`: `hb diff`, `hb routes`, vocab-first `mine-params`, OOB positive-control self-test, `hb watch`) with full empirical context in `docs/specs/tasks.md`.
+- **Turn 63 External Check — PASS:**
+  - **PASS:** (1) Droid `bun test` (`22/22` pass) + `/usr/bin/bun scripts/build.ts` + atomic install pass, and `git show --stat 1bdd562f2` in `/home/fate1ess/Projects/daemon` contains strictly our 16 `droid/src/...` files (zero unrelated Rust/Zeron files touched); (2) `grep` across `src/` and `skills/` confirms `0` surviving references to `NATIVE_WEB_`, `enable_native_web_tools`, `hb-state`, `hb-finding`, `hb-sweep`, `hb-race`, `hb-oob`, or `hb-js`; (3) full `pytest` + `tests/test_architecture_boundaries.py` pass across `exp/v8-template-0`, `var-04-solo`, and `var-08-relay`; (4) `/opt/hb-tools/bin/hb` rebuilt cleanly; (5) `docs/specs/tasks.md` records `D1`–`D5` with empirical triggers.
+  - **FAIL:** Any surviving native `hb_*` tool registration/toggle in Droid or Hackbot, any unrelated file in the `daemon` commit, any red test, or any worktree drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

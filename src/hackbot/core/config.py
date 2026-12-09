@@ -24,21 +24,6 @@ BASE_CLI_TOOLS: tuple[str, ...] = (
     "web_search",
 )
 
-# Native Droid CodeMode tools (`droid/src/tools/hackbot/definitions.ts`).
-# Native HTTP/browser (`curl`/`python3`/`agent-browser`) run through `WebScopeProxy` via auto-exported
-# `HbSandbox` proxy env; Stage 0 handles host recon (`stage0.py`), so only the 6 live gateway tools remain.
-NATIVE_WEB_CORE_TOOLS: tuple[str, ...] = (
-    "hb-state",
-    "hb-finding",
-)
-NATIVE_WEB_OFFLINE_DEFERRED_TOOLS: tuple[str, ...] = (
-    "hb-js-decompile",
-)
-NATIVE_WEB_LIVE_DEFERRED_TOOLS: tuple[str, ...] = (
-    "hb-sweep-authz-fk-workflow",
-    "hb-race-burst",
-    "hb-oob-canary",
-)
 EXCLUDED_TOOLS: tuple[str, ...] = ("fetch-url",)
 
 SUBAGENT_TOOLS: tuple[str, ...] = (
@@ -128,32 +113,20 @@ def restrict_tool_ids_for(
     role: str = "agent",
     *,
     allow_subagents: bool = False,
-    enable_native_web_tools: bool = False,
     allow_live_web_tools: bool = True,
 ) -> list[str]:
-    """Return a uniform, non-crippling Droid tool allowlist.
+    """Return a uniform, non-crippling Droid tool allowlist (CLI-only `hb` via `Execute`/`Script`).
 
     Every Hackbot role receives the full standard file/search/shell/script/structured-output toolset
     (never stripping `execute-cli`, `create-cli`, `edit-cli`, `grep_tool_cli`, etc. per role).
-    When `enable_native_web_tools=True` (web/mobile roles), also exposes the 6 live native Droid
-    CodeMode `hb_*` tools (`hb-state`, `hb-finding`, `hb-js-decompile`, plus live-network
-    `hb-sweep-authz-fk-workflow`, `hb-race-burst`, `hb-oob-canary` when online).
     `hackbot-airgap` keeps out only host-escaping/interactive tools (`ask-user`, `fetch-url`,
     `search_sessions_cli`, `automation-*`, MCP), while `bwrap` (`allowNetwork=False`) physically
-    enforces offline roles. `web_search` and live-network `hb-*` tools are omitted for offline roles.
+    enforces offline roles. `web_search` is omitted for offline roles.
     """
     offline = role in ("scout_lead", "scout_sub", "final_gate", "jury") or not allow_live_web_tools
     tools = list(BASE_CLI_TOOLS)
     if offline:
         tools = [t for t in tools if t != "web_search"]
-    if enable_native_web_tools:
-        for t in NATIVE_WEB_CORE_TOOLS + NATIVE_WEB_OFFLINE_DEFERRED_TOOLS:
-            if t not in tools:
-                tools.append(t)
-        if not offline:
-            for t in NATIVE_WEB_LIVE_DEFERRED_TOOLS:
-                if t not in tools:
-                    tools.append(t)
     if allow_subagents:
         for t in SUBAGENT_TOOLS:
             if t not in tools:
