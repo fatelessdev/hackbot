@@ -240,7 +240,7 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "truncated_hex",
         re.compile(
-            r"\b(?:[0-9a-f]{4,}(?:\.\.\.|\u2026)[0-9a-f]{3,}\b|(?=[0-9a-f]*\d)[0-9a-f]{6,}(?:\.\.\.|\u2026)(?![A-Za-z0-9]))",
+            r"(?:\b(?:[0-9a-f]{4,}(?:\.\.\.|\u2026)[0-9a-f]{3,}\b|(?=[0-9a-f]*\d)[0-9a-f]{6,}(?:\.\.\.|\u2026)(?![A-Za-z0-9]))|(?<![A-Za-z0-9])(?:\.\.\.|\u2026)(?=[0-9a-f]*\d)[0-9a-f]{6,}\b)",
             re.I,
         ),
     ),
@@ -522,7 +522,13 @@ def find_unreviewed_proxy_alerts(
         ent = safe_json_loads(r["entities_json"], {})
         if not isinstance(ent, dict):
             continue
-        raw_sigs = [str(s) for s in (ent.get("signals") or []) if str(s) and str(s) not in covered_signals]
+        # SAME_BODY_AS_OWNER is a low-precision informational hint (fires on identical
+        # public/error pages across actors) and must not create blocking Stop-hook alerts.
+        raw_sigs = [
+            str(s)
+            for s in (ent.get("signals") or [])
+            if str(s) and not str(s).startswith("SAME_BODY_AS_OWNER:") and str(s) not in covered_signals
+        ]
         fresh_sigs = [s for s in raw_sigs if s not in seen_sigs]
         delta = ent.get("delta") if isinstance(ent.get("delta"), dict) else None
         new_links = [str(x) for x in (delta.get("new_links") or []) if str(x)] if delta else []

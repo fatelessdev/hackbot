@@ -28,6 +28,18 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (
+        re.compile(
+            r"""(?i)(<input\b[^>]*\bname\s*=\s*["']?_csrf["']?[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'])"""
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(
+            r"""(?i)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'][^>]*\bname\s*=\s*["']?_csrf["']?)"""
+        ),
+        r"\1[REDACTED]\3",
+    ),
 )
 
 _SENSITIVE_KEYS = frozenset(
@@ -55,8 +67,16 @@ _SENSITIVE_KEYS = frozenset(
         "session_token",
         "container_credential",
         "join_code",
+        "_csrf",
+        "csrf_token",
+        "partner_code",
+        "introducer_code",
+        "invited_by",
+        "invitation_code",
+        "invite_code",
     }
 )
+SENSITIVE_KEYS = _SENSITIVE_KEYS
 
 
 def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:

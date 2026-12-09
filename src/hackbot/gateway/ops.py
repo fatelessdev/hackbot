@@ -365,16 +365,27 @@ class V7Ops:
     def _op_candidate(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        def _allowed_final_gate_cands() -> set[int]:
+            if run.get("current_cand_id") is not None:
+                return {int(run["current_cand_id"])}
+            vrows = self.store.conn.execute(
+                "SELECT DISTINCT cand_id FROM verdicts WHERE run_id = ?",
+                (str(run["run_id"]),),
+            ).fetchall()
+            return {int(vr[0]) for vr in vrows}
+
         if action == "show":
             cid = payload.get("cand_id") or payload.get("candidate_id")
             cand = self._own_candidate(run, cid)
             if cand is None:
                 return {"ok": False, "error": f"no candidate {cid} on this target"}
-            if str(run["role"]) == "final_gate" and run.get("current_cand_id") is not None and int(cand["cand_id"]) != int(run["current_cand_id"]):
-                return {
-                    "ok": False,
-                    "error": f"final_gate isolation: candidate {cid} is outside your assigned candidate #{run['current_cand_id']} (use overlapping_candidates in your evidence pack)",
-                }
+            if str(run["role"]) == "final_gate":
+                allowed_cids = _allowed_final_gate_cands()
+                if int(cand["cand_id"]) not in allowed_cids:
+                    return {
+                        "ok": False,
+                        "error": f"final_gate isolation: candidate {cid} is outside your assigned candidate (use overlapping_candidates in your evidence pack)",
+                    }
             return {"ok": True, "candidate": self._candidate_view(cand, full=True, run=run)}
         if action == "list":
             rows = self.store.list_candidates(
@@ -382,8 +393,9 @@ class V7Ops:
                 status=str(payload["status"]) if payload.get("status") else None,
                 reporter_run_id=str(run["run_id"]) if payload.get("mine") else None,
             )
-            if str(run["role"]) == "final_gate" and run.get("current_cand_id") is not None:
-                rows = [r for r in rows if int(r["cand_id"]) == int(run["current_cand_id"])]
+            if str(run["role"]) == "final_gate":
+                allowed_cids = _allowed_final_gate_cands()
+                rows = [r for r in rows if int(r["cand_id"]) in allowed_cids]
             out_list: dict[str, Any] = {"ok": True, "candidates": [self._candidate_view(r, full=False, run=run) for r in rows]}
             budget = self._run_budget_info(run)
             if budget is not None:

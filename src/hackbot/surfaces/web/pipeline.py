@@ -235,16 +235,10 @@ def _build_final_gate_evidence_pack(
     import gzip
     import re
 
+    from hackbot.core.redact import redact_data
     from hackbot.surfaces.web import ops as web_ops
 
     _OBJ_ID_RE = re.compile(r"\b[a-z]{2,12}_[0-9a-f]{8,}\b")
-    _SECRET_BODY_KEYS = frozenset(
-        {
-            "container_credential", "password", "passwd", "secret", "api_key", "apikey",
-            "access_token", "refresh_token", "client_secret", "private_key", "session_token",
-            "join_code",
-        }
-    )
 
     def _extract_flow_object_ids(flow_ids: set[str]) -> set[str]:
         found: set[str] = set()
@@ -342,18 +336,9 @@ def _build_final_gate_evidence_pack(
             try:
                 parsed = json.loads(body)
             except ValueError:
-                return body
-            def _scrub(node: Any) -> Any:
-                if isinstance(node, dict):
-                    return {
-                        k: ("[REDACTED]" if str(k).strip().lower() in _SECRET_BODY_KEYS and v not in (None, "") else _scrub(v))
-                        for k, v in node.items()
-                    }
-                if isinstance(node, list):
-                    return [_scrub(x) for x in node]
-                return node
-            return json.dumps(_scrub(parsed), ensure_ascii=True)
-        return body
+                return redact_text(body)
+            return json.dumps(redact_data(parsed), ensure_ascii=True)
+        return redact_text(body)
 
     def _load_flow(fid: str) -> dict[str, Any]:
         obs = store.get_observation(fid)

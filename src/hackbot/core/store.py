@@ -1407,7 +1407,7 @@ class HuntStore:
                 ent = safe_json_loads(sr["entities_json"], {})
                 for sg in (ent.get("signals") or []) if isinstance(ent, dict) else []:
                     sgs = str(sg)
-                    if sgs and sgs not in seen_sigs:
+                    if sgs and not sgs.startswith("SAME_BODY_AS_OWNER:") and sgs not in seen_sigs:
                         seen_sigs.add(sgs)
                         sig_items.append(f"{sgs}@{sr['path_shape']}({sr['flow_id']})")
                         if len(sig_items) >= 6:

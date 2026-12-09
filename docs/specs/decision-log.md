@@ -742,6 +742,35 @@
 
 ---
 
+## Turn 56 — Tarnbuckle Haiku 5.5 Audit Fixes: Unified Single-Source Redaction, Post-Verdict `final_gate` Isolation, Alert Signal Hygiene, Suffix-Hex Lint, `obs list --body-grep` Truncation & Watchdog Hardening
+- **Primary Evidence (Gen 6 Turn 55 Tarnbuckle Haiku 5.5 Deep Audit — `0613e8d`, `0/4` vs Flash `4/4`, `50.4m`, `1,353` obs — 3 Parallel Haiku Audits archived in `evals/bbarena-ctf/archive/gen6-v8-turn51/tarnbuckle-var04-solo-claude-plan-haiku-5-5-20261209-115814/summaries/`):**
+  1. **Duplicate Redaction Lists & Full `obs get` Secret Exposure (`core/redact.py`, `surfaces/web/pipeline.py`, `gateway/server.py`):** `_build_final_gate_evidence_pack()` maintained its own `_SECRET_BODY_KEYS` subset that missed `token`, `_csrf`, HTML hidden `<input name="_csrf" value="...">`, `partner_code`, and `introducer_code`, while `obs get` without `--brief` returned raw unredacted headers/bodies to `final_gate`.
+  2. **Post-Verdict `final_gate` Isolation Gap (`gateway/ops.py`):** When `current_cand_id` was cleared to `None` after a verdict, `final_gate`'s `candidate list`/`show` fell back to unfiltered visibility across all candidates.
+  3. **Low-Precision Stop #1 Alerts & Suffix-Hex Lint (`surfaces/web/ops.py`, `core/store.py`):** `SAME_BODY_AS_OWNER:` fired on byte-identical public pages (`/robots.txt`, `/docs`, `/login`) and triggered false Stop #1 blocks (`5` noise alerts); `truncated_hex` caught prefix-only (`84a7a26...`) but missed suffix-only (`...a1b2c3d4`).
+  4. **Silent `--body-grep` Truncation & Watchdog Bugs (`gateway/server.py`, `surfaces/web/watchdog.py`):** `obs list --body-grep` silently broke at `1500` bodies without reporting truncation; `watchdog.py:405` had a latent `NameError` (`steered_gates[ep_gate_key] = now` in section `1b`), `_new_2xx_endpoints_between` counted `OPTIONS`/`HEAD` preflights as new 2xx surface, and `blind_404_spray` counted harness soft-404 sentinels (`hb-nonexistent-*` / `hb-not-here-*`) as agent spray.
+- **Changes Applied (Zero Fallbacks, Spec ↔ Code 1:1 Parity):**
+  1. **Unified Redaction (`core/redact.py`, `surfaces/web/pipeline.py`, `gateway/server.py`, `runtime/prompts.py`, `skills/bb-web-verify/SKILL.md`):** Exported `SENSITIVE_KEYS` (adding `_csrf`, `csrf_token`, `partner_code`, `introducer_code`, `invited_by`, `invitation_code`, `invite_code`) + HTML hidden `_csrf` scrubbing in `core/redact.py`; deleted duplicate `_SECRET_BODY_KEYS` in `pipeline.py` and switched `_redact_evidence_body()` to `redact_data`/`redact_text`; redacted ALL `obs get` modes (full, `--body`, `--brief`) for `final_gate`/`jury` while keeping raw bodies for hunters; updated `prompts.py` & `bb-web-verify/SKILL.md` to match.
+  2. **Post-Verdict `final_gate` Lock (`gateway/ops.py`):** Added `_allowed_final_gate_cands()` returning `{current_cand_id}` when set, else `{cand_id from verdicts WHERE run_id = this_run}` — never opening unrelated candidates when `current_cand_id` is `None`.
+  3. **Alert Hygiene, Suffix-Hex Lint & `--body-grep` Metadata (`surfaces/web/ops.py`, `core/store.py`, `gateway/server.py`):** Excluded `SAME_BODY_AS_OWNER:` from `find_unreviewed_proxy_alerts()` and `compact_brief()` `HIGH_SIGNALS`; added suffix-only truncated hex (`(?<![A-Za-z0-9])(?:\.\.\.|\u2026)(?=[0-9a-f]*\d)[0-9a-f]{6,}\b`) to `truncated_hex`; returned `bodies_scanned` and `scanned_truncated` whenever `body_grep` is used.
+  4. **Watchdog & Skill Polish (`surfaces/web/watchdog.py`, `skills/bb-web-hunt/SKILL.md`):** Deleted undefined `ep_gate_key` line (`L405`), excluded `OPTIONS`/`HEAD` in `_new_2xx_endpoints_between()`, excluded `hb-nonexistent`/`hb-not-here` sentinels in `blind_404_spray`, and noted `no URLSearchParams` in `bb-web-hunt/SKILL.md`.
+- **Turn 56 External Check — PASS:**
+  - **PASS:** (1) `test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_and_watchdog` proves every invariant above directly on real SQLite/Gateway/Watchdog code paths; (2) full `pytest` passes on both `exp/v8-template-0` and `exp/v8-var-04-solo` (including `tests/test_architecture_boundaries.py`); (3) all `skills/bb-web-*/SKILL.md` stay within Droid description (`<= 200` chars) and line budgets (`<= 55` / `<= 30`); (4) `/opt/hb-tools/bin/hb` rebuilt cleanly.
+  - **FAIL:** Any red test, any secret leak in `final_gate` evidence pack or `obs get`, any post-verdict candidate leak, any `SAME_BODY_AS_OWNER` Stop #1 block, any `watchdog.py` `NameError`, or any worktree drift.
+
+---
+
+## Turn 56 — Stale Remote Branch Cleanup (`origin/exp/v8-var-07-graph`), Variant Spec Parity Sync (`01`/`02`/`03`/`05`/`README`), & Empirical Gen 4–6 Variant Comparison
+- **Actions Completed:**
+  1. Deleted stale remote branch `origin/exp/v8-var-07-graph` (`git push origin --delete exp/v8-var-07-graph && git fetch --prune origin`); verified `git ls-remote --heads origin` now lists only `exp/v8-template-0`, `exp/v8-var-04-solo`, and `main`.
+  2. Verified empirically (`grep` across `docs/`, `src/`, `skills/`, `evals/` + `git log --all`) that **no Variant 08** ever existed in specs, branches, or history (the v8 suite was always `01`–`07`).
+  3. Updated stale specs [`variants/01-evolved-cli-harness.md`](variants/01-evolved-cli-harness.md), [`variants/02-native-droid-codemode.md`](variants/02-native-droid-codemode.md), [`variants/03-droid-native-mission-lead.md`](variants/03-droid-native-mission-lead.md), [`variants/05-adversarial-2tier-jury.md`](variants/05-adversarial-2tier-jury.md), and [`variants/README.md`](variants/README.md) to 1:1 parity with Template 0 (`WebScopeProxy` + `bwrap --unshare-all --share-net` for live web hunters, 6 live native Droid `hb_*` tools in `droid/src/tools/hackbot/definitions.ts`, `evidence-<N>.json`, fresh isolated `final_gate`, zero retired `hb_http`/`hb_browse`/`hb_recon_js_subdomains` references).
+  4. Audited all 10 Gen 4–6 archived `var-04-solo` runs (`evals/bbarena-ctf/archive/gen{4,5,6}*`) to empirically compare `{01, 02, 03, 05}` against `var-04-solo` and challenge the variant search space.
+- **Turn 56 External Check — PASS:**
+  - **PASS:** (1) `git ls-remote --heads origin` has `0` matches for `exp/v8-var-07-graph`; (2) automated spec parity script confirms `0` retired tool/airgap strings (`hb_http`, `hb_browse`, `hb_recon_js_subdomains`, `8 native`) across `docs/specs/variants/{01,02,03,05,README}.md`, all 6 live tool names match `droid/src/tools/hackbot/definitions.ts` 1:1, and every file ends with an `External Check`; (3) `pytest tests/test_architecture_boundaries.py` passes with `0` violations.
+  - **FAIL:** Any surviving `exp/v8-var-07-graph` remote ref, any stale retired tool name in updated specs, or any boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

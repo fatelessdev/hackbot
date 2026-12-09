@@ -2169,3 +2169,330 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
     assert res60["ok"] is True and res60["clean"] is True
     res_boom = _report_cmd(ns, _FakeClientBoom())
     assert res_boom["ok"] is False and "lookup failed" in res_boom["error"]
+
+
+def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_and_watchdog(
+    tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path
+) -> None:
+    """Turn 56 regressions from Tarnbuckle Haiku 5.5 audit (0613e8d):
+    1) Unified redaction (token/_csrf/HTML hidden _csrf/partner_code/introducer_code) in evidence packs & all final_gate obs get modes (raw kept for hunters).
+    2) final_gate candidate list/show stays locked to its assigned/verdicted candidate even after current_cand_id is cleared.
+    3) SAME_BODY_AS_OWNER excluded from Stop-hook find_unreviewed_proxy_alerts & compact_brief HIGH_SIGNALS (real signals still fire).
+    4) Suffix-only truncated hex (...a1b2c3d4 / …9f8e7d6c) caught by lint_report_text without English false positives.
+    5) obs list --body-grep exposes bodies_scanned & scanned_truncated accurately at the 1500-flow cap.
+    6) watchdog gate_status_fixation (1b) fires without NameError, ignores OPTIONS/HEAD 2xx preflights, and excludes hb-nonexistent/hb-not-here 404 sentinels.
+    """
+    import gzip
+    import time
+
+    from hackbot.core import redact
+    from hackbot.runtime.prompts import HB_EXAMPLES
+    from hackbot.surfaces.web import ops as web_ops
+    from hackbot.surfaces.web import pipeline as web_pipe
+    from hackbot.surfaces.web import watchdog as web_wd
+
+    tid, hunter_tok = _seed_target_and_run(store, tmp_cfg, "https://tarn.test/", run_id="run_t56_hunter")
+    hunter_run = store.get_run("run_t56_hunter")
+    gw = GatewayHandler(store)
+
+    # 1. Unified redaction: no duplicate _SECRET_BODY_KEYS in pipeline, scrubs JSON + HTML hidden _csrf
+    assert not hasattr(web_pipe, "_SECRET_BODY_KEYS")
+    assert "token" in redact.SENSITIVE_KEYS and "_csrf" in redact.SENSITIVE_KEYS
+    assert "partner_code" in redact.SENSITIVE_KEYS and "introducer_code" in redact.SENSITIVE_KEYS
+
+    flow_json = tmp_path / "f_json.json.gz"
+    with gzip.open(flow_json, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "flow_id": "flow_01T56JSON00000000000001",
+                "method": "POST",
+                "url": "https://tarn.test/api/signup",
+                "status": 200,
+                "request_headers": {"Authorization": "Bearer secret_tok_aaaaaaaaaaaaaaaaaaaa", "Cookie": "sid=rawcookie1234567890"},
+                "response_headers": {"Set-Cookie": "sid=resp_cookie_9999999999; HttpOnly"},
+                "response_body": json.dumps(
+                    {
+                        "ok": True,
+                        "token": "tok_live_secret_1234567890",
+                        "_csrf": "csrf_json_secret_987654",
+                        "partner_code": "PARTNER-SECRET-77",
+                        "introducer_code": "INTRO-SECRET-88",
+                        "public_name": "Acme Corp",
+                    }
+                ),
+            },
+            gz,
+        )
+    flow_html = tmp_path / "f_html.json.gz"
+    with gzip.open(flow_html, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "flow_id": "flow_01T56HTML00000000000002",
+                "method": "GET",
+                "url": "https://tarn.test/login",
+                "status": 200,
+                "response_headers": {"Content-Type": "text/html"},
+                "response_body": '<form><input type="hidden" name="_csrf" value="html_csrf_secret_55443322"><input name="user" value="alice"></form>',
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01T56JSON00000000000001",
+            ts="2026-12-09T06:00:00Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="tarn.test",
+            method="POST",
+            path_shape="/api/signup",
+            status=200,
+            content_type="application/json",
+            body_hash="h_json",
+            body_len=200,
+            flow_file_ref=str(flow_json),
+            entities_json=json.dumps({"signals": ["SAME_BODY_AS_OWNER:flow_01T56PREV00000000000000"]}),
+            scope_status="in_scope",
+        )
+    )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_01T56HTML00000000000002",
+            ts="2026-12-09T06:00:01Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="tarn.test",
+            method="GET",
+            path_shape="/login",
+            status=200,
+            content_type="text/html",
+            body_hash="h_html",
+            body_len=120,
+            flow_file_ref=str(flow_html),
+            entities_json=json.dumps({"signals": ["CANARY_LEAK:user_b:canary_99"]}),
+            scope_status="in_scope",
+        )
+    )
+
+    cid1 = store.add_candidate(
+        target_id=tid, reporter=hunter_run, title="Cand 1", locations=["/api/signup"], shipped_version="live", attacker_story="body 1"
+    )
+    cid2 = store.add_candidate(
+        target_id=tid, reporter=hunter_run, title="Cand 2", locations=["/login"], shipped_version="live", attacker_story="body 2"
+    )
+
+    rep_file = tmp_path / "rep1.md"
+    rep_file.write_text("# Cand 1\n\nProof: flow_01T56JSON00000000000001 flow_01T56HTML00000000000002\n", encoding="utf-8")
+    ev_path, _ = web_pipe._build_final_gate_evidence_pack(
+        store,
+        tid,
+        store.get_candidate(cid1),
+        rep_file,
+        ["flow_01T56JSON00000000000001", "flow_01T56HTML00000000000002"],
+        [],
+        tmp_path,
+    )
+    ev_raw = ev_path.read_text(encoding="utf-8")
+    for secret in (
+        "secret_tok_aaaaaaaaaaaaaaaaaaaa",
+        "rawcookie1234567890",
+        "resp_cookie_9999999999",
+        "tok_live_secret_1234567890",
+        "csrf_json_secret_987654",
+        "PARTNER-SECRET-77",
+        "INTRO-SECRET-88",
+        "html_csrf_secret_55443322",
+    ):
+        assert secret not in ev_raw, f"secret leaked into evidence pack: {secret}"
+    assert "Acme Corp" in ev_raw
+
+    # final_gate obs get redacts full, body_only, and brief; hunter obs get stays raw
+    fg_tok = "tok_run_t56_fg"
+    now_iso = utc_now_iso()
+    store.insert_run(
+        Run(
+            run_id="run_t56_fg",
+            target_id=tid,
+            role="final_gate",
+            harness="droid",
+            model_id="claude-haiku-5-5",
+            model_family="anthropic",
+            script_mode="off",
+            status="running",
+            cap_token_hash=hash_cap_token(fg_tok),
+            started_at=now_iso,
+            last_progress_at=now_iso,
+            current_cand_id=cid1,
+        )
+    )
+    fg_run = store.get_run("run_t56_fg")
+    for extra in ({}, {"body_only": True}, {"brief": True}):
+        res_fg = gw.handle_rpc(
+            {"op": "obs", "action": "get", "token": fg_tok, "flow_ids": ["flow_01T56JSON00000000000001", "flow_01T56HTML00000000000002"], **extra}
+        )
+        blob_fg = json.dumps(res_fg)
+        assert res_fg["ok"] is True
+        for secret in (
+            "tok_live_secret_1234567890",
+            "csrf_json_secret_987654",
+            "PARTNER-SECRET-77",
+            "INTRO-SECRET-88",
+            "html_csrf_secret_55443322",
+            "resp_cookie_9999999999",
+        ):
+            assert secret not in blob_fg, f"final_gate obs get ({extra}) leaked: {secret}"
+    res_hunter = gw.handle_rpc(
+        {"op": "obs", "action": "get", "token": hunter_tok, "flow_ids": ["flow_01T56JSON00000000000001", "flow_01T56HTML00000000000002"]}
+    )
+    blob_hunter = json.dumps(res_hunter)
+    assert "tok_live_secret_1234567890" in blob_hunter
+    assert "html_csrf_secret_55443322" in blob_hunter
+
+    # 2. Post-verdict final_gate isolation: clearing current_cand_id NEVER opens other candidates
+    store.add_verdict(cand_id=cid1, run=fg_run, verdict="proved", reason="ok", severity="high")
+    store.set_current_cand("run_t56_fg", None)
+    fg_list = gw.handle_rpc({"op": "candidate_list", "token": fg_tok})
+    assert fg_list["ok"] is True and [c["cand_id"] for c in fg_list["candidates"]] == [cid1]
+    assert gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid1})["ok"] is True
+    assert gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid2})["ok"] is False
+
+    fg_empty_tok = "tok_run_t56_fg_empty"
+    store.insert_run(
+        Run(
+            run_id="run_t56_fg_empty",
+            target_id=tid,
+            role="final_gate",
+            harness="droid",
+            model_id="claude-haiku-5-5",
+            model_family="anthropic",
+            script_mode="off",
+            status="running",
+            cap_token_hash=hash_cap_token(fg_empty_tok),
+            started_at=now_iso,
+            last_progress_at=now_iso,
+            current_cand_id=None,
+        )
+    )
+    assert gw.handle_rpc({"op": "candidate_list", "token": fg_empty_tok})["candidates"] == []
+    assert gw.handle_rpc({"op": "candidate_show", "token": fg_empty_tok, "cand_id": cid1})["ok"] is False
+
+    # 3. SAME_BODY_AS_OWNER excluded from find_unreviewed_proxy_alerts & compact_brief HIGH_SIGNALS
+    alerts = web_ops.find_unreviewed_proxy_alerts(store, tid)
+    alert_fids = [a["flow_id"] for a in alerts]
+    assert "flow_01T56JSON00000000000001" not in alert_fids
+    assert "flow_01T56HTML00000000000002" in alert_fids
+    brief = store.compact_brief(tid)
+    assert "SAME_BODY_AS_OWNER" not in brief
+    assert "CANARY_LEAK:user_b:canary_99" in brief
+
+    # 4. Suffix-only truncated hex caught by lint_report_text without English false positives
+    l_suffix = web_ops.lint_report_text("Token ends with `...a1b2c3d4` and `…9f8e7d6c`, unlike ...decade or ...facade or ...foo1234.")
+    s_matches = [i["match"] for i in l_suffix["issues"] if i["kind"] == "truncated_hex"]
+    assert "...a1b2c3d4" in s_matches and "…9f8e7d6c" in s_matches
+    assert not any(w in m for m in s_matches for w in ("decade", "facade", "foo1234"))
+
+    # 5. obs list --body-grep exposes bodies_scanned & scanned_truncated accurately
+    res_grep_small = gw.handle_rpc({"op": "obs", "action": "list", "token": hunter_tok, "body_grep": "Acme"})
+    assert res_grep_small["ok"] is True
+    assert res_grep_small["bodies_scanned"] == 2
+    assert res_grep_small["scanned_truncated"] is False
+
+    tid_big, big_tok = _seed_target_and_run(store, tmp_cfg, "https://big.test/", run_id="run_t56_big")
+    with store.conn:
+        for i in range(1505):
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, '2026-12-09T00:00:00Z', ?, 'user_a', 'big.test', 'GET', '/p', 200, 'text/plain', 'h', 10, '', '{}', 'in_scope')",
+                (f"flow_01T56BIG{i:016d}", tid_big),
+            )
+    res_grep_trunc = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "nomatch"})
+    assert res_grep_trunc["bodies_scanned"] == 1500
+    assert res_grep_trunc["scanned_truncated"] is True
+    res_grep_sum = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "nomatch", "summary": True})
+    assert res_grep_sum["bodies_scanned"] == 1500
+    assert res_grep_sum["scanned_truncated"] is True
+
+    # 6. watchdog: 1b gate_status_fixation fires without NameError, OPTIONS/HEAD 2xx ignored, hb-nonexistent/hb-not-here ignored in 404 spray
+    tid_wd, _ = _seed_target_and_run(store, tmp_cfg, "https://wd.test/", run_id="run_t56_wd")
+    now = time.time()
+    run_start_ts = now - 600.0
+    # 1b: 55 mixed 403/422 with distinct body_hashes -> 1a (min 20 identical) does NOT match, 1b (min 50) MUST fire cleanly without NameError!
+    with store.conn:
+        for i in range(55):
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120 + i))
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, ?, ?, 'user_a', 'wd.test', 'POST', '/api/gate', ?, 'application/json', ?, 50, '', '{}', 'in_scope')",
+                (f"flow_01T56WD1B{i:015d}", ts_iso, tid_wd, 403 if i % 2 == 0 else 422, f"uniq_hash_{i}"),
+            )
+        # Add 3 OPTIONS/HEAD 200 preflights inside the window — must NOT count as new 2xx surface!
+        for j, (meth, path) in enumerate((("OPTIONS", "/api/a"), ("OPTIONS", "/api/b"), ("HEAD", "/api/c"))):
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30 + j))
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, ?, ?, 'user_a', 'wd.test', ?, ?, 200, '', 'opt', 0, '', '{}', 'in_scope')",
+                (f"flow_01T56WDOPT{j:014d}", ts_iso, tid_wd, meth, path),
+            )
+    assert (
+        web_wd._new_2xx_endpoints_between(
+            store,
+            tid_wd,
+            since_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 200)),
+            until_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        )
+        == 0
+    )
+    wd_state: dict[str, Any] = {}
+    run_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(run_start_ts))
+    decision = web_wd.evaluate_web_hunter_steer(
+        store,
+        tmp_cfg,
+        {"run_id": "run_t56_wd", "target_id": tid_wd, "role": "web_deep", "started_at": run_start_iso},
+        now=now,
+        state=wd_state,
+    )
+    assert decision is not None and decision[0] == "gate_status_fixation"
+
+    # 404 spray: 70 harness sentinels (hb-nonexistent / hb-not-here) excluded, while 70 real 404s DO fire
+    tid_s404, _ = _seed_target_and_run(store, tmp_cfg, "https://s404.test/", run_id="run_t56_s404")
+    with store.conn:
+        for i in range(70):
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 100 + i))
+            path = f"/api/hb-nonexistent-9c3f1a/{i}" if i % 2 == 0 else f"/api/hb-not-here-71d20e/{i}"
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, ?, ?, 'user_a', 's404.test', 'GET', ?, 404, 'text/plain', 'nf', 10, '', '{}', 'in_scope')",
+                (f"flow_01T56S404{i:015d}", ts_iso, tid_s404, path),
+            )
+    assert (
+        web_wd.evaluate_web_hunter_steer(
+            store,
+            tmp_cfg,
+            {"run_id": "run_t56_s404", "target_id": tid_s404, "role": "web_deep", "started_at": run_start_iso},
+            now=now,
+            state={},
+        )
+        is None
+    )
+    with store.conn:
+        for i in range(70):
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 90 + i))
+            store.conn.execute(
+                "INSERT INTO observations(flow_id, ts, target_id, actor_profile, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref, entities_json, scope_status) "
+                "VALUES(?, ?, ?, 'user_a', 's404.test', 'GET', ?, 404, 'text/plain', 'nf', 10, '', '{}', 'in_scope')",
+                (f"flow_01T56R404{i:015d}", ts_iso, tid_s404, f"/api/guess-{i}"),
+            )
+    real_404_decision = web_wd.evaluate_web_hunter_steer(
+        store,
+        tmp_cfg,
+        {"run_id": "run_t56_s404", "target_id": tid_s404, "role": "web_deep", "started_at": run_start_iso},
+        now=now,
+        state={},
+    )
+    assert real_404_decision is not None and real_404_decision[0] == "blind_404_spray"
+
+    # 7. Spec <-> Code parity checks for updated prompt & skill text
+    assert "unredacted" not in " ".join(HB_EXAMPLES["final_gate"]).lower()
+    verify_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-verify/SKILL.md").read_text(encoding="utf-8")
+    hunt_md = (Path(__file__).resolve().parents[2] / "skills/bb-web-hunt/SKILL.md").read_text(encoding="utf-8")
+    assert "unredacted" not in verify_md.lower()
+    assert "URLSearchParams" in hunt_md

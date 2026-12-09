@@ -92,7 +92,7 @@ HB_EXAMPLES["verifier"] = [
 ]
 HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
-    "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full unredacted headers & body; never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
+    "hb obs get <flow_id1> <flow_id2> --brief   # batch brief summary (omit --brief for full headers & body, secrets auto-redacted; never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
     'hb jwt inspect --token <jwt> && hb cvss "CVSS:3.1/..."   # read-only JWT inspection & authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML frontmatter fenced with --- ... ---: verdict: proved, proof_flows: [...], control_flows: [...], severity: <low|medium|high|critical matching CVSS>, cvss: "CVSS:3.1/...", cwe: CWE-..., reason: "..." (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]

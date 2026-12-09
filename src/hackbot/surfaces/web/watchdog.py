@@ -139,12 +139,12 @@ def _new_2xx_endpoints_between(store: "HuntStore", target_id: str, *, since_iso:
         SELECT COUNT(*) FROM (
             SELECT host, method, path_shape
             FROM observations
-            WHERE target_id = ? AND status BETWEEN 200 AND 299 AND ts >= ? AND ts <= ?
+            WHERE target_id = ? AND status BETWEEN 200 AND 299 AND method NOT IN ('OPTIONS', 'HEAD') AND ts >= ? AND ts <= ?
             GROUP BY host, method, path_shape
             EXCEPT
             SELECT host, method, path_shape
             FROM observations
-            WHERE target_id = ? AND status BETWEEN 200 AND 299 AND ts < ?
+            WHERE target_id = ? AND status BETWEEN 200 AND 299 AND method NOT IN ('OPTIONS', 'HEAD') AND ts < ?
             GROUP BY host, method, path_shape
         )
         """,
@@ -332,7 +332,6 @@ def evaluate_web_hunter_steer(
         )
         steered_gates[gate_key] = now
         steered_gates[base_gate_key] = now
-        steered_gates[ep_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
         state["last_checkpoint_obs"] = total_obs
@@ -402,7 +401,6 @@ def evaluate_web_hunter_steer(
         )
         steered_gates[gate_key] = now
         steered_gates[base_gate_key] = now
-        steered_gates[ep_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
         state["last_checkpoint_obs"] = total_obs
@@ -464,6 +462,8 @@ def evaluate_web_hunter_steer(
                SUM(CASE WHEN status = 404 THEN 1 ELSE 0 END) AS c404
         FROM observations
         WHERE target_id = ? AND ts >= ? AND ts <= ?
+          AND path_shape NOT LIKE '%hb-nonexistent%'
+          AND path_shape NOT LIKE '%hb-not-here%'
         """,
         (tid, spray_since_iso, now_iso),
     ).fetchone()
