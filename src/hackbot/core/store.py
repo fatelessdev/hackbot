@@ -433,8 +433,7 @@ CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
 -- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
 -- order for same-second ts ties) with no temp B-tree.
-CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
-    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
+DROP INDEX IF EXISTS idx_obs_mutation_2xx;  -- superseded by the cross-actor 2xx/3xx window (PR #69)
 CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx_3xx ON observations(target_id, ts)
     WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 400;
 CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
