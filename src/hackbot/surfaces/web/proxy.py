@@ -498,6 +498,7 @@ class WebScopeProxy:
             raise KeyError(f"program for {target_id} not found")
         self.target = dict(t)
         self.program = dict(p)
+        self._program_id = str(t["program_id"])
         self.shared_folder = Path(str(t["shared_folder"]))
         self.shared_folder.mkdir(parents=True, exist_ok=True)
         self.checker = ScopeChecker(
@@ -507,6 +508,12 @@ class WebScopeProxy:
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
         self.program_max_rps = float(self.program.get("max_rps") or cfg.max_rps_per_host)
+        self._config_reload_ttl: float = 2.0
+        self._last_config_check: float = time.monotonic()
+        self._loaded_updated_at: str = str(self.program.get("updated_at") or "")
+        self._loaded_scope_hash: str = str(self.program.get("approved_scope_hash") or "")
+        self._loaded_required_headers_json: str = str(self.program.get("required_headers_json") or "{}")
+        self._loaded_max_rps: float = self.program_max_rps
         self.guard = RateAndWafGuard(cfg)
         self._auth_fail_streak: dict[str, int] = {}
         self._session_seen_updated: dict[str, str] = {}
@@ -586,6 +593,70 @@ class WebScopeProxy:
         self.ca.cleanup()
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
+
+    def _maybe_reload_program_config(self, *, force: bool = False) -> bool:
+        """Hot-reload scope, required headers, and max_rps from SQLite on a 2s TTL.
+
+        Failure-safe: transient SQLite/parse errors log a warning and retain the last valid
+        ScopeChecker, required_headers, and program_max_rps rather than failing open.
+        """
+        now = time.monotonic()
+        if not force and (now - self._last_config_check) < self._config_reload_ttl:
+            return False
+        self._last_config_check = now
+        try:
+            p = self.store.get_program(self._program_id)
+            if p is None:
+                log.warning(
+                    "web_proxy_config_reload_missing target=%s program=%s (retaining last valid config)",
+                    self.target_id,
+                    self._program_id,
+                )
+                return False
+            new_updated_at = str(p["updated_at"] or "")
+            new_scope_hash = str(p["approved_scope_hash"] or "")
+            new_headers_json = str(p["required_headers_json"] or "{}")
+            new_max_rps = float(p["max_rps"] or self.cfg.max_rps_per_host)
+            if (
+                new_updated_at == self._loaded_updated_at
+                and new_scope_hash == self._loaded_scope_hash
+                and new_headers_json == self._loaded_required_headers_json
+                and new_max_rps == self._loaded_max_rps
+            ):
+                return False
+            new_checker = ScopeChecker(
+                str(p["scope_json"]),
+                new_scope_hash,
+                allow_local_fixture=self.allow_local_fixture_scope,
+            )
+            parsed_hdrs = safe_json_loads(new_headers_json, {})
+            if not isinstance(parsed_hdrs, dict):
+                raise ValueError("required_headers_json must decode to an object")
+            new_headers = {str(k): str(v) for k, v in parsed_hdrs.items()}
+            new_program = dict(p)
+            # Atomic swap after all new config objects are validated and constructed
+            self.checker = new_checker
+            self.required_headers = new_headers
+            self.program_max_rps = new_max_rps
+            self.program = new_program
+            self._loaded_updated_at = new_updated_at
+            self._loaded_scope_hash = new_scope_hash
+            self._loaded_required_headers_json = new_headers_json
+            self._loaded_max_rps = new_max_rps
+            log.info(
+                "web_proxy_config_reloaded target=%s scope_hash=%s max_rps=%.2f",
+                self.target_id,
+                new_scope_hash[:12],
+                new_max_rps,
+            )
+            return True
+        except Exception as exc:
+            log.warning(
+                "web_proxy_config_reload_failed target=%s error=%s (retaining last valid config)",
+                self.target_id,
+                exc,
+            )
+            return False
 
     def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
         dec = self.checker.check_url(url)
@@ -925,6 +996,7 @@ class WebScopeProxy:
         body: bytes,
     ) -> bool:
         """Enforce all 5 invariants and forward one HTTP/HTTPS request. Returns True to keep connection alive."""
+        self._maybe_reload_program_config()
         ok, err = self._check_scope_and_ssrf(url)
         if not ok:
             writer.write(
@@ -1150,6 +1222,7 @@ class WebScopeProxy:
             host = host.strip("[]")
             port = int(port_str) if port_str.isdigit() else 443
         probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
+        self._maybe_reload_program_config()
         ok, err = self._check_scope_and_ssrf(probe_url)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))

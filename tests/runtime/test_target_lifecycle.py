@@ -1,0 +1,519 @@
+"""End-to-end tests for full target lifecycle (edit, archive, unarchive, delete) and live WebScopeProxy reload."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from hackbot import cli as hb
+from hackbot.core.config import HackbotConfig
+from hackbot.core.models import (
+    ActorObject,
+    Fact,
+    Observation,
+    Run,
+    SessionRecord,
+)
+from hackbot.core.store import HuntStore
+from hackbot.core.util import compute_scope_hash, generate_cap_token, new_ulid, utc_now_iso
+from hackbot.runtime import hq
+from hackbot.runtime.orchestrator import Orchestrator
+from hackbot.surfaces.web.proxy import WebScopeProxy
+from tests.conftest import make_program, make_target
+from tests.seed import seed_run, seed_web_target
+
+
+def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp_cfg: HackbotConfig) -> None:
+    db_path = tmp_path / "legacy_targets.db"
+    # Create a fresh DB first, then downgrade `targets` to the pre-archived CHECK constraint.
+    s0 = HuntStore(db_path, config=tmp_cfg)
+    prog = make_program("prg_leg", handle="leg")
+    s0.upsert_program(prog)
+    tgt = make_target("tgt_leg", "prg_leg", status="queued")
+    s0.upsert_target(tgt)
+    s0.conn.execute("PRAGMA foreign_keys=OFF;")
+    s0.conn.executescript(
+        """
+        BEGIN IMMEDIATE;
+        CREATE TABLE targets__old (
+            target_id TEXT PRIMARY KEY,
+            program_id TEXT NOT NULL REFERENCES programs(program_id),
+            campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
+            freshness_tier TEXT NOT NULL DEFAULT 'normal',
+            ev_score REAL NOT NULL DEFAULT 0.0,
+            surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
+            source_path TEXT NOT NULL,
+            commit_shas_json TEXT NOT NULL DEFAULT '{}',
+            shared_folder TEXT NOT NULL,
+            apk_path TEXT,
+            status TEXT NOT NULL DEFAULT 'queued'
+                CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
+            scout_ended_at TEXT,
+            coverage_gaps_json TEXT,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO targets__old SELECT * FROM targets;
+        DROP TABLE targets;
+        ALTER TABLE targets__old RENAME TO targets;
+        COMMIT;
+        """
+    )
+    s0.conn.execute("PRAGMA foreign_keys=ON;")
+    s0.close()
+
+    # Reopening HuntStore must rebuild `targets` with `'archived'` in CHECK constraint.
+    s1 = HuntStore(db_path, config=tmp_cfg)
+    try:
+        ddl = str(s1.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='targets'").fetchone()[0])
+        assert "'archived'" in ddl
+        s1.archive_target("tgt_leg")
+        assert s1.get_target("tgt_leg")["status"] == "archived"
+    finally:
+        s1.close()
+
+    # Second open is idempotent and preserves archived row.
+    s2 = HuntStore(db_path, config=tmp_cfg)
+    try:
+        assert s2.get_target("tgt_leg")["status"] == "archived"
+    finally:
+        s2.close()
+
+
+def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_program(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+) -> None:
+    now = utc_now_iso()
+    pid, tid = seed_web_target(store)
+
+    # Seed parent + child run (self-referential FK `parent_run_id`).
+    seed_run(store, run_id="run_parent", target_id=tid, role="web_deep")
+    _, tok_hash = generate_cap_token()
+    store.insert_run(
+        Run(
+            run_id="run_child",
+            target_id=tid,
+            role="verifier",
+            harness="acp.daemon-droid",
+            model_id="custom:model-verifier",
+            model_family="x",
+            script_mode="off",
+            parent_run_id="run_parent",
+            cap_token_hash=tok_hash,
+            session_id="sess-child",
+            session_title="verifier",
+            last_progress_at=now,
+            started_at=now,
+        )
+    )
+
+    # Seed session
+    store.upsert_session(
+        SessionRecord(
+            session_id=new_ulid("sess_"),
+            target_id=tid,
+            actor_profile="user_a",
+            cookies_json='{"sid":"abc"}',
+            headers_json="{}",
+            updated_at=now,
+        )
+    )
+
+    # Seed observation
+    flow_id = new_ulid("flow_")
+    store.insert_observation(
+        Observation(
+            flow_id=flow_id,
+            ts=now,
+            target_id=tid,
+            actor_profile="user_a",
+            host="api.example.com",
+            method="GET",
+            path_shape="/api/items/{id}",
+            status=200,
+            body_hash="deadbeef",
+            body_len=42,
+            flow_file_ref="/tmp/f.json.gz",
+            scope_status="in_scope",
+        )
+    )
+
+    # Seed actor_objects (references observations)
+    store.insert_actor_object(
+        ActorObject(
+            obj_id=new_ulid("obj_"),
+            target_id=tid,
+            actor="user_a",
+            entity_type="item",
+            field_name="id",
+            value="item-123",
+            read_verify_flow_id=flow_id,
+            created_at=now,
+        )
+    )
+
+    # Seed facts with self-referential `superseded_by` + `proof_flow_id` + FTS5
+    f1 = Fact(fact_id="fact_1", program_id=pid, target_id=tid, fact_kind="architecture", summary="old fact", proof_flow_id=flow_id, created_at=now)
+    f2 = Fact(fact_id="fact_2", program_id=pid, target_id=tid, fact_kind="architecture", summary="new fact", created_at=now)
+    store.insert_fact(f1)
+    store.insert_fact(f2)
+    store.conn.execute("UPDATE facts SET superseded_by='fact_2' WHERE fact_id='fact_1'")
+    store.conn.commit()
+
+    # Seed 2 candidates + verdicts (with `duplicate_of` FK) + priors + drafts + reports
+    c1 = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_parent"),
+        title="IDOR on items",
+        locations=["GET /api/items/{id}"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a item",
+    )
+    c2 = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_parent"),
+        title="Duplicate IDOR",
+        locations=["GET /api/items/{id}"],
+        shipped_version="live",
+        attacker_story="duplicate",
+    )
+    store.add_prior(cand_id=c1, run=store.get_run("run_child"), stance="real", severity="high", view="looks real")
+    store.set_draft(cand_id=c1, run_id="run_child", title="Draft title", markdown="## Draft")
+    store.add_verdict(cand_id=c1, run=store.get_run("run_child"), verdict="proved", reason="confirmed", severity="high")
+    store.add_verdict(cand_id=c2, run=store.get_run("run_child"), verdict="drop", reason="dup", drop_rule="duplicate", duplicate_of=c1)
+    store.conn.execute(
+        "INSERT INTO reports(report_id, cand_id, written_by, title, markdown, created_at) VALUES (?,?,?,?,?,?)",
+        (new_ulid("rep_"), c1, "verifier", "IDOR report", "## Proof", now),
+    )
+
+    # Seed oob_probes + oob_hits
+    probe_id = new_ulid("oob_")
+    store.conn.execute(
+        "INSERT INTO oob_probes(probe_id, target_id, run_id, label, canary_host, created_at) VALUES (?,?,?,?,?,?)",
+        (probe_id, tid, "run_parent", "ssrf", "c1.oob.test", now),
+    )
+    store.conn.execute(
+        "INSERT INTO oob_hits(hit_id, probe_id, target_id, protocol, remote_ip, raw_request, received_at) VALUES (?,?,?,?,?,?,?)",
+        (new_ulid("hit_"), probe_id, tid, "http", "1.2.3.4", "GET /", now),
+    )
+
+    # Seed workflows
+    store.conn.execute(
+        "INSERT INTO workflows(workflow_id, target_id, name, actor, steps_json, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("wf_1", tid, "checkout", "user_a", "[]", "recorded", now, now),
+    )
+    store.conn.commit()
+
+    # Verify foreign_keys=ON is active and delete transactionally.
+    assert int(store.conn.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
+    res = store.delete_target(tid)
+    assert res["program_deleted"] is True
+    assert store.get_target(tid) is None
+    assert store.get_program(pid) is None
+
+    for table in (
+        "oob_hits",
+        "oob_probes",
+        "reports",
+        "drafts",
+        "priors",
+        "verdicts",
+        "candidates",
+        "actor_objects",
+        "facts",
+        "observations",
+        "sessions",
+        "workflows",
+        "runs",
+        "targets",
+        "programs",
+    ):
+        cnt = int(store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        assert cnt == 0, f"orphaned rows remaining in {table}: {cnt}"
+
+    # Verify shared program is NOT deleted when another target still references it.
+    p_shared = make_program("prg_shared", handle="shared")
+    store.upsert_program(p_shared)
+    store.upsert_target(make_target("tgt_s1", "prg_shared"))
+    store.upsert_target(make_target("tgt_s2", "prg_shared"))
+    res_s1 = store.delete_target("tgt_s1")
+    assert res_s1["program_deleted"] is False
+    assert store.get_program("prg_shared") is not None
+    assert store.get_target("tgt_s2") is not None
+
+
+def test_hq_update_target_and_target_detail_and_anti_ai_guard(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    added = hq.add_web_target(
+        store,
+        tmp_cfg,
+        handle="acme-live",
+        urls=["https://app.acme.test"],
+        excludes=["https://app.acme.test/static"],
+        headers={"X-Safe": "v1"},
+        max_rps=0.8,
+        policy_text="AI-assisted research is permitted.",
+    )
+    tid = added["target"]
+
+    detail = hq.target_detail(store, tid)
+    assert detail["platform"] == "yeswehack"
+    assert detail["max_rps"] == pytest.approx(0.8)
+    assert detail["required_headers"] == {"X-Safe": "v1"}
+    assert detail["scope"]["include"] == ["https://app.acme.test"]
+    assert detail["scope"]["exclude"] == ["https://app.acme.test/static"]
+    assert detail["policy_text"] == "AI-assisted research is permitted."
+    assert detail["campaign_mode"] == "bounty_ev"
+    old_hash = detail["approved_scope_hash"]
+
+    # Prohibited policy text must be refused unless allow_prohibited=True.
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.update_target(store, tmp_cfg, tid, policy_text="AI-generated reports are strictly prohibited on this program.")
+
+    # Valid update recomputes scope hash and updates fields.
+    updated = hq.update_target(
+        store,
+        tmp_cfg,
+        tid,
+        urls=["https://app.acme.test", "https://api.acme.test"],
+        excludes=["https://app.acme.test/noisy"],
+        headers={"X-Safe": "v2", "X-Team": "hb"},
+        max_rps=2.5,
+        allow_self_lockout=True,
+        campaign_mode="vdp",
+    )
+    assert updated["ok"] is True
+    assert updated["approved_scope_hash"] != old_hash
+    assert updated["approved_scope_hash"] == compute_scope_hash(updated["scope"])
+    assert updated["scope"]["include"] == ["https://app.acme.test", "https://api.acme.test"]
+    assert updated["scope"]["exclude"] == ["https://app.acme.test/noisy"]
+    assert updated["scope"]["allow_self_lockout_paths"] is True
+    assert updated["required_headers"] == {"X-Safe": "v2", "X-Team": "hb"}
+    assert updated["max_rps"] == pytest.approx(2.5)
+    assert updated["campaign_mode"] == "signal_bootstrap"
+
+    detail2 = hq.target_detail(store, tid)
+    assert detail2["approved_scope_hash"] == updated["approved_scope_hash"]
+    assert detail2["max_rps"] == pytest.approx(2.5)
+    assert detail2["required_headers"] == {"X-Safe": "v2", "X-Team": "hb"}
+    assert detail2["campaign_mode"] == "signal_bootstrap"
+
+
+def test_hq_archive_unarchive_snapshot_filter_and_delete_guards(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    added = hq.add_web_target(store, tmp_cfg, handle="arch-demo", urls=["https://demo.test"])
+    tid = added["target"]
+    hq.set_hunting(store, tmp_cfg, tid, True)
+    assert tid in hq.read_settings(tmp_cfg)["hunting"]
+
+    # Archive removes from hunting and hides from default snapshot.
+    arch = hq.archive_target(store, tmp_cfg, tid)
+    assert arch["status"] == "archived"
+    assert tid not in hq.read_settings(tmp_cfg)["hunting"]
+    snap_default = hq.snapshot(store, tmp_cfg)
+    assert [t["id"] for t in snap_default["targets"]] == []
+    assert snap_default["archived_count"] == 1
+    snap_all = hq.snapshot(store, tmp_cfg, include_archived=True)
+    assert [t["id"] for t in snap_all["targets"]] == [tid]
+
+    # Starting an archived target is refused.
+    with pytest.raises(ValueError, match="archived"):
+        hq.set_hunting(store, tmp_cfg, tid, True)
+
+    # Unarchive restores to queued and shows up again in default snapshot.
+    unarch = hq.unarchive_target(store, tmp_cfg, tid)
+    assert unarch["status"] == "queued"
+    assert [t["id"] for t in hq.snapshot(store, tmp_cfg)["targets"]] == [tid]
+
+    # Delete refuses while a run is running unless force=True.
+    seed_run(store, run_id="run_active_1", target_id=tid, role="web_deep")
+    work_dir = tmp_cfg.work_dir / tid
+    (work_dir / "shared").mkdir(parents=True, exist_ok=True)
+    (work_dir / "shared" / "artifact.txt").write_text("data", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="running agent"):
+        hq.delete_target(store, tmp_cfg, tid)
+
+    deleted = hq.delete_target(store, tmp_cfg, tid, force=True, purge_files=True)
+    assert deleted["ok"] is True
+    assert deleted["ended_runs"] == 1
+    assert deleted["program_deleted"] is True
+    assert not work_dir.exists()
+    assert store.get_target(tid) is None
+
+
+def test_cli_hq_lifecycle_subcommands(tmp_cfg: HackbotConfig) -> None:
+    parser = hb.build_parser()
+    client = hb.HbClient(config=tmp_cfg)
+
+    add_res = hb.dispatch(
+        parser.parse_args(["hq", "add-web", "--handle", "cli-life", "--url", "https://cli.test"]),
+        client,
+        tmp_cfg,
+    )
+    tid = add_res["target"]
+
+    edit_res = hb.dispatch(
+        parser.parse_args(
+            [
+                "hq",
+                "edit",
+                tid,
+                "--url",
+                "https://cli.test",
+                "--url",
+                "https://api.cli.test",
+                "--exclude",
+                "https://cli.test/health",
+                "-H",
+                "X-Test: yes",
+                "--max-rps",
+                "1.2",
+                "--allow-self-lockout",
+                "--campaign-mode",
+                "vdp",
+            ]
+        ),
+        client,
+        tmp_cfg,
+    )
+    assert edit_res["ok"] is True
+    assert edit_res["max_rps"] == pytest.approx(1.2)
+    assert edit_res["required_headers"] == {"X-Test": "yes"}
+    assert edit_res["scope"]["allow_self_lockout_paths"] is True
+    assert edit_res["campaign_mode"] == "signal_bootstrap"
+
+    arch_res = hb.dispatch(parser.parse_args(["hq", "archive", tid]), client, tmp_cfg)
+    assert arch_res["status"] == "archived"
+
+    show_default = hb.dispatch(parser.parse_args(["hq", "show"]), client, tmp_cfg)
+    assert tid not in [t["id"] for t in show_default["targets"]]
+    show_all = hb.dispatch(parser.parse_args(["hq", "show", "--include-archived"]), client, tmp_cfg)
+    assert tid in [t["id"] for t in show_all["targets"]]
+
+    unarch_res = hb.dispatch(parser.parse_args(["hq", "unarchive", tid]), client, tmp_cfg)
+    assert unarch_res["status"] == "queued"
+
+    del_res = hb.dispatch(parser.parse_args(["hq", "delete", tid, "--purge-files"]), client, tmp_cfg)
+    assert del_res["ok"] is True
+    assert del_res["program_deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_live_proxy_hot_reload_and_failure_safe_sqlite_error(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+            lines = raw.decode("iso-8859-1").split("\r\n")
+            hdrs: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            seen_headers.append(hdrs)
+            body = json.dumps({"ok": True}).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            writer.write(resp)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
+    up_port = int(upstream.sockets[0].getsockname()[1])
+    base_url = f"http://127.0.0.1:{up_port}"
+
+    added = hq.add_web_target(
+        store,
+        tmp_cfg,
+        handle="live-reload",
+        urls=[base_url],
+        headers={"X-Safe-Harbor": "v1"},
+        max_rps=0.8,
+    )
+    tid = added["target"]
+
+    proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
+    # Shorten TTL slightly so the test runs fast while exercising the real TTL check path.
+    proxy._config_reload_ttl = 0.05
+    await proxy.start()
+
+    try:
+        async with httpx.AsyncClient(proxy=proxy.url, trust_env=False) as client:
+            r1 = await client.get(f"{base_url}/secret")
+            assert r1.status_code == 200
+            assert seen_headers[-1].get("x-safe-harbor") == "v1"
+
+            # Live-update target: exclude /secret, update header to v2, bump max_rps to 1.5.
+            hq.update_target(
+                store,
+                tmp_cfg,
+                tid,
+                excludes=[f"{base_url}/secret"],
+                headers={"X-Safe-Harbor": "v2"},
+                max_rps=1.5,
+            )
+            await asyncio.sleep(0.08)
+
+            # Same running proxy now blocks /secret with 403 and injects v2 header on /ok!
+            r2 = await client.get(f"{base_url}/secret")
+            assert r2.status_code == 403
+            assert "scope_denied" in r2.text
+
+            r3 = await client.get(f"{base_url}/ok")
+            assert r3.status_code == 200
+            assert seen_headers[-1].get("x-safe-harbor") == "v2"
+            assert proxy.program_max_rps == pytest.approx(1.5)
+
+            # Failure-safe check: transient SQLite error retains last valid checker & headers (never fails open).
+            def _boom(_pid: str) -> Any:
+                raise sqlite3.OperationalError("database is locked")
+
+            monkeypatch.setattr(store, "get_program", _boom)
+            await asyncio.sleep(0.08)
+
+            r4 = await client.get(f"{base_url}/secret")
+            assert r4.status_code == 403  # still blocked!
+            r5 = await client.get(f"{base_url}/ok")
+            assert r5.status_code == 200
+            assert seen_headers[-1].get("x-safe-harbor") == "v2"  # still injected!
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_cleanup_stops_proxy_on_archived_target(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+) -> None:
+    _pid, tid = seed_web_target(store)
+    proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
+    await proxy.start()
+    assert proxy.is_alive()
+
+    orch = Orchestrator(store=store, ipc=object(), config=tmp_cfg, target_ids=[tid])
+    orch._web_proxies[tid] = proxy
+
+    # Archiving target causes _cleanup_finished_web_proxies to stop and pop the proxy.
+    hq.archive_target(store, tmp_cfg, tid)
+    await orch._cleanup_finished_web_proxies()
+    assert tid not in orch._web_proxies
+    assert not proxy.is_alive()

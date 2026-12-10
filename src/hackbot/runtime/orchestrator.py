@@ -554,7 +554,7 @@ class Orchestrator:
     async def _cleanup_finished_web_proxies(self) -> None:
         for tid in list(self._web_proxies):
             t = self.store.get_target(tid)
-            if t is None or t["status"] in ("done", "paused"):
+            if t is None or t["status"] in ("done", "paused", "archived"):
                 proxy = self._web_proxies.pop(tid, None)
                 if proxy is not None:
                     with contextlib.suppress(Exception):
@@ -578,7 +578,7 @@ class Orchestrator:
             if run["role"] == "scout_lead" and t is not None and t["scout_ended_at"]:
                 self._lead_ended(run)
                 continue
-            if t is None or t["status"] in ("paused", "done"):
+            if t is None or t["status"] in ("paused", "done", "archived"):
                 continue
             rid = str(run["run_id"])
             session = self.sessions.get(str(run["chat_id"])) or self._session_missing(run, now)

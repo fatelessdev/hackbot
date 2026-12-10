@@ -946,6 +946,19 @@
 
 ---
 
+## Turn 68 — Full Target Lifecycle (Live Edit, Archive/Unarchive, Transactional Delete) & Live `WebScopeProxy` Hot-Reload
+- **Problem Addressed:** Targets were write-once permanent records across `core/store.py`, `runtime/hq.py`, `cli.py`, and `hq-plugin/`. Operators could not update scope, `max_rps`, safe-harbor headers, or policy text without manual SQLite edits and hunt restarts, nor archive or cleanly delete targets without hitting `PRAGMA foreign_keys=ON` violations across 13 child/grandchild tables.
+- **Changes Applied:**
+  1. **Schema & Transactional Store (`core/models.py`, `core/store.py`):** Added `'archived'` to `targets.status` CHECK constraint with idempotent table-rebuild migration `_upgrade_targets_status_constraint()`. Added `archive_target()`, `unarchive_target()`, `list_targets(include_archived=...)`, and transactional `delete_target()` (`BEGIN IMMEDIATE` deleting all 13 child/grandchild tables in FK dependency order, clearing self-referential FKs `verdicts.duplicate_of`, `facts.superseded_by`, `runs.parent_run_id`, and removing orphaned `programs` rows).
+  2. **Host Runtime HQ & CLI (`runtime/hq.py`, `cli.py`):** Enriched `hq.target_detail()` with linked `programs` fields (`scope`, `max_rps`, `required_headers`, `policy_text`, `platform`, `anti_ai_status`, `source_path`, `campaign_mode`). Filtered `archived` targets from `hq.snapshot()` by default (`include_archived=False`, plus `archived_count`). Added `hq.update_target()` (recomputing `approved_scope_hash`, re-running `intake.classify_anti_ai` via `load_surface_module("web", "intake")`, refusing `prohibited` policies unless overridden), `hq.archive_target()`, `hq.unarchive_target()`, and `hq.delete_target()` (refusing active running runs unless `--force`, cleaning `hq.json` `hunting`, optional `--purge-files`). Wired `hb hq show --include-archived`, `edit`, `archive`, `unarchive`, and `delete`.
+  3. **Live Proxy Hot-Reload & Orchestrator Cleanup (`surfaces/web/proxy.py`, `runtime/orchestrator.py`):** Added failure-safe 2-second TTL `_maybe_reload_program_config()` to `WebScopeProxy` (invoked before `_forward_http` and `_handle_connect`), atomically swapping `checker`, `required_headers`, and `program_max_rps` on `programs` changes while retaining last valid config on transient SQLite errors. Updated `Orchestrator._cleanup_finished_web_proxies()` and `sync_runs()` to stop proxies and skip scheduling for `archived` targets.
+  4. **Hackbot HQ UI (`hq-plugin/target.luau`, `hq-plugin/init.luau`):** Added a `Settings` tab in `target.luau` with live scope/rate/header/policy editing, Archive/Unarchive, and two-step Delete confirmation. Added a `Show archived` toggle and `Archived` badge in `init.luau`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/runtime/test_target_lifecycle.py` verifies legacy DB `'archived'` migration, full 13-table transactional delete under `PRAGMA foreign_keys=ON` with zero orphan rows, `hq.update_target` anti-AI guard & hash recomputation, CLI `hb hq edit|archive|unarchive|delete|show --include-archived`, live loopback `WebScopeProxy` hot-reload of scope exclusions/headers/`max_rps` + failure-safe SQLite error retention, and `Orchestrator` proxy cleanup on archive; (2) full `pytest`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with zero regressions; (3) `scripts/build-hb-zipapp.sh` builds and self-verifies cleanly.
+  - **FAIL:** Any red test, any FK error or orphaned row on `delete_target`, any fail-open proxy reload on SQLite error, or any architecture boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
