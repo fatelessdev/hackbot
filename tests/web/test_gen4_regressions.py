@@ -816,7 +816,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
             verdict="proved",
             reason="Proved",
             proof_artifacts_json=json.dumps({"proof_flows": ["flow_proof_1"], "control_flows": ["flow_ctrl_1"]}),
-            severity="high",
+            severity="medium",
             cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
             cwe="CWE-639",
         )

@@ -256,14 +256,12 @@ class Launcher:
             role_opts: dict[str, Any] = {}
             if str(t["surface_type"]) in ("web", "mobile"):
                 web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "variant_first_message"):
-                    custom = web_pipe.variant_first_message(
-                        self.cfg, self.store, run=run, target=t, base_text=text, work_path=work, notes_path=notes,
-                    )
-                    if custom:
-                        text = custom
-                if hasattr(web_pipe, "variant_role_options"):
-                    role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
+                custom = web_pipe.variant_first_message(
+                    self.cfg, self.store, run=run, target=t, base_text=text, work_path=work, notes_path=notes,
+                )
+                if custom:
+                    text = custom
+                role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
                 if role == "final_gate":
                     text += await self._final_gate_candidate_prompt(tid, run)
                 prog = self.store.get_program(str(t["program_id"]))
