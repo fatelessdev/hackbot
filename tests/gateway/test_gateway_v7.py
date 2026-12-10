@@ -18,7 +18,8 @@ from hackbot.surfaces.code import buildrunner
 from hackbot.gateway import ops as hbops
 from hackbot.surfaces.code import seeds
 from hackbot.surfaces.code import workcopy
-from hackbot.surfaces.code.cache import program_cache_dir, role_sandbox
+from hackbot.core.paths import program_cache_dir
+from hackbot.surfaces.code.driver import CodeSurfaceDriver
 from hackbot.core.config import HackbotConfig
 from hackbot.gateway.server import GatewayHandler
 from hackbot.core.models import Run
@@ -109,7 +110,6 @@ def env(tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path, monkeypatch: p
     handler.admission = buildrunner.BuildAdmission(
         buildrunner.ProfileStore(tmp_cfg.var_dir / "build-profiles.json"), mem_available=lambda: 16 * GIB
     )
-    monkeypatch.setattr(buildrunner, "peer_pid", lambda sock: 4242)
     monkeypatch.setattr(buildrunner, "scope_of", lambda pid: tmp_path / "hackbot-builds.slice" / "run-x.scope")
     monkeypatch.setattr(buildrunner.ScopeWatch, "open", classmethod(lambda cls, scope: FakeWatch(scope)))
 
@@ -340,7 +340,7 @@ def test_the_seed_is_built_once_and_each_role_folder_starts_from_a_copy(env, tmp
     first = build(handler, "prover", work, ["cargo", "test"], 0)
     assert first["exit_code"] == 0, first
     assert any("waiting for the seed build" in n for n in first["notes"]) and any("copy of the seed" in n for n in first["notes"])
-    spec = role_sandbox(handler.config, store, TID, "prover")
+    spec = CodeSurfaceDriver().role_sandbox(handler.config, store, TID, "prover")
     prover, prover_cache = Path(spec["cargoTargetDir"]), Path(spec["cacheDir"])
     seed = prover.parent / "seed"
     assert (seed / "built-by").read_text() == "seed\n"
@@ -385,8 +385,8 @@ def test_host_agents_sandbox_spec_and_scope(env) -> None:
         # Its own build folder and its own /opt/hb-cache, both outside the program cache.
         assert spec["cargoTargetDir"] == str(handler.config.var_dir / "build-targets" / "prg_acme" / role)
         assert spec["cacheDir"] == str(handler.config.var_dir / "build-targets" / "prg_acme" / f"{role}-cache")
-    assert role_sandbox(handler.config, store, TID, "scout_lead")["cacheDir"] == str(program_cache_dir(handler.config.var_dir, "prg_acme"))
-    prover = role_sandbox(handler.config, store, TID, "prover")
+    assert CodeSurfaceDriver().role_sandbox(handler.config, store, TID, "scout_lead")["cacheDir"] == str(program_cache_dir(handler.config.var_dir, "prg_acme"))
+    prover = CodeSurfaceDriver().role_sandbox(handler.config, store, TID, "prover")
     assert str(shared) in prover["readOnlyRoots"] and str(shared) not in prover["writableRoots"]
     scope = call(handler, "prover", "scope")
     assert scope["ok"] and scope["program"] == "acme" and scope["reporting_bar"]

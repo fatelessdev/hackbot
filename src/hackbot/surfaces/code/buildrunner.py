@@ -4,15 +4,15 @@ Every ``Execute`` of agents 2, 3 and 4 runs in its own transient systemd user
 scope under ``hackbot-builds.slice`` (Daemon wraps bubblewrap in
 ``systemd-run --user --scope --collect --quiet --slice=hackbot-builds.slice``).
 The gateway admits each ``hb build`` command against available memory, caps
-the caller's scope, and records the command's peak per (target, command).
+the build's scope, and records the command's peak per (target, command).
 
-Host side (gateway): ``peer_pid``, ``scope_of``, ``ScopeWatch``,
-``set_scope_limits``/``set_scope_limits_async``, ``ProfileStore``,
-``BuildAdmission``, ``normalize_command``, ``slice_safety_net``.
+Host side (gateway): ``scope_of``, ``ScopeWatch``, ``set_scope_limits_async``,
+``ProfileStore``, ``BuildAdmission``, ``normalize_command``,
+``slice_safety_net``.
 
-Guest side (``hb build`` inside the sandbox): ``run_guest_command``,
-``looks_split``. The guest side runs inside bubblewrap with only the standard
-library, so this module imports nothing from the rest of Hackbot.
+CLI helper (``hb build``): ``looks_split``. ``hb build`` runs inside
+bubblewrap with only the standard library, so this module imports nothing
+from the rest of Hackbot.
 """
 
 from __future__ import annotations
@@ -25,19 +25,13 @@ import os
 import re
 import select
 import shlex
-import signal
-import socket
-import struct
-import subprocess
-import sys
 import tempfile
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, Awaitable, Callable, NamedTuple, Sequence
+from typing import Awaitable, Callable, Sequence
 
 KIB = 1 << 10
 MIB = 1 << 20
@@ -67,26 +61,11 @@ NEAR_CAP_FRACTION = 0.95
 # Lower measurements pull the profile down by at most this fraction per run, so one small
 # incremental build after a clean build does not undo the clean build's peak.
 PROFILE_DECAY = 0.10
-OOM_SCORE_ADJ_CHILD = 500
-GUEST_KILL_GRACE_S = 5.0
 
 
 # ---------------------------------------------------------------------------
 # Host side: finding and capping the caller's scope
 # ---------------------------------------------------------------------------
-
-
-def peer_pid(sock: socket.socket) -> int:
-    """Host PID of the process on the other end of an AF_UNIX socket (SO_PEERCRED).
-
-    The kernel translates the PID into the reader's PID namespace, so a client inside
-    ``bwrap --unshare-all`` (its own PID namespace) is reported with its host PID.
-    """
-    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    pid, _uid, _gid = struct.unpack("3i", raw)
-    if pid <= 0:
-        raise OSError(errno.ESRCH, "socket peer has no PID in this namespace")
-    return pid
 
 
 def scope_of(
@@ -142,7 +121,7 @@ def _write_limits_cgroupfs(scope: Path, memory_max: int, swap_max: int) -> None:
     (scope / "memory.swap.max").write_text(f"{int(swap_max)}\n")
 
 
-def set_scope_limits(scope: Path, memory_max: int, swap_max: int) -> str:
+async def set_scope_limits_async(scope: Path, memory_max: int, swap_max: int) -> str:
     """Cap a scope's RAM and swap. Returns the method that worked: "systemctl" or "cgroupfs".
 
     ``systemctl --user set-property --runtime`` is preferred: systemd re-applies a unit's
@@ -150,18 +129,6 @@ def set_scope_limits(scope: Path, memory_max: int, swap_max: int) -> str:
     daemon-reload), and that resets a direct ``memory.max`` write back to ``max``.
     The direct write is used only when the user manager can't be reached.
     """
-    try:
-        res = subprocess.run(_limits_argv(scope, memory_max, swap_max), capture_output=True, timeout=10)
-        if res.returncode == 0:
-            return "systemctl"
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    _write_limits_cgroupfs(scope, memory_max, swap_max)
-    return "cgroupfs"
-
-
-async def set_scope_limits_async(scope: Path, memory_max: int, swap_max: int) -> str:
-    """Asyncio form of ``set_scope_limits`` for the gateway's event loop."""
     try:
         proc = await asyncio.create_subprocess_exec(
             *_limits_argv(scope, memory_max, swap_max),
@@ -179,26 +146,6 @@ async def set_scope_limits_async(scope: Path, memory_max: int, swap_max: int) ->
             await proc.wait()
     _write_limits_cgroupfs(scope, memory_max, swap_max)
     return "cgroupfs"
-
-
-def scope_oom_policy(scope: Path) -> str | None:
-    """The scope's systemd ``OOMPolicy`` ("stop", "continue", "kill"), or None when unknown.
-
-    With "stop" (systemd's default) systemd stops the whole scope as soon as the kernel
-    kills one process in it, so ``hb build`` dies with the compiler and can't call
-    ``build_release``; only the ``ScopeWatch`` cache then records the kill.
-    """
-    try:
-        res = subprocess.run(
-            ["systemctl", "--user", "show", "-p", "OOMPolicy", "--value", scope_unit(scope)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    value = res.stdout.strip()
-    return value or None
 
 
 @dataclass(frozen=True)
@@ -1091,178 +1038,8 @@ class BuildAdmission:
 
 
 # ---------------------------------------------------------------------------
-# Guest side (inside the sandbox)
+# CLI helper (hb build)
 # ---------------------------------------------------------------------------
-
-
-class GuestResult(NamedTuple):
-    exit_code: int
-    stdout: str
-    stderr: str
-    truncated: bool
-
-
-class _CappedBuffer:
-    """Keeps the first quarter and the last three quarters of ``cap`` bytes; errors sit at the end."""
-
-    def __init__(self, cap: int) -> None:
-        self.cap = max(0, cap)
-        self.head_cap = self.cap // 4
-        self.tail_cap = self.cap - self.head_cap
-        self.head = bytearray()
-        self.tail: deque[bytes] = deque()
-        self.tail_len = 0
-        self.dropped = 0
-
-    def add(self, data: bytes) -> None:
-        room = self.head_cap - len(self.head)
-        if room > 0:
-            self.head += data[:room]
-            data = data[room:]
-        if not data:
-            return
-        self.tail.append(data)
-        self.tail_len += len(data)
-        while self.tail_len > self.tail_cap and self.tail:
-            excess = self.tail_len - self.tail_cap
-            first = self.tail[0]
-            if len(first) <= excess:
-                self.tail.popleft()
-                self.tail_len -= len(first)
-                self.dropped += len(first)
-            else:
-                self.tail[0] = first[excess:]
-                self.tail_len -= excess
-                self.dropped += excess
-
-    def render(self) -> str:
-        middle = f"\n[... {self.dropped} bytes cut ...]\n".encode() if self.dropped else b""
-        return (bytes(self.head) + middle + b"".join(self.tail)).decode("utf-8", errors="replace")
-
-
-def _raise_oom_score_adj() -> None:
-    path = "/proc/self/oom_score_adj"
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except OSError:
-        return
-    try:
-        try:
-            current = int(os.read(fd, 32).decode().strip() or "0")
-        except ValueError:
-            current = 0
-        if current < OOM_SCORE_ADJ_CHILD:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, str(OOM_SCORE_ADJ_CHILD).encode())
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def _pump_stream(src: IO[bytes], buf: _CappedBuffer, sink: IO[bytes] | None) -> None:
-    while True:
-        chunk = src.read1(65536) if hasattr(src, "read1") else src.read(65536)
-        if not chunk:
-            break
-        buf.add(chunk)
-        if sink is not None:
-            try:
-                sink.write(chunk)
-                sink.flush()
-            except (OSError, ValueError):
-                sink = None
-
-
-def run_guest_command(
-    argv: Sequence[str],
-    cwd: str | os.PathLike[str],
-    output_cap_bytes: int,
-    *,
-    stream: bool = True,
-    stdout_sink: IO[bytes] | None = None,
-    stderr_sink: IO[bytes] | None = None,
-) -> GuestResult:
-    """Run a build command for ``hb build``; returns (exit_code, stdout, stderr, truncated).
-
-    - The child gets ``oom_score_adj`` +500 (raising needs no privilege), so at its scope's
-      memory cap the kernel kills the compiler, not ``hb build``.
-    - The child leads its own process group; SIGINT, SIGTERM and SIGHUP to ``hb build`` send
-      SIGTERM to that group, then SIGKILL after 5 s.
-    - stdout and stderr are each kept up to ``output_cap_bytes`` (first quarter and last three
-      quarters) and, with ``stream``, echoed to the terminal as they arrive.
-    - Exit code follows the shell: a child killed by signal N gives 128 + N (137 after an OOM kill).
-    """
-    if stream:
-        stdout_sink = stdout_sink if stdout_sink is not None else sys.stdout.buffer
-        stderr_sink = stderr_sink if stderr_sink is not None else sys.stderr.buffer
-    else:
-        stdout_sink = stderr_sink = None
-    out_buf, err_buf = _CappedBuffer(output_cap_bytes), _CappedBuffer(output_cap_bytes)
-    # The target's own build and test code (build.rs, Makefiles, test suites) is untrusted: it must not be able to
-    # speak to the gateway as the agent.
-    child_env = {k: v for k, v in os.environ.items() if k not in GATEWAY_ENV}
-    proc = subprocess.Popen(
-        list(argv),
-        cwd=os.fspath(cwd),
-        env=child_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        process_group=0,
-        preexec_fn=_raise_oom_score_adj,
-    )
-    killer: list[threading.Timer] = []
-
-    def _forward(signum: int, _frame: object) -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        if not killer:
-            def _hard_kill() -> None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
-            timer = threading.Timer(GUEST_KILL_GRACE_S, _hard_kill)
-            timer.daemon = True
-            timer.start()
-            killer.append(timer)
-
-    previous: dict[int, object] = {}
-    if threading.current_thread() is threading.main_thread():
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            previous[sig] = signal.signal(sig, _forward)
-    readers = [
-        threading.Thread(target=_pump_stream, args=(proc.stdout, out_buf, stdout_sink), daemon=True),
-        threading.Thread(target=_pump_stream, args=(proc.stderr, err_buf, stderr_sink), daemon=True),
-    ]
-    try:
-        for t in readers:
-            t.start()
-        rc = proc.wait()
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)  # type: ignore[arg-type]
-        for timer in killer:
-            timer.cancel()
-        # Anything the build left in its process group (a stray test server) goes with it;
-        # it would otherwise hold the pipes open and the readers would never finish. The
-        # kernel doesn't reuse a PID while it names a live process group, so this can't hit
-        # an unrelated process.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        for t in readers:
-            t.join(timeout=GUEST_KILL_GRACE_S)
-        for stream_ in (proc.stdout, proc.stderr):
-            if stream_ is not None:
-                stream_.close()
-    exit_code = 128 - rc if rc < 0 else rc
-    return GuestResult(exit_code, out_buf.render(), err_buf.render(), bool(out_buf.dropped or err_buf.dropped))
 
 
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh", "mksh"})
