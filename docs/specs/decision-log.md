@@ -1039,6 +1039,22 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** `tests/web/test_stage0_security.py` verifies `wrap_offline_argv(..., rw_binds=...)`, `bwrap --unshare-all --clearenv` wrapping with scrubbed `host_launch_env()` (no host canary secret or `$HOME`), fail-closed `unknowns` when `bwrap` is absent, and live loopback `WebScopeProxy` (`-proxy`) + `-fs`/`-cs`/`-cos` enforcement blocking excluded/logout/out-of-scope requests with `403` before any upstream packet is sent.
   - **FAIL:** Any unsandboxed decompiler execution when `bwrap` is missing, any host env/`$HOME` leak to `wakaru`/`jsluice`, or any out-of-scope/excluded/self-lockout request reaching an upstream host during Stage-0 `katana` crawling.
+## Turn 68 — Move Report Linter to `core/report_lint.py` with Blocking Egress Gates
+- **Primary Evidence:**
+  1. `lint_report_text()` lived in `src/hackbot/surfaces/web/ops.py` as an advisory helper only, preventing `runtime/` from importing it (violating `tests/test_architecture_boundaries.py`) and leaving `record_web_verdict`, `record_verdict`, `record_filing`, `Filer._file`, and `hq.decide` unguarded against leaked credentials and CVSS mismatches.
+  2. `_LINT_PATTERNS` false-positived on `/home/operator` (emitted by `core/redact.py`) and `CVSS v3.1` / `| CVSS | 3.1 |` labels while missing `Authorization: Basic`, `sk_live_`, `AKIA`, `ghp_`/`gho_`/`ghu_`/`ghs_`, `AIza`, `hb_`, URL-encoded `%` cookies, cross-line CVSS score/vector pairs, conflicting multi-vector reports, `CVSS:3.0/`, and malformed vectors.
+- **Changes Applied (Zero Fallbacks, Zero Legacy Re-Exports):**
+  1. **Canonical Secret Sharing & Explicit CVSS Errors (`src/hackbot/core/redact.py`, `src/hackbot/core/cvss.py`):** Exported canonical secret regex constants (adding `sk_live_` and `AIza`) from `core/redact.py` and added `UnsupportedCvssVersionError(CvssError)` in `core/cvss.py` so `CVSS:3.0/` and malformed vectors are distinguished explicitly instead of swallowed.
+  2. **Surface-Agnostic Core Linter (`src/hackbot/core/report_lint.py`):** Moved `lint_report_text`, `FLOW_ID_REF_RE`, and `format_lint_errors` into `core/report_lint.py` and deleted all legacy definitions from `surfaces/web/ops.py` with zero compatibility re-export. Exempted `/home/operator`, shared canonical secret patterns, detected URL-encoded `%` cookies, implemented document-level CVSS extraction (ignoring version labels, matching cross-line score/vector pairs, checking every vector for score/severity mismatch, vector conflicts, `unsupported_cvss_version`, and `invalid_cvss_vector`), and preserved advisory §8 `warnings` as non-blocking.
+  3. **Blocking Egress Gates (`surfaces/web/pipeline.py`, `runtime/pipeline.py`, `runtime/gate.py`, `runtime/hq.py`, `cli.py`):**
+     - `record_web_verdict` & `record_verdict`: redact/sync then lint before DB commit; raise `VerdictRefused` with line, kind, and snippet on any hard issue.
+     - `record_filing`: downgrade `SUBMIT_APPROVED` to `HOLD` with lint summary in `neon_note` and clear `auto_submit_after` if stored markdown fails lint.
+     - `Filer._file`: lint `polished_markdown` before `submitter.submit_or_stage`; on failure record `submit_note`, emit `not_filed`, notify operator, and skip submission.
+     - `hq.decide`: block `action == "approve"` with structured `issues` (without returning markdown or mutating status) while keeping `hold` and `dismiss` available.
+- **Merge follow-ups:** `record_web_verdict` lints the final report with `existing_flow_ids` = the target's `observations.flow_id` set (a cited `flow_…` that was never captured refuses the verdict as `nonexistent_flow_id`); `record_filing` sets `candidates.status='held'` whenever an `approve` is downgraded to `HOLD` by an egress gate (empty / below bar / lint), so HQ queue counts match `final_look`. Fixture fix: `test_cli_exit_code_1_..._final_gate_sync` labelled `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N` (6.5) as `high`; now `medium`. External check: both new tests in `tests/core/test_report_lint.py` fail with the follow-ups reverted and pass with them.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/core/test_report_lint.py`, `tests/core/test_cvss.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full runtime/web test suites pass with zero `lint_report_text` symbols remaining in `surfaces/web/ops.py`.
+  - **FAIL:** Any false positive on `/home/operator` or CVSS version labels, any secret/CVSS mismatch passing any of the 5 blocking gates, or any architecture boundary violation.
 
 ---
 
