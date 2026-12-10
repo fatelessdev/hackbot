@@ -161,7 +161,7 @@ def test_cli_status_json(tmp_path: Path) -> None:
     env["HACKBOT_VAR_DIR"] = str(tmp_path / "cli_var")
     env["HACKBOT_WORK_DIR"] = str(tmp_path / "cli_work")
     env["HACKBOT_BOUNTY_CHROME_DIR"] = str(tmp_path / "cli_data" / "bounty-chrome")
-    env["HACKBOT_SOCK"] = str(tmp_path / "nonexistent.sock")
+    env["HB_SOCKET"] = str(tmp_path / "nonexistent.sock")
     env.pop("HB_CAP_TOKEN", None)
     st = subprocess.run([sys.executable, "-m", "hackbot", "status", "--json"], cwd=repo_root, env=env, capture_output=True, text=True, check=True)
     out = json.loads(st.stdout)

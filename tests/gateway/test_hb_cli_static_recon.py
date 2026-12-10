@@ -59,17 +59,6 @@ def test_cli_ruleset_choices_match_gateway_allowlist() -> None:
         assert args.ruleset == name
 
 
-def test_import_helpers_match_cli(monkeypatch: pytest.MonkeyPatch, tmp_cfg: HackbotConfig) -> None:
-    client = RecordingClient()
-    monkeypatch.setattr(hb, "_default_client", lambda: client)
-    hb.static_semgrep("src", ruleset="python")
-    hb.static_slither("contracts")
-    assert client.calls == [
-        ("static", {"tool": "semgrep", "subpath": "src", "ruleset": "python"}),
-        ("static", {"tool": "slither", "subpath": "contracts"}),
-    ]
-
-
 def test_client_socket_timeout_covers_long_ops(tmp_cfg: HackbotConfig) -> None:
     client = hb.HbClient(config=tmp_cfg, timeout_s=300.0)
     assert client._timeout_for("fact") == 300.0

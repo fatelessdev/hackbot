@@ -125,6 +125,197 @@ def normalize_session_credentials(
     return cookies, headers, jwt_tok
 
 
+def read_gzipped_flow_json(flow_file_ref: str | Path) -> dict[str, Any]:
+    """Read and parse a gzipped JSON flow file from disk."""
+    fpath = Path(str(flow_file_ref))
+    if not fpath.is_file():
+        raise FileNotFoundError(f"flow file missing: {fpath}")
+    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+        raw = json.loads(gz.read())
+    if not isinstance(raw, dict):
+        raise ValueError(f"flow file {fpath} did not contain a JSON object")
+    return raw
+
+
+def list_sessions_payload(
+    store: HuntStore,
+    target_id: str | None = None,
+    *,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """Canonical session serialization shared between gateway RPC and host-mode CLI."""
+    jp_mod = load_surface_module("web", "jwt_proto")
+    rows = store.list_sessions(target_id)
+    actor_filter = str(actor or "").strip().lower()
+    sessions: list[dict[str, Any]] = []
+    for r in rows:
+        if actor_filter and str(r["actor_profile"]).lower() != actor_filter:
+            continue
+        auth = jp_mod.describe_session_auth(r)
+        ck = safe_json_loads(r["cookies_json"], {}) if "cookies_json" in r.keys() else {}
+        hd = safe_json_loads(r["headers_json"], {}) if "headers_json" in r.keys() else {}
+        sessions.append(
+            {
+                "session_id": r["session_id"],
+                "target_id": r["target_id"],
+                "actor": r["actor_profile"],
+                "actor_profile": r["actor_profile"],
+                "status": r["status"] if "status" in r.keys() else "valid",
+                "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
+                "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
+                "has_jwt": bool(r["jwt_raw"]),
+                "expires_at": r["expires_at"],
+                "updated_at": r["updated_at"],
+                "auth": auth,
+            }
+        )
+    return {"ok": True, "target_id": target_id, "sessions": sessions}
+
+
+def extract_session_credentials_from_flow(
+    raw: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, str], str | None, list[str]]:
+    """Extract actor cookies/bearer token/request auth from a parsed observation flow dict."""
+    cookies: dict[str, str] = {}
+    headers: dict[str, str] = {}
+    jwt_raw: str | None = None
+    extracted_from: list[str] = []
+
+    resp_hdrs = raw.get("response_headers") or raw.get("headers") or {}
+    req_hdrs = raw.get("request_headers") or {}
+    if isinstance(resp_hdrs, dict):
+        for hk, hv in resp_hdrs.items():
+            if str(hk).lower() != "set-cookie":
+                continue
+            vals = hv if isinstance(hv, list) else [str(hv)]
+            for sc in vals:
+                # Handle comma-joined or single Set-Cookie values carefully (Expires=..., GMT contains a comma).
+                for part in re.split(r",\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)", str(sc)):
+                    pair = part.split(";", 1)[0].strip()
+                    ck, sep, cv = pair.partition("=")
+                    ck = ck.strip()
+                    if sep and ck and cv.strip():
+                        cookies[ck] = cv.strip()
+            if cookies:
+                extracted_from.append("response.set-cookie")
+
+    resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
+    if isinstance(resp_body, str) and resp_body.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(resp_body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            candidates = [parsed]
+            for subk in ("data", "auth", "session", "result", "user"):
+                if isinstance(parsed.get(subk), dict):
+                    candidates.append(parsed[subk])
+            for obj in candidates:
+                for tk in ("access_token", "accessToken", "token", "jwt", "id_token", "idToken", "session_token"):
+                    tv = obj.get(tk)
+                    if isinstance(tv, str) and len(tv.strip()) >= 12:
+                        tok = tv.strip()
+                        headers["Authorization"] = f"Bearer {tok}"
+                        if tok.count(".") >= 2:
+                            jwt_raw = tok
+                        extracted_from.append(f"response.json.{tk}")
+                        break
+                if "Authorization" in headers:
+                    break
+
+    if not cookies and not headers and isinstance(req_hdrs, dict):
+        for hk, hv in req_hdrs.items():
+            low = str(hk).lower()
+            if low == "cookie":
+                for part in str(hv).split(";"):
+                    ck, sep, cv = part.partition("=")
+                    ck = ck.strip()
+                    if sep and ck and cv.strip():
+                        cookies[ck] = cv.strip()
+                if cookies:
+                    extracted_from.append("request.cookie")
+            elif low == "authorization" and str(hv).strip():
+                headers["Authorization"] = str(hv).strip()
+                if str(hv).lower().startswith("bearer "):
+                    cand = str(hv)[7:].strip()
+                    if cand.count(".") >= 2:
+                        jwt_raw = cand
+                extracted_from.append("request.authorization")
+
+    return cookies, headers, jwt_raw, extracted_from
+
+
+def import_session_from_flow(
+    store: HuntStore,
+    *,
+    target_id: str | None,
+    raw_actor: str,
+    flow_id: str,
+    flow_loader: Callable[[Any], dict[str, Any] | None] | None = None,
+    save_fn: Callable[[str, str, dict[str, str], dict[str, str], str | None], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Import actor session credentials from a captured flow_id (shared by gateway and host CLI)."""
+    try:
+        actor = validate_actor_profile(raw_actor)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    fid = str(flow_id or "").strip()
+    if not fid:
+        return {"ok": False, "error": "session_import requires `flow_id`"}
+    obs = store.get_observation(fid)
+    if not obs or (target_id is not None and str(obs["target_id"]) != target_id):
+        return {"ok": False, "error": f"flow {fid!r} not found for this target"}
+    resolved_tid = str(obs["target_id"])
+    fref = str(obs["flow_file_ref"] or "")
+    if not fref or not Path(fref).is_file():
+        return {"ok": False, "error": f"flow file for {fid!r} is missing"}
+    loader = flow_loader or read_gzipped_flow_json
+    try:
+        raw = loader(fref)
+        if not isinstance(raw, dict):
+            raise ValueError("flow payload is not a JSON object")
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"failed reading flow {fid!r}: {exc}"}
+
+    cookies, headers, jwt_raw, extracted_from = extract_session_credentials_from_flow(raw)
+    if not cookies and not headers and not jwt_raw:
+        return {
+            "ok": False,
+            "error": f"no Set-Cookie, JSON bearer token, or request auth found in {fid!r}",
+        }
+    if save_fn is not None:
+        res = save_fn(resolved_tid, actor, cookies, headers, jwt_raw)
+    else:
+        store.save_session(
+            resolved_tid,
+            actor,
+            cookies=cookies,
+            headers=headers,
+            jwt_raw=jwt_raw,
+            status="valid",
+        )
+        jp_mod = load_surface_module("web", "jwt_proto")
+        auth_meta = jp_mod.describe_session_auth({"jwt_raw": jwt_raw, "headers_json": json.dumps(headers)})
+        res = {
+            "ok": True,
+            "target_id": resolved_tid,
+            "actor": actor,
+            "status": "valid",
+            "cookie_names": sorted(cookies.keys()),
+            "header_names": sorted(headers.keys()),
+            "has_jwt": bool(jwt_raw),
+            **(
+                {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
+                if auth_meta.get("auth_kind") == "jwt"
+                else {}
+            ),
+        }
+    if res.get("ok"):
+        res["flow_id"] = fid
+        res["extracted_from"] = extracted_from
+    return res
+
+
 _WAF_HOST_MARKERS = (
     "attention required! | cloudflare",
     "cf-chl",
@@ -545,11 +736,12 @@ class GatewayHandler(V7Ops):
         """Merge the program's required (safe-harbor) headers with the actor's stored session (cookies / JWT /
         headers). Returns ``(headers, expired_error)``; ``expired_error`` is set when the actor's session is expired.
         Caller-supplied ``extra_headers`` never override the program's required safe-harbor marks."""
+        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
         headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
         sess = self.store.get_session(target_id, actor)
         if sess:
             sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired":
+            if sess_status == "expired" and not has_auth_override:
                 return headers, f"session_expired: actor {actor!r} session is expired (refresh before retrying)"
             headers.update(safe_json_loads(sess["headers_json"], {}))
             cookies = safe_json_loads(sess["cookies_json"], {})
@@ -565,6 +757,57 @@ class GatewayHandler(V7Ops):
                 headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
                 headers[k] = v
         return headers, None
+
+    def _read_flow_json(self, flow_file_ref: Any, *, raise_on_error: bool = False) -> dict[str, Any] | None:
+        if not flow_file_ref:
+            if raise_on_error:
+                raise FileNotFoundError("flow file ref is empty")
+            return None
+        try:
+            return read_gzipped_flow_json(flow_file_ref)
+        except (OSError, ValueError):
+            if raise_on_error:
+                raise
+            return None
+
+    def _execute_paced_http(
+        self,
+        run: dict[str, Any],
+        target_id: str,
+        actor: str,
+        method: str,
+        url: str,
+        body: str | None = None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a scoped HTTP request with single-retry pacing on normal ``host_rate_limit`` spacing."""
+        res = self._execute_scoped_http(
+            run,
+            target_id,
+            actor,
+            method,
+            url,
+            body,
+            extra_headers=extra_headers,
+            follow_redirects=follow_redirects,
+        )
+        if res.get("ok") is False and res.get("error") == "host_rate_limit":
+            wait_s = float(res.get("retry_after_s") or 0.0)
+            if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
+                time.sleep(wait_s + 0.05)
+                res = self._execute_scoped_http(
+                    run,
+                    target_id,
+                    actor,
+                    method,
+                    url,
+                    body,
+                    extra_headers=extra_headers,
+                    follow_redirects=follow_redirects,
+                )
+        return res
 
     def _preflight(self, payload: Any) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         """Return ``(op, run, early_response)``; *early_response* ends the request when set."""
@@ -663,24 +906,10 @@ class GatewayHandler(V7Ops):
                 return self._op_crawl(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
-            if op == "obs_get":
-                return self._op_obs(run, {**payload, "action": "get"})
-            if op == "obs_list":
-                return self._op_obs(run, {**payload, "action": "list"})
-            if op == "obs_jwt":
-                return self._op_obs(run, {**payload, "action": "jwt"})
             if op == "fact":
                 return self._op_fact(run, payload)
-            if op == "fact_add":
-                return self._op_fact(run, {**payload, "action": "add", "fact_kind": payload.get("kind") or payload.get("fact_kind") or "architecture", "summary": payload.get("text") or payload.get("summary") or ""})
-            if op == "fact_list":
-                return self._op_fact(run, {**payload, "action": "list"})
             if op == "obj":
                 return self._op_obj(run, payload)
-            if op == "obj_add":
-                return self._op_obj(run, {**payload, "action": "add", "canary_token": payload.get("canary") or payload.get("canary_token"), "read_verify_flow_id": payload.get("flow_id") or payload.get("read_verify_flow_id")})
-            if op == "obj_list":
-                return self._op_obj(run, {**payload, "action": "list"})
             if op == "session_list":
                 return self._op_session_list(run, payload)
             if op == "session_set":
@@ -743,26 +972,10 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
 
         has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
-        headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
+        headers, expired_err = self.assemble_session_headers(prog, target_id, actor, extra_headers)
+        if expired_err:
+            return {"ok": False, "error": expired_err}
         sess = self.store.get_session(target_id, actor)
-        if sess:
-            sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired" and not has_auth_override:
-                return {"ok": False, "error": f"session_expired: actor {actor!r} session is expired (refresh before retrying)"}
-            headers.update(safe_json_loads(sess["headers_json"], {}))
-            cookies = safe_json_loads(sess["cookies_json"], {})
-            if cookies and "Cookie" not in headers:
-                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
-            if sess["jwt_raw"] and "Authorization" not in headers:
-                headers["Authorization"] = f"Bearer {sess['jwt_raw']}"
-        if extra_headers:
-            # Case-blind, and never over the program's required headers (its safe-harbor marks).
-            required = {k.lower() for k in safe_json_loads(prog.get("required_headers_json"), {})}
-            for k, v in extra_headers.items():
-                if k.lower() in required:
-                    continue
-                headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
-                headers[k] = v
 
         # Every hop (including the first) is DNS-checked; every redirect hop is
         # re-checked against scope, the rate/WAF guard, and the request budget.
@@ -1005,10 +1218,8 @@ class GatewayHandler(V7Ops):
             obs = self.store.get_observation(str(flow_id))
             if not obs or str(obs["target_id"]) != tid:
                 return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
-            fpath = Path(str(obs["flow_file_ref"]))
-            if fpath.exists():
-                with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-                    raw = json.loads(gz.read())
+            raw = self._read_flow_json(obs["flow_file_ref"])
+            if raw is not None:
                 url = url or str(raw.get("url") or "")
                 method = str(raw.get("method") or obs["method"] or method)
                 if req_body is None:
@@ -1026,13 +1237,7 @@ class GatewayHandler(V7Ops):
                 if isinstance(body, str) and body.lstrip().startswith(("{", "["))
                 else None
             )
-            res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
-            if res.get("ok") is False and res.get("error") == "host_rate_limit":
-                wait_s = float(res.get("retry_after_s") or 0.0)
-                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
-                    time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
-            return res
+            return self._execute_paced_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
 
         if mode in ("id_swap", "matrix", "soft404", "error-precedence") and not url.strip():
             return {
@@ -1169,7 +1374,7 @@ class GatewayHandler(V7Ops):
             if body is not None and not any(k.lower() == "content-type" for k in merged_hdrs):
                 if body.lstrip().startswith(("{", "[")):
                     merged_hdrs["Content-Type"] = "application/json"
-            res = self._execute_scoped_http(
+            return self._execute_paced_http(
                 run,
                 tid,
                 a,
@@ -1179,21 +1384,6 @@ class GatewayHandler(V7Ops):
                 extra_headers=merged_hdrs or None,
                 follow_redirects=False,
             )
-            if res.get("ok") is False and res.get("error") == "host_rate_limit":
-                wait_s = float(res.get("retry_after_s") or 0.0)
-                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
-                    time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(
-                        run,
-                        tid,
-                        a,
-                        m,
-                        u,
-                        body,
-                        extra_headers=merged_hdrs or None,
-                        follow_redirects=False,
-                    )
-            return res
 
         # Mode 1: JSON body mutation replay (`ParameterSweeper.replay_set`)
         mutations = payload.get("mutations")
@@ -1483,16 +1673,14 @@ class GatewayHandler(V7Ops):
             except OSError:
                 pass
         flow_payload: dict[str, Any] = {}
-        fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
         max_chars = 32_768
         raw_req_str: str | None = None
         raw_resp_str = ""
         actual_body_len: Any = obs_dict.get("body_len")
         truncated = False
-        if fpath.is_file():
+        raw = self._read_flow_json(obs_dict.get("flow_file_ref"))
+        if raw is not None:
             try:
-                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                    raw = json.loads(gz.read())
                 if isinstance(raw, dict):
                     req_body = raw.get("request_body")
                     resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
@@ -1685,20 +1873,14 @@ class GatewayHandler(V7Ops):
                     scanned_truncated = True
                     break
                 scanned_bodies += 1
-                fpath = Path(str(d_full.get("flow_file_ref") or ""))
+                raw = self._read_flow_json(d_full.get("flow_file_ref"))
                 body_text = ""
-                if fpath.is_file():
-                    try:
-                        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                            raw = json.loads(gz.read())
-                        if isinstance(raw, dict):
-                            rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                            req_b = raw.get("request_body")
-                            resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                            req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
-                            body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
-                    except (OSError, ValueError):
-                        body_text = ""
+                if isinstance(raw, dict):
+                    rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                    req_b = raw.get("request_body")
+                    resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                    req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
+                    body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
                 if not body_fn(body_text):
                     continue
             d_clean = {k: v for k, v in d_full.items() if k != "flow_file_ref"}
@@ -1798,33 +1980,7 @@ class GatewayHandler(V7Ops):
         return {"ok": True, "facts": [dict(r) for r in rows]}
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        tid = str(run["target_id"])
-        jp_mod = load_surface_module("web", "jwt_proto")
-        rows = self.store.conn.execute(
-            "SELECT session_id, actor_profile, status, cookies_json, headers_json, jwt_raw, expires_at, updated_at "
-            "FROM sessions WHERE target_id=? ORDER BY actor_profile",
-            (tid,),
-        ).fetchall()
-        sessions = []
-        for r in rows:
-            auth = jp_mod.describe_session_auth(r)
-            ck = safe_json_loads(r["cookies_json"], {}) if "cookies_json" in r.keys() else {}
-            hd = safe_json_loads(r["headers_json"], {}) if "headers_json" in r.keys() else {}
-            sessions.append(
-                {
-                    "session_id": r["session_id"],
-                    "actor": r["actor_profile"],
-                    "actor_profile": r["actor_profile"],
-                    "status": r["status"] if "status" in r.keys() else "valid",
-                    "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
-                    "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-                    "has_jwt": bool(r["jwt_raw"]),
-                    "expires_at": r["expires_at"],
-                    "updated_at": r["updated_at"],
-                    "auth": auth,
-                }
-            )
-        return {"ok": True, "target_id": tid, "sessions": sessions}
+        return list_sessions_payload(self.store, str(run["target_id"]))
 
     def _op_session_set(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
@@ -1900,110 +2056,22 @@ class GatewayHandler(V7Ops):
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_import refused (run belongs to {tid}, not {target_hint})"}
-        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
-        try:
-            actor = validate_actor_profile(raw_actor)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        fid = str(payload.get("flow_id") or "").strip()
-        if not fid:
-            return {"ok": False, "error": "session_import requires `flow_id`"}
-        obs = self.store.get_observation(fid)
-        if not obs or str(obs["target_id"]) != tid:
-            return {"ok": False, "error": f"flow {fid!r} not found for this target"}
-        fpath = Path(str(obs["flow_file_ref"] or ""))
-        if not fpath.is_file():
-            return {"ok": False, "error": f"flow file for {fid!r} is missing"}
-        try:
-            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                raw = json.loads(gz.read())
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"failed reading flow {fid!r}: {exc}"}
-
-        cookies: dict[str, str] = {}
-        headers: dict[str, str] = {}
-        jwt_raw: str | None = None
-        extracted_from: list[str] = []
-
-        resp_hdrs = raw.get("response_headers") or raw.get("headers") or {}
-        req_hdrs = raw.get("request_headers") or {}
-        if isinstance(resp_hdrs, dict):
-            for hk, hv in resp_hdrs.items():
-                if str(hk).lower() != "set-cookie":
-                    continue
-                vals = hv if isinstance(hv, list) else [str(hv)]
-                for sc in vals:
-                    # Handle comma-joined or single Set-Cookie values carefully (Expires=..., GMT contains a comma).
-                    for part in re.split(r",\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)", str(sc)):
-                        pair = part.split(";", 1)[0].strip()
-                        ck, sep, cv = pair.partition("=")
-                        ck = ck.strip()
-                        if sep and ck and cv.strip():
-                            cookies[ck] = cv.strip()
-                if cookies:
-                    extracted_from.append("response.set-cookie")
-
-        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-        if isinstance(resp_body, str) and resp_body.lstrip().startswith("{"):
-            try:
-                parsed = json.loads(resp_body)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                candidates = [parsed]
-                for subk in ("data", "auth", "session", "result", "user"):
-                    if isinstance(parsed.get(subk), dict):
-                        candidates.append(parsed[subk])
-                for obj in candidates:
-                    for tk in ("access_token", "accessToken", "token", "jwt", "id_token", "idToken", "session_token"):
-                        tv = obj.get(tk)
-                        if isinstance(tv, str) and len(tv.strip()) >= 12:
-                            tok = tv.strip()
-                            headers["Authorization"] = f"Bearer {tok}"
-                            if tok.count(".") >= 2:
-                                jwt_raw = tok
-                            extracted_from.append(f"response.json.{tk}")
-                            break
-                    if "Authorization" in headers:
-                        break
-
-        if not cookies and not headers and isinstance(req_hdrs, dict):
-            for hk, hv in req_hdrs.items():
-                low = str(hk).lower()
-                if low == "cookie":
-                    for part in str(hv).split(";"):
-                        ck, sep, cv = part.partition("=")
-                        ck = ck.strip()
-                        if sep and ck and cv.strip():
-                            cookies[ck] = cv.strip()
-                    if cookies:
-                        extracted_from.append("request.cookie")
-                elif low == "authorization" and str(hv).strip():
-                    headers["Authorization"] = str(hv).strip()
-                    if str(hv).lower().startswith("bearer "):
-                        cand = str(hv)[7:].strip()
-                        if cand.count(".") >= 2:
-                            jwt_raw = cand
-                    extracted_from.append("request.authorization")
-
-        if not cookies and not headers and not jwt_raw:
-            return {
-                "ok": False,
-                "error": f"no Set-Cookie, JSON bearer token, or request auth found in {fid!r}",
-            }
-        res = self._op_session_set(
-            run,
-            {
-                "actor": actor,
-                "cookies": cookies,
-                "headers": headers,
-                "jwt_raw": jwt_raw,
-            },
+        return import_session_from_flow(
+            self.store,
+            target_id=tid,
+            raw_actor=str(payload.get("actor") or payload.get("actor_profile") or ""),
+            flow_id=str(payload.get("flow_id") or ""),
+            flow_loader=lambda ref: self._read_flow_json(ref, raise_on_error=True),
+            save_fn=lambda _tid, actor, cookies, headers, jwt_raw: self._op_session_set(
+                run,
+                {
+                    "actor": actor,
+                    "cookies": cookies,
+                    "headers": headers,
+                    "jwt_raw": jwt_raw,
+                },
+            ),
         )
-        if res.get("ok"):
-            res["flow_id"] = fid
-            res["extracted_from"] = extracted_from
-        return res
 
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
@@ -2013,11 +2081,7 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": f"cross-target session_check refused (run belongs to {tid}, not {target_hint})"}
         if target_hint and not target_hint.startswith("tgt_") and not actor_raw:
             actor_raw = target_hint
-        res = self._op_session_list(run, payload)
-        actor_filter = actor_raw.lower()
-        if actor_filter:
-            res["sessions"] = [s for s in res["sessions"] if str(s["actor_profile"]).lower() == actor_filter]
-        return res
+        return list_sessions_payload(self.store, tid, actor=actor_raw or None)
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         race_mod = load_surface_module("web", "race")

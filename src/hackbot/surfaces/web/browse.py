@@ -980,29 +980,16 @@ class OpencodeBrowseDriver:
         if wall:
             return {"submitted": False, "wall_detected": wall, "page_text": page_text}
 
-        # Populate title/description via browse execute (or keep draft open for human submit if click_submit=False)
-        fill_script = (
-            f"const fields = {json.dumps(fields, ensure_ascii=True)};\n"
-            f"const clickSubmit = {json.dumps(bool(click_submit))};\n"
-            "return { staged: true, url: location.href, submitted: clickSubmit };\n"
-        )
-        exec_cmd = [self.browse_bin, "execute", "--code", fill_script] + (["--tab", tab_id] if tab_id else [])
-        ex = self.cmd_runner(exec_cmd, timeout=self.timeout_s)
-        ex_text = (ex.stdout or "").strip()
-        wall_after = detect_captcha_or_auth_wall(ex_text)
-        if wall_after:
-            return {"submitted": False, "wall_detected": wall_after, "page_text": ex_text}
-        parsed: dict[str, Any] = {}
-        try:
-            parsed = json.loads(ex_text) if ex_text else {}
-        except ValueError:
-            parsed = {}
-        return {
-            "submitted": bool(click_submit and ex.returncode == 0 and parsed.get("submitted", True)),
-            "submission_url": str(parsed.get("url") or platform_url),
-            "draft_url": str(parsed.get("url") or platform_url),
+        # Fail closed: automated form submission is not implemented for OpencodeBrowseDriver.
+        out: dict[str, Any] = {
+            "submitted": False,
+            "submission_url": None,
+            "draft_url": platform_url,
             "page_text": page_text,
         }
+        if click_submit:
+            out["reason"] = "auto_submit_not_implemented"
+        return out
 
 
 class BountyChromeSubmitter:
@@ -1071,5 +1058,5 @@ class BountyChromeSubmitter:
         return {
             "status": "staged_draft",
             "submission_url": res.get("draft_url") or url,
-            "reason": "Draft populated in dedicated bounty-chrome",
+            "reason": str(res.get("reason") or "Draft populated in dedicated bounty-chrome"),
         }

@@ -946,6 +946,23 @@
 
 ---
 
+## Turn 68 — In-Place Helper Consolidation & Legacy Shim Removal
+- **Primary Evidence (Codebase Audit Across `gateway/`, `cli.py`, `core/`, `runtime/`, `surfaces/web/`):**
+  1. `gateway/ops.py` & `gateway/server.py` carried 11 redundant flat RPC op aliases (`candidate_add`, `candidate_amend`, `candidate_list`, `candidate_show`, `obs_get`, `obs_list`, `obs_jwt`, `fact_add`, `fact_list`, `obj_add`, `obj_list`) with an unreachable `obs_jwt` branch, 4 duplicated inline `gzip.open` flow readers, 2 duplicated `host_rate_limit` retry loops, and an inline copy of `assemble_session_headers` inside `_execute_scoped_http`.
+  2. `cli.py` carried 11 dead module-level RPC wrappers and diverged host-mode `hb session list`/`check` schemas (omitting `hb session import`, `session_id`, `cookie_names`, `header_names`, `has_jwt`, `auth`, `target_id`).
+  3. Socket & IPC env vars drifted across `HB_SOCKET`, `HACKBOT_SOCK`, `HACKBOT_SOCKET`, `ZERON_IPC_PORT`, `ZERON_ENGINE_PORT`, and `ipc_fallback_port`; `core/config.py` kept unused `BWRAP_DENY_READ_PATHS`/`NEUTRAL_CACHE_MOUNTS`; `runtime/ipc.py:build_workstream_launch_options` dropped `hb_stop_hook`.
+  4. `core/store.py` ran ~200 LOC of pre-v8 table-rebuild migrations on every open; `surfaces/web/coverage.py` overwrote target-level `coverage_gaps_json` and stamped `scout_ended_at` across sibling web roles; `surfaces/web/browse.py:OpencodeBrowseDriver.inspect_and_fill_report` returned `submitted: True` from a no-op script.
+- **Changes Applied (Zero Fallbacks, Zero Shims, 1:1 Parity):**
+  1. **Gateway Consolidation (`gateway/ops.py`, `gateway/server.py`):** Deleted all 11 flat RPC op aliases; added `read_gzipped_flow_json` + `GatewayHandler._read_flow_json` across all 4 flow-read sites, `GatewayHandler._execute_paced_http` for `_op_sweep`/`_op_probe`, and delegated `_execute_scoped_http` directly to `assemble_session_headers` (preserving Turn-65 multi-auth override isolation).
+  2. **CLI & Session Unification (`cli.py`, `gateway/server.py`):** Deleted all 11 dead CLI wrappers; shared `list_sessions_payload` and `import_session_from_flow` between gateway RPC and host-mode `hb session list|check|import`.
+  3. **Config, IPC & Store Cleanup (`core/config.py`, `core/store.py`, `runtime/ipc.py`, `runtime/runner.py`):** Standardized exclusively on `HB_SOCKET` and `ZERON_IPC_PORT` (deleting `HACKBOT_SOCK`, `HACKBOT_SOCKET`, `ZERON_ENGINE_PORT`, `ipc_fallback_port`), deleted `BWRAP_DENY_READ_PATHS`/`NEUTRAL_CACHE_MOUNTS`, forwarded `hb_stop_hook` in `build_workstream_launch_options`, and deleted all 5 pre-v8 `HuntStore` migration helpers with fail-fast `PRAGMA user_version` enforcement.
+  4. **Role-Isolated Web Coverage & Fail-Closed Browser B (`surfaces/web/coverage.py`, `surfaces/web/browse.py`):** Scoped web coverage persistence by role under `coverage_gaps_json.by_role` (only stamping `scout_ended_at` for primary `web_deep`/`default`, keeping `runtime/hq.py` readable); replaced `OpencodeBrowseDriver.inspect_and_fill_report` no-op script with fail-closed `submitted: False` + `reason: "auto_submit_not_implemented"`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/test_helper_consolidation.py` verifies zero legacy symbols in `src/hackbot/`, shared gateway helpers across all call sites, host/gateway `hb session` schema parity + `import`, `HB_SOCKET` + `ZERON_IPC_PORT` + `hbStopHook` forwarding, multi-role web coverage isolation, fail-closed `OpencodeBrowseDriver` + `Filer._file`, and fail-fast `PRAGMA user_version`; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full `pytest` pass with zero regressions.
+  - **FAIL:** Any legacy alias/wrapper/env var/migration remaining in `src/hackbot/`, any AST boundary violation, any session schema mismatch, any sibling web role overwrite, or any `auto_submitted_neon` from `OpencodeBrowseDriver`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

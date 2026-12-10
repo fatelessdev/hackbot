@@ -89,25 +89,6 @@ SEMGREP_RULESETS: dict[str, tuple[str, ...]] = {
     "secrets": ("generic/secrets",),
 }
 
-BWRAP_DENY_READ_PATHS: tuple[str, ...] = (
-    "~/.daemon",
-    "~/.local/share/hackbot",
-    "~/hackbot/var",
-    "~/.factory",
-    "~/.ssh",
-    "~/.aws",
-    "~/.gnupg",
-    "~/.config",
-)
-
-NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
-    ("~/.rustup", "/opt/hb-cache/rustup", "RUSTUP_HOME"),
-    ("~/.cargo", "/opt/hb-cache/cargo", "CARGO_HOME"),
-    ("~/go/pkg/mod", "/opt/hb-cache/gomod", "GOMODCACHE"),
-    ("~/.foundry", "/opt/hb-cache/foundry", "FOUNDRY_DIR"),
-    ("~/go/bin", "/opt/hb-cache/gobin", "GOBIN"),
-)
-
 
 def restrict_tool_ids_for(
     role: str = "agent",
@@ -157,7 +138,7 @@ def _daemon_data_dir() -> Path:
 
 
 def _daemon_ipc_port() -> int:
-    raw = os.environ.get("ZERON_IPC_PORT") or os.environ.get("ZERON_ENGINE_PORT")
+    raw = os.environ.get("ZERON_IPC_PORT")
     try:
         return int(raw) if raw else DAEMON_ENGINE_PORT
     except ValueError:
@@ -220,9 +201,7 @@ class HackbotConfig:
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parents[3])))
     )
     gateway_socket_path: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK") or "/run/hackbot/hb.sock"
-        )
+        default_factory=lambda: Path(os.environ.get("HB_SOCKET") or "/run/hackbot/hb.sock")
     )
     data_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_DATA_DIR", str(Path.home() / ".local" / "share" / "hackbot")))
@@ -249,7 +228,6 @@ class HackbotConfig:
     )
     ipc_host: str = "127.0.0.1"
     ipc_port: int = field(default_factory=_daemon_ipc_port)
-    ipc_fallback_port: int = 27654
 
     # Live Stage-0 deterministic collector (enabled by live `hb orchestrator` or HACKBOT_STAGE0_LIVE=1;
     # defaults False for direct HackbotConfig() unit tests so offline tests never hit the network).

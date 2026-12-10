@@ -61,7 +61,7 @@ class HbClient:
         config: HackbotConfig | None = None,
     ) -> None:
         self.config = config or get_config()
-        sock_env = os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK")
+        sock_env = os.environ.get("HB_SOCKET")
         self.socket_path = Path(socket_path) if socket_path else Path(sock_env or self.config.gateway_socket_path)
         self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
@@ -162,91 +162,6 @@ class HbConnection:
         if not resp.get("ok"):
             raise HbError(str(resp.get("error") or "gateway call failed"), payload=resp)
         return resp
-
-
-# ---------------------------------------------------------------------------- import helpers
-def _default_client() -> HbClient:
-    return HbClient()
-
-
-def status() -> dict[str, Any]:
-    return _default_client().call("status")
-
-
-def sweep(
-    url: str,
-    *,
-    mode: str = "id_swap",
-    method: str = "GET",
-    actor_owner: str = "user_a",
-    actor_probe: str = "user_b",
-) -> dict[str, Any]:
-    return _default_client().call(
-        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe
-    )
-
-
-def obs_list(*, limit: int = 50) -> dict[str, Any]:
-    return _default_client().call("obs", action="list", limit=limit)
-
-
-def obs_get(flow_id: str) -> dict[str, Any]:
-    return _default_client().call("obs", action="get", flow_id=flow_id)
-
-
-def fact_brief() -> dict[str, Any]:
-    return _default_client().call("fact", action="brief")
-
-
-def fact_add(
-    fact_kind: str,
-    summary: str,
-    *,
-    commit_sha: str | None = None,
-    proof_flow_id: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "fact", action="add", fact_kind=fact_kind, summary=summary, commit_sha=commit_sha, proof_flow_id=proof_flow_id
-    )
-
-
-def fact_list(query: str = "*") -> dict[str, Any]:
-    return _default_client().call("fact", action="list", query=query)
-
-
-def obj_list(*, actor: str | None = None) -> dict[str, Any]:
-    return _default_client().call("obj", action="list", actor=actor)
-
-
-def obj_add(
-    entity_type: str,
-    field_name: str,
-    value: str,
-    *,
-    actor: str = "user_a",
-    parent_org_id: str | None = None,
-    signup_email: str | None = None,
-    researcher_handle: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "obj",
-        action="add",
-        entity_type=entity_type,
-        field_name=field_name,
-        value=value,
-        actor=actor,
-        parent_org_id=parent_org_id,
-        signup_email=signup_email,
-        researcher_handle=researcher_handle,
-    )
-
-
-def static_semgrep(subpath: str, *, ruleset: str = "default") -> dict[str, Any]:
-    return _default_client().call("static", tool="semgrep", subpath=subpath, ruleset=ruleset)
-
-
-def static_slither(subpath: str) -> dict[str, Any]:
-    return _default_client().call("static", tool="slither", subpath=subpath)
 
 
 # ---------------------------------------------------------------------------- host helpers
@@ -379,7 +294,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         surface = str(t["surface_type"])
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
-            sock_env = os.environ.get("HACKBOT_SOCKET")
+            sock_env = os.environ.get("HB_SOCKET")
             sock_to_check: Path | None = (
                 Path(args.socket)
                 if getattr(args, "socket", None)
@@ -944,26 +859,24 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
     from hackbot.core.store import HuntStore, validate_actor_profile
-    from hackbot.gateway.server import normalize_session_credentials
+    from hackbot.gateway.server import (
+        import_session_from_flow,
+        list_sessions_payload,
+        normalize_session_credentials,
+    )
 
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         if args.sub == "list":
-            rows = store.list_sessions(args.target)
-            return {
-                "ok": True,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "expires_at": r["expires_at"],
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+            return list_sessions_payload(store, args.target)
+        if args.sub == "import":
+            return import_session_from_flow(
+                store,
+                target_id=getattr(args, "target", None),
+                raw_actor=args.actor,
+                flow_id=args.from_flow,
+            )
         if args.sub == "set":
             if not args.actor:
                 raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value]")
@@ -1000,23 +913,7 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
         if args.sub == "check":
             if not args.target:
                 raise HbError("usage on host: hb session check <target> [--actor ...]")
-            rows = store.list_sessions(args.target)
-            if args.actor:
-                want = str(args.actor).strip().lower()
-                rows = [r for r in rows if str(r["actor_profile"]).lower() == want]
-            return {
-                "ok": True,
-                "target_id": args.target,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+            return list_sessions_payload(store, args.target, actor=args.actor)
         raise HbError(f"unknown session subcommand {args.sub!r}")
     finally:
         store.close()
@@ -1300,6 +1197,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
     ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
     ses_i.add_argument("--from-flow", required=True, help="Captured login/auth flow_id from hb req / hb obs")
+    ses_i.add_argument("--target", default=None, help="Optional target_id verification on host")
     ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
     ses_c.add_argument("target", nargs="?", default=None, help="Actor name in sandbox (optional), or target_id on host")
     ses_c.add_argument("--actor", default=None)

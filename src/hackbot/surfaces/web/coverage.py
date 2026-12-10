@@ -417,7 +417,12 @@ def evaluate_web_coverage(
     )
 
     if not gaps_list and not unfiled_advisory and not unchained_prim_advisory and not open_todos and not unreviewed_alerts:
-        store.set_scout_ended(target_id, {"unread": [], "open_todos": [], "reasons": ""})
+        _record_role_coverage_gaps(
+            store,
+            target_id,
+            role,
+            {"unread": [], "open_todos": [], "unreviewed_alerts": [], "reasons": ""},
+        )
         return {
             "ok": True,
             "block": False,
@@ -487,8 +492,10 @@ def evaluate_web_coverage(
         }
 
     # Second stop: allow ending and log remaining gaps + open todos for HQ visibility.
-    store.set_scout_ended(
+    _record_role_coverage_gaps(
+        store,
         target_id,
+        role,
         {
             "unread": gaps_list,
             "open_todos": open_todos,
@@ -506,3 +513,48 @@ def evaluate_web_coverage(
         "unreviewed_alerts": unreviewed_alerts,
         "inventory": inv,
     }
+
+
+PRIMARY_WEB_COVERAGE_ROLES = frozenset({"web_deep", "default"})
+
+
+def _record_role_coverage_gaps(
+    store: HuntStore,
+    target_id: str,
+    role: str | None,
+    entry: dict[str, Any],
+) -> None:
+    """Persist per-role web coverage gaps without clobbering sibling roles.
+
+    Only stamps target-level ``scout_ended_at`` when the primary web role (``web_deep`` or
+    unspecified ``default``) finishes; secondary roles store their stop record under
+    ``by_role[<role>]`` while keeping top-level HQ fields readable.
+    """
+    role_key = (role or "").strip() or "default"
+    t = store.get_target(target_id)
+    existing = safe_json_loads(t["coverage_gaps_json"], {}) if (t is not None and t["coverage_gaps_json"]) else {}
+    by_role: dict[str, Any] = {}
+    if isinstance(existing, dict):
+        prev_by_role = existing.get("by_role")
+        if isinstance(prev_by_role, dict):
+            by_role = dict(prev_by_role)
+        elif any(k in existing for k in ("unread", "open_todos", "reasons")):
+            by_role["default"] = {
+                "unread": list(existing.get("unread") or []),
+                "open_todos": list(existing.get("open_todos") or []),
+                "unreviewed_alerts": list(existing.get("unreviewed_alerts") or []),
+                "reasons": str(existing.get("reasons") or ""),
+            }
+    by_role[role_key] = dict(entry)
+
+    # Top-level summary fields keep runtime/hq.py readable: prefer the primary role when present,
+    # otherwise surface the recording role's summary.
+    primary = by_role.get("web_deep") or by_role.get("default") or entry
+    payload = {
+        "by_role": by_role,
+        "unread": list(primary.get("unread") or []),
+        "open_todos": list(primary.get("open_todos") or []),
+        "unreviewed_alerts": list(primary.get("unreviewed_alerts") or []),
+        "reasons": str(primary.get("reasons") or ""),
+    }
+    store.set_scout_ended(target_id, payload, mark_ended=(role_key in PRIMARY_WEB_COVERAGE_ROLES))

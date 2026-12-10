@@ -270,9 +270,9 @@ def test_turn64_coverage_hook_dead_socket_fail_open_vs_live_socket_block(
         )
     )
 
-    # 1. coverage_hook_command passes HACKBOT_SOCKET while keeping `--target <tid>` suffix intact
+    # 1. coverage_hook_command passes HB_SOCKET while keeping `--target <tid>` suffix intact
     cmd = coverage_hook_command(tmp_cfg, tid)
-    assert f"HACKBOT_SOCKET={tmp_cfg.gateway_socket_path}" in cmd
+    assert f"HB_SOCKET={tmp_cfg.gateway_socket_path}" in cmd
     assert cmd.endswith(f"coverage-hook --target {tid}")
 
     monkeypatch.setenv("HACKBOT_DATA_DIR", str(tmp_cfg.data_dir))
@@ -280,9 +280,9 @@ def test_turn64_coverage_hook_dead_socket_fail_open_vs_live_socket_block(
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(tmp_cfg.work_dir))
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
 
-    # 2. Dead/missing HACKBOT_SOCKET fails open cleanly (empty stdout, does NOT burn Stop #1!)
+    # 2. Dead/missing HB_SOCKET fails open cleanly (empty stdout, does NOT burn Stop #1!)
     dead_sock = tmp_path / "dead-gw.sock"
-    monkeypatch.setenv("HACKBOT_SOCKET", str(dead_sock))
+    monkeypatch.setenv("HB_SOCKET", str(dead_sock))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "sess-dead"})))
     assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
     assert capsys.readouterr().out.strip() == ""
@@ -308,7 +308,7 @@ def test_turn64_coverage_hook_dead_socket_fail_open_vs_live_socket_block(
     t_srv = threading.Thread(target=_accept_loop, daemon=True)
     t_srv.start()
     try:
-        monkeypatch.setenv("HACKBOT_SOCKET", str(live_sock_path))
+        monkeypatch.setenv("HB_SOCKET", str(live_sock_path))
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "sess-live"})))
         assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
         out = capsys.readouterr().out.strip()

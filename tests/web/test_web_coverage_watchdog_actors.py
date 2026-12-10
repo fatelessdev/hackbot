@@ -738,17 +738,32 @@ def test_item_c_legacy_3_actor_sqlite_db_migrates_in_place_preserving_existing_s
     raw.commit()
     raw.close()
 
-    # Opening via HuntStore migrates `sessions` in place with zero data loss and unlocks arbitrary named actors
+    # Opening a pre-v8 DB without user_version=8 fails fast (no pre-v8 table-rebuild migrations)
     cfg = HackbotConfig(data_dir=tmp_path, var_dir=tmp_path / "var", work_dir=tmp_path / "work")
-    store = HuntStore(db_path, config=cfg)
-    try:
-        rows = {str(r["actor_profile"]): dict(r) for r in store.list_sessions("t1")}
-        assert set(rows.keys()) == {"user_a", "user_b", "admin"}
-        assert rows["user_a"]["session_id"] == "s1" and rows["user_a"]["jwt_raw"] == "jwt.a.sig"
-        assert rows["admin"]["status"] == "expired"
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(db_path, config=cfg)
 
-        store.save_session("t1", "user_c", cookies={"sid": "c"}, headers={})
-        store.save_session("t1", "registrar", cookies={"sid": "reg"}, headers={})
+    # Fresh v8 HuntStore natively supports unbounded named actors
+    from hackbot.core.models import Program, Target
+
+    fresh_db = tmp_path / "v8_actors.sqlite"
+    store = HuntStore(fresh_db, config=cfg)
+    try:
+        now = utc_now_iso()
+        store.upsert_program(
+            Program(
+                program_id="p1", platform="oss", handle="h1", scope_json="{}",
+                approved_scope_hash="h", approved_by="op", updated_at=now,
+            )
+        )
+        store.upsert_target(
+            Target(
+                target_id="t1", program_id="p1", surface_type="web", campaign_mode="bounty_ev",
+                source_path="", shared_folder="/tmp/sh", updated_at=now,
+            )
+        )
+        for actor in ("user_a", "user_b", "admin", "user_c", "registrar"):
+            store.save_session("t1", actor, cookies={"sid": actor}, headers={})
         rows_after = {str(r["actor_profile"]) for r in store.list_sessions("t1")}
         assert rows_after == {"user_a", "user_b", "admin", "user_c", "registrar"}
     finally:

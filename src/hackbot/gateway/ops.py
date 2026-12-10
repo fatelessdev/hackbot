@@ -33,25 +33,25 @@ if TYPE_CHECKING:
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 HUNTER_ROLES = frozenset({"scout_lead", "scout_sub", "cartographer", "web_broad", "web_deep"})
 _COMMON = frozenset({
-    "status", "scope", "fact", "fact_add", "fact_list", "obs", "obs_get", "obs_list",
+    "status", "scope", "fact", "obs",
     "evidence_index", "compact_brief", "session_list", "session_check",
     "oob_list",
 })
 _WEB_HUNTER_OPS = _COMMON | {
-    "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
+    "candidate",
     "sweep", "probe", "crawl", "race", "oob_new", "oob_poll",
     "js_mirror", "js_decompile", "js_extract",
-    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import",
+    "jwt", "proto", "obj", "session_set", "session_import",
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
 # `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
-_CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
+_CHECKING = {"candidate", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
 ROLE_OPS: dict[str, frozenset[str]] = {
-    "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
-    "scout_sub": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
-    "prover": _COMMON | {"static", "candidate", "candidate_list", "candidate_show", "verdict", "build_start", "build_poll"},
+    "scout_lead": _COMMON | {"static", "candidate", "sweep", "obj"},
+    "scout_sub": _COMMON | {"static", "candidate", "sweep", "obj"},
+    "prover": _COMMON | {"static", "candidate", "verdict", "build_start", "build_poll"},
     "checker": _COMMON | _CHECKING,
     "tiebreaker": _COMMON | _CHECKING,
     # v8 Web roles (native HTTP/browser runs via local transparent WebScopeProxy)
@@ -59,9 +59,9 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_broad": _WEB_HUNTER_OPS,
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
-    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
+    "verifier": _COMMON | {"candidate", "verdict", "oob_poll", "obj", "jwt"},
+    "jury": _COMMON | {"candidate", "verdict", "obj", "jwt"},
+    "final_gate": _COMMON | {"candidate", "verdict", "oob_poll", "obj", "jwt"},
 }
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
@@ -190,7 +190,7 @@ class V7Ops:
     store: HuntStore
     config: HackbotConfig
     V7_SYNC_OPS = frozenset({
-        "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
+        "candidate",
         "verdict", "prior", "scope", "sandbox_spec", "compact_brief", "evidence_index",
     })
 
@@ -334,18 +334,6 @@ class V7Ops:
         what = {"drop": "dropped", "proved": "proved", "unproved": "believed real but not proved"}[str(v["verdict"])]
         rule = f" ({v['drop_rule']})" if v["drop_rule"] else ""
         return f"candidate {v['cand_id']}: {what} by {ROLE_NAME.get(str(v['role']), str(v['role']))}{rule}: {' '.join(str(v['reason']).split())[:4000]}"
-
-    def _op_candidate_add(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "add"})
-
-    def _op_candidate_amend(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "amend"})
-
-    def _op_candidate_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "list"})
-
-    def _op_candidate_show(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "show"})
 
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
