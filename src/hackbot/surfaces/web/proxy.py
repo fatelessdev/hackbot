@@ -996,7 +996,16 @@ class WebScopeProxy:
             if k.lower() == "x-hb-run-id":
                 cand = v.strip()
                 if cand:
-                    return cand
+                    try:
+                        row = self.store.conn.execute(
+                            "SELECT run_id FROM runs WHERE run_id = ? AND target_id = ?",
+                            (cand, self.target_id),
+                        ).fetchone()
+                        if row is not None:
+                            return str(row["run_id"])
+                    except Exception:
+                        pass
+                    return None
         if self.run_id:
             return self.run_id
         try:
@@ -1377,6 +1386,7 @@ class WebScopeProxy:
                         resp_headers=resp_hdrs,
                         resp_body=sse_body,
                         auth_override=has_auth_override,
+                        run_id=self._resolve_request_run_id(headers),
                         flow_id=flow_id,
                     )
                     return False
@@ -1672,6 +1682,7 @@ class WebScopeProxy:
                     resp_headers=resp_hdrs,
                     resp_body=err_body,
                     auth_override=has_auth_override,
+                    run_id=self._resolve_request_run_id(headers),
                     flow_id=flow_id,
                 )
                 out_lines = [f"HTTP/1.1 {status} {reason or 'Error'}"]
@@ -1797,6 +1808,7 @@ class WebScopeProxy:
                 resp_headers=resp_hdrs,
                 resp_body=transcript_bytes,
                 auth_override=has_auth_override,
+                run_id=self._resolve_request_run_id(headers),
                 flow_id=flow_id,
                 extra_flow_fields={"ws_frames": frames},
             )

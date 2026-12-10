@@ -703,3 +703,77 @@ def test_healthy_varied_web_run_triggers_zero_steers(store: HuntStore, tmp_cfg: 
     dec = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, store.get_run(rid), now=t0 + 300, state=state)
     assert dec is None
     assert watchdog.should_escalate_unrecovered_fixation(store, store.get_run(rid), now=t0 + 1000, state=state) is None
+
+
+def test_proxy_ignores_unknown_or_cross_target_run_id_header(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.surfaces.web.proxy import WebScopeProxy
+
+    _pid, tid, rid, _tok = _seed_web_env(store, tmp_cfg, "https://app.example/", run_id="run_valid_1")
+    proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
+    # Valid run_id for this target resolves
+    assert proxy._resolve_request_run_id([("X-HB-Run-Id", rid)]) == rid
+    # Forged / nonexistent run_id returns None instead of crashing FK insert_observation
+    assert proxy._resolve_request_run_id([("X-HB-Run-Id", "run_forged_999")]) is None
+
+
+def test_watchdog_escalation_respects_frontier_locked_roles(tmp_path: Path) -> None:
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        t0 = 1_800_080_000.0
+        _pid, tid, rid, _tok = _seed_web_env(
+            store, cfg, "https://frontier.example/", run_id="run_frontier_1", started_at=watchdog._iso_from_ts(t0)
+        )
+        # Assign a frontier model to web_deep and verify real Orchestrator.replace() restarts on the SAME model (never downgrades)
+        frontier_model = "anthropic:claude-opus-4-8"
+        store.conn.execute(
+            "UPDATE runs SET model_id=?, chat_id='chat_f1', status='running' WHERE run_id=?",
+            (frontier_model, rid),
+        )
+        store.conn.commit()
+        for i in range(6):
+            _insert_obs(
+                store,
+                tid=tid,
+                ts=watchdog._iso_from_ts(t0 + 10 + i * 5),
+                status=403,
+                host="frontier.example",
+                method="GET",
+                path_shape="/api/secret",
+                body_hash="fh",
+                run_id=rid,
+            )
+        state = {
+            "steer_count": watchdog.MAX_WATCHDOG_STEERS_PER_RUN,
+            "consecutive_unrecovered_steers": watchdog.MAX_WATCHDOG_STEERS_PER_RUN,
+            "last_steer_ts": t0 + 90,
+            "last_steer_obs_count": 6,
+            "last_steer_fact_count": 0,
+            "steered_gates": {"frontier.example|/api/secret|4xx_gate": {"ts": t0 + 90, "obs_count": 6}},
+        }
+        store.set_run_watchdog_state(rid, state)
+
+        class _StubIpc:
+            async def command(self, chat_id: str, cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True}
+
+            async def list_chats(self) -> list[dict[str, Any]]:
+                return []
+
+            async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True}
+
+            async def create_chat(self, *a: Any, **kw: Any) -> dict[str, Any]:
+                return {"chatId": "chat_f2"}
+
+        orch = Orchestrator(store, _StubIpc(), config=cfg, target_ids=[tid], notifier=lambda *a: None)
+        asyncio.run(orch._maybe_steer_web_hunter(store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
+        runs = store.list_runs(target_id=tid, role="web_deep")
+        rotated = [r for r in runs if r["status"] == "rotated"]
+        replacements = [r for r in runs if r["run_id"] != rid]
+        assert len(rotated) == 1
+        assert len(replacements) == 1
+        assert replacements[0]["model_id"] == frontier_model
+    finally:
+        store.close()
