@@ -1346,6 +1346,16 @@
   - **FAIL:** Any migration error on legacy SQLite DBs, any WAF/sibling progress suppression, any missed 302/400/415/500/GraphQL-200/SPA-soft-404 loop, any starved `low_budget_checkpoint`, any invalid `ruled_out` steer command, or any architecture boundary violation.
 
 ---
+
+## Turn 68 — Validate `session_id` & Exact Transcript Matching (PR #19)
+- **Primary Evidence:** `GatewayHandler._preflight` (`gateway/server.py`), `HuntStore.caller_run` & `HuntStore.compact_brief` (`core/store.py`), `core/paths.py`. Unvalidated `session_id="?"` from a `scout_lead` token registered a wildcard `scout_sub` row and triggered `rglob("*?*.jsonl")` across `droid_sessions_dir`, leaking cross-target/operator transcripts into `compact_brief` (`OPERATOR_STEER:`).
+- **Changes Applied (Zero Fallbacks):**
+  1. Added `SESSION_ID_RE = r"\A[A-Za-z0-9][A-Za-z0-9_-]{1,127}\Z"` (min length 2 per audit tweak so existing short test IDs like `s1`/`sess_a` remain valid) and `is_valid_session_id()` in `core/store.py`; rejected invalid `session_id` at gateway `_preflight` (`{"ok": False, "error": "invalid session_id"}`) and ignored invalid values in `HuntStore.caller_run` and `HuntStore.compact_brief`.
+  2. Replaced `Path(sess_root).rglob(f"*{sid}*.jsonl")` with `droid_session_slug_dir` + `find_droid_session_file` (`core/paths.py`) checking expected target/role slug dir first and matching exact non-symlink basenames only (zero wildcard/glob/substring expansion).
+  3. Isolated `droid_sessions_dir` inside `tests/conftest.py:_cfg_in` so every test uses a private sessions directory.
+- **External Check — PASS:** `tests/gateway/test_session_id_validation.py` + full suite pass; wildcard/traversal `session_id` values return `ok: False` and leak zero cross-slug transcript markers. **FAIL:** any wildcard/glob/substring match or cross-slug leak in `compact_brief`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

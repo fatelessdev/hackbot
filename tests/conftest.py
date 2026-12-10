@@ -20,6 +20,7 @@ def _cfg_in(root: Path) -> HackbotConfig:
         var_dir=root / "var",
         work_dir=root / "work",
         bounty_chrome_dir=root / "bounty-chrome",
+        droid_sessions_dir=root / "droid-sessions",
         ipc_token_path=root / "ipc-token",
         discord_webhook_url="",
     )

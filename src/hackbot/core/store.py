@@ -24,6 +24,7 @@ from hackbot.core.models import (
     SessionRecord,
     Target,
 )
+from hackbot.core.paths import droid_session_slug_dir, find_droid_session_file
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
@@ -36,6 +37,7 @@ ROLES: tuple[str, ...] = (
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
+SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{1,127}\Z")
 _HUNTER_STEER_ROLES: frozenset[str] = frozenset({"web_deep", "web_broad", "scout_lead"})
 _COMPOUND_TAG_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
 _FLOW_ID_RE = re.compile(r"\bflow_[A-Za-z0-9_-]+\b")
@@ -52,6 +54,13 @@ _AUTOMATED_TRANSCRIPT_PREFIXES: tuple[str, ...] = (
     "Hackbot runs unattended:",
     "Your subagents have gone quiet.",
 )
+
+
+def is_valid_session_id(session_id: str | None) -> bool:
+    """Return True iff *session_id* is a safe 2-128 char identifier (no glob or path metacharacters)."""
+    if not isinstance(session_id, str):
+        return False
+    return bool(SESSION_ID_RE.fullmatch(session_id))
 
 
 def validate_actor_profile(actor: str) -> str:
@@ -1350,7 +1359,12 @@ class HuntStore:
     def caller_run(self, token_run: sqlite3.Row, session_id: str | None, session_title: str | None) -> sqlite3.Row:
         """Who called: the token's own run, or for a scout lead's token from another session, that scout subagent
         (registered once under the lead). Nothing the caller passes as a flag decides it (spec §3.2)."""
-        if token_run["role"] != "scout_lead" or not session_id or session_id == token_run["session_id"]:
+        if (
+            token_run["role"] != "scout_lead"
+            or not session_id
+            or not is_valid_session_id(session_id)
+            or session_id == token_run["session_id"]
+        ):
             return token_run
         row = self._one(
             "SELECT * FROM runs WHERE parent_run_id=? AND session_id=?", (token_run["run_id"], session_id)
@@ -2167,52 +2181,57 @@ class HuntStore:
                 if str(ar["role"] or "") == "final_gate":
                     continue
                 sid = str(ar["session_id"] or "").strip()
-                if not sid:
+                if not sid or not is_valid_session_id(sid):
                     continue
                 hook_tp = Path(transcript_path) if transcript_path else None
-                jpaths = (
-                    [hook_tp]  # the PreCompact hook named this run's own transcript: read just that file
-                    if hook_tp is not None and sid in hook_tp.name and hook_tp.is_file() and not hook_tp.is_symlink()
-                    else Path(sess_root).rglob(f"*{sid}*.jsonl")
-                )
-                for jpath in jpaths:
-                    try:
-                        raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                    except OSError:
+                if (
+                    hook_tp is not None
+                    and hook_tp.name == f"{sid}.jsonl"
+                    and hook_tp.is_file()
+                    and not hook_tp.is_symlink()
+                ):
+                    jpath: Path | None = hook_tp
+                else:
+                    slug_dir = droid_session_slug_dir(self.config, target_id, str(ar["role"]))
+                    jpath = find_droid_session_file(Path(sess_root), f"{sid}.jsonl", expected_slug_dir=slug_dir)
+                if jpath is None:
+                    continue
+                try:
+                    raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                skipped_initial = False
+                for raw_ln in raw_lines:
+                    obj = safe_json_loads(raw_ln, None)
+                    if not isinstance(obj, dict):
                         continue
-                    skipped_initial = False
-                    for raw_ln in raw_lines:
-                        obj = safe_json_loads(raw_ln, None)
-                        if not isinstance(obj, dict):
+                    msg = obj.get("message")
+                    if not isinstance(msg, dict) or msg.get("role") != "user":
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
                             continue
-                        msg = obj.get("message")
-                        if not isinstance(msg, dict) or msg.get("role") != "user":
-                            continue
-                        content = msg.get("content")
-                        if isinstance(content, list):
-                            if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
-                                continue
-                            text = " ".join(
-                                str(c.get("text") or "").strip()
-                                for c in content
-                                if isinstance(c, dict) and c.get("type") == "text"
-                            ).strip()
-                        elif isinstance(content, str):
-                            text = content.strip()
-                        else:
-                            continue
-                        if not text or text.startswith("<system-reminder>"):
-                            continue
-                        if not skipped_initial:
-                            skipped_initial = True
-                            continue
-                        if text.startswith(_AUTOMATED_TRANSCRIPT_PREFIXES):
-                            continue
-                        compact_t = " ".join(text.split())[:180]
-                        if compact_t and compact_t not in seen_steers:
-                            seen_steers.add(compact_t)
-                            steer_msgs.append(compact_t)
-                    break
+                        text = " ".join(
+                            str(c.get("text") or "").strip()
+                            for c in content
+                            if isinstance(c, dict) and c.get("type") == "text"
+                        ).strip()
+                    elif isinstance(content, str):
+                        text = content.strip()
+                    else:
+                        continue
+                    if not text or text.startswith("<system-reminder>"):
+                        continue
+                    if not skipped_initial:
+                        skipped_initial = True
+                        continue
+                    if text.startswith(_AUTOMATED_TRANSCRIPT_PREFIXES):
+                        continue
+                    compact_t = " ".join(text.split())[:180]
+                    if compact_t and compact_t not in seen_steers:
+                        seen_steers.add(compact_t)
+                        steer_msgs.append(compact_t)
         for sm in steer_msgs[-3:]:
             if len(lines) < max_lines - 1:
                 lines.append("OPERATOR_STEER: " + sm)
