@@ -57,10 +57,17 @@ def _resolve_proxy_config(
     t = store.get_target(target_id)
     if t is None or not t["shared_folder"]:
         raise RuntimeError(f"oracle_proxy_unavailable: target {target_id} has no shared_folder")
-    pfile = proxy_state_path(Path(str(t["shared_folder"])))
-    if not pfile.is_file():
+    shared_dir = Path(str(t["shared_folder"]))
+    pfile = proxy_state_path(shared_dir)
+    if not shared_dir.is_dir():
         raise RuntimeError(f"oracle_proxy_unavailable: no live proxy.json for target {target_id}")
-    pdata = safe_json_loads(pfile.read_text(encoding="utf-8", errors="replace"), {})
+    from hackbot.core.paths import SafePathError, safe_read_text
+
+    try:
+        raw_proxy_json = safe_read_text(shared_dir, pfile, encoding="utf-8", errors="replace")
+    except (SafePathError, OSError) as exc:
+        raise RuntimeError(f"oracle_proxy_unavailable: no live proxy.json for target {target_id}") from exc
+    pdata = safe_json_loads(raw_proxy_json, {})
     if not isinstance(pdata, dict) or not pdata.get("proxy_url"):
         raise RuntimeError(f"oracle_proxy_unavailable: invalid proxy.json for target {target_id}")
     ca = str(pdata.get("ca_bundle") or pdata.get("ca_cert") or "").strip()

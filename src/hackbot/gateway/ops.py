@@ -728,10 +728,15 @@ class V7Ops:
         out: dict[str, Any] = {"ok": True, "applied": applied, "candidate": self._candidate_view(cand, full=True, run=run)}
         draft = self.store.get_draft(cid)
         if role in ("tiebreaker", "final_gate") and draft is not None:
-            path = self.notes_path(str(run["target_id"]), role) / f"report-{cid}.md"
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from hackbot.core.paths import SafePathError, safe_write_text
+
+            notes_root = self.notes_path(str(run["target_id"]), role)
+            notes_root.mkdir(parents=True, exist_ok=True)
+            path = notes_root / f"report-{cid}.md"
+            if path.is_symlink():
+                raise SafePathError(f"refusing to write through symlink: {path}")
             if first or not path.exists():  # later calls keep judge's edits
-                path.write_text(draft["markdown"], encoding="utf-8")
+                safe_write_text(notes_root, path, draft["markdown"], encoding="utf-8")
             who = "Agent 3's" if role == "tiebreaker" else "The draft"
             out["draft"] = (
                 f"{who} report is in {path}. Check it against your own reading and raw evidence, edit it (wording, "
