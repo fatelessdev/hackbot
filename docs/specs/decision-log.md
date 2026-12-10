@@ -946,6 +946,18 @@
 
 ---
 
+## Stitch PR #47 — Symlink-Safe Host Writes Into Agent-Writable `shared/` & `notes/` (P0)
+- **Primary Evidence:** `stitch-loops/harden-application-security/symlink-traversal-in-host-writes-escapes-agent-sandbox/audit.md` (verified on `4c63216`): hunters hold RW bind mounts on `shared/` and `notes/`, and >12 host handlers performed unchecked `Path.mkdir`/`write_text`/`shutil.copy2` into them, so a planted symlink yields arbitrary host file creation/overwrite.
+- **Changes Applied (Zero Fallbacks):**
+  1. **`core/paths.py` Linux-native helpers:** `safe_mkdir`/`safe_write_text`/`safe_write_bytes`/`safe_read_text`/`safe_copy_file`/`safe_check_existing_path` walk every component with `dir_fd` + `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` and raise `SafePathError`. The Stitch PR's non-POSIX `_walk_fallback` path and `getattr(os, "O_NOFOLLOW", 0)` silent-degradation constants were deleted (AGENTS.md §2); flags bind directly to `os.O_*`.
+  2. **Routed host sinks:** web `js_intel`, `site_repo`, `driver`, `crawl`, `html_forms`, `browse`, `ops`, `pipeline`, `proxy`, `stage0`, `gateway/ops.py::_op_prior`, plus audit-tweak sinks `variants/common.py` (Step 0 dirs, `primitives.md`, `auto-signals.json`, dossier truncation), `variants/relay.py::compile_unanchored_handoff`, and `runtime/runner.py` (`program-policy.md` is now rewritten from SQLite `policy_text` on every spawn instead of trusting a pre-existing file).
+  3. **Deferred by design:** `relay-state.json` is retired outright by Stitch PR #71 (SQLite wave state), `archive_wave_notes` by PR #6, and `solo-bounces.json` is decided with PR #36 vs #12 — no interim move is made here to avoid churn.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_safe_paths.py`, `tests/gateway/test_symlink_hardening.py` (incl. `test_variant_step0_and_relay_handoff_refuse_symlinked_shared_files`, which FAILS on the unpatched Stitch commit `3528d62` and PASSES here) and the full `pytest` suite are green; planted file/dir symlinks never create or modify the outside target.
+  - **FAIL:** Any host write into `shared/`/`notes/` that follows a symlink, any reintroduced non-POSIX fallback, or any red test.
+
+---
+
 ## Turn 68 — Unified Session Lifecycle Service, Runtime Auto-Pause Expiry Guard & Hackbot HQ Credential Manager
 - **Primary Sources Audited:** `src/hackbot/cli.py` (`_session_cmd`, `_host_hq`, `build_parser`), `src/hackbot/core/store.py` (`save_session`, `upsert_session`), `src/hackbot/surfaces/web/jwt_proto.py` (`describe_session_auth`), `src/hackbot/surfaces/web/proxy.py` (3-strike expiry breaker), `src/hackbot/gateway/server.py` (session RPCs & expiry breaker), `src/hackbot/gateway/ops.py` (`_WEB_HUNTER_OPS`), `src/hackbot/runtime/hq.py` (`_EVENTS`, `snapshot`, `target_detail`, `set_hunting`), `src/hackbot/runtime/orchestrator.py` (`tick`, `resume`), and `hq-plugin/{init,target}.luau`.
 - **Changes Applied (Zero Fallbacks, Full-Stack Parity):**

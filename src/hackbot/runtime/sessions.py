@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.paths import SafePathError
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.core.util import safe_json_loads
 from hackbot.surfaces.registry import load_surface_module
@@ -79,6 +80,8 @@ def _recompile_dossier(store: HuntStore, target_id: str) -> None:
         try:
             web_drv = load_surface_module("web", "driver")
             web_drv.compile_surface_dossier(store, target_id, Path(str(t_row["shared_folder"])))
+        except SafePathError:
+            raise
         except Exception:
             pass
 
@@ -159,7 +162,10 @@ def set_session(
     )
     if clear_streak_cb is not None:
         clear_streak_cb(target_id, actor)
-    _recompile_dossier(store, target_id)
+    try:
+        _recompile_dossier(store, target_id)
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
 
     saved_row = store.get_session(target_id, actor)
     meta = describe_session_row(saved_row) if saved_row is not None else {
@@ -490,7 +496,10 @@ def delete_session(
         return {"ok": False, "error": f"session {actor!r} not found for target {target_id!r}"}
     if clear_streak_cb is not None:
         clear_streak_cb(target_id, actor)
-    _recompile_dossier(store, target_id)
+    try:
+        _recompile_dossier(store, target_id)
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
     ev: dict[str, Any] = {"target_id": target_id, "actor": actor}
     if run_id:
         ev["run_id"] = run_id
