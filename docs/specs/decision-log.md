@@ -946,6 +946,19 @@
 
 ---
 
+## Schema v9 Lockout Ledger, Cross-Surface `resume_target()`, and Proxy Control Socket (`proxy.ctl.sock`)
+- **Primary Evidence:** `Orchestrator.resume()` skipped non-source targets (`web`, `mobile`), heartbeat-only `paused_why` could not survive cleanly without dual-write, `WebScopeProxy` triggered silent 900s WAF freezes and `session_expired` locks without operator alerts or an unfreeze control plane, and `evaluate_web_hunter_steer()` counted wall-clock time during lockouts.
+- **Changes Applied (Zero Fallbacks, Clean Layer Separation):**
+  1. **SQLite Schema v9 (`core/store.py`, `core/models.py`):** Added `targets.paused_from_status`, `target_lockouts` (`lockout_id`, `target_id`, `kind`, `scope_key`, `reason`, `started_at`, `expires_at`, `cleared_at`, `cleared_by`), `pause_target()`, `resume_target_status()`, `open_lockout()`, `close_lockouts()`, and merged-interval `total_locked_seconds()`; `set_session_status(..., "valid")` and `upsert_session(..., status="valid")` close open `session_expired` rows automatically.
+  2. **Unified Cross-Surface Resume (`surfaces/base.py`, `registry.py`, `code/driver.py`, `web/driver.py`, `runtime/orchestrator.py`):** Added `SurfaceDriver.resume_target(orch, target_id)` for `code`, `web3`, `web`, and `mobile`; replaced heartbeat `paused_why` persistence with SQLite `target_lockouts` as the single source of truth; routed `_pause()` and the HTTP 410 breaker in `_maybe_steer_web_hunter()` through `store.pause_target()` + operator notifications.
+  3. **Host-Only Proxy Control Socket & Alerts (`gateway/server.py`, `surfaces/web/proxy.py`, `runtime/hq.py`, `cli.py`):** Added `RateAndWafGuard.unfreeze(host=None) -> list[str]`, bound a `0600` Unix control socket at `<shared>/proxy.ctl.sock` (recorded in `proxy.json`, authenticated by a host-only `0600` token in `cfg.var_dir` outside sandbox mounts + `SO_PEERCRED` UID check, unlinked cleanly on `stop()`), wired `notifier` + `target_lockouts` on proxy `waf_freeze` and `session_expired`, and added `hb hq unfreeze <target_id> [--host <host>]`.
+  4. **Lockout-Adjusted Watchdog Budget (`surfaces/web/watchdog.py`):** `evaluate_web_hunter_steer()` subtracts `store.total_locked_seconds(tid, run_start_ts, now)` from `elapsed_s` and active checkpoint windows across restarts.
+- **External Check — PASS:**
+  - **PASS:** `tests/web/test_lockout_ledger_and_control_socket.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the regression suite pass cleanly with sub-second synchronous `hb hq unfreeze`.
+  - **FAIL:** Any red test, any AST boundary violation, any leaked host control token in `proxy.json`, or any leftover `proxy.ctl.sock` after `WebScopeProxy.stop()`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

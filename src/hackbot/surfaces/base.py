@@ -46,3 +46,7 @@ class SurfaceDriver(Protocol):
     def remove_workcopies(self, cfg: "HackbotConfig", target_id: str) -> None:
         """Clean up transient per-candidate working directories when target finishes."""
         ...
+
+    def resume_target(self, orch: Any, target_id: str) -> None:
+        """Restore a paused target's prior status, close its paused lockout, and resume surface execution."""
+        ...

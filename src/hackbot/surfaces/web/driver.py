@@ -431,3 +431,34 @@ class WebSurfaceDriver:
 
     def remove_workcopies(self, cfg: "HackbotConfig", target_id: str) -> None:
         return None
+
+    def resume_target(self, orch: Any, target_id: str) -> None:
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return
+        prior = t["paused_from_status"] if "paused_from_status" in t.keys() and t["paused_from_status"] else None
+        if prior in ("queued", "scouting", "verifying", "chaining"):
+            restored = str(prior)
+        else:
+            restored = "scouting"
+        orch.store.resume_target_status(target_id, restored, cleared_by="operator")
+        watchdog_state = getattr(orch, "_web_watchdog_state", None)
+        if isinstance(watchdog_state, dict):
+            for run in orch.store.list_runs(target_id=target_id):
+                st = watchdog_state.get(str(run["run_id"]))
+                if isinstance(st, dict):
+                    st.pop("gone_410_paused", None)
+        if restored != "queued":
+            for run in orch.store.list_runs(target_id=target_id, status="running"):
+                if run["current_cand_id"] is not None:
+                    n = run["current_cand_id"]
+                    orch.post(
+                        run,
+                        f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.",
+                    )
+                else:
+                    orch.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+        orch.store.append_event(
+            "target_resumed",
+            {"target_id": target_id, "surface_type": str(t["surface_type"]), "status": restored},
+        )

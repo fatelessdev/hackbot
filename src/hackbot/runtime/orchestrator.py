@@ -211,8 +211,12 @@ class Orchestrator:
         self._hydrate_sync_state()
         self._recovered = False
         self._web_proxies: dict[str, Any] = {}
-        self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
+
+    @property
+    def paused_why(self) -> dict[str, str]:
+        """Current pause reasons backed directly by SQLite `target_lockouts` (single source of truth)."""
+        return self.store.paused_reasons()
 
     def _hydrate_sync_state(self) -> None:
         for run in self.store.list_runs(status="running"):
@@ -239,8 +243,7 @@ class Orchestrator:
             self._recover_starts()
             self._recovered = True
         self._follow()
-        paused = {str(t["target_id"]): self.paused_why.get(str(t["target_id"]), "") for t in self.store.list_targets(status="paused")}
-        hq.write_heartbeat(self.cfg, paused=paused)
+        hq.write_heartbeat(self.cfg)
         # §3.7 #9: skip `list_sessions()` when paused with 0 active runs.
         active_runs = self.store.list_runs(status="running")
         if not self.hunting and not active_runs:
@@ -440,26 +443,11 @@ class Orchestrator:
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
     def resume(self) -> None:
-        """HQ's "Try again": paused source targets go on where they stopped. A role whose session failed to start gets
-        a new one; an agent that was holding a candidate is told to go on with it."""
+        """HQ's "Try again": dispatch every paused target through its `SurfaceDriver.resume_target()`."""
         for t in self.store.list_targets(status="paused"):
             tid = str(t["target_id"])
-            if t["surface_type"] not in SOURCE_SURFACES:
-                continue
-            self.paused_why.pop(tid, None)
-            self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
-            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
-            for role in roles:
-                run = self.store.live_run(tid, role)
-                if run is None:
-                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
-                        self.new_run(tid, role)
-                elif run["role"] == "scout_lead":
-                    self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
-                elif run["current_cand_id"] is not None:
-                    n = run["current_cand_id"]
-                    self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
-            self.store.append_event("target_resumed", {"target_id": tid})
+            surface = str(t["surface_type"])
+            driver_for(surface).resume_target(self, tid)
 
     async def _start_web_proxy(self, tid: str) -> Any:
         proxy_mod = load_surface_module("web", "proxy")
@@ -469,6 +457,7 @@ class Orchestrator:
             tid,
             port=0,
             allow_local_fixture_scope=bool(getattr(self.cfg, "allow_local_fixture_scope", False)),
+            notifier=self.notifier,
         )
         await proxy.start()
         self._web_proxies[tid] = proxy
@@ -563,8 +552,7 @@ class Orchestrator:
     def _pause(self, target_id: str, why: str) -> None:
         """Never switch models quietly after a failure (a quota, a provider error): stop the target and say so."""
         log.error("target_paused target=%s why=%s", target_id, why)
-        self.store.set_target_status(target_id, "paused")
-        self.paused_why[target_id] = why
+        self.store.pause_target(target_id, why)
         self.store.append_event("target_paused", {"target_id": target_id, "why": why})
         self.notifier("Hackbot paused a target", {"target_id": target_id, "why": why})
 
@@ -847,7 +835,11 @@ class Orchestrator:
             gone = watchdog.is_target_gone_410(self.store, tid, now=now)
             if gone is not None and not state.get("gone_410_paused"):
                 state["gone_410_paused"] = True
-                self.store.update_target_status(tid, "paused")
+                reason = (
+                    f"target_gone_410: {gone['consecutive_410']} consecutive HTTP 410 Gone across "
+                    f"{', '.join(gone['distinct_paths'][:4])}"
+                )
+                self._pause(tid, reason)
                 self.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
                 log.warning("target_gone_410 target=%s run=%s paths=%s", tid, rid, gone["distinct_paths"])
                 stop_prompt = (

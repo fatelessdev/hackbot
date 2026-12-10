@@ -312,6 +312,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
             return hq.retry(cfg)
+        if what == "unfreeze":
+            return hq.unfreeze(store, cfg, args.id, host=args.host)
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
@@ -1067,6 +1069,9 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         hq_sub.add_parser(name)
     for name in ("target", "hunt", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
+    uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
+    uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
+    uf.add_argument("--host", default=None, help="Specific hostname to unfreeze (default: all frozen hosts)")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
@@ -1458,6 +1463,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         proxy_mod = load_surface_module("web", "proxy")
 
         async def _serve_proxy() -> dict[str, Any]:
+            from hackbot.gateway.server import send_discord_webhook
+
             proxy = proxy_mod.WebScopeProxy(
                 store,
                 config,
@@ -1465,6 +1472,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 host=str(args.host),
                 port=int(args.port),
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
+                notifier=lambda title, detail: send_discord_webhook(config.discord_webhook_url, title, detail),
             )
             info = await proxy.start()
             print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)

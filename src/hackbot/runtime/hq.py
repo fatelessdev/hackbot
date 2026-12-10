@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -305,20 +306,20 @@ def week(store: HuntStore) -> dict[str, Any]:
             "open": len(rows) - sum(count.values())}
 
 
-def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str, Any], hb: dict[str, Any]) -> dict[str, Any]:
+def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str, Any]) -> dict[str, Any]:
     tid = str(t["target_id"])
     prog = store.get_program(str(t["program_id"]))
     cands = store.list_candidates(tid)
     reports = store.list_reports(target_id=tid)
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
-    paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
+    pause_reason = store.latest_pause_reason(tid) if t["status"] == "paused" else ""
     return {
         "id": tid,
         "name": prog["handle"] if prog else tid,
         "about": SURFACES.get(str(t["surface_type"]), str(t["surface_type"])),
         "status": t["status"],
         "hunting": tid in settings["hunting"],
-        "paused": (str(paused.get(tid) or "") or "Paused") if t["status"] == "paused" else "",
+        "paused": (pause_reason or "Paused") if t["status"] == "paused" else "",
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
@@ -337,9 +338,9 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         c = store.get_candidate(int(rep["cand_id"]))
         waiting.append({"kind": kind, "report": rep["report_id"], "candidate": rep["cand_id"], "target": c["target_id"], "severity": _severity(store, rep),
                         "title": rep["polished_title"] or rep["title"], "age": _age(rep["created_at"]), "filing": filing(store, cfg, rep)})
-    paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
-        waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Paused"), "age": _age(t["updated_at"])})
+        tid = str(t["target_id"])
+        waiting.append({"kind": "paused", "target": tid, "title": store.latest_pause_reason(tid) or "Paused", "age": _age(t["updated_at"])})
     rank = {"captcha": 0, "report": 0, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
@@ -352,7 +353,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
         "agents": [_agent(r) for r in running],
         "waiting": waiting,
-        "targets": [_target_row(store, t, running, settings, hb) for t in store.list_targets()],
+        "targets": [_target_row(store, t, running, settings) for t in store.list_targets()],
         "week": week(store),
         "activity": activity(store, cfg),
     }
@@ -482,6 +483,80 @@ def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str,
 def retry(cfg: HackbotConfig) -> dict[str, Any]:
     """Try again what the loop paused (a target's failed turn) without pausing everything first."""
     return {"ok": True, "settings": write_settings(cfg, retry=read_settings(cfg)["retry"] + 1)}
+
+
+def _proxy_control_call(ctl_socket: Path, payload: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]:
+    """Send a single JSON-line command to `<shared>/proxy.ctl.sock` synchronously and return the parsed reply."""
+    import os
+
+    if not ctl_socket.exists():
+        raise ValueError(f"no live proxy control socket at {ctl_socket}")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        raw_path = str(ctl_socket)
+        if len(os.fsencode(raw_path)) >= 104 and hasattr(os, "O_DIRECTORY") and Path("/proc/self/fd").is_dir():
+            dfd = os.open(str(ctl_socket.parent), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                sock.connect(f"/proc/self/fd/{dfd}/{ctl_socket.name}")
+            finally:
+                os.close(dfd)
+        else:
+            sock.connect(raw_path)
+        sock.sendall((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            buf = sock.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+            if b"\n" in buf:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise ValueError(f"empty reply from proxy control socket {ctl_socket}")
+        parsed = safe_json_loads(raw, None)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"invalid JSON reply from proxy control socket: {raw[:200]}")
+        return parsed
+    except OSError as exc:
+        raise ValueError(f"could not reach proxy control socket {ctl_socket}: {exc}") from exc
+    finally:
+        sock.close()
+
+
+def unfreeze(store: HuntStore, cfg: HackbotConfig, target_id: str, *, host: str | None = None) -> dict[str, Any]:
+    """Synchronously clear WAF freeze(s) on a target's live `WebScopeProxy` via `<shared>/proxy.ctl.sock`."""
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    shared = Path(str(t["shared_folder"]))
+    ctl_path = shared / "proxy.ctl.sock"
+    pjson = shared / "proxy.json"
+    if pjson.is_file():
+        pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+        if isinstance(pdata, dict) and pdata.get("control_socket"):
+            ctl_path = Path(str(pdata["control_socket"]))
+    tok_path = cfg.var_dir / f"proxy-ctl-{target_id}.token"
+    if not tok_path.is_file():
+        raise ValueError(f"missing host-only proxy control token for {target_id} ({tok_path})")
+    token = tok_path.read_text(encoding="utf-8").strip()
+    norm_host = host.strip().lower() if host and host.strip() else None
+    resp = _proxy_control_call(ctl_path, {"cmd": "unfreeze", "host": norm_host, "token": token})
+    if not resp.get("ok"):
+        raise ValueError(str(resp.get("error") or "proxy unfreeze failed"))
+    unfrozen = [str(h) for h in (resp.get("unfrozen") or [])]
+    if norm_host:
+        store.close_lockouts(target_id, kind="waf_freeze", scope_key=norm_host, cleared_by="operator")
+    else:
+        store.close_lockouts(target_id, kind="waf_freeze", cleared_by="operator")
+    _mark(store, "You unfroze a target", target_id=target_id, hosts=unfrozen)
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "unfrozen": unfrozen,
+        "frozen_hosts": resp.get("frozen_hosts") or {},
+    }
 
 
 def set_limit(cfg: HackbotConfig, n: int) -> dict[str, Any]:

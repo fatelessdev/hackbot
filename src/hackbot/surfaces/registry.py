@@ -36,6 +36,8 @@ def _bootstrap() -> None:
                     register_driver(cls())
             except Exception:
                 continue
+        if "mobile" not in _DRIVERS and "web" in _DRIVERS:
+            _DRIVERS["mobile"] = _DRIVERS["web"]
         _BOOTSTRAPPED = True
 
 
