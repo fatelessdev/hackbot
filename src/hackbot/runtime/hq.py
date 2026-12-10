@@ -547,7 +547,7 @@ def set_paused(cfg: HackbotConfig, paused: bool) -> dict[str, Any]:
     return {"ok": True, "settings": write_settings(cfg, paused=paused)}
 
 
-def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) -> dict[str, Any]:
+def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, *, force: bool = False) -> dict[str, Any]:
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
@@ -569,6 +569,11 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
                 f"anti_ai_denied: target {target_id!r} has anti_ai_status={anti_ai!r}; "
                 f"run `hb hq verify-policy {target_id} --status allowed|restricted [--policy-file <path>]` before starting hunt"
             )
+    if on and force:
+        if str(t["surface_type"]) not in ("code", "web3"):
+            raise ValueError("--force re-audits unchanged commits; it only applies to code/web3 targets")
+        store.force_full_reaudit(target_id)
+        _mark(store, "You forced a full re-audit", target_id=target_id)
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.set_target_status(target_id, "queued")
     now = [x for x in read_settings(cfg)["hunting"] if x != target_id]

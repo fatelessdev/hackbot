@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
@@ -26,6 +26,22 @@ VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep",
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
+_HUNTER_STEER_ROLES: frozenset[str] = frozenset({"web_deep", "web_broad", "scout_lead"})
+_COMPOUND_TAG_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+_FLOW_ID_RE = re.compile(r"\bflow_[A-Za-z0-9_-]+\b")
+_VERIFIED_FLOW_RE = re.compile(r"VERIFIED\(([^)]+)\)")
+_AUTOMATED_TRANSCRIPT_PREFIXES: tuple[str, ...] = (
+    "<system-reminder>",
+    "[Progress & Pivot Advisory]",
+    "[Relay Checkpoint]",
+    "Soft web coverage advisory",
+    "Conversation history has been compacted",
+    "Final Gate requested ONE targeted proof clarification",
+    "Verify candidate ",
+    "You have gone quiet.",
+    "Hackbot runs unattended:",
+    "Your subagents have gone quiet.",
+)
 
 
 def validate_actor_profile(actor: str) -> str:
@@ -71,6 +87,7 @@ CREATE TABLE IF NOT EXISTS targets (
     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
     source_path TEXT NOT NULL,
     commit_shas_json TEXT NOT NULL DEFAULT '{}',
+    last_audited_shas_json TEXT NOT NULL DEFAULT '{}',
     shared_folder TEXT NOT NULL,
     apk_path TEXT,
     status TEXT NOT NULL DEFAULT 'queued'
@@ -346,6 +363,12 @@ CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor_profile);
+CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
+-- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
+-- order for same-second ts ties) with no temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
+    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
+CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
@@ -491,6 +514,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -807,11 +831,11 @@ class HuntStore:
             """
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
-                source_path, commit_shas_json, shared_folder, apk_path, status, scout_ended_at,
+                source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, scout_ended_at,
                 coverage_gaps_json, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
-                :source_path, :commit_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
+                :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
                 :coverage_gaps_json, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
@@ -821,6 +845,7 @@ class HuntStore:
                 surface_type=excluded.surface_type,
                 source_path=excluded.source_path,
                 commit_shas_json=excluded.commit_shas_json,
+                last_audited_shas_json=excluded.last_audited_shas_json,
                 shared_folder=excluded.shared_folder,
                 apk_path=excluded.apk_path,
                 status=excluded.status,
@@ -856,22 +881,52 @@ class HuntStore:
     def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
         now = utc_now_iso()
         self.conn.execute(
-            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), coverage_gaps_json=?, updated_at=? WHERE target_id=?",
+            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), last_audited_shas_json=commit_shas_json, coverage_gaps_json=?, updated_at=? WHERE target_id=?",
             (now, safe_json_dumps(coverage_gaps), now, target_id),
         )
         self.conn.commit()
 
     def begin_scout(self, target_id: str, commit_shas: dict[str, str]) -> None:
         """A new run over the target (the first or a rerun): the commits it hunts, and no scout end or gaps yet."""
-        self.conn.execute(
-            "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
-            (safe_json_dumps(commit_shas), utc_now_iso(), target_id),
-        )
+        t = self.get_target(target_id)
+        now = utc_now_iso()
+        if t is not None and t["scout_ended_at"]:
+            prior = dict(safe_json_loads(t["commit_shas_json"], {}))
+            if not prior:
+                prior = dict(safe_json_loads(t["last_audited_shas_json"], {}))
+            self.conn.execute(
+                "UPDATE targets SET last_audited_shas_json=?, commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(prior), safe_json_dumps(commit_shas), now, target_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(commit_shas), now, target_id),
+            )
         self.conn.commit()
 
     def commit_shas(self, target_id: str) -> dict[str, str]:
         t = self.get_target(target_id)
         return dict(safe_json_loads(t["commit_shas_json"], {})) if t else {}
+
+    def last_audited_shas(self, target_id: str) -> dict[str, str]:
+        t = self.get_target(target_id)
+        if not t:
+            return {}
+        audited = dict(safe_json_loads(t["last_audited_shas_json"], {}))
+        if audited:
+            return audited
+        if t["scout_ended_at"]:
+            return dict(safe_json_loads(t["commit_shas_json"], {}))
+        return {}
+
+    def force_full_reaudit(self, target_id: str) -> None:
+        """Operator `hb hq hunt <id> --force`: forget audited commits so the next prepare runs a fresh full scout."""
+        self.conn.execute(
+            "UPDATE targets SET last_audited_shas_json='{}', scout_ended_at=NULL, updated_at=? WHERE target_id=?",
+            (utc_now_iso(), target_id),
+        )
+        self.conn.commit()
 
     def count_triaged_bootstrap_vdps(self) -> int:
         row = self._one(
@@ -1562,7 +1617,7 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55) -> str:
+    def compact_brief(self, target_id: str, *, max_lines: int = 55, run_id: str | None = None, transcript_path: str = "") -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
@@ -1708,24 +1763,44 @@ class HuntStore:
             """,
             (t["program_id"], target_id),
         )
-        ruled_out_blob = "\n".join(
-            str(f["summary"] or "").upper() for f in facts if str(f["fact_kind"]) == "ruled_out"
-        )
-        # Preserve recent operator steering messages from active session transcript(s) across compaction.
+        ruled_out_tags: set[str] = set()
+        ruled_out_flows: set[str] = set()
+        for f in facts:
+            if str(f["fact_kind"]) != "ruled_out":
+                continue
+            summary = str(f["summary"] or "")
+            ruled_out_tags.update(t for t in _COMPOUND_TAG_RE.findall(summary) if t != "FLOW_ID")
+            ruled_out_flows.update(fid for fid in _FLOW_ID_RE.findall(summary) if fid != "flow_id")
+        # Preserve recent operator steering messages from scoped or active hunter session transcript(s) across compaction.
         steer_msgs: list[str] = []
         sess_root = getattr(self.config, "droid_sessions_dir", None)
-        if active_runs and sess_root is not None and Path(sess_root).is_dir():
+        if run_id:
+            scoped_run = self.get_run(run_id)
+            steer_runs = [scoped_run] if (scoped_run is not None and str(scoped_run["target_id"]) == target_id) else []
+        else:
+            steer_runs = sorted(
+                (ar for ar in active_runs if str(ar["role"]) in _HUNTER_STEER_ROLES),
+                key=lambda r: str(r["started_at"] or ""),
+            )
+        if steer_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
-            for ar in active_runs:
+            for ar in steer_runs:
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
-                for jpath in Path(sess_root).rglob(f"*{sid}*.jsonl"):
+                hook_tp = Path(transcript_path) if transcript_path else None
+                jpaths = (
+                    [hook_tp]  # the PreCompact hook named this run's own transcript: read just that file
+                    if hook_tp is not None and sid in hook_tp.name and hook_tp.is_file() and not hook_tp.is_symlink()
+                    else Path(sess_root).rglob(f"*{sid}*.jsonl")
+                )
+                for jpath in jpaths:
                     try:
                         raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
                     except OSError:
                         continue
-                    for raw_ln in raw_lines[3:]:
+                    skipped_initial = False
+                    for raw_ln in raw_lines:
                         obj = safe_json_loads(raw_ln, None)
                         if not isinstance(obj, dict):
                             continue
@@ -1745,15 +1820,12 @@ class HuntStore:
                             text = content.strip()
                         else:
                             continue
-                        if not text:
+                        if not text or text.startswith("<system-reminder>"):
                             continue
-                        if text.startswith((
-                            "<system-reminder>",
-                            "[Progress & Pivot Advisory]",
-                            "Soft web coverage advisory",
-                            "Conversation history has been compacted",
-                            "Final Gate requested ONE targeted proof clarification",
-                        )):
+                        if not skipped_initial:
+                            skipped_initial = True
+                            continue
+                        if text.startswith(_AUTOMATED_TRANSCRIPT_PREFIXES):
                             continue
                         compact_t = " ".join(text.split())[:180]
                         if compact_t and compact_t not in seen_steers:
@@ -1769,14 +1841,19 @@ class HuntStore:
                 _invalid_markers = ("INVALIDATED", "SUPERSEDED", "DECOY", "RETRACTED", "FALSE_POSITIVE")
                 for raw in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
                     ln = raw.strip()
-                    if not ln or "VERIFIED(" not in ln:
+                    if not ln or ln.startswith("#") or "VERIFIED(" not in ln:
                         continue
                     up = ln.upper()
                     if "~~" in ln or any(mk in up for mk in _invalid_markers):
                         continue
-                    # Drop primitives whose uppercase tag (e.g. PLAINTEXT_REF_EXPORT) was later ruled_out in SQLite.
-                    tag_m = re.search(r"\b([A-Z][A-Z0-9_]{4,})\b", ln)
-                    if tag_m and tag_m.group(1) not in ("VERIFIED", "FLOW_ID") and tag_m.group(1) in ruled_out_blob:
+                    # Drop primitives whose compound tag or VERIFIED(flow_id) was later ruled_out in SQLite.
+                    line_tags = {tag for tag in _COMPOUND_TAG_RE.findall(ln) if tag != "FLOW_ID"}
+                    line_flows = {
+                        fid
+                        for verified_arg in _VERIFIED_FLOW_RE.findall(ln)
+                        for fid in _FLOW_ID_RE.findall(verified_arg)
+                    }
+                    if (line_tags & ruled_out_tags) or (line_flows & ruled_out_flows):
                         continue
                     if len(lines) < max_lines - 1:
                         lines.append("PRIMITIVE: " + ln.lstrip("-* ").strip()[:140])
@@ -1869,7 +1946,7 @@ class HuntStore:
                 :entities_json, :scope_status, :unreliable
             )
             """,
-            asdict(obs),
+            {**asdict(obs), "method": str(obs.method or "").upper()},
         )
         self.conn.commit()
 
@@ -1887,6 +1964,79 @@ class HuntStore:
             if not batch:
                 break
             yield from batch
+
+    def count_observations(self, target_id: str) -> int:
+        row = self._one("SELECT COUNT(*) AS cnt FROM observations WHERE target_id=?", (target_id,))
+        return int(row["cnt"]) if row else 0
+
+    def page_observation_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT flow_id, actor_profile, method, host, path_shape, status, body_len "
+            "FROM observations WHERE target_id=? ORDER BY ts DESC, flow_id DESC LIMIT ? OFFSET ?",
+            (target_id, int(limit), int(offset)),
+        )
+
+    def _filter_projected_rows(
+        self,
+        sql: str,
+        args: tuple[Any, ...],
+        formatter: Callable[[sqlite3.Row], str],
+        matcher: Callable[[str], bool],
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        total = 0
+        page: list[str] = []
+        end = offset + limit
+        if hasattr(self.conn, "_lock") and hasattr(self.conn, "_raw"):
+            with self.conn._lock:
+                cur = self.conn._raw.execute(sql, args)
+                while True:
+                    batch = cur.fetchmany(256)
+                    if not batch:
+                        break
+                    for row in batch:
+                        text = formatter(row)
+                        if matcher(text):
+                            if not count_only and offset <= total < end:
+                                page.append(text)
+                            total += 1
+        else:
+            cur = self.conn.execute(sql, args)
+            while True:
+                batch = cur.fetchmany(256)
+                if not batch:
+                    break
+                for row in batch:
+                    text = formatter(row)
+                    if matcher(text):
+                        if not count_only and offset <= total < end:
+                            page.append(text)
+                        total += 1
+        return total, page
+
+    def filter_observation_summaries(
+        self,
+        target_id: str,
+        formatter: Callable[[sqlite3.Row], str],
+        matcher: Callable[[str], bool],
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        return self._filter_projected_rows(
+            "SELECT flow_id, actor_profile, method, host, path_shape, status, body_len "
+            "FROM observations WHERE target_id=? ORDER BY ts DESC, flow_id DESC",
+            (target_id,),
+            formatter,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
 
     def insert_actor_object(self, obj: ActorObject) -> None:
         self.conn.execute(
@@ -1909,6 +2059,38 @@ class HuntStore:
                 "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
             )
         return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
+
+    def count_actor_objects(self, target_id: str) -> int:
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+        return int(row["cnt"]) if row else 0
+
+    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT actor, entity_type, field_name, value "
+            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (target_id, int(limit), int(offset)),
+        )
+
+    def filter_actor_object_summaries(
+        self,
+        target_id: str,
+        formatter: Callable[[sqlite3.Row], str],
+        matcher: Callable[[str], bool],
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        return self._filter_projected_rows(
+            "SELECT actor, entity_type, field_name, value "
+            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
+            (target_id,),
+            formatter,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
 
     # ------------------------------------------------------------ facts & brief
     def insert_fact(self, fact: Fact) -> None:
@@ -2145,11 +2327,20 @@ class HuntStore:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
+    @staticmethod
+    def normalize_twin_key(raw_key: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]", "_", raw_key).lstrip(".") or "_"
+
+    def twin_key_for_program(self, program: sqlite3.Row | dict[str, Any]) -> str:
+        """Compute the sanitized twin directory key from an already-loaded `programs` row without querying SQLite."""
+        key = str(program["shared_code_family"]) if program["shared_code_family"] else str(program["handle"])
+        return self.normalize_twin_key(key)
+
     def twin_key(self, program_handle: str) -> str:
         """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
         row = self._one("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,))
         key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
-        return re.sub(r"[^A-Za-z0-9._-]", "_", key).lstrip(".") or "_"
+        return self.normalize_twin_key(key)
 
     def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:
@@ -2161,11 +2352,50 @@ class HuntStore:
         out.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
         return out
 
-    def read_twin_sidecar(self, program_handle: str, kind: str) -> list[str]:
-        out = self.config.twins_dir / self.twin_key(program_handle) / f"{kind}.txt"
+    def read_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> list[str]:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def count_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> int:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        out = self.config.twins_dir / tkey / f"{kind}.txt"
+        if not out.exists():
+            return 0
+        with out.open("r", encoding="utf-8") as f:
+            return sum(1 for line in f if line.strip())
+
+    def page_twin_sidecar(
+        self,
+        program_handle: str,
+        kind: str,
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        twin_key: str | None = None,
+        matcher: Callable[[str], bool] | None = None,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        out = self.config.twins_dir / tkey / f"{kind}.txt"
+        if not out.exists():
+            return 0, []
+        total = 0
+        page: list[str] = []
+        end = offset + limit
+        with out.open("r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.rstrip("\n")
+                if not line.strip():
+                    continue
+                if matcher is not None and not matcher(line):
+                    continue
+                if not count_only and offset <= total < end:
+                    page.append(line)
+                total += 1
+        return total, page
 
     def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
