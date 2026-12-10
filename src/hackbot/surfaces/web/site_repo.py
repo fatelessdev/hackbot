@@ -330,6 +330,7 @@ def materialize_site_repo(
     }
     safe_write_text(shared, repo / "manifest.json", json.dumps(manifest, indent=2), encoding="utf-8")
 
+    capped_evidence_leads, _omitted_ev = spa_analyzer.cap_whitebox_leads(findings, max_total=100)
     evidence_patch = {
         "target_id": target_id,
         "hosts": hosts,
@@ -337,7 +338,7 @@ def materialize_site_repo(
         "manifest_routes": manifest_info["routes"][:100],
         "frameworks": manifest_info["frameworks"],
         "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
-        "whitebox_leads": findings[:100],
+        "whitebox_leads": capped_evidence_leads,
         "event_listeners_count": len(event_listeners_out),
         "unknowns": unknowns,
     }
@@ -413,14 +414,28 @@ def write_attack_targets_md(
     *,
     ssr_fallback: bool = False,
 ) -> Path:
+    capped_findings, omitted_findings = spa_analyzer.cap_whitebox_leads(findings)
+    lead_lines = [
+        f"- **[{h['kind']}]** `{h['location']}` — `{h['snippet']}`"
+        for h in capped_findings
+    ]
+    if omitted_findings > 0:
+        lead_lines.append(
+            f"- *(+{omitted_findings} additional leads omitted by per-file/per-category caps — inspect `site-repo/src/` or `evidence-index.json`)*"
+        )
+    indexed_summary = (
+        f"{len(capped_findings)} shown / {len(findings)} total"
+        if omitted_findings > 0
+        else str(len(findings))
+    )
     lines = [
         "# White-Box Offline Attack Targets (`site-repo/`, 0 RPS)",
         "",
         f"- **Mode:** {'SSR / API-First Fallback (`site-repo/api/`)' if ssr_fallback else 'Decompiled SPA White-Box Audit (`site-repo/src/`)'}",
-        f"- **Offline Leads Indexed:** {len(findings)}",
+        f"- **Offline Leads Indexed:** {indexed_summary}",
         "",
         "## Priority Code-Backed Leads (`site-repo/src/<file>:<line>`)",
-        *([f"- **[{h['kind']}]** `{h['location']}` — `{h['snippet']}`" for h in findings[:60]] or ["- *(none found statically — inspect `site-repo/api/`)*"]),
+        *(lead_lines or ["- *(none found statically — inspect `site-repo/api/`)*"]),
         "",
         "## Explicit `unknowns[]`",
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none)*"]),

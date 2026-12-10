@@ -43,6 +43,18 @@ SPA_SOURCE_SUFFIXES: tuple[str, ...] = (
 _MANIFEST_HTML_SUFFIXES: tuple[str, ...] = (".html", ".htm")
 _MAX_FILES = 400
 _MAX_SINK_HITS = 400
+_MAX_SINK_HITS_PER_FILE = 24
+_MAX_SINK_HITS_PER_FILE_CATEGORY = 6
+
+MAX_DOSSIER_SINKS_PER_FILE = 3
+MAX_DOSSIER_SINKS_PER_CATEGORY = 3
+MAX_DOSSIER_SINKS_TOTAL = 15
+MAX_DOSSIER_SINK_TAG_LEN = 80
+
+MAX_ATTACK_TARGET_LEADS_PER_FILE = 8
+MAX_ATTACK_TARGET_LEADS_PER_CATEGORY = 8
+MAX_ATTACK_TARGET_LEADS_PER_FILE_CATEGORY = 3
+MAX_ATTACK_TARGET_LEADS_TOTAL = 60
 
 AST_GREP_RULES_DIR: Path = Path(__file__).resolve().parent / "ast_grep_rules"
 AST_GREP_CONFIG_PATH: Path = AST_GREP_RULES_DIR / "sgconfig.yml"
@@ -514,6 +526,109 @@ def _handler_has_strict_origin_check(lines: list[str], start_lineno: int, max_li
     return False
 
 
+def _lead_file_key(location: str) -> str:
+    loc = str(location or "").strip()
+    if ":" in loc:
+        head, tail = loc.rsplit(":", 1)
+        if tail.isdigit():
+            return head
+    return loc
+
+
+def cap_sink_tags(
+    sink_tags: Iterable[str],
+    *,
+    max_per_file: int = MAX_DOSSIER_SINKS_PER_FILE,
+    max_per_category: int = MAX_DOSSIER_SINKS_PER_CATEGORY,
+    max_total: int = MAX_DOSSIER_SINKS_TOTAL,
+    max_tag_len: int = MAX_DOSSIER_SINK_TAG_LEN,
+) -> tuple[list[str], int]:
+    """Cap `sink@file` (or `sink:count`) tags per-file and per-category for inline dossier compilation.
+
+    Uses diversity-first selection (1 tag per distinct category before repeat category tags) so
+    minified vendor runtimes cannot flood the 12 KB Stage-0 inline dossier or crowd out other
+    sink categories. Returns `(selected_tags, omitted_count)`.
+    """
+    tags = [str(t).strip() for t in sink_tags if str(t).strip()]
+    parsed: list[tuple[str, str, str]] = []
+    for tag in tags:
+        if "@" in tag:
+            cat, fname = tag.split("@", 1)
+        elif ":" in tag:
+            cat, fname = tag.split(":", 1)[0], ""
+        else:
+            cat, fname = tag, ""
+        parsed.append((tag, cat, fname))
+
+    selected: list[str] = []
+    selected_idx: set[int] = set()
+    per_file: dict[str, int] = defaultdict(int)
+    per_cat: dict[str, int] = defaultdict(int)
+
+    # Pass 1: 1 representative tag per distinct category (subject to per-file cap)
+    # Pass 2: remaining tags up to per-category, per-file, and total caps
+    for cat_limit in (1, max_per_category):
+        for idx, (tag, cat, fname) in enumerate(parsed):
+            if len(selected) >= max_total:
+                break
+            if idx in selected_idx:
+                continue
+            if per_cat[cat] >= min(cat_limit, max_per_category):
+                continue
+            if fname and per_file[fname] >= max_per_file:
+                continue
+            selected_idx.add(idx)
+            per_cat[cat] += 1
+            if fname:
+                per_file[fname] += 1
+            selected.append(tag[:max_tag_len])
+    return selected, max(0, len(tags) - len(selected))
+
+
+def cap_whitebox_leads(
+    leads: Iterable[dict[str, Any]],
+    *,
+    max_per_file: int = MAX_ATTACK_TARGET_LEADS_PER_FILE,
+    max_per_category: int = MAX_ATTACK_TARGET_LEADS_PER_CATEGORY,
+    max_per_file_category: int = MAX_ATTACK_TARGET_LEADS_PER_FILE_CATEGORY,
+    max_total: int = MAX_ATTACK_TARGET_LEADS_TOTAL,
+) -> tuple[list[dict[str, Any]], int]:
+    """Cap extracted white-box leads per-file, per-(file, category), and per-category.
+
+    Uses diversity-first selection (1 lead per distinct `(file, category)` before repeat hits in
+    the same file/category) so a single minified vendor bundle or noisy sink class cannot flood
+    `attack-targets.md` or crowd out first-party application sinks. Returns `(selected_leads, omitted_count)`.
+    """
+    all_leads = [h for h in leads if isinstance(h, dict)]
+    selected: list[dict[str, Any]] = []
+    selected_idx: set[int] = set()
+    per_file: dict[str, int] = defaultdict(int)
+    per_cat: dict[str, int] = defaultdict(int)
+    per_file_cat: dict[tuple[str, str], int] = defaultdict(int)
+
+    for fc_limit in (1, max_per_file_category):
+        for idx, h in enumerate(all_leads):
+            if len(selected) >= max_total:
+                break
+            if idx in selected_idx:
+                continue
+            cat = str(h.get("kind") or "unknown").strip()
+            fkey = _lead_file_key(str(h.get("location") or ""))
+            if per_cat[cat] >= max_per_category:
+                continue
+            if fkey and per_file[fkey] >= max_per_file:
+                continue
+            if fkey and per_file_cat[(fkey, cat)] >= min(fc_limit, max_per_file_category):
+                continue
+            selected_idx.add(idx)
+            per_cat[cat] += 1
+            if fkey:
+                per_file[fkey] += 1
+                per_file_cat[(fkey, cat)] += 1
+            selected.append(h)
+    return selected, max(0, len(all_leads) - len(selected))
+
+
 def scan_sinks_and_ui_static(
     base_dir: Path,
     *,
@@ -527,11 +642,15 @@ def scan_sinks_and_ui_static(
 
     sink_hits: list[dict[str, Any]] = []
     sink_seen: set[tuple[str, str, int]] = set()
+    sink_file_counts: dict[str, int] = defaultdict(int)
+    sink_file_cat_counts: dict[tuple[str, str], int] = defaultdict(int)
     event_listeners: list[dict[str, Any]] = []
     listener_seen: set[tuple[str, int]] = set()
     feature_flags: dict[str, Any] = {}
     whitebox_leads: list[dict[str, Any]] = []
     lead_seen: set[tuple[str, str, int]] = set()
+    lead_file_counts: dict[str, int] = defaultdict(int)
+    lead_file_cat_counts: dict[tuple[str, str], int] = defaultdict(int)
     api_routes: list[str] = []
     api_routes_seen: set[str] = set()
     graphql_ops: list[dict[str, str]] = []
@@ -577,8 +696,15 @@ def scan_sinks_and_ui_static(
                     )
                 if not has_origin:
                     skey = ("postmessage_receiver", rel, lineno)
-                    if skey not in sink_seen and len(sink_hits) < _MAX_SINK_HITS:
+                    if (
+                        skey not in sink_seen
+                        and len(sink_hits) < _MAX_SINK_HITS
+                        and sink_file_counts[rel] < _MAX_SINK_HITS_PER_FILE
+                        and sink_file_cat_counts[(rel, "postmessage_receiver")] < _MAX_SINK_HITS_PER_FILE_CATEGORY
+                    ):
                         sink_seen.add(skey)
+                        sink_file_counts[rel] += 1
+                        sink_file_cat_counts[(rel, "postmessage_receiver")] += 1
                         sink_hits.append(
                             {
                                 "sink": "postmessage_receiver",
@@ -589,8 +715,14 @@ def scan_sinks_and_ui_static(
                                 "engine": "python",
                             }
                         )
-                    if skey not in lead_seen:
+                    if (
+                        skey not in lead_seen
+                        and lead_file_counts[rel] < _MAX_SINK_HITS_PER_FILE
+                        and lead_file_cat_counts[(rel, "postmessage_receiver")] < _MAX_SINK_HITS_PER_FILE_CATEGORY
+                    ):
                         lead_seen.add(skey)
+                        lead_file_counts[rel] += 1
+                        lead_file_cat_counts[(rel, "postmessage_receiver")] += 1
                         whitebox_leads.append(
                             {"kind": "postmessage_receiver", "location": f"{rel}:{lineno}", "snippet": snippet}
                         )
@@ -602,8 +734,15 @@ def scan_sinks_and_ui_static(
                     continue
                 skey = (sink_name, rel, lineno)
                 snippet = m.group(0).strip()[:140]
-                if skey not in sink_seen and len(sink_hits) < _MAX_SINK_HITS:
+                if (
+                    skey not in sink_seen
+                    and len(sink_hits) < _MAX_SINK_HITS
+                    and sink_file_counts[rel] < _MAX_SINK_HITS_PER_FILE
+                    and sink_file_cat_counts[(rel, sink_name)] < _MAX_SINK_HITS_PER_FILE_CATEGORY
+                ):
                     sink_seen.add(skey)
+                    sink_file_counts[rel] += 1
+                    sink_file_cat_counts[(rel, sink_name)] += 1
                     sink_hits.append(
                         {
                             "sink": sink_name,
@@ -614,8 +753,14 @@ def scan_sinks_and_ui_static(
                             "engine": "python",
                         }
                     )
-                if skey not in lead_seen:
+                if (
+                    skey not in lead_seen
+                    and lead_file_counts[rel] < _MAX_SINK_HITS_PER_FILE
+                    and lead_file_cat_counts[(rel, sink_name)] < _MAX_SINK_HITS_PER_FILE_CATEGORY
+                ):
                     lead_seen.add(skey)
+                    lead_file_counts[rel] += 1
+                    lead_file_cat_counts[(rel, sink_name)] += 1
                     whitebox_leads.append(
                         {"kind": sink_name, "location": f"{rel}:{lineno}", "snippet": snippet}
                     )
@@ -629,8 +774,14 @@ def scan_sinks_and_ui_static(
                 m = rx.search(line)
                 if m:
                     lkey = (kind, rel, lineno)
-                    if lkey not in lead_seen:
+                    if (
+                        lkey not in lead_seen
+                        and lead_file_counts[rel] < _MAX_SINK_HITS_PER_FILE
+                        and lead_file_cat_counts[(rel, kind)] < _MAX_SINK_HITS_PER_FILE_CATEGORY
+                    ):
                         lead_seen.add(lkey)
+                        lead_file_counts[rel] += 1
+                        lead_file_cat_counts[(rel, kind)] += 1
                         whitebox_leads.append(
                             {"kind": kind, "location": f"{rel}:{lineno}", "snippet": m.group(0)[:140]}
                         )
@@ -1010,20 +1161,29 @@ def analyze_offline_spa(
         unknowns.append("ast-grep not installed: fell back to pure-Python SPA sink scan")
 
     # Combine hits: prefer ast-grep hits when available, and merge pure-Python hits (especially
-    # for .vue/.svelte templates or when ast-grep is absent) deduplicated by (sink, file, line).
+    # for .vue/.svelte templates or when ast-grep is absent) deduplicated by (sink, file, line),
+    # while bounding per-file and per-(file, category) counts so minified vendor runtimes cannot
+    # exhaust `_MAX_SINK_HITS` and starve first-party application files.
     merged_sink_hits: list[dict[str, Any]] = []
     seen_hits: set[tuple[str, str, int]] = set()
-    for h in ast_grep_hits:
-        key = (h["sink"], h["file"], int(h["line"]))
-        if key not in seen_hits:
-            seen_hits.add(key)
-            merged_sink_hits.append(h)
-    for h in py_scan["sink_hits"]:
-        # If ast-grep succeeded, still merge template/fallback sinks it didn't already report
-        key = (h["sink"], h["file"], int(h["line"]))
-        if key not in seen_hits and len(merged_sink_hits) < _MAX_SINK_HITS:
-            seen_hits.add(key)
-            merged_sink_hits.append(h)
+    merged_file_counts: dict[str, int] = defaultdict(int)
+    merged_file_cat_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for h in (*ast_grep_hits, *py_scan["sink_hits"]):
+        if len(merged_sink_hits) >= _MAX_SINK_HITS:
+            break
+        sink_cat = str(h["sink"])
+        fpath = str(h["file"])
+        key = (sink_cat, fpath, int(h["line"]))
+        if (
+            key in seen_hits
+            or merged_file_counts[fpath] >= _MAX_SINK_HITS_PER_FILE
+            or merged_file_cat_counts[(fpath, sink_cat)] >= _MAX_SINK_HITS_PER_FILE_CATEGORY
+        ):
+            continue
+        seen_hits.add(key)
+        merged_file_counts[fpath] += 1
+        merged_file_cat_counts[(fpath, sink_cat)] += 1
+        merged_sink_hits.append(h)
 
     # Summarize sinks by category and by `sink@filename` tags (for Stage-0 / twin sidecars)
     by_sink: dict[str, list[dict[str, Any]]] = defaultdict(list)

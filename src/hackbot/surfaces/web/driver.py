@@ -198,6 +198,13 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     ]
     in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
     out_scope_lines = [f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]
+    from hackbot.surfaces.web import spa_analyzer
+
+    capped_sinks, omitted_sinks = spa_analyzer.cap_sink_tags(sinks)
+    sinks_preview = ", ".join(f"`{s}`" for s in capped_sinks) or "*(none observed)*"
+    if omitted_sinks > 0:
+        sinks_preview += f" *(+{omitted_sinks} omitted by per-file/per-category caps — see `evidence-index.json`)*"
+
     sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
@@ -223,7 +230,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **HTML Forms ({len(forms_list)}):** {forms_preview} *(full details in `<shared>/site-repo/api/forms.json` or `hb evidence-index forms`)*",
         f"- **Captured Pages ({len(captured_pages)}):** {pages_preview} *(read directly from `<shared>/site-repo/pages/` or `hb evidence-index pages`)*",
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
-        f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
+        f"- **JS Sinks ({len(sinks)}):** {sinks_preview}",
         f"- **Offline Secrets & WASM:** `secrets_count={secrets_count}` | **WASM Decompiled ({len(wasm_decompiled)}):** {', '.join(f'`{w}`' for w in wasm_decompiled) or '*(none)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
     ]

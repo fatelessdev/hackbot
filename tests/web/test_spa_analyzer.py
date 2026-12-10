@@ -385,3 +385,60 @@ def test_recommend_micro_skills_triggers_spa_xss_on_new_sinks_and_skill_budget(t
         store.merge_twin_sidecar(f"prg_{tid}", "sinks", [sink_tag])
         recs = web_ops.recommend_micro_skills(store, tid, shared=shared)
         assert any(r["skill"] == "bb-web-spa-xss" for r in recs), f"Expected bb-web-spa-xss for {sink_tag}, got {recs}"
+
+
+def test_minified_vendor_runtimes_cannot_flood_dossier_or_attack_targets(tmp_path: Path) -> None:
+    cfg, store, shared = _seed_target(tmp_path, "https://vendor.example.test", tid="tgt_vendor", pid="prg_vendor")
+    cfg.ast_grep_bin = "/nonexistent/ast-grep"
+    cfg.wasm_decompile_bin = "/nonexistent/wasm-decompile"
+    cfg.wakaru_bin = "/nonexistent/wakaru"
+    cfg.jsluice_bin = "/nonexistent/jsluice"
+
+    js_dir = shared / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+
+    # Simulate 10 noisy minified vendor runtime chunks sorted alphabetically BEFORE first-party app code.
+    # Each vendor file has 40 innerHTML_assign + 20 eval + 20 dom_navigation_sink + 10 prototype_pollution hits.
+    noisy_vendor_body = "\n".join(
+        [*(f"el{i}.innerHTML = x{i};" for i in range(40))]
+        + [*(f"eval(code{i});" for i in range(20))]
+        + [*(f"window.location.href = u{i};" for i in range(20))]
+        + [*(f"obj{i}.__proto__[k] = v{i};" for i in range(10))]
+    )
+    for idx in range(10):
+        (js_dir / f"00-vendor-runtime-{idx:02d}.min.js").write_text(noisy_vendor_body + "\n", encoding="utf-8")
+
+    # First-party application files sorted alphabetically AFTER all vendor chunks.
+    (js_dir / "z-app.js").write_text(
+        "fetch(`/api/users/${userId}/profile`);\n"
+        'window.addEventListener("message", (ev) => { console.log(ev.data); });\n'
+        "this.sanitizer.bypassSecurityTrustHtml(bio);\n",
+        encoding="utf-8",
+    )
+    (js_dir / "z-widget.vue").write_text('<template><div v-html="bio"></div></template>\n', encoding="utf-8")
+    (js_dir / "z-card.svelte").write_text("{@html bio}\n", encoding="utf-8")
+
+    s0 = collect_live_stage0(store, cfg, "tgt_vendor", enable_network=False)
+    assert s0["ok"] is True
+
+    dossier = (shared / "surface-dossier.md").read_text(encoding="utf-8")
+    assert len(dossier.encode("utf-8")) <= 12_000, f"Stage-0 dossier exceeded 12 KB: {len(dossier.encode('utf-8'))} bytes"
+    sinks_line = next(ln for ln in dossier.splitlines() if ln.startswith("- **JS Sinks ("))
+    assert "omitted by per-file/per-category caps" in sinks_line
+    # Per-category cap prevents 10 vendor innerHTML_assign tags from crowding out first-party categories
+    assert sinks_line.count("innerHTML_assign@") <= spa_analyzer.MAX_DOSSIER_SINKS_PER_CATEGORY
+    assert sinks_line.count("00-vendor-runtime-00.min.js") <= spa_analyzer.MAX_DOSSIER_SINKS_PER_FILE
+    assert "cspt@z-app.js" in sinks_line
+
+    repo_meta = site_repo.materialize_site_repo(store, cfg, "tgt_vendor")
+    assert repo_meta["ok"] is True
+    attack_targets = (shared / "attack-targets.md").read_text(encoding="utf-8")
+    assert "omitted by per-file/per-category caps" in attack_targets
+    # Verify per-file and per-category caps in attack-targets.md
+    assert attack_targets.count("00-vendor-runtime-00.min.js:") <= spa_analyzer.MAX_ATTACK_TARGET_LEADS_PER_FILE
+    assert attack_targets.count("**[innerHTML_assign]**") <= spa_analyzer.MAX_ATTACK_TARGET_LEADS_PER_CATEGORY
+    assert attack_targets.count("**[eval]**") <= spa_analyzer.MAX_ATTACK_TARGET_LEADS_PER_CATEGORY
+    # First-party app leads MUST survive despite 900+ vendor sink matches ahead of them
+    for expected in ("**[cspt]**", "**[postmessage_receiver]**", "**[angular_bypass_security]**", "**[vue_v_html]**", "**[svelte_at_html]**"):
+        assert expected in attack_targets, f"First-party lead {expected} starved out of attack-targets.md"
+
