@@ -67,6 +67,14 @@ def test_a_paused_target_says_why(store: HuntStore, tmp_cfg: HackbotConfig) -> N
     assert s["targets"][0]["paused"] == "agent 2's turn failed: 429"
     assert ("paused", "agent 2's turn failed: 429") in [(w["kind"], w["title"]) for w in s["waiting"]]
 
+    # Without a specific heartbeat reason, error-stopped targets fall back to "Stopped" (not "Paused").
+    hq.write_heartbeat(tmp_cfg, paused={})
+    store.append_event("target_paused", {"target_id": TID})
+    s_fallback = hq.snapshot(store, tmp_cfg)
+    assert s_fallback["targets"][0]["paused"] == "Stopped"
+    assert ("paused", "Stopped") in [(w["kind"], w["title"]) for w in s_fallback["waiting"]]
+    assert s_fallback["activity"][0]["title"] == "Stopped"
+
 
 def test_agents_are_told_nothing_about_reports_and_cannot_reach_hq(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     rid = _report(store)
@@ -114,13 +122,40 @@ def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_targ
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "lib.rs").write_text("pub fn transfer(from: u8, to: u8, n: i64) -> i64 {\n    n\n}\n", encoding="utf-8")
     added = hq.add_target(store, tmp_cfg, repo, "ledger")
-    t = store.get_target(added["target"])
-    assert t["source_path"] == str(repo.resolve()) and t["shared_folder"] == str(tmp_cfg.work_dir / added["target"] / "shared")
+    tid = added["target"]
+    t = store.get_target(tid)
+    assert t["source_path"] == str(repo.resolve()) and t["shared_folder"] == str(tmp_cfg.work_dir / tid / "shared")
     assert hq.snapshot(store, tmp_cfg)["targets"][0]["hunting"] is False
-    store.set_target_status(added["target"], "done")
-    hq.set_hunting(store, tmp_cfg, added["target"], True)
-    assert store.get_target(added["target"])["status"] == "queued"
-    assert hq.read_settings(tmp_cfg)["hunting"] == [added["target"]] and hq.set_limit(tmp_cfg, 99)["settings"]["max_parallel"] == hq.MAX_PARALLEL
+    detail_before = hq.target_detail(store, tid, tmp_cfg)
+    assert detail_before["hq_paused"] is True and detail_before["hunting"] is False
+
+    store.set_target_status(tid, "done")
+    started = hq.set_hunting(store, tmp_cfg, tid, True)
+    assert started["resumed"] is True
+    assert started["settings"]["paused"] is False
+    assert started["settings"]["hunting"] == [tid]
+    assert store.get_target(tid)["status"] == "queued"
+    assert hq.read_settings(tmp_cfg)["paused"] is False
+    assert hq.read_settings(tmp_cfg)["hunting"] == [tid]
+    assert hq.set_limit(tmp_cfg, 99)["settings"]["max_parallel"] == hq.MAX_PARALLEL
+
+    # Starting again when HQ is already resumed reports resumed=False.
+    started_again = hq.set_hunting(store, tmp_cfg, tid, True)
+    assert started_again["resumed"] is False
+    detail_active = hq.target_detail(store, tid, tmp_cfg)
+    assert detail_active["hq_paused"] is False and detail_active["hunting"] is True
+
+    # Resting a single target removes only that target and leaves global pause unchanged.
+    rested = hq.set_hunting(store, tmp_cfg, tid, False)
+    assert rested["resumed"] is False
+    assert rested["settings"]["paused"] is False
+    assert rested["settings"]["hunting"] == []
+    detail_resting = hq.target_detail(store, tid, tmp_cfg)
+    assert detail_resting["hq_paused"] is False and detail_resting["hunting"] is False
+
+    # Pausing HQ globally is reflected in target_detail.
+    hq.set_paused(tmp_cfg, True)
+    assert hq.target_detail(store, tid, tmp_cfg)["hq_paused"] is True
 
 
 def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

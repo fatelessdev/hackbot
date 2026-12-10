@@ -305,7 +305,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             counters = _gateway_counters(client)
             return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
         if what == "target":
-            return hq.target_detail(store, args.id)
+            return hq.target_detail(store, args.id, cfg)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "log":

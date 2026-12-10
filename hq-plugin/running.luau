@@ -130,7 +130,7 @@ return function(zeron: any, hb: any, P: any): any
 						return if b == nil then "It has never run" elseif read().loop.alive then `Last turn {P.count(b, "second")} ago` else `Last turn {P.ago(b)} ago`
 					end, function(): (string, string)
 						if read().loop.alive then
-							return if read().settings.paused then "Paused" else "Running", if read().settings.paused then "neutral" else "success"
+							return if read().settings.paused then "HQ paused" else "Running", if read().settings.paused then "neutral" else "success"
 						end
 						return "Stopped", "warning"
 					end),

@@ -292,7 +292,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		if #out > 0 then
 			return P.join(out)
 		end
-		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "Paused" else "Waiting its turn"
+		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "HQ paused" else "Waiting its turn"
 	end
 
 	local function target_row(t0: any, _i: number, now: any): Node
@@ -471,7 +471,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					return if read().settings.paused then "paused" else "hunting"
 				end, {
 					hunting = Button {
-						"Pause",
+						"Pause all",
 						id = "hackbot-hq-pause",
 						tone = "ghost",
 						size = "sm",
@@ -481,7 +481,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 						end,
 					},
 					paused = Button {
-						"Resume",
+						"Resume all",
 						id = "hackbot-hq-resume",
 						tone = "secondary",
 						size = "sm",

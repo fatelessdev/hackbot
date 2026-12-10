@@ -946,6 +946,24 @@
 
 ---
 
+## Turn 68 — Auto-Resume HQ on Target Start & Distinct HQ State Vocabulary
+- **Primary Evidence (First-Run Stall & State Label Audit):**
+  1. `src/hackbot/runtime/hq.py:L79-L91` defaults fresh installs to `paused=True` and `hunting=[]` (preserving `orchestrator.py:L244-L247` idle polling skip), while `set_hunting` (`L467-L474`) only updated `hunting` and left `paused=True`, causing a silent first-run stall when clicking Start in `hq-plugin/target.luau:L366-L375` (which also passed `nil` for toast feedback).
+  2. `target_detail` (`hq.py:L361-L388`) omitted global pause state, leaving the Target view unable to distinguish global HQ pause from per-target rest.
+  3. `"Pause"` / `"Paused"` was overloaded across global HQ pause (`init.luau`, `running.luau`, `hq.py` filing), per-target rest (`target.luau` header button), and error-triggered target stops (`hq.py` `_EVENTS["target_paused"]`, `_target_row`, `snapshot`).
+- **Changes Applied (Zero Fallbacks, Direct Replacement):**
+  1. **Atomic Auto-Resume on Target Start (`src/hackbot/runtime/hq.py`, `src/hackbot/cli.py`):** Kept fresh-install defaults (`paused=True`, `hunting=[]`) intact; updated `set_hunting(..., on=True)` to clear global `paused=False` in the same `write_settings` call and return `resumed: bool` (`True` when global pause changed from `True` to `False`); added `hq_paused` and `hunting` to `target_detail(store, target_id, cfg=None)` and passed `cfg` from `cli.py`.
+  2. **Distinct Three-State Vocabulary (`src/hackbot/runtime/hq.py`, `hq-plugin/{init,target,running}.luau`):**
+     - **Global HQ pause:** `Pause all` / `Resume all` buttons in `init.luau`; `HQ paused` status in `init.luau`, `target.luau`, `running.luau`, and `hq.py` `filing()`.
+     - **Per-target opt-out:** `Rest` button and `Resting` status in `target.luau` and `init.luau`.
+     - **Error-triggered stop:** `Stopped` fallback label in `_target_row`, `snapshot`, and `_EVENTS["target_paused"]` (preserving SQLite `targets.status = 'paused'` schema enum with no migration).
+  3. **Target View Feedback & Scout Card (`hq-plugin/target.luau`):** Clicking Start displays `"Hunting started. HQ resumed."` when `resumed` is true or `"Hunting started."` otherwise; Scout card shows `"Waiting for HQ to resume"` when hunting while HQ is globally paused, `"Waiting its turn"` when hunting and unpaused, and `"It starts when you press Start"` only when resting.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `pytest -q tests/runtime/test_hq.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with assertions covering fresh-install defaults, atomic `set_hunting` auto-resume + `resumed` flag, `target_detail` `hq_paused`/`hunting` fields, and `"Stopped"` fallback copy; (2) grep across `hq-plugin/{init,target,running}.luau` and `src/hackbot/runtime/hq.py` confirms zero overloaded `"Pause"` / `"Paused"` labels; (3) end-to-end `hb hq` CLI smoke test verifies JSON contracts for `add`, `target`, `hunt`, `show`, `rest`, `pause`, and `resume`.
+  - **FAIL:** Any red test, any silent stall on first-run Start, any fresh-install idle regression, or any overloaded `"Pause"` / `"Paused"` label remaining.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
