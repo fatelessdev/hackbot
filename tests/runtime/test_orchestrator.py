@@ -422,3 +422,163 @@ def test_a_stuck_agent_4_pauses_the_target_and_is_never_swapped_for_another_mode
     tick(orch)
     again = live(store, "tiebreaker")
     assert again is not None and again["run_id"] != tb["run_id"] and again["model_id"] == tmp_cfg.tiebreaker[1]
+
+
+def test_hq_abort_run_and_stop_target_drain_interrupt_and_clear_settings(world, tmp_cfg: HackbotConfig) -> None:
+    orch, daemon, store, src, shared, told = world
+    orch.follow_hq = True
+    hq.set_paused(tmp_cfg, False)
+    hq.set_hunting(store, tmp_cfg, TID, True)
+    tick(orch)
+
+    cid = add_candidate(store)
+    prover = live(store, "prover")
+    daemon.finish(prover["chat_id"])
+    tick(orch)
+    assert store.get_candidate(cid)["status"] == "proving"
+    assert store.get_run(prover["run_id"])["current_cand_id"] == cid
+
+    # Abort the busy prover run via HQ settings
+    hq.abort_run(store, tmp_cfg, str(prover["run_id"]))
+    tick(orch)
+    aborted = store.get_run(prover["run_id"])
+    assert aborted["status"] == "aborted" and aborted["ended_at"] is not None
+    assert aborted["current_cand_id"] is None
+    assert store.get_candidate(cid)["status"] == "queued"
+    assert any(c["kind"] == "interrupt" for c in daemon.chats[str(prover["chat_id"])]["commands"])
+    assert hq.read_settings(tmp_cfg)["abort_runs"] == []
+
+    # Attach a fake web proxy and stop the entire target via HQ settings
+    proxy_stopped = {"called": False}
+
+    class _DummyProxy:
+        async def stop(self) -> None:
+            proxy_stopped["called"] = True
+
+    orch._web_proxies[TID] = _DummyProxy()
+    hq.stop_target(store, tmp_cfg, TID)
+    tick(orch)
+
+    assert proxy_stopped["called"] is True and TID not in orch._web_proxies
+    assert store.get_target(TID)["status"] == "paused"
+    assert orch.paused_why[TID] == "Stopped by operator"
+    assert store.list_runs(target_id=TID, status="running") == []
+    assert hq.read_settings(tmp_cfg)["stop_targets"] == []
+
+
+def test_sync_runs_records_context_tokens_and_enforces_time_and_token_budgets(world, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.core.util import utc_now_iso
+
+    orch, daemon, store, src, shared, told = world
+    tick(orch)
+    prover = live(store, "prover")
+    rid = str(prover["run_id"])
+    store.set_run_session(rid, session_id="sess-prover-tok")
+
+    # Write Droid session .settings.json with token telemetry
+    slug = str(notes_path(tmp_cfg, TID, "prover")).replace("/", "-")
+    sdir = tmp_cfg.droid_sessions_dir / slug
+    sdir.mkdir(parents=True, exist_ok=True)
+    sf = sdir / "sess-prover-tok.settings.json"
+    sf.write_text(json.dumps({"lastCallTokenUsage": {"inputTokens": 12000, "cacheReadTokens": 3000}}), encoding="utf-8")
+
+    tick(orch)
+    assert store.get_run(rid)["context_tokens"] == 15000
+
+    # Missing .settings.json preserves last known context_tokens without failing sync_runs
+    sf.unlink()
+    tick(orch)
+    assert store.get_run(rid)["context_tokens"] == 15000
+    assert store.get_run(rid)["status"] == "running"
+
+    # Enforcing max_tokens_per_run terminates the run as budget_exceeded and notifies Discord
+    orch.cfg = dataclasses.replace(orch.cfg, max_tokens_per_run=10000)
+    tick(orch)
+    ended = store.get_run(rid)
+    assert ended["status"] == "budget_exceeded" and ended["ended_at"] is not None
+    assert any(c["kind"] == "interrupt" for c in daemon.chats[str(prover["chat_id"])]["commands"])
+    assert store.get_target(TID)["status"] == "paused"
+    assert "token budget" in orch.paused_why[TID]
+    assert any("token budget" in str(d.get("why", "")) for _, d in told)
+
+    # Now verify wall-clock budget expiration releases current_cand_id and terminates the run
+    orch.cfg = dataclasses.replace(orch.cfg, max_tokens_per_run=0, max_hunt_minutes=10)
+    store.set_target_status(TID, "scouting")
+    checker = live(store, "checker")
+    cid = add_candidate(store)
+    store.set_candidate_status(cid, "checking")
+    store.set_current_cand(str(checker["run_id"]), cid)
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (utc_now_iso(offset_seconds=-900), str(checker["run_id"])))
+    store.conn.commit()
+    told.clear()
+
+    tick(orch)
+    chk_after = store.get_run(str(checker["run_id"]))
+    assert chk_after["status"] == "budget_exceeded" and chk_after["ended_at"] is not None
+    assert chk_after["current_cand_id"] is None
+    assert store.get_candidate(cid)["status"] == "queued"
+    assert any(c["kind"] == "interrupt" for c in daemon.chats[str(checker["chat_id"])]["commands"])
+    assert store.get_target(TID)["status"] == "paused"
+    assert "time budget" in orch.paused_why[TID]
+    assert any("time budget" in str(d.get("why", "")) for _, d in told)
+
+
+def test_sync_runs_subtracts_target_lockouts_and_gives_frontier_roles_grace_checkpoint(world, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.core.util import parse_iso_ts, utc_now_iso
+    from hackbot.runtime.orchestrator import BUDGET_GRACE_PROMPT, BUDGET_GRACE_SECONDS
+
+    orch, daemon, store, src, shared, told = world
+    orch.cfg = dataclasses.replace(orch.cfg, max_tokens_per_run=0, max_hunt_minutes=10)
+    tick(orch)
+
+    # 1. A run started 15m ago with a 12m WAF lockout has only 3m active elapsed -> NOT budget_exceeded
+    prover = live(store, "prover")
+    prid = str(prover["run_id"])
+    started_iso = utc_now_iso(offset_seconds=-900)
+    started_ep = parse_iso_ts(started_iso).timestamp()
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (started_iso, prid))
+    store.conn.commit()
+    store.set_waf_freeze("api.example.com", started_ep + 780.0, target_id=TID, status=429, source="proxy", started_at_epoch=started_ep + 60.0)
+
+    tick(orch)
+    assert store.get_run(prid)["status"] == "running"
+
+    # 2. Active FRONTIER_LOCKED_ROLES (tiebreaker/verifier/chainer/final_gate) hitting wall budget
+    #    receive a clean grace checkpoint steer instead of immediate hard-kill, and only terminate after grace expires.
+    store.conn.execute("DELETE FROM target_lockouts WHERE target_id=?", (TID,))
+    store.conn.commit()
+    # Keep prover fresh so only tiebreaker hits wall budget
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (utc_now_iso(), prid))
+    store.conn.execute("UPDATE runs SET started_at=? WHERE target_id=? AND role!='tiebreaker'", (utc_now_iso(), TID))
+    store.conn.commit()
+
+    tb_run = orch.new_run(TID, "tiebreaker")
+    asyncio.run(orch.flush())
+    tb_id = str(tb_run["run_id"])
+    tb_chat = str(store.get_run(tb_id)["chat_id"])
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (utc_now_iso(offset_seconds=-900), tb_id))
+    store.conn.commit()
+
+    tick(orch)
+    assert store.get_run(tb_id)["status"] == "running"
+    steers = [c for c in daemon.chats[tb_chat]["commands"] if c["kind"] == "steer" and BUDGET_GRACE_PROMPT in str(c.get("prompt", ""))]
+    assert len(steers) == 1
+    assert not any(c["kind"] == "interrupt" for c in daemon.chats[tb_chat]["commands"])
+
+    # Still running within grace window (no duplicate steer)
+    tick(orch)
+    assert store.get_run(tb_id)["status"] == "running"
+    steers2 = [c for c in daemon.chats[tb_chat]["commands"] if c["kind"] == "steer" and BUDGET_GRACE_PROMPT in str(c.get("prompt", ""))]
+    assert len(steers2) == 1
+
+    # Once grace window expires, terminate cleanly as budget_exceeded
+    orch._budget_grace_sent[tb_id] -= BUDGET_GRACE_SECONDS + 5.0
+    tick(orch)
+    tb_after = store.get_run(tb_id)
+    assert tb_after["status"] == "budget_exceeded" and tb_after["ended_at"] is not None
+    assert any(c["kind"] == "interrupt" for c in daemon.chats[tb_chat]["commands"])
+
+    assert store.get_target(TID)["status"] == "paused"
+    assert "time budget" in orch.paused_why[TID]
+    assert any("time budget" in str(d.get("why", "")) for _, d in told)
+

@@ -158,7 +158,15 @@ def test_hq_retry_filing_clears_stopped_state_without_changing_target_retry(stor
 
 
 def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_target(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
-    assert hq.read_settings(tmp_cfg) == {"paused": True, "hunting": [], "max_parallel": 1, "auto_submit": False, "retry": 0}
+    assert hq.read_settings(tmp_cfg) == {
+        "paused": True,
+        "hunting": [],
+        "max_parallel": 1,
+        "auto_submit": False,
+        "retry": 0,
+        "stop_targets": [],
+        "abort_runs": [],
+    }
     repo = tmp_path / "ledger"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "lib.rs").write_text("pub fn transfer(from: u8, to: u8, n: i64) -> i64 {\n    n\n}\n", encoding="utf-8")
@@ -249,6 +257,38 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["proof_flows"] == ["flow_p1"]
     assert v["web_proof"]["oob_hits"] == ["hit_1"]
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
+
+
+def test_hq_stop_abort_telemetry_and_offline_sqlite_waf_freezes(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import time
+
+    _report(store)
+    store.update_run_sync("run_prover", context_tokens=42500)
+    hq.set_hunting(store, tmp_cfg, TID, True)
+
+    client = hb.HbClient(socket_path=tmp_cfg.gateway_socket_path, config=tmp_cfg)
+    stop_res = hb.dispatch(hb.build_parser().parse_args(["hq", "stop", TID]), client, tmp_cfg)
+    assert stop_res["ok"] is True and stop_res["target"] == TID
+    assert TID not in stop_res["settings"]["hunting"]
+    assert stop_res["settings"]["stop_targets"] == [TID]
+
+    abort_res = hb.dispatch(hb.build_parser().parse_args(["hq", "abort", "run_prover"]), client, tmp_cfg)
+    assert abort_res["ok"] is True and abort_res["run_id"] == "run_prover"
+    assert abort_res["settings"]["abort_runs"] == ["run_prover"]
+
+    with pytest.raises(hb.HbError, match="not found"):
+        hb.dispatch(hb.build_parser().parse_args(["hq", "stop", "tgt_missing"]), client, tmp_cfg)
+    with pytest.raises(hb.HbError, match="not found"):
+        hb.dispatch(hb.build_parser().parse_args(["hq", "abort", "run_missing"]), client, tmp_cfg)
+
+    # Active SQLite WAF freezes surface in `hb hq show` even when the gateway socket is offline
+    store.set_waf_freeze("api.example.com", time.time() + 300.0, target_id=TID, status=403, source="proxy")
+    shown = hb.dispatch(hb.build_parser().parse_args(["hq", "show"]), client, tmp_cfg)
+    assert shown["gateway"] is False
+    assert any(c["host"] == "api.example.com" and c["for"] > 0 for c in shown["cooling"])
+    prover_agent = next(a for a in shown["agents"] if a["run_id"] == "run_prover")
+    assert prover_agent["context_tokens"] == 42500
+    assert prover_agent["budget"] is not None and prover_agent["budget"]["budget_m"] == float(tmp_cfg.max_hunt_minutes)
 
 
 def test_candidate_row_exposes_severity_from_report_or_proved_verdict(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -354,12 +394,18 @@ def test_edit_report_and_approve_redact_secrets_and_home_paths(store: HuntStore,
     assert blocked["ok"] is False
     assert any(i["kind"] == "local_path" for i in blocked["issues"])
 
-    # Non-lint-blocked secret patterns in DB are still scrubbed by decide("approve") before returning
+    # Unredacted secret patterns in DB are blocked fail-closed by decide("approve") until scrubbed
     store.conn.execute(
         "UPDATE reports SET polished_markdown=? WHERE report_id=?",
         ("Cookie: sid=topsecret\nProof verified.", rid),
     )
     store.conn.commit()
+    blocked_secret = hq.decide(store, tmp_cfg, cand, "approve")
+    assert blocked_secret["ok"] is False
+    assert blocked_secret["secret_audit"]["clean"] is False
+    scrubbed = hq.scrub_report(store, tmp_cfg, cand)
+    assert scrubbed["ok"] is True
+    assert scrubbed["clean"] is True
     approved = hq.decide(store, tmp_cfg, cand, "approve")
     assert approved["ok"] is True
     assert "topsecret" not in approved["report"]
