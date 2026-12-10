@@ -27,7 +27,7 @@ from hackbot.core.config import HackbotConfig
 from hackbot.core.paths import SafePathError
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.core.util import safe_json_loads
-from hackbot.surfaces.registry import load_surface_module
+from hackbot.surfaces.registry import driver_for, has_driver
 
 log = logging.getLogger("hackbot.sessions")
 
@@ -90,9 +90,11 @@ def normalize_session_credentials(
 def _recompile_dossier(store: HuntStore, target_id: str) -> None:
     t_row = store.get_target(target_id)
     if t_row is not None and t_row["shared_folder"]:
+        surface = str(t_row["surface_type"]) if "surface_type" in t_row.keys() and t_row["surface_type"] else "web"
+        if not has_driver(surface):
+            return
         try:
-            web_drv = load_surface_module("web", "driver")
-            web_drv.compile_surface_dossier(store, target_id, Path(str(t_row["shared_folder"])))
+            driver_for(surface).compile_dossier(store, target_id, Path(str(t_row["shared_folder"])))
         except SafePathError:
             raise
         except Exception:
@@ -101,8 +103,7 @@ def _recompile_dossier(store: HuntStore, target_id: str) -> None:
 
 def describe_session_row(row: Any) -> dict[str, Any]:
     """Return safe, non-secret metadata for one `sessions` SQLite row."""
-    jp_mod = load_surface_module("web", "jwt_proto")
-    auth = jp_mod.describe_session_auth(row)
+    auth = driver_for("web").describe_session_auth(row)
     keys = set(row.keys()) if hasattr(row, "keys") else set()
     ck = safe_json_loads(row["cookies_json"], {}) if "cookies_json" in keys else {}
     hd = safe_json_loads(row["headers_json"], {}) if "headers_json" in keys else {}
@@ -411,16 +412,21 @@ def host_probe_session(
     if prog is not None:
         scope_obj = safe_json_loads(prog["scope_json"], {})
         if isinstance(scope_obj, dict) and (scope_obj.get("include") or scope_obj.get("exclude")):
-            scope_mod = load_surface_module("web", "scope")
-            checker = scope_mod.ScopeChecker(
-                scope_obj,
-                str(prog["approved_scope_hash"] or ""),
-                anti_ai_status=str(prog["anti_ai_status"]),
-                allow_local_fixture=bool(cfg.allow_local_fixture_scope) if cfg is not None else False,
+            surface = str(t["surface_type"]) if t is not None and t["surface_type"] else "web"
+            checker = (
+                driver_for(surface).make_scope_checker(
+                    scope_obj,
+                    str(prog["approved_scope_hash"] or ""),
+                    anti_ai_status=str(prog["anti_ai_status"]),
+                    allow_local_fixture=bool(cfg.allow_local_fixture_scope) if cfg is not None else False,
+                )
+                if has_driver(surface)
+                else None
             )
-            dec = checker.check_url(url)
-            if not dec.allowed:
-                return {"ok": False, "status": None, "url": url, "error": f"probe url out of scope: {dec.reason}"}
+            if checker is not None:
+                dec = checker.check_url(url)
+                if not dec.allowed:
+                    return {"ok": False, "status": None, "url": url, "error": f"probe url out of scope: {dec.reason}"}
         prog_hdrs = safe_json_loads(prog["required_headers_json"], {})
         if isinstance(prog_hdrs, dict):
             req_headers.update({str(k): str(v) for k, v in prog_hdrs.items()})
@@ -619,8 +625,7 @@ def detect_reauth_captcha_or_mfa(payload: Any, extra_text: str = "") -> str | No
         if m:
             return m.group(0).strip().lower()
         try:
-            browse_mod = load_surface_module("web", "browse")
-            wall = browse_mod.detect_captcha_or_auth_wall(extra_text)
+            wall = driver_for("web").detect_captcha_or_auth_wall(extra_text)
             if wall:
                 return str(wall)
         except Exception:
@@ -859,10 +864,12 @@ def login_session(
     if not login_url:
         return {"ok": False, "error": "no login URL available for target (pass --url)"}
 
-    scope_mod = load_surface_module("web", "scope")
-    browse_mod = load_surface_module("web", "browse")
+    surface = str(t["surface_type"]) if t["surface_type"] else "web"
+    if not has_driver(surface):
+        return {"ok": False, "error": f"no surface driver registered for {surface!r}"}
+    drv = driver_for(surface)
     scope_obj = safe_json_loads(prog["scope_json"], {})
-    scope_checker = scope_mod.ScopeChecker(
+    scope_checker = drv.make_scope_checker(
         scope_obj,
         str(prog["approved_scope_hash"] or ""),
         anti_ai_status=str(prog["anti_ai_status"]),
@@ -871,7 +878,9 @@ def login_session(
     prog_hdrs = safe_json_loads(prog["required_headers_json"], {})
     req_headers = {str(k): str(v) for k, v in prog_hdrs.items()} if isinstance(prog_hdrs, dict) else {}
 
-    active_broker = broker if broker is not None else browse_mod.BrowserABroker(store, config=cfg)
+    active_broker = broker if broker is not None else drv.make_browser_broker(store, cfg)
+    if active_broker is None:
+        return {"ok": False, "error": f"surface {surface!r} does not support interactive browser login"}
     start_res = active_broker.run_action(
         target_id,
         actor,
