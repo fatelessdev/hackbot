@@ -5,6 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectionContext:
+    """Zero-trust capability context carried from verified capability tokens into store/gateway projections."""
+
+    run_id: str | None = None
+    role: str | None = None
+    wave_epoch: int = 1
+    cand_id: int | None = None
+    allowed_ops: frozenset[str] = frozenset()
+
 
 ANTI_AI_STATUSES: tuple[str, ...] = ("allowed", "restricted", "prohibited", "unknown")
 ELIGIBLE_ANTI_AI_STATUSES: frozenset[str] = frozenset({"allowed", "restricted"})
@@ -15,7 +25,6 @@ def is_anti_ai_eligible(status: str | None, *, allow_local_fixture: bool = False
     if allow_local_fixture:
         return True
     return str(status or "unknown").strip().lower() in ELIGIBLE_ANTI_AI_STATUSES
-
 @dataclass(slots=True)
 class Program:
     program_id: str
@@ -54,6 +63,7 @@ class Target:
     paused_from_status: str | None = None
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
+    web_variant: str | None = None
     hunt_epoch: int = 1
 
 
@@ -93,6 +103,13 @@ class Run:
     ended_at: str | None = None
     hunt_epoch: int = 1
     wave: int = 1
+    wave_epoch: int = 1
+
+    def __post_init__(self) -> None:
+        if self.wave_epoch != 1 and self.wave == 1:
+            self.wave = int(self.wave_epoch)
+        elif self.wave != 1 and self.wave_epoch == 1:
+            self.wave_epoch = int(self.wave)
 
 
 @dataclass(slots=True)
@@ -157,6 +174,13 @@ class Fact:
     superseded_by: str | None = None
     run_id: str | None = None
     wave: int = 1
+    wave_epoch: int = 1
+
+    def __post_init__(self) -> None:
+        if self.wave_epoch != 1 and self.wave == 1:
+            self.wave = int(self.wave_epoch)
+        elif self.wave != 1 and self.wave_epoch == 1:
+            self.wave_epoch = int(self.wave)
 
 
 import re

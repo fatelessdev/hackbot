@@ -34,12 +34,12 @@ OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
-    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
+    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "oracle",
 })
-CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
+CODE_ONLY_COMMANDS = frozenset({"build", "static"})
 WEB_ONLY_COMMANDS = frozenset({
     "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "desync", "oob",
-    "js", "jwt", "proto", "evidence-index", "session",
+    "js", "jwt", "proto", "evidence-index", "session", "oracle",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook", "doctor"})
 _OPERATOR_ENV_PREFIXES = ("HACKBOT_", "HB_", "ZERON_")
@@ -354,6 +354,12 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             )
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
+        if what == "variants":
+            return hq.list_variants(cfg)
+        if what == "variant":
+            return hq.set_target_variant(store, cfg, args.id, args.variant)
+        if what == "default-variant":
+            return hq.set_default_variant(store, cfg, args.variant)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "evidence":
@@ -434,6 +440,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                variant=getattr(args, "variant", None),
                 ev_score=args.ev_score,
                 freshness_tier=args.freshness_tier,
                 program_id=args.program,
@@ -934,6 +941,8 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
         try:
             return store.compact_brief(
                 str(args.target),
+                role=getattr(args, "role", None),
+                wave_epoch=getattr(args, "wave_epoch", None),
                 run_id=getattr(args, "run_id", None) or getattr(args, "run", None),
                 transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
             )
@@ -1747,12 +1756,17 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     shw = hq_sub.add_parser("show")
     shw.add_argument("--include-archived", action="store_true", help="Include archived targets in the snapshot")
-    for name in ("log", "pause", "resume", "start"):
+    for name in ("log", "pause", "resume", "start", "variants"):
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
     for name in ("target", "rest", "stop", "abort", "forget", "open", "archive", "unarchive"):
         hq_sub.add_parser(name).add_argument("id")
+    vr = hq_sub.add_parser("variant", help="Set the web hunting variant for a web target (refused mid-run unless resting/paused)")
+    vr.add_argument("id")
+    vr.add_argument("variant")
+    dv = hq_sub.add_parser("default-variant", help="Set the default web hunting variant in var/hq.json")
+    dv.add_argument("variant")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
     uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
     uf.add_argument("--host", default=None, help="Specific hostname to unfreeze (default: all frozen hosts)")
@@ -1827,6 +1841,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    adw.add_argument("--variant", default=None, help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1)")
     adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
     adw.add_argument(
         "--freshness-tier",
@@ -2135,6 +2150,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         default=None,
         help="Run id for wave-scoped fact filtering and PreCompact hook steering",
     )
+    cb.add_argument("--role", default=None, help="Agent role for zero-trust projection filtering")
+    cb.add_argument("--wave-epoch", dest="wave_epoch", type=int, default=None, help="Wave epoch for cross-wave fact isolation")
+
+    # oracle (bounded host-executed deterministic replay for verifiers/final_gate)
+    orc = _add("oracle", help="Deterministic host-executed replay of captured flows through WebScopeProxy")
+    orc_sub = orc.add_subparsers(dest="sub", required=True)
+    orc_r = orc_sub.add_parser("replay", help="Replay a captured flow_id with bounded actor/header/param/idempotency mutations")
+    orc_r.add_argument("flow_id", help="Captured parent flow_id to replay")
+    orc_r.add_argument("--actor", default=None, help="Actor profile override (e.g. unauth, user_b)")
+    orc_r.add_argument("-H", "--header", action="append", default=[], help="Header override (Key: Value)")
+    orc_r.add_argument("-p", "--param", action="append", default=[], help="Query parameter override (key=value)")
+    orc_r.add_argument("--idempotency", action="store_true", help="Replay twice to check idempotency/replay protection")
+    orc_r.add_argument("--cand-id", dest="cand_id", type=int, default=None, help="Optional candidate id to bind replay docket")
 
     # intake & session
     itk = _add("intake", help="Sync, search, and rescore public bounty-targets-data catalog (host only)")
@@ -2577,6 +2605,24 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             gzip=bool(args.gzip),
             grpc_web_text=bool(args.grpc_web_text),
         )
+    if cmd == "oracle":
+        if args.sub == "replay":
+            param_overrides: dict[str, str] = {}
+            for raw in getattr(args, "param", None) or []:
+                k, eq, v = str(raw).partition("=")
+                if not eq or not k.strip():
+                    raise HbError(f"invalid --param {raw!r}; expected key=value")
+                param_overrides[k.strip()] = v
+            return cl.call(
+                "oracle_replay",
+                flow_id=args.flow_id,
+                actor=args.actor,
+                header_override=_parse_headers(args.header) or None,
+                param_override=param_overrides or None,
+                idempotency=bool(args.idempotency),
+                cand_id=args.cand_id,
+            )
+        raise HbError(f"unknown oracle subcommand {args.sub!r}")
     if cmd == "obs":
         return _obs_cmd(args, config, cl)
     if cmd == "evidence-index":

@@ -30,12 +30,14 @@ DROP_RULES = ("bar", "drop-list", "scope", "policy", "fixed", "intended", "guard
 ROLE_STATUS = {"prover": "proving", "checker": "checking", "tiebreaker": "tiebreak"}
 WEB_TURN_END_ROLES = frozenset({"verifier", "final_gate"})
 WAITING_STATUS = {"prover": "queued", "checker": "checking", "tiebreaker": "tiebreak"}
-# Agents 3 and 4 record their own reading (`hb prior`) before they see the earlier agents' work.
-BLIND_ROLES = ("checker", "tiebreaker")
+# Agents 3 and 4 (code) plus verifier and final_gate (web) record their own reading (`hb prior`) before seeing earlier work.
+BLIND_ROLES = ("checker", "tiebreaker", "verifier", "final_gate")
 # The statuses on which they see no earlier work until their own `hb prior`: every status before theirs, too.
 BLIND_UNTIL_PRIOR = {
     "checker": ("queued", "proving", "checking"),
     "tiebreaker": ("queued", "proving", "checking", "tiebreak"),
+    "verifier": ("queued", "verifying"),
+    "final_gate": ("queued", "verifying", "tiebreak", "final_gate"),
 }
 FILING = ("approve", "hold")
 

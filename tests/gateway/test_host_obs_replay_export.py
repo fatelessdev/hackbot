@@ -312,8 +312,9 @@ def test_fts5_search_beyond_1500_flows_with_backfill_and_binary_skip(store: Hunt
 
 
 def test_sandbox_isolation_preserves_role_redaction(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    """Sandboxed `final_gate` agents cannot bypass secret redaction via `obs get --full` or `obs export`."""
+    """Sandboxed `final_gate` agents cannot bypass secret redaction or `scoped_flows` isolation via `obs get --full` or `obs export`."""
     _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_h_red", target_id=tid, role="web_deep")
     tok_fg = seed_run(store, run_id="run_fg_red", target_id=tid, role="final_gate")
     _insert_flow(
         store,
@@ -325,6 +326,25 @@ def test_sandbox_isolation_preserves_role_redaction(store: HuntStore, tmp_cfg: H
         response_headers={"Set-Cookie": "sid=new-cookie-999"},
         response_body='{"api_key":"sk-live-secret-1234567890abcdef","user":"alice"}',
     )
+    _insert_flow(
+        store,
+        tmp_cfg,
+        tid,
+        "flow_sec_unrelated",
+        url="https://api.example.com/v1/other",
+        request_headers={"Authorization": "Bearer other-secret-tok-111"},
+        response_body='{"user":"bob"}',
+    )
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_h_red"),
+        title="Secret redaction candidate",
+        locations=["GET /v1/me"],
+        shipped_version="live",
+        attacker_story="Cited flow flow_sec_1",
+    )
+    store.set_current_cand("run_fg_red", cid)
+
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
     g = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_sec_1", "full": True})
     assert g["ok"] is True
@@ -337,6 +357,13 @@ def test_sandbox_isolation_preserves_role_redaction(store: HuntStore, tmp_cfg: H
     assert ex["ok"] is True and ex["redacted"] is True
     assert "live-secret-tok-999" not in ex["curl"]
     assert "live-cookie-999" not in ex["curl"]
+
+    # Unrelated flow outside assigned candidate's cited flows must be denied for both get and export
+    g_denied = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_sec_unrelated"})
+    assert g_denied["ok"] is False and "isolation" in g_denied["error"].lower()
+    ex_denied = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "export", "flow_ids": ["flow_sec_unrelated"], "format": "har"})
+    assert ex_denied["ok"] is False and "isolation" in ex_denied["error"].lower()
+    assert ex_denied["denied"] == ["flow_sec_unrelated"]
 
 
 def test_req_from_flow_replays_through_web_scope_proxy_with_overrides(
@@ -689,10 +716,60 @@ def test_unified_secret_redaction_on_har_and_curl_exports_and_header_grep(
     assert "page=2" in curl_cmd
     assert "user=alice" in curl_cmd
 
-    # final_gate must not match redacted credential header values via obs_list header_grep
+    # final_gate must not match redacted credential header values or see observations/FTS5 matches outside scoped_flows
+    seed_run(store, run_id="run_h_hdr", target_id=tid, role="web_deep")
+    _insert_flow(
+        store,
+        tmp_cfg,
+        tid,
+        "flow_unrelated_hdr",
+        url="https://api.example.com/v1/unrelated",
+        method="GET",
+        actor="user_a",
+        status=200,
+        request_headers={"X-Safe-Header": "visible-hdr-ok"},
+        response_headers={"Content-Type": "text/plain"},
+        response_body="unrelated-fts-secret-marker-777",
+    )
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_h_hdr"),
+        title="Header grep redaction candidate",
+        locations=["POST /v1/login"],
+        shipped_version="live",
+        attacker_story="Cited flow flow_redact_all",
+    )
+    store.set_current_cand("run_fg_hdr", cid)
+
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
     fg_leak = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "header_grep": "auth-secret-val-888"})
     assert fg_leak["ok"] is True and fg_leak["observations"] == []
     fg_safe = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "header_grep": "visible-hdr-ok"})
     assert fg_safe["ok"] is True and [r["flow_id"] for r in fg_safe["observations"]] == ["flow_redact_all"]
+    fg_unrel = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "unrelated-fts-secret-marker-777"})
+    assert fg_unrel["ok"] is True and fg_unrel["observations"] == []
+    fg_all = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "limit": 20})
+    assert fg_all["ok"] is True and [r["flow_id"] for r in fg_all["observations"]] == ["flow_redact_all"]
+
+    # Direct list_obs_flows with FTS5 enabled (redact_secrets=False) also intersects FTS5 candidates with scoped_flows
+    from hackbot.gateway.server import list_obs_flows
+
+    scoped_fts_hdr = list_obs_flows(
+        store,
+        tid,
+        {"header_grep": "visible-hdr-ok"},
+        redact_secrets=False,
+        scoped_flows={"flow_redact_all"},
+    )
+    assert scoped_fts_hdr["ok"] is True
+    assert [r["flow_id"] for r in scoped_fts_hdr["observations"]] == ["flow_redact_all"]
+    scoped_fts_body = list_obs_flows(
+        store,
+        tid,
+        {"body_grep": "unrelated-fts-secret-marker-777"},
+        redact_secrets=False,
+        scoped_flows={"flow_redact_all"},
+    )
+    assert scoped_fts_body["ok"] is True
+    assert scoped_fts_body["observations"] == []
 

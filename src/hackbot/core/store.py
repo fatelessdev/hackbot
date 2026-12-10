@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
-from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.config import HackbotConfig, get_config, normalize_web_variant
 from hackbot.core.flows import extract_fts_fields, extract_fts_trigram_terms, load_raw_flow
 from hackbot.core.models import (
     CLOSURE_FACT_KINDS,
@@ -22,6 +22,7 @@ from hackbot.core.models import (
     Fact,
     Observation,
     Program,
+    ProjectionContext,
     Run,
     SessionRecord,
     Target,
@@ -31,6 +32,7 @@ from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
 SCHEMA_VERSION = 9
+POLICY_ONLY_FACT_ROLES: frozenset[str] = frozenset({"final_gate", "verifier"})
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
@@ -117,6 +119,7 @@ CREATE TABLE IF NOT EXISTS targets (
     paused_from_status TEXT,
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
+    web_variant TEXT,
     hunt_epoch INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
@@ -158,7 +161,8 @@ CREATE TABLE IF NOT EXISTS runs (
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
     ended_at TEXT,
-    wave INTEGER NOT NULL DEFAULT 1
+    wave INTEGER NOT NULL DEFAULT 1,
+    wave_epoch INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS relay_state (
@@ -225,6 +229,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
     tokenize='trigram'
 );
 
+CREATE TABLE IF NOT EXISTS actor_leases (
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    actor_profile TEXT NOT NULL,
+    owner_run_id TEXT NOT NULL REFERENCES runs(run_id),
+    fencing_token INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (target_id, actor_profile)
+);
+
 CREATE TABLE IF NOT EXISTS actor_objects (
     obj_id TEXT PRIMARY KEY,
     program_id TEXT NOT NULL REFERENCES programs(program_id),
@@ -250,7 +263,8 @@ CREATE TABLE IF NOT EXISTS facts (
     superseded_by TEXT REFERENCES facts(fact_id),
     created_at TEXT NOT NULL,
     run_id TEXT REFERENCES runs(run_id),
-    wave INTEGER NOT NULL DEFAULT 1
+    wave INTEGER NOT NULL DEFAULT 1,
+    wave_epoch INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -413,6 +427,22 @@ CREATE TABLE IF NOT EXISTS workflow_graphs (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS oracle_replays (
+    replay_id TEXT PRIMARY KEY,
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    run_id TEXT REFERENCES runs(run_id),
+    cand_id INTEGER REFERENCES candidates(cand_id),
+    fact_id TEXT REFERENCES facts(fact_id),
+    parent_flow_id TEXT NOT NULL REFERENCES observations(flow_id),
+    replay_flow_id TEXT NOT NULL REFERENCES observations(flow_id),
+    spec_json TEXT NOT NULL,
+    parent_status INTEGER NOT NULL,
+    replay_status INTEGER NOT NULL,
+    body_diff_json TEXT NOT NULL DEFAULT '{}',
+    refuted INTEGER NOT NULL DEFAULT 0 CHECK (refuted IN (0,1)),
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workflow_nodes (
     node_id TEXT PRIMARY KEY,
     graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
@@ -503,6 +533,7 @@ CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, statu
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_probe ON oob_hits(probe_id);
+CREATE INDEX IF NOT EXISTS idx_oracle_replays_target ON oracle_replays(target_id, cand_id, fact_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_graphs_target ON workflow_graphs(target_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
@@ -658,6 +689,7 @@ class HuntStore:
                 ("ev_pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1))"),
                 ("paused_from_status", "TEXT"),
                 ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("web_variant", "TEXT"),
                 ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "runs": [
@@ -677,6 +709,10 @@ class HuntStore:
                 ("watchdog_state_json", "TEXT"),
                 ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
                 ("wave", "INTEGER NOT NULL DEFAULT 1"),
+                ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+            "observations": [
+                ("run_id", "TEXT"),
             ],
             "observations": [
                 ("run_id", "TEXT REFERENCES runs(run_id)"),
@@ -685,6 +721,7 @@ class HuntStore:
             "facts": [
                 ("run_id", "TEXT REFERENCES runs(run_id)"),
                 ("wave", "INTEGER NOT NULL DEFAULT 1"),
+                ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -787,6 +824,7 @@ class HuntStore:
         paused_from_expr = "paused_from_status" if "paused_from_status" in cols else "NULL"
         scout_ended_expr = "scout_ended_at" if "scout_ended_at" in cols else "NULL"
         coverage_gaps_expr = "coverage_gaps_json" if "coverage_gaps_json" in cols else "NULL"
+        web_variant_expr = "web_variant" if "web_variant" in cols else "NULL"
         hunt_epoch_expr = "hunt_epoch" if "hunt_epoch" in cols else "1"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
@@ -811,18 +849,19 @@ class HuntStore:
                     paused_from_status TEXT,
                     scout_ended_at TEXT,
                     coverage_gaps_json TEXT,
+                    web_variant TEXT,
                     hunt_epoch INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
                 INSERT INTO targets__v8_archived(
                     target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                     source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path,
-                    status, paused_from_status, scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
+                    status, paused_from_status, scout_ended_at, coverage_gaps_json, web_variant, hunt_epoch, updated_at
                 )
                 SELECT
                     target_id, program_id, campaign_mode, {freshness_expr}, {ev_score_expr}, {ev_pinned_expr}, surface_type,
                     source_path, {commit_shas_expr}, {last_audited_expr}, shared_folder, {apk_path_expr},
-                    status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {hunt_epoch_expr}, updated_at
+                    status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {web_variant_expr}, {hunt_epoch_expr}, updated_at
                 FROM targets;
                 DROP TABLE targets;
                 ALTER TABLE targets__v8_archived RENAME TO targets;
@@ -1161,11 +1200,11 @@ class HuntStore:
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                 source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, paused_from_status,
-                scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
+                scout_ended_at, coverage_gaps_json, web_variant, hunt_epoch, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :ev_pinned, :surface_type,
                 :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :paused_from_status,
-                :scout_ended_at, :coverage_gaps_json, :hunt_epoch, :updated_at
+                :scout_ended_at, :coverage_gaps_json, :web_variant, :hunt_epoch, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
@@ -1182,6 +1221,7 @@ class HuntStore:
                 paused_from_status=excluded.paused_from_status,
                 scout_ended_at=excluded.scout_ended_at,
                 coverage_gaps_json=excluded.coverage_gaps_json,
+                web_variant=excluded.web_variant,
                 hunt_epoch=MAX(targets.hunt_epoch, excluded.hunt_epoch),
                 updated_at=excluded.updated_at
             """,
@@ -1217,6 +1257,17 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    def set_target_variant(self, target_id: str, variant: str | None) -> str | None:
+        canonical = normalize_web_variant(variant) if variant is not None else None
+        cur = self.conn.execute(
+            "UPDATE targets SET web_variant=?, updated_at=? WHERE target_id=?",
+            (canonical, utc_now_iso(), target_id),
+        )
+        self.conn.commit()
+        if not cur.rowcount:
+            raise KeyError(f"target {target_id} not found")
+        return canonical
 
     def archive_target(self, target_id: str) -> None:
         t = self.get_target(target_id)
@@ -1743,14 +1794,14 @@ class HuntStore:
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
                 nudge_count, retry_count, context_tokens, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
                 unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
-                status, hunt_epoch, last_progress_at, started_at, ended_at, wave
+                status, hunt_epoch, last_progress_at, started_at, ended_at, wave, wave_epoch
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
                 :nudge_count, :retry_count, :context_tokens, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
                 :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
-                :status, :hunt_epoch, :last_progress_at, :started_at, :ended_at, :wave
+                :status, :hunt_epoch, :last_progress_at, :started_at, :ended_at, :wave, :wave_epoch
             )
             """,
             asdict(r),
@@ -2737,7 +2788,10 @@ class HuntStore:
         if run_id:
             row = self.get_run(str(run_id))
             if row is not None:
-                return int(row["wave"] or 1)
+                keys = row.keys()
+                w = int(row["wave"] or 1) if "wave" in keys else 1
+                we = int(row["wave_epoch"] or 1) if "wave_epoch" in keys else 1
+                return max(1, w, we)
         return None
 
     @staticmethod
@@ -2747,9 +2801,53 @@ class HuntStore:
         prefix = f"{alias}." if alias else ""
         placeholders = ",".join("?" for _ in WAVE_ISOLATED_FACT_KINDS)
         return (
-            f" AND NOT ({prefix}fact_kind IN ({placeholders}) AND COALESCE({prefix}wave, 1) < ?)",
+            f" AND NOT ({prefix}fact_kind IN ({placeholders}) AND MAX(COALESCE({prefix}wave, 1), COALESCE({prefix}wave_epoch, 1)) < ?)",
             [*WAVE_ISOLATED_FACT_KINDS, int(caller_wave)],
         )
+
+    def _resolve_projection(
+        self,
+        cap: ProjectionContext | None = None,
+        *,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> tuple[str | None, int]:
+        eff_role = str(role if role is not None else (cap.role if cap is not None else "") or "").strip() or None
+        raw_epoch = wave_epoch if wave_epoch is not None else (caller_wave if caller_wave is not None else (cap.wave_epoch if cap is not None else None))
+        if run_id and (eff_role is None or raw_epoch is None):
+            row = self.get_run(str(run_id))
+            if row is not None:
+                if eff_role is None:
+                    eff_role = str(row["role"] or "").strip() or None
+                if raw_epoch is None:
+                    keys = row.keys()
+                    w = int(row["wave"] or 1) if "wave" in keys else 1
+                    we = int(row["wave_epoch"] or 1) if "wave_epoch" in keys else 1
+                    raw_epoch = max(1, w, we)
+        eff_epoch = max(1, int(raw_epoch or 1))
+        return eff_role, eff_epoch
+
+    def _fact_projection_sql(
+        self,
+        alias: str = "",
+        *,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> tuple[str, list[Any]]:
+        eff_role, eff_epoch = self._resolve_projection(
+            cap, role=role, wave_epoch=wave_epoch, run_id=run_id, caller_wave=caller_wave
+        )
+        prefix = f"{alias}." if alias else ""
+        if eff_role in POLICY_ONLY_FACT_ROLES:
+            return f" AND {prefix}fact_kind = 'policy'", []
+        if eff_epoch >= 2:
+            return self._wave_fact_filter_sql(eff_epoch, alias=alias)
+        return "", []
 
     def compact_brief(
         self,
@@ -2759,8 +2857,14 @@ class HuntStore:
         run_id: str | None = None,
         caller_wave: int | None = None,
         transcript_path: str = "",
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
     ) -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
+        eff_role, eff_epoch = self._resolve_projection(
+            cap, role=role, wave_epoch=wave_epoch, run_id=run_id, caller_wave=caller_wave
+        )
         t = self.get_target(target_id)
         if t is None:
             return f"TARGET: {target_id} (not found)"
@@ -2895,8 +2999,9 @@ class HuntStore:
                 + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
             )
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
-        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
-        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
+        fact_proj_sql, fact_proj_args = self._fact_projection_sql(
+            "f", cap=cap, role=eff_role, wave_epoch=eff_epoch
+        )
         facts = self._all(
             f"""
             SELECT f.fact_kind, f.summary, f.proof_flow_id,
@@ -2904,13 +3009,13 @@ class HuntStore:
                    o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
             FROM facts f
             LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
-            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{wave_clause}
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{fact_proj_sql}
             ORDER BY CASE f.fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
                                       WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
                      f.created_at DESC
             LIMIT 18
             """,
-            (t["program_id"], target_id, *wave_args),
+            [t["program_id"], target_id, *fact_proj_args],
         )
         ruled_out_tags: set[str] = set()
         ruled_out_flows: set[str] = set()
@@ -2991,7 +3096,7 @@ class HuntStore:
         for sm in steer_msgs[-3:]:
             if len(lines) < max_lines - 1:
                 lines.append("OPERATOR_STEER: " + sm)
-        if shared_dir is not None:
+        if shared_dir is not None and eff_role not in POLICY_ONLY_FACT_ROLES:
             prim_file = shared_dir / "primitives.md"
             if prim_file.is_file():
                 _invalid_markers = ("INVALIDATED", "SUPERSEDED", "DECOY", "RETRACTED", "FALSE_POSITIVE")
@@ -3211,6 +3316,194 @@ class HuntStore:
                     elif is_sensitive_key(str(k)):
                         _add(sv)
         return sorted(secrets, key=len, reverse=True)
+
+    # ------------------------------------------------- actor leases
+    def get_actor_lease(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
+        norm = validate_actor_profile(actor_profile)
+        return self._one(
+            "SELECT * FROM actor_leases WHERE target_id=? AND lower(actor_profile)=?",
+            (target_id, norm),
+        )
+
+    def acquire_actor_lease(
+        self,
+        target_id: str,
+        actor_profile: str,
+        owner_run_id: str,
+        *,
+        ttl_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        """Acquire or renew a per-run exclusive lease on `(target_id, actor_profile)`.
+
+        Succeeds if unleased, expired, owned by *owner_run_id*, or previously held by an inactive run.
+        Refuses with `ok=False` if another active run holds an unexpired lease.
+        """
+        norm = validate_actor_profile(actor_profile)
+        now = utc_now_iso()
+        now_dt = parse_iso_ts(now)
+        expires_at = utc_now_iso(max(1, int(ttl_seconds)))
+        with self.conn:
+            cur = self._one(
+                "SELECT * FROM actor_leases WHERE target_id=? AND lower(actor_profile)=?",
+                (target_id, norm),
+            )
+            if cur is not None:
+                cur_owner = str(cur["owner_run_id"])
+                cur_exp = str(cur["expires_at"])
+                cur_token = int(cur["fencing_token"] or 1)
+                if cur_owner == owner_run_id:
+                    new_token = cur_token + 1
+                    self.conn.execute(
+                        "UPDATE actor_leases SET fencing_token=?, expires_at=? WHERE target_id=? AND lower(actor_profile)=?",
+                        (new_token, expires_at, target_id, norm),
+                    )
+                    return {
+                        "ok": True,
+                        "target_id": target_id,
+                        "actor_profile": norm,
+                        "owner_run_id": owner_run_id,
+                        "fencing_token": new_token,
+                        "expires_at": expires_at,
+                    }
+                owner_row = self.get_run(cur_owner)
+                owner_active = owner_row is not None and str(owner_row["status"]) in ("queued", "running")
+                try:
+                    expired = parse_iso_ts(cur_exp) <= now_dt
+                except ValueError:
+                    expired = True
+                if owner_active and not expired:
+                    return {
+                        "ok": False,
+                        "error": f"actor_lease_denied: actor {norm!r} is leased by {cur_owner} until {cur_exp}",
+                        "owner_run_id": cur_owner,
+                        "fencing_token": cur_token,
+                        "expires_at": cur_exp,
+                    }
+                new_token = cur_token + 1
+                self.conn.execute(
+                    "UPDATE actor_leases SET owner_run_id=?, fencing_token=?, expires_at=? WHERE target_id=? AND lower(actor_profile)=?",
+                    (owner_run_id, new_token, expires_at, target_id, norm),
+                )
+                return {
+                    "ok": True,
+                    "target_id": target_id,
+                    "actor_profile": norm,
+                    "owner_run_id": owner_run_id,
+                    "fencing_token": new_token,
+                    "expires_at": expires_at,
+                }
+            self.conn.execute(
+                "INSERT INTO actor_leases(target_id, actor_profile, owner_run_id, fencing_token, expires_at) VALUES (?,?,?,?,?)",
+                (target_id, norm, owner_run_id, 1, expires_at),
+            )
+            return {
+                "ok": True,
+                "target_id": target_id,
+                "actor_profile": norm,
+                "owner_run_id": owner_run_id,
+                "fencing_token": 1,
+                "expires_at": expires_at,
+            }
+
+    def release_actor_lease(self, target_id: str, actor_profile: str, owner_run_id: str) -> bool:
+        norm = validate_actor_profile(actor_profile)
+        cur = self.conn.execute(
+            "DELETE FROM actor_leases WHERE target_id=? AND lower(actor_profile)=? AND owner_run_id=?",
+            (target_id, norm, owner_run_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def release_run_leases(self, owner_run_id: str) -> int:
+        cur = self.conn.execute("DELETE FROM actor_leases WHERE owner_run_id=?", (owner_run_id,))
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    # ------------------------------------------------- oracle replays
+    def insert_oracle_replay(
+        self,
+        *,
+        replay_id: str,
+        target_id: str,
+        run_id: str | None,
+        cand_id: int | None,
+        fact_id: str | None,
+        parent_flow_id: str,
+        replay_flow_id: str,
+        spec_json: str,
+        parent_status: int,
+        replay_status: int,
+        body_diff_json: str,
+        refuted: bool = False,
+        created_at: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO oracle_replays(
+                replay_id, target_id, run_id, cand_id, fact_id, parent_flow_id, replay_flow_id,
+                spec_json, parent_status, replay_status, body_diff_json, refuted, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                replay_id,
+                target_id,
+                run_id,
+                cand_id,
+                fact_id,
+                parent_flow_id,
+                replay_flow_id,
+                spec_json,
+                int(parent_status),
+                int(replay_status),
+                body_diff_json,
+                1 if refuted else 0,
+                created_at or utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def count_oracle_replays(
+        self,
+        target_id: str,
+        *,
+        cand_id: int | None = None,
+        fact_id: str | None = None,
+        run_id: str | None = None,
+    ) -> int:
+        sql = "SELECT COUNT(*) AS cnt FROM oracle_replays WHERE target_id=?"
+        args: list[Any] = [target_id]
+        if cand_id is not None:
+            sql += " AND cand_id=?"
+            args.append(int(cand_id))
+        elif fact_id is not None:
+            sql += " AND fact_id=?"
+            args.append(fact_id)
+        elif run_id is not None:
+            sql += " AND run_id=?"
+            args.append(run_id)
+        row = self._one(sql, args)
+        return int(row["cnt"]) if row else 0
+
+    def list_oracle_replays(
+        self,
+        target_id: str,
+        *,
+        cand_id: int | None = None,
+        fact_id: str | None = None,
+        run_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM oracle_replays WHERE target_id=?"
+        args: list[Any] = [target_id]
+        if cand_id is not None:
+            sql += " AND cand_id=?"
+            args.append(int(cand_id))
+        if fact_id is not None:
+            sql += " AND fact_id=?"
+            args.append(fact_id)
+        if run_id is not None:
+            sql += " AND run_id=?"
+            args.append(run_id)
+        return self._all(sql + " ORDER BY created_at ASC", args)
 
     def insert_observation(self, obs: Observation) -> None:
         fts_indexed = 0
@@ -3503,10 +3796,10 @@ class HuntStore:
             """
             INSERT INTO facts(
                 fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                proof_flow_id, superseded_by, created_at, run_id, wave
+                proof_flow_id, superseded_by, created_at, run_id, wave, wave_epoch
             ) VALUES (
                 :fact_id, :program_id, :target_id, :commit_sha, :fact_kind, :summary,
-                :proof_flow_id, :superseded_by, :created_at, :run_id, :wave
+                :proof_flow_id, :superseded_by, :created_at, :run_id, :wave, :wave_epoch
             )
             """,
             asdict(fact),
@@ -3519,18 +3812,24 @@ class HuntStore:
         *,
         program_id: str | None = None,
         limit: int = 20,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
         run_id: str | None = None,
         caller_wave: int | None = None,
     ) -> list[sqlite3.Row]:
-        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
         q = (query or "").strip()
         if not q or q == "*":
-            wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave)
-            sql = f"SELECT * FROM facts WHERE superseded_by IS NULL{wave_clause}"
-            args: list[Any] = list(wave_args)
+            proj_sql, proj_args = self._fact_projection_sql(
+                cap=cap, role=role, wave_epoch=wave_epoch, run_id=run_id, caller_wave=caller_wave
+            )
+            sql = "SELECT * FROM facts WHERE superseded_by IS NULL"
+            args: list[Any] = []
             if program_id is not None:
                 sql += " AND program_id=?"
                 args.append(program_id)
+            sql += proj_sql
+            args.extend(proj_args)
             sql += " ORDER BY created_at DESC LIMIT ?"
             args.append(limit)
             return self._all(sql, args)
@@ -3546,16 +3845,20 @@ class HuntStore:
                 tokens.append(tok)
         fts_q = " ".join(tokens)
 
-        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
-        sql = f"""
+        proj_sql, proj_args = self._fact_projection_sql(
+            "f", cap=cap, role=role, wave_epoch=wave_epoch, run_id=run_id, caller_wave=caller_wave
+        )
+        sql = """
             SELECT f.* FROM facts_fts fts
             JOIN facts f ON f.fact_id = fts.fact_id
-            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL{wave_clause}
+            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL
         """
-        args = [fts_q, *wave_args]
+        args = [fts_q]
         if program_id is not None:
             sql += " AND f.program_id=?"
             args.append(program_id)
+        sql += proj_sql
+        args.extend(proj_args)
         sql += " ORDER BY bm25(facts_fts), f.created_at DESC LIMIT ?"
         args.append(limit)
         try:
@@ -3588,6 +3891,9 @@ class HuntStore:
         target_id: str,
         *,
         max_lines: int = 50,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
         run_id: str | None = None,
         caller_wave: int | None = None,
     ) -> list[str]:
@@ -3605,8 +3911,9 @@ class HuntStore:
         shas = safe_json_loads(t["commit_shas_json"], {})
         if shas:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
-        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
-        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
+        proj_sql, proj_args = self._fact_projection_sql(
+            "f", cap=cap, role=role, wave_epoch=wave_epoch, run_id=run_id, caller_wave=caller_wave
+        )
         rows = self._all(
             f"""
             SELECT f.fact_kind, f.summary, f.proof_flow_id,
@@ -3614,13 +3921,13 @@ class HuntStore:
                    o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
             FROM facts f
             LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
-            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{wave_clause}
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{proj_sql}
             ORDER BY CASE f.fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
                                       WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
                      f.created_at DESC
             LIMIT 30
             """,
-            (t["program_id"], target_id, *wave_args),
+            [t["program_id"], target_id, *proj_args],
         )
         for r in rows:
             if len(lines) >= max_lines - 4:

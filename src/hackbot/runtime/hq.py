@@ -18,7 +18,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from hackbot.core.config import HackbotConfig
+from hackbot.core.config import (
+    WEB_VARIANT_METADATA,
+    HackbotConfig,
+    normalize_web_variant,
+    resolve_target_web_variant,
+    web_variant_aliases,
+    web_variant_label,
+)
 from hackbot.core.export import export_reports as _core_export_reports
 from hackbot.core.flows import build_curl_command, load_raw_flow
 from hackbot.core.models import ANTI_AI_STATUSES, Fact, Program, is_anti_ai_eligible
@@ -93,12 +100,21 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
         saved = safe_json_loads(settings_path(cfg).read_text(encoding="utf-8"), {})
     if not isinstance(saved, dict):
         saved = {}
+    raw_default_variant = saved.get("default_web_variant")
+    if isinstance(raw_default_variant, str) and raw_default_variant.strip():
+        try:
+            default_variant = normalize_web_variant(raw_default_variant)
+        except ValueError:
+            default_variant = normalize_web_variant(cfg.web_variant)
+    else:
+        default_variant = normalize_web_variant(cfg.web_variant)
     out: dict[str, Any] = {
         "paused": bool(saved.get("paused", True)),  # nothing hunts until the person says so
         "hunting": [str(t) for t in saved.get("hunting", [])],
         "max_parallel": max(1, min(MAX_PARALLEL, int(saved.get("max_parallel", 1)))),
         "auto_submit": bool(saved.get("auto_submit", False)),  # files nothing until the person says so
         "retry": int(saved.get("retry", 0)),  # bumped by "Try again": the loop clears what it paused
+        "default_web_variant": default_variant,
         "stop_targets": [str(t) for t in saved.get("stop_targets", [])],
         "abort_runs": [str(r) for r in saved.get("abort_runs", [])],
     }
@@ -109,13 +125,24 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
 
 
 def write_settings(cfg: HackbotConfig, **changes: Any) -> dict[str, Any]:
+    path = settings_path(cfg)
+    saved: Any = {}
+    if path.is_file():
+        saved = safe_json_loads(path.read_text(encoding="utf-8"), {})
+    if not isinstance(saved, dict):
+        saved = {}
+    had_explicit_variant = isinstance(saved.get("default_web_variant"), str) and bool(str(saved.get("default_web_variant")).strip())
+    if "default_web_variant" in changes and changes["default_web_variant"] is not None:
+        changes["default_web_variant"] = normalize_web_variant(str(changes["default_web_variant"]))
     now = {**read_settings(cfg), **changes}
     if not str(now.get("retry_target") or "").strip():
         now.pop("retry_target", None)
-    path = settings_path(cfg)
+    to_save = dict(now)
+    if "default_web_variant" not in changes and not had_explicit_variant:
+        to_save.pop("default_web_variant", None)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(now, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(to_save, indent=1), encoding="utf-8")
     tmp.replace(path)
     return now
 
@@ -389,6 +416,76 @@ def week(store: HuntStore) -> dict[str, Any]:
             "open": len(rows) - sum(count.values())}
 
 
+def list_variants(cfg: HackbotConfig) -> dict[str, Any]:
+    """List registered web hunting variants, aliases, descriptions, and active default."""
+    active_default = resolve_target_web_variant(None, cfg)
+    items = [
+        {
+            "name": canonical,
+            "label": str(meta["label"]),
+            "description": str(meta["description"]),
+            "aliases": web_variant_aliases(canonical),
+            "web_deep_script_mode": bool(meta["web_deep_script_mode"]),
+            "is_default": canonical == active_default,
+        }
+        for canonical, meta in WEB_VARIANT_METADATA.items()
+    ]
+    return {"ok": True, "default": active_default, "variants": items}
+
+
+def _relay_summary(store: HuntStore, target_id: str, cfg: HackbotConfig) -> dict[str, Any] | None:
+    """Build relay wave progress summary from SQLite `relay_state` and `runs`."""
+    state = store.get_relay_state(target_id)
+    if state is None:
+        return None
+    t = store.get_target(target_id)
+    epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else None
+    deep_runs = [
+        r for r in store.list_runs(target_id=target_id, role="web_deep", hunt_epoch=epoch)
+    ]
+    deep_runs.sort(key=lambda r: (int(r["wave"] or 0), str(r["started_at"] or ""), str(r["run_id"])))
+    waves: list[dict[str, Any]] = []
+    for r in deep_runs:
+        mid = str(r["model_id"] or "")
+        status = str(r["status"] or "")
+        waves.append(
+            {
+                "wave": int(r["wave"] or 0),
+                "run_id": str(r["run_id"]),
+                "model_id": mid,
+                "model": model_name(mid) if mid else "",
+                "status": status,
+                "started_at": r["started_at"],
+                "ended_at": r["ended_at"],
+                "completed": bool(r["ended_at"]) or status in ("done", "failed", "cancelled"),
+            }
+        )
+    current_wave = int(state["current_wave"] or 0)
+    active_run_id = str(state["active_run_id"] or "")
+    active_entry = (
+        next((w for w in waves if w["run_id"] == active_run_id), None)
+        if active_run_id
+        else None
+    )
+    if active_entry is None:
+        active_entry = next(
+            (w for w in reversed(waves) if w["wave"] == current_wave),
+            waves[-1] if waves else None,
+        )
+    handoff_reason = str(state["draining_reason"] or state["wrapup_trigger"] or "")
+    return {
+        "current_wave": current_wave,
+        "max_waves": max(1, int(getattr(cfg, "relay_max_waves", 2))),
+        "wave_state": str(state["wave_state"] or "idle"),
+        "model": active_entry["model"] if active_entry else "",
+        "model_id": active_entry["model_id"] if active_entry else "",
+        "handoff_reason": handoff_reason,
+        "started_at": state["started_at"],
+        "completed_waves": sum(1 for w in waves if w["completed"]),
+        "waves": waves,
+    }
+
+
 def _target_warning(t: Any, prog: Any) -> str | None:
     """Persistent readiness warning for a target shown in Hackbot HQ."""
     from hackbot.surfaces.registry import driver_for, has_driver
@@ -399,13 +496,22 @@ def _target_warning(t: Any, prog: Any) -> str | None:
     return driver_for(surface).target_warning(t, prog)
 
 
-def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str, Any]) -> dict[str, Any]:
+def _target_row(
+    store: HuntStore,
+    t: Any,
+    running: list[Any],
+    settings: dict[str, Any],
+    cfg: HackbotConfig | None = None,
+) -> dict[str, Any]:
+    effective_cfg = cfg or store.config
     tid = str(t["target_id"])
     prog = store.get_program(str(t["program_id"]))
     cands = store.list_candidates(tid)
     reports = store.list_reports(target_id=tid)
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
     pause_reason = store.latest_pause_reason(tid) if t["status"] == "paused" else ""
+    is_web = str(t["surface_type"]) == "web"
+    resolved_variant = resolve_target_web_variant(t, effective_cfg) if is_web else None
     return {
         "id": tid,
         "name": prog["handle"] if prog else tid,
@@ -415,6 +521,9 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "hunting": tid in settings["hunting"],
         "paused": (pause_reason or "Stopped") if t["status"] == "paused" else "",
         "warning": _target_warning(t, prog),
+        "web_variant": resolved_variant,
+        "web_variant_label": web_variant_label(resolved_variant) if resolved_variant else None,
+        "relay": _relay_summary(store, tid, effective_cfg) if is_web else None,
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
@@ -507,12 +616,13 @@ def snapshot(
     return {
         "ok": True,
         "settings": settings,
+        "web_variants": list_variants(cfg)["variants"],
         "loop": {"alive": beat is not None and beat < 60, "beat": beat},
         "gateway": gateway,
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
         "agents": [_agent(r, cfg, store) for r in running],
         "waiting": waiting,
-        "targets": [_target_row(store, t, running, settings) for t in visible_targets],
+        "targets": [_target_row(store, t, running, settings, cfg) for t in visible_targets],
         "archived_count": archived_count,
         "week": week(store),
         "activity": activity(store, cfg),
@@ -520,6 +630,7 @@ def snapshot(
 
 
 def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = None) -> dict[str, Any]:
+    effective_cfg = cfg or store.config
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
@@ -535,6 +646,8 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
         text = str(f["summary"])
         item = {"id": f["fact_id"], "text": text.removeprefix(NOTE), "age": _age(f["created_at"])}
         (notes if text.startswith(NOTE) else learned).append(item)
+    is_web = str(t["surface_type"]) == "web"
+    resolved_variant = resolve_target_web_variant(t, effective_cfg) if is_web else None
     scope = safe_json_loads(p["scope_json"], {"include": [], "exclude": [], "blocked_paths": []}) if p else {"include": [], "exclude": [], "blocked_paths": []}
     if not isinstance(scope, dict):
         scope = {"include": [], "exclude": [], "blocked_paths": []}
@@ -565,6 +678,10 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
         "paused": paused_reason,
         "hunting": target_id in settings["hunting"],
         "hq_paused": settings["paused"],
+        "web_variant": resolved_variant,
+        "web_variant_label": web_variant_label(resolved_variant) if resolved_variant else None,
+        "web_variants": list_variants(effective_cfg)["variants"] if is_web else [],
+        "relay": _relay_summary(store, target_id, effective_cfg) if is_web else None,
         "scout": {
             "ended": _age(t["scout_ended_at"]),
             "unread": (gaps.get("unread") or []) if isinstance(gaps, dict) else [],
@@ -1551,6 +1668,52 @@ def set_limit(cfg: HackbotConfig, n: int) -> dict[str, Any]:
     return {"ok": True, "settings": write_settings(cfg, max_parallel=max(1, min(MAX_PARALLEL, n)))}
 
 
+def set_default_variant(store: HuntStore, cfg: HackbotConfig, variant: str) -> dict[str, Any]:
+    canonical = normalize_web_variant(variant)
+    settings = write_settings(cfg, default_web_variant=canonical)
+    label = web_variant_label(canonical)
+    _mark(store, f"You set default web variant to {label}", default_web_variant=canonical)
+    return {
+        "ok": True,
+        "default_web_variant": canonical,
+        "web_variant_label": label,
+        "settings": settings,
+    }
+
+
+def set_target_variant(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    variant: str,
+) -> dict[str, Any]:
+    canonical = normalize_web_variant(variant)
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    if str(t["surface_type"]) != "web":
+        raise ValueError(f"target {target_id} is a {t['surface_type']} target; web variants apply only to web targets")
+    settings = read_settings(cfg)
+    is_resting = target_id not in settings["hunting"]
+    is_paused = str(t["status"]) == "paused" or bool(settings["paused"])
+    active_runs = store.list_runs(target_id=target_id, status="running")
+    is_mid_run = bool(active_runs) or str(t["status"]) in ("scouting", "verifying", "chaining")
+    if is_mid_run and not (is_resting and not active_runs) and not is_paused:
+        raise ValueError(
+            f"target {target_id} is mid-run (status={t['status']}, active_runs={len(active_runs)}); "
+            "rest or pause the target before changing its web variant"
+        )
+    store.set_target_variant(target_id, canonical)
+    label = web_variant_label(canonical)
+    _mark(store, f"You set web variant to {label}", target_id=target_id, web_variant=canonical)
+    return {
+        "ok": True,
+        "target": target_id,
+        "web_variant": canonical,
+        "web_variant_label": label,
+    }
+
+
 def add_note(store: HuntStore, target_id: str, text: str) -> dict[str, Any]:
     t = store.get_target(target_id)
     text = " ".join(text.split())
@@ -2042,6 +2205,7 @@ def add_web_target(
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
+    variant: str | None = None,
     ev_score: float | None = None,
     freshness_tier: str | None = None,
     program_id: str | None = None,
@@ -2070,6 +2234,7 @@ def add_web_target(
         freshness_tier=freshness_tier,
         operator_ev=OPERATOR_EV,
         program_id=program_id,
+        variant=variant,
     )
 
 

@@ -59,6 +59,8 @@ class SurfaceDriver(Protocol):
         base_text: str,
         work_path: Path | None,
         notes_path: Path,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, Any]:
         """Return launch specification (`text`, `sandbox`, `role_options`, `stop_hook`, `sync_cache_dir`)."""
         ...

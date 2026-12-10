@@ -539,6 +539,7 @@ def test_gateway_op_obs_redacts_url_race_burst_entities_brief_and_body_grep_for_
             entities_json=json.dumps({"emails": [victim_email], "signals": [f"leaked {sess_secret}"]}),
             scope_status="in_scope",
             unreliable=0,
+            run_id="run_fg_obs",
         )
     )
 
