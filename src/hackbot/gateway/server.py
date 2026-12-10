@@ -77,7 +77,7 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
+_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "js_extract"})
 
 log = logging.getLogger("hackbot.gateway")
 
@@ -620,6 +620,8 @@ class GatewayHandler(V7Ops):
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
                 return await self._op_build_poll(run, payload)
+            if op == "js_extract":
+                return await self._op_js_extract(run, payload)
             return {"ok": False, "error": f"unknown async op {op!r}"}
         except Exception as exc:
             log.error("gateway_error (async) op=%s run=%s: %s", op, run["run_id"], exc)
@@ -668,7 +670,7 @@ class GatewayHandler(V7Ops):
                 return self._op_session_check(run, payload)
             if op in ("oob_new", "oob_poll", "oob_list"):
                 return self._op_oob(run, op, payload)
-            if op in ("js_mirror", "js_decompile", "js_extract"):
+            if op in ("js_mirror", "js_decompile"):
                 return self._op_js(run, op, payload)
             if op == "jwt":
                 return self._op_jwt(run, payload)
@@ -2215,6 +2217,10 @@ class GatewayHandler(V7Ops):
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         js_mod = _surface_module("web", "js_intel")
         return js_mod.handle_js_op(self, run, op, payload)
+
+    async def _op_js_extract(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        js_mod = _surface_module("web", "js_intel")
+        return await js_mod.extract_async(self, run, payload)
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "inspect").strip().lower()
