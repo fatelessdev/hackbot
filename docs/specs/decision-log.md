@@ -1101,6 +1101,14 @@
 
 ---
 
+## Turn 68 — Linear `obs list` Matching, Pre-Truncation Redaction & Dead Variant Helper Removal
+
+- **`obs list` (PR #7):** `--filter`/`--path`/`--body-grep` are case-insensitive substrings with `a|b` any-term alternation (linear time, no regex engine, patterns capped at 256 chars), closing the ReDoS surface; for `final_gate`/`jury` the full stored body is redacted *before* the 32,768-char truncation so JSON keys stay parseable for `is_sensitive_key`. CLI help and `skills/bb-web-hunt/SKILL.md` drop "regex".
+- **Dead variant code (PR #12):** removed the unwired variant bounce helpers (incl. `solo_needs_repro_bounce`), the unread `web_deep_script_mode` metadata and test-only step-0 wrappers; PR #36's competing solo-bounce wiring is superseded.
+- **External Check — PASS:** fast full suite green on the merged tree; `tests/gateway` obs-list tests assert a `(a|a)+$`-style pattern runs as a literal substring and redacted bodies never expose raw secrets to `final_gate`/`jury`. **FAIL:** any regex compilation of agent-supplied `obs list` patterns, or a raw secret in a review-role `obs list` body hit.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
