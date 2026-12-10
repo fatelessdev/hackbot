@@ -338,6 +338,16 @@ def week(store: HuntStore) -> dict[str, Any]:
             "open": len(rows) - sum(count.values())}
 
 
+def _target_warning(t: Any, prog: Any) -> str | None:
+    """Persistent readiness warning for a target shown in Hackbot HQ."""
+    from hackbot.surfaces.registry import driver_for, has_driver
+
+    surface = str(t["surface_type"])
+    if not has_driver(surface):
+        return None
+    return driver_for(surface).target_warning(t, prog)
+
+
 def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str, Any], hb: dict[str, Any]) -> dict[str, Any]:
     tid = str(t["target_id"])
     prog = store.get_program(str(t["program_id"]))
@@ -353,6 +363,7 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "status": t["status"],
         "hunting": tid in settings["hunting"],
         "paused": (str(paused.get(tid) or "") or "Stopped") if t["status"] == "paused" else "",
+        "warning": _target_warning(t, prog),
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),

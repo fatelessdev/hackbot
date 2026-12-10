@@ -247,10 +247,11 @@ class Orchestrator:
                     int(run["unattended_count"] or 0),
                     _ts(str(run["unattended_at"])) if run["unattended_at"] else 0.0,
                 )
-            if run["watchdog_state_json"]:
-                parsed = safe_json_loads(str(run["watchdog_state_json"]), {})
-                if isinstance(parsed, dict):
-                    self._web_watchdog_state[rid] = parsed
+            raw_wd = run["watchdog_state_json"] if "watchdog_state_json" in run.keys() else None
+            if raw_wd:
+                parsed_wd = safe_json_loads(str(raw_wd), {})
+                if isinstance(parsed_wd, dict) and parsed_wd:
+                    self._web_watchdog_state[rid] = parsed_wd
 
     # ------------------------------------------------------------ loop
     async def run_forever(self, interval_s: float = 10.0) -> None:

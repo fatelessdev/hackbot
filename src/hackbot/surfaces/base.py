@@ -97,6 +97,10 @@ class SurfaceDriver(Protocol):
         """Register a new target for this surface in SQLite and initialize any surface prerequisites."""
         ...
 
+    def target_warning(self, target: Any, program: Any) -> str | None:
+        """Return a persistent readiness warning string for HQ display, or None."""
+        ...
+
     def make_submitter(self, cfg: "HackbotConfig") -> Any:
         """Return a platform report submitter instance if this surface provides one, else None."""
         ...

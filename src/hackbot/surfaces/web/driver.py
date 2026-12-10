@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from hackbot.core import cvss
 from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
-from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 log = logging.getLogger("hackbot.surfaces.web.driver")
 
@@ -68,7 +68,7 @@ def format_inline_policy(
 
 
 def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) -> Path:
-    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 250 lines) from SQLite scope, sessions,
+    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 200 lines) from SQLite scope, sessions,
     actor_objects, twin sidecars, workflows, and `evidence-index.json` (with explicit `unknowns[]`)."""
     t = store.get_target(target_id)
     if t is None:
@@ -188,19 +188,17 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if rec_items
         else []
     )
-    lines: list[str] = [
+    dossier_max_lines = 200
+    header_lines: list[str] = [
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
         f"- **Generated:** {utc_now_iso()}",
         f"- **Platform:** `{platform}` | **Anti-AI Status:** `{anti_ai}` | **Max RPS/host:** `{p['max_rps'] if p else 0.8}`",
         f"- **Required Safe-Harbor Headers:** `{json.dumps(req_headers, sort_keys=True)}`",
-        "",
-        "## 1. Authorized Scope",
-        "### In-Scope Assets",
-        *([f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]),
-        "### Out-of-Scope Exclusions",
-        *([f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]),
-        *policy_block,
+    ]
+    in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
+    out_scope_lines = [f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]
+    sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
@@ -227,6 +225,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
         f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
+    ]
+    sec4_5_lines: list[str] = [
         "",
         "## 4. Explicit `unknowns[]` (Unverified / Gated Coverage)",
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
@@ -242,8 +242,51 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             else "- State-machine / workflow bypasses, bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`)."
         ),
     ]
+    # Reserve Sections 4 & 5 first so policy or large scope lists can never clip unknowns[] or Priority Seams.
+    sec1_headers = ["", "## 1. Authorized Scope", "### In-Scope Assets", "### Out-of-Scope Exclusions"]
+    fixed_len = len(header_lines) + len(sec1_headers) + len(sec2_3_lines) + len(sec4_5_lines)
+    # Trim scope lists only if needed to fit within dossier_max_lines
+    avail_for_scope_and_policy = max(2, dossier_max_lines - fixed_len)
+    if len(in_scope_lines) + len(out_scope_lines) > avail_for_scope_and_policy:
+        max_out = min(len(out_scope_lines), max(1, avail_for_scope_and_policy // 3))
+        max_in = max(1, avail_for_scope_and_policy - max_out)
+        if len(in_scope_lines) > max_in:
+            in_scope_lines = in_scope_lines[: max(1, max_in - 1)] + [
+                f"- *(+{len(in_scope) - max(1, max_in - 1)} more in-scope assets)*"
+            ]
+        if len(out_scope_lines) > max_out:
+            out_scope_lines = out_scope_lines[: max(1, max_out - 1)] + [
+                f"- *(+{len(out_scope) - max(1, max_out - 1)} more exclusions)*"
+            ]
+    rem_for_policy = max(0, dossier_max_lines - (fixed_len + len(in_scope_lines) + len(out_scope_lines)))
+    if policy_block and len(policy_block) > rem_for_policy:
+        if rem_for_policy >= 4:
+            policy_block = [
+                *policy_block[: rem_for_policy - 1],
+                f"- *(policy truncated to fit 200-line dossier ceiling — read full policy in `{shared / 'program-policy.md'}`)*",
+            ]
+        elif rem_for_policy >= 3:
+            policy_block = [
+                "",
+                "## Program Rules & Engagement Policy",
+                f"- *(read full policy in `{shared / 'program-policy.md'}`)*",
+            ]
+        else:
+            policy_block = []
+    lines: list[str] = [
+        *header_lines,
+        "",
+        "## 1. Authorized Scope",
+        "### In-Scope Assets",
+        *in_scope_lines,
+        "### Out-of-Scope Exclusions",
+        *out_scope_lines,
+        *policy_block,
+        *sec2_3_lines,
+        *sec4_5_lines,
+    ]
     shared.mkdir(parents=True, exist_ok=True)
-    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines[:250]) + "\n", encoding="utf-8")
+    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines) + "\n", encoding="utf-8")
 
 
 class WebSurfaceDriver:
@@ -598,13 +641,13 @@ class WebSurfaceDriver:
             from hackbot.surfaces.web import watchdog
 
             state = orch._web_watchdog_state.setdefault(rid, {})
-            before_json = json.dumps(state, sort_keys=True, default=str)
+            before_json = safe_json_dumps(state)
             await orch._ensure_run_session_id(run)
 
             gone = watchdog.is_target_gone_410(orch.store, tid, now=now)
             if gone is not None and not state.get("gone_410_paused"):
                 state["gone_410_paused"] = True
-                orch.store.update_run_sync(rid, watchdog_state_json=json.dumps(state, sort_keys=True, default=str))
+                orch.store.set_run_watchdog_state(rid, state)
                 paths_str = ", ".join(gone["distinct_paths"][:4])
                 orch._pause(tid, f"target_gone_410: {gone['consecutive_410']} consecutive HTTP 410 Gone across {paths_str}")
                 orch.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
@@ -619,22 +662,56 @@ class WebSurfaceDriver:
                 return
 
             decision = watchdog.evaluate_web_hunter_steer(orch.store, orch.cfg, run, now=now, state=state)
-            after_json = json.dumps(state, sort_keys=True, default=str)
-            if after_json != before_json:
-                orch.store.update_run_sync(rid, watchdog_state_json=after_json)
-            if decision is None:
+            if decision is not None:
+                trigger, prompt = decision
+                orch.store.set_run_watchdog_state(rid, state)
+                await orch.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
+                orch.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
+                orch.store.append_event(
+                    "hunter_steered",
+                    {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
+                )
+                log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
                 return
-            trigger, prompt = decision
 
-            await orch.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
-            orch.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
-            orch.store.append_event(
-                "hunter_steered",
-                {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
-            )
-            log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
+            handoff_note = watchdog.should_escalate_unrecovered_fixation(orch.store, run, now=now, state=state)
+            if safe_json_dumps(state) != before_json:
+                orch.store.set_run_watchdog_state(rid, state)
+            if handoff_note is not None:
+                state["escalated"] = True
+                orch.store.set_run_watchdog_state(rid, state)
+                t_row = orch.store.get_target(tid)
+                if t_row is not None and t_row["shared_folder"]:
+                    with contextlib.suppress(OSError):
+                        sf = Path(str(t_row["shared_folder"]))
+                        sf.mkdir(parents=True, exist_ok=True)
+                        safe_write_text(sf, "watchdog-handoff.md", handoff_note + "\n")
+                orch.store.append_event(
+                    "watchdog_escalated",
+                    {
+                        "run_id": rid,
+                        "target_id": tid,
+                        "role": role,
+                        "steer_count": int(state.get("steer_count") or 0),
+                        "consecutive_unrecovered_steers": int(state.get("consecutive_unrecovered_steers") or 0),
+                    },
+                )
+                log.warning("watchdog_escalated target=%s run=%s role=%s — rotating session", tid, rid, role)
+                await orch.replace(
+                    run,
+                    f"exhausted {int(state.get('consecutive_unrecovered_steers') or 0)} unrecovered fixation steers; ruled-out handoff written to watchdog-handoff.md",
+                )
+                return
         except Exception as exc:
             log.warning("hunter_steer_failed run=%s error=%s", rid, exc)
+
+    def target_warning(self, target: Any, program: Any) -> str | None:
+        del target
+        if program is not None:
+            anti_ai = str(program["anti_ai_status"] or "unknown")
+            if anti_ai in ("unknown", "restricted"):
+                return f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
+        return None
 
     def has_active_children(self, cfg: "HackbotConfig", run: Any, now: float) -> bool:
         del cfg, run, now
