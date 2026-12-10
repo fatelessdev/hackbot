@@ -23,18 +23,73 @@ CATALOG_FILES: dict[str, str] = {
     "bugcrowd": "bugcrowd_data.json",
 }
 
+_AI_OR_AUTO_SUBJECT = (
+    r"(?:"
+    r"ai[\s-]*(?:generated|assisted|powered|driven)(?:\s+(?:reports?|submissions?|tools?|scanners?|agents?|content|research|findings?))?"
+    r"|ai[\s-]*(?:reports?|submissions?|tools?|scanners?|agents?|testing|scanning|content|slop)"
+    r"|artificial\s+intelligence(?:\s+(?:reports?|submissions?|tools?|scanners?|agents?|testing|scanning))?"
+    r"|llms?(?:\s+(?:reports?|submissions?|tools?|scanners?|agents?))?"
+    r"|chatgpt|claude"
+    r"|automated\s+(?:ai|testing|scann?(?:ing|ers?)|tools?|agents?|reports?|submissions?|vulnerability\s+scann?(?:ing|ers?))"
+    r")"
+)
 _ANTI_AI_PROHIBITED_RES = (
-    re.compile(r"(?i)\b(?:no|zero\s+tolerance\s+for|prohibit(?:ed|s)?|forbid(?:den|s)?|ban(?:ned|s)?|do\s+not\s+(?:use|submit))\b[^.\n]{0,60}\b(?:ai[\s-]*(?:generated|assisted|tools?|scanners?|agents?)|llm|chatgpt|claude|automated\s+ai)\b"),
-    re.compile(r"(?i)\b(?:ai[\s-]*(?:generated|assisted)|llm)\s+(?:reports?|submissions?|tools?)\s+(?:are\s+)?(?:strictly\s+)?(?:not\s+allowed|prohibited|forbidden|banned|disallowed)\b"),
+    re.compile(
+        rf"(?i)\b(?:no|never|zero\s+tolerance\s+for|prohibit(?:ed|s|ing)?|forbid(?:den|s|ding)?|ban(?:ned|s|ning)?|disallow(?:ed|s|ing)?|do\s+not\s+(?:use|submit|allow|permit|accept))\b[^.;\n]{{0,60}}\b(?:{_AI_OR_AUTO_SUBJECT}|ai)\b"
+    ),
+    re.compile(
+        rf"(?i)\b(?:{_AI_OR_AUTO_SUBJECT}|ai)\b[^.;\n]{{0,40}}\b(?:(?:are|is)\s+)?(?:strictly\s+)?(?:not\s+(?:allowed|permitted|accepted|welcome)|prohibited|forbidden|banned|disallowed)\b"
+    ),
 )
 _ANTI_AI_RESTRICTED_RES = (
     re.compile(r"(?i)\b(?:must|required\s+to)\s+disclose\b[^.\n]{0,40}\b(?:ai|llm|automation)\b"),
     re.compile(r"(?i)\b(?:ai[\s-]*assisted|llm)\b[^.\n]{0,60}\b(?:human\s+(?:review|verification)|must\s+be\s+verified|disclosure)\b"),
     re.compile(r"(?i)\blimited\s+automation\b"),
 )
-_ANTI_AI_ALLOWED_RES = (
-    re.compile(r"(?i)\b(?:ai[\s-]*(?:tools?|assisted\s+research)|automated\s+testing)\s+(?:are\s+|is\s+)?(?:allowed|permitted|welcome)\b"),
+_ALLOWED_CLAUSE_NEGATION = (
+    r"(?:no|not|nor|never|cannot|can't|won't|don't|doesn't"
+    r"|prohibit(?:ed|s|ing)?|forbid(?:den|s|ding)?|ban(?:ned|s|ning)?|disallow(?:ed|s|ing)?)"
 )
+_ANTI_AI_ALLOWED_RES = (
+    re.compile(
+        rf"(?i)(?:^|[.;!\n])\s*(?:(?!\b{_ALLOWED_CLAUSE_NEGATION}\b)[^.;!\n])*?"
+        r"\b(?:ai[\s-]*(?:tools?|assisted\s+research)|automated\s+testing)\s+(?:are\s+|is\s+)?(?:allowed|permitted|welcome)\b"
+    ),
+)
+_ANTI_AI_PRECEDENCE: dict[str, int] = {
+    "prohibited": 0,
+    "restricted": 1,
+    "allowed": 2,
+    "unknown": 3,
+}
+
+
+def merge_anti_ai_status(
+    *classifications: tuple[str, list[str] | tuple[str, ...]],
+) -> tuple[str, list[str]]:
+    """Deterministically merge ``(status, hits)`` pairs with strict precedence:
+    ``prohibited`` > ``restricted`` > ``allowed`` > ``unknown``.
+    """
+    normalized: list[tuple[str, list[str]]] = []
+    for raw_status, raw_hits in classifications:
+        st = str(raw_status or "unknown").strip().lower()
+        if st not in _ANTI_AI_PRECEDENCE:
+            st = "unknown"
+        hits = [str(h).strip() for h in (raw_hits or []) if str(h).strip()]
+        normalized.append((st, hits))
+    if not normalized:
+        return "unknown", []
+    best_status = min((st for st, _ in normalized), key=lambda st: _ANTI_AI_PRECEDENCE[st])
+    combined_hits: list[str] = []
+    seen: set[str] = set()
+    for st, hits in normalized:
+        if st != best_status:
+            continue
+        for hit in hits:
+            if hit not in seen:
+                seen.add(hit)
+                combined_hits.append(hit)
+    return best_status, combined_hits
 
 
 def classify_anti_ai(policy_text: str) -> tuple[str, list[str]]:
@@ -50,7 +105,7 @@ def classify_anti_ai(policy_text: str) -> tuple[str, list[str]]:
         hits: list[str] = []
         for pat in patterns:
             for m in pat.finditer(text):
-                hits.append(" ".join(m.group(0).split())[:120])
+                hits.append(" ".join(m.group(0).lstrip(".;!").split())[:120])
         if hits:
             return status, hits[:3]
     return "unknown", []
@@ -71,8 +126,11 @@ def catalog_staleness(cfg: HackbotConfig, *, max_age_hours: float = CATALOG_MAX_
         return True, None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        synced = parse_iso_ts(str(meta["synced_at"])).timestamp()
-    except (OSError, ValueError, KeyError):
+        raw_synced = meta.get("synced_at") if isinstance(meta, dict) else None
+        if not isinstance(raw_synced, str) or not raw_synced.strip():
+            return True, None
+        synced = parse_iso_ts(raw_synced).timestamp()
+    except (OSError, ValueError, KeyError, TypeError):
         return True, None
     cur = now if now is not None else time.time()
     age_h = max(0.0, (cur - synced) / 3600.0)
@@ -96,9 +154,15 @@ def _normalize_catalog_entry(platform: str, raw: dict[str, Any]) -> dict[str, An
         or _bounty_amount(raw.get("max_bounty")) > 0
         or _bounty_amount(raw.get("min_bounty")) > 0
     )
-    targets = raw.get("targets") or {}
-    in_raw = targets.get("in_scope") if isinstance(targets, dict) else raw.get("in_scope") or []
-    out_raw = targets.get("out_of_scope") if isinstance(targets, dict) else raw.get("out_of_scope") or []
+    targets = raw.get("targets")
+    if isinstance(targets, dict):
+        in_raw = targets.get("in_scope") if targets.get("in_scope") is not None else raw.get("in_scope")
+        out_raw = targets.get("out_of_scope") if targets.get("out_of_scope") is not None else raw.get("out_of_scope")
+    else:
+        in_raw = raw.get("in_scope")
+        out_raw = raw.get("out_of_scope")
+    in_raw = in_raw or []
+    out_raw = out_raw or []
 
     def _extract_assets(items: Any) -> list[str]:
         out: list[str] = []
@@ -139,6 +203,19 @@ def sync_catalog(
     """Download public ``arkadiyt/bounty-targets-data`` JSON snapshots ($0, zero API keys)."""
     dest = catalog_dir(cfg)
     dest.mkdir(parents=True, exist_ok=True)
+    meta_path = catalog_meta_path(cfg)
+    prior_synced_at: str | None = None
+    if meta_path.is_file():
+        try:
+            prior_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(prior_meta, dict)
+                and isinstance(prior_meta.get("synced_at"), str)
+                and prior_meta["synced_at"].strip()
+            ):
+                prior_synced_at = prior_meta["synced_at"]
+        except (OSError, ValueError):
+            prior_synced_at = None
     counts: dict[str, int] = {}
     errors: dict[str, str] = {}
     chosen = platforms or tuple(CATALOG_FILES.keys())
@@ -162,12 +239,12 @@ def sync_catalog(
             counts[plat] = len(normalized)
         except Exception as exc:
             errors[plat] = str(exc)
-    now = utc_now_iso()
-    catalog_meta_path(cfg).write_text(
-        json.dumps({"synced_at": now, "counts": counts, "errors": errors}, indent=2),
+    synced_at = utc_now_iso() if counts else prior_synced_at
+    meta_path.write_text(
+        json.dumps({"synced_at": synced_at, "counts": counts, "errors": errors}, indent=2),
         encoding="utf-8",
     )
-    return {"ok": bool(counts) and not errors, "synced_at": now, "counts": counts, "errors": errors}
+    return {"ok": bool(counts) and not errors, "synced_at": synced_at, "counts": counts, "errors": errors}
 
 
 def load_catalog_entries(cfg: HackbotConfig, *, platform: str | None = None) -> list[dict[str, Any]]:
@@ -261,7 +338,7 @@ def search_catalog(
             or q in str(r.get("name", "")).lower()
             or any(q in str(a).lower() for a in (r.get("in_scope") or []))
         ]
-    # Never surface prohibited programs at the top; sort allowed/restricted before unknown/prohibited
+    # Never surface prohibited programs at the top; sort verified-eligible (allowed/restricted) before unknown/prohibited
     rank = {"allowed": 0, "restricted": 1, "unknown": 2, "prohibited": 3}
     rows.sort(key=lambda r: (rank.get(str(r.get("anti_ai_status", "unknown")), 2), -len(r.get("in_scope") or []), str(r.get("handle", ""))))
     return {
@@ -278,7 +355,7 @@ def search_catalog(
                 "url": str(r.get("url") or ""),
                 "offers_bounty": r["offers_bounty"],
                 "anti_ai_status": r["anti_ai_status"],
-                "anti_ai_hits": list(r.get("anti_ai_hits") or []),
+                "anti_ai_hits": list(r.get("anti_ai_hits") or [])[:3],
                 "policy_present": bool(str(r.get("policy_text") or "").strip()),
                 "verification_required": (
                     str(r.get("anti_ai_status") or "unknown") != "allowed"

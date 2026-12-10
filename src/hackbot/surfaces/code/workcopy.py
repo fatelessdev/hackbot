@@ -40,6 +40,7 @@ from urllib.parse import quote, unquote
 __all__ = [
     "ApplyResult",
     "ChangeSet",
+    "DELTA_MANIFEST_NAME",
     "FileChange",
     "Patch",
     "Violation",
@@ -47,7 +48,9 @@ __all__ = [
     "apply",
     "capture",
     "change_set_hash",
+    "diff_commits",
     "dry_run",
+    "head_shas",
     "is_test_path",
     "load_patches",
     "patch_file_name",
@@ -98,6 +101,7 @@ class Violation(NamedTuple):
 
 
 EMPTY_CHANGE_SET_HASH = hashlib.sha256(b"").hexdigest()
+DELTA_MANIFEST_NAME = "delta-manifest.json"
 
 
 # --------------------------------------------------------------------------------------------- paths & folders
@@ -230,11 +234,126 @@ def head_shas(root: str | Path) -> dict[str, str]:
     """Each repository's HEAD commit under `root`, keyed as `repos` names them; one without a commit is left out."""
     out = {}
     for repo in repos(root):
-        done = subprocess.run(["git", "-C", str(Path(root) / repo), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                              capture_output=True, text=True, env=_git_env(), timeout=60, check=False)
+        done = subprocess.run(
+            ["git", *_SAFE_ARGS, "-C", str(Path(root) / repo), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            capture_output=True, text=True, env=_git_env(), timeout=60, check=False,
+        )
         if done.returncode == 0 and done.stdout.strip():
             out[repo] = done.stdout.strip()
     return out
+
+
+def _commit_exists(repo_dir: Path, sha: str) -> bool:
+    proc = subprocess.run(
+        ["git", *_SAFE_ARGS, "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+        capture_output=True, text=True, env=_git_env(), timeout=60, check=False,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def diff_commits(
+    root: str | Path,
+    prior_shas: Mapping[str, str],
+    current_shas: Mapping[str, str],
+) -> dict[str, Any]:
+    """Read-only git diff between `prior_shas` and `current_shas` per repository under `root`.
+
+    Returns a structured delta manifest:
+    - `unchanged` repos contribute zero files.
+    - `delta` repos list only added/copied/modified/type-changed paths (excluding nested repos).
+    - Newly added repos or repos whose prior commit is missing/unreachable fail open with `mode="full"`.
+    """
+    base = Path(root)
+    prior = {_norm_repo(k): str(v).strip() for k, v in prior_shas.items() if str(v).strip()}
+    current = {_norm_repo(k): str(v).strip() for k, v in current_shas.items() if str(v).strip()}
+    all_repos = set(repos(base)) | set(current) | set(prior)
+
+    changed_target_files: set[str] = set()
+    full_coverage_repos: list[str] = []
+    repo_entries: dict[str, dict[str, Any]] = {}
+
+    for repo in sorted(current):
+        new_sha = current[repo]
+        old_sha = prior.get(repo, "")
+        repo_dir = base / repo
+
+        if old_sha and old_sha == new_sha:
+            repo_entries[repo] = {
+                "old_sha": old_sha,
+                "new_sha": new_sha,
+                "mode": "unchanged",
+                "changed_files": [],
+            }
+            continue
+
+        if not old_sha:
+            full_coverage_repos.append(repo)
+            repo_entries[repo] = {
+                "old_sha": None,
+                "new_sha": new_sha,
+                "mode": "full",
+                "changed_files": [],
+                "fallback_reason": "new_repo",
+            }
+            continue
+
+        if not repo_dir.is_dir() or not _commit_exists(repo_dir, old_sha) or not _commit_exists(repo_dir, new_sha):
+            full_coverage_repos.append(repo)
+            repo_entries[repo] = {
+                "old_sha": old_sha,
+                "new_sha": new_sha,
+                "mode": "full",
+                "changed_files": [],
+                "fallback_reason": "prior_commit_unreachable",
+            }
+            continue
+
+        excl = _excludes(repo, all_repos)
+        proc = subprocess.run(
+            [
+                "git", *_SAFE_ARGS, "-C", str(repo_dir),
+                "diff", "--name-status", "-z", "--diff-filter=ACMT",
+                "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+                "--ignore-submodules=all",
+                old_sha, new_sha, "--", ".", *excl,
+            ],
+            capture_output=True, env=_git_env(), timeout=GIT_TIMEOUT, check=False,
+        )
+        if proc.returncode != 0:
+            full_coverage_repos.append(repo)
+            repo_entries[repo] = {
+                "old_sha": old_sha,
+                "new_sha": new_sha,
+                "mode": "full",
+                "changed_files": [],
+                "fallback_reason": "git_diff_failed",
+            }
+            continue
+
+        parts = proc.stdout.split(b"\0")
+        repo_changed: list[str] = []
+        for i in range(0, len(parts) - 1, 2):
+            if not parts[i] or not parts[i + 1]:
+                continue
+            rel_in_repo = parts[i + 1].decode("utf-8", "surrogateescape")
+            repo_changed.append(rel_in_repo)
+            changed_target_files.add(_join(repo, rel_in_repo))
+        repo_changed = sorted(set(repo_changed))
+        repo_entries[repo] = {
+            "old_sha": old_sha,
+            "new_sha": new_sha,
+            "mode": "delta",
+            "changed_files": repo_changed,
+        }
+
+    return {
+        "version": 1,
+        "prior_commit_shas": prior,
+        "commit_shas": current,
+        "changed_files": sorted(changed_target_files),
+        "full_coverage_repos": sorted(set(full_coverage_repos)),
+        "repos": repo_entries,
+    }
 
 
 def patch_file_name(repo: str) -> str:
