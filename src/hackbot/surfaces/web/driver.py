@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 from hackbot.core import cvss
 from hackbot.core.models import Program, Target
-from hackbot.core.paths import notes_path, run_sandbox
+from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import compute_scope_hash, safe_json_loads, utc_now_iso
 
 log = logging.getLogger("hackbot.surfaces.web.driver")
@@ -110,8 +110,11 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     unknowns: list[str] = []
     tech_stack: list[str] = []
     idx_path = shared / "evidence-index.json"
-    if idx_path.is_file():
-        idx = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+    if shared.is_dir():
+        try:
+            idx = safe_json_loads(safe_read_text(shared, idx_path, encoding="utf-8", errors="replace"), {})
+        except (SafePathError, OSError):
+            idx = {}
         if isinstance(idx, dict):
             tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
             for u in idx.get("unknowns") or []:
@@ -144,20 +147,23 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     policy_block: list[str] = []
     if policy_text:
         shared.mkdir(parents=True, exist_ok=True)
-        policy_file = shared / "program-policy.md"
-        policy_file.write_text(policy_text + ("\n" if not policy_text.endswith("\n") else ""), encoding="utf-8")
+        policy_file = safe_write_text(
+            shared,
+            shared / "program-policy.md",
+            policy_text + ("\n" if not policy_text.endswith("\n") else ""),
+            encoding="utf-8",
+        )
         inline_policy = format_inline_policy(policy_text, policy_file=policy_file)
         policy_block = [
             "",
             "## Program Rules & Engagement Policy",
             *inline_policy.splitlines(),
         ]
-    pages_idx = safe_json_loads(
-        (shared / "site-repo" / "pages" / "index.json").read_text(encoding="utf-8", errors="replace")
-        if (shared / "site-repo" / "pages" / "index.json").is_file()
-        else "{}",
-        {},
-    )
+    try:
+        pages_idx_raw = safe_read_text(shared, shared / "site-repo" / "pages" / "index.json", encoding="utf-8", errors="replace") if shared.is_dir() else "{}"
+    except (SafePathError, OSError):
+        pages_idx_raw = "{}"
+    pages_idx = safe_json_loads(pages_idx_raw, {})
     captured_pages = pages_idx.get("pages") if isinstance(pages_idx, dict) and isinstance(pages_idx.get("pages"), list) else []
     pages_preview = (
         ", ".join(f"`{pg.get('path', '/')}` -> `{pg.get('file', '')}`" for pg in captured_pages[:10] if isinstance(pg, dict))
@@ -230,9 +236,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         ),
     ]
     shared.mkdir(parents=True, exist_ok=True)
-    dossier_path = shared / "surface-dossier.md"
-    dossier_path.write_text("\n".join(lines[:250]) + "\n", encoding="utf-8")
-    return dossier_path
+    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines[:250]) + "\n", encoding="utf-8")
 
 
 class WebSurfaceDriver:
@@ -250,13 +254,18 @@ class WebSurfaceDriver:
         if t is None:
             raise KeyError(f"target {target_id} not found")
         shared = self._shared_dir(cfg, t, target_id)
+        shared.mkdir(parents=True, exist_ok=True)
         for sub in ("scratch", "js", "har", "artifacts"):
-            (shared / sub).mkdir(parents=True, exist_ok=True)
+            safe_mkdir(shared, shared / sub)
         prim = shared / "primitives.md"
+        if prim.is_symlink():
+            raise SafePathError(f"refusing to write through symlink: {prim}")
         if not prim.exists():
-            prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
+            safe_write_text(shared, prim, "# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
         for role in WEB_ROLES:
-            (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
+            role_notes = notes_path(cfg, target_id, role)
+            role_notes.mkdir(parents=True, exist_ok=True)
+            safe_mkdir(role_notes, role_notes / "scratch")
         # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
@@ -336,10 +345,15 @@ class WebSurfaceDriver:
             shared_dir = self._shared_dir(cfg, target, tid)
             shared_dir.mkdir(parents=True, exist_ok=True)
             policy_file = shared_dir / "program-policy.md"
-            if not policy_file.is_file():
-                policy_file.write_text(pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+            policy_ok = False
+            if shared_dir.is_dir():
+                try:
+                    safe_write_text(shared_dir, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                    policy_ok = True
+                except SafePathError:
+                    policy_ok = False
             text += "\n\n---\n## Program Rules & Engagement Policy\n" + format_inline_policy(
-                pol, policy_file=policy_file if policy_file.is_file() else None
+                pol, policy_file=policy_file if policy_ok else None
             )
 
         sandbox = self.role_sandbox(cfg, store, tid, role)
@@ -675,8 +689,11 @@ class WebSurfaceDriver:
         shared_dir = self._shared_dir(cfg, t, target_id)
         shared = str(shared_dir)
         pjson = shared_dir / "proxy.json"
-        if live_web_role and pjson.is_file():
-            pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+        if live_web_role and shared_dir.is_dir():
+            try:
+                pdata = safe_json_loads(safe_read_text(shared_dir, pjson, encoding="utf-8", errors="replace"), {})
+            except (SafePathError, OSError):
+                pdata = {}
             if isinstance(pdata, dict) and pdata.get("proxy_url"):
                 out["proxyUrl"] = str(pdata["proxy_url"])
                 if pdata.get("ca_bundle"):

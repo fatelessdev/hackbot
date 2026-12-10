@@ -1860,9 +1860,13 @@ class GatewayHandler(V7Ops):
         self._auth_fail_streak.pop((tid, actor), None)
         t_row = self.store.get_target(tid)
         if t_row is not None and t_row["shared_folder"]:
+            from hackbot.core.paths import SafePathError
+
             try:
                 web_drv = _surface_module("web", "driver")
                 web_drv.compile_surface_dossier(self.store, tid, Path(str(t_row["shared_folder"])))
+            except SafePathError as exc:
+                return {"ok": False, "error": str(exc)}
             except Exception:
                 pass
         cookie_names = sorted(cookies.keys())

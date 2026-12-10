@@ -217,17 +217,19 @@ def _stage_final_gate_artifacts(
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
     if raw_artifacts:
-        dest_dir = fg_notes / f"artifacts-{cid}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        from hackbot.core.paths import safe_copy_file, safe_mkdir
+
+        fg_notes.mkdir(parents=True, exist_ok=True)
+        dest_dir = safe_mkdir(fg_notes, fg_notes / f"artifacts-{cid}")
         for idx, raw_path in enumerate(raw_artifacts):
             src = Path(raw_path)
-            if not src.is_file():
+            if src.is_symlink() or not src.is_file():
                 continue
             dst = dest_dir / src.name
             if dst.exists() and dst.resolve() != src.resolve():
                 dst = dest_dir / f"{idx}_{src.name}"
             if dst.resolve() != src.resolve():
-                shutil.copy2(src, dst)
+                safe_copy_file(fg_notes, src, dst)
             staged.append(str(dst))
     return staged, proof_flows, control_flows
 
@@ -548,8 +550,15 @@ def _build_final_gate_evidence_pack(
         **({"related_entity_flows": related_entity_flows} if related_entity_flows else {}),
         **({"value_lineage": value_lineage} if value_lineage else {}),
     }
-    pack_path = fg_notes / f"evidence-{cid}.json"
-    pack_path.write_text(json.dumps(pack, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    from hackbot.core.paths import safe_write_text
+
+    fg_notes.mkdir(parents=True, exist_ok=True)
+    pack_path = safe_write_text(
+        fg_notes,
+        fg_notes / f"evidence-{cid}.json",
+        json.dumps(pack, indent=2, ensure_ascii=True) + "\n",
+        encoding="utf-8",
+    )
     return pack_path, overlaps
 
 
@@ -564,18 +573,24 @@ def prepare_final_gate_candidate(
 ) -> str:
     """Assign a `tiebreak` candidate to `final_gate`, materialize `notes/final_gate/report-<N>.md`,
     pre-assemble `evidence-<N>.json`, and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
+    from hackbot.core.paths import SafePathError, safe_write_text
+
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
     fg_notes = notes_path(cfg, target_id, "final_gate")
     fg_notes.mkdir(parents=True, exist_ok=True)
     rep_file = fg_notes / f"report-{cid}.md"
+    if rep_file.is_symlink():
+        raise SafePathError(f"refusing to write through symlink: {rep_file}")
     if not rep_file.is_file():
         draft = store.get_draft(cid)
         if draft is not None and str(draft["markdown"] or "").strip():
-            rep_file.write_text(str(draft["markdown"]), encoding="utf-8")
+            safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
         else:
             locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-            rep_file.write_text(
+            safe_write_text(
+                fg_notes,
+                rep_file,
                 f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
                 f"{cand['attacker_story']}\n",
                 encoding="utf-8",
@@ -808,9 +823,11 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
         f"- **Workflows ({len(workflows)}):** {wf_summary}",
     ]
 
-    dest = notes_path(cfg, target_id, "chainer") / "settled-ledger.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("\n".join(lines[:150]) + "\n", encoding="utf-8")
+    from hackbot.core.paths import safe_write_text
+
+    chainer_notes = notes_path(cfg, target_id, "chainer")
+    chainer_notes.mkdir(parents=True, exist_ok=True)
+    dest = safe_write_text(chainer_notes, chainer_notes / "settled-ledger.md", "\n".join(lines[:150]) + "\n", encoding="utf-8")
     meta = {
         "proved_count": len(proved),
         "real_primitive_count": len(real_failed) + len(parked),
