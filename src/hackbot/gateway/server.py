@@ -1068,9 +1068,24 @@ class GatewayHandler(V7Ops):
                 ),
             }
 
+        resume_id = str(payload.get("resume") or "").strip() or None
+
         if mode == "id_swap":
-            findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
-            return {"ok": True, "findings": [asdict(f) for f in findings]}
+            ckpt_meta: dict[str, Any] = {}
+            try:
+                findings = self.sweeper.sweep_id_swap(
+                    tid,
+                    url,
+                    caller,
+                    method=method,
+                    actor_owner=owner,
+                    actor_probe=probe,
+                    resume_checkpoint_id=resume_id,
+                    checkpoint_out=ckpt_meta,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "findings": [asdict(f) for f in findings], **ckpt_meta}
         if mode == "matrix":
             stored_actors = [
                 str(r["actor_profile"])
@@ -1103,9 +1118,20 @@ class GatewayHandler(V7Ops):
                     limit=int(payload.get("limit") or 15),
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 )
-            res = self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)
+            try:
+                res = self.sweeper.authz_matrix(
+                    tid,
+                    url,
+                    caller,
+                    method=method,
+                    body=req_body,
+                    actors=actors,
+                    resume_checkpoint_id=resume_id,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             rows = res.get("matrix") or {}
-            if rows and all("error" in v for v in rows.values()):
+            if rows and all("error" in v for v in rows.values()) and not res.get("incomplete"):
                 first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
                 return {"ok": False, "error": f"all actors errored: {first_err}", **res}
             return {"ok": True, **res}
@@ -1226,6 +1252,8 @@ class GatewayHandler(V7Ops):
                     )
             return res
 
+        resume_id = str(payload.get("resume") or "").strip() or None
+
         # Mode 1: JSON body mutation replay (`ParameterSweeper.replay_set`)
         mutations = payload.get("mutations")
         if isinstance(mutations, list) and mutations:
@@ -1233,14 +1261,21 @@ class GatewayHandler(V7Ops):
             if not capped:
                 return {"ok": False, "error": "mutations must be a non-empty list of JSON objects"}
             eff_method = method if method != "GET" else "POST"
-            outcomes = self.sweeper.replay_set(
-                base_url,
-                eff_method,
-                actor,
-                capped,
-                lambda a, m, u, b: paced_call(a, m, u, b),
-                base_body=base_body if isinstance(base_body, dict) else None,
-            )
+            ckpt_meta: dict[str, Any] = {}
+            try:
+                outcomes = self.sweeper.replay_set(
+                    base_url,
+                    eff_method,
+                    actor,
+                    capped,
+                    lambda a, m, u, b: paced_call(a, m, u, b),
+                    base_body=base_body if isinstance(base_body, dict) else None,
+                    target_id=tid,
+                    resume_checkpoint_id=resume_id,
+                    checkpoint_out=ckpt_meta,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             return {
                 "ok": True,
                 "mode": "mutations",
@@ -1250,6 +1285,7 @@ class GatewayHandler(V7Ops):
                 **({"auth_override": True} if has_auth_override else {}),
                 "total_sent": len(outcomes),
                 "outcomes": outcomes,
+                **ckpt_meta,
             }
 
         # Mode 2: Header value probing with no-header baseline collapse
@@ -1421,26 +1457,81 @@ class GatewayHandler(V7Ops):
             per_loc: dict[str, Any] = {}
             stopped_reasons: list[str] = []
             incomplete_warnings: list[str] = []
-            for loc in locations:
+            last_checkpoint_id: str | None = None
+            resumed_from: str | None = None
+            checkpoint_completed = False
+            loc_start_idx = 0
+            if resume_id and len(locations) > 1:
+                ckpt_row = self.store.get_sweep_checkpoint(resume_id)
+                if ckpt_row is None:
+                    return {"ok": False, "error": f"checkpoint {resume_id!r} not found"}
+                if param_names is not None:
+                    cand_names = [str(n).strip() for n in param_names if str(n).strip()][:120]
+                else:
+                    seen_p: set[str] = set()
+                    cand_names = []
+                    for src in (vocab_names or [], list(_web_sweep.CURATED_PARAM_NAMES)):
+                        for raw_n in src:
+                            n = str(raw_n).strip()
+                            if not n or n in seen_p:
+                                continue
+                            seen_p.add(n)
+                            cand_names.append(n)
+                            if len(cand_names) >= 120:
+                                break
+                        if len(cand_names) >= 120:
+                            break
+                for l_idx, cand_loc in enumerate(locations):
+                    eff_m = method.upper()
+                    if cand_loc in ("json", "form") and eff_m == "GET":
+                        eff_m = "POST"
+                    h = _web_sweep.compute_sweep_params_hash(
+                        "mine_parameters",
+                        url=base_url,
+                        method=eff_m,
+                        actor=actor,
+                        location=cand_loc,
+                        base_body=base_body if isinstance(base_body, dict) else None,
+                        names=cand_names,
+                        step=15,
+                    )
+                    if h == str(ckpt_row["params_hash"]):
+                        loc_start_idx = l_idx
+                        break
+            for l_idx, loc in enumerate(locations):
+                if l_idx < loc_start_idx:
+                    continue
                 loc_caller = (
                     (lambda a, m, u, b: paced_call(a, m, u, b, {"Content-Type": "application/x-www-form-urlencoded"}))
                     if loc == "form"
                     else (lambda a, m, u, b: paced_call(a, m, u, b))
                 )
-                mres = _web_sweep.mine_parameters(
-                    base_url,
-                    loc_caller,
-                    method=method,
-                    actor=actor,
-                    location=loc,
-                    param_names=param_names,
-                    vocab_names=vocab_names,
-                    base_body=base_body if isinstance(base_body, dict) else None,
-                )
+                use_resume = resume_id if (resume_id and l_idx == loc_start_idx) else None
+                try:
+                    mres = _web_sweep.mine_parameters(
+                        base_url,
+                        loc_caller,
+                        method=method,
+                        actor=actor,
+                        location=loc,
+                        param_names=param_names,
+                        vocab_names=vocab_names,
+                        base_body=base_body if isinstance(base_body, dict) else None,
+                        store=self.store,
+                        target_id=tid,
+                        resume_checkpoint_id=use_resume,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
                 if not mres.get("ok"):
                     return mres
                 total_reqs += int(mres.get("requests_sent") or 0)
                 all_discovered.extend(mres.get("discovered") or [])
+                if mres.get("checkpoint_id"):
+                    last_checkpoint_id = str(mres["checkpoint_id"])
+                if mres.get("resumed_from"):
+                    resumed_from = str(mres["resumed_from"])
+                    checkpoint_completed = bool(mres.get("checkpoint_completed"))
                 sr_raw = str(mres.get("stopped_reason") or "")
                 get_only_skip = (
                     mine_mode in ("both", "all")
@@ -1454,6 +1545,7 @@ class GatewayHandler(V7Ops):
                     "vocab_count": mres.get("vocab_count", 0),
                     "requests_sent": mres.get("requests_sent"),
                     "discovered_count": len(mres.get("discovered") or []),
+                    **({"checkpoint_id": mres["checkpoint_id"]} if mres.get("checkpoint_id") else {}),
                     **(
                         {"skipped": True, "skipped_reason": "get_only_endpoint_405"}
                         if get_only_skip
@@ -1478,6 +1570,8 @@ class GatewayHandler(V7Ops):
                 "requests_sent": total_reqs,
                 "per_location": per_loc,
                 "discovered": all_discovered,
+                **({"checkpoint_id": last_checkpoint_id} if last_checkpoint_id else {}),
+                **({"resumed_from": resumed_from, "checkpoint_completed": checkpoint_completed} if resumed_from else {}),
                 **(
                     {
                         "incomplete": True,
