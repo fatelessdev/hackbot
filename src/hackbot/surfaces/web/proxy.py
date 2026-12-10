@@ -666,8 +666,10 @@ class WebScopeProxy:
         upstream_verify_tls: bool = True,
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
+        reauth_coordinator: Any = None,
     ) -> None:
         from hackbot.gateway.server import RateAndWafGuard
+        from hackbot.runtime.sessions import SessionReauthCoordinator
 
         self.store = store
         self.cfg = cfg
@@ -679,6 +681,7 @@ class WebScopeProxy:
         self.dns_resolver = dns_resolver
         self.upstream_verify_tls = upstream_verify_tls
         self.stream_idle_timeout_s = max(0.05, float(stream_idle_timeout_s))
+        self._reauth = reauth_coordinator if reauth_coordinator is not None else SessionReauthCoordinator(cfg)
 
         t = store.get_target(target_id)
         if t is None:
@@ -878,6 +881,7 @@ class WebScopeProxy:
                 if self._session_seen_updated.get(actor) != updated_at:
                     self._auth_fail_streak[actor] = 0
                     self._session_seen_updated[actor] = updated_at
+                    self._reauth.clear_actor_state(self.target_id, actor)
                 stored_hdrs = dict(safe_json_loads(sess["headers_json"], {}) or {})
                 stored_cookies = dict(safe_json_loads(sess["cookies_json"], {}) or {})
                 existing_lower = {k.lower() for k in out}
@@ -912,6 +916,67 @@ class WebScopeProxy:
                 out.pop(existing, None)
             out[rk] = str(rv)
         return out, actor, None
+
+    def _rotate_actor_cookies(
+        self,
+        actor: str,
+        host: str,
+        status: int,
+        resp_headers: httpx.Headers,
+        *,
+        has_auth_override: bool,
+    ) -> None:
+        """Persist per-actor `Set-Cookie` sliding-session updates and `Max-Age=0` deletions into SQLite.
+
+        Strictly excludes `direct`, `unauth`, ephemeral `auth_*`, manual `auth_override` requests, and 5xx responses.
+        """
+        if has_auth_override or actor in ("direct", "unauth") or actor.startswith("auth_") or status >= 500:
+            return
+        set_cookies = resp_headers.get_list("set-cookie")
+        if not set_cookies:
+            return
+        sess_row = self.store.get_session(self.target_id, actor)
+        if sess_row is None:
+            return
+        existing_status = str(sess_row["status"] if "status" in sess_row.keys() else "valid")
+        if existing_status.lower() == "expired":
+            return
+        existing_cookies = dict(safe_json_loads(sess_row["cookies_json"], {}) or {})
+        existing_headers = dict(safe_json_loads(sess_row["headers_json"], {}) or {})
+        existing_jwt = str(sess_row["jwt_raw"]) if sess_row["jwt_raw"] else None
+        existing_expires_at = str(sess_row["expires_at"]) if sess_row["expires_at"] else None
+
+        from hackbot.runtime.sessions import apply_set_cookie_rotation
+
+        updated_cookies, updated_names, deleted_names = apply_set_cookie_rotation(
+            existing_cookies,
+            set_cookies,
+            request_host=host,
+        )
+        if not updated_names and not deleted_names:
+            return
+        self.store.save_session(
+            self.target_id,
+            actor,
+            cookies=updated_cookies,
+            headers=existing_headers,
+            jwt_raw=existing_jwt,
+            expires_at=existing_expires_at,
+            status=existing_status,
+            merge=False,
+        )
+        refreshed = self.store.get_session(self.target_id, actor)
+        if refreshed is not None:
+            self._session_seen_updated[actor] = str(refreshed["updated_at"] or "")
+        self.store.append_event(
+            "session_cookie_rotated",
+            {
+                "target_id": self.target_id,
+                "actor": actor,
+                "updated_cookie_names": updated_names,
+                "deleted_cookie_names": deleted_names,
+            },
+        )
 
     def _infer_direct_actor(self, hdrs: dict[str, str]) -> str:
         """Attribute direct requests carrying auth headers/cookies to a matching stored actor or stable `auth_<hash8>`."""
@@ -1400,6 +1465,7 @@ class WebScopeProxy:
                                 await writer.drain()
 
                         sse_body = b"".join(captured_chunks)[:_MAX_BODY_BYTES]
+                        self._rotate_actor_cookies(actor, host, status, resp.headers, has_auth_override=has_auth_override)
                         if actor.startswith("auth_") and 200 <= status < 300:
                             self._auto_register_inferred_actor(actor, fwd_headers)
                         self._persist_flow(
@@ -1454,6 +1520,9 @@ class WebScopeProxy:
             if ep_outcome == "waf_freeze":
                 self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
 
+        # Per-actor Set-Cookie sliding-session rotation (strictly excludes direct/unauth/auth_*/auth_override).
+        self._rotate_actor_cookies(actor, host, status, resp_headers_obj, has_auth_override=has_auth_override)
+
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
         # so multi-auth realms and manual JWT probes never brick a valid stored session.
@@ -1480,7 +1549,21 @@ class WebScopeProxy:
                     if streak >= 3:
                         from hackbot.runtime.sessions import handle_session_expired
 
-                        handle_session_expired(self.store, self.cfg, self.target_id, actor, streak=streak, via="proxy")
+                        def _clear_proxy_streak(_tid: str, act: str) -> None:
+                            self._auth_fail_streak[act] = 0
+                            self._auth_fail_updated_at.pop(act, None)
+
+                        await asyncio.to_thread(
+                            handle_session_expired,
+                            self.store,
+                            self.cfg,
+                            self.target_id,
+                            actor,
+                            streak=streak,
+                            via="proxy",
+                            reauth_coordinator=self._reauth,
+                            clear_streak_cb=_clear_proxy_streak,
+                        )
             elif 200 <= status < 400:
                 self._auth_fail_streak[actor] = 0
                 self._auth_fail_updated_at.pop(actor, None)

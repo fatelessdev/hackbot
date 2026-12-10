@@ -456,3 +456,303 @@ def test_hq_plugin_luau_contracts_use_stdin_and_render_sessions_ui() -> None:
     assert '"--cookies-json"' not in target_src
     assert '{ "hq", "session-check", props.id, actor, "--probe" }' in target_src
     assert '{ "hq", "session-delete", props.id, actor }' in target_src
+
+
+def test_multi_actor_auto_pause_waits_until_all_configured_actors_expire(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+) -> None:
+    """Expiring one actor must NOT pause the target while a healthy secondary actor can still test."""
+    from hackbot.runtime.sessions import handle_session_expired
+
+    tid = _seed_local_web_target(store, tmp_cfg, "http://127.0.0.1:9999")
+    store.save_session(tid, "user_a", cookies={"sid": "a_ok"}, headers={})
+    store.save_session(tid, "user_b", cookies={"sid": "b_ok"}, headers={})
+
+    # Expire user_a while user_b is still healthy -> user_a marked expired, target stays active (NOT paused).
+    handle_session_expired(store, tmp_cfg, tid, "user_a", streak=3, via="proxy")
+    assert store.get_session(tid, "user_a")["status"] == "expired"
+    assert store.get_session(tid, "user_b")["status"] == "valid"
+    assert store.get_target(tid)["status"] == "scouting"
+    assert hq.target_detail(store, tid, tmp_cfg)["paused"] == ""
+
+    # Unauth/direct/auth_* calls are strictly ignored and never pause.
+    assert handle_session_expired(store, tmp_cfg, tid, "unauth", streak=3, via="proxy") == ""
+    assert handle_session_expired(store, tmp_cfg, tid, "direct", streak=3, via="proxy") == ""
+    assert handle_session_expired(store, tmp_cfg, tid, "auth_deadbeef", streak=3, via="proxy") == ""
+    assert store.get_target(tid)["status"] == "scouting"
+
+    # Now expire the last healthy actor (user_b) -> all configured authenticated actors expired -> auto-pause fires!
+    handle_session_expired(store, tmp_cfg, tid, "user_b", streak=3, via="proxy")
+    assert store.get_session(tid, "user_b")["status"] == "expired"
+    assert store.get_target(tid)["status"] == "paused"
+    assert "user_b session expired" in hq.target_detail(store, tid, tmp_cfg)["paused"]
+
+
+def test_proxy_per_actor_set_cookie_sliding_rotation_and_max_age_zero_deletion(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+) -> None:
+    """WebScopeProxy rotates Set-Cookie per actor, deletes Max-Age=0 cookies, and ignores direct/unauth/auth_override."""
+    class _CookieServer:
+        def __init__(self) -> None:
+            class _H(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    return
+
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    if self.path == "/rotate":
+                        self.send_header("Set-Cookie", "sid=rotated_v2; Path=/; HttpOnly")
+                        self.send_header("Set-Cookie", "ephemeral=gone; Max-Age=0; Path=/")
+                        self.send_header("Set-Cookie", "stale=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                        self.send_header("Set-Cookie", "fresh_csrf=csrf_99; Path=/")
+                    elif self.path == "/foreign-domain":
+                        self.send_header("Set-Cookie", "sid=evil_domain; Domain=other.example; Path=/")
+                    body = b'{"ok":true}'
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self._httpd = HTTPServer(("127.0.0.1", 0), _H)
+            self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+            self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+        def __enter__(self) -> _CookieServer:
+            self._thread.start()
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+
+    with _CookieServer() as srv:
+        tid = _seed_local_web_target(store, tmp_cfg, srv.base_url)
+        store.save_session(
+            tid,
+            "user_a",
+            cookies={"sid": "initial_v1", "ephemeral": "present", "stale": "keep_until_expired"},
+            headers={"X-Custom": "keep"},
+        )
+        store.save_session(tid, "user_b", cookies={"sid": "user_b_untouched"}, headers={})
+
+        async def _run() -> None:
+            proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(proxy=proxy.url, verify=False, timeout=10.0) as client:
+                    # 1. unauth and direct requests with Set-Cookie must NOT mutate any stored actor.
+                    r_unauth = await client.get(f"{srv.base_url}/rotate", headers={"X-HB-Actor": "unauth"})
+                    assert r_unauth.status_code == 200
+                    r_direct = await client.get(f"{srv.base_url}/rotate")
+                    assert r_direct.status_code == 200
+                    assert safe_json_loads(store.get_session(tid, "user_a")["cookies_json"], {})["sid"] == "initial_v1"
+
+                    # 2. Manual auth_override on user_a must NOT mutate user_a's stored cookies.
+                    r_ovr = await client.get(
+                        f"{srv.base_url}/rotate",
+                        headers={"X-HB-Actor": "user_a", "Authorization": "Bearer manual_probe_tok"},
+                    )
+                    assert r_ovr.status_code == 200
+                    assert safe_json_loads(store.get_session(tid, "user_a")["cookies_json"], {})["sid"] == "initial_v1"
+
+                    # 3. Normal user_a request rotates sid, adds fresh_csrf, and deletes Max-Age=0 & past-Expires cookies.
+                    r_a = await client.get(f"{srv.base_url}/rotate", headers={"X-HB-Actor": "user_a"})
+                    assert r_a.status_code == 200
+
+                    # 4. Cross-domain Set-Cookie is ignored.
+                    r_dom = await client.get(f"{srv.base_url}/foreign-domain", headers={"X-HB-Actor": "user_a"})
+                    assert r_dom.status_code == 200
+            finally:
+                await proxy.stop()
+
+        asyncio.run(_run())
+
+        a_cookies = safe_json_loads(store.get_session(tid, "user_a")["cookies_json"], {})
+        a_headers = safe_json_loads(store.get_session(tid, "user_a")["headers_json"], {})
+        b_cookies = safe_json_loads(store.get_session(tid, "user_b")["cookies_json"], {})
+        assert a_cookies == {"sid": "rotated_v2", "fresh_csrf": "csrf_99"}
+        assert a_headers == {"X-Custom": "keep"}
+        assert b_cookies == {"sid": "user_b_untouched"}
+
+
+def test_session_login_via_browser_a_broker_and_strict_probe_flag(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`hb session login <target> <actor>` drives BrowserABroker handoff + cookie sync; `--live` alias is rejected."""
+    from hackbot.runtime import sessions as session_svc
+    from hackbot.surfaces.web.browse import BrowserABroker
+
+    # Strictly `--probe`, zero `--live` alias per AGENTS.md §2.
+    parser = hb.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["session", "check", "tgt_1", "--live"])
+
+    class _FakeBrowserDriver:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        def execute_action(
+            self,
+            actor: str,
+            action: str,
+            args: dict[str, Any],
+            cookies: dict[str, Any],
+            headers: dict[str, Any],
+        ) -> dict[str, Any]:
+            self.calls.append((actor, action, dict(args)))
+            if action == "handoff":
+                return {
+                    "ok": True,
+                    "status_label": "handoff_waiting",
+                    "handoff_message": "Complete login",
+                    "headed": True,
+                    "url": args.get("url", ""),
+                    "dom_text": "login page",
+                }
+            if action == "cookies":
+                return {
+                    "ok": True,
+                    "synced_cookies": {"session_id": "sid_from_browser_a_secret", "csrf": "csrf_tok"},
+                }
+            return {"ok": False, "error": f"unexpected action {action}"}
+
+    with _StubAuthServer() as srv:
+        srv.valid_cookie = "sid_from_browser_a_secret"
+        tmp_cfg.allow_local_fixture_scope = True
+        tid = _seed_local_web_target(store, tmp_cfg, srv.base_url)
+
+        fake_driver = _FakeBrowserDriver()
+        broker = BrowserABroker(store, config=tmp_cfg, driver=fake_driver)
+
+        # --no-wait returns handoff_waiting without blocking.
+        nw = session_svc.login_session(
+            store,
+            tmp_cfg,
+            tid,
+            "user_a",
+            url=f"{srv.base_url}/api/me",
+            no_wait=True,
+            broker=broker,
+        )
+        assert nw["ok"] is True
+        assert nw["status"] == "handoff_waiting"
+        assert nw["handoff_id"]
+
+        # Interactive login completes handoff, syncs HttpOnly cookies, probes live, and never leaks raw cookie values.
+        waited: list[str] = []
+        res = session_svc.login_session(
+            store,
+            tmp_cfg,
+            tid,
+            "user_a",
+            url=f"{srv.base_url}/api/me",
+            wait_fn=lambda hid, _u: waited.append(hid),
+            probe=True,
+            broker=broker,
+        )
+        assert res["ok"] is True
+        assert len(waited) == 1
+        assert res["status"] == "valid"
+        assert res["synced_cookie_names"] == ["csrf", "session_id"]
+        assert res["probe"]["ok"] is True and res["probe"]["status"] == 200
+        assert "sid_from_browser_a_secret" not in json.dumps(res)
+
+        saved = safe_json_loads(store.get_session(tid, "user_a")["cookies_json"], {})
+        assert saved["session_id"] == "sid_from_browser_a_secret"
+
+        # Sandbox invocation of `hb session login` is rejected cleanly.
+        sb_cl = hb.HbClient(config=tmp_cfg)
+        sb_cl.cap_token = "cap_sandbox"
+        with pytest.raises(hb.HbError, match="host-only"):
+            hb.dispatch(hb.build_parser().parse_args(["session", "login", tid, "user_a"]), sb_cl, tmp_cfg)
+
+
+def test_opt_in_reauth_hooks_single_flight_cooldown_and_captcha_mfa_abort(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+) -> None:
+    """Reauth hooks are opt-in, single-flight under concurrency, cooldown-bounded, and abort immediately on CAPTCHA/MFA."""
+    from hackbot.runtime.sessions import SessionReauthCoordinator, handle_session_expired
+
+    tid = _seed_local_web_target(store, tmp_cfg, "http://127.0.0.1:9999")
+    store.save_session(tid, "user_a", cookies={"sid": "old_sid"}, headers={})
+
+    now = [1000.0]
+    coord = SessionReauthCoordinator(tmp_cfg, clock=lambda: now[0])
+
+    # 1. Opt-in default: with no hook configured, attempt_reauth skips cleanly.
+    skip = coord.attempt_reauth(store, tid, "user_a")
+    assert skip["ok"] is False and skip["reason"] == "no_hook_configured"
+
+    # 2. Single-flight + success: 5 concurrent callers invoke the hook exactly ONCE.
+    call_count = 0
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_reauth(t: str, a: str) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return {"ok": True, "cookies": {"sid": "refreshed_sid_v2"}}
+
+    coord.register_hook(tid, "user_a", _slow_reauth, cooldown_s=120.0)
+    results: list[dict[str, Any]] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(coord.attempt_reauth(store, tid, "user_a")))
+        for _ in range(5)
+    ]
+    for th in threads:
+        th.start()
+    assert started.wait(timeout=5.0)
+    time.sleep(0.05)
+    release.set()
+    for th in threads:
+        th.join(timeout=5.0)
+
+    assert call_count == 1
+    assert len(results) == 5 and all(r.get("ok") is True for r in results)
+    assert safe_json_loads(store.get_session(tid, "user_a")["cookies_json"], {})["sid"] == "refreshed_sid_v2"
+    assert store.get_target(tid)["status"] == "scouting"
+
+    # 3. Cooldown enforcement: calling again within 120s skips without calling the hook.
+    now[0] += 30.0
+    cd_res = coord.attempt_reauth(store, tid, "user_a")
+    assert cd_res["ok"] is False and cd_res["reason"] == "cooldown_active"
+    assert call_count == 1
+
+    # 4. Immediate CAPTCHA/MFA abort: hook signaling MFA/CAPTCHA aborts immediately, locks out further attempts,
+    #    emits `session_reauth_aborted`, and lets `handle_session_expired` expire + auto-pause the target.
+    now[0] += 200.0
+    mfa_calls = 0
+
+    def _mfa_hook(t: str, a: str) -> dict[str, Any]:
+        nonlocal mfa_calls
+        mfa_calls += 1
+        return {"ok": False, "mfa_required": True, "message": "Enter TOTP verification code"}
+
+    coord.register_hook(tid, "user_a", _mfa_hook, cooldown_s=60.0)
+    handle_session_expired(store, tmp_cfg, tid, "user_a", streak=3, via="proxy", reauth_coordinator=coord)
+    assert mfa_calls == 1
+    assert store.get_session(tid, "user_a")["status"] == "expired"
+    assert store.get_target(tid)["status"] == "paused"
+
+    # Even after cooldown elapses, CAPTCHA/MFA lockout prevents automatic retries until manual clear.
+    now[0] += 500.0
+    blocked = coord.attempt_reauth(store, tid, "user_a")
+    assert blocked["ok"] is False and blocked["reason"] == "captcha_or_mfa_blocked"
+    assert mfa_calls == 1
+
+    aborted_events = [
+        json.loads(line)
+        for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("kind") == "session_reauth_aborted"
+    ]
+    assert len(aborted_events) == 1
+    assert aborted_events[0]["actor"] == "user_a"
+    assert aborted_events[0]["reason"] == "captcha_or_mfa"
+

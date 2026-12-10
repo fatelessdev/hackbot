@@ -7,10 +7,16 @@ Raw credential values (cookies, headers, JWTs) are NEVER returned in any respons
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import gzip
 import json
 import logging
 import re
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -26,6 +32,13 @@ from hackbot.surfaces.registry import load_surface_module
 log = logging.getLogger("hackbot.sessions")
 
 _LOGIN_REDIRECT_RE = re.compile(r"(?i)(?:^|/)(?:login|signin|sign-in|auth/login|sso/login)(?:$|[/?#])")
+_MFA_OR_CAPTCHA_RE = re.compile(
+    r"(?i)(?:\b(?:captcha|recaptcha|hcaptcha|turnstile|cf-challenge|cloudflare\s+challenge|"
+    r"mfa|2fa|two[- ]factor|multi[- ]factor|totp|authenticator\s+(?:app|code)|"
+    r"one[- ]time[- ](?:code|password)|verification\s+code|enter\s+(?:the\s+)?otp)\b)"
+)
+_CAPTCHA_MFA_BOOL_KEYS = frozenset({"captcha", "mfa", "mfa_required", "two_factor", "2fa", "totp", "otp", "challenge"})
+_CAPTCHA_MFA_STATUSES = frozenset({"captcha_paused", "mfa_required", "captcha_required", "2fa_required"})
 
 
 def normalize_session_credentials(
@@ -509,6 +522,441 @@ def delete_session(
     return {"ok": True, "target_id": target_id, "actor": actor, "deleted": True}
 
 
+def apply_set_cookie_rotation(
+    existing_cookies: dict[str, str],
+    set_cookie_headers: list[str],
+    *,
+    request_host: str = "",
+    now_utc: datetime.datetime | None = None,
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Apply HTTP `Set-Cookie` headers to one actor's cookie jar, handling sliding rotation and `Max-Age=0`/expired deletion.
+
+    Returns `(updated_cookies, updated_names, deleted_names)`.
+    """
+    updated = {str(k): str(v) for k, v in (existing_cookies or {}).items()}
+    updated_names: list[str] = []
+    deleted_names: list[str] = []
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    req_host = (request_host or "").strip().lower().rstrip(".")
+
+    for raw_header in set_cookie_headers or ():
+        sc = str(raw_header or "").strip()
+        if not sc:
+            continue
+        parts = [p.strip() for p in sc.split(";") if p.strip()]
+        if not parts or "=" not in parts[0]:
+            continue
+        cname, _, cval = parts[0].partition("=")
+        cname = cname.strip()
+        cval = cval.strip()
+        if not cname:
+            continue
+
+        should_delete = False
+        domain_ok = True
+        for attr in parts[1:]:
+            ak, sep, av = attr.partition("=")
+            ak_low = ak.strip().lower()
+            av_str = av.strip()
+            if ak_low == "max-age" and sep:
+                try:
+                    if int(av_str) <= 0:
+                        should_delete = True
+                except ValueError:
+                    pass
+            elif ak_low == "expires" and sep:
+                try:
+                    dt = email.utils.parsedate_to_datetime(av_str)
+                    if dt is not None:
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=datetime.timezone.utc)
+                        if dt <= now:
+                            should_delete = True
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            elif ak_low == "domain" and sep and req_host:
+                dom = av_str.lstrip(".").lower().rstrip(".")
+                if dom and req_host != dom and not req_host.endswith("." + dom):
+                    domain_ok = False
+
+        if not domain_ok:
+            continue
+        if should_delete:
+            if cname in updated:
+                updated.pop(cname, None)
+                if cname not in deleted_names:
+                    deleted_names.append(cname)
+                if cname in updated_names:
+                    updated_names.remove(cname)
+        else:
+            if updated.get(cname) != cval:
+                updated[cname] = cval
+                if cname not in updated_names:
+                    updated_names.append(cname)
+                if cname in deleted_names:
+                    deleted_names.remove(cname)
+
+    return updated, sorted(updated_names), sorted(deleted_names)
+
+
+def detect_reauth_captcha_or_mfa(payload: Any, extra_text: str = "") -> str | None:
+    """Detect CAPTCHA or MFA/2FA/TOTP/OTP signals in a reauth hook response or output text."""
+    if isinstance(payload, dict):
+        status_val = str(payload.get("status") or payload.get("status_label") or "").strip().lower()
+        if status_val in _CAPTCHA_MFA_STATUSES:
+            return status_val
+        for key in _CAPTCHA_MFA_BOOL_KEYS:
+            val = payload.get(key)
+            if val is True or (isinstance(val, str) and val.strip() and val.strip().lower() not in ("0", "false", "no", "none")):
+                return key
+        for text_key in ("error", "reason", "message", "dom_text", "detail"):
+            tv = payload.get(text_key)
+            if isinstance(tv, str) and tv.strip():
+                extra_text = f"{extra_text}\n{tv}" if extra_text else tv
+
+    if extra_text:
+        m = _MFA_OR_CAPTCHA_RE.search(extra_text)
+        if m:
+            return m.group(0).strip().lower()
+        try:
+            browse_mod = load_surface_module("web", "browse")
+            wall = browse_mod.detect_captcha_or_auth_wall(extra_text)
+            if wall:
+                return str(wall)
+        except Exception:
+            pass
+    return None
+
+
+class SessionReauthCoordinator:
+    """Optional, opt-in, cooldown-bounded single-flight reauth hook runner.
+
+    Disabled by default unless a hook is explicitly configured via `HackbotConfig.session_reauth_hooks_json`
+    (env `HACKBOT_SESSION_REAUTH_HOOKS`) or registered programmatically. Aborts immediately and locks out
+    further automatic attempts on any CAPTCHA/MFA signal until manually cleared.
+    """
+
+    def __init__(
+        self,
+        cfg: HackbotConfig | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._cond = threading.Condition()
+        self._in_flight: set[tuple[str, str]] = set()
+        self._last_result: dict[tuple[str, str], dict[str, Any]] = {}
+        self._last_attempt_ts: dict[tuple[str, str], float] = {}
+        self._captcha_mfa_blocked: dict[tuple[str, str], str] = {}
+        self._programmatic_hooks: dict[tuple[str, str], tuple[Callable[[str, str], dict[str, Any]], float]] = {}
+
+    def register_hook(
+        self,
+        target_id: str,
+        actor: str,
+        fn: Callable[[str, str], dict[str, Any]],
+        *,
+        cooldown_s: float | None = None,
+    ) -> None:
+        cd = float(cooldown_s) if cooldown_s is not None else float(self.cfg.session_reauth_cooldown_s if self.cfg else 300.0)
+        key = (str(target_id), str(actor).strip().lower())
+        with self._cond:
+            self._programmatic_hooks[key] = (fn, max(1.0, cd))
+
+    def clear_actor_state(self, target_id: str, actor: str) -> None:
+        """Clear CAPTCHA/MFA lockout and cooldown state after a manual credential refresh."""
+        key = (str(target_id), str(actor).strip().lower())
+        with self._cond:
+            self._captcha_mfa_blocked.pop(key, None)
+            self._last_attempt_ts.pop(key, None)
+
+    def _resolve_hook(self, target_id: str, actor: str) -> tuple[Callable[[str, str], dict[str, Any]] | None, float]:
+        norm_actor = str(actor).strip().lower()
+        key = (str(target_id), norm_actor)
+        default_cd = float(self.cfg.session_reauth_cooldown_s if self.cfg else 300.0)
+        with self._cond:
+            if key in self._programmatic_hooks:
+                return self._programmatic_hooks[key]
+        raw_json = str(self.cfg.session_reauth_hooks_json or "").strip() if self.cfg else ""
+        if not raw_json:
+            return None, default_cd
+        parsed = safe_json_loads(raw_json, {})
+        if not isinstance(parsed, dict):
+            return None, default_cd
+        spec = parsed.get(f"{target_id}:{norm_actor}") or parsed.get(norm_actor)
+        if not isinstance(spec, dict):
+            return None, default_cd
+        cmd = spec.get("cmd")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+            return None, default_cd
+        timeout_s = max(1.0, float(spec.get("timeout_s") or 30.0))
+        cooldown_s = max(1.0, float(spec.get("cooldown_s") or default_cd))
+
+        def _run_cmd_hook(tid: str, act: str) -> dict[str, Any]:
+            env_vars = {
+                **{k: v for k, v in __import__("os").environ.items()},
+                "HACKBOT_REAUTH_TARGET_ID": tid,
+                "HACKBOT_REAUTH_ACTOR": act,
+            }
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                env=env_vars,
+            )
+            stdout = (proc.stdout or "").strip()
+            stderr = (proc.stderr or "").strip()
+            parsed_out = safe_json_loads(stdout, None) if stdout else None
+            signal = detect_reauth_captcha_or_mfa(parsed_out, f"{stdout}\n{stderr}")
+            if signal:
+                return {"ok": False, "aborted": True, "reason": "captcha_or_mfa", "signal": signal}
+            if proc.returncode != 0:
+                return {"ok": False, "error": stderr or f"reauth hook exited {proc.returncode}"}
+            if not isinstance(parsed_out, dict):
+                return {"ok": False, "error": "reauth hook did not emit a JSON object"}
+            return parsed_out
+
+        return _run_cmd_hook, cooldown_s
+
+    def attempt_reauth(
+        self,
+        store: HuntStore,
+        target_id: str,
+        actor: str,
+        *,
+        clear_streak_cb: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
+        norm_actor = str(actor).strip().lower()
+        if norm_actor in ("direct", "unauth") or norm_actor.startswith("auth_"):
+            return {"ok": False, "skipped": True, "reason": "non_authenticated_actor"}
+
+        hook_fn, cooldown_s = self._resolve_hook(target_id, norm_actor)
+        if hook_fn is None:
+            return {"ok": False, "skipped": True, "reason": "no_hook_configured"}
+
+        key = (str(target_id), norm_actor)
+        with self._cond:
+            if key in self._captcha_mfa_blocked:
+                return {
+                    "ok": False,
+                    "aborted": True,
+                    "reason": "captcha_or_mfa_blocked",
+                    "signal": self._captcha_mfa_blocked[key],
+                }
+            # Single-flight: if another caller is already running reauth for this (target_id, actor),
+            # wait for its result instead of invoking the hook concurrently.
+            if key in self._in_flight:
+                while key in self._in_flight:
+                    self._cond.wait(timeout=30.0)
+                return dict(self._last_result.get(key) or {"ok": False, "reason": "single_flight_unknown"})
+            now = self._clock()
+            last_ts = self._last_attempt_ts.get(key)
+            if last_ts is not None and (now - last_ts) < cooldown_s:
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "cooldown_active",
+                    "retry_after_s": round(cooldown_s - (now - last_ts), 2),
+                }
+            self._in_flight.add(key)
+            self._last_attempt_ts[key] = now
+
+        result: dict[str, Any] = {"ok": False, "reason": "reauth_failed"}
+        try:
+            raw = hook_fn(target_id, norm_actor)
+            if not isinstance(raw, dict):
+                raw = {"ok": False, "error": "reauth hook returned non-dict"}
+            signal = detect_reauth_captcha_or_mfa(raw)
+            if signal or raw.get("aborted"):
+                sig = signal or str(raw.get("signal") or "captcha_or_mfa")
+                with self._cond:
+                    self._captcha_mfa_blocked[key] = sig
+                store.append_event(
+                    "session_reauth_aborted",
+                    {"target_id": target_id, "actor": norm_actor, "reason": "captcha_or_mfa", "signal": sig},
+                )
+                log.warning("session_reauth_aborted target=%s actor=%s signal=%s", target_id, norm_actor, sig)
+                result = {"ok": False, "aborted": True, "reason": "captcha_or_mfa", "signal": sig}
+            elif raw.get("ok", True) and (raw.get("cookies") or raw.get("headers") or raw.get("jwt_raw")):
+                saved = set_session(
+                    store,
+                    target_id,
+                    norm_actor,
+                    cookies_raw=raw.get("cookies"),
+                    headers_raw=raw.get("headers"),
+                    jwt_raw=raw.get("jwt_raw"),
+                    expires_at=raw.get("expires_at"),
+                    merge=bool(raw.get("merge", True)),
+                    clear_streak_cb=clear_streak_cb,
+                )
+                if saved.get("ok"):
+                    store.append_event(
+                        "session_reauth_succeeded",
+                        {
+                            "target_id": target_id,
+                            "actor": norm_actor,
+                            "cookie_names": saved.get("cookie_names", []),
+                            "header_names": saved.get("header_names", []),
+                            "has_jwt": bool(saved.get("has_jwt")),
+                        },
+                    )
+                    log.info("session_reauth_succeeded target=%s actor=%s", target_id, norm_actor)
+                    result = {"ok": True, "refreshed": True, "target_id": target_id, "actor": norm_actor}
+                else:
+                    result = {"ok": False, "reason": "save_failed", "error": saved.get("error")}
+            else:
+                result = {"ok": False, "reason": "reauth_failed", "error": str(raw.get("error") or "no credentials returned")}
+        except Exception as exc:
+            sig = detect_reauth_captcha_or_mfa(None, str(exc))
+            if sig:
+                with self._cond:
+                    self._captcha_mfa_blocked[key] = sig
+                store.append_event(
+                    "session_reauth_aborted",
+                    {"target_id": target_id, "actor": norm_actor, "reason": "captcha_or_mfa", "signal": sig},
+                )
+                result = {"ok": False, "aborted": True, "reason": "captcha_or_mfa", "signal": sig}
+            else:
+                result = {"ok": False, "reason": "hook_exception", "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            with self._cond:
+                self._last_result[key] = result
+                self._in_flight.discard(key)
+                self._cond.notify_all()
+        return result
+
+
+def login_session(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    raw_actor: str,
+    *,
+    url: str | None = None,
+    no_wait: bool = False,
+    wait_fn: Callable[[str, str], None] | None = None,
+    probe: bool = False,
+    probe_url: str | None = None,
+    broker: Any = None,
+    clear_streak_cb: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Host-only interactive Browser A login for an actor via `BrowserABroker` (`handoff` + `complete_handoff`)."""
+    try:
+        actor = validate_actor_profile(raw_actor)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    t = store.get_target(target_id)
+    if t is None:
+        return {"ok": False, "error": f"target {target_id!r} not found"}
+    prog = store.get_program(str(t["program_id"]))
+    if prog is None:
+        return {"ok": False, "error": f"program for target {target_id!r} not found"}
+
+    login_url = resolve_probe_url(store, target_id, actor, explicit_url=url)
+    if not login_url:
+        return {"ok": False, "error": "no login URL available for target (pass --url)"}
+
+    scope_mod = load_surface_module("web", "scope")
+    browse_mod = load_surface_module("web", "browse")
+    scope_obj = safe_json_loads(prog["scope_json"], {})
+    scope_checker = scope_mod.ScopeChecker(
+        scope_obj,
+        str(prog["approved_scope_hash"] or ""),
+        anti_ai_status=str(prog["anti_ai_status"]),
+        allow_local_fixture=bool(cfg.allow_local_fixture_scope),
+    )
+    prog_hdrs = safe_json_loads(prog["required_headers_json"], {})
+    req_headers = {str(k): str(v) for k, v in prog_hdrs.items()} if isinstance(prog_hdrs, dict) else {}
+
+    active_broker = broker if broker is not None else browse_mod.BrowserABroker(store, config=cfg)
+    start_res = active_broker.run_action(
+        target_id,
+        actor,
+        "handoff",
+        {"url": login_url, "message": f"Log in as {actor} for {target_id}"},
+        scope_checker,
+        required_headers=req_headers,
+        allow_local_fixture_scope=bool(cfg.allow_local_fixture_scope),
+    )
+    if not start_res.get("ok"):
+        return {
+            "ok": False,
+            "target_id": target_id,
+            "actor": actor,
+            "url": login_url,
+            "error": str(start_res.get("error") or "Browser A login handoff failed"),
+        }
+    handoff_id = str(start_res.get("handoff_id") or "")
+    if no_wait:
+        return {
+            "ok": True,
+            "status": "handoff_waiting",
+            "target_id": target_id,
+            "actor": actor,
+            "handoff_id": handoff_id,
+            "url": login_url,
+            "next": f"hb handoff complete {handoff_id}",
+        }
+
+    if wait_fn is not None:
+        wait_fn(handoff_id, login_url)
+    else:
+        print(
+            f"Browser A opened {login_url} for {actor} (handoff {handoff_id}). "
+            "Complete login/MFA in the browser window, then press Enter to sync cookies...",
+            file=sys.stderr,
+            flush=True,
+        )
+        input()
+
+    done = active_broker.complete_handoff(handoff_id)
+    if not done.get("ok"):
+        return {
+            "ok": False,
+            "target_id": target_id,
+            "actor": actor,
+            "handoff_id": handoff_id,
+            "error": str(done.get("error") or "failed to complete Browser A login handoff"),
+        }
+    if clear_streak_cb is not None:
+        clear_streak_cb(target_id, actor)
+    try:
+        _recompile_dossier(store, target_id)
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    saved_row = store.get_session(target_id, actor)
+    out: dict[str, Any] = {
+        "ok": True,
+        "status": "valid",
+        "target_id": target_id,
+        "actor": actor,
+        "handoff_id": handoff_id,
+        "url": login_url,
+        "synced_cookie_names": list(done.get("synced_cookie_names") or []),
+    }
+    if saved_row is not None:
+        out["session"] = describe_session_row(saved_row)
+    if probe:
+        chk = check_sessions(
+            store,
+            target_id,
+            actor=actor,
+            probe=True,
+            probe_url=probe_url or login_url,
+            cfg=cfg,
+            clear_streak_cb=clear_streak_cb,
+        )
+        sess_list = chk.get("sessions") or []
+        if sess_list:
+            out["probe"] = sess_list[0].get("probe")
+            out["status"] = sess_list[0].get("status", out["status"])
+    return out
+
+
 def handle_session_expired(
     store: HuntStore,
     cfg: HackbotConfig,
@@ -517,35 +965,81 @@ def handle_session_expired(
     *,
     streak: int = 3,
     via: str = "proxy",
+    reauth_coordinator: SessionReauthCoordinator | None = None,
+    clear_streak_cb: Callable[[str, str], None] | None = None,
 ) -> str:
-    """Runtime expiry handler: mark actor expired, emit `session_expired`, pause active target, and record pause reason for HQ."""
-    reason = f"{actor} session expired after {streak} auth failures"
-    store.set_session_status(target_id, actor, "expired")
+    """Runtime expiry handler: run opt-in reauth hook if configured, else mark actor expired and auto-pause ONLY when all configured authenticated actors are expired."""
+    norm_actor = str(actor or "").strip().lower()
+    if norm_actor in ("direct", "unauth") or norm_actor.startswith("auth_"):
+        return ""
+
+    # Optional opt-in cooldown-bounded single-flight reauth hook (aborts immediately on CAPTCHA/MFA).
+    if reauth_coordinator is not None:
+        reauth_res = reauth_coordinator.attempt_reauth(
+            store,
+            target_id,
+            norm_actor,
+            clear_streak_cb=clear_streak_cb,
+        )
+        if reauth_res.get("ok"):
+            return f"{norm_actor} session refreshed via reauth hook"
+
+    reason = f"{norm_actor} session expired after {streak} auth failures"
+    store.set_session_status(target_id, norm_actor, "expired")
+
+    # Only auto-pause when ALL configured authenticated actors for this target are expired.
+    # Never pause while a healthy secondary actor can still test.
+    configured = [
+        r
+        for r in store.list_sessions(target_id)
+        if str(r["actor_profile"] or "").strip().lower() not in ("direct", "unauth")
+        and not str(r["actor_profile"] or "").strip().lower().startswith("auth_")
+    ]
+    healthy_remaining = [
+        str(r["actor_profile"])
+        for r in configured
+        if str(r["status"] or "valid").strip().lower() != "expired"
+    ]
+    should_pause = bool(configured) and len(healthy_remaining) == 0
+
     store.append_event(
         "session_expired",
         {
             "target_id": target_id,
-            "actor": actor,
+            "actor": norm_actor,
             "streak": streak,
             "via": via,
             "why": reason,
+            "paused": should_pause,
+            "healthy_actors": healthy_remaining,
         },
     )
-    t = store.get_target(target_id)
-    if t is not None and str(t["status"]) not in ("paused", "done"):
-        store.set_target_status(target_id, "paused")
-        store.append_event(
-            "target_paused",
-            {
-                "target_id": target_id,
-                "why": reason,
-                "actor": actor,
-                "reason_kind": "session_expired",
-                "via": via,
-            },
-        )
-    from hackbot.runtime import hq
 
-    hq.record_target_pause(cfg, target_id, reason)
-    log.warning("session_expired_auto_pause target=%s actor=%s streak=%d via=%s", target_id, actor, streak, via)
+    if should_pause:
+        t = store.get_target(target_id)
+        if t is not None and str(t["status"]) not in ("paused", "done"):
+            store.set_target_status(target_id, "paused")
+            store.append_event(
+                "target_paused",
+                {
+                    "target_id": target_id,
+                    "why": reason,
+                    "actor": norm_actor,
+                    "reason_kind": "session_expired",
+                    "via": via,
+                },
+            )
+        from hackbot.runtime import hq
+
+        hq.record_target_pause(cfg, target_id, reason)
+        log.warning("session_expired_auto_pause target=%s actor=%s streak=%d via=%s", target_id, norm_actor, streak, via)
+    else:
+        log.warning(
+            "session_expired_no_pause target=%s actor=%s streak=%d via=%s healthy_remaining=%s",
+            target_id,
+            norm_actor,
+            streak,
+            via,
+            healthy_remaining,
+        )
     return reason

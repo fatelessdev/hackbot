@@ -80,6 +80,7 @@ _T = TypeVar("_T")
 
 
 from hackbot.runtime.sessions import (
+    SessionReauthCoordinator,
     check_sessions as _svc_check_sessions,
     delete_session as _svc_delete_session,
     handle_session_expired as _svc_handle_session_expired,
@@ -349,6 +350,7 @@ class GatewayHandler(V7Ops):
         self.heavy_compute = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
+        self._reauth = SessionReauthCoordinator(self.config, clock=clock)
         # Track flows inspected via `hb obs get` so the Stop #1 coverage gate knows which alerts were already reviewed.
         self._inspected_flows: dict[str, set[str]] = {}
         # Lazy host-managed `interactsh-client` lifecycle manager (started on first `oob_new`).
@@ -798,7 +800,16 @@ class GatewayHandler(V7Ops):
                 self._auth_fail_streak[streak_key] = streak
                 if streak >= 3:
                     session_tripped = True
-                    _svc_handle_session_expired(self.store, self.config, target_id, actor, streak=streak, via="gateway")
+                    _svc_handle_session_expired(
+                        self.store,
+                        self.config,
+                        target_id,
+                        actor,
+                        streak=streak,
+                        via="gateway",
+                        reauth_coordinator=self._reauth,
+                        clear_streak_cb=self._clear_actor_streak,
+                    )
         elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
             if hasattr(self, "_auth_fail_updated_at"):
@@ -1872,6 +1883,7 @@ class GatewayHandler(V7Ops):
         self._auth_fail_streak.pop((target_id, actor), None)
         if hasattr(self, "_auth_fail_updated_at"):
             self._auth_fail_updated_at.pop((target_id, actor), None)
+        self._reauth.clear_actor_state(target_id, actor)
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         return _svc_list_sessions(self.store, str(run["target_id"]))

@@ -1141,6 +1141,8 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 target_id=target_hint,
                 actor=actor,
             )
+        if args.sub == "login":
+            raise HbError("hb session login is host-only (requires headed Browser A on host)")
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
     from hackbot.core.store import HuntStore
@@ -1196,6 +1198,20 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
             res = session_svc.delete_session(store, args.target_or_actor, args.actor)
             if not res.get("ok"):
                 raise HbError(str(res.get("error") or "session delete failed"))
+            return res
+        if args.sub == "login":
+            res = session_svc.login_session(
+                store,
+                cfg,
+                args.target,
+                args.actor,
+                url=getattr(args, "url", None),
+                no_wait=bool(getattr(args, "no_wait", False)),
+                probe=bool(getattr(args, "probe", False)),
+                probe_url=getattr(args, "probe_url", None),
+            )
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session login failed"))
             return res
         raise HbError(f"unknown session subcommand {args.sub!r}")
     finally:
@@ -1521,7 +1537,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     itk_s.add_argument("--query", default=None)
     itk_s.add_argument("--limit", type=int, default=25)
 
-    ses = _add("session", help="Manage actor sessions (list/set/import/check/delete; works in sandbox via gateway and on host)")
+    ses = _add("session", help="Manage actor sessions (list/set/import/check/delete/login; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
     ses_l = ses_sub.add_parser("list")
     ses_l.add_argument("--target", default=None)
@@ -1545,6 +1561,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_d = ses_sub.add_parser("delete", help="Delete a stored actor session (sandbox: hb session delete <actor>; host: hb session delete <target> <actor>)")
     ses_d.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
     ses_d.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
+    ses_lg = ses_sub.add_parser("login", help="Interactive Browser A login for an actor via BrowserABroker (host only)")
+    ses_lg.add_argument("target", help="Target id (e.g. tgt_...)")
+    ses_lg.add_argument("actor", help="Actor profile name (e.g. user_a)")
+    ses_lg.add_argument("--url", default=None, help="Optional login URL (defaults to last 2xx or first in-scope URL)")
+    ses_lg.add_argument("--no-wait", action="store_true", help="Return handoff_id immediately without blocking for Enter")
+    ses_lg.add_argument("--probe", action="store_true", help="Run a live --probe verification after syncing cookies")
+    ses_lg.add_argument("--probe-url", default=None, help="Optional URL to probe when --probe is set")
 
     # fact
     fc = _add("fact", help="Read Target Brief, search, or record durable facts (incl. ruled_out / gate dead-ends)")

@@ -388,6 +388,12 @@ class HackbotConfig:
     http_timeout_seconds: float = 15.0
     max_redirect_hops: int = 5
 
+    # Optional opt-in single-flight session reauth hooks (disabled by default; JSON map of "<target_id>:<actor>" or "<actor>" -> {"cmd": [...], "timeout_s": 30, "cooldown_s": 300})
+    session_reauth_hooks_json: str = field(default_factory=lambda: os.environ.get("HACKBOT_SESSION_REAUTH_HOOKS", ""))
+    session_reauth_cooldown_s: float = field(
+        default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_SESSION_REAUTH_COOLDOWN_S", "300")))
+    )
+
     # Host-mediated static analysis (`hb static`)
     hb_cache_root: Path = field(default_factory=lambda: Path(os.environ.get("HACKBOT_CACHE_ROOT", HB_CACHE_ROOT)))
     hb_tools_root: Path = field(default_factory=lambda: Path(os.environ.get("HACKBOT_TOOLS_ROOT", "/opt/hb-tools")))
