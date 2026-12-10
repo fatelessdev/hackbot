@@ -2428,10 +2428,11 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
     assert "...a1b2c3d4" in s_matches and "…9f8e7d6c" in s_matches
     assert not any(w in m for m in s_matches for w in ("decade", "facade", "foo1234"))
 
-    # 5. obs list --body-grep exposes bodies_scanned & scanned_truncated accurately
+    # 5. obs list --body-grep uses FTS5 trigram prefiltering and caps non-FTS5 fallback scans at 1500
     res_grep_small = gw.handle_rpc({"op": "obs", "action": "list", "token": hunter_tok, "body_grep": "Acme"})
     assert res_grep_small["ok"] is True
-    assert res_grep_small["bodies_scanned"] == 2
+    assert len(res_grep_small["observations"]) == 1
+    assert res_grep_small["bodies_scanned"] == 1
     assert res_grep_small["scanned_truncated"] is False
 
     tid_big, big_tok = _seed_target_and_run(store, tmp_cfg, "https://big.test/", run_id="run_t56_big")
@@ -2442,10 +2443,14 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
                 "VALUES(?, '2026-12-09T00:00:00Z', ?, 'user_a', 'big.test', 'GET', '/p', 200, 'text/plain', 'h', 10, '', '{}', 'in_scope')",
                 (f"flow_01T56BIG{i:016d}", tid_big),
             )
-    res_grep_trunc = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "nomatch"})
+    res_grep_fts_miss = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "nomatch"})
+    assert res_grep_fts_miss["bodies_scanned"] == 0
+    assert res_grep_fts_miss["scanned_truncated"] is False
+    # Short (<3 char) query bypasses trigram FTS5 and enforces the 1500-body scan cap + scanned_truncated flag
+    res_grep_trunc = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "xy"})
     assert res_grep_trunc["bodies_scanned"] == 1500
     assert res_grep_trunc["scanned_truncated"] is True
-    res_grep_sum = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "nomatch", "summary": True})
+    res_grep_sum = gw.handle_rpc({"op": "obs", "action": "list", "token": big_tok, "body_grep": "xy", "summary": True})
     assert res_grep_sum["bodies_scanned"] == 1500
     assert res_grep_sum["scanned_truncated"] is True
 

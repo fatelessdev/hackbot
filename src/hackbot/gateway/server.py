@@ -2687,6 +2687,7 @@ def export_obs_flows(
 
 
 _OBS_MAX_PATTERN_LEN = 256
+_OBS_MAX_BODY_SCANS = 1500
 
 
 def list_obs_flows(
@@ -2776,6 +2777,7 @@ def list_obs_flows(
     matched: list[dict[str, Any]] = []
     summary_buckets: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     scanned_bodies = 0
+    scanned_truncated = False
     for r in row_iter:
         d_full = dict(r)
         if scoped_flows is not None and str(d_full.get("flow_id") or "") not in scoped_flows:
@@ -2797,6 +2799,9 @@ def list_obs_flows(
                 continue
 
         if header_fn or body_fn:
+            if scanned_bodies >= _OBS_MAX_BODY_SCANS:
+                scanned_truncated = True
+                break
             scanned_bodies += 1
             fid = str(d_full.get("flow_id") or "")
             fts_row = None if (redact_secrets or flow_reader is not None) else store.get_observation_fts(fid)
@@ -2875,7 +2880,7 @@ def list_obs_flows(
         }
         if header_fn or body_fn:
             out["bodies_scanned"] = scanned_bodies
-            out["scanned_truncated"] = False
+            out["scanned_truncated"] = scanned_truncated
         return out
 
     total = len(matched)
@@ -2890,6 +2895,6 @@ def list_obs_flows(
     }
     if header_fn or body_fn:
         out["bodies_scanned"] = scanned_bodies
-        out["scanned_truncated"] = False
+        out["scanned_truncated"] = scanned_truncated
     return out
 
