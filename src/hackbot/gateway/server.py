@@ -1195,6 +1195,8 @@ class GatewayHandler(V7Ops):
         owner = str(payload.get("actor_owner") or payload.get("from_actor") or "user_a")
         probe = str(payload.get("actor_probe") or payload.get("as_actor") or "user_b")
         req_body = payload.get("body")
+        _strip_hdrs = CREDENTIAL_HEADERS | frozenset({"host", "content-length", "transfer-encoding"})
+        req_headers_acc: dict[str, str] = {}
 
         # Resolve flow_id across ALL sweep modes (not only fk-graft) so `hb sweep <flow_id> --mode authz-matrix` works.
         flow_id = payload.get("flow_id")
@@ -1211,37 +1213,54 @@ class GatewayHandler(V7Ops):
                 method = str(raw.get("method") or obs["method"] or method)
                 if req_body is None:
                     req_body = raw.get("request_body")
+                raw_req_hdrs = raw.get("request_headers")
+                if isinstance(raw_req_hdrs, dict):
+                    for hk, hv in raw_req_hdrs.items():
+                        if str(hk).lower() not in _strip_hdrs:
+                            req_headers_acc[str(hk)] = str(hv)
             if not url:
                 url = f"https://{obs['host']}{obs['path_shape']}"
                 method = str(obs["method"] or method)
+
+        payload_hdrs = payload.get("headers")
+        if isinstance(payload_hdrs, dict):
+            for hk, hv in payload_hdrs.items():
+                if str(hk).lower() not in _strip_hdrs:
+                    req_headers_acc[str(hk)] = str(hv)
+        req_headers: dict[str, str] | None = req_headers_acc or None
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         follow_redirs = mode not in ("cache-poison", "cache-deception")
 
         def caller(
-            a: str,
-            m: str,
-            u: str,
-            b: Any,
-            extra_headers: dict[str, str] | None = None,
+            actor: str,
+            method: str,
+            url: str,
+            body: Any,
+            headers: dict[str, str] | None = None,
         ) -> dict[str, Any]:
-            body = b if (b is None or isinstance(b, str)) else json.dumps(b)
+            body_str = body if (body is None or isinstance(body, str)) else json.dumps(body)
             merged_hdrs: dict[str, str] = {}
-            if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+            if isinstance(body_str, str) and body_str.lstrip().startswith(("{", "[")):
                 merged_hdrs["Content-Type"] = "application/json"
-            if extra_headers:
-                for hk, hv in extra_headers.items():
-                    if hk.lower() == "content-type":
+            if headers:
+                for hk, hv in headers.items():
+                    low = str(hk).lower()
+                    if low in CREDENTIAL_HEADERS and (mode != "workflow" or low != "cookie"):
+                        continue
+                    if low in ("host", "content-length", "transfer-encoding"):
+                        continue
+                    if low == "content-type":
                         merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
-                    merged_hdrs[hk] = hv
+                    merged_hdrs[str(hk)] = str(hv)
             return self._execute_paced_http(
                 run,
                 tid,
-                a,
-                m,
-                u,
-                body,
+                actor,
+                method,
+                url,
+                body_str,
                 extra_headers=merged_hdrs or None,
                 follow_redirects=follow_redirs,
             )
@@ -1267,6 +1286,8 @@ class GatewayHandler(V7Ops):
                     method=method,
                     actor_owner=owner,
                     actor_probe=probe,
+                    body=req_body,
+                    headers=req_headers,
                     resume_checkpoint_id=resume_id,
                     checkpoint_out=ckpt_meta,
                 )
@@ -1281,7 +1302,7 @@ class GatewayHandler(V7Ops):
                 and (str(r["status"]) if "status" in r.keys() else "valid") != "expired"
             ]
             actors = tuple(payload.get("actors") or (stored_actors if stored_actors else ("user_a", "user_b", "admin")))
-            res = self.sweeper.diff_status_matrix(url, method, actors, caller)
+            res = self.sweeper.diff_status_matrix(url, method, actors, caller, body=req_body, headers=req_headers)
             rows = res.get("matrix") or {}
             if rows and all("error" in v for v in rows.values()):
                 first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
@@ -1312,6 +1333,7 @@ class GatewayHandler(V7Ops):
                     caller,
                     method=method,
                     body=req_body,
+                    headers=req_headers,
                     actors=actors,
                     resume_checkpoint_id=resume_id,
                 )
@@ -1332,8 +1354,10 @@ class GatewayHandler(V7Ops):
                     limit=int(payload.get("limit") or 15),
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 )
-            res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
-            if res.get("skipped") or not res.get("grafted_fields"):
+            res = self.sweeper.fk_graft(
+                tid, url, method, req_body, caller, from_actor=owner, as_actor=probe, headers=req_headers
+            )
+            if res.get("skipped") or (not res.get("grafted_fields") and not res.get("matched_owner_fields")):
                 return {
                     **res,
                     "ok": False,
@@ -1354,7 +1378,12 @@ class GatewayHandler(V7Ops):
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=eff_actor)}
         if mode == "error-precedence":
             eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
-            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=eff_actor)}
+            return {
+                "ok": True,
+                **self.sweeper.error_precedence(
+                    url, caller, method=method, body=req_body, headers=req_headers, actor=eff_actor
+                ),
+            }
         if mode == "workflow":
             wf_mod = _surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(
@@ -1924,6 +1953,24 @@ class GatewayHandler(V7Ops):
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         redact_secrets = str(run["role"]) == "final_gate"
+        if action == "diff":
+            flow_ids = payload.get("flow_ids")
+            flow_a = str(payload.get("flow_a") or (flow_ids[0] if isinstance(flow_ids, list) and len(flow_ids) >= 1 else "") or "").strip()
+            flow_b = str(payload.get("flow_b") or (flow_ids[1] if isinstance(flow_ids, list) and len(flow_ids) >= 2 else "") or "").strip()
+            if not flow_a or not flow_b:
+                return {"ok": False, "error": "obs diff requires flow_a and flow_b"}
+            raw_headers = bool(payload.get("raw_headers"))
+            fa = self._read_obs_flow(tid, flow_a, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fa is None:
+                return {"ok": False, "error": f"flow {flow_a} not found"}
+            fb = self._read_obs_flow(tid, flow_b, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fb is None:
+                return {"ok": False, "error": f"flow {flow_b} not found"}
+            web_ops = _surface_module("web", "ops")
+            diff = web_ops.diff_flows(fa, fb)
+            if redact_secrets:
+                diff = redact_data(diff)
+            return {"ok": True, "flow_a": flow_a, "flow_b": flow_b, **diff}
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:

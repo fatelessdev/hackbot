@@ -1439,6 +1439,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     )
     ob_j.add_argument("flow_id", help="Captured flow_id to inspect for JWTs")
     ob_j.add_argument("--pubkey-flow", default=None, help="Optional flow_id carrying the server PEM/JWKS public key")
+    ob_d = ob_sub.add_parser(
+        "diff",
+        help="Structurally diff two captured flows (JSON keys/values across arrays, HTML blocks/links, and headers)",
+    )
+    ob_d.add_argument("flow_a", help="Baseline flow_id")
+    ob_d.add_argument("flow_b", help="Comparison flow_id")
+    ob_d.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
     _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
@@ -1827,6 +1834,14 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             grpc_web_text=bool(args.grpc_web_text),
         )
     if cmd == "obs":
+        if args.sub == "diff":
+            return cl.call(
+                "obs",
+                action="diff",
+                flow_a=args.flow_a,
+                flow_b=args.flow_b,
+                raw_headers=bool(args.raw_headers),
+            )
         if args.sub == "jwt":
             return cl.call(
                 "obs",
