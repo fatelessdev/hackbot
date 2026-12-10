@@ -37,10 +37,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
 from hackbot.core.models import is_anti_ai_eligible
+from hackbot.core.net import verify_resolved_host_public
 from hackbot.core.util import canonical_path_shape, safe_json_loads, utc_now_iso
 from hackbot.gateway import hostexec
-from hackbot.surfaces.web import html_forms, js_intel
-from hackbot.core.net import verify_resolved_host_public
+from hackbot.surfaces.web import html_forms, js_intel, spa_analyzer
 from hackbot.surfaces.web import ops as web_ops
 from hackbot.surfaces.web.browse import BrowserABroker
 from hackbot.surfaces.web.driver import compile_surface_dossier
@@ -1227,105 +1227,33 @@ def collect_live_stage0(
         if ephemeral_proxy is not None:
             ephemeral_proxy.stop()
 
-    # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
-    sourcemaps_unpacked = 0
-    for sm in sorted(js_dir.glob("*.map")):
-        if sm.is_symlink() or not sm.is_file():
-            continue
-        try:
-            sm_text = safe_read_text(shared, sm, encoding="utf-8", errors="replace")
-        except SafePathError:
-            unknowns.append(f"skipped symlinked source map {sm.name}")
-            continue
-        try:
-            written = js_intel.unpack_sourcemap(sm_text, decompiled_dir / (sm.stem + "-src"), root=shared)
-            sourcemaps_unpacked += len(written)
-        except SafePathError:
-            raise
-        except Exception as exc:
-            unknowns.append(f"source map {sm.name} unpack failed: {exc}")
-
-    wakaru = _resolve_bin(cfg.wakaru_bin)
-    raw_js_files = [
-        f
-        for f in sorted(js_dir.glob("*.js"))
-        if f.is_file() and not (js_dir / (f.name + ".map")).is_file()
-    ]
-    if wakaru and raw_js_files:
-        wakaru_out = decompiled_dir / "wakaru"
-        wakaru_out.mkdir(parents=True, exist_ok=True)
-        try:
-            proc = _run_offline_sandboxed(
-                cfg,
-                [os.path.abspath(wakaru), "unpacker", str(js_dir), "--output", str(wakaru_out)],
-                ro_binds=[(str(js_dir), str(js_dir)), *_extra_bin_ro_binds(wakaru, cfg)],
-                rw_binds=[(str(wakaru_out), str(wakaru_out))],
-                timeout_s=60.0,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()[:200]
-                unknowns.append(f"wakaru unbundle failed (rc={proc.returncode}): {detail}" if detail else f"wakaru unbundle failed (rc={proc.returncode})")
-        except Exception as exc:
-            unknowns.append(f"wakaru unbundle failed: {exc}")
-
-    all_js = sorted(
-        f
-        for f in js_dir.rglob("*")
-        if not f.is_symlink() and f.is_file() and f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue")
+    # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/` + `<shared>/site-repo/pages/`
+    #    via shared host-layer `spa_analyzer` (all external tools wrapped in `hostexec.wrap_offline_argv`).
+    spa_analysis = spa_analyzer.analyze_offline_spa(
+        cfg,
+        js_dir,
+        pages_dir=shared / "site-repo" / "pages",
+        out_dir=decompiled_dir,
+        run_decompile=True,
+        root=shared,
     )
-    jsluice = _resolve_bin(cfg.jsluice_bin)
-    jsluice_urls: list[str] = []
-    if jsluice and all_js:
-        try:
-            proc = _run_offline_sandboxed(
-                cfg,
-                [os.path.abspath(jsluice), "urls", str(js_dir)],
-                ro_binds=[(str(js_dir), str(js_dir)), *_extra_bin_ro_binds(jsluice, cfg)],
-                timeout_s=30.0,
-            )
-            for ln in (proc.stdout or "").splitlines():
-                try:
-                    row = json.loads(ln)
-                    u = str(row.get("url") or "").strip()
-                    if u and u not in jsluice_urls:
-                        jsluice_urls.append(u)
-                    if u.startswith("/") and u not in discovered_routes:
-                        discovered_routes.append(u)
-                except ValueError:
-                    continue
-            if proc.returncode != 0 and not jsluice_urls:
-                detail = (proc.stderr or "").strip()[:200]
-                unknowns.append(f"jsluice urls failed (rc={proc.returncode}): {detail}" if detail else f"jsluice urls failed (rc={proc.returncode})")
-        except Exception as exc:
-            unknowns.append(f"jsluice urls failed: {exc}")
-
-    gql_ops: list[dict[str, str]] = []
-    seen_gql: set[tuple[str, str]] = set()
-    sinks: list[str] = []
-    for jf in all_js[:200]:
-        try:
-            txt = safe_read_text(shared, jf, encoding="utf-8", errors="replace")
-        except (SafePathError, OSError):
-            continue
-        for op in js_intel.reconstruct_graphql(txt):
-            key = (op["type"], op["name"])
-            if key not in seen_gql:
-                seen_gql.add(key)
-                gql_ops.append(op)
-        for m in re.finditer(r"""["'`](/api/[A-Za-z0-9_./{}:-]+)["'`]""", txt):
-            rt = m.group(1)
-            if rt not in discovered_routes:
-                discovered_routes.append(rt)
-        for sink_name, pat in (
-            ("dangerouslySetInnerHTML", "dangerouslySetInnerHTML"),
-            ("innerHTML", ".innerHTML"),
-            ("postMessage", "postMessage("),
-            ("eval", "eval("),
-        ):
-            if pat in txt:
-                tag = f"{sink_name}@{jf.name}"
-                if tag not in sinks:
-                    sinks.append(tag)
+    sourcemaps_unpacked = int(spa_analysis["sourcemaps_files_count"])
+    jsluice_urls: list[str] = list(spa_analysis["urls"])
+    gql_ops: list[dict[str, str]] = list(spa_analysis["graphql_ops"])
+    sinks: list[str] = list(spa_analysis["sink_tags"])
+    secrets: list[dict[str, str]] = list(spa_analysis["secrets"])
+    wasm_decompiled: list[str] = list(spa_analysis["wasm_decompiled"])
+    manifest_routes: list[str] = list(spa_analysis["manifest_routes"])
+    frameworks: list[str] = list(spa_analysis["frameworks"])
+    for rt in spa_analysis["routes"]:
+        if rt not in discovered_routes:
+            discovered_routes.append(rt)
+    for fw in frameworks:
+        if fw not in tech_stack:
+            tech_stack.append(fw)
+    for u in spa_analysis["unknowns"]:
+        if u not in unknowns:
+            unknowns.append(u)
 
     # Persist extracted HTML forms and meta_csrf into `<shared>/site-repo/api/forms.json`
     forms_path = html_forms.write_forms_artifact(shared, discovered_forms, meta_csrf=discovered_meta_csrf)
@@ -1353,7 +1281,9 @@ def collect_live_stage0(
             "hosts": discovered_hosts[:100],
             "live_hosts": live_hosts[:50],
             "tech_stack": tech_stack,
+            "frameworks": frameworks,
             "routes": discovered_routes[:200],
+            "manifest_routes": manifest_routes[:100],
             "forms_count": len(merged_forms),
             "forms_path": str(forms_path),
             "meta_csrf": merged_meta_csrf,
@@ -1363,6 +1293,13 @@ def collect_live_stage0(
             **({"sitemap_urls_count": len(sitemap_urls)} if sitemap_urls else {}),
             "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
             "sinks": sinks[:100],
+            "sink_tags": sinks[:100],
+            "sink_categories": spa_analysis["sinks"][:50],
+            "secrets_count": len(secrets),
+            "secrets": secrets[:50],
+            "wasm_files": spa_analysis["wasm_files"][:50],
+            "wasm_decompiled": wasm_decompiled[:50],
+            "event_listeners_count": len(spa_analysis["event_listeners"]),
             "well_known_hits": well_known_hits,
             "browser_pages": browser_pages,
             "mirrored_js": mirrored_js,
@@ -1386,6 +1323,8 @@ def collect_live_stage0(
             "mirrored_js": len(mirrored_js),
             "sourcemaps_unpacked": sourcemaps_unpacked,
             "graphql_ops": len(gql_ops),
+            "secrets": len(secrets),
+            "wasm_decompiled": len(wasm_decompiled),
             "llm_tokens_used": 0,
         },
     )
@@ -1396,7 +1335,9 @@ def collect_live_stage0(
         "hosts": len(discovered_hosts),
         "live_hosts": len(live_hosts),
         "tech_stack": tech_stack,
+        "frameworks": frameworks,
         "routes": len(discovered_routes),
+        "manifest_routes": len(manifest_routes),
         "forms": len(merged_forms),
         "forms_path": str(forms_path),
         "meta_csrf": merged_meta_csrf,
@@ -1410,6 +1351,8 @@ def collect_live_stage0(
         "sourcemaps_unpacked": sourcemaps_unpacked,
         "graphql_ops": len(gql_ops),
         "sinks": len(sinks),
+        "secrets_count": len(secrets),
+        "wasm_decompiled": wasm_decompiled,
         "evidence_index": str(idx_path),
         "dossier_path": str(dossier_path),
         "unknowns": unknowns,
