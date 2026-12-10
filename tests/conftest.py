@@ -21,6 +21,7 @@ def tmp_cfg(tmp_path: Path) -> Iterator[HackbotConfig]:
         var_dir=tmp_path / "var",
         work_dir=tmp_path / "work",
         bounty_chrome_dir=tmp_path / "bounty-chrome",
+        droid_sessions_dir=tmp_path / "droid-sessions",
         ipc_token_path=tmp_path / "ipc-token",
         discord_webhook_url="",
     )
@@ -50,6 +51,8 @@ def make_program(
     signal_gated: int = 0,
     auto_signup_allowed: int = 1,
     max_rps: float = 0.8,
+    anti_ai_status: str = "unknown",
+    policy_text: str = "",
 ) -> Program:
     import json
 
@@ -65,6 +68,8 @@ def make_program(
         signal_gated=signal_gated,
         auto_signup_allowed=auto_signup_allowed,
         max_rps=max_rps,
+        anti_ai_status=anti_ai_status,
+        policy_text=policy_text,
     )
 
 
