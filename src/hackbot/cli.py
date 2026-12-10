@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
+from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config, resolve_gateway_socket_path
 from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
@@ -66,8 +66,7 @@ class HbClient:
         config: HackbotConfig | None = None,
     ) -> None:
         self.config = config or get_config()
-        sock_env = os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK")
-        self.socket_path = Path(socket_path) if socket_path else Path(sock_env or self.config.gateway_socket_path)
+        self.socket_path = resolve_gateway_socket_path(socket_path, default=self.config.gateway_socket_path)
         self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
         # A gateway restart unlinks and recreates the socket (systemd RestartSec, a variant bounce). Ride out a
@@ -184,92 +183,6 @@ class HbConnection:
         if not resp.get("ok"):
             raise HbError(str(resp.get("error") or "gateway call failed"), payload=resp)
         return resp
-
-
-# ---------------------------------------------------------------------------- import helpers
-def _default_client() -> HbClient:
-    return HbClient()
-
-
-def status() -> dict[str, Any]:
-    return _default_client().call("status")
-
-
-def sweep(
-    url: str,
-    *,
-    mode: str = "id_swap",
-    method: str = "GET",
-    actor_owner: str = "user_a",
-    actor_probe: str = "user_b",
-    resume: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe, resume=resume
-    )
-
-
-def obs_list(*, limit: int = 50) -> dict[str, Any]:
-    return _default_client().call("obs", action="list", limit=limit)
-
-
-def obs_get(flow_id: str) -> dict[str, Any]:
-    return _default_client().call("obs", action="get", flow_id=flow_id)
-
-
-def obs_diff(flow_a: str, flow_b: str, *, raw_headers: bool = False) -> dict[str, Any]:
-    return _default_client().call("obs", action="diff", flow_a=flow_a, flow_b=flow_b, raw_headers=raw_headers)
-
-
-def fact_add(
-    fact_kind: str,
-    summary: str,
-    *,
-    commit_sha: str | None = None,
-    proof_flow_id: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "fact", action="add", fact_kind=fact_kind, summary=summary, commit_sha=commit_sha, proof_flow_id=proof_flow_id
-    )
-
-
-def fact_list(query: str = "*") -> dict[str, Any]:
-    return _default_client().call("fact", action="list", query=query)
-
-
-def obj_list(*, actor: str | None = None) -> dict[str, Any]:
-    return _default_client().call("obj", action="list", actor=actor)
-
-
-def obj_add(
-    entity_type: str,
-    field_name: str,
-    value: str,
-    *,
-    actor: str = "user_a",
-    parent_org_id: str | None = None,
-    signup_email: str | None = None,
-    researcher_handle: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "obj",
-        action="add",
-        entity_type=entity_type,
-        field_name=field_name,
-        value=value,
-        actor=actor,
-        parent_org_id=parent_org_id,
-        signup_email=signup_email,
-        researcher_handle=researcher_handle,
-    )
-
-
-def static_semgrep(subpath: str, *, ruleset: str = "default") -> dict[str, Any]:
-    return _default_client().call("static", tool="semgrep", subpath=subpath, ruleset=ruleset)
-
-
-def static_slither(subpath: str) -> dict[str, Any]:
-    return _default_client().call("static", tool="slither", subpath=subpath)
 
 
 # ---------------------------------------------------------------------------- host helpers
@@ -651,11 +564,9 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
             run_id = str(getattr(args, "run_id", None) or "").strip() or None
-            sock_env = os.environ.get("HACKBOT_SOCKET")
-            sock_to_check: Path = (
-                Path(args.socket)
-                if getattr(args, "socket", None)
-                else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
+            sock_to_check: Path = resolve_gateway_socket_path(
+                getattr(args, "socket", None),
+                default=cfg.gateway_socket_path,
             )
             from hackbot.surfaces.web import coverage as web_cov
 

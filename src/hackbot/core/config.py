@@ -118,6 +118,21 @@ def restrict_tool_ids_for(
 
 
 DAEMON_ENGINE_PORT = 27690
+DEFAULT_GATEWAY_SOCKET_PATH = "/run/hackbot/hb.sock"
+
+
+def resolve_gateway_socket_path(
+    explicit: str | Path | None = None,
+    *,
+    default: str | Path | None = None,
+) -> Path:
+    """Resolve the canonical gateway AF_UNIX socket path (`HB_SOCKET` -> default -> `/run/hackbot/hb.sock`)."""
+    if explicit:
+        return Path(explicit)
+    env_val = (os.environ.get("HB_SOCKET") or "").strip()
+    if env_val:
+        return Path(env_val)
+    return Path(default) if default else Path(DEFAULT_GATEWAY_SOCKET_PATH)
 
 
 def _daemon_data_dir() -> Path:
@@ -132,7 +147,7 @@ def _daemon_data_dir() -> Path:
 
 
 def _daemon_ipc_port() -> int:
-    raw = os.environ.get("ZERON_IPC_PORT") or os.environ.get("ZERON_ENGINE_PORT")
+    raw = os.environ.get("ZERON_IPC_PORT")
     try:
         return int(raw) if raw else DAEMON_ENGINE_PORT
     except ValueError:
@@ -320,11 +335,7 @@ class HackbotConfig:
     repo_root: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parents[3])))
     )
-    gateway_socket_path: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK") or "/run/hackbot/hb.sock"
-        )
-    )
+    gateway_socket_path: Path = field(default_factory=resolve_gateway_socket_path)
     data_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_DATA_DIR", str(Path.home() / ".local" / "share" / "hackbot")))
     )
@@ -350,7 +361,6 @@ class HackbotConfig:
     )
     ipc_host: str = "127.0.0.1"
     ipc_port: int = field(default_factory=_daemon_ipc_port)
-    ipc_fallback_port: int = 27654
 
     # Live Stage-0 deterministic collector (enabled by live `hb orchestrator` or HACKBOT_STAGE0_LIVE=1;
     # defaults False for direct HackbotConfig() unit tests so offline tests never hit the network).

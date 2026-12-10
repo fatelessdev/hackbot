@@ -1184,9 +1184,9 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
         )
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""})
-    # 1. candidate_add returns server-side budget clock
+    # 1. candidate add returns server-side budget clock
     c1 = gw.handle_rpc({
-        "token": tok, "op": "candidate_add", "title": "Full Draft Bug",
+        "token": tok, "op": "candidate", "action": "add", "title": "Full Draft Bug",
         "at": ["POST /api/x"], "version": "live", "story": "Short story",
     })
     assert c1["ok"] is True and "budget" in c1 and c1["budget"]["budget_m"] > 0
@@ -1210,7 +1210,7 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
 
     # Omitting --report warns the hunter clearly
     c2 = gw.handle_rpc({
-        "token": tok, "op": "candidate_add", "title": "No Report Bug",
+        "token": tok, "op": "candidate", "action": "add", "title": "No Report Bug",
         "at": ["POST /api/y"], "version": "live", "story": "Short story 2",
     })
     v2 = gw.handle_rpc({
@@ -1243,7 +1243,7 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
     assert store.get_candidate(c1["cand_id"])["status"] == "held"
     assert store.report_for(c1["cand_id"])["neon_verdict"] == "HOLD"
 
-    # Legacy DB missing 'held' in candidates CHECK constraint migrates cleanly on HuntStore init
+    # Legacy pre-v8 DB without user_version=8 fails fast on HuntStore init (no table-rebuild migrations)
     leg_db = tmp_path / "legacy_held.sqlite"
     c_leg = sqlite3.connect(leg_db)
     c_leg.execute(
@@ -1263,8 +1263,9 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
     )
     c_leg.commit()
     c_leg.close()
-    migrated = HuntStore(leg_db, config=tmp_cfg)
-    ddl = migrated.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='candidates'").fetchone()[0]
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(leg_db, config=tmp_cfg)
+    ddl = store.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='candidates'").fetchone()[0]
     assert "'held'" in ddl
 
 
@@ -1646,7 +1647,8 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
     c1 = gw.handle_rpc(
         {
             "token": tok,
-            "op": "candidate_add",
+            "op": "candidate",
+            "action": "add",
             "title": "Finding 1",
             "at": ["POST /api/prefs"],
             "story": "Unrelated finding 1.",
@@ -1990,7 +1992,7 @@ def test_turn54_unified_budget_helper_exposed_on_authenticated_status_and_candid
     assert 19.8 <= auth_status["budget"]["elapsed_m"] <= 20.5
     assert 64.5 <= auth_status["budget"]["remaining_m"] <= 65.2
 
-    cand_list = gw.handle_rpc({"op": "candidate_list", "token": tok})
+    cand_list = gw.handle_rpc({"op": "candidate", "action": "list", "token": tok})
     assert cand_list["ok"] is True
     assert cand_list["budget"]["budget_m"] == 85.0
     assert 64.5 <= cand_list["budget"]["remaining_m"] <= 65.2
@@ -2070,10 +2072,10 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
     # 2. final_gate candidate isolation: can inspect assigned cid1, cannot inspect cid2
     store.set_current_cand("run_t55_fg", cid1)
     gw = GatewayHandler(store)
-    assert gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid1})["ok"] is True
-    denied = gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid2})
+    assert gw.handle_rpc({"op": "candidate", "action": "show", "token": fg_tok, "cand_id": cid1})["ok"] is True
+    denied = gw.handle_rpc({"op": "candidate", "action": "show", "token": fg_tok, "cand_id": cid2})
     assert denied["ok"] is False and "isolation" in denied["error"]
-    listed = gw.handle_rpc({"op": "candidate_list", "token": fg_tok})
+    listed = gw.handle_rpc({"op": "candidate", "action": "list", "token": fg_tok})
     assert listed["ok"] is True and [c["cand_id"] for c in listed["candidates"]] == [cid1]
 
     # 3. coverage.py skips 0-assistant / provider-outage Stop hooks without burning stops or setting scout_ended_at
@@ -2386,10 +2388,10 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
     # 2. Post-verdict final_gate isolation: clearing current_cand_id NEVER opens other candidates
     store.add_verdict(cand_id=cid1, run=fg_run, verdict="proved", reason="ok", severity="high")
     store.set_current_cand("run_t56_fg", None)
-    fg_list = gw.handle_rpc({"op": "candidate_list", "token": fg_tok})
+    fg_list = gw.handle_rpc({"op": "candidate", "action": "list", "token": fg_tok})
     assert fg_list["ok"] is True and [c["cand_id"] for c in fg_list["candidates"]] == [cid1]
-    assert gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid1})["ok"] is True
-    assert gw.handle_rpc({"op": "candidate_show", "token": fg_tok, "cand_id": cid2})["ok"] is False
+    assert gw.handle_rpc({"op": "candidate", "action": "show", "token": fg_tok, "cand_id": cid1})["ok"] is True
+    assert gw.handle_rpc({"op": "candidate", "action": "show", "token": fg_tok, "cand_id": cid2})["ok"] is False
 
     fg_empty_tok = "tok_run_t56_fg_empty"
     store.insert_run(
@@ -2408,8 +2410,8 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
             current_cand_id=None,
         )
     )
-    assert gw.handle_rpc({"op": "candidate_list", "token": fg_empty_tok})["candidates"] == []
-    assert gw.handle_rpc({"op": "candidate_show", "token": fg_empty_tok, "cand_id": cid1})["ok"] is False
+    assert gw.handle_rpc({"op": "candidate", "action": "list", "token": fg_empty_tok})["candidates"] == []
+    assert gw.handle_rpc({"op": "candidate", "action": "show", "token": fg_empty_tok, "cand_id": cid1})["ok"] is False
 
     # 3. SAME_BODY_AS_OWNER excluded from find_unreviewed_proxy_alerts & compact_brief HIGH_SIGNALS
     alerts = web_ops.find_unreviewed_proxy_alerts(store, tid)

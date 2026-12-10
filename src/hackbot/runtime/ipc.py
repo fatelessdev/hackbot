@@ -1,7 +1,7 @@
 """Daemon Engine WebSocket IPC client (exact daemon-v2 wire contract) + ResourcePool.
 
 Transport: ``ws://<ipc_host>:<port>`` (``ZERON_IPC_PORT``, default 27690 = Daemon's
-``daemon_identity::ENGINE_PORT``; then ``config.ipc_fallback_port``) with
+``daemon_identity::ENGINE_PORT``) with
 ``Authorization: Bearer <token>`` read from ``{ZERON_DATA_DIR}/ipc-token`` (default
 ``~/.daemon/ipc-token``; Windows ``%LOCALAPPDATA%\\Daemon\\ipc-token``; env
 ``ZERON_IPC_TOKEN`` overrides).
@@ -282,6 +282,7 @@ def build_workstream_launch_options(
         droid_shield_enabled=droid_shield_enabled,
         hb_cap_token=hb_cap_token,
         hb_sandbox=hb_sandbox,
+        hb_stop_hook=hb_stop_hook,
         hb_pre_compact_hook=hb_pre_compact_hook,
     )
     if orchestrator_compaction_token_limit is not None:
@@ -563,7 +564,7 @@ class DaemonIpcClient:
     ) -> None:
         self.config = config or get_config()
         self.host = host or self.config.ipc_host
-        self.ports = ports or (self.config.ipc_port, self.config.ipc_fallback_port)
+        self.ports = ports or (self.config.ipc_port,)
         self._token = token
         self.request_timeout_s = request_timeout_s
         self.max_size = max_size

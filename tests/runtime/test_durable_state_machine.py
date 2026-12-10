@@ -8,6 +8,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import Observation
 from hackbot.core.store import FINAL_STATUSES, HuntStore
@@ -263,7 +265,8 @@ def test_req4_restart_hydrates_timers_watchdog_and_persisted_nudged_cand_id(
     assert orch2.pipeline.was_nudged(store.get_run("run_h4")) is True
     assert not hasattr(orch2.pipeline, "_nudged")
 
-    # Additive migration upgrades an older DB missing the 7 columns without data loss
+    # Pre-v8 DB without user_version=8 fails fast on HuntStore init (no _add_columns migration);
+    # fresh v8 HuntStore natively carries all 7 durable timer/watchdog columns in runs.
     legacy_db = tmp_path / "legacy.sqlite"
     conn = sqlite3.connect(str(legacy_db))
     conn.execute(
@@ -279,8 +282,9 @@ def test_req4_restart_hydrates_timers_watchdog_and_persisted_nudged_cand_id(
     )
     conn.commit()
     conn.close()
-    migrated = HuntStore(legacy_db, config=tmp_cfg)
-    cols = {r[1] for r in migrated.conn.execute("PRAGMA table_info(runs)")}
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(legacy_db, config=tmp_cfg)
+    cols = {r[1] for r in store.conn.execute("PRAGMA table_info(runs)")}
     for col in (
         "retry_after_at",
         "silent_nudge_at",

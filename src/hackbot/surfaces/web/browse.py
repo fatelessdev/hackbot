@@ -1958,5 +1958,5 @@ class BountyChromeSubmitter:
         return {
             "status": "staged_draft",
             "submission_url": res.get("draft_url") or url,
-            "reason": "Draft populated in dedicated bounty-chrome",
+            "reason": str(res.get("reason") or "Draft populated in dedicated bounty-chrome"),
         }

@@ -154,35 +154,35 @@ def test_candidate_and_verdict_file_confinement(store: HuntStore, tmp_cfg: Hackb
     sym = env["notes"] / "escape.md"
     sym.symlink_to(env["canary"])
 
-    # candidate_add rejects absolute outside, `..` traversal, and symlink escape
-    r_exists = gw.handle_rpc({"token": env["tok"], "op": "candidate_add", "file": str(env["canary"])})
-    r_missing = gw.handle_rpc({"token": env["tok"], "op": "candidate_add", "file": str(env["canary_missing"])})
+    # candidate(add) rejects absolute outside, `..` traversal, and symlink escape
+    r_exists = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "add", "file": str(env["canary"])})
+    r_missing = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "add", "file": str(env["canary_missing"])})
     assert r_exists["ok"] is False and r_missing["ok"] is False
     assert r_exists["error"] == r_missing["error"]  # no file-existence oracle
 
     for bad in ("../../../outside_host/host_canary_secret.txt", str(sym), "escape.md"):
-        r = gw.handle_rpc({"token": env["tok"], "op": "candidate_add", "file": bad})
+        r = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "add", "file": bad})
         assert r["ok"] is False, f"expected rejection for {bad!r}, got {r}"
 
     # Legitimate relative path inside notes_path succeeds
     legit_cand = env["notes"] / "cand-ok.md"
     legit_cand.write_text("---\ntitle: Legit Bug\nat:\n  - GET /api/items\n---\nVerified story.\n", encoding="utf-8")
-    ok_c = gw.handle_rpc({"token": env["tok"], "op": "candidate_add", "file": "cand-ok.md"})
+    ok_c = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "add", "file": "cand-ok.md"})
     assert ok_c["ok"] is True
     cid = ok_c["cand_id"]
 
     # candidate amend --file shares the same confinement helper
-    am_exists = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": str(env["canary"])})
-    am_missing = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": str(env["canary_missing"])})
+    am_exists = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "amend", "cand_id": cid, "file": str(env["canary"])})
+    am_missing = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "amend", "cand_id": cid, "file": str(env["canary_missing"])})
     assert am_exists["ok"] is False and am_missing["ok"] is False
     assert am_exists["error"] == am_missing["error"]
     for bad in ("../../../outside_host/host_canary_secret.txt", str(sym), "escape.md"):
-        r = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": bad})
-        assert r["ok"] is False, f"expected candidate_amend rejection for {bad!r}, got {r}"
+        r = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "amend", "cand_id": cid, "file": bad})
+        assert r["ok"] is False, f"expected candidate amend rejection for {bad!r}, got {r}"
 
     amend_md = env["notes"] / "cand-amend.md"
     amend_md.write_text("---\ntitle: Legit Bug (Amended)\nat:\n  - GET /api/items/v2\n---\nUpdated story.\n", encoding="utf-8")
-    ok_am = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": "cand-amend.md"})
+    ok_am = gw.handle_rpc({"token": env["tok"], "op": "candidate", "action": "amend", "cand_id": cid, "file": "cand-amend.md"})
     assert ok_am["ok"] is True, ok_am
     assert store.get_candidate(cid)["title"] == "Legit Bug (Amended)"
 
@@ -504,7 +504,7 @@ def test_live_af_unix_gateway_server_rejects_outside_canary_files(
             hunter_tok = env["tok"]
             sample_jwt = _jwt({"alg": "RS256", "typ": "JWT"}, {"sub": "u1"})
 
-            add_resp = await send_rpc({"op": "candidate_add", "token": hunter_tok, "file": str(canary_file_1)})
+            add_resp = await send_rpc({"op": "candidate", "action": "add", "token": hunter_tok, "file": str(canary_file_1)})
             js_resp = await send_rpc({"op": "js_extract", "token": hunter_tok, "path": str(canary_file_3)})
             jwt_resp = await send_rpc({
                 "op": "jwt",

@@ -227,7 +227,7 @@ def test_watchdog_checkpoint_window_and_static_gate_2xx_accuracy(store: HuntStor
         )
     gw_wd = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
     c_res = gw_wd.handle_rpc(
-        {"token": _tok, "op": "candidate_add", "title": "Early Finding", "at": ["GET /api/v1/items"], "story": "proved"}
+        {"token": _tok, "op": "candidate", "action": "add", "title": "Early Finding", "at": ["GET /api/v1/items"], "story": "proved"}
     )
     assert c_res["ok"]
     cid = c_res["cand_id"]
@@ -556,12 +556,13 @@ def test_final_gate_same_family_flag_enriched_overlap_and_idle_close(store: Hunt
     )
     gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
     c1 = gw.handle_rpc(
-        {"token": tok_deep, "op": "candidate_add", "title": "First IDOR", "at": ["GET /api/v1/items/1"], "story": "First story"}
+        {"token": tok_deep, "op": "candidate", "action": "add", "title": "First IDOR", "at": ["GET /api/v1/items/1"], "story": "First story"}
     )
     c2 = gw.handle_rpc(
         {
             "token": tok_deep,
-            "op": "candidate_add",
+            "op": "candidate",
+            "action": "add",
             "title": "Second Chain IDOR",
             "at": ["GET /api/v1/items/1"],
             "story": "Second story",

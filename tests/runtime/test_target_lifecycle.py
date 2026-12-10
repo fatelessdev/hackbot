@@ -31,143 +31,55 @@ from tests.seed import seed_run, seed_web_target
 
 
 def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp_cfg: HackbotConfig) -> None:
-    db_path = tmp_path / "legacy_targets.db"
-    # Create a fresh DB first, then downgrade `targets` to a pre-archived, pre-last_audited_shas_json,
-    # pre-apk_path schema to prove older SQLite DBs upgrade cleanly.
+    db_path = tmp_path / "native_targets.db"
+    # Fresh v9 DB natively includes `'archived'` in CHECK constraint and all v9 columns.
     s0 = HuntStore(db_path, config=tmp_cfg)
-    prog = make_program("prg_leg", handle="leg")
-    s0.upsert_program(prog)
-    tgt = make_target("tgt_leg", "prg_leg", status="queued")
-    s0.upsert_target(tgt)
-    s0.conn.execute("PRAGMA foreign_keys=OFF;")
-    s0.conn.executescript(
-        """
-        BEGIN IMMEDIATE;
-        CREATE TABLE targets__old (
-            target_id TEXT PRIMARY KEY,
-            program_id TEXT NOT NULL REFERENCES programs(program_id),
-            campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
-            freshness_tier TEXT NOT NULL DEFAULT 'normal',
-            ev_score REAL NOT NULL DEFAULT 0.0,
-            surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
-            source_path TEXT NOT NULL,
-            commit_shas_json TEXT NOT NULL DEFAULT '{}',
-            shared_folder TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'queued'
-                CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
-            scout_ended_at TEXT,
-            coverage_gaps_json TEXT,
-            updated_at TEXT NOT NULL
-        );
-        INSERT INTO targets__old(
-            target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
-            source_path, commit_shas_json, shared_folder, status, scout_ended_at,
-            coverage_gaps_json, updated_at
-        )
-        SELECT
-            target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
-            source_path, commit_shas_json, shared_folder, status, scout_ended_at,
-            coverage_gaps_json, updated_at
-        FROM targets;
-        DROP TABLE targets;
-        ALTER TABLE targets__old RENAME TO targets;
-        COMMIT;
-        """
-    )
-    s0.conn.execute("PRAGMA foreign_keys=ON;")
-    s0.close()
-
-    # Reopening HuntStore must rebuild `targets` with `'archived'` in CHECK constraint and new columns.
-    s1 = HuntStore(db_path, config=tmp_cfg)
     try:
-        ddl = str(s1.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='targets'").fetchone()[0])
+        ddl = str(s0.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='targets'").fetchone()[0])
         assert "'archived'" in ddl
-        cols = {str(r[1]) for r in s1.conn.execute("PRAGMA table_info(targets)")}
+        cols = {str(r[1]) for r in s0.conn.execute("PRAGMA table_info(targets)")}
         assert "apk_path" in cols
         assert "last_audited_shas_json" in cols
         assert "hunt_epoch" in cols
-        assert int(s1.get_target("tgt_leg")["hunt_epoch"]) == 1
-        s1.archive_target("tgt_leg")
-        assert s1.get_target("tgt_leg")["status"] == "archived"
+        assert "ev_pinned" in cols
+        assert "paused_from_status" in cols
+        assert "web_variant" in cols
+
+        s0.upsert_program(make_program("prg_ep", handle="ep"))
+        s0.upsert_target(make_target("tgt_ep", "prg_ep", status="scouting"))
+        s0.conn.execute("UPDATE targets SET ev_pinned=1 WHERE target_id='tgt_ep'")
+        s0.conn.commit()
+        s0.begin_hunt_epoch("tgt_ep")
+        s0.begin_hunt_epoch("tgt_ep")
+        s0.pause_target("tgt_ep", "testing_pause")
+        assert int(s0.get_target("tgt_ep")["hunt_epoch"]) == 3
+        assert int(s0.get_target("tgt_ep")["ev_pinned"]) == 1
+        assert s0.get_target("tgt_ep")["paused_from_status"] == "scouting"
+        s0.archive_target("tgt_ep")
+        assert s0.get_target("tgt_ep")["status"] == "archived"
+    finally:
+        s0.close()
+
+    # Reopening is idempotent and preserves archived row + hunt_epoch/ev_pinned/paused_from_status.
+    s1 = HuntStore(db_path, config=tmp_cfg)
+    try:
+        row = s1.get_target("tgt_ep")
+        assert row["status"] == "archived"
+        assert int(row["hunt_epoch"]) == 3
+        assert int(row["ev_pinned"]) == 1
+        assert row["paused_from_status"] == "scouting"
     finally:
         s1.close()
 
-    # Second open is idempotent and preserves archived row.
-    s2 = HuntStore(db_path, config=tmp_cfg)
-    try:
-        assert s2.get_target("tgt_leg")["status"] == "archived"
-    finally:
-        s2.close()
-
-    # Upgrading a pre-archived DB that already has `hunt_epoch=3`, `ev_pinned=1`, and `paused_from_status='scouting'` must preserve all three.
-    db_epoch = tmp_path / "legacy_targets_epoch.db"
-    se0 = HuntStore(db_epoch, config=tmp_cfg)
-    se0.upsert_program(make_program("prg_ep", handle="ep"))
-    se0.upsert_target(make_target("tgt_ep", "prg_ep", status="scouting"))
-    se0.conn.execute("UPDATE targets SET ev_pinned=1 WHERE target_id='tgt_ep'")
-    se0.conn.commit()
-    se0.begin_hunt_epoch("tgt_ep")
-    se0.begin_hunt_epoch("tgt_ep")
-    se0.pause_target("tgt_ep", "testing_pause")
-    assert int(se0.get_target("tgt_ep")["hunt_epoch"]) == 3
-    assert int(se0.get_target("tgt_ep")["ev_pinned"]) == 1
-    assert se0.get_target("tgt_ep")["paused_from_status"] == "scouting"
-    se0.conn.execute("PRAGMA foreign_keys=OFF;")
-    se0.conn.executescript(
-        """
-        BEGIN IMMEDIATE;
-        CREATE TABLE targets__pre_arch (
-            target_id TEXT PRIMARY KEY,
-            program_id TEXT NOT NULL REFERENCES programs(program_id),
-            campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
-            freshness_tier TEXT NOT NULL DEFAULT 'normal',
-            ev_score REAL NOT NULL DEFAULT 0.0,
-            ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
-            surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
-            source_path TEXT NOT NULL,
-            commit_shas_json TEXT NOT NULL DEFAULT '{}',
-            last_audited_shas_json TEXT NOT NULL DEFAULT '{}',
-            shared_folder TEXT NOT NULL,
-            apk_path TEXT,
-            status TEXT NOT NULL DEFAULT 'queued'
-                CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
-            paused_from_status TEXT,
-            scout_ended_at TEXT,
-            coverage_gaps_json TEXT,
-            hunt_epoch INTEGER NOT NULL DEFAULT 1,
-            updated_at TEXT NOT NULL
-        );
-        INSERT INTO targets__pre_arch(
-            target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned,
-            surface_type, source_path, commit_shas_json, last_audited_shas_json,
-            shared_folder, apk_path, status, paused_from_status, scout_ended_at,
-            coverage_gaps_json, hunt_epoch, updated_at
-        )
-        SELECT
-            target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned,
-            surface_type, source_path, commit_shas_json, last_audited_shas_json,
-            shared_folder, apk_path, status, paused_from_status, scout_ended_at,
-            coverage_gaps_json, hunt_epoch, updated_at
-        FROM targets;
-        DROP TABLE targets;
-        ALTER TABLE targets__pre_arch RENAME TO targets;
-        COMMIT;
-        """
-    )
-    se0.conn.execute("PRAGMA foreign_keys=ON;")
-    se0.close()
-
-    se1 = HuntStore(db_epoch, config=tmp_cfg)
-    try:
-        assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
-        assert int(se1.get_target("tgt_ep")["ev_pinned"]) == 1
-        assert se1.get_target("tgt_ep")["paused_from_status"] == "scouting"
-        se1.archive_target("tgt_ep")
-        assert se1.get_target("tgt_ep")["status"] == "archived"
-        assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
-        assert int(se1.get_target("tgt_ep")["ev_pinned"]) == 1
-    finally:
-        se1.close()
+    # Legacy pre-v9 DBs fail fast instead of running table-rebuild migration shims.
+    legacy_db = tmp_path / "legacy_v8_targets.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute("PRAGMA user_version=8")
+    conn.execute("CREATE TABLE targets (target_id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(legacy_db, config=tmp_cfg)
 
 
 def test_transactional_delete_target_clears_all_child_tables_including_dynamic_and_orphan_program(

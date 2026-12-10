@@ -28,6 +28,7 @@ from hackbot.surfaces.web.pipeline import (
 )
 from hackbot.surfaces.web.site_repo import materialize_site_repo
 from hackbot.variants import resolve_web_variant
+from tests.conftest import make_program, make_target
 from tests.seed import seed_run
 
 
@@ -44,8 +45,9 @@ def _make_cfg(tmp_path: Path, **overrides: Any) -> HackbotConfig:
 
 
 def test_sqlite_migration_adds_web_variant_column_to_legacy_targets_table(tmp_path: Path) -> None:
-    db_path = tmp_path / "legacy.sqlite"
-    conn = sqlite3.connect(str(db_path))
+    # Legacy pre-v9 DBs without `PRAGMA user_version=9` fail fast instead of running `_add_columns()` shims.
+    legacy_db = tmp_path / "legacy.sqlite"
+    conn = sqlite3.connect(str(legacy_db))
     conn.executescript(
         """
         CREATE TABLE programs (
@@ -82,10 +84,17 @@ def test_sqlite_migration_adds_web_variant_column_to_legacy_targets_table(tmp_pa
     conn.close()
 
     cfg = _make_cfg(tmp_path)
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(legacy_db, config=cfg)
+
+    # Fresh v9 DBs natively include `web_variant` and enforce canonical variant validation.
+    db_path = tmp_path / "native_v9.sqlite"
     store = HuntStore(db_path, config=cfg)
     try:
         cols = {r[1] for r in store.conn.execute("PRAGMA table_info(targets)")}
         assert "web_variant" in cols
+        store.upsert_program(make_program("prg_old", handle="old"))
+        store.upsert_target(make_target("tgt_old", "prg_old", status="queued"))
         row = store.get_target("tgt_old")
         assert row is not None and row["web_variant"] is None
 

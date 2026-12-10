@@ -102,10 +102,18 @@ def test_schema_v9_fresh_init_and_v8_migration(tmp_path: Path, tmp_cfg: HackbotC
             "cleared_at",
             "cleared_by",
         ]
+        _prog, tid = seed_web_target(fresh)
+        row = fresh.get_target(tid)
+        assert row is not None and row["paused_from_status"] is None
+        fresh.set_target_status(tid, "scouting")
+        lid = fresh.pause_target(tid, "fresh v9 pause")
+        assert lid.startswith("lck_")
+        row2 = fresh.get_target(tid)
+        assert row2 is not None and row2["status"] == "paused" and row2["paused_from_status"] == "scouting"
     finally:
         fresh.close()
 
-    # 2. Existing v8 DB (no paused_from_status column, no target_lockouts table) upgrades cleanly
+    # 2. Legacy v8 DB (pre-v9 schema) fails fast on HuntStore init (no _add_columns() shim)
     v8_db = tmp_path / "legacy_v8.sqlite"
     raw = sqlite3.connect(str(v8_db))
     raw.executescript(
@@ -153,19 +161,8 @@ def test_schema_v9_fresh_init_and_v8_migration(tmp_path: Path, tmp_cfg: HackbotC
     raw.commit()
     raw.close()
 
-    migrated = HuntStore(v8_db, config=tmp_cfg)
-    try:
-        assert migrated.conn.execute("PRAGMA user_version").fetchone()[0] == 9
-        t_cols = {r[1] for r in migrated.conn.execute("PRAGMA table_info(targets)")}
-        assert "paused_from_status" in t_cols
-        row = migrated.get_target("tgt_old")
-        assert row is not None and row["status"] == "scouting" and row["paused_from_status"] is None
-        lid = migrated.pause_target("tgt_old", "migrated pause")
-        assert lid.startswith("lck_")
-        row2 = migrated.get_target("tgt_old")
-        assert row2["status"] == "paused" and row2["paused_from_status"] == "scouting"
-    finally:
-        migrated.close()
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(v8_db, config=tmp_cfg)
 
 
 def test_total_locked_seconds_merges_overlaps_and_session_valid_closes_lockout(

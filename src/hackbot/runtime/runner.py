@@ -89,7 +89,7 @@ def coverage_hook_command(
         "HACKBOT_DATA_DIR": cfg.data_dir,
         "HACKBOT_VAR_DIR": cfg.var_dir,
         "HACKBOT_WORK_DIR": cfg.work_dir,
-        "HACKBOT_SOCKET": cfg.gateway_socket_path,
+        "HB_SOCKET": cfg.gateway_socket_path,
     }
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id]
     if role:

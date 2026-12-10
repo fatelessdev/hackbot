@@ -547,7 +547,7 @@ def test_gateway_executor_pool_sizing_and_routing(
 
     async def _exercise() -> None:
         r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
-        r_facts = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_facts = await gw.handle_rpc_async({"token": tok, "op": "fact", "action": "list"})
         r_oob = await gw.handle_rpc_async({"token": tok, "op": "oob_list"})
         r_sweep = await gw.handle_rpc_async({
             "token": tok, "op": "sweep", "mode": "matrix",
@@ -561,7 +561,7 @@ def test_gateway_executor_pool_sizing_and_routing(
         gw.close()
 
     assert seen_threads["status"].startswith("hb-fast")
-    assert seen_threads["fact_list"].startswith("hb-fast")
+    assert seen_threads["fact"].startswith("hb-fast")
     assert seen_threads["oob_list"].startswith("hb-network")
     assert seen_threads["sweep"].startswith("hb-network")
 
@@ -634,7 +634,7 @@ def test_saturated_network_worker_pool_does_not_stall_fast_metadata_rpcs(
         status_ms = (time.perf_counter() - t0) * 1000.0
 
         t1 = time.perf_counter()
-        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact", "action": "list"})
         fact_ms = (time.perf_counter() - t1) * 1000.0
 
         assert r_status["ok"] is True and r_fact["ok"] is True
@@ -700,7 +700,7 @@ def test_concurrent_rate_limited_sweeps_and_crawls_keep_metadata_under_10ms(
         r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
         sweep_status_ms = (time.perf_counter() - t0) * 1000.0
         t1 = time.perf_counter()
-        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact", "action": "list"})
         sweep_fact_ms = (time.perf_counter() - t1) * 1000.0
         assert r_status["ok"] is True and r_fact["ok"] is True
         await asyncio.gather(*sweeps)
@@ -825,43 +825,43 @@ def test_obs_list_redacts_secrets_for_final_gate_and_avoids_redos(
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
 
-    # 1. final_gate cannot match redacted password, token, or JWT values via obs_list body_grep,
+    # 1. final_gate cannot match redacted password, token, or JWT values via obs list body_grep,
     #    while non-sensitive fields in both request and response remain searchable.
     for role_tok in (tok_fg,):
         for secret_needle in ("HB_REDACTED_CANARY_X", "REQ_PASS_CANARY_991", "TOK_SECRET_CANARY_777", "SflKxwRJSMeKKF2"):
-            res = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": secret_needle})
+            res = gw.handle_rpc({"token": role_tok, "op": "obs", "action": "list", "body_grep": secret_needle})
             assert res["ok"] is True
-            assert [r["flow_id"] for r in res["observations"]] == [], f"leaked {secret_needle} via obs_list"
+            assert [r["flow_id"] for r in res["observations"]] == [], f"leaked {secret_needle} via obs list"
         for safe_needle in ("SAFE_VISIBLE_TAG_42", "login_visible_marker"):
-            res_ok = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": safe_needle})
+            res_ok = gw.handle_rpc({"token": role_tok, "op": "obs", "action": "list", "body_grep": safe_needle})
             assert res_ok["ok"] is True
             assert [r["flow_id"] for r in res_ok["observations"]] == ["flow_redaction_redos"]
 
     # 2. Non-redacted hunter roles can still search unredacted bodies as before.
-    hunter_res = gw.handle_rpc({"token": tok_hunter, "op": "obs_list", "body_grep": "HB_REDACTED_CANARY_X"})
+    hunter_res = gw.handle_rpc({"token": tok_hunter, "op": "obs", "action": "list", "body_grep": "HB_REDACTED_CANARY_X"})
     assert hunter_res["ok"] is True
     assert [r["flow_id"] for r in hunter_res["observations"]] == ["flow_redaction_redos"]
 
     # 3. Pathological ReDoS pattern `(a+)+$` against 24 repeated 'a's + '!' must complete in < 0.1s (no backtracking).
     t0 = time.monotonic()
-    redos_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "(a+)+$"})
+    redos_res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "body_grep": "(a+)+$"})
     elapsed = time.monotonic() - t0
-    assert elapsed < 0.1, f"obs_list body_grep took {elapsed:.3f}s on ReDoS pattern"
+    assert elapsed < 0.1, f"obs list body_grep took {elapsed:.3f}s on ReDoS pattern"
     assert redos_res["ok"] is True or "error" in redos_res
 
     # 4. Simple `|` alternation continues to work safely across filter, path, and body_grep.
-    alt_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "NOPE_1|SAFE_VISIBLE_TAG_42"})
+    alt_res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "body_grep": "NOPE_1|SAFE_VISIBLE_TAG_42"})
     assert alt_res["ok"] is True and [r["flow_id"] for r in alt_res["observations"]] == ["flow_redaction_redos"]
-    path_alt = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "path": "/v1/nope|/v1/auth/login"})
+    path_alt = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "path": "/v1/nope|/v1/auth/login"})
     assert path_alt["ok"] is True and [r["flow_id"] for r in path_alt["observations"]] == ["flow_redaction_redos"]
 
     # 5. Patterns exceeding 256 characters are rejected cleanly.
     too_long = "a" * 257
     for field in ("filter", "path", "body_grep"):
-        err_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", field: too_long})
+        err_res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", field: too_long})
         assert err_res["ok"] is False and "maximum length" in err_res["error"]
 
     # 6. Per-flow body_grep slice is capped at 32,768 chars.
-    tail_res = gw.handle_rpc({"token": tok_hunter, "op": "obs_list", "body_grep": "TAIL_BEYOND_32K_CAP"})
+    tail_res = gw.handle_rpc({"token": tok_hunter, "op": "obs", "action": "list", "body_grep": "TAIL_BEYOND_32K_CAP"})
     assert tail_res["ok"] is True and tail_res["observations"] == []
 
