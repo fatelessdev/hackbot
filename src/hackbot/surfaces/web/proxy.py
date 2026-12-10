@@ -839,6 +839,7 @@ class WebScopeProxy:
         self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
         self._ctl_server: asyncio.AbstractServer | None = None
         self._ctl_token: str = ""
         self.control_socket_path: Path = proxy_control_socket_path(cfg, target_id)
@@ -950,6 +951,9 @@ class WebScopeProxy:
             self._ctl_server = None
         if self._server is not None:
             self._server.close()
+            for w in list(self._active_writers):
+                with contextlib.suppress(Exception):
+                    w.close()
             await self._server.wait_closed()
             self._server = None
         if self._client is not None:
@@ -2338,6 +2342,7 @@ class WebScopeProxy:
                 break
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._active_writers.add(writer)
         try:
             while True:
                 req = await _read_http_request(reader)
@@ -2368,6 +2373,7 @@ class WebScopeProxy:
         except Exception as exc:
             log.warning("proxy_client_error target=%s error=%s", self.target_id, exc)
         finally:
+            self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()
