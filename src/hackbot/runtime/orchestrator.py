@@ -14,7 +14,7 @@ import contextlib
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +211,7 @@ class Orchestrator:
         self._hydrate_sync_state()
         self._recovered = False
         self._web_proxies: dict[str, Any] = {}
+        self._resumed_web_targets: set[str] = set()
         self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
 
@@ -271,7 +272,10 @@ class Orchestrator:
         now = hq.read_settings(self.cfg)
         if now["retry"] != self._retry:
             self._retry = now["retry"]
-            self.resume()
+            retry_targets = list(now.get("retry_targets") or [])
+            self.resume(retry_targets or None)
+            if retry_targets:
+                hq.write_settings(self.cfg, retry_targets=[])
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
 
@@ -439,27 +443,82 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
-    def resume(self) -> None:
-        """HQ's "Try again": paused source targets go on where they stopped. A role whose session failed to start gets
-        a new one; an agent that was holding a candidate is told to go on with it."""
+    def _compute_web_resume_stage(self, target: Any) -> str:
+        """Compute active web stage (`scouting`, `verifying`, or `chaining`) from persisted artifacts and candidate state."""
+        tid = str(target["target_id"])
+        runs = self.store.list_runs(target_id=tid)
+        if any(str(r["role"]) == "chainer" for r in runs):
+            return "chaining"
+        shared = Path(str(target["shared_folder"])) if target["shared_folder"] else None
+        dossier_ready = bool(shared is not None and (shared / "surface-dossier.md").is_file())
+        cands = self.store.list_candidates(tid)
+        has_pending_verify = any(
+            str(c["status"]) in ("queued", "proving", "checking", "verifying", "tiebreak", "final_gate")
+            for c in cands
+        )
+        has_verify_runs = any(str(r["role"]) in ("verifier", "final_gate") for r in runs)
+        if has_pending_verify and (dossier_ready or has_verify_runs):
+            return "verifying"
+        return "scouting"
+
+    def resume(self, target_ids: Sequence[str] | None = None) -> list[str]:
+        """HQ's "Try again": paused source and web/mobile targets go on where they stopped.
+        When `target_ids` is provided and non-empty, only those paused targets are resumed; otherwise all paused targets resume."""
+        target_filter = {str(t).strip() for t in target_ids if str(t).strip()} if target_ids else None
+        resumed: list[str] = []
         for t in self.store.list_targets(status="paused"):
             tid = str(t["target_id"])
-            if t["surface_type"] not in SOURCE_SURFACES:
+            if target_filter is not None and tid not in target_filter:
                 continue
-            self.paused_why.pop(tid, None)
-            self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
-            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
-            for role in roles:
-                run = self.store.live_run(tid, role)
-                if run is None:
-                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
-                        self.new_run(tid, role)
-                elif run["role"] == "scout_lead":
-                    self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
-                elif run["current_cand_id"] is not None:
-                    n = run["current_cand_id"]
-                    self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
-            self.store.append_event("target_resumed", {"target_id": tid})
+            surface = str(t["surface_type"])
+            if surface in SOURCE_SURFACES:
+                self.paused_why.pop(tid, None)
+                self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
+                roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
+                for role in roles:
+                    run = self.store.live_run(tid, role)
+                    if run is None:
+                        if role != "tiebreaker":  # agent 4 starts when a candidate needs it
+                            self.new_run(tid, role)
+                    else:
+                        rid = str(run["run_id"])
+                        self.retry_after.pop(rid, None)
+                        if int(run["retry_count"] or 0) > 0:
+                            self.store.update_run_sync(rid, retry_count=0)
+                        if run["role"] == "scout_lead":
+                            self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+                        elif run["current_cand_id"] is not None:
+                            n = run["current_cand_id"]
+                            self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
+                self.store.append_event("target_resumed", {"target_id": tid, "surface_type": surface})
+                resumed.append(tid)
+                continue
+            if surface in WEB_SURFACES:
+                self.paused_why.pop(tid, None)
+                for run in self.store.list_runs(target_id=tid):
+                    wstate = self._web_watchdog_state.get(str(run["run_id"]))
+                    if isinstance(wstate, dict):
+                        wstate.pop("gone_410_paused", None)
+                stage = self._compute_web_resume_stage(t)
+                self.store.set_target_status(tid, stage)
+                self._resumed_web_targets.add(tid)
+                for run in self.store.list_runs(target_id=tid, status="running"):
+                    rid = str(run["run_id"])
+                    self.retry_after.pop(rid, None)
+                    if int(run["retry_count"] or 0) > 0:
+                        self.store.update_run_sync(rid, retry_count=0)
+                    if not run["chat_id"]:
+                        continue
+                    sess = self.sessions.get(str(run["chat_id"]))
+                    if sess is None or not busy(sess):
+                        if run["current_cand_id"] is not None:
+                            n = run["current_cand_id"]
+                            self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
+                        else:
+                            self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+                self.store.append_event("target_resumed", {"target_id": tid, "surface_type": surface, "stage": stage})
+                resumed.append(tid)
+        return resumed
 
     async def _start_web_proxy(self, tid: str) -> Any:
         proxy_mod = load_surface_module("web", "proxy")
@@ -512,6 +571,8 @@ class Orchestrator:
                 continue
             if t["status"] not in ("scouting", "verifying", "chaining"):
                 continue
+            was_resumed = tid in self._resumed_web_targets
+            self._resumed_web_targets.discard(tid)
             proxy = self._web_proxies.get(tid)
             if proxy is not None:
                 if not proxy.is_alive():
@@ -523,7 +584,8 @@ class Orchestrator:
                 continue
             # Target is active (`scouting`/`verifying`/`chaining`) after an orchestrator restart/resume
             # with no in-memory proxy yet: if live-network runs are still running against a dead proxy,
-            # hard-fail them; otherwise start a fresh proxy so new sprints bind a live listener.
+            # hard-fail them (or retire them and restore a fresh proxy when explicitly resumed);
+            # otherwise start a fresh proxy so new sprints bind a live listener.
             live_net_runs = [
                 r
                 for r in self.store.list_runs(target_id=tid, status="running")
@@ -542,9 +604,20 @@ class Orchestrator:
                     stale_url = "(corrupt proxy.json)"
             if live_net_runs:
                 ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy.json")
-                if not ok:
+                if ok:
+                    continue
+                if not was_resumed:
                     await self._hard_fail_dead_proxy(tid, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}")
-                continue
+                    continue
+                for r in live_net_runs:
+                    rid = str(r["run_id"])
+                    cand = r["current_cand_id"]
+                    self.store.update_run_status(rid, "errored", ended=True)
+                    self.store.set_current_cand(rid, None)
+                    if cand is not None and str(r["role"]) == "verifier":
+                        self.store.set_candidate_status(int(cand), "queued")
+                    self.outbox = [item for item in self.outbox if item[1] != rid]
+                    await self._end(rid)
             try:
                 await self._start_web_proxy(tid)
                 log.info("web_proxy_restored target=%s url=%s", tid, self._web_proxies[tid].url)

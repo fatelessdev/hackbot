@@ -946,6 +946,18 @@
 
 ---
 
+## Turn 68 — Surface-Aware Orchestrator Resume, Targeted HQ/CLI Retry & SQLite Sweep Checkpoints
+- **Primary Evidence:** `Orchestrator.resume()` (`orchestrator.py`) previously skipped `WEB_SURFACES` (`web`/`mobile`), `hq.retry()` only exposed a global integer counter with no target filter, `hq.set_hunting()` left `paused` targets stranded, and `sweep_id_swap`/`replay_set`/`authz_matrix`/`mine_parameters` (`sweep.py`) aborted on `waf_frozen`/`rate_limit`/`budget`/`session_expired` without saving resume cursors.
+- **Changes Applied:**
+  1. **Surface-Aware Resume & Proxy Restoration (`runtime/orchestrator.py`):** Extended `Orchestrator.resume(target_ids=None)` to resume both `SOURCE_SURFACES` and `WEB_SURFACES`, clear `paused_why` and `gone_410_paused`, compute active web stage (`scouting`/`verifying`/`chaining`) from persisted `surface-dossier.md`/runs/candidates, keep live candidate/session web runs attached (sending continuation prompts when idle), preserve the frontier no-downgrade lock, and ensure `_check_web_proxies()` restores a fresh fail-closed `WebScopeProxy` (`<shared>/proxy.json`) before `dispatch_web_target()` respawns errored roles.
+  2. **Targeted Retry (`runtime/hq.py`, `cli.py`):** Added backwards-compatible `retry_targets` to `hq.read_settings()`, optional `target_id` to `hq.retry()` and `hb hq retry [target_id]`, and paused-target retry queuing in `hq.set_hunting()`.
+  3. **SQLite Sweep Cursors (`core/store.py`, `surfaces/web/sweep.py`, `gateway/server.py`, `cli.py`):** Added `sweep_checkpoints` table + CRUD helpers in `HuntStore`, checkpoint persistence & `params_hash`-validated `--resume` support across `sweep_id_swap`, `replay_set`, `authz_matrix`, and `mine_parameters`, and `--resume` CLI/RPC flags on `hb sweep` and `hb probe`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/runtime/test_surface_resume_and_sweep_checkpoints.py`, `tests/runtime/test_hq.py`, `tests/runtime/test_orchestrator_resilience.py`, `tests/web/test_web_proxy.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` all pass with zero regressions.
+  - **FAIL:** Any stranded paused web/mobile target, any direct-egress fallback when proxy startup fails, any frontier model downgrade on resume, or any unvalidated/duplicate checkpoint resume.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

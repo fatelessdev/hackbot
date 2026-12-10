@@ -82,12 +82,19 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
         saved = safe_json_loads(settings_path(cfg).read_text(encoding="utf-8"), {})
     if not isinstance(saved, dict):
         saved = {}
+    raw_retry_targets = saved.get("retry_targets")
+    retry_targets = (
+        [str(t).strip() for t in raw_retry_targets if str(t).strip()]
+        if isinstance(raw_retry_targets, list)
+        else []
+    )
     return {
         "paused": bool(saved.get("paused", True)),  # nothing hunts until the person says so
         "hunting": [str(t) for t in saved.get("hunting", [])],
         "max_parallel": max(1, min(MAX_PARALLEL, int(saved.get("max_parallel", 1)))),
         "auto_submit": bool(saved.get("auto_submit", False)),  # files nothing until the person says so
         "retry": int(saved.get("retry", 0)),  # bumped by "Try again": the loop clears what it paused
+        "retry_targets": retry_targets,  # empty => global retry of all paused targets
     }
 
 
@@ -468,10 +475,17 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    cur = read_settings(cfg)
+    changes: dict[str, Any] = {}
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.set_target_status(target_id, "queued")
-    now = [x for x in read_settings(cfg)["hunting"] if x != target_id]
-    return {"ok": True, "settings": write_settings(cfg, hunting=[*now, target_id] if on else now)}
+    elif on and t["status"] == "paused":  # Start on a paused target queues a targeted retry
+        queued_retries = list(dict.fromkeys([*cur["retry_targets"], target_id]))
+        changes["retry"] = cur["retry"] + 1
+        changes["retry_targets"] = queued_retries
+    now = [x for x in cur["hunting"] if x != target_id]
+    changes["hunting"] = [*now, target_id] if on else now
+    return {"ok": True, "settings": write_settings(cfg, **changes)}
 
 
 def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str, Any]:
@@ -479,9 +493,19 @@ def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str,
     return {"ok": True, "settings": write_settings(cfg, auto_submit=on)}
 
 
-def retry(cfg: HackbotConfig) -> dict[str, Any]:
-    """Try again what the loop paused (a target's failed turn) without pausing everything first."""
-    return {"ok": True, "settings": write_settings(cfg, retry=read_settings(cfg)["retry"] + 1)}
+def retry(cfg: HackbotConfig, target_id: str | None = None, *, store: HuntStore | None = None) -> dict[str, Any]:
+    """Try again what the loop paused (a single target or all paused targets) without pausing everything first."""
+    cur = read_settings(cfg)
+    tid = (target_id or "").strip() or None
+    if tid is not None:
+        if store is not None and store.get_target(tid) is None:
+            raise KeyError(f"target {tid} not found")
+        queued_targets = list(dict.fromkeys([*cur["retry_targets"], tid]))
+        settings = write_settings(cfg, retry=cur["retry"] + 1, retry_targets=queued_targets)
+        return {"ok": True, "retry_targets": queued_targets, "settings": settings}
+    settings = write_settings(cfg, retry=cur["retry"] + 1, retry_targets=[])
+    paused_ids = [str(t["target_id"]) for t in store.list_targets(status="paused")] if store is not None else []
+    return {"ok": True, "retry_targets": paused_ids, "settings": settings}
 
 
 def set_limit(cfg: HackbotConfig, n: int) -> dict[str, Any]:
