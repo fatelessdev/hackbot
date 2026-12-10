@@ -378,12 +378,7 @@ class Orchestrator:
                 if getattr(self.cfg, "web_proxy_enabled", False) and tid not in self._web_proxies:
                     await self._start_web_proxy(tid)
                 self.store.set_target_status(tid, "scouting")
-                web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "start_web_target"):
-                    web_pipe.start_web_target(self, tid)
-                else:
-                    # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
-                    self.new_run(tid, "cartographer")
+                load_surface_module("web", "pipeline").start_web_target(self, tid)
                 self.store.append_event("target_started", {"target_id": tid, "surface_type": surface})
                 await self.flush()
                 continue
@@ -431,10 +426,12 @@ class Orchestrator:
         *,
         replacing: Any = None,
         model_override: tuple[str, str] | None = None,
-        wave_epoch: int = 1,
+        wave: int | None = None,
+        wave_epoch: int | None = None,
     ) -> Any:
         harness, model = model_override if model_override is not None else self.model_for(target_id, role, replacing=replacing)
-        run, token = self.launcher.new_run(target_id, role, harness, model, wave_epoch=wave_epoch)
+        eff_wave = max(1, int(wave_epoch if wave_epoch is not None else (wave if wave is not None else 1)))
+        run, token = self.launcher.new_run(target_id, role, harness, model, wave=eff_wave, wave_epoch=eff_wave)
         self.tokens[str(run["run_id"])] = token
         self.outbox.append(("start", str(run["run_id"]), ""))
         return run
@@ -458,6 +455,11 @@ class Orchestrator:
         self.outbox.append(("send", rid, text))
         end = turn_end(self.sessions.get(str(run["chat_id"]))) if run["chat_id"] else None
         self.sent_after[rid] = end[0] if end else None
+
+    def steer(self, run: Any, text: str) -> None:
+        """Enqueue a non-blocking mid-turn steer command for a busy run."""
+        rid = str(run["run_id"])
+        self.outbox.append(("steer", rid, text))
 
     async def flush(self) -> None:
         """§3.7 #3: Non-blocking flush — defer failed outbox items to `retry_next_tick` so one flaky chat never stalls others."""
@@ -491,6 +493,10 @@ class Orchestrator:
                             queued_at=now_iso,
                         )
                         self.send_failures.pop(key, None)
+                elif kind == "steer":
+                    run = self.store.get_run(key)
+                    if run is not None and run["chat_id"]:
+                        await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": text})
                 elif kind == "end":
                     await self._end(key)
             except Exception as exc:
@@ -527,6 +533,7 @@ class Orchestrator:
             return
         self.launcher.forget_token(run)
         if run["chat_id"] and busy(self.sessions.get(str(run["chat_id"]))):
+            self.own_interrupt.add(run_id)
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
@@ -930,7 +937,7 @@ class Orchestrator:
                     break
 
         # 2. Live Zeron `WatchChats` lookup (`chat["harnessSessionId"]`) for non-airgap or early-turn runs.
-        if not resolved and run["chat_id"] and hasattr(self.ipc, "list_chats"):
+        if not resolved and run["chat_id"]:
             chat_id = str(run["chat_id"])
             with contextlib.suppress(Exception):
                 chats = await self.ipc.list_chats()
@@ -1041,9 +1048,7 @@ class Orchestrator:
                         return
                 txt = assistant_text(frame).strip()
                 if txt:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    if hasattr(web_pipe, "on_web_run_turn_end"):
-                        web_pipe.on_web_run_turn_end(self, run, txt)
+                    load_surface_module("web", "pipeline").on_web_run_turn_end(self, run, txt)
                     return
                 await self.replace(run, "its session went idle without finishing")
                 return
@@ -1061,9 +1066,7 @@ class Orchestrator:
                 self.retry_after.pop(rid, None)
                 self.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
             frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
-            web_pipe = load_surface_module("web", "pipeline")
-            if hasattr(web_pipe, "on_web_run_turn_end"):
-                web_pipe.on_web_run_turn_end(self, run, assistant_text(frame))
+            load_surface_module("web", "pipeline").on_web_run_turn_end(self, run, assistant_text(frame))
             return
         end = turn_end(session)
         if end is not None and self.answered(rid, end) and self.turn_seen.get(rid) != end[0]:
@@ -1135,7 +1138,13 @@ class Orchestrator:
                 restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
                 can_restart = restarts <= 1 and role != "tiebreaker"
             if can_restart:
-                new = self.new_run(tid, role, replacing=None)
+                new = self.new_run(
+                    tid,
+                    role,
+                    replacing=None,
+                    model_override=(str(run["harness"]), str(run["model_id"])),
+                    wave=int(run["wave"] or 1),
+                )
                 if role == "final_gate" and cand is not None:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)

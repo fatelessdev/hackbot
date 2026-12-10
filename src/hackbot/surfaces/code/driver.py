@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.models import Fact
 from hackbot.core.paths import (
     BUILD_SLICE,
     build_targets_dir,
@@ -16,7 +17,8 @@ from hackbot.core.paths import (
     run_sandbox,
     work_path,
 )
-from hackbot.surfaces.code import coverage, seeds, workcopy
+from hackbot.core.util import new_ulid, utc_now_iso
+from hackbot.surfaces.code import coverage, route_extract, seeds, workcopy
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -51,7 +53,6 @@ class CodeSurfaceDriver:
                     "prior_commit_shas": prior_shas,
                 }
             delta = workcopy.diff_commits(source_path, prior_shas, shas)
-
         store.begin_scout(target_id, shas)
         coverage.state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
         shared.mkdir(parents=True, exist_ok=True)
@@ -63,7 +64,68 @@ class CodeSurfaceDriver:
         for role in CODE_AGENT_ROLES:
             work_path(cfg, target_id, role).mkdir(parents=True, exist_ok=True)
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-        result: dict[str, Any] = {"skipped": False, "commit_shas": shas}
+        extracted = route_extract.extract_static_surface(Path(source_path))
+        pid = str(t["program_id"])
+        prog = store.get_program(pid)
+        if prog is not None:
+            if extracted["routes"]:
+                store.merge_twin_sidecar(pid, "routes", extracted["routes"])
+            if extracted["hosts"]:
+                store.merge_twin_sidecar(pid, "hosts", extracted["hosts"])
+            if extracted["graphql_ops"]:
+                store.merge_twin_sidecar(pid, "graphql_ops", extracted["graphql_ops"])
+
+            existing_summaries = {
+                (str(r["fact_kind"]), str(r["summary"]))
+                for r in store.conn.execute(
+                    "SELECT fact_kind, summary FROM facts WHERE program_id=? AND superseded_by IS NULL",
+                    (pid,),
+                ).fetchall()
+            }
+            now = utc_now_iso()
+            for hint in extracted["auth_hints"]:
+                if ("auth", hint) not in existing_summaries:
+                    store.insert_fact(
+                        Fact(
+                            fact_id=new_ulid("fact_"),
+                            program_id=pid,
+                            target_id=target_id,
+                            fact_kind="auth",
+                            summary=hint,
+                            created_at=now,
+                        )
+                    )
+                    existing_summaries.add(("auth", hint))
+            if extracted["routes"] or extracted["graphql_ops"]:
+                sample_routes = ", ".join(extracted["routes"][:12])
+                parts: list[str] = []
+                if extracted["routes"]:
+                    parts.append(f"{len(extracted['routes'])} static HTTP routes (e.g. {sample_routes})")
+                if extracted["graphql_ops"]:
+                    parts.append(f"{len(extracted['graphql_ops'])} GraphQL ops ({', '.join(extracted['graphql_ops'][:8])})")
+                ep_summary = f"Static code surface exported from {target_id}: " + "; ".join(parts)
+                if ("endpoint", ep_summary) not in existing_summaries:
+                    store.insert_fact(
+                        Fact(
+                            fact_id=new_ulid("fact_"),
+                            program_id=pid,
+                            target_id=target_id,
+                            fact_kind="endpoint",
+                            summary=ep_summary,
+                            created_at=now,
+                        )
+                    )
+
+        result: dict[str, Any] = {
+            "skipped": False,
+            "commit_shas": shas,
+            "static_surface": {
+                "routes": len(extracted["routes"]),
+                "hosts": len(extracted["hosts"]),
+                "graphql_ops": len(extracted["graphql_ops"]),
+                "auth_hints": len(extracted["auth_hints"]),
+            },
+        }
         if delta is not None:
             result["prior_commit_shas"] = prior_shas
             result["delta_manifest_path"] = str(manifest_path)

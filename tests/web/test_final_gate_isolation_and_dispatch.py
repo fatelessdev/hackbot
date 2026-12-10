@@ -68,7 +68,7 @@ def _seed_tiebreak_candidate(
         verdict="proved",
         reason=f"Verified {title}",
         proof_artifacts_json=json.dumps({"proof_flows": [proof_flow], "control_flows": [control_flow]}),
-        severity="high",
+        severity="medium",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
         cwe="CWE-639",
     )

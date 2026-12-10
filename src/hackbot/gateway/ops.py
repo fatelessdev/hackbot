@@ -106,7 +106,7 @@ _WEB_VERIFIER_OPS = (
     | {
         "evidence_index", "oob_list", "oob_poll",
         "candidate", "candidate_list", "candidate_show", "prior", "verdict",
-        "obj", "obj_list", "jwt", "oracle_replay",
+        "obj", "obj_list", "jwt", "proto", "oracle_replay",
     }
 )
 _WEB_JURY_OPS = (
@@ -117,7 +117,7 @@ _WEB_JURY_OPS = (
     | {
         "evidence_index", "oob_list", "oob_poll",
         "candidate", "candidate_list", "candidate_show", "verdict",
-        "obj", "obj_list", "jwt", "oracle_replay",
+        "obj", "obj_list", "jwt", "proto", "oracle_replay",
     }
 )
 _WEB_FINAL_GATE_OPS = (
@@ -128,7 +128,7 @@ _WEB_FINAL_GATE_OPS = (
     | {
         "evidence_index", "oob_list", "oob_poll",
         "candidate", "candidate_list", "candidate_show", "prior", "verdict",
-        "obj", "obj_list", "jwt", "oracle_replay",
+        "obj", "obj_list", "jwt", "proto", "oracle_replay",
     }
 )
 

@@ -17,7 +17,7 @@ from typing import Any
 from hackbot.core.paths import SafePathError, notes_path, program_of, run_token_file, safe_write_text, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for, load_surface_module
-from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
+from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family
 from hackbot.runtime.ipc import (
     DEFAULT_SANDBOX_LEVEL,
     assign_session_to_hackbot_hq,
@@ -58,25 +58,12 @@ def precompact_hook_command(
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
     if run_id:
-        cmd.extend(["--run-id", run_id])
+        cmd.extend(["--run-id", str(run_id)])
     if role:
         cmd.extend(["--role", role])
     if int(wave_epoch or 1) > 1:
         cmd.extend(["--wave-epoch", str(int(wave_epoch))])
     return shlex.join(cmd)
-
-
-def infer_model_family(model_id: str) -> str:
-    """Recorded on the run for the eval (`runs.model_family`); no rule depends on it."""
-    low = model_id.strip().lower()
-    for needle, family in (
-        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"),
-        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
-        ("muse", "muse"), ("mimo", "xiaomi"),
-    ):
-        if needle in low:
-            return family
-    return "unknown"
 
 
 def on_host(harness: str) -> bool:
@@ -90,7 +77,13 @@ def hb_command() -> str:
     return str(beside) if beside.is_file() else shutil.which("hb") or "hb"
 
 
-def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | None = None) -> str:
+def coverage_hook_command(
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    role: str | None = None,
+    run_id: str | None = None,
+) -> str:
     """Daemon runs the hook in its own environment, which has none of Hackbot's settings: name the store and folders
     this orchestrator uses, or the hook would open the default store and never find the target."""
     dirs = {
@@ -102,6 +95,8 @@ def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | Non
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id]
     if role:
         cmd.extend(["--role", role])
+    if run_id:
+        cmd.extend(["--run-id", run_id])
     return shlex.join(cmd)
 
 
@@ -171,13 +166,14 @@ class Launcher:
         harness: str,
         model: str,
         *,
-        wave_epoch: int = 1,
+        wave: int | None = None,
+        wave_epoch: int | None = None,
         cand_id: int | None = None,
     ) -> tuple[Any, str]:
         from hackbot.gateway.ops import ROLE_OPS
 
         rid = new_ulid("run_")
-        epoch = max(1, int(wave_epoch or 1))
+        epoch = max(1, int(wave_epoch if wave_epoch is not None else (wave if wave is not None else 1)))
         token, token_hash = generate_cap_token(
             run_id=rid,
             role=role,
@@ -198,6 +194,7 @@ class Launcher:
             started_at=now,
             cap_token_hash=token_hash,
             current_cand_id=cand_id,
+            wave=epoch,
             wave_epoch=epoch,
         )
         self.store.insert_run(run)
@@ -207,8 +204,13 @@ class Launcher:
         """Starts the run's session with its first message; returns the chat id."""
         t = self.store.get_target(str(run["target_id"]))
         role, tid = str(run["role"]), str(run["target_id"])
-        wave_epoch = max(1, int(run["wave_epoch"] or 1)) if "wave_epoch" in run.keys() else 1
-        brief = self.store.compile_target_brief(tid, role=role, wave_epoch=wave_epoch)
+        run_keys = run.keys() if hasattr(run, "keys") else ()
+        wave_epoch = max(
+            1,
+            int(run["wave_epoch"] or 1) if "wave_epoch" in run_keys else 1,
+            int(run["wave"] or 1) if "wave" in run_keys else 1,
+        )
+        brief = self.store.compile_target_brief(tid, role=role, wave_epoch=wave_epoch, run_id=str(run["run_id"]))
         shared = Path(str(t["shared_folder"]))
         title = f"[Hackbot] {TITLES[role]} {tid}"
         reasoning = self.cfg.reasoning_for(role)
@@ -286,14 +288,12 @@ class Launcher:
             role_opts: dict[str, Any] = {}
             if str(t["surface_type"]) in ("web", "mobile"):
                 web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "variant_first_message"):
-                    custom = web_pipe.variant_first_message(
-                        self.cfg, self.store, run=run, target=t, base_text=text, work_path=work, notes_path=notes,
-                    )
-                    if custom:
-                        text = custom
-                if hasattr(web_pipe, "variant_role_options"):
-                    role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
+                custom = web_pipe.variant_first_message(
+                    self.cfg, self.store, run=run, target=t, base_text=text, work_path=work, notes_path=notes,
+                )
+                if custom:
+                    text = custom
+                role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
                 if role == "final_gate":
                     text += await self._final_gate_candidate_prompt(tid, run)
                 prog = self.store.get_program(str(t["program_id"]))
@@ -368,7 +368,10 @@ class Launcher:
                 hb_cap_token=token,
                 hb_sandbox=dict(sandbox),
                 hb_stop_hook=(
-                    {"command": coverage_hook_command(self.cfg, tid, role=role), "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S}
+                    {
+                        "command": coverage_hook_command(self.cfg, tid, role=role, run_id=str(run["run_id"])),
+                        "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S,
+                    }
                     if attach_web_stop_hook
                     else None
                 ),
