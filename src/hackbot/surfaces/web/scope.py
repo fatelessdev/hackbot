@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from hackbot.core.models import is_anti_ai_eligible
+from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.util import compute_scope_hash
 
 METADATA_BLOCKED_HOSTS: tuple[str, ...] = (
@@ -334,16 +335,6 @@ def _entry_matches(
     return norm_path == e_base or norm_path.startswith(e_base + "/")
 
 
-def _is_private_or_metadata_ip(host: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(host.strip("[]"))
-        # Anything not on the public internet, CGNAT (100.64/10) and IPv4-mapped forms included.
-        mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
-        return not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global)
-    except ValueError:
-        return False
-
-
 def validate_researcher_alias(
     email: str,
     platform: str,
@@ -426,7 +417,7 @@ class ScopeChecker:
         if not h:
             return ScopeDecision(False, "missing hostname")
 
-        if not self.allow_local_fixture and _is_private_or_metadata_ip(h):
+        if not self.allow_local_fixture and is_private_or_metadata_ip(h):
             return ScopeDecision(False, f"private/loopback/metadata IP blocked: {h}")
 
         for pat in METADATA_BLOCKED_HOSTS:
@@ -479,7 +470,7 @@ class ScopeChecker:
         scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme.lower(), parsed.scheme.lower())
         effective_port = _effective_port(scheme, raw_port)
 
-        if not self.allow_local_fixture and _is_private_or_metadata_ip(host):
+        if not self.allow_local_fixture and is_private_or_metadata_ip(host):
             return ScopeDecision(False, f"private/loopback/metadata IP blocked: {host}")
 
         for pat in METADATA_BLOCKED_HOSTS:

@@ -24,6 +24,7 @@ import httpx
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
 from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
@@ -41,7 +42,6 @@ from hackbot.surfaces.registry import load_surface_module
 _web_scope = load_surface_module("web", "scope")
 _web_sweep = load_surface_module("web", "sweep")
 ScopeChecker = _web_scope.ScopeChecker
-_is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
 validate_researcher_alias = _web_scope.validate_researcher_alias
 ParameterSweeper = _web_sweep.ParameterSweeper
 from hackbot.core.util import (
