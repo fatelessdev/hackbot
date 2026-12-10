@@ -15,8 +15,12 @@ from hackbot.core.util import compute_scope_hash, utc_now_iso
 from hackbot.gateway.server import GatewayHandler
 from hackbot.runtime import hq
 from hackbot.surfaces.web.intake import (
+    _ANTI_AI_ALLOWED_RES,
+    _normalize_catalog_entry,
+    catalog_meta_path,
     catalog_staleness,
     classify_anti_ai,
+    merge_anti_ai_status,
     search_catalog,
     sync_catalog,
 )
@@ -89,7 +93,7 @@ def test_catalog_sync_search_staleness_and_hq_add_web(store: HuntStore, tmp_cfg:
         urls=["https://api.manual.test"],
         excludes=["https://admin.manual.test"],
     )
-    assert manual["ok"] is True and manual["anti_ai_status"] == "unknown" and "warning" in manual
+    assert manual["ok"] is True and manual["anti_ai_status"] == "unknown" and "warnings" in manual and "warning" not in manual
 
 
 @pytest.mark.parametrize(
@@ -118,7 +122,7 @@ def test_aliases_all_four_platforms_and_default_self_lockout_paths() -> None:
 
     # Default protected self-lockout paths block even when program scope didn't specify blocked_paths
     scope = {"include": ["app.example.com"], "exclude": [], "blocked_paths": []}
-    checker = ScopeChecker(scope, compute_scope_hash(scope))
+    checker = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
     for danger in ("/logout", "/LOGOUT", "/%6cogout", "/delete-account", "/revoke-all", "/signout"):
         dec = checker.check_url(f"https://app.example.com{danger}")
         assert dec.allowed is False and "self-lockout" in dec.reason
@@ -275,7 +279,7 @@ def test_add_web_rps_self_lockout_policy_text_and_cloudflare_429(
     prog = store.get_program(str(t["program_id"]))
     assert prog is not None
     assert float(prog["max_rps"]) == 5.0
-    checker = ScopeChecker(str(prog["scope_json"]), str(prog["approved_scope_hash"]))
+    checker = ScopeChecker(str(prog["scope_json"]), str(prog["approved_scope_hash"]), anti_ai_status="allowed")
     assert checker.check_url("https://abc123.ctfbox.net/logout").allowed is True
 
     # 3. surface-dossier.md surfaces policy_text
@@ -603,3 +607,217 @@ def test_rescore_queued_targets_pinning_active_guard_and_prohibited_flip(store: 
     p_add = build_parser().parse_args(["hq", "add-web", "--from-catalog", "alpha-app", "--ev-score", "8.75"])
     assert p_add.ev_score == 8.75
 
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("No automated testing is allowed.", "prohibited"),
+        ("No automated scanning or vulnerability scanners.", "prohibited"),
+        ("Do not use automated tools on production targets.", "prohibited"),
+        ("Automated testing is not permitted on this program.", "prohibited"),
+        ("Automated scanning is strictly prohibited.", "prohibited"),
+        ("AI reports are forbidden.", "prohibited"),
+        ("AI agents are not allowed.", "prohibited"),
+        ("AI tools are banned for all submissions.", "prohibited"),
+        ("AI-assisted research is welcome, but automated scanning is prohibited.", "prohibited"),
+        ("AI tools are allowed for note-taking. No automated testing is allowed.", "prohibited"),
+        ("Never are AI tools permitted in this program.", "prohibited"),
+        ("Automated testing is allowed with rate limits.", "allowed"),
+        ("Standard policy. AI tools are permitted when manually verified.", "allowed"),
+    ],
+)
+def test_anti_ai_classifier_hardened_and_negation_guard(text: str, expected: str) -> None:
+    status, hits = classify_anti_ai(text)
+    assert status == expected
+    assert hits
+
+
+@pytest.mark.parametrize(
+    "negated_clause",
+    [
+        "No automated testing is allowed.",
+        "Never is automated testing allowed.",
+        "We do not say AI tools are allowed.",
+        "We prohibit cases where automated testing is permitted.",
+        "This program forbids AI tools and automated testing is welcome only nowhere.",
+    ],
+)
+def test_anti_ai_allowed_regex_rejects_negated_clauses(negated_clause: str) -> None:
+    assert not any(pat.search(negated_clause) for pat in _ANTI_AI_ALLOWED_RES)
+
+
+def test_merge_anti_ai_status_strict_precedence() -> None:
+    assert merge_anti_ai_status() == ("unknown", [])
+    assert merge_anti_ai_status(("unknown", []), ("allowed", ["AI tools are allowed"])) == (
+        "allowed",
+        ["AI tools are allowed"],
+    )
+    assert merge_anti_ai_status(("allowed", ["AI tools are allowed"]), ("restricted", ["must disclose AI"])) == (
+        "restricted",
+        ["must disclose AI"],
+    )
+    assert merge_anti_ai_status(
+        ("allowed", ["AI tools are allowed"]),
+        ("prohibited", ["no automated testing"]),
+        ("restricted", ["must disclose AI"]),
+        ("prohibited", ["no automated testing", "AI agents are banned"]),
+    ) == ("prohibited", ["no automated testing", "AI agents are banned"])
+
+
+def test_normalize_catalog_entry_flat_targets_fallback() -> None:
+    flat_no_targets = _normalize_catalog_entry(
+        "yeswehack",
+        {
+            "id": "flat-app",
+            "name": "Flat App",
+            "in_scope": ["https://app.flat.test", {"target": "https://api.flat.test"}],
+            "out_of_scope": ["status.flat.test", {"asset_identifier": "legacy.flat.test"}],
+        },
+    )
+    assert flat_no_targets["in_scope"] == ["https://app.flat.test", "https://api.flat.test"]
+    assert flat_no_targets["out_of_scope"] == ["status.flat.test", "legacy.flat.test"]
+
+    empty_targets_dict = _normalize_catalog_entry(
+        "hackerone",
+        {
+            "handle": "empty-targets",
+            "targets": {},
+            "in_scope": ["https://a.example.test"],
+            "out_of_scope": ["https://exclude.example.test"],
+        },
+    )
+    assert empty_targets_dict["in_scope"] == ["https://a.example.test"]
+    assert empty_targets_dict["out_of_scope"] == ["https://exclude.example.test"]
+
+    partial_targets_dict = _normalize_catalog_entry(
+        "bugcrowd",
+        {
+            "handle": "partial-targets",
+            "targets": {"in_scope": [{"target": "https://nested.example.test"}]},
+            "out_of_scope": ["https://top-level-exclude.example.test"],
+        },
+    )
+    assert partial_targets_dict["in_scope"] == ["https://nested.example.test"]
+    assert partial_targets_dict["out_of_scope"] == ["https://top-level-exclude.example.test"]
+
+
+def test_add_web_target_preserves_full_policy_status_and_unions_excludes(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    long_policy = (
+        "AI tools are allowed for note taking.\n"
+        + ("Standard safe harbor rules apply. " * 140)
+        + "\nNo automated testing is allowed on this program."
+    )
+    assert len(long_policy) > 4500
+
+    sample = {
+        "yeswehack": [
+            {
+                "id": "truncated-ban",
+                "name": "Truncated Ban",
+                "bounty": True,
+                "policy": long_policy,
+                "targets": {"in_scope": [{"target": "https://app.truncated.test"}]},
+            },
+            {
+                "id": "union-scope",
+                "name": "Union Scope",
+                "bounty": True,
+                "policy": "AI tools are allowed when researcher verifies findings.",
+                "targets": {
+                    "in_scope": [{"target": "https://app.union.test"}],
+                    "out_of_scope": [{"target": "status.union.test"}, {"target": "legacy.union.test"}],
+                },
+            },
+        ]
+    }
+    sync_res = sync_catalog(tmp_cfg, fetcher=lambda plat, url: sample[plat], platforms=("yeswehack",))
+    assert sync_res["ok"] is True
+
+    # 1. Full-policy prohibition past 4,000-char truncation still refuses registration even with benign operator policy
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.add_web_target(
+            store,
+            tmp_cfg,
+            from_catalog="truncated-ban",
+            platform="yeswehack",
+            policy_text="AI tools are allowed.",
+        )
+
+    # allow_prohibited bypass was removed; prohibited programs cannot be registered
+    with pytest.raises(TypeError, match="allow_prohibited"):
+        hq.add_web_target(
+            store,
+            tmp_cfg,
+            from_catalog="truncated-ban",
+            platform="yeswehack",
+            allow_prohibited=True,  # type: ignore[call-arg]
+        )
+
+    # 2. Operator policy_text prohibition blocks an otherwise allowed catalog entry
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.add_web_target(
+            store,
+            tmp_cfg,
+            from_catalog="union-scope",
+            platform="yeswehack",
+            policy_text="Do not use AI agents.",
+        )
+
+    # 3. Passing --exclude unions and deduplicates with catalog out_of_scope in order
+    added = hq.add_web_target(
+        store,
+        tmp_cfg,
+        from_catalog="union-scope",
+        platform="yeswehack",
+        excludes=["legacy.union.test", "admin.union.test", "admin.union.test"],
+    )
+    prog = store.get_program(str(added["program"]))
+    assert prog is not None
+    scope = json.loads(str(prog["scope_json"]))
+    assert scope["exclude"] == ["status.union.test", "legacy.union.test", "admin.union.test"]
+
+
+def test_sync_catalog_preserves_staleness_on_total_failure_and_handles_partial_sync(tmp_cfg: HackbotConfig) -> None:
+    def _always_fail(plat: str, url: str) -> Any:
+        raise RuntimeError(f"{plat} unreachable")
+
+    # 1. First-ever sync fails completely -> synced_at is None and catalog_staleness is (True, None)
+    first = sync_catalog(tmp_cfg, fetcher=_always_fail, platforms=("yeswehack", "intigriti"))
+    assert first["ok"] is False
+    assert first["synced_at"] is None
+    assert first["counts"] == {}
+    assert set(first["errors"].keys()) == {"yeswehack", "intigriti"}
+    assert catalog_staleness(tmp_cfg) == (True, None)
+
+    # 2. Seed an old (stale) synced_at in meta.json, then fail all fetches -> prior synced_at preserved
+    old_ts = "2020-01-01T00:00:00Z"
+    catalog_meta_path(tmp_cfg).write_text(
+        json.dumps({"synced_at": old_ts, "counts": {"yeswehack": 1}, "errors": {}}),
+        encoding="utf-8",
+    )
+    stale_before, age_before = catalog_staleness(tmp_cfg)
+    assert stale_before is True and age_before is not None and age_before > 6.0
+
+    failed_again = sync_catalog(tmp_cfg, fetcher=_always_fail, platforms=("yeswehack", "intigriti"))
+    assert failed_again["ok"] is False
+    assert failed_again["synced_at"] == old_ts
+    meta_after = json.loads(catalog_meta_path(tmp_cfg).read_text(encoding="utf-8"))
+    assert meta_after["synced_at"] == old_ts
+    stale_after, age_after = catalog_staleness(tmp_cfg)
+    assert stale_after is True and age_after is not None and age_after > 6.0
+
+    # 3. Partial sync (one succeeds, one fails) -> ok=False, errors recorded, synced_at refreshed
+    def _partial(plat: str, url: str) -> Any:
+        if plat == "yeswehack":
+            return [{"id": "ok-prog", "in_scope": ["https://ok.test"]}]
+        raise RuntimeError("intigriti down")
+
+    partial = sync_catalog(tmp_cfg, fetcher=_partial, platforms=("yeswehack", "intigriti"))
+    assert partial["ok"] is False
+    assert partial["counts"] == {"yeswehack": 1}
+    assert "intigriti" in partial["errors"]
+    assert partial["synced_at"] is not None and partial["synced_at"] != old_ts
+    stale_partial, age_partial = catalog_staleness(tmp_cfg)
+    assert stale_partial is False and age_partial is not None and age_partial < 1.0

@@ -22,7 +22,6 @@ class WebVariantSpec:
     dispatch_target: Callable[[Any, str], None]
     build_first_message: Callable[..., str | None]
     role_options: Callable[..., dict[str, Any]]
-    web_deep_script_mode: bool = True
 
 
 def _start_template1(orch: Any, target_id: str) -> None:
@@ -54,7 +53,6 @@ VARIANT_REGISTRY: dict[str, WebVariantSpec] = {
         dispatch_target=dispatch_solo_target,
         build_first_message=build_solo_first_message,
         role_options=offline_web_broad_role_options,
-        web_deep_script_mode=True,
     ),
     "var-08-relay": WebVariantSpec(
         name="var-08-relay",
@@ -62,7 +60,6 @@ VARIANT_REGISTRY: dict[str, WebVariantSpec] = {
         dispatch_target=dispatch_relay_target,
         build_first_message=build_relay_first_message,
         role_options=offline_web_broad_role_options,
-        web_deep_script_mode=True,
     ),
     "template-1": WebVariantSpec(
         name="template-1",
@@ -70,7 +67,6 @@ VARIANT_REGISTRY: dict[str, WebVariantSpec] = {
         dispatch_target=_dispatch_template1,
         build_first_message=_template1_first_message,
         role_options=_template1_role_options,
-        web_deep_script_mode=False,
     ),
 }
 
