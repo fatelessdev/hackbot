@@ -262,12 +262,28 @@ def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
     """The gateway's counters and, on the host, the hunt database's targets, runs, candidates and reports."""
     if client.cap_token:  # a worker: what the gateway tells it, nothing more
         return client.call("status")
+    from hackbot.core.export import resolve_report_verdict
     from hackbot.core.store import HuntStore
 
     counters = _gateway_counters(client)
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
+        report_rows: list[dict[str, Any]] = []
+        for r in store.list_reports():
+            verdict = resolve_report_verdict(store, r)
+            report_rows.append(
+                {
+                    "report_id": r["report_id"],
+                    "cand_id": r["cand_id"],
+                    "title": r["title"],
+                    "neon_verdict": r["neon_verdict"],
+                    "operator_status": r["operator_status"],
+                    "severity": str(verdict["severity"]) if verdict is not None and verdict["severity"] else None,
+                    "cvss_vector": str(verdict["cvss_vector"]) if verdict is not None and verdict["cvss_vector"] else None,
+                    "cwe": str(verdict["cwe"]) if verdict is not None and verdict["cwe"] else None,
+                }
+            )
         return {
             "ok": True,
             "vpn_mode": cfg.vpn_mode,
@@ -281,7 +297,7 @@ def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
                 for t in store.list_targets()
                 for c in store.list_candidates(str(t["target_id"]))
             ],
-            "reports": [{k: r[k] for k in ("report_id", "cand_id", "title", "neon_verdict", "operator_status")} for r in store.list_reports()],
+            "reports": report_rows,
             "bootstrap_vdps_cleared": store.count_triaged_bootstrap_vdps(),
         }
     finally:
@@ -332,6 +348,19 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.open_path(store, cfg, args.id)
         if what == "start":
             return hq.start_loop()
+        if what == "export":
+            return hq.export_reports(
+                store,
+                cfg,
+                fmt=args.format,
+                output=args.output,
+                save=bool(getattr(args, "save", False)),
+                target_id=args.target,
+                cand_id=args.cand_id,
+                operator_status=args.status,
+                neon_verdict=args.verdict,
+                min_severity=args.min_severity,
+            )
         if what == "add":
             return hq.add_target(store, cfg, Path(args.repo), args.name or "", program_id=args.program)
         if what == "add-web":
@@ -971,7 +1000,34 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
-def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[str, Any]:
+def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None, cfg: HackbotConfig | None = None) -> dict[str, Any]:
+    if args.sub == "export":
+        if cl is not None and cl.cap_token:
+            raise HbError("hb report export is host-only: not available to agents")
+        from hackbot.core.export import export_reports
+        from hackbot.core.store import HuntStore
+
+        config = cfg or (cl.config if cl is not None else get_config())
+        config.ensure_dirs()
+        store = HuntStore(config.db_path, config=config)
+        try:
+            title = f"Hackbot Security Report — {args.target}" if args.target else "Hackbot Security Report"
+            return export_reports(
+                store,
+                fmt=args.format,
+                output=args.output,
+                target_id=args.target,
+                cand_id=args.cand_id,
+                operator_status=args.status,
+                neon_verdict=args.verdict,
+                min_severity=args.min_severity,
+                title=title,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        finally:
+            store.close()
+
     from hackbot.core.report_lint import FLOW_ID_REF_RE, lint_report_text
 
     if args.sub == "lint":
@@ -1201,6 +1257,15 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ch_hq.add_argument("--url", default=None, help="Optional submitted report URL when completing a Browser B filing handoff")
     hq_sub.add_parser("limit").add_argument("n", type=int)
     hq_sub.add_parser("autosubmit", help="File what the final gate approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
+    ex_hq = hq_sub.add_parser("export", help="Export redacted reports (SARIF, JSONL, HTML, or Markdown) without changing status")
+    ex_hq.add_argument("-f", "--format", default="markdown", choices=("sarif", "jsonl", "html", "markdown"))
+    ex_hq.add_argument("-o", "--output", default=None, help="Output file or directory path (omit for JSON content payload)")
+    ex_hq.add_argument("--save", action="store_true", help="Write export to default path under ~/.local/share/hackbot/exports/")
+    ex_hq.add_argument("--target", default=None, help="Filter by target_id")
+    ex_hq.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    ex_hq.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
+    ex_hq.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
+    ex_hq.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
@@ -1286,11 +1351,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cr.add_argument("--max-pages", type=int, default=25, help="Max pages to crawl (1..50; default: 25)")
     cr.add_argument("--max-depth", type=int, default=2, help="Max BFS link depth (0..3; default: 2)")
 
-    # report lint & cvss
-    rp = _add("report", help="Lint a draft/final vulnerability report before filing")
+    # report lint & export
+    rp = _add("report", help="Lint a draft/final vulnerability report or export host reports")
     rp_sub = rp.add_subparsers(dest="sub", required=True)
     rp_l = rp_sub.add_parser("lint", help="Check report for local paths, pseudo-headers, raw tokens/cookies, or private keys")
     rp_l.add_argument("file", help="Path to markdown report file")
+    rp_e = rp_sub.add_parser("export", help="Export redacted reports as SARIF 2.1.0, JSONL, HTML, or Markdown (host only)")
+    rp_e.add_argument("-f", "--format", default="sarif", choices=("sarif", "jsonl", "html", "markdown"))
+    rp_e.add_argument("-o", "--output", default=None, help="Output file path, directory path (for markdown), or '-' for stdout")
+    rp_e.add_argument("--target", default=None, help="Filter by target_id")
+    rp_e.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    rp_e.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
+    rp_e.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
+    rp_e.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
 
     cv = _add("cvss", help="Compute exact CVSS 3.1 base score and severity band from a vector")
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
@@ -1651,7 +1724,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "req":
         return _req_cmd(args)
     if cmd == "report":
-        return _report_cmd(args, cl)
+        return _report_cmd(args, cl, config)
     if cmd == "cvss":
         from hackbot.core import cvss as cvss_mod
 
@@ -1966,6 +2039,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(decision) + "\n")
             return 0
         res = dispatch(args, cl)
+        if args.cmd == "report" and getattr(args, "sub", None) == "export" and (not getattr(args, "output", None) or args.output == "-"):
+            content = str(res.get("content", "")) if isinstance(res, dict) else ""
+            sys.stdout.write(content)
+            return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
         out_json = json.dumps(res, ensure_ascii=True) if args.cmd == "crawl" else safe_json_dumps(res)
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
