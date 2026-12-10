@@ -23,7 +23,7 @@ ROLES: tuple[str, ...] = (
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
 VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
-FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "unproved")
+FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
 
@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS runs (
     queued_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_after_at TEXT,
+    silent_nudge_at TEXT,
+    silent_nudge_cand_id INTEGER,
+    unattended_count INTEGER,
+    unattended_at TEXT,
+    nudged_cand_id INTEGER,
+    watchdog_state_json TEXT,
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
@@ -473,6 +480,13 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("retry_after_at", "TEXT"),
+                ("silent_nudge_at", "TEXT"),
+                ("silent_nudge_cand_id", "INTEGER"),
+                ("unattended_count", "INTEGER"),
+                ("unattended_at", "TEXT"),
+                ("nudged_cand_id", "INTEGER"),
+                ("watchdog_state_json", "TEXT"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -796,12 +810,16 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
+                unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
+                status, last_progress_at, started_at, ended_at
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
+                :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
+                :status, :last_progress_at, :started_at, :ended_at
             )
             """,
             asdict(r),
@@ -813,17 +831,31 @@ class HuntStore:
         run_id: str,
         *,
         sent_after_ts: str | None = None,
+        clear_sent_after: bool = False,
         last_seen_turn_ts: str | None = None,
         queued_row_id: int | None = None,
         queued_at: str | None = None,
         nudge_count: int | None = None,
         retry_count: int | None = None,
+        retry_after_at: str | None = None,
+        clear_retry_after: bool = False,
+        silent_nudge_at: str | None = None,
+        silent_nudge_cand_id: int | None = None,
+        clear_silent_nudge: bool = False,
+        unattended_count: int | None = None,
+        unattended_at: str | None = None,
+        clear_unattended: bool = False,
+        nudged_cand_id: int | None = None,
+        clear_nudged_cand: bool = False,
+        watchdog_state_json: str | None = None,
         clear_queued: bool = False,
     ) -> None:
-        """Persist orchestrator turn-sync state in SQLite so restarts never trigger false transitions (§3.7 #2)."""
+        """Persist orchestrator turn-sync and timer state in SQLite so restarts never trigger false transitions (§3.7 #2)."""
         sets: list[str] = []
         vals: list[Any] = []
-        if sent_after_ts is not None:
+        if clear_sent_after:
+            sets.append("sent_after_ts=NULL")
+        elif sent_after_ts is not None:
             sets.append("sent_after_ts=?")
             vals.append(sent_after_ts)
         if last_seen_turn_ts is not None:
@@ -844,6 +876,38 @@ class HuntStore:
         if retry_count is not None:
             sets.append("retry_count=?")
             vals.append(int(retry_count))
+        if clear_retry_after:
+            sets.append("retry_after_at=NULL")
+        elif retry_after_at is not None:
+            sets.append("retry_after_at=?")
+            vals.append(retry_after_at)
+        if clear_silent_nudge:
+            sets.extend(["silent_nudge_at=NULL", "silent_nudge_cand_id=NULL"])
+        elif silent_nudge_at is not None:
+            sets.append("silent_nudge_at=?")
+            vals.append(silent_nudge_at)
+            sets.append("silent_nudge_cand_id=?")
+            vals.append(int(silent_nudge_cand_id) if silent_nudge_cand_id is not None else None)
+        elif silent_nudge_cand_id is not None:
+            sets.append("silent_nudge_cand_id=?")
+            vals.append(int(silent_nudge_cand_id))
+        if clear_unattended:
+            sets.extend(["unattended_count=NULL", "unattended_at=NULL"])
+        else:
+            if unattended_count is not None:
+                sets.append("unattended_count=?")
+                vals.append(int(unattended_count))
+            if unattended_at is not None:
+                sets.append("unattended_at=?")
+                vals.append(unattended_at)
+        if clear_nudged_cand:
+            sets.append("nudged_cand_id=NULL")
+        elif nudged_cand_id is not None:
+            sets.append("nudged_cand_id=?")
+            vals.append(int(nudged_cand_id))
+        if watchdog_state_json is not None:
+            sets.append("watchdog_state_json=?")
+            vals.append(watchdog_state_json)
         if not sets:
             return
         vals.append(run_id)
@@ -915,7 +979,16 @@ class HuntStore:
 
     def set_current_cand(self, run_id: str, cand_id: int | None) -> None:
         now = utc_now_iso()
-        self.conn.execute("UPDATE runs SET current_cand_id=?, last_progress_at=? WHERE run_id=?", (cand_id, now, run_id))
+        if cand_id is None:
+            self.conn.execute(
+                "UPDATE runs SET current_cand_id=NULL, nudged_cand_id=NULL, last_progress_at=? WHERE run_id=?",
+                (now, run_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE runs SET current_cand_id=?, last_progress_at=? WHERE run_id=?",
+                (cand_id, now, run_id),
+            )
         self.conn.commit()
 
     def touch_run(self, run_id: str) -> None:

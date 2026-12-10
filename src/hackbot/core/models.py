@@ -66,6 +66,13 @@ class Run:
     queued_at: str | None = None
     nudge_count: int = 0
     retry_count: int = 0
+    retry_after_at: str | None = None
+    silent_nudge_at: str | None = None
+    silent_nudge_cand_id: int | None = None
+    unattended_count: int | None = None
+    unattended_at: str | None = None
+    nudged_cand_id: int | None = None
+    watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
 

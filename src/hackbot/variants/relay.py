@@ -607,11 +607,20 @@ def dispatch_relay_target(
 
     runs = store.list_runs(target_id=target_id)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
+    waves_exhausted = current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m)
+    if analyst_live is None and deep_live is None and not has_done_deep and waves_exhausted:
+        why = f"all {current_wave} relay web_deep wave(s) errored without finishing; pausing target"
+        if hasattr(orch, "_pause"):
+            orch._pause(target_id, why)
+        else:
+            store.set_target_status(target_id, "paused")
+            store.append_event("target_paused", {"target_id": target_id, "why": why})
+        return
     producers_done = (
         analyst_live is None
         and deep_live is None
         and has_done_deep
-        and (current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m))
+        and waves_exhausted
     )
     if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
         if str(t["status"]) != "done":
