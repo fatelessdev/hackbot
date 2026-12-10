@@ -284,6 +284,23 @@ class RateAndWafGuard:
         now = self.clock()
         return {h: round(t - now, 1) for h, t in self._frozen_until.items() if t > now}
 
+    def unfreeze(self, host: str | None = None) -> list[str]:
+        """Clear active WAF freeze(s) and endpoint 429 cooldowns for *host* (or all hosts if None)."""
+        with self._lock:
+            now = self.clock()
+            if host is not None and str(host).strip():
+                h = str(host).strip().lower()
+                until = self._frozen_until.pop(h, None)
+                self._recent_429_paths.pop(h, None)
+                for k in [k for k in self._endpoint_cooldown if k[0] == h]:
+                    self._endpoint_cooldown.pop(k, None)
+                return [h] if (until is not None and until > now) else []
+            unfrozen = sorted(h for h, until in self._frozen_until.items() if until > now)
+            self._frozen_until.clear()
+            self._endpoint_cooldown.clear()
+            self._recent_429_paths.clear()
+            return unfrozen
+
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
 AsyncHttpTransportFn = Callable[[str, str, dict[str, str], str | None], Awaitable[dict[str, Any]]]
@@ -836,6 +853,12 @@ class GatewayHandler(V7Ops):
                 if streak >= 3:
                     session_tripped = True
                     self.store.set_session_status(target_id, actor, "expired")
+                    self.store.open_lockout(
+                        target_id,
+                        "session_expired",
+                        scope_key=actor,
+                        reason=f"actor {actor} hit {streak} consecutive auth failures (HTTP {status} on {req_path_shape})",
+                    )
                     self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
         elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
@@ -964,6 +987,15 @@ class GatewayHandler(V7Ops):
         run_id: str | None = None,
     ) -> None:
         self.guard.trigger_waf_freeze(host)
+        now_iso = utc_now_iso()
+        self.store.open_lockout(
+            target_id,
+            "waf_freeze",
+            scope_key=host.lower(),
+            reason=f"HTTP {status} rate/WAF block on {host} ({source})",
+            started_at=now_iso,
+            expires_at=utc_now_iso(self.config.waf_freeze_seconds),
+        )
         self.store.insert_fact(
             Fact(
                 fact_id=new_ulid("fact_"),
@@ -971,7 +1003,7 @@ class GatewayHandler(V7Ops):
                 target_id=target_id,
                 fact_kind="waf",
                 summary=f"HTTP {status} rate/WAF block on {host} ({source}); host frozen for {self.config.waf_freeze_seconds}s",
-                created_at=utc_now_iso(),
+                created_at=now_iso,
                 run_id=run_id,
             )
         )
