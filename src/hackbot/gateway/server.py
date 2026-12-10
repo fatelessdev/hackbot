@@ -1078,7 +1078,7 @@ class GatewayHandler(V7Ops):
                     limit=int(payload.get("limit") or 15),
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 )
-            res = self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)
+            res = self.sweeper.authz_matrix(tid, url, caller, method=method, body=req_body, actors=actors)
             rows = res.get("matrix") or {}
             if rows and all("error" in v for v in rows.values()):
                 first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
@@ -1116,7 +1116,7 @@ class GatewayHandler(V7Ops):
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=eff_actor)}
         if mode == "error-precedence":
             eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
-            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=eff_actor)}
+            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, body=req_body, actor=eff_actor)}
         if mode == "workflow":
             wf_mod = load_surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(
@@ -1391,14 +1391,9 @@ class GatewayHandler(V7Ops):
             stopped_reasons: list[str] = []
             incomplete_warnings: list[str] = []
             for loc in locations:
-                loc_caller = (
-                    (lambda a, m, u, b: paced_call(a, m, u, b, {"Content-Type": "application/x-www-form-urlencoded"}))
-                    if loc == "form"
-                    else (lambda a, m, u, b: paced_call(a, m, u, b))
-                )
                 mres = _web_sweep.mine_parameters(
                     base_url,
-                    loc_caller,
+                    paced_call,
                     method=method,
                     actor=actor,
                     location=loc,
@@ -1589,6 +1584,23 @@ class GatewayHandler(V7Ops):
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        if action == "diff":
+            flow_ids = payload.get("flow_ids")
+            flow_a = str(payload.get("flow_a") or (flow_ids[0] if isinstance(flow_ids, list) and len(flow_ids) >= 1 else "") or "").strip()
+            flow_b = str(payload.get("flow_b") or (flow_ids[1] if isinstance(flow_ids, list) and len(flow_ids) >= 2 else "") or "").strip()
+            if not flow_a or not flow_b:
+                return {"ok": False, "error": "obs diff requires flow_a and flow_b"}
+            raw_headers = bool(payload.get("raw_headers"))
+            redact_secrets = str(run["role"]) in ("final_gate", "jury")
+            fa = self._read_obs_flow(tid, flow_a, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fa is None:
+                return {"ok": False, "error": f"flow {flow_a} not found"}
+            fb = self._read_obs_flow(tid, flow_b, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fb is None:
+                return {"ok": False, "error": f"flow {flow_b} not found"}
+            web_ops = load_surface_module("web", "ops")
+            diff = web_ops.diff_flows(fa, fb)
+            return {"ok": True, "flow_a": flow_a, "flow_b": flow_b, **diff}
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:

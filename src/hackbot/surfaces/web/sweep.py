@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import inspect
 import json
 import re
 from dataclasses import dataclass
@@ -11,15 +12,10 @@ from typing import Any, Callable
 
 from hackbot.core.store import HuntStore
 from hackbot.core.util import sha256_text
+from hackbot.surfaces.web.ops import diff_flows, has_genuine_state_change, is_silent_noop, mask_volatile
 
-HttpCallFn = Callable[[str, str, str, dict[str, Any] | str | None], dict[str, Any]]
+HttpCallFn = Callable[..., dict[str, Any]]
 
-# Fields whose values churn per-request (never a signal of a real authorization difference between actors).
-_VOLATILE_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:ts|time|timestamp|datetime|date|created|createdat|updated|updatedat|modified|"
-    r"expires?|exp|iat|nbf|nonce|csrf|xsrf|request_?id|req_?id|trace_?id|span_?id|correlation_?id|"
-    r"etag|last_?modified|session_?id|sid|jti|seq|cursor|version|revision)(?:$|_)|^(?:now|today|server_?time)$"
-)
 # Deterministic bogus path tokens so soft404 calibration is reproducible (no live randomness).
 _SOFT404_TOKENS = ("hb-nonexistent-9c3f1a", "hb-not-here-71d20e")
 
@@ -41,49 +37,15 @@ def receipt_body(reply: dict[str, Any]) -> str:
     return str(reply.get("preview") or "")
 
 
-def _mask_volatile(node: Any, depth: int = 0) -> Any:
-    if depth > 6:
-        return "<deep>"
-    if isinstance(node, dict):
-        return {k: ("<masked>" if isinstance(k, str) and _VOLATILE_KEY_RE.search(k) else _mask_volatile(v, depth + 1)) for k, v in node.items()}
-    if isinstance(node, list):
-        return [_mask_volatile(x, depth + 1) for x in node[:50]]
-    return node
-
-
 def body_signature(body: str) -> str:
     """Stable signature of a response body: masked-JSON for structured replies, whitespace-normalized for text."""
     s = (body or "").strip()
     if s[:1] in ("{", "["):
         try:
-            return sha256_text(json.dumps(_mask_volatile(json.loads(s)), sort_keys=True, ensure_ascii=True))
+            return sha256_text(json.dumps(mask_volatile(json.loads(s)), sort_keys=True, ensure_ascii=True))
         except (ValueError, TypeError):
             pass
     return sha256_text(" ".join(s.split()))
-
-
-_NOOP_ZERO_KEYS = ("affected", "updated", "deleted", "modified", "count", "rowsAffected", "changed")
-
-
-def is_silent_noop(method: str, status: int, body: str) -> bool:
-    """A state-changing verb that returns HTTP 200 but changed nothing (silent BFLA/BOLA tell)."""
-    if method.upper() not in ("POST", "PUT", "PATCH", "DELETE") or status != 200:
-        return False
-    s = (body or "").strip()
-    if s in ("", "{}", "[]", "null", "true"):
-        return True
-    if s.startswith("{"):
-        try:
-            obj = json.loads(s)
-        except ValueError:
-            return False
-        if isinstance(obj, dict):
-            if not obj:
-                return True
-            for k in _NOOP_ZERO_KEYS:
-                if k in obj and obj[k] in (0, False, None, []):
-                    return True
-    return False
 
 
 def graft_ids_into_body(base_body: Any, owner_objects: list[Any]) -> tuple[Any, list[dict[str, str]]]:
@@ -94,7 +56,7 @@ def graft_ids_into_body(base_body: Any, owner_objects: list[Any]) -> tuple[Any, 
             obj = json.loads(base_body)
         except ValueError:
             return base_body, []
-    elif isinstance(base_body, dict):
+    elif isinstance(base_body, (dict, list)):
         obj = json.loads(json.dumps(base_body))  # deep copy
     else:
         return base_body, []
@@ -110,8 +72,14 @@ def graft_ids_into_body(base_body: Any, owner_objects: list[Any]) -> tuple[Any, 
                 if isinstance(v, (dict, list)):
                     _walk(v, depth + 1)
                 elif k in by_field and str(v) != by_field[k]:
+                    new_val: Any = by_field[k]
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        try:
+                            new_val = int(by_field[k])
+                        except (ValueError, TypeError):
+                            new_val = by_field[k]
                     grafted.append({"field": str(k), "from": str(v), "to": by_field[k]})
-                    node[k] = by_field[k]
+                    node[k] = new_val
         elif isinstance(node, list):
             for item in node:
                 _walk(item, depth + 1)
@@ -306,11 +274,12 @@ class ParameterSweeper:
         from_actor: str = "user_a",
         as_actor: str = "user_b",
         verify_canary: bool = True,
+        readback_url: str | None = None,
     ) -> dict[str, Any]:
-        """Graft `from_actor`'s foreign-key IDs into the request body, send it as `as_actor`, and read back
-        for `from_actor`'s canary (the gateway's `CANARY_LEAK` signal confirms cross-tenant reach)."""
+        """Graft `from_actor`'s foreign-key IDs into the request body, send it as `as_actor`, filter
+        silent 200 no-ops via `ops.is_silent_noop()`, and optionally diff `from_actor`'s read-back."""
         owner_objs = self.store.list_actor_objects(target_id, actor=from_actor)
-        # Preserve dict JSON payloads so http_caller infers Content-Type: application/json cleanly
+        # Preserve dict/list JSON payloads so http_caller infers Content-Type: application/json cleanly
         parsed_base = base_body
         if isinstance(base_body, str) and base_body.lstrip().startswith(("{", "[")):
             try:
@@ -328,8 +297,16 @@ class ParameterSweeper:
                 "error": None,
                 "signals": [],
                 "skipped": True,
+                "silent_noop": False,
                 "cross_tenant_write": None,
             }
+        rb_before_reply: dict[str, Any] | None = None
+        rb_before_body: str | None = None
+        if readback_url:
+            rb_before_reply = http_caller(from_actor, "GET", readback_url, None)
+            if 200 <= int(rb_before_reply.get("status", 0)) < 300:
+                rb_before_body = receipt_body(rb_before_reply)
+
         reply = http_caller(as_actor, base_method, base_url, grafted_body)
         out: dict[str, Any] = {
             "from_actor": from_actor,
@@ -341,16 +318,47 @@ class ParameterSweeper:
         }
         if reply.get("ok") is False and reply.get("flow_id") is None:
             out["status"] = None
+            out["silent_noop"] = False
             return out
         status = int(reply.get("status", 0))
+        rbody = receipt_body(reply)
+        signals = [str(s) for s in (reply.get("signals") or [])]
+        silent_noop = ("EMPTY_200_NOOP" in signals) or is_silent_noop(base_method, status, rbody)
         out["status"] = status
-        canary_signals = [s for s in reply.get("signals", []) if str(s).startswith("CANARY_LEAK")]
+        out["silent_noop"] = silent_noop
+
+        readback_changed: bool | None = None
+        if readback_url and 200 <= status < 300 and not silent_noop:
+            rb_after_reply = http_caller(from_actor, "GET", readback_url, None)
+            rb_after_status = int(rb_after_reply.get("status", 0))
+            rb_after_body = receipt_body(rb_after_reply) if 200 <= rb_after_status < 300 else None
+            if rb_after_status == 404:
+                readback_changed = base_method.upper() == "DELETE" and rb_before_body is not None
+            else:
+                readback_changed = has_genuine_state_change(rb_before_body, rb_after_body)
+            out["readback_flow_id"] = rb_after_reply.get("flow_id")
+            out["readback_changed"] = readback_changed
+            if rb_before_reply is not None and rb_before_body is not None and rb_after_body is not None:
+                out["readback_diff"] = diff_flows(
+                    {**rb_before_reply, "body": rb_before_body},
+                    {**rb_after_reply, "body": rb_after_body},
+                )
+
+        canary_signals = [s for s in signals if s.startswith("CANARY_LEAK")]
         if verify_canary:
             out["canary_leak"] = bool(canary_signals)
             out["canary_signals"] = canary_signals
-            out["cross_tenant_write"] = bool(canary_signals) or (
-                base_method.upper() in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 300 and bool(grafted_fields)
+            is_write_2xx = (
+                base_method.upper() in ("POST", "PUT", "PATCH", "DELETE")
+                and 200 <= status < 300
+                and bool(grafted_fields)
             )
+            if silent_noop:
+                out["cross_tenant_write"] = False
+            elif readback_url is not None:
+                out["cross_tenant_write"] = bool(canary_signals) or (is_write_2xx and bool(readback_changed))
+            else:
+                out["cross_tenant_write"] = bool(canary_signals) or is_write_2xx
         return out
 
     # --------------------------------------------------------- v8 soft404
@@ -703,14 +711,16 @@ class ParameterSweeper:
         stopped_reason: str | None = None
         for u in urls:
             res = self.authz_matrix(target_id, u, http_caller, method="GET", actors=actors)
-            results.append(res)
             mat = res.get("matrix") or {}
-            if any(
+            is_susp = any(
                 isinstance(v, dict) and v.get("same_as_owner")
                 for act, v in mat.items()
                 if act != owner_actor
-            ):
+            )
+            if is_susp:
                 suspicious.append(res)
+            else:
+                results.append(res)
             for v in mat.values():
                 if isinstance(v, dict) and v.get("error"):
                     err = str(v["error"])
@@ -720,12 +730,13 @@ class ParameterSweeper:
             if stopped_reason:
                 break
 
+        checked = len(suspicious) + len(results)
         return {
             "ok": True,
             "auto_surface": True,
             "actors": list(actors),
             "endpoints_discovered": len(urls),
-            "endpoints_checked": len(results),
+            "endpoints_checked": checked,
             "suspicious_count": len(suspicious),
             "suspicious": suspicious,
             "results": results,
@@ -733,7 +744,7 @@ class ParameterSweeper:
                 {
                     "stopped_reason": stopped_reason,
                     "incomplete": True,
-                    "warning": f"INCOMPLETE: auto authz-matrix stopped early ({stopped_reason}) after {len(results)}/{len(urls)} endpoints",
+                    "warning": f"INCOMPLETE: auto authz-matrix stopped early ({stopped_reason}) after {checked}/{len(urls)} endpoints",
                 }
                 if stopped_reason
                 else {}
@@ -802,7 +813,7 @@ class ParameterSweeper:
                     parsed_body = json.loads(req_body)
                 except ValueError:
                     continue
-            if not isinstance(parsed_body, dict):
+            if not isinstance(parsed_body, (dict, list)):
                 continue
             _grafted_obj, grafted_fields = graft_ids_into_body(parsed_body, owner_objs)
             if not grafted_fields:
@@ -832,21 +843,23 @@ class ParameterSweeper:
             res["source_flow_id"] = src_fid
             res["url"] = url
             res["method"] = meth
-            results.append(res)
             if res.get("cross_tenant_write") or res.get("canary_leak"):
                 suspicious.append(res)
+            else:
+                results.append(res)
             err = str(res.get("error") or "")
             if err and any(k in err for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
                 stopped_reason = err
                 break
 
+        checked = len(suspicious) + len(results)
         return {
             "ok": True,
             "auto_surface": True,
             "from_actor": from_actor,
             "as_actor": as_actor,
             "endpoints_discovered": len(candidates),
-            "endpoints_checked": len(results),
+            "endpoints_checked": checked,
             "suspicious_count": len(suspicious),
             "suspicious": suspicious,
             "results": results,
@@ -854,7 +867,7 @@ class ParameterSweeper:
                 {
                     "stopped_reason": stopped_reason,
                     "incomplete": True,
-                    "warning": f"INCOMPLETE: auto fk-graft stopped early ({stopped_reason}) after {len(results)}/{len(candidates)} write flows",
+                    "warning": f"INCOMPLETE: auto fk-graft stopped early ({stopped_reason}) after {checked}/{len(candidates)} write flows",
                 }
                 if stopped_reason
                 else {}
@@ -1097,6 +1110,26 @@ def mine_parameters(
     if location in ("json", "form") and eff_method == "GET":
         eff_method = "POST"
 
+    _form_hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+    _form_hdr_mode: str = "none"
+    try:
+        _sig = inspect.signature(http_caller)
+        _params = list(_sig.parameters.values())
+        _names = set(_sig.parameters.keys())
+        if "extra_headers" in _names:
+            _form_hdr_mode = "kw_extra_headers"
+        elif "headers" in _names:
+            _form_hdr_mode = "kw_headers"
+        elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _params):
+            _form_hdr_mode = "kw_extra_headers"
+        elif (
+            sum(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD) for p in _params) >= 5
+            or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in _params)
+        ):
+            _form_hdr_mode = "pos5"
+    except (TypeError, ValueError):
+        _form_hdr_mode = "none"
+
     def _call_with(batch: dict[str, str]) -> dict[str, Any]:
         if location == "query":
             pu = urlparse(url)
@@ -1107,7 +1140,14 @@ def mine_parameters(
         payload = dict(base_body or {})
         payload.update(batch)
         if location == "form":
-            return http_caller(actor, eff_method, url, urlencode(payload))
+            encoded = urlencode(payload)
+            if _form_hdr_mode == "kw_extra_headers":
+                return http_caller(actor, eff_method, url, encoded, extra_headers=dict(_form_hdrs))
+            if _form_hdr_mode == "kw_headers":
+                return http_caller(actor, eff_method, url, encoded, headers=dict(_form_hdrs))
+            if _form_hdr_mode == "pos5":
+                return http_caller(actor, eff_method, url, encoded, dict(_form_hdrs))
+            return http_caller(actor, eff_method, url, encoded)
         return http_caller(actor, eff_method, url, payload)
 
     def _early_abort(

@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 from hackbot.core.models import Fact
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, utc_now_iso
-from hackbot.surfaces.web.ops import _is_empty_200_noop
+from hackbot.surfaces.web.ops import diff_flows, has_genuine_state_change, is_silent_noop
 from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS
 from hackbot.surfaces.web.sweep import receipt_body
 
@@ -239,8 +239,10 @@ def _is_genuine_transition(
     *,
     readback_before: str | None = None,
     readback_after: str | None = None,
+    readback_after_status: int | None = None,
+    readback_content_type: str = "",
 ) -> bool:
-    """Confirm a real 2xx state transition, strictly filtering HTTP-200 silent no-ops."""
+    """Confirm a real 2xx state transition, filtering HTTP-200 silent no-ops and failing closed on 404 read-backs."""
     if reply.get("ok") is False and reply.get("flow_id") is None:
         return False
     status = int(reply.get("status", 0))
@@ -250,11 +252,14 @@ def _is_genuine_transition(
     if "EMPTY_200_NOOP" in signals:
         return False
     body = receipt_body(reply)
-    if _is_empty_200_noop(method, status, body):
+    if is_silent_noop(method, status, body):
         return False
-    # If read-back before and after were both captured, require observable state change!
+    # Fail closed on unexpected 404 read-backs (except DELETE verbs, where 404 after prior 2xx confirms deletion).
+    if readback_after_status == 404:
+        return method.upper() == "DELETE" and readback_before is not None
+    # If read-back before and after were both captured, require structural masked state change!
     if readback_before is not None and readback_after is not None:
-        return readback_after.strip() != readback_before.strip()
+        return has_genuine_state_change(readback_before, readback_after, content_type=readback_content_type)
     return True
 
 
@@ -265,13 +270,44 @@ def _mint_fresh_step1(step1: dict[str, Any], actor: str, caller: CallerFn) -> tu
     return fresh_id, resp
 
 
-def _readback(url: str | None, actor: str, caller: CallerFn) -> tuple[str | None, str | None]:
+def _readback(url: str | None, actor: str, caller: CallerFn) -> tuple[str | None, str | None, int | None, dict[str, Any] | None]:
     if not url:
-        return None, None
+        return None, None, None, None
     resp = caller(actor, "GET", url, None)
-    if 200 <= int(resp.get("status", 0)) < 300:
-        return receipt_body(resp), resp.get("flow_id")
-    return None, resp.get("flow_id")
+    if resp.get("ok") is False and resp.get("flow_id") is None:
+        return None, None, None, resp
+    status = int(resp.get("status", 0))
+    if 200 <= status < 300:
+        body = receipt_body(resp)
+        return body, resp.get("flow_id"), status, {**resp, "body": body}
+    return None, resp.get("flow_id"), status, resp
+
+
+def _compute_readback_diff(
+    before_resp: dict[str, Any] | None,
+    after_resp: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if before_resp is None or after_resp is None:
+        return None
+    return diff_flows(before_resp, after_resp)
+
+
+def _replay_intermediate_steps(
+    intermediate_steps: list[dict[str, Any]],
+    seed_id: str,
+    fresh_id: str,
+    actor: str,
+    caller: CallerFn,
+) -> list[str]:
+    """Replay `steps[1:-1]` as `actor` with `seed_id -> fresh_id` substituted before invoking the final step."""
+    flow_ids: list[str] = []
+    for mid in intermediate_steps:
+        u_mid = _substitute_id(str(mid["url"]), seed_id, fresh_id) or str(mid["url"])
+        b_mid = _substitute_id(mid.get("request_body"), seed_id, fresh_id)
+        r_mid = caller(actor, str(mid["method"]), u_mid, b_mid)
+        if r_mid.get("flow_id"):
+            flow_ids.append(str(r_mid["flow_id"]))
+    return flow_ids
 
 
 class WorkflowBreaker:
@@ -321,13 +357,17 @@ class WorkflowBreaker:
             fresh_id, s1_resp = _mint_fresh_step1(step1, owner_actor, caller)
             if fresh_id:
                 rb_url = _rb_url(fresh_id)
-                rb_before, _ = _readback(rb_url, owner_actor, caller)
+                rb_before, _, _, rb_before_resp = _readback(rb_url, owner_actor, caller)
                 u_final = _substitute_id(str(step_last["url"]), seed_id, fresh_id) or str(step_last["url"])
                 b_final = _substitute_id(step_last.get("request_body"), seed_id, fresh_id)
                 s_final = caller(owner_actor, str(step_last["method"]), u_final, b_final)
-                rb_after, rb_flow = _readback(rb_url, owner_actor, caller)
+                rb_after, rb_flow, rb_after_status, rb_after_resp = _readback(rb_url, owner_actor, caller)
                 broken = _is_genuine_transition(
-                    s_final, str(step_last["method"]), readback_before=rb_before, readback_after=rb_after
+                    s_final,
+                    str(step_last["method"]),
+                    readback_before=rb_before,
+                    readback_after=rb_after,
+                    readback_after_status=rb_after_status,
                 )
                 sig = "WORKFLOW_BROKEN:step_skip" if broken else None
                 if sig:
@@ -341,6 +381,7 @@ class WorkflowBreaker:
                         "step1_flow_id": s1_resp.get("flow_id"),
                         "final_flow_id": s_final.get("flow_id"),
                         "readback_flow_id": rb_flow,
+                        "readback_diff": _compute_readback_diff(rb_before_resp, rb_after_resp),
                     }
                 )
 
@@ -352,9 +393,9 @@ class WorkflowBreaker:
             b2 = _substitute_id(step2.get("request_body"), seed_id, fresh_id2)
             rb_url2 = _rb_url(fresh_id2)
             r2_first = caller(owner_actor, str(step2["method"]), u2, b2)
-            rb_mid, _ = _readback(rb_url2, owner_actor, caller)
+            rb_mid, _, _, rb_mid_resp = _readback(rb_url2, owner_actor, caller)
             r2_second = caller(owner_actor, str(step2["method"]), u2, b2)
-            rb_after2, rb_flow2 = _readback(rb_url2, owner_actor, caller)
+            rb_after2, rb_flow2, rb_after2_status, rb_after2_resp = _readback(rb_url2, owner_actor, caller)
             # Only broken if the SECOND replay ALSO succeeds AND mutates state (not an idempotent 200 or 409!)
             broken_ooo = (
                 200 <= int(r2_first.get("status", 0)) < 300
@@ -363,8 +404,9 @@ class WorkflowBreaker:
                     str(step2["method"]),
                     readback_before=rb_mid,
                     readback_after=rb_after2,
+                    readback_after_status=rb_after2_status,
                 )
-                and (rb_mid is not None and rb_after2 is not None and rb_after2.strip() != rb_mid.strip())
+                and (rb_mid is not None and rb_after2 is not None and has_genuine_state_change(rb_mid, rb_after2))
             )
             sig = "WORKFLOW_BROKEN:out_of_order" if broken_ooo else None
             if sig:
@@ -379,20 +421,28 @@ class WorkflowBreaker:
                     "step1_flow_id": s1_resp2.get("flow_id"),
                     "second_flow_id": r2_second.get("flow_id"),
                     "readback_flow_id": rb_flow2,
+                    "readback_diff": _compute_readback_diff(rb_mid_resp, rb_after2_resp),
                 }
             )
 
-        # 3. Replay-After-Revoke: Step 1 (owner) -> Step N under revoked/unauth actor
+        intermediate_steps = steps[1:-1]
+
+        # 3. Replay-After-Revoke: Step 1..N-1 (owner) -> Step N under revoked/unauth actor
         fresh_id3, s1_resp3 = _mint_fresh_step1(step1, owner_actor, caller)
         if fresh_id3:
+            _replay_intermediate_steps(intermediate_steps, seed_id, fresh_id3, owner_actor, caller)
             rb_url3 = _rb_url(fresh_id3)
-            rb_before3, _ = _readback(rb_url3, owner_actor, caller)
+            rb_before3, _, _, rb_before3_resp = _readback(rb_url3, owner_actor, caller)
             u_rev = _substitute_id(str(step_last["url"]), seed_id, fresh_id3) or str(step_last["url"])
             b_rev = _substitute_id(step_last.get("request_body"), seed_id, fresh_id3)
             s_rev = caller(revoked_actor, str(step_last["method"]), u_rev, b_rev)
-            rb_after3, rb_flow3 = _readback(rb_url3, owner_actor, caller)
+            rb_after3, rb_flow3, rb_after3_status, rb_after3_resp = _readback(rb_url3, owner_actor, caller)
             broken_rev = _is_genuine_transition(
-                s_rev, str(step_last["method"]), readback_before=rb_before3, readback_after=rb_after3
+                s_rev,
+                str(step_last["method"]),
+                readback_before=rb_before3,
+                readback_after=rb_after3,
+                readback_after_status=rb_after3_status,
             )
             sig = "WORKFLOW_BROKEN:replay_after_revoke" if broken_rev else None
             if sig:
@@ -407,20 +457,26 @@ class WorkflowBreaker:
                     "step1_flow_id": s1_resp3.get("flow_id"),
                     "replay_flow_id": s_rev.get("flow_id"),
                     "readback_flow_id": rb_flow3,
+                    "readback_diff": _compute_readback_diff(rb_before3_resp, rb_after3_resp),
                 }
             )
 
-        # 4. Mid-Flow Actor Swap: owner_actor runs Step 1 -> probe_actor (user_b) submits Step 2/N with owner's fresh ID
+        # 4. Mid-Flow Actor Swap: owner_actor runs Step 1..N-1 -> probe_actor (user_b) submits Step N with owner's fresh ID
         fresh_id4, s1_resp4 = _mint_fresh_step1(step1, owner_actor, caller)
         if fresh_id4:
+            _replay_intermediate_steps(intermediate_steps, seed_id, fresh_id4, owner_actor, caller)
             rb_url4 = _rb_url(fresh_id4)
-            rb_before4, _ = _readback(rb_url4, owner_actor, caller)
+            rb_before4, _, _, rb_before4_resp = _readback(rb_url4, owner_actor, caller)
             u_swap = _substitute_id(str(step_last["url"]), seed_id, fresh_id4) or str(step_last["url"])
             b_swap = _substitute_id(step_last.get("request_body"), seed_id, fresh_id4)
             s_swap = caller(probe_actor, str(step_last["method"]), u_swap, b_swap)
-            rb_after4, rb_flow4 = _readback(rb_url4, owner_actor, caller)
+            rb_after4, rb_flow4, rb_after4_status, rb_after4_resp = _readback(rb_url4, owner_actor, caller)
             broken_swap = _is_genuine_transition(
-                s_swap, str(step_last["method"]), readback_before=rb_before4, readback_after=rb_after4
+                s_swap,
+                str(step_last["method"]),
+                readback_before=rb_before4,
+                readback_after=rb_after4,
+                readback_after_status=rb_after4_status,
             )
             sig = "WORKFLOW_BROKEN:mid_flow_actor_swap" if broken_swap else None
             if sig:
@@ -436,6 +492,7 @@ class WorkflowBreaker:
                     "step1_flow_id": s1_resp4.get("flow_id"),
                     "swap_flow_id": s_swap.get("flow_id"),
                     "readback_flow_id": rb_flow4,
+                    "readback_diff": _compute_readback_diff(rb_before4_resp, rb_after4_resp),
                 }
             )
 

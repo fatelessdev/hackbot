@@ -946,6 +946,21 @@
 
 ---
 
+## Turn 68 — Consolidate Diff & No-Op Helpers in `ops.py`, Expose `hb obs diff`, and Fix Sweep/Workflow/Race Defects
+- **Primary Evidence:**
+  1. `docs/specs/tasks.md` D1 structural flow differ remained unimplemented, while `surfaces/web/ops.py` (`_VOLATILE_JSON_KEY_RE`, `_is_empty_200_noop`), `surfaces/web/sweep.py` (`_VOLATILE_KEY_RE`, `_mask_volatile`, `is_silent_noop`), and `surfaces/web/race.py` (`_is_negative_noop_2xx`) carried three divergent volatile-key/no-op implementations, and `extract_semantic_units()` inspected only `v[0]`/`node[0]`.
+  2. `_op_sweep` in `gateway/server.py` dropped `body=req_body` for `authz_matrix()` and `error_precedence()`; `graft_ids_into_body()` coerced `int` foreign keys to `str` and rejected top-level JSON lists; `fk_graft()` flagged `200 {}` no-ops as `cross_tenant_write: True`; auto-surface sweeps duplicated flagged entries across `suspicious` and `results`; `mine_parameters(..., location="form")` relied on an external wrapper for `Content-Type: application/x-www-form-urlencoded`.
+  3. `workflow.py` used raw string read-back comparisons, failed open on unexpected 404 read-backs, and skipped `steps[1:-1]` on `replay_after_revoke` and `mid_flow_actor_swap`; `race.py` set `_race_cooldown` before `assemble_session_headers()` and serialized dict/list bodies via `str(body)` instead of `json.dumps()`.
+- **Changes Applied (Zero Fallbacks, Zero New Top-Level Gateway Ops, AST-Boundary-Clean):**
+  1. **Consolidated `surfaces/web/ops.py`:** Defined single canonical `VOLATILE_KEY_RE`, `mask_volatile()`, `is_silent_noop()`, `diff_flows()`, and `has_genuine_state_change()`; deleted all duplicate regexes and no-op detectors from `sweep.py` and `race.py`; upgraded `extract_semantic_units()` to inspect bounded array elements beyond `[0]` while preserving monotonic `proxy.py` baselines.
+  2. **Exposed `hb obs diff <flow_a> <flow_b>` (`gateway/server.py`, `cli.py`):** Added `action == "diff"` in `_op_obs` using `_read_obs_flow()` + `load_surface_module("web", "ops")` (preserving `tests/test_architecture_boundaries.py`), wired CLI subcommand `hb obs diff`, and updated `skills/bb-web-{hunt,verify}/SKILL.md` + `docs/specs/tasks.md`.
+  3. **Fixed Sweep, Workflow & Race Plumbing (`gateway/server.py`, `surfaces/web/{sweep,workflow,race}.py`):** Forwarded `body=req_body` to `authz_matrix()` and `error_precedence()`; preserved `int` foreign keys (excluding `bool`) and top-level lists in `graft_ids_into_body()`; added `is_silent_noop()` and optional read-back diffing to `fk_graft()`; deduplicated `suspicious` vs `results` in `authz_matrix_auto_surface()` and `fk_graft_auto_surface()`; attached `Content-Type: application/x-www-form-urlencoded` directly inside `mine_parameters(..., location="form")`; updated `WorkflowBreaker` to mask-diff read-backs, fail closed on unexpected 404s (except `DELETE`), attach `readback_diff`, and replay `steps[1:-1]` as `owner_actor` before `step_last`; moved `race.py` cooldown after `assemble_session_headers()` and serialized structured bodies with `json.dumps(body).encode("utf-8")` + `Content-Type: application/json`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `pytest -q tests/test_architecture_boundaries.py tests/test_spec_parity.py tests/web/test_obs_diff_and_helpers.py tests/web/test_workflow_breaker.py` and full compatible web/gateway/core/runtime suites pass with zero regressions; (2) `rg` confirms only one `VOLATILE_KEY_RE` and one `is_silent_noop()` in `src/hackbot/surfaces/web/ops.py` with zero duplicates in `sweep.py` or `race.py`; (3) all `skills/bb-web-*/SKILL.md` remain within Droid budgets (`<= 55`/`<= 30` lines, `<= 200`-char descriptions).
+  - **FAIL:** Any red test, any AST boundary violation, any duplicate volatile-key regex or no-op detector, or any frozen-zone modification.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

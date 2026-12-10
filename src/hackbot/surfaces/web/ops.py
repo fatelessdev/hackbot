@@ -40,6 +40,16 @@ _ID_KEY_RE = re.compile(
 )
 _SESSION_COOKIE_RE = re.compile(r"(?:^|[\s;,])(session|sess|sid|token|auth|jwt|csrf|access_token)=", re.I)
 _NOOP_ZERO_KEYS = ("affected", "updated", "deleted", "modified", "count", "rowsAffected", "changed")
+_NOOP_FALSE_KEYS: frozenset[str] = frozenset(
+    {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
+)
+
+# Canonical volatile-field matcher shared across flow diffing, sweep masking, and semantic extraction.
+VOLATILE_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:ts|time|timestamp|datetime|date|created|createdat|updated|updatedat|modified|"
+    r"expires?|exp|iat|nbf|nonce|csrf|xsrf|request_?id|req_?id|trace_?id|span_?id|correlation_?id|"
+    r"etag|last_?modified|session_?id|sid|jti|seq|cursor|version|revision)(?:$|_)|^(?:now|today|server_?time)$"
+)
 
 
 _SUBMISSION_KNOWN_KEYS: frozenset[str] = frozenset(
@@ -222,11 +232,30 @@ def _hdr_lookup(headers: dict[str, Any], name: str) -> str | None:
     return None
 
 
-def _is_empty_200_noop(method: str, status: int, body: str) -> bool:
+def mask_volatile(node: Any, depth: int = 0, *, max_depth: int = 6, max_list: int = 50) -> Any:
+    """Recursively mask volatile JSON keys (timestamps, request IDs, nonces, etags) across dicts and bounded lists."""
+    if depth > max_depth:
+        return "<deep>"
+    if isinstance(node, dict):
+        return {
+            k: (
+                "<masked>"
+                if isinstance(k, str) and VOLATILE_KEY_RE.search(k)
+                else mask_volatile(v, depth + 1, max_depth=max_depth, max_list=max_list)
+            )
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [mask_volatile(x, depth + 1, max_depth=max_depth, max_list=max_list) for x in node[:max_list]]
+    return node
+
+
+def is_silent_noop(method: str, status: int, body: str) -> bool:
+    """Canonical detector for state-changing HTTP 200 responses that performed no actual mutation."""
     if method.upper() not in ("POST", "PUT", "PATCH", "DELETE") or status != 200:
         return False
-    s = body.strip()
-    if s in ("", "{}", "[]", "null", "true"):
+    s = (body or "").strip()
+    if s in ("", "{}", "[]", "null", "true", "false"):
         return True
     if s.startswith("{"):
         try:
@@ -239,6 +268,8 @@ def _is_empty_200_noop(method: str, status: int, body: str) -> bool:
             for k in _NOOP_ZERO_KEYS:
                 if k in obj and obj[k] in (0, False, None, []):
                     return True
+            if any(k in obj and obj[k] is False for k in _NOOP_FALSE_KEYS):
+                return True
             data = obj.get("data")
             if isinstance(data, dict) and data and all(v in (None, False, 0, [], {}) for v in data.values()):
                 return True
@@ -272,7 +303,7 @@ def compute_auto_signals(
                     signals.append(tag)
 
     # 2. EMPTY_200_NOOP on state-changing verb
-    if _is_empty_200_noop(method, status, resp_body):
+    if is_silent_noop(method, status, resp_body):
         signals.append("EMPTY_200_NOOP")
 
     # 3. SAME_BODY_AS_OWNER (non-trivial 200 matching user_a on same endpoint)
@@ -399,10 +430,6 @@ _HTML_HIDDEN_INPUT_RE = re.compile(r"(?i)<input\b[^>]*type=[\"']hidden[\"'][^>]*
 _HTML_BLOCK_BREAK_RE = re.compile(r"(?i)</?(?:p|div|li|tr|td|th|h[1-6]|br|section|article|main|header|footer|pre)\b[^>]*>")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _HTML_HREF_RE = re.compile(r"""(?i)\b(?:href|action)=["']([^"'#]{1,200})["']""")
-_VOLATILE_JSON_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:ts|time|timestamp|datetime|date|created|createdat|updated|updatedat|modified|"
-    r"expires?|exp|iat|nbf|nonce|csrf|xsrf|request_?id|req_?id|trace_?id|span_?id|etag|jti|seq|cursor)(?:$|_)"
-)
 _ROLE_ENUM_JSON_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:role|roles|status|state|tier|plan|level|scope|scopes|perm|perms|permission|permissions|access|privilege|kind|type)(?:$|_)"
 )
@@ -462,7 +489,7 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
                 if isinstance(node, dict):
                     for k, v in node.items():
                         ks = str(k)
-                        if _VOLATILE_JSON_KEY_RE.search(ks):
+                        if VOLATILE_KEY_RE.search(ks):
                             continue
                         p = f"{prefix}.{ks}" if prefix else ks
                         if isinstance(v, dict):
@@ -471,8 +498,17 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
                         elif isinstance(v, list):
                             st = "nonempty" if len(v) > 0 else "empty"
                             _add_unit(f"json:{p}:list={st}", f"{p}=[{len(v)} items]")
-                            if v:
-                                _walk(v[0], f"{p}[]", depth + 1)
+                            for item in v[:20]:
+                                if len(units) >= 120:
+                                    break
+                                if isinstance(item, (dict, list)):
+                                    _walk(item, f"{p}[]", depth + 1)
+                                elif isinstance(item, bool):
+                                    _add_unit(f"json:{p}[]:bool={str(item).lower()}", f"{p}[]={str(item).lower()}")
+                                elif item is not None and _ROLE_ENUM_JSON_KEY_RE.search(ks):
+                                    ivs = str(item).strip()
+                                    if ivs and len(ivs) <= 40:
+                                        _add_unit(f"json:{p}[]={_norm_unit_template(ivs).lower()}", f"{p}[]={ivs}")
                         elif isinstance(v, bool):
                             _add_unit(f"json:{p}:bool={str(v).lower()}", f"{p}={str(v).lower()}")
                         elif v is None or (isinstance(v, str) and not v.strip()):
@@ -486,8 +522,11 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
                 elif isinstance(node, list):
                     st = "nonempty" if len(node) > 0 else "empty"
                     _add_unit(f"json:{prefix or 'root'}:list={st}", f"{prefix or 'root'}=[{len(node)} items]")
-                    if node:
-                        _walk(node[0], f"{prefix}[]", depth + 1)
+                    for item in node[:20]:
+                        if len(units) >= 120:
+                            break
+                        if isinstance(item, (dict, list)):
+                            _walk(item, f"{prefix}[]", depth + 1)
 
             _walk(parsed)
             return units, []
@@ -556,6 +595,196 @@ def compute_response_delta(
     if new_links:
         out["new_links"] = new_links[:6]
     return out or None
+
+
+def _extract_flow_parts(flow: dict[str, Any]) -> tuple[int | None, str, dict[str, str], str]:
+    """Normalize either a `_read_obs_flow` bundle or a flat response dict into `(status, content_type, headers, body)`."""
+    if not isinstance(flow, dict):
+        return None, "", {}, ""
+    inner = flow.get("flow") if isinstance(flow.get("flow"), dict) else flow
+    obs = flow.get("observation") if isinstance(flow.get("observation"), dict) else {}
+    raw_status = inner.get("status", obs.get("status", flow.get("status")))
+    status = int(raw_status) if raw_status is not None else None
+    raw_hdrs = inner.get("response_headers")
+    if not isinstance(raw_hdrs, dict):
+        raw_hdrs = inner.get("headers") if isinstance(inner.get("headers"), dict) else {}
+    cleaned_hdrs = strip_cdn_noise_headers(raw_hdrs)
+    headers = {str(k).lower(): str(v) for k, v in cleaned_hdrs.items()}
+    ct = str(inner.get("content_type") or obs.get("content_type") or headers.get("content-type") or "")
+    raw_body = inner.get("response_body") if "response_body" in inner else inner.get("body")
+    if raw_body is None:
+        body = ""
+    elif isinstance(raw_body, str):
+        body = raw_body
+    else:
+        body = json.dumps(raw_body, sort_keys=True, ensure_ascii=True)
+    return status, ct, headers, body
+
+
+def _try_parse_json(body: str) -> tuple[bool, Any]:
+    s = (body or "").strip()
+    if s[:1] not in ("{", "["):
+        return False, None
+    try:
+        return True, json.loads(s)
+    except ValueError:
+        return False, None
+
+
+def _diff_json_nodes(
+    a: Any,
+    b: Any,
+    *,
+    path: str,
+    added_keys: dict[str, Any],
+    changed_values: dict[str, dict[str, Any]],
+    removed_keys: dict[str, Any],
+    max_list: int,
+    max_diffs: int,
+) -> None:
+    if len(added_keys) + len(changed_values) + len(removed_keys) >= max_diffs:
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a.keys()) | set(b.keys()), key=str):
+            if len(added_keys) + len(changed_values) + len(removed_keys) >= max_diffs:
+                return
+            p = f"{path}.{k}" if path else str(k)
+            if k not in a:
+                added_keys[p] = b[k]
+            elif k not in b:
+                removed_keys[p] = a[k]
+            else:
+                _diff_json_nodes(
+                    a[k],
+                    b[k],
+                    path=p,
+                    added_keys=added_keys,
+                    changed_values=changed_values,
+                    removed_keys=removed_keys,
+                    max_list=max_list,
+                    max_diffs=max_diffs,
+                )
+        return
+    if isinstance(a, list) and isinstance(b, list):
+        limit = min(max(len(a), len(b)), max_list)
+        for i in range(limit):
+            if len(added_keys) + len(changed_values) + len(removed_keys) >= max_diffs:
+                return
+            p = f"{path}[{i}]"
+            if i >= len(a):
+                added_keys[p] = b[i]
+            elif i >= len(b):
+                removed_keys[p] = a[i]
+            else:
+                _diff_json_nodes(
+                    a[i],
+                    b[i],
+                    path=p,
+                    added_keys=added_keys,
+                    changed_values=changed_values,
+                    removed_keys=removed_keys,
+                    max_list=max_list,
+                    max_diffs=max_diffs,
+                )
+        return
+    if (type(a) is bool) != (type(b) is bool) or a != b:
+        changed_values[path or "$"] = {"before": a, "after": b}
+
+
+def diff_flows(
+    flow_a: dict[str, Any],
+    flow_b: dict[str, Any],
+    *,
+    max_list: int = 50,
+    max_diffs: int = 100,
+) -> dict[str, Any]:
+    """Structurally diff two HTTP flows across masked JSON trees/arrays, HTML semantic blocks/links, and headers."""
+    status_a, ct_a, hdrs_a, body_a = _extract_flow_parts(flow_a)
+    status_b, ct_b, hdrs_b, body_b = _extract_flow_parts(flow_b)
+
+    header_diffs: dict[str, dict[str, Any]] = {}
+    for hk in sorted(set(hdrs_a.keys()) | set(hdrs_b.keys())):
+        va = hdrs_a.get(hk)
+        vb = hdrs_b.get(hk)
+        if va != vb:
+            header_diffs[hk] = {"before": va, "after": vb}
+
+    added_keys: dict[str, Any] = {}
+    changed_values: dict[str, dict[str, Any]] = {}
+    removed_keys: dict[str, Any] = {}
+    html_diff: dict[str, list[str]] = {
+        "added_lines": [],
+        "removed_lines": [],
+        "added_links": [],
+        "removed_links": [],
+    }
+
+    ok_a, json_a = _try_parse_json(body_a)
+    ok_b, json_b = _try_parse_json(body_b)
+    if ok_a and ok_b:
+        masked_a = mask_volatile(json_a, max_list=max_list)
+        masked_b = mask_volatile(json_b, max_list=max_list)
+        _diff_json_nodes(
+            masked_a,
+            masked_b,
+            path="",
+            added_keys=added_keys,
+            changed_values=changed_values,
+            removed_keys=removed_keys,
+            max_list=max_list,
+            max_diffs=max_diffs,
+        )
+    else:
+        units_a, links_a = extract_semantic_units(body_a, ct_a)
+        units_b, links_b = extract_semantic_units(body_b, ct_b)
+        ua_keys = {t for t, _ in units_a}
+        ub_keys = {t for t, _ in units_b}
+        la_keys = {t for t, _ in links_a}
+        lb_keys = {t for t, _ in links_b}
+        html_diff["added_lines"] = [d for t, d in units_b if t not in ua_keys][:max_diffs]
+        html_diff["removed_lines"] = [d for t, d in units_a if t not in ub_keys][:max_diffs]
+        html_diff["added_links"] = [d for t, d in links_b if t not in la_keys][:max_diffs]
+        html_diff["removed_links"] = [d for t, d in links_a if t not in lb_keys][:max_diffs]
+
+    status_changed = status_a != status_b
+    has_html = any(bool(v) for v in html_diff.values())
+    changed = bool(status_changed or added_keys or changed_values or removed_keys or has_html or header_diffs)
+    return {
+        "status_before": status_a,
+        "status_after": status_b,
+        "status_changed": status_changed,
+        "added_keys": added_keys,
+        "changed_values": changed_values,
+        "removed_keys": removed_keys,
+        "html_diff": html_diff,
+        "header_diffs": header_diffs,
+        "changed": changed,
+    }
+
+
+def has_genuine_state_change(
+    before_body: str | None,
+    after_body: str | None,
+    *,
+    content_type: str = "",
+) -> bool:
+    """Return True iff `after_body` differs structurally from `before_body` after volatile-field masking."""
+    if before_body is None or after_body is None:
+        return False
+    diff = diff_flows(
+        {"body": before_body, "content_type": content_type},
+        {"body": after_body, "content_type": content_type},
+    )
+    if diff["added_keys"] or diff["changed_values"] or diff["removed_keys"] or any(diff["html_diff"].values()):
+        return True
+    ok_a, _ = _try_parse_json(before_body)
+    ok_b, _ = _try_parse_json(after_body)
+    if ok_a and ok_b:
+        return False
+    # For short plain-text bodies (non-JSON, non-HTML) below semantic-unit length floor, fall back to normalized text.
+    if "<" not in before_body and "<" not in after_body:
+        return " ".join(before_body.split()) != " ".join(after_body.split())
+    return False
 
 
 def inspected_flows_path(var_dir: Path, target_id: str) -> Path:

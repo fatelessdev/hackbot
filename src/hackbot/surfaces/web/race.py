@@ -23,6 +23,7 @@ from hackbot.core.util import (
     sha256_text,
     utc_now_iso,
 )
+from hackbot.surfaces.web.ops import is_silent_noop
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.gateway.server import GatewayHandler
@@ -121,16 +122,16 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     last = handler._race_cooldown.get(host)
     if last is not None and now - last < MIN_COOLDOWN_S:
         return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
-    handler._race_cooldown[host] = now
 
-    # Auto-infer JSON Content-Type when caller passes a JSON object/array body without explicit Content-Type
-    if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+    # Auto-infer JSON Content-Type when caller passes a structured body or JSON string without explicit Content-Type
+    if isinstance(body, (dict, list)) or (isinstance(body, str) and body.lstrip().startswith(("{", "["))):
         if not any(k.lower() == "content-type" for k in extra_headers):
             extra_headers["Content-Type"] = "application/json"
 
     headers, expired = handler.assemble_session_headers(prog, target_id, actor, extra_headers)
     if expired:
         return {"ok": False, "error": expired}
+    handler._race_cooldown[host] = now
 
     transport = handler.async_http_transport
     starts: list[float] = []
@@ -156,26 +157,6 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "statuses": statuses,
     }
 
-    _NOOP_FALSE_KEYS = frozenset(
-        {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
-    )
-
-    def _is_negative_noop_2xx(rbody: str) -> bool:
-        s = (rbody or "").strip()
-        if not s or s in ("{}", "[]", "null", "false"):
-            return True
-        if s.startswith("{"):
-            try:
-                parsed = json.loads(s)
-            except ValueError:
-                return False
-            if isinstance(parsed, dict):
-                if not parsed:
-                    return True
-                if any(k in parsed and parsed[k] is False for k in _NOOP_FALSE_KEYS):
-                    return True
-        return False
-
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
     substantive_success = 0
@@ -188,7 +169,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
-            if not _is_negative_noop_2xx(rbody):
+            if not is_silent_noop(method, status, rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
             handler, target_id, str(run["role"]), actor, method, url, headers, body, resp, burst_meta=burst_meta
@@ -243,14 +224,28 @@ async def _shared_session_burst(
     method: str,
     url: str,
     headers: dict[str, str],
-    body: str | None,
+    body: Any,
     count: int,
     starts: list[float],
 ) -> list[Any]:
     """Fire *count* requests over ONE shared HTTP/2 session (curl_cffi Chrome TLS, else httpx)."""
     from hackbot.gateway import server as _srv
 
-    data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
+    req_headers = dict(headers)
+    if body is None:
+        data: bytes | None = None
+    elif isinstance(body, bytes):
+        data = body
+    elif isinstance(body, (dict, list)):
+        data = json.dumps(body).encode("utf-8")
+        if not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+    elif isinstance(body, str):
+        data = body.encode("utf-8")
+        if body.lstrip().startswith(("{", "[")) and not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+    else:
+        data = str(body).encode("utf-8")
     timeout_s = float(handler.config.http_timeout_seconds)
 
     if _srv.CurlAsyncSession is not None:
@@ -276,7 +271,7 @@ async def _shared_session_burst(
             async def _one(_i: int) -> dict[str, Any]:
                 starts.append(time.perf_counter())
                 resp = await session.request(
-                    method, url, headers=headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
+                    method, url, headers=req_headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
                 )
                 hdrs = _srv._headers_to_dict(resp.headers)
                 return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
@@ -289,7 +284,7 @@ async def _shared_session_burst(
 
         async def _one(_i: int) -> dict[str, Any]:
             starts.append(time.perf_counter())
-            resp = await client.request(method, url, headers=headers, content=data)
+            resp = await client.request(method, url, headers=req_headers, content=data)
             hdrs = _srv._headers_to_dict(resp.headers)
             return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
 
