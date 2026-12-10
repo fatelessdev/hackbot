@@ -70,7 +70,14 @@ class CodeSurfaceDriver:
             result["delta"] = delta
         return result
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         tgt = store.get_target(target_id)
         if tgt is None:
             raise KeyError(f"target {target_id} not found")
@@ -78,7 +85,9 @@ class CodeSurfaceDriver:
         out = run_sandbox(cfg, store, target_id, hunter=agent)
         out["readOnlyRoots"] = [str(tgt["source_path"])] + ([str(tgt["shared_folder"])] if role == "prover" else [])
         out["writableRoots"] = (
-            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role))] if agent else [str(tgt["shared_folder"])]
+            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role, run_id=run_id))]
+            if agent
+            else [str(tgt["shared_folder"])]
         )
         if agent:
             program_id = program_of(store, target_id)
