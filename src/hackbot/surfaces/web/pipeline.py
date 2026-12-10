@@ -9,9 +9,9 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core import cvss
+from hackbot.core import cvss, fs_safe
 from hackbot.core.models import Fact, is_anti_ai_eligible
-from hackbot.core.paths import notes_path
+from hackbot.core.paths import notes_path, safe_mkdir
 from hackbot.core.redact import redact_body_text, redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
@@ -230,19 +230,29 @@ def _stage_final_gate_artifacts(
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
     if raw_artifacts:
-        from hackbot.core.paths import safe_copy_file, safe_mkdir
-
+        t = store.get_target(target_id)
+        allowed_roots: list[Path] = []
+        prover_role = str(latest_proved["role"] or "").strip()
+        prover_run_id = str(latest_proved["run_id"] or "").strip() or None
+        if prover_role:
+            allowed_roots.append(notes_path(cfg, target_id, prover_role, run_id=prover_run_id))
+        if t and t["shared_folder"]:
+            allowed_roots.append(Path(str(t["shared_folder"])))
         fg_notes.mkdir(parents=True, exist_ok=True)
         dest_dir = safe_mkdir(fg_notes, fg_notes / f"artifacts-{cid}")
         for idx, raw_path in enumerate(raw_artifacts):
-            src = Path(raw_path)
-            if src.is_symlink() or not src.is_file():
+            try:
+                src = fs_safe.resolve_confined_path(raw_path, allowed_roots, require_file=True)
+            except (ValueError, OSError):
                 continue
             dst = dest_dir / src.name
             if dst.exists() and dst.resolve() != src.resolve():
                 dst = dest_dir / f"{idx}_{src.name}"
-            if dst.resolve() != src.resolve():
-                safe_copy_file(fg_notes, src, dst)
+            if dst.resolve(strict=False) != src.resolve():
+                try:
+                    fs_safe.copy_confined_file(src, dst, src_roots=allowed_roots, dest_root=fg_notes)
+                except (ValueError, OSError):
+                    continue
             staged.append(str(dst))
     return staged, proof_flows, control_flows, oob_hits
 
