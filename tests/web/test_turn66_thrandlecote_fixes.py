@@ -126,7 +126,7 @@ def test_proxy_skips_binary_delta_and_sanitizes_headers_live_loopback(store: Hun
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
-        tid, _rid, _tok = _seed_target_and_run(store, tmp_cfg, "http://127.0.0.1/")
+        tid, _rid, _tok = _seed_target_and_run(store, tmp_cfg, f"http://127.0.0.1:{port}/")  # URL scope = origin incl. port
         proxy = WebScopeProxy(store, tmp_cfg, tid, allow_local_fixture_scope=True)
 
         async def _run_two_gets() -> list[httpx.Response]:

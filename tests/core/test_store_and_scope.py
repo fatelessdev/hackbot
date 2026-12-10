@@ -87,7 +87,8 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
 
     checker = ScopeChecker(scope_obj, good_hash, anti_ai_status="allowed")
     assert checker.check_url("https://app.example.com/v1/orders").allowed
-    assert checker.check_url("https://example.com/root").allowed
+    # *.example.com is subdomain-only and must not match apex example.com
+    assert not checker.check_url("https://example.com/root").allowed
     assert not checker.check_url("https://billing.example.com/invoices").allowed
     assert not checker.check_url("https://app.example.com/logout").allowed
     assert not checker.check_url("http://169.254.169.254/latest/meta-data/").allowed
