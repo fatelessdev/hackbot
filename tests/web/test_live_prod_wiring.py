@@ -383,7 +383,7 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         fg_row = store.get_run("run_cm_fg")
         cand2_row = store.get_candidate(cand2["cand_id"])
         msg = web_pipe.prepare_final_gate_candidate(store, cfg, "tgt_gw", cand2_row, fg_row)
-        staged_shot = cfg.work_dir / "tgt_gw" / "notes" / "final_gate" / f"artifacts-{cand2['cand_id']}" / "xss-proof.png"
+        staged_shot = cfg.work_dir / "tgt_gw" / "notes" / "final_gate" / "run_cm_fg" / f"artifacts-{cand2['cand_id']}" / "xss-proof.png"
         assert staged_shot.is_file() and str(staged_shot) in msg
         assert "flow_cm_1" in msg
 

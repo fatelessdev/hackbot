@@ -284,9 +284,9 @@ def test_turn64_coverage_hook_dead_socket_fail_open_vs_live_socket_block(
     dead_sock = tmp_path / "dead-gw.sock"
     monkeypatch.setenv("HB_SOCKET", str(dead_sock))
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "sess-dead"})))
-    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep", "--run-id", "run_dead_1"]) == 0
     assert capsys.readouterr().out.strip() == ""
-    assert not web_cov.state_path(tmp_cfg.var_dir, tid, role="web_deep").exists()
+    assert not web_cov.state_path(tmp_cfg.var_dir, tid, run_id="run_dead_1").exists()
 
     # 3. Live listening AF_UNIX socket runs coverage normally and blocks Stop #1 on 0 candidates
     live_sock_path = Path(f"/tmp/hb-test-cov-{os.getpid()}.sock")

@@ -52,7 +52,6 @@ log = logging.getLogger("hackbot.ipc")
 
 # ---- wire constants (exact daemon-v2 crates/rpc/src/lib.rs names) ---------------
 M_LOCAL_DEVICE = "LocalDevice"
-M_ENGINE_INFO = "EngineInfo"
 M_WATCH_CHATS = "WatchChats"
 M_WATCH_SESSIONS = "WatchSessions"
 M_MUTATE = "Mutate"

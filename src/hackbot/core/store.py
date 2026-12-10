@@ -13,17 +13,26 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import CLOSURE_FACT_KINDS, ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
+from hackbot.core.models import (
+    CLOSURE_FACT_KINDS,
+    WAVE_ISOLATED_FACT_KINDS,
+    ActorObject,
+    Fact,
+    Observation,
+    Program,
+    Run,
+    SessionRecord,
+    Target,
+)
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
-VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
@@ -132,11 +141,30 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    wave INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS relay_state (
+    target_id TEXT PRIMARY KEY REFERENCES targets(target_id),
+    started_at TEXT NOT NULL,
+    current_wave INTEGER NOT NULL DEFAULT 0,
+    wave_state TEXT NOT NULL DEFAULT 'idle'
+        CHECK (wave_state IN ('idle','running','draining','archived','paused','done')),
+    active_run_id TEXT REFERENCES runs(run_id),
+    wave_started_at TEXT,
+    wave_budget_m REAL NOT NULL DEFAULT 0.0,
+    wrapup_sent_for_run TEXT,
+    wrapup_sent_at TEXT,
+    wrapup_trigger TEXT,
+    draining_run_id TEXT,
+    draining_reason TEXT,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor_profile TEXT NOT NULL CHECK (
         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -148,7 +176,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'valid',
     updated_at TEXT NOT NULL,
-    UNIQUE (target_id, actor_profile)
+    UNIQUE (program_id, actor_profile)
 );
 
 CREATE TABLE IF NOT EXISTS observations (
@@ -171,6 +199,7 @@ CREATE TABLE IF NOT EXISTS observations (
 
 CREATE TABLE IF NOT EXISTS actor_objects (
     obj_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor TEXT NOT NULL,
     entity_type TEXT NOT NULL,
@@ -191,7 +220,9 @@ CREATE TABLE IF NOT EXISTS facts (
     summary TEXT NOT NULL,
     proof_flow_id TEXT REFERENCES observations(flow_id),
     superseded_by TEXT REFERENCES facts(fact_id),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    run_id TEXT REFERENCES runs(run_id),
+    wave INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -335,15 +366,50 @@ CREATE TABLE IF NOT EXISTS oob_hits (
     source_reason TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS workflows (
-    workflow_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS workflow_graphs (
+    graph_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    name TEXT NOT NULL DEFAULT '',
-    actor TEXT NOT NULL DEFAULT 'user_a',
-    steps_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'recorded',
+    name TEXT NOT NULL,
+    actors_json TEXT NOT NULL,
+    status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_nodes (
+    node_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL,
+    flow_id TEXT NOT NULL,
+    actor_profile TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path_shape TEXT NOT NULL,
+    url TEXT NOT NULL,
+    request_template_json TEXT NOT NULL,
+    readback_hint_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_edges (
+    edge_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    src_node_id TEXT NOT NULL REFERENCES workflow_nodes(node_id) ON DELETE CASCADE,
+    dst_node_id TEXT NOT NULL REFERENCES workflow_nodes(node_id) ON DELETE CASCADE,
+    edge_kind TEXT NOT NULL CHECK (edge_kind IN ('dataflow_id','csrf_token','etag_version','cookie_state','role_handoff')),
+    artifact_class TEXT NOT NULL,
+    src_locator TEXT NOT NULL,
+    dst_locator TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_breaks (
+    break_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    mutation_kind TEXT NOT NULL,
+    violated_edge_id TEXT,
+    actor_sequence_json TEXT NOT NULL,
+    proof_flow_ids_json TEXT NOT NULL,
+    readback_before_sig TEXT NOT NULL,
+    readback_after_sig TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS handoffs (
@@ -367,14 +433,18 @@ CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
 -- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
 -- order for same-second ts ties) with no temp B-tree.
-CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
-    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
+DROP INDEX IF EXISTS idx_obs_mutation_2xx;  -- superseded by the cross-actor 2xx/3xx window (PR #69)
+CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx_3xx ON observations(target_id, ts)
+    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 400;
 CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_probe ON oob_hits(probe_id);
-CREATE INDEX IF NOT EXISTS idx_workflows_target ON workflows(target_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_graphs_target ON workflow_graphs(target_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
 """
 
@@ -506,13 +576,14 @@ class HuntStore:
         if (ver != 0 and ver != SCHEMA_VERSION) or (has_tables and ver != SCHEMA_VERSION):
             self.conn.close()
             raise RuntimeError(
-                f"incompatible HuntStore schema version {ver} (expected {SCHEMA_VERSION}); recreate the v8 database"
+                f"incompatible HuntStore schema version {ver} (expected {SCHEMA_VERSION}); recreate the v{SCHEMA_VERSION} database"
             )
         self.conn.executescript(SCHEMA_SQL)
         self._upgrade_reports_status_constraint()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_program_actor ON sessions(program_id, actor_profile)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_objects_program_actor ON actor_objects(program_id, actor)")
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
-
     def _upgrade_reports_status_constraint(self) -> None:
         """Rebuild legacy `reports` tables missing `'submitted'` and migrate filed `approved` rows."""
         row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='reports'").fetchone()
@@ -748,19 +819,110 @@ class HuntStore:
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
                 nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
                 unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
-                status, last_progress_at, started_at, ended_at
+                status, last_progress_at, started_at, ended_at, wave
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
                 :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
                 :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
-                :status, :last_progress_at, :started_at, :ended_at
+                :status, :last_progress_at, :started_at, :ended_at, :wave
             )
             """,
             asdict(r),
         )
         self.conn.commit()
+
+    def get_relay_state(self, target_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM relay_state WHERE target_id=?", (target_id,))
+
+    def upsert_relay_state(
+        self,
+        target_id: str,
+        *,
+        started_at: str | None = None,
+        current_wave: int | None = None,
+        wave_state: str | None = None,
+        active_run_id: str | None = ...,  # type: ignore[assignment]
+        wave_started_at: str | None = ...,  # type: ignore[assignment]
+        wave_budget_m: float | None = None,
+        wrapup_sent_for_run: str | None = ...,  # type: ignore[assignment]
+        wrapup_sent_at: str | None = ...,  # type: ignore[assignment]
+        wrapup_trigger: str | None = ...,  # type: ignore[assignment]
+        draining_run_id: str | None = ...,  # type: ignore[assignment]
+        draining_reason: str | None = ...,  # type: ignore[assignment]
+    ) -> sqlite3.Row:
+        existing = self.get_relay_state(target_id)
+        now = utc_now_iso()
+        cur = dict(existing) if existing is not None else {
+            "target_id": target_id,
+            "started_at": started_at or now,
+            "current_wave": 0,
+            "wave_state": "idle",
+            "active_run_id": None,
+            "wave_started_at": None,
+            "wave_budget_m": 0.0,
+            "wrapup_sent_for_run": None,
+            "wrapup_sent_at": None,
+            "wrapup_trigger": None,
+            "draining_run_id": None,
+            "draining_reason": None,
+            "updated_at": now,
+        }
+        if started_at is not None:
+            cur["started_at"] = started_at
+        if current_wave is not None:
+            cur["current_wave"] = int(current_wave)
+        if wave_state is not None:
+            cur["wave_state"] = str(wave_state)
+        if active_run_id is not ...:
+            cur["active_run_id"] = active_run_id
+        if wave_started_at is not ...:
+            cur["wave_started_at"] = wave_started_at
+        if wave_budget_m is not None:
+            cur["wave_budget_m"] = float(wave_budget_m)
+        if wrapup_sent_for_run is not ...:
+            cur["wrapup_sent_for_run"] = wrapup_sent_for_run
+        if wrapup_sent_at is not ...:
+            cur["wrapup_sent_at"] = wrapup_sent_at
+        if wrapup_trigger is not ...:
+            cur["wrapup_trigger"] = wrapup_trigger
+        if draining_run_id is not ...:
+            cur["draining_run_id"] = draining_run_id
+        if draining_reason is not ...:
+            cur["draining_reason"] = draining_reason
+        cur["updated_at"] = now
+        self.conn.execute(
+            """
+            INSERT INTO relay_state(
+                target_id, started_at, current_wave, wave_state, active_run_id,
+                wave_started_at, wave_budget_m, wrapup_sent_for_run, wrapup_sent_at,
+                wrapup_trigger, draining_run_id, draining_reason, updated_at
+            ) VALUES (
+                :target_id, :started_at, :current_wave, :wave_state, :active_run_id,
+                :wave_started_at, :wave_budget_m, :wrapup_sent_for_run, :wrapup_sent_at,
+                :wrapup_trigger, :draining_run_id, :draining_reason, :updated_at
+            )
+            ON CONFLICT(target_id) DO UPDATE SET
+                started_at=excluded.started_at,
+                current_wave=excluded.current_wave,
+                wave_state=excluded.wave_state,
+                active_run_id=excluded.active_run_id,
+                wave_started_at=excluded.wave_started_at,
+                wave_budget_m=excluded.wave_budget_m,
+                wrapup_sent_for_run=excluded.wrapup_sent_for_run,
+                wrapup_sent_at=excluded.wrapup_sent_at,
+                wrapup_trigger=excluded.wrapup_trigger,
+                draining_run_id=excluded.draining_run_id,
+                draining_reason=excluded.draining_reason,
+                updated_at=excluded.updated_at
+            """,
+            cur,
+        )
+        self.conn.commit()
+        row = self.get_relay_state(target_id)
+        assert row is not None
+        return row
 
     def update_run_sync(
         self,
@@ -1046,9 +1208,6 @@ class HuntStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def next_queued(self, target_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
-
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
             "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','held','unproved')",
@@ -1143,15 +1302,6 @@ class HuntStore:
     def get_draft(self, cand_id: int) -> sqlite3.Row | None:
         return self._one(
             "SELECT * FROM drafts WHERE cand_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (int(cand_id),),
-        )
-
-    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
-        return self._all(
-            """
-            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
-            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
-            """,
             (int(cand_id),),
         )
 
@@ -1345,42 +1495,195 @@ class HuntStore:
             args.append(target_id)
         return self._all(sql + " ORDER BY received_at ASC", args)
 
-    # ------------------------------------------------- v8 Workflows (Add-On A)
-    def upsert_workflow(
+    # ------------------------------------------------- v8 Workflow Provenance DAGs (Add-On A)
+    def upsert_workflow_graph(
         self,
         *,
         target_id: str,
         name: str,
-        actor: str,
-        steps: list[dict[str, Any]],
-        workflow_id: str | None = None,
-        status: str = "recorded",
+        actors: list[str],
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        graph_id: str | None = None,
+        status: str = "detected",
     ) -> str:
-        wid = workflow_id or new_ulid("wf_")
+        gid = graph_id or new_ulid("wfg_")
         now = utc_now_iso()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO workflow_graphs(graph_id, target_id, name, actors_json, status, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(graph_id) DO UPDATE SET
+                    name=excluded.name,
+                    actors_json=excluded.actors_json,
+                    status=excluded.status,
+                    updated_at=excluded.updated_at
+                """,
+                (gid, target_id, name, safe_json_dumps(actors), status, now, now),
+            )
+            self.conn.execute("DELETE FROM workflow_edges WHERE graph_id=?", (gid,))
+            self.conn.execute("DELETE FROM workflow_nodes WHERE graph_id=?", (gid,))
+            for node in nodes:
+                self.conn.execute(
+                    """
+                    INSERT INTO workflow_nodes(
+                        node_id, graph_id, step_index, flow_id, actor_profile,
+                        method, path_shape, url, request_template_json, readback_hint_json
+                    )
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(node["node_id"]),
+                        gid,
+                        int(node["step_index"]),
+                        str(node["flow_id"]),
+                        str(node["actor_profile"]),
+                        str(node["method"]),
+                        str(node["path_shape"]),
+                        str(node["url"]),
+                        safe_json_dumps(node.get("request_template") or {}),
+                        safe_json_dumps(node.get("readback_hint") or {}),
+                    ),
+                )
+            for edge in edges:
+                self.conn.execute(
+                    """
+                    INSERT INTO workflow_edges(
+                        edge_id, graph_id, src_node_id, dst_node_id,
+                        edge_kind, artifact_class, src_locator, dst_locator
+                    )
+                    VALUES (?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(edge["edge_id"]),
+                        gid,
+                        str(edge["src_node_id"]),
+                        str(edge["dst_node_id"]),
+                        str(edge["edge_kind"]),
+                        str(edge["artifact_class"]),
+                        str(edge["src_locator"]),
+                        str(edge["dst_locator"]),
+                    ),
+                )
+        return gid
+
+    def update_workflow_graph_status(self, graph_id: str, status: str) -> None:
         self.conn.execute(
-            """
-            INSERT INTO workflows(workflow_id, target_id, name, actor, steps_json, status, created_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(workflow_id) DO UPDATE SET
-                name=excluded.name,
-                actor=excluded.actor,
-                steps_json=excluded.steps_json,
-                status=excluded.status,
-                updated_at=excluded.updated_at
-            """,
-            (wid, target_id, name, actor, safe_json_dumps(steps), status, now, now),
+            "UPDATE workflow_graphs SET status=?, updated_at=? WHERE graph_id=?",
+            (status, utc_now_iso(), graph_id),
         )
         self.conn.commit()
-        return wid
 
-    def get_workflow(self, workflow_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM workflows WHERE workflow_id=?", (workflow_id,))
+    def get_workflow_graph(self, graph_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM workflow_graphs WHERE graph_id=?", (graph_id,))
+        if row is None:
+            return None
+        nodes = [dict(r) for r in self.list_workflow_nodes(graph_id)]
+        edges = [dict(r) for r in self.list_workflow_edges(graph_id)]
+        breaks = [dict(r) for r in self.list_workflow_breaks(graph_id)]
+        out = dict(row)
+        out["actors"] = safe_json_loads(row["actors_json"], [])
+        out["nodes"] = nodes
+        out["edges"] = edges
+        out["breaks"] = breaks
+        return out
 
-    def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
-        return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
+    def list_workflow_graphs(self, target_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_graphs WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55, run_id: str | None = None, transcript_path: str = "") -> str:
+    def list_workflow_nodes(self, graph_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_nodes WHERE graph_id=? ORDER BY step_index ASC", (graph_id,))
+
+    def list_workflow_edges(self, graph_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_edges WHERE graph_id=? ORDER BY rowid ASC", (graph_id,))
+
+    def insert_workflow_break(
+        self,
+        *,
+        graph_id: str,
+        mutation_kind: str,
+        violated_edge_id: str | None,
+        actor_sequence: list[str],
+        proof_flow_ids: list[str],
+        readback_before_sig: str,
+        readback_after_sig: str,
+        break_id: str | None = None,
+    ) -> str:
+        bid = break_id or new_ulid("wfb_")
+        self.conn.execute(
+            """
+            INSERT INTO workflow_breaks(
+                break_id, graph_id, mutation_kind, violated_edge_id,
+                actor_sequence_json, proof_flow_ids_json,
+                readback_before_sig, readback_after_sig, created_at
+            )
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                bid,
+                graph_id,
+                mutation_kind,
+                violated_edge_id,
+                safe_json_dumps(actor_sequence),
+                safe_json_dumps(proof_flow_ids),
+                readback_before_sig,
+                readback_after_sig,
+                utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return bid
+
+    def list_workflow_breaks(
+        self,
+        graph_id: str | None = None,
+        *,
+        target_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        if graph_id is not None:
+            return self._all("SELECT * FROM workflow_breaks WHERE graph_id=? ORDER BY created_at ASC", (graph_id,))
+        if target_id is not None:
+            return self._all(
+                """
+                SELECT wb.* FROM workflow_breaks wb
+                JOIN workflow_graphs wg ON wg.graph_id = wb.graph_id
+                WHERE wg.target_id=?
+                ORDER BY wb.created_at ASC
+                """,
+                (target_id,),
+            )
+        return self._all("SELECT * FROM workflow_breaks ORDER BY created_at ASC")
+
+    def _resolve_caller_wave(self, *, run_id: str | None = None, caller_wave: int | None = None) -> int | None:
+        if caller_wave is not None:
+            return int(caller_wave)
+        if run_id:
+            row = self.get_run(str(run_id))
+            if row is not None:
+                return int(row["wave"] or 1)
+        return None
+
+    @staticmethod
+    def _wave_fact_filter_sql(caller_wave: int | None, *, alias: str = "") -> tuple[str, list[Any]]:
+        if caller_wave is None or int(caller_wave) < 2:
+            return "", []
+        prefix = f"{alias}." if alias else ""
+        placeholders = ",".join("?" for _ in WAVE_ISOLATED_FACT_KINDS)
+        return (
+            f" AND NOT ({prefix}fact_kind IN ({placeholders}) AND COALESCE({prefix}wave, 1) < ?)",
+            [*WAVE_ISOLATED_FACT_KINDS, int(caller_wave)],
+        )
+
+    def compact_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 55,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+        transcript_path: str = "",
+    ) -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
@@ -1412,7 +1715,7 @@ class HuntStore:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
                     )
-        sess = self._all("SELECT actor_profile, status, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
+        sess = self.list_sessions(target_id)
         if sess:
             named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]
             inferred_n = len(sess) - len(named)
@@ -1439,9 +1742,9 @@ class HuntStore:
             lines.append("CANDIDATES: " + "; ".join(f"#{c['cand_id']}[{c['status']}] {str(c['title'])[:48]}" for c in cands[:10]))
         else:
             lines.append("CANDIDATES: none filed yet (file proved bugs immediately via hb candidate add + hb verdict)")
-        wfs = self.list_workflows(target_id)
+        wfs = self.list_workflow_graphs(target_id)
         if wfs:
-            lines.append("WORKFLOWS: " + ", ".join(f"{w['workflow_id']}({w['name']})" for w in wfs[:5]))
+            lines.append("WORKFLOWS: " + ", ".join(f"{w['graph_id']}({w['name']})" for w in wfs[:5]))
         probes = self.list_oob_probes(target_id)
         if probes:
             hits = self.list_oob_hits(target_id=target_id)
@@ -1511,20 +1814,22 @@ class HuntStore:
                 + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
             )
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
         facts = self._all(
-            """
+            f"""
             SELECT f.fact_kind, f.summary, f.proof_flow_id,
                    o.status AS obs_status, o.method AS obs_method,
                    o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
             FROM facts f
             LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
-            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{wave_clause}
             ORDER BY CASE f.fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
                                       WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
                      f.created_at DESC
             LIMIT 18
             """,
-            (t["program_id"], target_id),
+            (t["program_id"], target_id, *wave_args),
         )
         ruled_out_tags: set[str] = set()
         ruled_out_flows: set[str] = set()
@@ -1548,6 +1853,8 @@ class HuntStore:
         if steer_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
             for ar in steer_runs:
+                if str(ar["role"] or "") == "final_gate":
+                    continue
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
@@ -1627,17 +1934,26 @@ class HuntStore:
         return "\n".join(lines[:max_lines])
 
     # ------------------------------------------------- sessions & actor_objects
+    def _program_id_for_target(self, target_id: str) -> str | None:
+        row = self._one("SELECT program_id FROM targets WHERE target_id=?", (target_id,))
+        return str(row["program_id"]) if row is not None else None
+
     def upsert_session(self, s: SessionRecord) -> None:
         data = asdict(s)
         data["actor_profile"] = validate_actor_profile(str(data["actor_profile"]))
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO sessions(
-                session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                session_id, program_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
             ) VALUES (
-                :session_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
+                :session_id, :program_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
             )
-            ON CONFLICT(target_id, actor_profile) DO UPDATE SET
+            ON CONFLICT(program_id, actor_profile) DO UPDATE SET
+                target_id=excluded.target_id,
                 cookies_json=excluded.cookies_json,
                 headers_json=excluded.headers_json,
                 jwt_raw=excluded.jwt_raw,
@@ -1661,9 +1977,13 @@ class HuntStore:
         status: str = "valid",
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            raise KeyError(f"target {target_id} not found")
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
+                program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
                 cookies_json=safe_json_dumps(cookies or {}),
@@ -1676,24 +1996,36 @@ class HuntStore:
         )
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return None
         norm = (actor_profile or "").strip().lower()
-        return self._one("SELECT * FROM sessions WHERE target_id=? AND lower(actor_profile)=?", (target_id, norm))
+        return self._one("SELECT * FROM sessions WHERE program_id=? AND lower(actor_profile)=?", (pid, norm))
 
     def list_sessions(self, target_id: str | None = None) -> list[sqlite3.Row]:
         if target_id:
-            return self._all("SELECT * FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
-        return self._all("SELECT * FROM sessions ORDER BY target_id, actor_profile")
+            pid = self._program_id_for_target(target_id)
+            if not pid:
+                return []
+            return self._all("SELECT * FROM sessions WHERE program_id=? ORDER BY actor_profile", (pid,))
+        return self._all("SELECT * FROM sessions ORDER BY program_id, actor_profile")
 
     def set_session_status(self, target_id: str, actor_profile: str, status: str) -> None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return
         norm = (actor_profile or "").strip().lower()
         self.conn.execute(
-            "UPDATE sessions SET status=?, updated_at=? WHERE target_id=? AND lower(actor_profile)=?",
-            (status, utc_now_iso(), target_id, norm),
+            "UPDATE sessions SET status=?, updated_at=? WHERE program_id=? AND lower(actor_profile)=?",
+            (status, utc_now_iso(), pid, norm),
         )
         self.conn.commit()
 
     def count_target_sessions(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
     def insert_observation(self, obs: Observation) -> None:
@@ -1802,36 +2134,52 @@ class HuntStore:
         )
 
     def insert_actor_object(self, obj: ActorObject) -> None:
+        data = asdict(obj)
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO actor_objects(
-                obj_id, target_id, actor, entity_type, field_name, value,
+                obj_id, program_id, target_id, actor, entity_type, field_name, value,
                 parent_org_id, read_verify_flow_id, canary_token, created_at
             ) VALUES (
-                :obj_id, :target_id, :actor, :entity_type, :field_name, :value,
+                :obj_id, :program_id, :target_id, :actor, :entity_type, :field_name, :value,
                 :parent_org_id, :read_verify_flow_id, :canary_token, :created_at
             )
             """,
-            asdict(obj),
+            data,
         )
         self.conn.commit()
 
     def list_actor_objects(self, target_id: str, *, actor: str | None = None) -> list[sqlite3.Row]:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return []
         if actor is not None:
             return self._all(
-                "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
+                "SELECT * FROM actor_objects WHERE program_id=? AND actor=? ORDER BY created_at ASC", (pid, actor)
             )
-        return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
+        return self._all("SELECT * FROM actor_objects WHERE program_id=? ORDER BY created_at ASC", (pid,))
 
-    def count_actor_objects(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+    def count_actor_objects(self, target_id: str, *, program_id: str | None = None) -> int:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
-    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+    def page_actor_object_summaries(
+        self, target_id: str, *, offset: int = 0, limit: int = 25, program_id: str | None = None
+    ) -> list[sqlite3.Row]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return []
         return self._all(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
-            (target_id, int(limit), int(offset)),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (pid, int(limit), int(offset)),
         )
 
     def filter_actor_object_summaries(
@@ -1843,11 +2191,15 @@ class HuntStore:
         offset: int = 0,
         limit: int = 25,
         count_only: bool = False,
+        program_id: str | None = None,
     ) -> tuple[int, list[str]]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0, []
         return self._filter_projected_rows(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
-            (target_id,),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC",
+            (pid,),
             formatter,
             matcher,
             offset=offset,
@@ -1861,26 +2213,31 @@ class HuntStore:
             """
             INSERT INTO facts(
                 fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                proof_flow_id, superseded_by, created_at
+                proof_flow_id, superseded_by, created_at, run_id, wave
             ) VALUES (
                 :fact_id, :program_id, :target_id, :commit_sha, :fact_kind, :summary,
-                :proof_flow_id, :superseded_by, :created_at
+                :proof_flow_id, :superseded_by, :created_at, :run_id, :wave
             )
             """,
             asdict(fact),
         )
         self.conn.commit()
 
-    def supersede_fact(self, old_fact_id: str, new_fact: Fact) -> None:
-        self.insert_fact(new_fact)
-        self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
-        self.conn.commit()
-
-    def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
+    def search_facts(
+        self,
+        query: str,
+        *,
+        program_id: str | None = None,
+        limit: int = 20,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> list[sqlite3.Row]:
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
         q = (query or "").strip()
         if not q or q == "*":
-            sql = "SELECT * FROM facts WHERE superseded_by IS NULL"
-            args: list[Any] = []
+            wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave)
+            sql = f"SELECT * FROM facts WHERE superseded_by IS NULL{wave_clause}"
+            args: list[Any] = list(wave_args)
             if program_id is not None:
                 sql += " AND program_id=?"
                 args.append(program_id)
@@ -1899,12 +2256,13 @@ class HuntStore:
                 tokens.append(tok)
         fts_q = " ".join(tokens)
 
-        sql = """
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
+        sql = f"""
             SELECT f.* FROM facts_fts fts
             JOIN facts f ON f.fact_id = fts.fact_id
-            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL
+            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL{wave_clause}
         """
-        args = [fts_q]
+        args = [fts_q, *wave_args]
         if program_id is not None:
             sql += " AND f.program_id=?"
             args.append(program_id)
@@ -1935,7 +2293,14 @@ class HuntStore:
                 proof_prefix = f"[{proof_flow_id}] "
         return f"{kind.upper()}: {proof_prefix}{summary[:summary_limit]}"
 
-    def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
+    def compile_target_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 50,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> list[str]:
         """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
         if not t:
@@ -1950,20 +2315,22 @@ class HuntStore:
         shas = safe_json_loads(t["commit_shas_json"], {})
         if shas:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
         rows = self._all(
-            """
+            f"""
             SELECT f.fact_kind, f.summary, f.proof_flow_id,
                    o.status AS obs_status, o.method AS obs_method,
                    o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
             FROM facts f
             LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
-            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{wave_clause}
             ORDER BY CASE f.fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
                                       WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
                      f.created_at DESC
             LIMIT 30
             """,
-            (t["program_id"], target_id),
+            (t["program_id"], target_id, *wave_args),
         )
         for r in rows:
             if len(lines) >= max_lines - 4:
@@ -2086,6 +2453,36 @@ class HuntStore:
         entry = {"ts": utc_now_iso(), "kind": event_kind, **payload}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
+
+    def count_frontier_restarts(self, target_id: str, role: str, cand_id: int | None = None) -> int:
+        """Count prior `frontier_restarted` events matching `(target_id, role)` and optional `cand_id`."""
+        path = self.config.events_log_path
+        if not path.is_file():
+            return 0
+        count = 0
+        want_cand = int(cand_id) if cand_id is not None else None
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            ev = safe_json_loads(line, None)
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("kind") != "frontier_restarted":
+                continue
+            if str(ev.get("target_id") or "") != target_id or str(ev.get("role") or "") != role:
+                continue
+            if want_cand is not None:
+                raw_cid = ev.get("cand_id")
+                if raw_cid is None:
+                    continue
+                try:
+                    if int(raw_cid) != want_cand:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            count += 1
+        return count
 
     def candidate_dir(self, cand_id: int) -> Path:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""

@@ -394,7 +394,7 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
         assert ssrf_hit["hit_id"] in prompt
         assert xxe_hit_id in prompt
 
-        ev_path = notes_path(tmp_cfg, tid, "final_gate") / f"evidence-{cid}.json"
+        ev_path = notes_path(tmp_cfg, tid, "final_gate", run_id=str(run_fg["run_id"])) / f"evidence-{cid}.json"
         assert ev_path.is_file()
         ev_text = ev_path.read_text(encoding="utf-8")
         assert "secret-token" not in ev_text

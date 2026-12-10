@@ -124,7 +124,7 @@ def test_item_a_launcher_wires_web_stop_hook_and_respects_variant_opt_out(
         ds = daemon.chats[cid]["droid_session"]
         assert "hbStopHook" in ds, f"{role} missing hbStopHook"
         cmd = ds["hbStopHook"]["command"]
-        assert "coverage-hook" in cmd and f"--target {tid}" in cmd and f"--role {role}" in cmd
+        assert "coverage-hook" in cmd and f"--target {tid}" in cmd and f"--role {role}" in cmd and f"--run-id {run['run_id']}" in cmd
 
     # 2. Non-hunter web roles never get hbStopHook
     for role in ("cartographer", "verifier", "chainer", "final_gate"):
@@ -163,27 +163,30 @@ def test_item_a_cli_coverage_hook_dispatches_web_surface_blocks_once_and_allows_
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(tmp_cfg.work_dir))
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
+    from hackbot.surfaces.web import coverage as web_cov
 
-    def _run_hook(role: str) -> str:
+    monkeypatch.setattr(web_cov, "is_gateway_socket_alive", lambda _p: True)
+
+    def _run_hook(role: str, run_id: str) -> str:
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "sess-web-1"})))
-        rc = cli.main(["coverage-hook", "--target", tid, "--role", role])
+        rc = cli.main(["coverage-hook", "--target", tid, "--role", role, "--run-id", run_id])
         assert rc == 0
         return capsys.readouterr().out.strip()
 
     # 1st stop for web_deep: blocks once with Droid Stop-hook JSON naming untouched surface + 0 candidates
-    out1 = _run_hook("web_deep")
+    out1 = _run_hook("web_deep", "run_deep_1")
     assert out1, "Expected block JSON on 1st web_deep stop"
     dec1 = json.loads(out1)
     assert dec1["decision"] == "block"
     assert "admin.example.com" in dec1["reason"]
     assert "0 candidates" in dec1["reason"].lower()
 
-    # Role isolation: web_broad stopping for the 1st time still gets its own 1st-stop advisory
-    out_broad_1 = _run_hook("web_broad")
+    # Run isolation: web_broad stopping for the 1st time gets its own run-scoped 1st-stop advisory
+    out_broad_1 = _run_hook("web_broad", "run_broad_1")
     assert json.loads(out_broad_1)["decision"] == "block"
 
-    # 2nd stop for web_deep: allows clean stop (empty stdout) and records coverage_gaps_json
-    out2 = _run_hook("web_deep")
+    # 2nd stop for web_deep with zero progress: allows clean stop (empty stdout) and records coverage_gaps_json
+    out2 = _run_hook("web_deep", "run_deep_1")
     assert out2 == ""
     gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
     assert "host:admin.example.com" in gaps["unread"]
@@ -812,16 +815,19 @@ def test_item_a_coverage_hook_blocks_once_when_todo_in_progress_even_with_zero_u
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(tmp_cfg.work_dir))
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
+    from hackbot.surfaces.web import coverage as web_cov
+
+    monkeypatch.setattr(web_cov, "is_gateway_socket_alive", lambda _p: True)
 
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(transcript)})))
-    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep", "--run-id", "run_todo_deep"]) == 0
     out1 = json.loads(capsys.readouterr().out.strip())
     assert out1["decision"] == "block"
     assert "Trade-officer role escalation blocker" in out1["reason"]
 
-    # Second stop allows ending and persists open_todos into coverage_gaps_json
+    # Second stop with zero progress allows ending and persists open_todos into coverage_gaps_json
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(transcript)})))
-    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep", "--run-id", "run_todo_deep"]) == 0
     assert capsys.readouterr().out.strip() == ""
     gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
     assert len(gaps["open_todos"]) == 1

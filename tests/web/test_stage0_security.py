@@ -427,6 +427,7 @@ print({json.dumps(out_url + "/api/leak")})
         assert "-cos" in argv
         assert "-dr" in argv
         assert "private-ips" not in argv  # loopback fixture: excluding private IPs would drop the target itself
+        assert argv[argv.index("-timeout") + 1] == "1"  # loopback: no 8 s idle tail after the queue drains
 
         # WebScopeProxy enforced scope, exclusions, and self-lockout BEFORE any upstream request
         assert seen["statuses"]["in_scope"] == 200
