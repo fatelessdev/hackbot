@@ -402,6 +402,7 @@ def host_probe_session(
             checker = scope_mod.ScopeChecker(
                 scope_obj,
                 str(prog["approved_scope_hash"] or ""),
+                anti_ai_status=str(prog["anti_ai_status"]),
                 allow_local_fixture=bool(cfg.allow_local_fixture_scope) if cfg is not None else False,
             )
             dec = checker.check_url(url)

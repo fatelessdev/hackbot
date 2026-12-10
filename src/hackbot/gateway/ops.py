@@ -60,7 +60,7 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -348,7 +348,7 @@ class V7Ops:
         return self._op_candidate(run, {**payload, "action": "show"})
 
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
+        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         web_ops = load_surface_module("web", "ops")
@@ -514,6 +514,7 @@ class V7Ops:
             "ok": True,
             "program": p["handle"] if p else None,
             "platform": p["platform"] if p else None,
+            "anti_ai_status": str(p["anti_ai_status"]) if p else "unknown",
             "scope": safe_json_loads(p["scope_json"], {}) if p else {},
             "policy": policy_out,
             "reporting_bar": severity_floor(str(t["campaign_mode"])),

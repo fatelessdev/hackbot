@@ -93,7 +93,7 @@ def test_catalog_sync_search_staleness_and_hq_add_web(store: HuntStore, tmp_cfg:
         urls=["https://api.manual.test"],
         excludes=["https://admin.manual.test"],
     )
-    assert manual["ok"] is True and manual["anti_ai_status"] == "unknown" and "warning" in manual
+    assert manual["ok"] is True and manual["anti_ai_status"] == "unknown" and "warnings" in manual and "warning" not in manual
 
 
 @pytest.mark.parametrize(
@@ -122,7 +122,7 @@ def test_aliases_all_four_platforms_and_default_self_lockout_paths() -> None:
 
     # Default protected self-lockout paths block even when program scope didn't specify blocked_paths
     scope = {"include": ["app.example.com"], "exclude": [], "blocked_paths": []}
-    checker = ScopeChecker(scope, compute_scope_hash(scope))
+    checker = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
     for danger in ("/logout", "/LOGOUT", "/%6cogout", "/delete-account", "/revoke-all", "/signout"):
         dec = checker.check_url(f"https://app.example.com{danger}")
         assert dec.allowed is False and "self-lockout" in dec.reason
@@ -279,7 +279,7 @@ def test_add_web_rps_self_lockout_policy_text_and_cloudflare_429(
     prog = store.get_program(str(t["program_id"]))
     assert prog is not None
     assert float(prog["max_rps"]) == 5.0
-    checker = ScopeChecker(str(prog["scope_json"]), str(prog["approved_scope_hash"]))
+    checker = ScopeChecker(str(prog["scope_json"]), str(prog["approved_scope_hash"]), anti_ai_status="allowed")
     assert checker.check_url("https://abc123.ctfbox.net/logout").allowed is True
 
     # 3. surface-dossier.md surfaces policy_text
@@ -447,15 +447,15 @@ def test_add_web_target_preserves_full_policy_status_and_unions_excludes(
             policy_text="AI tools are allowed.",
         )
 
-    # Explicit allow_prohibited=True still records prohibited status
-    forced = hq.add_web_target(
-        store,
-        tmp_cfg,
-        from_catalog="truncated-ban",
-        platform="yeswehack",
-        allow_prohibited=True,
-    )
-    assert forced["ok"] is True and forced["anti_ai_status"] == "prohibited"
+    # allow_prohibited bypass was removed; prohibited programs cannot be registered
+    with pytest.raises(TypeError, match="allow_prohibited"):
+        hq.add_web_target(
+            store,
+            tmp_cfg,
+            from_catalog="truncated-ban",
+            platform="yeswehack",
+            allow_prohibited=True,  # type: ignore[call-arg]
+        )
 
     # 2. Operator policy_text prohibition blocks an otherwise allowed catalog entry
     with pytest.raises(ValueError, match="prohibits AI"):

@@ -17,7 +17,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.core.store import HuntStore
@@ -406,64 +406,54 @@ def _verify_jwt_against_keys(token: str, header: dict[str, Any], keys: list[tupl
     return ver
 
 
-def inspect_flow_jwts(
+def resolve_target_pubkeys(
     store: "HuntStore",
     target_id: str,
-    flow_id: str,
     *,
     pubkey_flow_id: str | None = None,
     shared_folder: Path | None = None,
-) -> dict[str, Any]:
-    """Sealed-token JWT oracle: inspect JWTs inside a host-stored flow and verify signatures without exposing raw tokens."""
-    obs = store.get_observation(flow_id)
-    if not obs or str(obs["target_id"]) != target_id:
-        return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
-    fpath = Path(str(obs["flow_file_ref"] or ""))
-    if not fpath.is_file():
-        return {"ok": False, "error": f"raw flow file missing for {flow_id!r}"}
-    try:
-        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-            raw = json.loads(gz.read())
-    except (OSError, ValueError) as exc:
-        return {"ok": False, "error": f"cannot read flow {flow_id!r}: {exc}"}
-    if not isinstance(raw, dict):
-        return {"ok": False, "error": f"invalid flow payload for {flow_id!r}"}
-
-    raw_tokens = _collect_flow_jwts(raw)
-    if not raw_tokens:
-        return {"ok": True, "flow_id": flow_id, "jwt_count": 0, "tokens": []}
-
-    # Gather candidate PEM/JWKS public keys from explicit pubkey_flow_id, target 2xx key endpoints, and shared files
+    flow_loader: Callable[[str, str | None], dict[str, Any] | None] | None = None,
+) -> list[tuple[str, bytes, Any]]:
+    """Gather candidate PEM/JWKS public keys from explicit pubkey_flow_id, target 2xx key endpoints, and shared files."""
     pubkeys: list[tuple[str, bytes, Any]] = []
     seen_fids: set[str] = set()
 
-    def _load_pubkey_from_flow(pfid: str) -> None:
+    def _load_pubkey_from_flow(pfid: str, flow_file_ref: str | None = None) -> None:
         if not pfid or pfid in seen_fids:
             return
         seen_fids.add(pfid)
-        pobs = store.get_observation(pfid)
-        if not pobs or str(pobs["target_id"]) != target_id:
-            return
-        ppath = Path(str(pobs["flow_file_ref"] or ""))
-        if not ppath.is_file():
-            return
-        try:
-            with gzip.open(ppath, "rt", encoding="utf-8", errors="replace") as gz:
-                praw = json.loads(gz.read())
-            if isinstance(praw, dict):
-                pb = praw.get("response_body") if "response_body" in praw else praw.get("body")
-                ptext = pb if isinstance(pb, str) else (json.dumps(pb) if pb is not None else "")
-                pubkeys.extend(_extract_public_keys_from_text(ptext, pfid))
-        except (OSError, ValueError):
-            pass
+        if flow_loader is not None:
+            praw = flow_loader(pfid, flow_file_ref)
+        else:
+            ref = flow_file_ref
+            if ref is None:
+                pobs = store.get_observation(pfid)
+                if not pobs or str(pobs["target_id"]) != target_id:
+                    return
+                ref = str(pobs["flow_file_ref"] or "")
+            ppath = Path(str(ref or ""))
+            if not ppath.is_file():
+                return
+            try:
+                with gzip.open(ppath, "rt", encoding="utf-8", errors="replace") as gz:
+                    praw = json.loads(gz.read())
+            except (OSError, ValueError):
+                return
+        if isinstance(praw, dict):
+            pb = praw.get("response_body") if "response_body" in praw else praw.get("body")
+            ptext = pb if isinstance(pb, str) else (json.dumps(pb) if pb is not None else "")
+            pubkeys.extend(_extract_public_keys_from_text(ptext, pfid))
 
     if pubkey_flow_id:
-        _load_pubkey_from_flow(str(pubkey_flow_id).strip())
+        pfid_clean = str(pubkey_flow_id).strip()
+        pobs = store.get_observation(pfid_clean)
+        if pobs and str(pobs["target_id"]) == target_id:
+            _load_pubkey_from_flow(pfid_clean, str(pobs["flow_file_ref"] or ""))
 
     # Scan candidate key/jwks/pem 2xx flows on the same target (bounded for speed)
     key_rows = store.conn.execute(
         """
-        SELECT flow_id, path_shape, body_len
+        SELECT flow_id, path_shape, body_len, flow_file_ref
         FROM observations
         WHERE target_id = ? AND status BETWEEN 200 AND 299 AND COALESCE(body_len, 0) BETWEEN 64 AND 32768
         ORDER BY ts DESC
@@ -474,13 +464,13 @@ def inspect_flow_jwts(
     for kr in key_rows:
         ps = str(kr["path_shape"] or "").lower()
         if any(tok in ps for tok in ("jwks", "keys", "pubkey", "public-key", "public_key", "cert", "pem", "openid")):
-            _load_pubkey_from_flow(str(kr["flow_id"]))
+            _load_pubkey_from_flow(str(kr["flow_id"]), str(kr["flow_file_ref"] or ""))
             if len(pubkeys) >= 6:
                 break
     # Fallback: if no explicit key endpoint matched, scan small recent 2xx flows for inline PEM/JWKS
     if not pubkeys:
         for kr in key_rows[:40]:
-            _load_pubkey_from_flow(str(kr["flow_id"]))
+            _load_pubkey_from_flow(str(kr["flow_id"]), str(kr["flow_file_ref"] or ""))
             if len(pubkeys) >= 4:
                 break
 
@@ -493,6 +483,52 @@ def inspect_flow_jwts(
                     )
                 except OSError:
                     pass
+    return pubkeys
+
+
+def inspect_flow_jwts(
+    store: "HuntStore",
+    target_id: str,
+    flow_id: str,
+    *,
+    pubkey_flow_id: str | None = None,
+    shared_folder: Path | None = None,
+    raw_flow: dict[str, Any] | None = None,
+    obs_row: Any = None,
+    pubkeys: list[tuple[str, bytes, Any]] | None = None,
+) -> dict[str, Any]:
+    """Sealed-token JWT oracle: inspect JWTs inside a host-stored flow and verify signatures without exposing raw tokens."""
+    obs = obs_row if obs_row is not None else store.get_observation(flow_id)
+    if not obs or str(obs["target_id"]) != target_id:
+        return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
+    if raw_flow is not None:
+        raw: Any = raw_flow
+    else:
+        fpath = Path(str(obs["flow_file_ref"] or ""))
+        if not fpath.is_file():
+            return {"ok": False, "error": f"raw flow file missing for {flow_id!r}"}
+        try:
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                raw = json.loads(gz.read())
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"cannot read flow {flow_id!r}: {exc}"}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": f"invalid flow payload for {flow_id!r}"}
+
+    raw_tokens = _collect_flow_jwts(raw)
+    if not raw_tokens:
+        return {"ok": True, "flow_id": flow_id, "jwt_count": 0, "tokens": []}
+
+    resolved_pubkeys = (
+        pubkeys
+        if pubkeys is not None
+        else resolve_target_pubkeys(
+            store,
+            target_id,
+            pubkey_flow_id=pubkey_flow_id,
+            shared_folder=shared_folder,
+        )
+    )
 
     tokens_out: list[dict[str, Any]] = []
     for tok, locs in raw_tokens[:10]:
@@ -501,7 +537,7 @@ def inspect_flow_jwts(
             continue
         parts = tok.strip().split(".")
         sig_len = len(parts[2]) if len(parts) >= 3 else 0
-        ver = _verify_jwt_against_keys(tok, info["header"], pubkeys)
+        ver = _verify_jwt_against_keys(tok, info["header"], resolved_pubkeys)
         tokens_out.append(
             {
                 "locations": locs,
@@ -524,7 +560,7 @@ def inspect_flow_jwts(
         "actor": str(raw.get("actor") or obs["actor_profile"]),
         "status": int(raw.get("status", obs["status"])),
         "jwt_count": len(tokens_out),
-        "pubkey_sources_checked": sorted({src for src, _, _ in pubkeys})[:8],
+        "pubkey_sources_checked": sorted({src for src, _, _ in resolved_pubkeys})[:8],
         "tokens": tokens_out,
     }
 

@@ -66,6 +66,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     platform = str(p["platform"]) if p else "unknown"
     anti_ai = str(p["anti_ai_status"]) if (p and "anti_ai_status" in p.keys()) else "unknown"
@@ -74,10 +75,10 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     in_scope = [str(x) for x in (scope.get("include") or [])]
     out_scope = [str(x) for x in (scope.get("exclude") or [])]
-    hosts = store.read_twin_sidecar(handle, "hosts")
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    hosts = store.read_twin_sidecar(program_id, "hosts")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     sessions = store.conn.execute(
         "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
         (target_id,),
@@ -272,7 +273,7 @@ class WebSurfaceDriver:
                 if h and "*" not in h and h not in seed_hosts:
                     seed_hosts.append(h)
             if seed_hosts:
-                store.merge_twin_sidecar(str(p["handle"]), "hosts", seed_hosts)
+                store.merge_twin_sidecar(str(p["program_id"]), "hosts", seed_hosts)
 
         dossier = compile_surface_dossier(store, target_id, shared)
         store.update_target_status(target_id, "scouting")
@@ -403,6 +404,22 @@ class WebSurfaceDriver:
             hit = store.get_oob_hit(hid)
             if hit is None or str(hit["target_id"]) != target_id:
                 raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+            source_status = str(hit["source_status"] if "source_status" in hit.keys() else "valid").strip().lower()
+            if source_status != "valid":
+                source_reason = str(hit["source_reason"] if "source_reason" in hit.keys() else "").strip()
+                reason_suffix = f" ({source_reason})" if source_reason else ""
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has invalid source_status={source_status!r}{reason_suffix}; "
+                    "cannot cite unverified or self-originated OOB callbacks as proof"
+                )
+            hit_ts = str(
+                (hit["interaction_at"] if "interaction_at" in hit.keys() and hit["interaction_at"] else hit["received_at"])
+                or ""
+            ).strip()
+            if not store.has_observation_at_or_before(target_id, hit_ts):
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
+                )
         for art in artifacts:
             p = Path(art)
             if not p.is_file():
