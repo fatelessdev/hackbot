@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import yaml
 
@@ -29,10 +32,116 @@ SECURITY_HEADER_NAMES: frozenset[str] = frozenset(
         "x-frame-options",
         "strict-transport-security",
         "cache-control",
+        "cf-cache-status",
+        "x-cache",
+        "x-cache-hits",
+        "age",
+        "vary",
+        "surrogate-control",
+        "cdn-cache-control",
         "www-authenticate",
         "x-ratelimit-remaining",
         "retry-after",
         "server",
+    }
+)
+
+CACHE_METADATA_HEADERS: frozenset[str] = frozenset(
+    {
+        "cf-cache-status",
+        "x-cache",
+        "x-cache-hits",
+        "x-cache-status",
+        "x-varnish-cache",
+        "akamai-cache-status",
+        "fastly-cache-status",
+        "age",
+        "vary",
+        "cache-control",
+        "surrogate-control",
+        "cdn-cache-control",
+    }
+)
+_CACHE_LAYER_HEADERS: frozenset[str] = frozenset(
+    {
+        "cf-cache-status",
+        "x-cache",
+        "x-cache-hits",
+        "x-cache-status",
+        "x-varnish-cache",
+        "akamai-cache-status",
+        "fastly-cache-status",
+        "surrogate-control",
+        "cdn-cache-control",
+    }
+)
+_CACHE_STATUS_HEADERS: tuple[str, ...] = (
+    "cf-cache-status",
+    "x-cache",
+    "x-cache-status",
+    "x-varnish-cache",
+    "akamai-cache-status",
+    "fastly-cache-status",
+)
+_CACHE_HIT_RE = re.compile(r"(?:^|[^a-z0-9])(?:hit|revalidated|tcp_hit|mem_hit|refresh_hit)(?:$|[^a-z0-9])", re.I)
+_STATIC_EXT_RE = re.compile(
+    r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip|wasm)(?:$)",
+    re.I,
+)
+_DECEPTION_PATH_RE = re.compile(
+    r"(?:;|%2f|%2e%2e).*\.(?:css|js|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|txt|xml|pdf|avif)$"
+    r"|\.(?:css|js|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|txt|xml|pdf|avif)$",
+    re.I,
+)
+_STATIC_CT_PREFIXES: tuple[str, ...] = ("image/", "audio/", "video/", "font/")
+_STATIC_CT_SUBSTRINGS: tuple[str, ...] = ("text/css", "javascript", "application/wasm")
+_DYNAMIC_CT_SUBSTRINGS: tuple[str, ...] = ("text/html", "application/xhtml", "application/json", "+json")
+_UNKEYED_CANDIDATE_HEADERS: frozenset[str] = frozenset(
+    {
+        "x-forwarded-host",
+        "x-forwarded-scheme",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-host",
+        "forwarded",
+        "x-forwarded-server",
+        "x-http-host-override",
+        "x-original-host",
+    }
+)
+_IGNORED_UNKEYED_HEADERS: frozenset[str] = frozenset(
+    {
+        "x-requested-with",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-api-key",
+        "x-auth-token",
+        "x-correlation-id",
+        "x-request-id",
+        "x-trace-id",
+        "x-forwarded-for",
+    }
+)
+_TRIVIAL_REFLECT_VALUES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "true",
+        "false",
+        "null",
+        "none",
+        "auto",
+        "gzip",
+        "deflate",
+        "br",
+        "utf-8",
+        "json",
+        "html",
+        "text",
+        "keep-alive",
+        "close",
     }
 )
 
@@ -246,6 +355,181 @@ def _is_empty_200_noop(method: str, status: int, body: str) -> bool:
     return False
 
 
+def _parse_cc_directives(cache_control: str | None) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for part in (cache_control or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k.strip().lower()] = v.strip().strip('"')
+        else:
+            out[tok.lower()] = None
+    return out
+
+
+def _positive_int(val: str | None) -> int:
+    if not val:
+        return 0
+    for seg in str(val).split(","):
+        s = seg.strip()
+        if s.isdigit():
+            n = int(s)
+            if n > 0:
+                return n
+    return 0
+
+
+def extract_cache_headers(resp_headers: dict[str, Any]) -> dict[str, str]:
+    """Return present cache-related response headers (normalized lowercase keys, truncated values)."""
+    out: dict[str, str] = {}
+    for k, v in (resp_headers or {}).items():
+        low = str(k).lower()
+        if low in CACHE_METADATA_HEADERS:
+            out[low] = str(v)[:160]
+    return out
+
+
+def has_caching_evidence(resp_headers: dict[str, Any]) -> bool:
+    """True when response headers show evidence of a CDN/reverse-proxy caching layer."""
+    for k, v in (resp_headers or {}).items():
+        low = str(k).lower()
+        if low in _CACHE_LAYER_HEADERS and str(v).strip():
+            return True
+        if low == "age" and _positive_int(str(v)) > 0:
+            return True
+    cc = _parse_cc_directives(_hdr_lookup(resp_headers, "cache-control"))
+    if "s-maxage" in cc and _positive_int(cc.get("s-maxage")) > 0:
+        return True
+    return False
+
+
+def is_cache_hit(resp_headers: dict[str, Any]) -> bool:
+    """True when the response says it was served from a cache (HIT-style status header, X-Cache-Hits > 0, or Age > 0)."""
+    return _is_cacheable_response(resp_headers)[1]
+
+
+def _is_cacheable_response(resp_headers: dict[str, Any]) -> tuple[bool, bool]:
+    """Return (is_cacheable, is_cache_hit) from response headers."""
+    cc = _parse_cc_directives(_hdr_lookup(resp_headers, "cache-control"))
+    if "private" in cc or "no-store" in cc:
+        return False, False
+
+    is_hit = False
+    for hname in _CACHE_STATUS_HEADERS:
+        hv = _hdr_lookup(resp_headers, hname)
+        if hv and _CACHE_HIT_RE.search(hv):
+            is_hit = True
+            break
+    if not is_hit and _positive_int(_hdr_lookup(resp_headers, "x-cache-hits")) > 0:
+        is_hit = True
+    if not is_hit and _positive_int(_hdr_lookup(resp_headers, "age")) > 0:
+        is_hit = True
+
+    if is_hit:
+        return True, True
+
+    if has_caching_evidence(resp_headers):
+        return True, False
+    if "public" in cc:
+        return True, False
+    if _positive_int(cc.get("max-age")) > 0 or _positive_int(cc.get("s-maxage")) > 0:
+        return True, False
+    return False, False
+
+
+def _is_dynamic_content(content_type: str | None, resp_body: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct:
+        if any(s in ct for s in _DYNAMIC_CT_SUBSTRINGS):
+            return True
+        if any(ct.startswith(p) for p in _STATIC_CT_PREFIXES) or any(s in ct for s in _STATIC_CT_SUBSTRINGS):
+            return False
+    stripped = (resp_body or "").lstrip()[:64].lower()
+    return stripped.startswith(("{", "[", "<!doctype", "<html"))
+
+
+def _is_static_response(path: str, content_type: str | None, resp_body: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if any(ct.startswith(p) for p in _STATIC_CT_PREFIXES) or any(s in ct for s in _STATIC_CT_SUBSTRINGS):
+        return True
+    if _STATIC_EXT_RE.search(path or "") and not _is_dynamic_content(content_type, resp_body):
+        return True
+    return False
+
+
+def compute_cache_signals(
+    *,
+    actor: str,
+    method: str,
+    url: str,
+    req_headers: dict[str, Any],
+    status: int,
+    resp_headers: dict[str, Any],
+    resp_body: str,
+) -> list[str]:
+    """Deterministic web cache auto-signals (CACHE_HIT_AUTHENTICATED, UNKEYED_HEADER_REFLECTED, CACHE_DECEPTION_CANDIDATE)."""
+    signals: list[str] = []
+    is_cacheable, is_hit = _is_cacheable_response(resp_headers)
+    if not is_cacheable:
+        return signals
+
+    pu = urlsplit(url)
+    raw_path = pu.path or "/"
+    ct = _hdr_lookup(resp_headers, "content-type") or ""
+    is_auth_actor = bool(actor) and actor.lower() not in ("unauth", "direct")
+
+    # 1. CACHE_HIT_AUTHENTICATED
+    if is_auth_actor and 200 <= status < 300 and is_hit and not _is_static_response(raw_path, ct, resp_body):
+        signals.append("CACHE_HIT_AUTHENTICATED")
+
+    # 2. UNKEYED_HEADER_REFLECTED:<header>
+    vary_raw = _hdr_lookup(resp_headers, "vary") or ""
+    vary_tokens = {v.strip().lower() for v in vary_raw.split(",") if v.strip()}
+    if "*" not in vary_tokens and req_headers:
+        loc = _hdr_lookup(resp_headers, "location") or ""
+        req_host = (pu.hostname or "").lower()
+        req_scheme = (pu.scheme or "").lower()
+        body_sample = resp_body[:65_536] if resp_body else ""
+        for rk, rv in req_headers.items():
+            hdr_low = str(rk).lower().strip()
+            if not hdr_low or hdr_low in vary_tokens or hdr_low.startswith("x-hb-"):
+                continue
+            if hdr_low not in _UNKEYED_CANDIDATE_HEADERS:
+                if not hdr_low.startswith("x-") or hdr_low in _IGNORED_UNKEYED_HEADERS:
+                    continue
+            val = str(rv or "").strip()
+            if len(val) < 4:
+                continue
+            val_low = val.lower()
+            if val_low == req_host:
+                continue
+            reflected = False
+            if hdr_low in ("x-forwarded-scheme", "x-forwarded-proto") and val_low in ("http", "https"):
+                if req_scheme and val_low != req_scheme and loc.lower().startswith(f"{val_low}://"):
+                    reflected = True
+            elif val_low not in _TRIVIAL_REFLECT_VALUES:
+                if (loc and val in loc) or (body_sample and val in body_sample):
+                    reflected = True
+            if reflected:
+                tag = f"UNKEYED_HEADER_REFLECTED:{hdr_low}"
+                if tag not in signals:
+                    signals.append(tag)
+
+    # 3. CACHE_DECEPTION_CANDIDATE
+    if (
+        is_auth_actor
+        and 200 <= status < 300
+        and resp_body.strip()
+        and _DECEPTION_PATH_RE.search(raw_path)
+        and _is_dynamic_content(ct, resp_body)
+    ):
+        signals.append("CACHE_DECEPTION_CANDIDATE")
+
+    return signals
+
+
 def compute_auto_signals(
     store: "HuntStore",
     *,
@@ -318,6 +602,19 @@ def compute_auto_signals(
             req_host = (urlparse(url).hostname or "").lower()
             if loc_host and req_host and loc_host != req_host and not loc_host.endswith(f".{req_host}"):
                 signals.append(f"OPEN_REDIRECT_EXTERNAL:{loc_host}")
+
+    # 8. Web cache signals (CACHE_HIT_AUTHENTICATED, UNKEYED_HEADER_REFLECTED, CACHE_DECEPTION_CANDIDATE)
+    for csig in compute_cache_signals(
+        actor=actor,
+        method=method,
+        url=url,
+        req_headers=req_headers,
+        status=status,
+        resp_headers=resp_headers,
+        resp_body=resp_body,
+    ):
+        if csig not in signals:
+            signals.append(csig)
 
     return signals
 
@@ -728,9 +1025,9 @@ def recommend_micro_skills(
     ).fetchall()
     jwt_actors = [str(s["actor_profile"]) for s in sessions if describe_session_auth(s).get("auth_kind") == "jwt"]
 
-    # 2. Inspect observed HTTP traffic (2xx/3xx paths, content-types, signals)
+    # 2. Inspect observed HTTP traffic (2xx/3xx paths, content-types, signals, cache headers)
     obs_rows = store.conn.execute(
-        "SELECT path_shape, status, content_type, entities_json FROM observations WHERE target_id=? LIMIT 2000",
+        "SELECT path_shape, status, content_type, entities_json, flow_file_ref FROM observations WHERE target_id=? LIMIT 2000",
         (target_id,),
     ).fetchall()
     obs_paths = [str(r["path_shape"] or "") for r in obs_rows if 200 <= int(r["status"] or 0) < 400]
@@ -813,6 +1110,53 @@ def recommend_micro_skills(
     if race_ssrf_reasons:
         recs.append({"skill": "bb-web-races-ssrf", "reason": "; ".join(race_ssrf_reasons[:2])})
 
+    # Skill 6: bb-web-cache (only when observed wire headers or cache signals confirm a caching layer)
+    cache_reasons: list[str] = []
+    cache_hdr_seen: list[str] = []
+    for r in obs_rows:
+        ent = safe_json_loads(r["entities_json"], {})
+        if not isinstance(ent, dict):
+            continue
+        sigs = ent.get("signals") or []
+        for s in sigs:
+            ss = str(s)
+            if ss == "CACHE_HIT_AUTHENTICATED" or ss == "CACHE_DECEPTION_CANDIDATE" or ss.startswith("UNKEYED_HEADER_REFLECTED:"):
+                if ss not in cache_reasons:
+                    cache_reasons.append(ss)
+        chdrs = ent.get("cache_headers")
+        if isinstance(chdrs, dict) and has_caching_evidence(chdrs):
+            for hk in chdrs:
+                if hk in _CACHE_LAYER_HEADERS or hk == "age":
+                    if hk not in cache_hdr_seen:
+                        cache_hdr_seen.append(hk)
+    if not cache_reasons and not cache_hdr_seen:
+        inspected = 0
+        for r in obs_rows:
+            if inspected >= 100 or cache_hdr_seen:
+                break
+            fref = str(r["flow_file_ref"] or "").strip()
+            if not fref:
+                continue
+            fpath = Path(fref)
+            if not fpath.is_file():
+                continue
+            inspected += 1
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    raw_flow = json.loads(gz.read())
+                rh = raw_flow.get("response_headers") or raw_flow.get("headers") or {}
+                if isinstance(rh, dict) and has_caching_evidence(rh):
+                    for hk in extract_cache_headers(rh):
+                        if hk in _CACHE_LAYER_HEADERS or hk == "age":
+                            if hk not in cache_hdr_seen:
+                                cache_hdr_seen.append(hk)
+            except Exception:
+                continue
+    if cache_hdr_seen:
+        cache_reasons.append(f"cache headers ({', '.join(cache_hdr_seen[:3])})")
+    if cache_reasons:
+        recs.append({"skill": "bb-web-cache", "reason": "; ".join(cache_reasons[:2])})
+
     return recs
 
 
@@ -869,6 +1213,188 @@ def build_compact_receipt(
     }
 
 
+_EVIDENCE_COLLECTIONS: tuple[str, ...] = (
+    "routes",
+    "forms",
+    "pages",
+    "graphql_ops",
+    "feature_flags",
+    "sinks",
+    "flows",
+    "objects",
+    "unknowns",
+)
+
+
+@dataclass(frozen=True)
+class _EvidenceIndexContext:
+    store: "HuntStore"
+    target_id: str
+    target: Any
+    program: Any
+    twin_key: str | None
+    shared_dir: Path
+    matcher: Callable[[str], bool] | None
+
+
+def _compile_evidence_filter(filter_str: str | None) -> Callable[[str], bool] | None:
+    if not filter_str:
+        return None
+    try:
+        pat = re.compile(filter_str, re.I)
+        return lambda s: pat.search(s) is not None
+    except re.error:
+        needle = filter_str.lower()
+        return lambda s: needle in s.lower()
+
+
+def _filter_and_page(
+    items_iter: Iterable[str],
+    matcher: Callable[[str], bool],
+    offset: int,
+    limit: int,
+    *,
+    count_only: bool = False,
+) -> tuple[int, list[str]]:
+    total = 0
+    page: list[str] = []
+    end = offset + limit
+    for item in items_iter:
+        if matcher(item):
+            if not count_only and offset <= total < end:
+                page.append(item)
+            total += 1
+    return total, page
+
+
+def _format_flow_row(r: Any) -> str:
+    return f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
+
+
+def _format_object_row(r: Any) -> str:
+    return f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}"
+
+
+def _format_form_entry(f: dict[str, Any]) -> str:
+    return (
+        f"{f.get('method', 'GET')} {f.get('action_path', '/')} fields=["
+        + ",".join(str(x.get("name") or "") for x in (f.get("fields") or []) if isinstance(x, dict) and x.get("name"))
+        + "]"
+        + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
+    )
+
+
+def _format_page_entry(pg: dict[str, Any]) -> str:
+    return f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
+
+
+def _page_single_collection(
+    ctx: _EvidenceIndexContext,
+    collection: str,
+    *,
+    offset: int,
+    limit: int,
+    count_only: bool = False,
+) -> tuple[int, list[str]] | None:
+    store = ctx.store
+    matcher = ctx.matcher
+
+    if collection == "flows":
+        # Full SQL-backed count & pagination (no silent 500-row cap!)
+        if matcher is None:
+            total = store.count_observations(ctx.target_id)
+            if count_only or offset >= total:
+                return total, []
+            rows = store.page_observation_summaries(ctx.target_id, offset=offset, limit=limit)
+            return total, [_format_flow_row(r) for r in rows]
+        return store.filter_observation_summaries(
+            ctx.target_id,
+            _format_flow_row,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
+    if collection == "objects":
+        if matcher is None:
+            total = store.count_actor_objects(ctx.target_id)
+            if count_only or offset >= total:
+                return total, []
+            rows = store.page_actor_object_summaries(ctx.target_id, offset=offset, limit=limit)
+            return total, [_format_object_row(r) for r in rows]
+        return store.filter_actor_object_summaries(
+            ctx.target_id,
+            _format_object_row,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
+    if collection == "unknowns":
+        rows = store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
+            (ctx.target["program_id"], ctx.target_id),
+        ).fetchall()
+        items = [str(r["summary"]) for r in rows]
+        idx_path = ctx.shared_dir / "evidence-index.json"
+        if idx_path.is_file():
+            data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+            raw_unknowns = data.get("unknowns") if isinstance(data, dict) else None
+            if raw_unknowns:
+                seen = set(items)
+                for u in raw_unknowns:
+                    s = str(u).strip()
+                    if s and s not in seen:
+                        seen.add(s)
+                        items.append(s)
+        if matcher is not None:
+            return _filter_and_page(items, matcher, offset, limit, count_only=count_only)
+        total = len(items)
+        return (total, []) if count_only else (total, items[offset : offset + limit])
+
+    if collection in ("routes", "graphql_ops", "feature_flags", "sinks") and ctx.program is not None:
+        sidecar_key = "flags" if collection == "feature_flags" else collection
+        handle = str(ctx.program["handle"])
+        if matcher is None and count_only:
+            return store.count_twin_sidecar(handle, sidecar_key, twin_key=ctx.twin_key), []
+        return store.page_twin_sidecar(
+            handle,
+            sidecar_key,
+            offset=offset,
+            limit=limit,
+            twin_key=ctx.twin_key,
+            matcher=matcher,
+            count_only=count_only,
+        )
+
+    if collection == "forms":
+        from hackbot.surfaces.web import html_forms
+
+        forms = html_forms.read_forms_artifact(ctx.shared_dir)
+        if matcher is not None:
+            return _filter_and_page((_format_form_entry(f) for f in forms), matcher, offset, limit, count_only=count_only)
+        total = len(forms)
+        if count_only:
+            return total, []
+        return total, [_format_form_entry(f) for f in forms[offset : offset + limit]]
+
+    if collection == "pages":
+        pages_idx = ctx.shared_dir / "site-repo" / "pages" / "index.json"
+        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
+        raw_pages = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
+        pages_list = [pg for pg in raw_pages if isinstance(pg, dict)]
+        if matcher is not None:
+            return _filter_and_page((_format_page_entry(pg) for pg in pages_list), matcher, offset, limit, count_only=count_only)
+        total = len(pages_list)
+        if count_only:
+            return total, []
+        return total, [_format_page_entry(pg) for pg in pages_list[offset : offset + limit]]
+
+    return None
+
+
 def page_evidence_index(
     store: "HuntStore",
     target_id: str,
@@ -883,14 +1409,24 @@ def page_evidence_index(
     if t is None:
         return {"ok": False, "error": f"target {target_id} not found"}
     p = store.get_program(str(t["program_id"]))
+    twin_key = store.twin_key_for_program(p) if p is not None else None
+    ctx = _EvidenceIndexContext(
+        store=store,
+        target_id=target_id,
+        target=t,
+        program=p,
+        twin_key=twin_key,
+        shared_dir=Path(str(t["shared_folder"])),
+        matcher=_compile_evidence_filter(filter_str),
+    )
     lim = max(1, min(int(limit), 100))
     off = max(0, int(offset))
 
     if collection == "all":
         summary: dict[str, int] = {}
-        for col_name in ("routes", "forms", "pages", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns"):
-            sub = page_evidence_index(store, target_id, col_name, filter_str=filter_str, offset=0, limit=1)
-            summary[col_name] = int(sub.get("total") or 0) if sub.get("ok") else 0
+        for col_name in _EVIDENCE_COLLECTIONS:
+            res = _page_single_collection(ctx, col_name, offset=0, limit=1, count_only=True)
+            summary[col_name] = int(res[0]) if res is not None else 0
         return {
             "ok": True,
             "collection": "all",
@@ -899,67 +1435,13 @@ def page_evidence_index(
             "hint": "Pass a collection name (e.g. `hb evidence-index routes|forms|pages|flows|objects|unknowns`) to inspect items.",
         }
 
-    if collection == "flows":
-        # Full SQL-backed count & pagination (no silent 500-row cap!)
-        all_rows = list(store.iter_observations(target_id))
-        items = [
-            f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
-            for r in all_rows
-        ]
-    elif collection == "unknowns":
-        rows = store.conn.execute(
-            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
-            (t["program_id"], target_id),
-        ).fetchall()
-        items = [str(r["summary"]) for r in rows]
-        idx_path = Path(str(t["shared_folder"])) / "evidence-index.json"
-        if idx_path.is_file():
-            data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
-            for u in data.get("unknowns") or []:
-                s = str(u).strip()
-                if s and s not in items:
-                    items.append(s)
-    elif collection in ("routes", "graphql_ops", "feature_flags", "sinks") and p is not None:
-        sidecar_key = "flags" if collection == "feature_flags" else collection
-        items = store.read_twin_sidecar(str(p["handle"]), sidecar_key)
-    elif collection == "objects":
-        objs = store.list_actor_objects(target_id)
-        items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]
-    elif collection == "forms":
-        from hackbot.surfaces.web import html_forms
-
-        forms = html_forms.read_forms_artifact(Path(str(t["shared_folder"])))
-        items = [
-            f"{f.get('method', 'GET')} {f.get('action_path', '/')} fields=["
-            + ",".join(str(x.get("name") or "") for x in (f.get("fields") or []) if isinstance(x, dict) and x.get("name"))
-            + "]"
-            + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
-            for f in forms
-        ]
-    elif collection == "pages":
-        pages_idx = Path(str(t["shared_folder"])) / "site-repo" / "pages" / "index.json"
-        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
-        pages_list = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
-        items = [
-            f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
-            for pg in pages_list
-            if isinstance(pg, dict)
-        ]
-    else:
+    res = _page_single_collection(ctx, collection, offset=off, limit=lim, count_only=False)
+    if res is None:
         return {
             "ok": False,
             "error": f"invalid collection {collection!r}; choose from all, routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms, pages",
         }
-
-    if filter_str:
-        try:
-            pat = re.compile(filter_str, re.I)
-            items = [x for x in items if pat.search(x)]
-        except re.error:
-            needle = filter_str.lower()
-            items = [x for x in items if needle in x.lower()]
-    total = len(items)
-    page = items[off : off + lim]
+    total, page = res
     return {
         "ok": True,
         "collection": collection,

@@ -329,7 +329,13 @@ def test_proxy_blocks_metadata_ip_when_local_scope_disabled(tmp_path: Path) -> N
     cfg = _make_cfg(tmp_path)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
-        tid = hq.add_web_target(store, cfg, handle="pub-app", urls=["https://app.example.com"])["target"]
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="pub-app",
+            urls=["https://app.example.com"],
+            policy_text="AI tools are allowed.",
+        )["target"]
         proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=False)
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:

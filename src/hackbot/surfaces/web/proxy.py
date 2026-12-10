@@ -6,7 +6,7 @@ and `agent-browser` with `HTTP_PROXY` / `HTTPS_PROXY` + `SSL_CERT_FILE` pointing
 
 Transparently enforces all 5 security & integrity invariants on every HTTP, HTTPS (`CONNECT`),
 redirect hop, and WebSocket upgrade:
-1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash)` (blocks out-of-scope hosts/paths
+1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash, anti_ai_status=...)` (blocks out-of-scope hosts/paths
    AND self-lockout paths like `/logout*` with HTTP 403 JSON).
 2. Per-host `<= 0.8 RPS` pacing + `RateAndWafGuard` 900s WAF freeze (returns HTTP 429 + Retry-After).
 3. Auto-injected `programs.required_headers_json` (e.g. `X-YesWeHack`) + optional `X-HB-Actor`
@@ -56,7 +56,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from hackbot.core.models import Fact, Observation
+from hackbot.core.models import Fact, Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
@@ -564,6 +564,7 @@ class WebScopeProxy:
         self.checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"]),
             allow_local_fixture=allow_local_fixture_scope,
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
@@ -674,6 +675,24 @@ class WebScopeProxy:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
     def _check_scope_and_ssrf(self, url: str, host_only: bool = False) -> tuple[bool, str]:
+        if not self.allow_local_fixture_scope:
+            prog = self.store.get_program(str(self.target["program_id"]))
+            cur_status = str(prog["anti_ai_status"]).strip().lower() if prog else "unknown"
+            self.checker.anti_ai_status = cur_status
+            if not is_anti_ai_eligible(cur_status):
+                self.store.append_event(
+                    "anti_ai_denied",
+                    {
+                        "target_id": self.target_id,
+                        "url": url,
+                        "anti_ai_status": cur_status,
+                        "via": "proxy",
+                    },
+                )
+                return (
+                    False,
+                    f"anti_ai_denied: program anti_ai_status={cur_status!r} blocks active traffic (run `hb hq verify-policy {self.target_id} --status allowed|restricted`)",
+                )
         if host_only:
             dec = self.checker.check_host((urlparse(url).hostname or "").lower())
         else:
@@ -901,6 +920,19 @@ class WebScopeProxy:
         is_binary = web_ops.is_binary_response(ct, resp_body)
         auto_ids = [] if is_binary else web_ops.extract_auto_ids(status, body_text, ct)
         markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
+        if not is_binary:
+            for csig in web_ops.compute_cache_signals(
+                actor=actor,
+                method=method,
+                url=url,
+                req_headers=req_headers,
+                status=status,
+                resp_headers=resp_headers,
+                resp_body=body_text,
+            ):
+                if csig not in markers:
+                    markers.append(csig)
+        cache_hdrs = web_ops.extract_cache_headers(resp_headers) if web_ops.has_caching_evidence(resp_headers) else {}
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
         if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
@@ -920,6 +952,8 @@ class WebScopeProxy:
             entities_obj["auth_override"] = True
         if markers:
             entities_obj["signals"] = markers
+        if cache_hdrs:
+            entities_obj["cache_headers"] = cache_hdrs
         if delta:
             entities_obj["delta"] = delta
         obs = Observation(
@@ -1000,6 +1034,10 @@ class WebScopeProxy:
                     status=status,
                     url=url,
                     request_body=req_text,
+                    flow_id=flow_id,
+                    path_shape=obs.path_shape,
+                    request_headers=req_headers,
+                    auto_ids=auto_ids,
                 )
             except Exception:
                 pass
