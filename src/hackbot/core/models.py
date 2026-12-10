@@ -35,6 +35,7 @@ class Target:
     updated_at: str
     freshness_tier: str = "normal"
     ev_score: float = 0.0
+    ev_pinned: int = 0
     commit_shas_json: str = "{}"
     apk_path: str | None = None
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused

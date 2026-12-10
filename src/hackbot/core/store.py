@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS targets (
     campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
     freshness_tier TEXT NOT NULL DEFAULT 'normal',
     ev_score REAL NOT NULL DEFAULT 0.0,
+    ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
     source_path TEXT NOT NULL,
     commit_shas_json TEXT NOT NULL DEFAULT '{}',
@@ -465,6 +466,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("ev_pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1))"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -704,16 +706,36 @@ class HuntStore:
     def get_program(self, program_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM programs WHERE program_id=?", (program_id,))
 
+    def update_program_anti_ai(
+        self,
+        program_id: str,
+        anti_ai_status: str,
+        *,
+        policy_text: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        if policy_text is not None:
+            self.conn.execute(
+                "UPDATE programs SET anti_ai_status=?, policy_text=?, updated_at=? WHERE program_id=?",
+                (anti_ai_status, policy_text, now, program_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE programs SET anti_ai_status=?, updated_at=? WHERE program_id=?",
+                (anti_ai_status, now, program_id),
+            )
+        self.conn.commit()
+
     # ------------------------------------------------------------------ targets
     def upsert_target(self, t: Target) -> None:
         self.conn.execute(
             """
             INSERT INTO targets(
-                target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+                target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                 source_path, commit_shas_json, shared_folder, apk_path, status, scout_ended_at,
                 coverage_gaps_json, updated_at
             ) VALUES (
-                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
+                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :ev_pinned, :surface_type,
                 :source_path, :commit_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
                 :coverage_gaps_json, :updated_at
             )
@@ -721,6 +743,7 @@ class HuntStore:
                 campaign_mode=excluded.campaign_mode,
                 freshness_tier=excluded.freshness_tier,
                 ev_score=excluded.ev_score,
+                ev_pinned=excluded.ev_pinned,
                 surface_type=excluded.surface_type,
                 source_path=excluded.source_path,
                 commit_shas_json=excluded.commit_shas_json,
@@ -755,6 +778,36 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    def update_target_ev(
+        self,
+        target_id: str,
+        *,
+        ev_score: float,
+        freshness_tier: str,
+        only_queued_unpinned: bool = True,
+    ) -> bool:
+        """Update a target's EV score and freshness tier.
+
+        When ``only_queued_unpinned`` is True (default), refuses to modify active
+        (``scouting``/``verifying``/``chaining``), paused/done, or operator-pinned targets.
+        """
+        clamped = round(max(0.0, min(10.0, float(ev_score))), 2)
+        tier = str(freshness_tier or "normal").strip().lower()
+        now = utc_now_iso()
+        if only_queued_unpinned:
+            cur = self.conn.execute(
+                "UPDATE targets SET ev_score=?, freshness_tier=?, updated_at=? "
+                "WHERE target_id=? AND status='queued' AND ev_pinned=0",
+                (clamped, tier, now, target_id),
+            )
+        else:
+            cur = self.conn.execute(
+                "UPDATE targets SET ev_score=?, freshness_tier=?, updated_at=? WHERE target_id=?",
+                (clamped, tier, now, target_id),
+            )
+        self.conn.commit()
+        return int(cur.rowcount or 0) > 0
 
     def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
         now = utc_now_iso()

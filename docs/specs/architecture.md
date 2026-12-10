@@ -141,13 +141,14 @@ To avoid guessing which agent scaffolding extracts maximum intelligence from fro
 
 ---
 
-## 4. Intake: Zero-Auth Catalog Sync + Anti-AI Guard (`ADR-0017`)
+## 4. Intake: Zero-Auth Catalog Sync, Local Diff Ledger & Anti-AI Guard (`ADR-0017`)
 
-- **Primary Catalog Source (`$0`, Zero Auth):** `hb intake sync` fetches the hourly JSON dumps directly from `https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/{yeswehack,intigriti,hackerone,bugcrowd}_data.json` into `var/catalog/`.
-- **Offline Search & Instant Onboarding:**
-  - `hb intake search [--platform yeswehack|intigriti|hackerone|bugcrowd] [--query "..."] [--bounty-only]` searches the local catalog cleanly.
-  - `hb hq add-web --from-catalog yeswehack:<slug> [--header Key=Value ...] [--policy-file <path>]` imports scope/exclusions automatically; manual `hb hq add-web --platform ... --include ...` handles private invites.
-- **Anti-AI / ToS Classifier:** Deterministically scans imported policy notes (`--policy-file` / program text) for explicit bans on autonomous/AI/automated scanning and pauses/flags the target before a single active packet fires.
+- **Primary Catalog Source (`$0`, Zero Auth):** `hb intake sync` fetches the hourly JSON dumps directly from `https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/{yeswehack,intigriti,hackerone,bugcrowd}_data.json` into `data/catalog/`, records per-`(platform, handle)` change history (`first_seen_at`, `last_scope_change_at`, `last_bounty_change_at`, `prev_max_bounty`, `prev_scope_hash`) in `data/catalog/ledger.json`, computes `freshness_tier` (`hot` / `fresh` / `normal` / `stale`) and `ev_score` (`0.0`–`10.0`), and automatically rescores queued unpinned catalog targets.
+- **Offline Search, Rescoring & Instant Onboarding:**
+  - `hb intake search [--platform yeswehack|intigriti|hackerone|bugcrowd] [--query "..."] [--bounty-only] [--min-bounty N] [--min-ev N] [--freshness hot|fresh|normal|stale]` searches the local catalog ranked by `anti_ai_status` tier and `ev_score` descending.
+  - `hb intake rescore` refreshes `ev_score` and `freshness_tier` for `queued` unpinned catalog targets in SQLite without touching active (`scouting`/`verifying`/`chaining`) or operator-pinned targets.
+  - `hb hq add-web --from-catalog <slug> [--header Key:Value ...] [--ev-score N]` imports scope/exclusions and catalog-derived `ev_score`/`freshness_tier` automatically (`--ev-score` or manual onboarding pins the target against automatic rescoring).
+- **Anti-AI / ToS Classifier:** Deterministically scans imported policy notes for explicit bans on autonomous/AI/automated scanning, refuses `prohibited` programs on onboarding, and fail-closes (`paused`, `ev_score=0.0`, operator review event) if a queued program flips to `prohibited` on a later sync.
 - **Platform Researcher Aliases:** Enforces real platform aliases (`@yeswehack.ninja`, `@intigriti.me`, `@wearehackerone.com`, `@bugcrowdninja.com`) whenever `auto_signup_allowed = 1` (`max 2` test accounts/target).
 - **Deferred to Phase 2:** Direct authenticated YesWeHack / Intigriti API token polling (for private invites & live policy text), continuous 5-minute JS/API deploy-diff watchers, cross-program Variant Sweeper, and HuntDeck Docker.
 

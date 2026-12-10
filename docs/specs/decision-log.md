@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Local Sync Diff Ledger for Freshness/EV Scoring & Live Queued-Target Rescoring
+- **Primary Evidence:**
+  1. `src/hackbot/surfaces/web/intake.py` discarded numeric `min_bounty`/`max_bounty`/`bounty_currency`, normalized scope hashes, and competition proxies, and overwrote per-platform catalog snapshots without local change history.
+  2. `src/hackbot/runtime/hq.py` hardcoded `OPERATOR_EV = 5.0` and default `freshness_tier = "normal"` on `add_web_target`, collapsing `HuntStore.list_targets()` EV ordering to `updated_at DESC`.
+- **Changes Applied (Zero-Auth, Zero-Cost, Surface-Agnostic Core):**
+  1. **Normalization & Local Diff Ledger (`src/hackbot/surfaces/web/intake.py`):** Retained numeric `min_bounty`/`max_bounty`/`bounty_currency`, canonical `in_scope_hash`, and `competition_proxy`; persisted `data/catalog/ledger.json` per `(platform, handle)` with cold-start baseline protection (`normal` on first sync, `hot` within 48h of new program or scope expansion, `fresh` within 14d, `stale` at 60d+) and deterministic `0.0..10.0` `ev_score` (`0.0` fail-closed for `prohibited`).
+  2. **Search & Live Rescoring (`src/hackbot/surfaces/web/intake.py`, `src/hackbot/core/store.py`, `src/hackbot/core/models.py`, `src/hackbot/runtime/hq.py`, `src/hackbot/cli.py`):** Added `ev_pinned` column + generic `HuntStore.update_target_ev()` and `HuntStore.update_program_anti_ai()`; updated `add_web_target` (`--ev-score` pinning, catalog-derived `ev_score`/`freshness_tier`); added `--min-bounty`/`--min-ev`/`--freshness` to `hb intake search`; added `hb intake rescore` and automatic rescoring on `hb intake sync` with fail-closed pause/flag on `prohibited` flips and strict protection of active (`scouting`/`verifying`/`chaining`) and pinned targets.
+  3. **Spec Parity (`docs/specs/architecture.md`):** Updated §4 to match the local diff ledger, EV search filters, and `hb intake rescore` CLI.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_intake_and_scope.py` verifies cold-start `normal` baseline, second-sync `hot` new-program/scope-expansion detection + higher `ev_score` over unchanged peers, time decay (`fresh`/`stale`), CLI/API search filters, catalog onboarding EV, `hb intake rescore` reordering `HuntStore.list_targets()`, active/pinned target protection, and fail-closed `prohibited` flip pausing; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with zero violations; (3) full `pytest` suite passes cleanly.
+  - **FAIL:** Any cold-start `hot` false positive, any active/pinned target mutation during rescore, any `prohibited` target promotion, or any boundary/test failure.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

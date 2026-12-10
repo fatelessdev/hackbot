@@ -556,7 +556,7 @@ def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> d
     web3 = (repo / "foundry.toml").is_file()
     store.upsert_program(Program(program_id=pid, platform="oss", handle=name, scope_json=json.dumps(scope, sort_keys=True), approved_scope_hash=compute_scope_hash(scope), approved_by="operator", updated_at=now))
     store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", source_path=str(repo),
-                               shared_folder=str(cfg.work_dir / tid / "shared"), ev_score=OPERATOR_EV, updated_at=now))
+                               shared_folder=str(cfg.work_dir / tid / "shared"), ev_score=OPERATOR_EV, ev_pinned=1, updated_at=now))
     from hackbot.surfaces.registry import load_surface_module
     submodules = load_surface_module("code", "submodules")
     workcopy = load_surface_module("code", "workcopy")
@@ -586,6 +586,7 @@ def add_web_target(
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
     allow_prohibited: bool = False,
+    ev_score: float | None = None,
 ) -> dict[str, Any]:
     """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
     from hackbot.surfaces.registry import load_surface_module
@@ -594,6 +595,7 @@ def add_web_target(
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
     out_scope = [e.strip() for e in (excludes or []) if e.strip()]
     stale_warning: str | None = None
+    entry: dict[str, Any] | None = None
 
     if from_catalog:
         stale, age_h = intake.catalog_staleness(cfg)
@@ -619,6 +621,19 @@ def add_web_target(
         raise ValueError(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
         )
+
+    if ev_score is not None:
+        target_ev = round(max(0.0, min(10.0, float(ev_score))), 2)
+        target_freshness = str(entry.get("freshness_tier") or "normal") if entry is not None else "normal"
+        target_ev_pinned = 1
+    elif entry is not None:
+        target_freshness = str(entry.get("freshness_tier") or "normal")
+        target_ev = round(max(0.0, min(10.0, float(entry.get("ev_score", OPERATOR_EV)))), 2)
+        target_ev_pinned = 0
+    else:
+        target_freshness = "normal"
+        target_ev = OPERATOR_EV
+        target_ev_pinned = 1
 
     tid = f"tgt_{clean_handle}"
     pid = f"prg_{clean_handle}"
@@ -654,7 +669,9 @@ def add_web_target(
             surface_type="web",
             source_path="",
             shared_folder=str(cfg.work_dir / tid / "shared"),
-            ev_score=OPERATOR_EV,
+            freshness_tier=target_freshness,
+            ev_score=target_ev,
+            ev_pinned=target_ev_pinned,
             updated_at=now,
         )
     )
@@ -665,6 +682,9 @@ def add_web_target(
         "program": pid,
         "platform": db_plat,
         "anti_ai_status": anti_ai,
+        "ev_score": target_ev,
+        "freshness_tier": target_freshness,
+        "ev_pinned": bool(target_ev_pinned),
         "in_scope_count": len(in_scope),
     }
     if stale_warning:

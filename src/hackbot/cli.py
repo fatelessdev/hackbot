@@ -347,6 +347,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                ev_score=args.ev_score,
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -663,19 +664,35 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
 def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         raise HbError("hb intake runs on the host, not in an agent sandbox")
+    from hackbot.core.store import HuntStore
     from hackbot.surfaces.registry import load_surface_module
 
     intake = load_surface_module("web", "intake")
     if args.sub == "sync":
-        return intake.sync_catalog(cfg)
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            return intake.sync_catalog(cfg, store=store)
+        finally:
+            store.close()
     if args.sub == "search":
         return intake.search_catalog(
             cfg,
             platform=args.platform,
             bounty_only=args.bounty_only,
             query=args.query,
+            min_bounty=args.min_bounty,
+            min_ev=args.min_ev,
+            freshness=args.freshness,
             limit=args.limit,
         )
+    if args.sub == "rescore":
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            return intake.rescore_queued_targets(store, cfg)
+        finally:
+            store.close()
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
@@ -1096,6 +1113,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
@@ -1278,14 +1296,18 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
 
     # intake & session
-    itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
+    itk = _add("intake", help="Sync, search, and rescore public bounty-targets-data catalog (host only)")
     itk_sub = itk.add_subparsers(dest="sub", required=True)
-    itk_sub.add_parser("sync")
-    itk_s = itk_sub.add_parser("search")
+    itk_sub.add_parser("sync", help="Download public catalog snapshots, update local diff ledger, and rescore queued targets")
+    itk_s = itk_sub.add_parser("search", help="Search local catalog with EV/freshness/bounty filters")
     itk_s.add_argument("--platform", default=None)
     itk_s.add_argument("--bounty-only", action="store_true")
+    itk_s.add_argument("--min-bounty", type=float, default=None, help="Minimum max_bounty threshold")
+    itk_s.add_argument("--min-ev", type=float, default=None, help="Minimum EV score threshold (0.0..10.0)")
+    itk_s.add_argument("--freshness", default=None, choices=("hot", "fresh", "normal", "stale"), help="Filter by local diff freshness tier")
     itk_s.add_argument("--query", default=None)
     itk_s.add_argument("--limit", type=int, default=25)
+    itk_sub.add_parser("rescore", help="Refresh ev_score and freshness_tier for queued unpinned catalog targets")
 
     ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
