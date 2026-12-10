@@ -149,9 +149,9 @@ def test_soft_web_coverage_hook_filters_static_blocks_once_then_logs_gaps(store:
     drv = driver_for("web")
     drv.prepare(tmp_cfg, store, tid)
 
-    store.merge_twin_sidecar(str(prog["handle"]), "hosts", ["api.example.com", "admin.example.com"])
+    store.merge_twin_sidecar(str(prog["program_id"]), "hosts", ["api.example.com", "admin.example.com"])
     store.merge_twin_sidecar(
-        str(prog["handle"]),
+        str(prog["program_id"]),
         "routes",
         ["/api/v1/orders/123", "/api/v1/billing/invoices", "/static/app.css", "/assets/logo.png", "/healthz"],
     )
@@ -340,7 +340,7 @@ def test_web_deep_draft_report_handoff_and_final_gate_approval(store: HuntStore,
     assert store.get_draft(cid) is not None
 
     prompt_msg = prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), fg_run)
-    rep_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{cid}.md"
+    rep_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / str(fg_run["run_id"]) / f"report-{cid}.md"
     assert rep_path.is_file()
     assert str(rep_path) in prompt_msg
 
@@ -558,7 +558,9 @@ def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(
         env = json.loads(env_raw)
         assert "work_path" not in env, f"{role}/{harness} advertised unmounted work_path: {env}"
         assert "target_path" not in env, f"{role}/{harness} advertised empty target_path: {env}"
-        assert env["notes_folder"] == str(notes_path(tmp_cfg, tid, role))
+        assert env["notes_folder"] == str(notes_path(tmp_cfg, tid, role, run_id=str(env["run_id"])))
+        if role == "final_gate":
+            assert "shared_folder" not in env
         assert not work_path(tmp_cfg, tid, role).exists(), f"Should not create unused target/ dir for web {role}"
 
 

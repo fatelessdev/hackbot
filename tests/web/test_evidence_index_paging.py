@@ -34,10 +34,10 @@ def _seed_target_with_evidence(
     store.upsert_target(tgt)
 
     # Seed twin sidecars
-    store.write_twin_sidecar(prog.handle, "routes", ["/api/v1/users", "/api/v1/coupon/apply", "/api/v1/orders"])
-    store.write_twin_sidecar(prog.handle, "graphql_ops", ["query GetWallet", "mutation RedeemCoupon"])
-    store.write_twin_sidecar(prog.handle, "flags", ["beta_checkout", "coupon_v2"])
-    store.write_twin_sidecar(prog.handle, "sinks", ["innerHTML@app.js:10", "eval@legacy.js:42"])
+    store.write_twin_sidecar(prog.program_id, "routes", ["/api/v1/users", "/api/v1/coupon/apply", "/api/v1/orders"])
+    store.write_twin_sidecar(prog.program_id, "graphql_ops", ["query GetWallet", "mutation RedeemCoupon"])
+    store.write_twin_sidecar(prog.program_id, "flags", ["beta_checkout", "coupon_v2"])
+    store.write_twin_sidecar(prog.program_id, "sinks", ["innerHTML@app.js:10", "eval@legacy.js:42"])
 
     # Seed forms artifact
     html_forms.write_forms_artifact(

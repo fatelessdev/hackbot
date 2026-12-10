@@ -210,7 +210,7 @@ def test_inventory_web_surface_filters_failed_probes_tracks_route_actors_and_sur
     store.upsert_target(make_target(tid, prog_id, surface_type="web", status="scouting", shared_folder=str(shared)))
 
     store.merge_twin_sidecar(
-        handle,
+        prog_id,
         "routes",
         [
             "/api/partner/v1/export",
@@ -218,7 +218,7 @@ def test_inventory_web_surface_filters_failed_probes_tracks_route_actors_and_sur
             "/api/partner/v1/failed",
         ],
     )
-    store.merge_twin_sidecar(handle, "graphql_ops", ["query GetMe", "mutation DeleteOrg"])
+    store.merge_twin_sidecar(prog_id, "graphql_ops", ["query GetMe", "mutation DeleteOrg"])
     store.save_session(tid, "user_a", cookies={"s": "a"}, headers={})
     store.save_session(tid, "user_b", cookies={"s": "b"}, headers={})
 
