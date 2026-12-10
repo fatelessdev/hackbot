@@ -1,6 +1,6 @@
-"""Tests for unified signal capture, multi-valued headers, HAR text capture,
-Stage-0 spec parsing, unified schema shapes, unclosed forms/meta_csrf,
-crawler placeholder/pagination guards, and the on-demand `hb routes` ledger."""
+"""Tests for unified signal capture, multi-valued headers, Stage-0 spec parsing,
+unified schema shapes, unclosed forms/meta_csrf, crawler placeholder/pagination guards,
+and proxy/race WAF telemetry parity."""
 
 from __future__ import annotations
 
@@ -20,12 +20,12 @@ import pytest
 
 from hackbot import cli
 from hackbot.core.config import HackbotConfig
-from hackbot.core.models import ActorObject, Observation
+from hackbot.core.models import ActorObject, Observation, SessionRecord
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, sha256_text, utc_now_iso
-from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS
+from hackbot.gateway.ops import ROLE_OPS
 from hackbot.gateway.server import GatewayHandler, RateAndWafGuard
-from hackbot.surfaces.web import crawl, html_forms, routes_ledger, schema, stage0
+from hackbot.surfaces.web import crawl, html_forms, schema, stage0
 from hackbot.surfaces.web.browse import AgentBrowserDriver, BrowserABroker, parse_har_entries
 from hackbot.surfaces.web.proxy import WebScopeProxy
 from hackbot.surfaces.web.scope import ScopeChecker
@@ -302,8 +302,8 @@ def test_live_proxy_preserves_multi_set_cookie_and_emits_auto_signal_headers(
         srv.server_close()
 
 
-def test_agent_browser_driver_passes_content_text_on_har_start(tmp_path: Path) -> None:
-    """AgentBrowserDriver must pass `['network', 'har', 'start', '--content', 'text']` on open/goto."""
+def test_agent_browser_driver_starts_har_without_false_content_flag(tmp_path: Path) -> None:
+    """AgentBrowserDriver must invoke `['network', 'har', 'start']` without unsupported `--content text`."""
     recorded_cmds: list[list[str]] = []
 
     def _fake_run(argv: list[str], *, env: dict[str, str] | None = None, timeout: float = 45.0) -> subprocess.CompletedProcess[str]:
@@ -328,7 +328,8 @@ def test_agent_browser_driver_passes_content_text_on_har_start(tmp_path: Path) -
         assert res["ok"] is True
         har_starts = [cmd for cmd in recorded_cmds if "har" in cmd and "start" in cmd]
         assert len(har_starts) == 1
-        assert har_starts[0][-5:] == ["network", "har", "start", "--content", "text"]
+        assert har_starts[0][-3:] == ["network", "har", "start"]
+        assert "--content" not in har_starts[0]
 
 
 def test_stage0_parses_large_openapi_oidc_jwks_sitemap_and_meta_csrf(
@@ -611,126 +612,247 @@ def test_crawl_skips_placeholders_and_deduplicates_paginated_query_links(
         srv.server_close()
 
 
-def test_hb_routes_ledger_merges_sources_collapses_oracles_and_works_offline(
+def test_stage0_persist_http_obs_uses_full_64char_hash_and_canonical_path_shape(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    cfg = tmp_cfg
-    """hb routes [filter] must merge Stage-0 specs, forms, sidecars, and SQLite observations,
-    collapse repeated (actor, status, body_hash) retries, flag untoggled params, and work for offline roles."""
-    base_url = "https://shop.example.test"
-    tok_hunter, shared, _ = _seed_loopback_target(store, cfg, base_url, target_id="tgt_routes_d2")
-
-    # 1. Stage-0 OpenAPI artifact with 2 params (one observed, one untoggled)
-    api_dir = shared / "site-repo" / "api"
-    api_dir.mkdir(parents=True, exist_ok=True)
-    (api_dir / "openapi-stage0.json").write_text(
-        json.dumps(
-            {
-                "source_url": f"{base_url}/openapi.json",
-                "routes": ["/api/invoices"],
-                "operations": [
-                    {
-                        "method": "GET",
-                        "path": "/api/invoices",
-                        "path_shape": "/api/invoices",
-                        "query_params": ["period", "list_ref"],
-                        "body_params": [],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    # 2. HTML form artifact
-    html_forms.write_forms_artifact(
-        shared,
-        [
-            {
-                "method": "POST",
-                "action_path": "/api/profile",
-                "fields": [{"name": "display_name"}, {"name": "role_hint"}],
-            }
-        ],
-    )
-
-    # 3. Twin JS sidecar route
-    store.merge_twin_sidecar("prog_unified", "routes", ["/api/js-secret-route"])
-
-    # 4. SQLite observations: 1x GET /api/invoices?period=2026 (user_a 200) + 5x identical 403s (user_b)
-    from hackbot.surfaces.web import ops as web_ops
-
-    web_ops.persist_observation(
+    """stage0._persist_http_obs() must persist full 64-char body_hash and canonical_path_shape(url)."""
+    base_url = "https://stage0-obs.example.test"
+    _seed_loopback_target(store, tmp_cfg, base_url, target_id="tgt_stage0_obs")
+    body = '{"id":42,"invoice":"inv-42","secret_note":"canonical-hash-check-body"}'
+    url = f"{base_url}/api/v1/users/12345/invoices/550e8400-e29b-41d4-a716-446655440000"
+    fid = stage0._persist_http_obs(
         store,
-        cfg.flows_dir,
-        target_id="tgt_routes_d2",
-        actor="user_a",
-        method="GET",
-        url=f"{base_url}/api/invoices?period=2026",
-        req_headers={},
-        req_body=None,
-        status=200,
-        resp_headers={"Content-Type": "application/json"},
-        resp_body='{"items":[]}',
+        tmp_cfg,
+        "tgt_stage0_obs",
+        url,
+        "GET",
+        {"Accept": "application/json"},
+        {"status": 200, "headers": {"Content-Type": "application/json"}, "body": body, "content_type": "application/json"},
     )
-    for _ in range(5):
-        web_ops.persist_observation(
-            store,
-            cfg.flows_dir,
-            target_id="tgt_routes_d2",
-            actor="user_b",
-            method="GET",
-            url=f"{base_url}/api/invoices?period=2026",
-            req_headers={},
-            req_body=None,
-            status=403,
-            resp_headers={"Content-Type": "application/json"},
-            resp_body='{"error":"forbidden"}',
+    obs = store.get_observation(fid)
+    assert obs is not None
+    assert obs["body_hash"] == sha256_text(body)
+    assert len(str(obs["body_hash"])) == 64
+    assert obs["path_shape"] == canonical_path_shape(url)
+    assert obs["path_shape"] == "/api/v1/users/:num/invoices/:uuid"
+
+
+def test_live_proxy_suppresses_same_body_as_owner_on_xhb_new_signal(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Turn 56 noise guard: SAME_BODY_AS_OWNER must appear in X-HB-Signals/entities_json but NOT spam X-HB-New-Signal."""
+    shared_body = b'{"page":"public-status","message":"identical-body-longer-than-32-bytes-for-hash"}'
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(shared_body)))
+            self.end_headers()
+            self.wfile.write(shared_body)
+
+    class _TCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    srv = _TCP(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    _seed_loopback_target(store, tmp_cfg, base_url, target_id="tgt_sbao_guard")
+    now_iso = utc_now_iso()
+    for actor in ("user_a", "user_b"):
+        store.upsert_session(
+            SessionRecord(
+                session_id=new_ulid("sess_"),
+                target_id="tgt_sbao_guard",
+                actor_profile=actor,
+                cookies_json=json.dumps({"sid": f"{actor}_tok"}),
+                headers_json="{}",
+                jwt_raw=None,
+                expires_at=None,
+                status="active",
+                updated_at=now_iso,
+            )
         )
+    proxy = WebScopeProxy(store, tmp_cfg, "tgt_sbao_guard", allow_local_fixture_scope=True)
 
-    # Verify routes is in _COMMON / ROLE_OPS and OUTSIDE LIVE_NETWORK_OPS
-    assert "routes" not in LIVE_NETWORK_OPS
-    assert "routes" in ROLE_OPS["final_gate"]
-    assert "routes" in ROLE_OPS["jury"]
-    assert "routes" in ROLE_OPS["web_deep"]
+    async def _run_two() -> tuple[httpx.Response, httpx.Response]:
+        info = await proxy.start()
+        proxy_url = str(info["proxy_url"])
+        try:
+            async with httpx.AsyncClient(proxy=proxy_url, timeout=5.0) as client:
+                r_owner = await client.get(f"{base_url}/status", headers={"X-HB-Actor": "user_a"})
+                r_other = await client.get(f"{base_url}/status", headers={"X-HB-Actor": "user_b"})
+                return r_owner, r_other
+        finally:
+            await proxy.stop()
 
-    handler = GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
+    try:
+        r_owner, r_other = asyncio.run(_run_two())
+        assert r_owner.status_code == 200 and r_other.status_code == 200
+        owner_fid = r_owner.headers.get("X-HB-Flow-Id")
+        assert owner_fid
+        assert f"SAME_BODY_AS_OWNER:{owner_fid}" in (r_other.headers.get("X-HB-Signals") or "")
+        assert "SAME_BODY_AS_OWNER:" not in (r_other.headers.get("X-HB-New-Signal") or "")
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
-    # Offline role (`final_gate`) can query `routes` via gateway RPC!
-    tok_fg = seed_run(store, run_id="run_fg_routes", target_id="tgt_routes_d2", role="final_gate")
-    res_all = handler.handle_rpc({"op": "routes", "token": tok_fg})
-    assert res_all["ok"] is True
-    by_key = {(r["method"], r["path"]): r for r in res_all["routes"]}
 
-    assert ("GET", "/api/invoices") in by_key
-    assert ("POST", "/api/profile") in by_key
-    assert ("GET", "/api/js-secret-route") in by_key
+def test_live_proxy_records_waf_fact_unreliable_and_endpoint_429_cooldown(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """WebScopeProxy must mark WAF-blocked flows unreliable=1, insert fact_kind='waf', and log endpoint_429_cooldown."""
 
-    inv = by_key[("GET", "/api/invoices")]
-    assert set(inv["sources"]) >= {"openapi", "observed"}
-    assert "list_ref" in inv["untoggled_params"]
-    assert "period" not in inv["untoggled_params"]
-    assert inv["flat_oracle_repeats"] == 4
-    assert "403x5(same)" in inv["actor_summary"]
-    assert "METHOD | PATH | PARAMS | UNTOGGLED | STATUSES BY ACTOR" in res_all["table"]
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
 
-    # Filter support
-    res_filt = handler.handle_rpc({"op": "routes", "token": tok_hunter, "filter": "profile"})
-    assert res_filt["ok"] is True
-    assert res_filt["total"] == 1
-    assert res_filt["routes"][0]["path"] == "/api/profile"
-    assert set(res_filt["routes"][0]["untoggled_params"]) == {"display_name", "role_hint"}
+        def do_GET(self) -> None:
+            if self.path == "/rate-a":
+                body = b'{"error":"slow down"}'
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "30")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/waf-block":
+                body = b"<html>Just a moment... /cdn-cgi/challenge</html>"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-    # CLI parser & dispatch smoke test
-    parser = cli.build_parser()
-    args = parser.parse_args(["routes", "invoices", "--limit", "10"])
-    called: dict[str, Any] = {}
+    class _TCP(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
 
-    class _FakeClient:
-        def call(self, op: str, **kwargs: Any) -> dict[str, Any]:
-            called["op"] = op
-            called["kwargs"] = kwargs
-            return {"ok": True}
+    srv = _TCP(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    cli.dispatch(args, _FakeClient())  # type: ignore[arg-type]
-    assert called == {"op": "routes", "kwargs": {"filter": "invoices", "offset": 0, "limit": 10}}
+    _seed_loopback_target(store, tmp_cfg, base_url, target_id="tgt_proxy_waf")
+    proxy = WebScopeProxy(store, tmp_cfg, "tgt_proxy_waf", allow_local_fixture_scope=True)
+
+    async def _run() -> tuple[httpx.Response, httpx.Response]:
+        info = await proxy.start()
+        proxy_url = str(info["proxy_url"])
+        try:
+            async with httpx.AsyncClient(proxy=proxy_url, timeout=5.0) as client:
+                r_429 = await client.get(f"{base_url}/rate-a")
+                r_waf = await client.get(f"{base_url}/waf-block")
+                return r_429, r_waf
+        finally:
+            await proxy.stop()
+
+    try:
+        r_429, r_waf = asyncio.run(_run())
+        assert r_429.status_code == 429
+        assert r_waf.status_code == 403
+
+        obs_429 = store.get_observation(str(r_429.headers.get("X-HB-Flow-Id") or ""))
+        assert obs_429 is not None and int(obs_429["unreliable"]) == 0
+        events = [
+            json.loads(line)
+            for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        ep_events = [e for e in events if e.get("kind") == "endpoint_429_cooldown"]
+        assert len(ep_events) == 1
+        assert ep_events[0]["path_shape"] == "/rate-a"
+
+        obs_waf = store.get_observation(str(r_waf.headers.get("X-HB-Flow-Id") or ""))
+        assert obs_waf is not None and int(obs_waf["unreliable"]) == 1
+        waf_facts = store.conn.execute(
+            "SELECT * FROM facts WHERE target_id = ? AND fact_kind = 'waf'",
+            ("tgt_proxy_waf",),
+        ).fetchall()
+        assert len(waf_facts) == 1
+        assert "proxy" in str(waf_facts[0]["summary"]).lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_race_burst_waf_telemetry_single_freeze_unreliable_and_cooldown_after_session_check(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """surfaces/web/race.py must check/set _race_cooldown after assemble_session_headers,
+    classify burst responses with classify_rate_or_waf, record at most one _record_waf_freeze,
+    and mark WAF-blocked burst observations unreliable=1."""
+    base_url = "https://race-waf.example.test"
+    tok, _, _ = _seed_loopback_target(store, tmp_cfg, base_url, target_id="tgt_race_waf")
+
+    # Mark user_a session expired first: expired session must NOT poison _race_cooldown
+    store.upsert_session(
+        SessionRecord(
+            session_id=new_ulid("sess_"),
+            target_id="tgt_race_waf",
+            actor_profile="user_a",
+            cookies_json=json.dumps({"session": "old"}),
+            headers_json="{}",
+            jwt_raw=None,
+            expires_at=None,
+            status="expired",
+            updated_at=utc_now_iso(),
+        )
+    )
+
+    async def _waf_burst(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        return {
+            "status": 403,
+            "headers": {"content-type": "text/html"},
+            "body": "<html>Just a moment... /cdn-cgi/challenge</html>",
+            "content_type": "text/html",
+        }
+
+    gw = GatewayHandler(store, config=tmp_cfg, async_http_transport=_waf_burst, allow_local_fixture_scope=True)
+    res_exp = gw.handle_rpc(
+        {"token": tok, "op": "race", "url": f"{base_url}/redeem", "method": "POST", "actor": "user_a", "count": 4}
+    )
+    assert res_exp["ok"] is False
+    assert "expired" in str(res_exp.get("error", "")).lower()
+    assert "race-waf.example.test" not in gw._race_cooldown
+
+    # Refresh session and fire immediately (must NOT hit race_cooldown)
+    store.set_session_status("tgt_race_waf", "user_a", "active")
+    res_waf = gw.handle_rpc(
+        {"token": tok, "op": "race", "url": f"{base_url}/redeem", "method": "POST", "actor": "user_a", "count": 4}
+    )
+    assert res_waf["ok"] is True
+    assert res_waf["count"] == 4
+    assert gw.guard.frozen_remaining("race-waf.example.test") > 0
+
+    # At most ONE waf fact / waf_freeze event recorded for the 4-request WAF burst
+    waf_facts = store.conn.execute(
+        "SELECT * FROM facts WHERE target_id = ? AND fact_kind = 'waf'",
+        ("tgt_race_waf",),
+    ).fetchall()
+    assert len(waf_facts) == 1
+    assert "(race)" in str(waf_facts[0]["summary"])
+
+    # Every WAF-blocked burst observation is marked unreliable=1
+    obs_rows = store.conn.execute(
+        "SELECT unreliable FROM observations WHERE target_id = ?",
+        ("tgt_race_waf",),
+    ).fetchall()
+    assert len(obs_rows) == 4
+    assert all(int(r["unreliable"]) == 1 for r in obs_rows)
+
+    # Confirm deferred D2 (`routes`) is kept out of ROLE_OPS and CLI
+    assert "routes" not in ROLE_OPS["web_deep"]
+    assert "routes" not in ROLE_OPS["final_gate"]
+    assert "routes" not in cli.AGENT_COMMANDS
