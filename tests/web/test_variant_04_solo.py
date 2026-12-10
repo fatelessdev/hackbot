@@ -1,6 +1,6 @@
 """Variant 04 (`var-04-solo`) tests: DeepSeek V4.1 Flash testing default + prod toggle,
 0-token deterministic Step 0 (`<= 200`-line dossier + `auto-signals.json`), single unbroken `web_deep`
-session, error retry cap, and CLI `--variant` selection."""
+session, detached `final_gate` dispatch, error retry cap, and CLI `--variant` selection."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ import pytest
 from hackbot.cli import build_parser
 from hackbot.core.config import HackbotConfig
 from hackbot.core.store import HuntStore
+from hackbot.variants.common import run_deterministic_step0
 from hackbot.variants.solo import (
     dispatch_solo_target,
-    run_deterministic_step0,
     start_solo_target,
 )
 from tests.seed import seed_run, seed_web_target
@@ -48,7 +48,13 @@ def test_cli_orchestrator_accepts_variant_flag() -> None:
 
 def test_var04_step0_single_hunter_and_final_gate_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _pid, tid = seed_web_target(store)
-    step0 = run_deterministic_step0(store, tmp_cfg, tid, extra_signals=[{"flow_id": "flow_s0", "signals": ["CORS_REFLECTS_ORIGIN_WITH_CREDS"]}])
+    step0 = run_deterministic_step0(
+        store,
+        tmp_cfg,
+        tid,
+        variant_name="var-04-solo",
+        extra_signals=[{"flow_id": "flow_s0", "signals": ["CORS_REFLECTS_ORIGIN_WITH_CREDS"]}],
+    )
     assert step0["ok"] is True and step0["llm_tokens_used"] == 0
     dossier = Path(step0["dossier_path"])
     assert dossier.is_file() and len(dossier.read_text(encoding="utf-8").splitlines()) <= 200
@@ -61,14 +67,10 @@ def test_var04_step0_single_hunter_and_final_gate_dispatch(store: HuntStore, tmp
             self.store = store
             self.cfg = tmp_cfg
             self.spawned: list[str] = []
-            self.posted: list[tuple[str, str]] = []
 
         def new_run(self, t_id: str, role: str) -> None:
             self.spawned.append(role)
             seed_run(store, run_id=f"run_solo_{role}_{len(self.spawned)}", target_id=t_id, role=role)
-
-        def post(self, run, text: str) -> None:
-            self.posted.append((str(run["role"]), text))
 
     orch = FakeOrch()
     start_solo_target(orch, tid)

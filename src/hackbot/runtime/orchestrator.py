@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
@@ -351,6 +352,25 @@ class Orchestrator:
                 continue
             surface = str(t["surface_type"])
             if surface in WEB_SURFACES:
+                if not getattr(self.cfg, "allow_local_fixture_scope", False):
+                    prog = self.store.get_program(str(t["program_id"]))
+                    anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
+                    if not is_anti_ai_eligible(anti_ai):
+                        self.store.append_event(
+                            "anti_ai_denied",
+                            {
+                                "target_id": tid,
+                                "program_id": str(t["program_id"]),
+                                "anti_ai_status": anti_ai,
+                                "via": "orchestrator",
+                            },
+                        )
+                        self._pause(
+                            tid,
+                            f"anti_ai_denied: program anti_ai_status={anti_ai!r}; "
+                            f"run `hb hq verify-policy {tid} --status allowed|restricted`",
+                        )
+                        continue
                 if active >= self.max_parallel:
                     return
                 active += 1
@@ -375,8 +395,19 @@ class Orchestrator:
                 continue
             if active >= self.max_parallel:
                 return
+            prep = self.launcher.prepare(tid)
+            if isinstance(prep, dict) and prep.get("skipped"):
+                self.store.set_target_status(tid, "done")
+                self.store.append_event(
+                    "target_skipped_unchanged",
+                    {
+                        "target_id": tid,
+                        "commit_shas": prep.get("commit_shas", {}),
+                        "reason": prep.get("reason", "unchanged"),
+                    },
+                )
+                continue
             active += 1
-            self.launcher.prepare(tid)
             for role in ("scout_lead", "prover", "checker"):
                 self.new_run(tid, role)
             self.store.set_target_status(tid, "scouting")
@@ -1122,8 +1153,7 @@ class Orchestrator:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
                     if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
-                        web_pipe = load_surface_module("web", "pipeline")
-                        web_pipe.prepare_final_gate_candidate(self.store, self.cfg, tid, cand_row, new)
+                        self.store.set_current_cand(str(new["run_id"]), int(cand_row["cand_id"]))
                 self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
                 await self.flush()
                 return

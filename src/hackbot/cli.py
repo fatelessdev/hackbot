@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, normalize_fact_kind
+from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
 
@@ -317,7 +317,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
-            return hq.set_hunting(store, cfg, args.id, what == "hunt")
+            return hq.set_hunting(store, cfg, args.id, what == "hunt", force=bool(getattr(args, "force", False)))
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -354,6 +354,15 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
             )
+        if what == "verify-policy":
+            return hq.verify_web_policy(
+                store,
+                cfg,
+                args.id,
+                status=args.status,
+                policy_text=args.policy_text,
+                policy_file=Path(args.policy_file) if args.policy_file else None,
+            )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
         raise HbError(str(exc.args[0]) if exc.args else str(exc)) from exc
@@ -389,13 +398,16 @@ def _host_scope_test(args: argparse.Namespace, cfg: HackbotConfig, client: HbCli
             prog = store.get_program(str(tgt["program_id"]))
             if prog is None:
                 raise HbError(f"program {tgt['program_id']!r} not found for target {target_id!r}")
+            anti_ai_status = str(prog["anti_ai_status"] or "unknown")
             checker = ScopeChecker(
                 str(prog["scope_json"]),
                 str(prog["approved_scope_hash"]),
+                anti_ai_status=anti_ai_status,
                 allow_local_fixture=allow_local,
             )
             out["target"] = str(target_id)
             out["program"] = str(prog["program_id"])
+            out["anti_ai_status"] = anti_ai_status
         except ValueError as exc:
             raise HbError(str(exc)) from exc
         finally:
@@ -409,6 +421,7 @@ def _host_scope_test(args: argparse.Namespace, cfg: HackbotConfig, client: HbCli
             checker = ScopeChecker(
                 scope_obj,
                 compute_scope_hash(scope_obj),
+                anti_ai_status="allowed",
                 allow_local_fixture=allow_local,
             )
         except ValueError as exc:
@@ -526,12 +539,15 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         )
         source = Path(str(t["source_path"]))
         shas = store.commit_shas(args.target)
+        delta_manifest = coverage.load_delta_manifest(Path(str(t["shared_folder"])), expected_commit_shas=shas)
         decision, new = coverage.decide(
             {
                 **state,
                 "subagent_working": working,
                 "unread": lambda: coverage.unread_list(
-                    coverage.files_that_exist(source, shas), coverage.read_ranges(family), source
+                    coverage.files_that_exist(source, shas, delta_manifest=delta_manifest),
+                    coverage.read_ranges(family),
+                    source,
                 ),
                 "last_message": coverage.last_assistant_text(hook["transcript_path"]) if hook.get("transcript_path") else "",
             }
@@ -731,10 +747,18 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
     if not cl.cap_token and getattr(args, "target", None):
         from hackbot.core.store import HuntStore
 
+        try:  # Droid's PreCompact hook passes its input (incl. this session's `transcript_path`) on stdin
+            hook = json.loads(sys.stdin.read() or "{}") if not sys.stdin.isatty() else {}
+        except (ValueError, OSError):
+            hook = {}
         cfg.ensure_dirs()
         store = HuntStore(cfg.db_path, config=cfg)
         try:
-            return store.compact_brief(str(args.target))
+            return store.compact_brief(
+                str(args.target),
+                run_id=getattr(args, "run_id", None),
+                transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
+            )
         finally:
             store.close()
     res = cl.call("compact_brief")
@@ -1146,8 +1170,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     for name in ("show", "log", "pause", "resume", "start", "retry"):
         hq_sub.add_parser(name)
-    for name in ("target", "hunt", "rest", "forget", "open"):
+    for name in ("target", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
+    hunt_p = hq_sub.add_parser("hunt", help="Start hunting a target (a finished one reruns on new commits only)")
+    hunt_p.add_argument("id")
+    hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
@@ -1188,6 +1215,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
+    vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")
+    vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
+    vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
+    vp.add_argument("--policy-text", default=None, help="Inline program policy text")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
@@ -1253,17 +1285,17 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
 
     # sweep
-    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, or workflow sweep")
+    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, cache, or workflow sweep")
     sw.add_argument(
         "target",
         nargs="?",
         default="",
-        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
+        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence, cache-poison, cache-deception; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
     )
     sw.add_argument(
         "--mode",
         default="id_swap",
-        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow"),
+        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow", "cache-poison", "cache-deception"),
     )
     sw.add_argument("-X", "--method", default="GET")
     sw.add_argument("--actor-owner", "--actor", dest="actor_owner", default="user_a")
@@ -1334,13 +1366,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_l = ob_sub.add_parser("list")
     ob_l.add_argument("--limit", type=int, default=50)
     ob_l.add_argument("--offset", type=int, default=0)
-    ob_l.add_argument("--filter", default=None, help="Case-insensitive regex/substring filter")
-    ob_l.add_argument("--path", default=None, help="Path substring/regex filter")
+    ob_l.add_argument("--filter", default=None, help="Case-insensitive substring filter; `a|b` matches any term (no regex)")
+    ob_l.add_argument("--path", default=None, help="Case-insensitive path substring; `a|b` matches any term (no regex)")
     ob_l.add_argument("--status", default=None, help="HTTP status filter (e.g. 200, 2xx, 403,500)")
     ob_l.add_argument("--method", default=None, help="HTTP verb filter (GET, POST, ...)")
     ob_l.add_argument("--actor", default=None, help="Actor profile filter")
     ob_l.add_argument("--since", default=None, help="ISO timestamp prefix filter (ts >= since)")
-    ob_l.add_argument("--body-grep", default=None, help="Regex/substring match inside stored response bodies")
+    ob_l.add_argument("--body-grep", default=None, help="Case-insensitive substring inside stored bodies; `a|b` matches any term (no regex)")
     ob_l.add_argument("--summary", action="store_true", help="Group counts by (method, path_shape, actor, status)")
     ob_g = ob_sub.add_parser("get")
     ob_g.add_argument("flow_ids", nargs="+", help="One or more flow_ids to inspect")
@@ -1368,6 +1400,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
+    cb.add_argument("--run-id", default=None, help="Run id when invoked on host by PreCompact hook")
 
     # intake & session
     itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")

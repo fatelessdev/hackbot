@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.util import compute_scope_hash
 
 METADATA_BLOCKED_HOSTS: tuple[str, ...] = (
@@ -51,7 +52,6 @@ PLATFORM_ALIAS_DOMAINS: dict[str, str] = {
     "yeswehack": "yeswehack.ninja",
     "intigriti": "intigriti.me",
 }
-
 
 _DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 _VALID_HOST_CHARS_RE = re.compile(r"^[a-z0-9._\-*?\[\]]+$")
@@ -350,13 +350,14 @@ def validate_researcher_alias(
 
 
 class ScopeChecker:
-    """Enforces immutable approved_scope_hash, inclusions, exclusions, self-lockout paths, and blocklists."""
+    """Enforces immutable approved_scope_hash, Anti-AI eligibility, inclusions, exclusions, self-lockout paths, and blocklists."""
 
     def __init__(
         self,
         scope_json: str | dict[str, Any],
         approved_scope_hash: str,
         *,
+        anti_ai_status: str,
         allow_local_fixture: bool = False,
     ) -> None:
         self.scope_obj: dict[str, Any] = (
@@ -368,6 +369,7 @@ class ScopeChecker:
                 f"approved_scope_hash mismatch: expected={approved_scope_hash} computed={computed}"
             )
         self.approved_scope_hash = approved_scope_hash
+        self.anti_ai_status = str(anti_ai_status or "unknown").strip().lower()
         self.allow_local_fixture = allow_local_fixture
         self.include: list[str] = [str(x) for x in self.scope_obj.get("include", [])]
         self.exclude: list[str] = [str(x) for x in self.scope_obj.get("exclude", [])]
@@ -394,6 +396,12 @@ class ScopeChecker:
 
     def check_host(self, host: str) -> ScopeDecision:
         """Validate a host for TLS CONNECT without checking request paths."""
+        if not is_anti_ai_eligible(self.anti_ai_status, allow_local_fixture=self.allow_local_fixture):
+            return ScopeDecision(
+                False,
+                f"anti_ai_denied: program anti_ai_status={self.anti_ai_status!r} is not eligible for active testing (run `hb hq verify-policy`)",
+                self.anti_ai_status,
+            )
         h = host.strip().lower().strip("[]")
         if not h:
             return ScopeDecision(False, "missing hostname")
@@ -429,6 +437,12 @@ class ScopeChecker:
         return ScopeDecision(False, f"host {h!r} is outside approved scope")
 
     def check_url(self, url: str) -> ScopeDecision:
+        if not is_anti_ai_eligible(self.anti_ai_status, allow_local_fixture=self.allow_local_fixture):
+            return ScopeDecision(
+                False,
+                f"anti_ai_denied: program anti_ai_status={self.anti_ai_status!r} is not eligible for active testing (run `hb hq verify-policy`)",
+                self.anti_ai_status,
+            )
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return ScopeDecision(False, f"unsupported URL scheme: {parsed.scheme!r}")

@@ -39,7 +39,7 @@ def test_scope_checker_scheme_and_port_enforcement() -> None:
         ],
         "blocked_paths": [],
     }
-    checker = ScopeChecker(scope, compute_scope_hash(scope))
+    checker = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
 
     # Exact scheme + non-standard port + path prefix
     dec = checker.check_url("https://api.example.com:8443/v2/users")
@@ -82,7 +82,7 @@ def test_scope_checker_ipv4_and_ipv6_cidr_matching() -> None:
         "exclude": ["93.184.216.99/32", "2606:2800:220:1::dead/128"],
         "blocked_paths": [],
     }
-    checker = ScopeChecker(scope, compute_scope_hash(scope))
+    checker = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
 
     assert checker.check_url("https://93.184.216.34/api").allowed is True
     assert checker.check_url("http://93.184.216.10:8080/health").allowed is True
@@ -96,14 +96,14 @@ def test_scope_checker_ipv4_and_ipv6_cidr_matching() -> None:
 
     # Private/metadata IPs remain blocked unless allow_local_fixture=True
     priv_scope = {"include": ["10.0.0.0/8", "169.254.169.254/32"], "exclude": [], "blocked_paths": []}
-    priv_checker = ScopeChecker(priv_scope, compute_scope_hash(priv_scope))
+    priv_checker = ScopeChecker(priv_scope, compute_scope_hash(priv_scope), anti_ai_status="allowed")
     assert priv_checker.check_url("http://10.1.2.3/internal").allowed is False
     assert priv_checker.check_url("http://169.254.169.254/latest/meta-data/").allowed is False
 
 
 def test_scope_checker_subdomain_only_wildcard_and_guardrails() -> None:
     scope = {"include": ["*.example.com"], "exclude": [], "blocked_paths": []}
-    checker = ScopeChecker(scope, compute_scope_hash(scope))
+    checker = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
 
     assert checker.check_url("https://app.example.com/").allowed is True
     assert checker.check_url("https://a.b.example.com/api").allowed is True
@@ -387,7 +387,7 @@ def test_cli_add_web_import_file_and_scope_test(tmp_path: Path, tmp_cfg: Hackbot
     finally:
         store.close()
 
-    # 2. hb scope test against registered --target
+    # 2. hb scope test against registered --target fails closed until Anti-AI policy is verified
     test_target_args = parser.parse_args(
         [
             "scope",
@@ -400,9 +400,21 @@ def test_cli_add_web_import_file_and_scope_test(tmp_path: Path, tmp_cfg: Hackbot
             "tgt_acme",
         ]
     )
+    res_unverified = dispatch(test_target_args, host_client, cfg=tmp_cfg)
+    assert res_unverified["ok"] is True
+    assert res_unverified["anti_ai_status"] == "unknown"
+    assert res_unverified["allowed_count"] == 0
+    assert all("anti_ai_denied" in r["reason"] for r in res_unverified["results"])
+
+    # Verify Anti-AI policy, then re-run hb scope test --target
+    verify_args = parser.parse_args(["hq", "verify-policy", "tgt_acme", "--status", "allowed"])
+    verified = dispatch(verify_args, host_client, cfg=tmp_cfg)
+    assert verified["ok"] is True
+
     res_tgt = dispatch(test_target_args, host_client, cfg=tmp_cfg)
     assert res_tgt["ok"] is True
     assert res_tgt["target"] == "tgt_acme"
+    assert res_tgt["anti_ai_status"] == "allowed"
     assert res_tgt["allowed_count"] == 2
     assert res_tgt["denied_count"] == 2
     by_url = {r["url"]: r for r in res_tgt["results"]}
