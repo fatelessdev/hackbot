@@ -83,9 +83,9 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
     }
     good_hash = compute_scope_hash(scope_obj)
     with pytest.raises(ValueError, match="approved_scope_hash mismatch"):
-        ScopeChecker(json.dumps(scope_obj), "deadbeef")
+        ScopeChecker(json.dumps(scope_obj), "deadbeef", anti_ai_status="allowed")
 
-    checker = ScopeChecker(scope_obj, good_hash)
+    checker = ScopeChecker(scope_obj, good_hash, anti_ai_status="allowed")
     assert checker.check_url("https://app.example.com/v1/orders").allowed
     assert checker.check_url("https://example.com/root").allowed
     assert not checker.check_url("https://billing.example.com/invoices").allowed
@@ -115,7 +115,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
         "exclude": ["billing.example.com", "https://whole.example.com/", "https://app.example.com/api/v1/admin"],
         "blocked_paths": [],
     }
-    checker = ScopeChecker(scope_paths, compute_scope_hash(scope_paths))
+    checker = ScopeChecker(scope_paths, compute_scope_hash(scope_paths), anti_ai_status="allowed")
 
     assert not checker.check_host("").allowed
     assert not checker.check_host("   ").allowed
@@ -149,7 +149,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
         "exclude": [],
         "blocked_paths": [],
     }
-    cloud_checker = ScopeChecker(scope_cloud, compute_scope_hash(scope_cloud))
+    cloud_checker = ScopeChecker(scope_cloud, compute_scope_hash(scope_cloud), anti_ai_status="allowed")
     assert cloud_checker.check_host("mybucket.s3.amazonaws.com").allowed
     assert cloud_checker.check_url("https://mybucket.s3.amazonaws.com/key").allowed
     assert not cloud_checker.check_host("otherbucket.s3.amazonaws.com").allowed
@@ -169,7 +169,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
         "exclude": [],
         "blocked_paths": [],
     }
-    wild_checker = ScopeChecker(scope_wild, compute_scope_hash(scope_wild))
+    wild_checker = ScopeChecker(scope_wild, compute_scope_hash(scope_wild), anti_ai_status="allowed")
     assert not wild_checker.check_host("mybucket.s3.amazonaws.com").allowed
     assert not wild_checker.check_url("https://mybucket.s3.amazonaws.com/key").allowed
     assert not wild_checker.check_host("mytenant.okta.com").allowed
@@ -184,7 +184,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
         "blocked_paths": [],
     }
     for allow_local in (False, True):
-        meta_checker = ScopeChecker(scope_meta, compute_scope_hash(scope_meta), allow_local_fixture=allow_local)
+        meta_checker = ScopeChecker(scope_meta, compute_scope_hash(scope_meta), anti_ai_status="allowed", allow_local_fixture=allow_local)
         for meta_host in ("169.254.169.254", "metadata.google.internal", "metadata.goog"):
             assert not meta_checker.check_host(meta_host).allowed
             assert not meta_checker.check_url(f"http://{meta_host}/latest/meta-data/").allowed
@@ -195,7 +195,7 @@ def test_port_qualified_exclusions_fail_closed_on_every_port() -> None:
     from hackbot.surfaces.web.scope import ScopeChecker, compute_scope_hash
 
     scope = {"include": ["*.example.com", "[2001:db8::1]"], "exclude": ["admin.example.com:443", "[2001:db8::1]:8443"]}
-    sc = ScopeChecker(scope, compute_scope_hash(scope))
+    sc = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
     for url in ("https://admin.example.com/x", "http://admin.example.com:8080/x", "https://admin.example.com./x"):
         assert sc.check_url(url).allowed is False, url
     assert sc.check_host("admin.example.com").allowed is False
