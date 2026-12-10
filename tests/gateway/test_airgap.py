@@ -137,7 +137,8 @@ def test_proxy_socket_path_keeps_unshared_netns_and_launches_bridge(tmp_path: Pa
         ro_binds = _pairs(argv, "--ro-bind-try")
         for net_file in NETWORK_RO_BINDS:
             assert (net_file, net_file) not in ro_binds
-        assert (psock, psock) in _pairs(argv, "--bind")
+        assert (psock, psock) in _pairs(argv, "--ro-bind")
+        assert (psock, psock) not in _pairs(argv, "--bind")
         assert (ca_file, ca_file) in ro_binds
         envs = dict(_pairs(argv, "--setenv"))
         assert envs["HB_PROXY_SOCKET"] == psock

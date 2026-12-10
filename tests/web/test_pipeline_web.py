@@ -441,7 +441,7 @@ def test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_networ
         assert "## Assigned Candidate" in prompt, harness
         assert f"candidate {cid}" in prompt, harness
         assert f"report-{cid}.md" in prompt, harness
-        assert "Native Web Network via Local Transparent Scope Proxy" not in prompt, harness
+        assert "Native Web Network via" not in prompt, harness
 
 
 def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

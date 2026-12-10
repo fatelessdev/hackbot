@@ -1680,20 +1680,30 @@ def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) 
                 with pytest.raises(ValueError):
                     validate_proxy_ca_bundle(cfg, sym_in)
 
-                # Tampered host state with non-loopback URL or outside/symlinked CA is rejected
+                # Tampered host state with non-loopback URL, outside/symlinked CA, or missing proxy_socket is rejected
                 for bad_payload in (
-                    {"proxy_url": "http://192.0.2.1:8080", "ca_bundle": str(proxy.ca_bundle)},
-                    {"proxy_url": info["proxy_url"], "ca_bundle": str(outside_canary)},
-                    {"proxy_url": info["proxy_url"], "ca_bundle": str(sym_out)},
+                    {"proxy_url": "http://192.0.2.1:8080", "proxy_socket": info["proxy_socket"], "ca_bundle": str(proxy.ca_bundle)},
+                    {"proxy_url": info["proxy_url"], "proxy_socket": info["proxy_socket"], "ca_bundle": str(outside_canary)},
+                    {"proxy_url": info["proxy_url"], "proxy_socket": info["proxy_socket"], "ca_bundle": str(sym_out)},
+                    {"proxy_url": info["proxy_url"], "proxy_socket": str(shared_dir / "proxy.sock"), "ca_bundle": str(proxy.ca_bundle)},
                 ):
                     state_file.write_text(json.dumps(bad_payload), encoding="utf-8")
                     cfg.web_proxy_enabled = False
                     sb_soft = drv.role_sandbox(cfg, store, tid, "verifier")
                     assert "proxyUrl" not in sb_soft
+                    assert "proxySocketPath" not in sb_soft
                     assert "proxyCaFile" not in sb_soft
                     cfg.web_proxy_enabled = True
                     with pytest.raises(RuntimeError, match="web_proxy_dead"):
                         drv.role_sandbox(cfg, store, tid, "verifier")
+                # Missing proxy_socket must fail closed when web_proxy_enabled=True (zero fallback)
+                state_file.write_text(
+                    json.dumps({"proxy_url": info["proxy_url"], "ca_bundle": str(proxy.ca_bundle)}),
+                    encoding="utf-8",
+                )
+                cfg.web_proxy_enabled = True
+                with pytest.raises(RuntimeError, match="web_proxy_dead"):
+                    drv.role_sandbox(cfg, store, tid, "verifier")
             finally:
                 await proxy.stop()
             assert not proxy_state_path(cfg, tid).exists()

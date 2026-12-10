@@ -289,9 +289,7 @@ class Launcher:
                 sandbox.pop("proxyUrl", None)
                 sandbox.pop("proxyCaFile", None)
                 sandbox.pop("proxyNoProxy", None)
-            elif str(t["surface_type"]) in ("web", "mobile") and (
-                sandbox.get("proxySocketPath") or (sandbox.get("allowNetwork") and sandbox.get("proxyUrl"))
-            ):
+            elif str(t["surface_type"]) in ("web", "mobile") and sandbox.get("proxySocketPath"):
                 prog = self.store.get_program(str(t["program_id"]))
                 eff_rps = self.cfg.effective_host_rps(float(prog["max_rps"]) if prog else self.cfg.max_rps_per_host)
                 text += (

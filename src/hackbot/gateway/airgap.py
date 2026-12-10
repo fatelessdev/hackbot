@@ -171,7 +171,7 @@ def bwrap_argv(
     socket_path = sandbox_socket_path(sb)
     argv += ["--bind-try", socket_path, socket_path]
     if proxy_socket_path:
-        argv += ["--bind", proxy_socket_path, proxy_socket_path]
+        argv += ["--ro-bind", proxy_socket_path, proxy_socket_path]
     if proxy_ca_file:
         argv += ["--ro-bind-try", proxy_ca_file, proxy_ca_file]
     argv += ["--chdir", cwd]

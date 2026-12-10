@@ -638,6 +638,10 @@ class Orchestrator:
                 if not proxy.is_alive():
                     await self._hard_fail_dead_proxy(tid, proxy.url, "server not serving")
                     continue
+                ok, reason = await proxy_mod.probe_proxy_socket(str(proxy.socket_path))
+                if not ok:
+                    await self._hard_fail_dead_proxy(tid, proxy.url, reason)
+                    continue
                 ok, reason = await proxy_mod.probe_proxy_url(proxy.url)
                 if not ok:
                     await self._hard_fail_dead_proxy(tid, proxy.url, reason)
@@ -652,18 +656,24 @@ class Orchestrator:
             ]
             pjson = proxy_mod.proxy_state_path(self.cfg, tid)
             stale_url = "(missing)"
+            stale_sock = ""
             if pjson.is_file() and not pjson.is_symlink():
                 try:
                     import json as _json
 
                     pdata = _json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                        stale_url = str(pdata["proxy_url"])
+                    if isinstance(pdata, dict):
+                        if pdata.get("proxy_url"):
+                            stale_url = str(pdata["proxy_url"])
+                        if pdata.get("proxy_socket"):
+                            stale_sock = str(pdata["proxy_socket"])
                 except Exception:
                     stale_url = "(corrupt proxy state)"
             if live_net_runs:
-                ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
-                if not ok:
+                ok_url, reason_url = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
+                ok_sock, reason_sock = (await proxy_mod.probe_proxy_socket(stale_sock)) if stale_sock else (False, "missing proxy_socket")
+                if not ok_url or not ok_sock:
+                    reason = reason_url if not ok_url else reason_sock
                     await self._hard_fail_dead_proxy(tid, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}")
                 continue
             try:

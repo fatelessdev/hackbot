@@ -397,16 +397,15 @@ class WebSurfaceDriver:
                     proxy_invalid_reason = f"corrupt or empty proxy state file: {pjson}"
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
             # Fail closed: never launch a live web sandbox without a live, reachable scope proxy
-            # (NO silent direct-egress fallback).
+            # (NO silent direct-egress or TCP-only fallback).
             proxy_socket = str(out.get("proxySocketPath") or "").strip()
             proxy_url = str(out.get("proxyUrl") or "").strip()
-            if not proxy_url:
+            if not proxy_url or not proxy_socket:
                 detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
-                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
-            if proxy_socket:
-                alive, reason = probe_proxy_socket_sync(proxy_socket)
-                if not alive:
-                    raise RuntimeError(f"web_proxy_dead: scope proxy socket {proxy_socket} for target {target_id} is not reachable ({reason})")
+                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state/socket for target {target_id}{detail} (refusing direct egress)")
+            alive, reason = probe_proxy_socket_sync(proxy_socket)
+            if not alive:
+                raise RuntimeError(f"web_proxy_dead: scope proxy socket {proxy_socket} for target {target_id} is not reachable ({reason})")
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
