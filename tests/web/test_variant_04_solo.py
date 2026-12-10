@@ -1,6 +1,6 @@
 """Variant 04 (`var-04-solo`) tests: DeepSeek V4.1 Flash testing default + prod toggle,
 0-token deterministic Step 0 (`<= 200`-line dossier + `auto-signals.json`), single unbroken `web_deep`
-session, max-1 `needs_repro` bounce from `final_gate`, and CLI `--variant` selection."""
+session, error retry cap, and CLI `--variant` selection."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from hackbot.core.config import HackbotConfig
 from hackbot.core.store import HuntStore
 from hackbot.variants.solo import (
     dispatch_solo_target,
-    request_needs_repro_bounce,
     run_deterministic_step0,
     start_solo_target,
 )
@@ -47,7 +46,7 @@ def test_cli_orchestrator_accepts_variant_flag() -> None:
     assert ns.once is True
 
 
-def test_var04_step0_single_hunter_and_max_one_needs_repro_bounce(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+def test_var04_step0_single_hunter_and_final_gate_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _pid, tid = seed_web_target(store)
     step0 = run_deterministic_step0(store, tmp_cfg, tid, extra_signals=[{"flow_id": "flow_s0", "signals": ["CORS_REFLECTS_ORIGIN_WITH_CREDS"]}])
     assert step0["ok"] is True and step0["llm_tokens_used"] == 0
@@ -83,14 +82,6 @@ def test_var04_step0_single_hunter_and_max_one_needs_repro_bounce(store: HuntSto
     dispatch_solo_target(orch, tid)
     assert "final_gate" in orch.spawned
 
-    b1 = request_needs_repro_bounce(orch, tid, cid, "Attach negative control flow for user_a")
-    assert b1["bounced"] is True and b1["bounces"] == 1
-    assert store.get_candidate(cid)["status"] == "queued"
-    assert orch.posted and orch.posted[-1][0] == "web_deep"
-
-    b2 = request_needs_repro_bounce(orch, tid, cid, "One more question")
-    assert b2["bounced"] is False and "max 1 bounce" in b2["reason"]
-
 
 def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     """Resuming a paused var-04-solo target after an errored/ended web_deep must respawn web_deep, not mark target done."""
@@ -120,3 +111,34 @@ def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_
     store.update_run_status(str(live["run_id"]), "done", ended=True)
     dispatch_solo_target(orch, tid)
     assert store.get_target(tid)["status"] == "done"
+
+
+def test_var04_pauses_target_when_web_deep_error_cap_reached(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    """Solo variant pauses the target instead of respawning web_deep forever once errored runs hit max_role_error_retries."""
+    _pid, tid = seed_web_target(store)
+    store.set_target_status(tid, "scouting")
+    tmp_cfg.max_role_error_retries = 2
+    for i in range(2):
+        rid = f"run_solo_err_{i}"
+        seed_run(store, run_id=rid, target_id=tid, role="web_deep")
+        store.update_run_status(rid, "errored", ended=True)
+
+    class FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[str] = []
+            self.paused: list[tuple[str, str]] = []
+
+        def new_run(self, t_id: str, role: str) -> None:
+            self.spawned.append(role)
+
+        def _pause(self, t_id: str, why: str) -> None:
+            self.paused.append((t_id, why))
+            store.set_target_status(t_id, "paused")
+
+    orch = FakeOrch()
+    dispatch_solo_target(orch, tid)
+    assert orch.spawned == []
+    assert store.get_target(tid)["status"] == "paused"
+    assert orch.paused and "web_deep errored 2 times" in orch.paused[0][1]
