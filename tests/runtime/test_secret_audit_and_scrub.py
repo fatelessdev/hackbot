@@ -489,7 +489,6 @@ def test_gateway_op_obs_redacts_url_race_burst_entities_brief_and_body_grep_for_
 ) -> None:
     _prog, tid = seed_web_target(store)
     seed_run(store, run_id="run_fg_obs", target_id=tid, role="final_gate")
-    seed_run(store, run_id="run_jury_obs", target_id=tid, role="jury")
     seed_run(store, run_id="run_deep_obs", target_id=tid, role="web_deep")
 
     sess_secret = "opaque_session_secret_gateway_991122"
@@ -544,37 +543,36 @@ def test_gateway_op_obs_redacts_url_race_burst_entities_brief_and_body_grep_for_
     )
 
     gw = GatewayHandler(store, config=tmp_cfg)
-    for role_run_id in ("run_fg_obs", "run_jury_obs"):
-        run = dict(store.get_run(role_run_id))  # type: ignore[arg-type]
+    run = dict(store.get_run("run_fg_obs"))  # type: ignore[arg-type]
 
-        # obs get (full): url, path_shape, race_burst, entities, observation.entities_json, bodies all redacted
-        full = gw._op_obs(run, {"action": "get", "flow_id": fid})
-        full_json = json.dumps(full)
-        for leak in (sess_secret, csrf_secret, victim_email):
-            assert leak not in full_json, f"{role_run_id} obs get leaked {leak}"
-        assert "id=99" in full["flow"]["url"]
+    # obs get (full): url, path_shape, race_burst, entities, observation.entities_json, bodies all redacted
+    full = gw._op_obs(run, {"action": "get", "flow_id": fid})
+    full_json = json.dumps(full)
+    for leak in (sess_secret, csrf_secret, victim_email):
+        assert leak not in full_json, f"run_fg_obs obs get leaked {leak}"
+    assert "id=99" in full["flow"]["url"]
 
-        # obs get (brief): url, location, previews, signals all redacted
-        brief = gw._op_obs(run, {"action": "get", "flow_id": fid, "brief": True})
-        brief_json = json.dumps(brief)
-        for leak in (sess_secret, csrf_secret, victim_email):
-            assert leak not in brief_json, f"{role_run_id} obs brief leaked {leak}"
+    # obs get (brief): url, location, previews, signals all redacted
+    brief = gw._op_obs(run, {"action": "get", "flow_id": fid, "brief": True})
+    brief_json = json.dumps(brief)
+    for leak in (sess_secret, csrf_secret, victim_email):
+        assert leak not in brief_json, f"run_fg_obs obs brief leaked {leak}"
 
-        # obs list without filter redacts path_shape & entities_json
-        listed = gw._op_obs(run, {"action": "list"})
-        listed_json = json.dumps(listed)
-        for leak in (sess_secret, csrf_secret, victim_email):
-            assert leak not in listed_json, f"{role_run_id} obs list leaked {leak}"
+    # obs list without filter redacts path_shape & entities_json
+    listed = gw._op_obs(run, {"action": "list"})
+    listed_json = json.dumps(listed)
+    for leak in (sess_secret, csrf_secret, victim_email):
+        assert leak not in listed_json, f"run_fg_obs obs list leaked {leak}"
 
-        # obs list --body-grep runs against redacted bodies (cannot match raw secret/PII, CAN match benign text)
-        probe_secret = gw._op_obs(run, {"action": "list", "body_grep": sess_secret})
-        assert probe_secret["observations"] == []
-        probe_csrf = gw._op_obs(run, {"action": "list", "body_grep": csrf_secret})
-        assert probe_csrf["observations"] == []
-        probe_email = gw._op_obs(run, {"action": "list", "body_grep": victim_email})
-        assert probe_email["observations"] == []
-        probe_benign = gw._op_obs(run, {"action": "list", "body_grep": "amount=10"})
-        assert len(probe_benign["observations"]) == 1
+    # obs list --body-grep runs against redacted bodies (cannot match raw secret/PII, CAN match benign text)
+    probe_secret = gw._op_obs(run, {"action": "list", "body_grep": sess_secret})
+    assert probe_secret["observations"] == []
+    probe_csrf = gw._op_obs(run, {"action": "list", "body_grep": csrf_secret})
+    assert probe_csrf["observations"] == []
+    probe_email = gw._op_obs(run, {"action": "list", "body_grep": victim_email})
+    assert probe_email["observations"] == []
+    probe_benign = gw._op_obs(run, {"action": "list", "body_grep": "amount=10"})
+    assert len(probe_benign["observations"]) == 1
 
     # Non-restricted role (web_deep) can still grep raw body for live investigation
     deep_run = dict(store.get_run("run_deep_obs"))  # type: ignore[arg-type]

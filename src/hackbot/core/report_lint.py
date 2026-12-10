@@ -20,6 +20,7 @@ from hackbot.core.redact import (
     PRIVATE_KEY_HEADER_RE,
     SLACK_TOKEN_RE,
     STRIPE_LIVE_KEY_RE,
+    URL_CREDENTIALS_RE,
     is_extractable_session_secret,
 )
 
@@ -56,9 +57,10 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw_secret_token", STRIPE_LIVE_KEY_RE),
     ("raw_secret_token", ANTHROPIC_API_KEY_RE),
     ("raw_secret_token", OPENAI_API_KEY_RE),
-    ("raw_secret_token", GOOGLE_API_KEY_RE),
     ("raw_secret_token", SLACK_TOKEN_RE),
+    ("raw_secret_token", GOOGLE_API_KEY_RE),
     ("raw_secret_token", MODERN_PROVIDER_KEY_RE),
+    ("url_credentials", URL_CREDENTIALS_RE),
     (
         "truncated_hex",
         re.compile(

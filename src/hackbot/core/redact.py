@@ -130,7 +130,9 @@ OPENAI_API_KEY_RE = _OPENAI_KEY_RE
 GOOGLE_API_KEY_RE = _GOOGLE_API_KEY_RE
 SLACK_TOKEN_RE = _SLACK_TOKEN_RE
 MODERN_PROVIDER_KEY_RE = _MODERN_PROVIDER_KEY_RE
+PRIVATE_KEY_BLOCK_RE = _PEM_BLOCK_RE
 PRIVATE_KEY_HEADER_RE = _PEM_HEADER_RE
+URL_CREDENTIALS_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://)([^:@/\s\"'<>]+):([^@/\s\"'<>]+)@")
 SSN_RE = _SSN_RE
 EMAIL_RE = _EMAIL_RE
 
@@ -147,12 +149,13 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_HB_TOKEN_RE, "[REDACTED_HB_TOKEN]"),
     (_AWS_KEY_RE, "[REDACTED_AWS_KEY]"),
     (_GH_TOKEN_RE, "[REDACTED_GH_TOKEN]"),
-    (_STRIPE_KEY_RE, "[REDACTED_API_KEY]"),
-    (_GOOGLE_API_KEY_RE, "[REDACTED_API_KEY]"),
-    (_SLACK_TOKEN_RE, "[REDACTED_API_KEY]"),
+    (_STRIPE_KEY_RE, "[REDACTED_STRIPE_KEY]"),
+    (_GOOGLE_API_KEY_RE, "[REDACTED_GOOGLE_KEY]"),
+    (_SLACK_TOKEN_RE, "[REDACTED_SLACK_TOKEN]"),
     (_ANTHROPIC_KEY_RE, "[REDACTED_API_KEY]"),
     (_OPENAI_KEY_RE, "[REDACTED_API_KEY]"),
     (_MODERN_PROVIDER_KEY_RE, "[REDACTED_API_KEY]"),
+    (URL_CREDENTIALS_RE, r"\1[REDACTED]@"),
     (_CSRF_INPUT_1_RE, r"\1[REDACTED]\3"),
     (_CSRF_INPUT_2_RE, r"\1[REDACTED]\3"),
     (_SSN_RE, "[REDACTED_SSN]"),
@@ -674,6 +677,7 @@ _SCAN_DIRECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("api_key", _ANTHROPIC_KEY_RE),
     ("api_key", _OPENAI_KEY_RE),
     ("api_key", _MODERN_PROVIDER_KEY_RE),
+    ("url_credentials", URL_CREDENTIALS_RE),
     ("csrf_input", _CSRF_INPUT_1_RE),
     ("csrf_input", _CSRF_INPUT_2_RE),
     ("ssn", _SSN_RE),
