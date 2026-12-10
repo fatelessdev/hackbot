@@ -1463,7 +1463,9 @@ class WebScopeProxy:
                         flow_id = new_ulid("flow_")
                         sse_out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
                         resp_hdrs: dict[str, str] = {}
-                        for k, v in resp.headers.multi_items():
+                        for raw_k, raw_v in resp.headers.raw:
+                            k = raw_k.decode("iso-8859-1", errors="replace")
+                            v = raw_v.decode("iso-8859-1", errors="replace")
                             low = k.lower()
                             if low in _HOP_BY_HOP or low in ("content-length", "content-encoding"):
                                 continue
@@ -1636,7 +1638,9 @@ class WebScopeProxy:
                 extra_out.append(("X-HB-Redirect-Out-Of-Scope", next_url))
 
         out_lines = [f"HTTP/1.1 {status} {reason_phrase}"]
-        for k, v in resp_headers_obj.multi_items():
+        for raw_k, raw_v in resp_headers_obj.raw:
+            k = raw_k.decode("iso-8859-1", errors="replace")
+            v = raw_v.decode("iso-8859-1", errors="replace")
             low = k.lower()
             if low in _HOP_BY_HOP or low == "content-length":
                 continue
@@ -1649,11 +1653,15 @@ class WebScopeProxy:
             safe_v = web_ops.sanitize_http_header_value(str(v), max_len=512)
             if safe_v:
                 out_lines.append(f"{k}: {safe_v}")
+        client_wants_close = any(
+            k.lower() in ("connection", "proxy-connection") and "close" in v.lower()
+            for k, v in headers
+        )
         out_lines.append(f"Content-Length: {len(resp_body)}")
-        out_lines.append("Connection: keep-alive")
+        out_lines.append("Connection: close" if client_wants_close else "Connection: keep-alive")
         writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + resp_body)
         await writer.drain()
-        return True
+        return not client_wants_close
 
     async def _forward_websocket(
         self,
@@ -2002,6 +2010,11 @@ class WebScopeProxy:
 
         is_tls = first_byte == b"\x16"
         if is_tls:
+            # If the target's approved scope only allows explicit `http://` for this host:port
+            # (never `https://`), abort before MITM TLS handshake so probing tools (e.g. `pd-httpx`)
+            # observe a clean TLS failure rather than a false-positive HTTP 403 over HTTPS.
+            if not self.checker.allows_scheme_host_port("https", host, port):
+                return
             # Upgrade client connection to TLS with our dynamically minted leaf cert for `host`
             ssl_ctx = self.ca.ssl_context_for_host(host)
             loop = asyncio.get_running_loop()

@@ -734,7 +734,7 @@ def build_relay_first_message(
     if role != "web_deep":
         return None
 
-    shared = Path(str(target["shared_folder"]))
+    shared = Path(str(target["shared_folder"])) if target["shared_folder"] else (cfg.work_dir / str(target["target_id"]) / "shared")
     wave = int(run["wave"] or 0)
     if wave <= 0:
         state = store.get_relay_state(str(target["target_id"]))
@@ -805,18 +805,14 @@ def dispatch_relay_target(
     t = store.get_target(target_id)
     if t is None:
         return
-    shared = Path(str(t["shared_folder"]))
+    shared = Path(str(t["shared_folder"])) if t["shared_folder"] else (cfg.work_dir / target_id / "shared")
     state = _ensure_relay_state(store, target_id, now_ts=now_ts)
 
-    cands = store.list_candidates(target_id)
-    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
-
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
-
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
+    from hackbot.surfaces.web.pipeline import advance_web_verification
 
     analyst_live = store.live_run(target_id, "web_broad")
     if analyst_live is not None:
+        advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
     max_waves = max(1, int(getattr(cfg, "relay_max_waves", 2)))
@@ -909,6 +905,7 @@ def dispatch_relay_target(
             budget_m=budget_m,
             now_ts=now,
         )
+        advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
     # 4. Active wave monitoring: wave-local clock, active-candidate-only stall tracking, watchdog fixation escalation.
@@ -1008,6 +1005,7 @@ def dispatch_relay_target(
                     "fixation_steers": fixation_steers,
                 },
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
 
         # Check timer-based soft wrap-up steer (wave-local elapsed >= wave_budget_m * soft_share AND stalled).
@@ -1068,6 +1066,7 @@ def dispatch_relay_target(
                 budget_m=budget_m,
                 now_ts=now,
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
 
     runs = store.list_runs(target_id=target_id)
@@ -1088,11 +1087,11 @@ def dispatch_relay_target(
         and has_done_deep
         and waves_exhausted
     )
-    if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
-        if str(t["status"]) != "done":
-            store.upsert_relay_state(target_id, wave_state="done")
-            store.set_target_status(target_id, "done")
-            store.append_event(
-                "target_done",
-                {"target_id": target_id, "variant": "var-08-relay", "waves_completed": current_wave},
-            )
+    if advance_web_verification(
+        orch,
+        target_id,
+        producers_done=producers_done,
+        label="relay",
+        meta={"variant": "var-08-relay", "waves_completed": current_wave},
+    ):
+        store.upsert_relay_state(target_id, wave_state="done")
