@@ -112,19 +112,18 @@ def test_twin_key_sanitizes_program_id_and_ignores_shared_code_family(
     assert store.get_program(pid_b)["shared_code_family"] == "corp-monorepo"
 
     # twin_key and twin_key_for_program derive strictly from program_id and never from shared_code_family or handle
-    assert store.twin_key(pid_a) == pid_a
-    assert store.twin_key(pid_b) == pid_b
+    assert store.twin_key(pid_a).startswith(f"{pid_a}-") and store.twin_key(pid_b).startswith(f"{pid_b}-")
     assert store.twin_key(pid_a) != store.twin_key(pid_b)
     assert store.twin_key(pid_a) != "corp-monorepo"
     assert store.twin_key(pid_a) != "shared-corp"
-    assert store.twin_key_for_program(store.get_program(pid_a)) == pid_a
-    assert store.twin_key_for_program(store.get_program(pid_b)) == pid_b
+    assert store.twin_key_for_program(store.get_program(pid_a)) == store.twin_key(pid_a)
+    assert store.twin_key_for_program(store.get_program(pid_b)) == store.twin_key(pid_b)
 
     # Path-safety sanitization
-    assert store.twin_key("../escape/dir") == "_escape_dir"
-    assert store.twin_key("...hidden") == "hidden"
-    assert store.twin_key("...") == "_"
-    assert store.twin_key("") == "_"
+    assert store.twin_key("../escape/dir").startswith("_escape_dir-")
+    assert store.twin_key("...hidden").startswith("hidden-")
+    assert store.twin_key("...").startswith("_-") and store.twin_key("").startswith("_-")
+    assert store.twin_key("...") != store.twin_key("")
 
 
 def test_cross_program_twin_isolation_across_all_nine_consumers(
@@ -146,16 +145,16 @@ def test_cross_program_twin_isolation_across_all_nine_consumers(
     store.write_twin_sidecar(pid_a, "sinks", alpha_sinks)
 
     # Verify files exist strictly under var/twins/<pid_a>/ and NOT under family/handle/pid_b
-    assert (tmp_cfg.twins_dir / pid_a / "hosts.txt").is_file()
+    assert (tmp_cfg.twins_dir / store.twin_key(pid_a) / "hosts.txt").is_file()
     assert not (tmp_cfg.twins_dir / "corp-monorepo").exists()
     assert not (tmp_cfg.twins_dir / "shared-corp").exists()
-    assert not (tmp_cfg.twins_dir / pid_b).exists()
+    assert not (tmp_cfg.twins_dir / store.twin_key(pid_b)).exists()
 
     alpha_markers = alpha_hosts + alpha_routes + alpha_gql + alpha_flags + alpha_sinks
 
     # 1. compile_target_brief
     brief_b = "\n".join(store.compile_target_brief(tid_b))
-    assert f"TWIN ({pid_b}): routes=0, graphql_ops=0, flags=0, sinks=0, hosts=0" in brief_b
+    assert f"TWIN ({store.twin_key(pid_b)}): routes=0, graphql_ops=0, flags=0, sinks=0, hosts=0" in brief_b
     for marker in alpha_markers:
         assert marker not in brief_b
 
@@ -316,3 +315,12 @@ def test_twin_writers_write_strictly_under_program_id(
     # Neither shared_code_family nor handle folder was ever created
     assert not (tmp_cfg.twins_dir / "corp-monorepo").exists()
     assert not (tmp_cfg.twins_dir / "shared-corp").exists()
+
+
+def test_twin_key_never_collides_after_sanitization() -> None:
+    from hackbot.core.store import HuntStore
+
+    keys = {HuntStore.twin_key(p) for p in ("acme/corp", "acme_corp", "acme corp", "acme:corp", ".acme_corp")}
+    assert len(keys) == 5
+    assert all("/" not in k and not k.startswith(".") for k in keys)
+    assert HuntStore.twin_key("acme/corp") == HuntStore.twin_key("acme/corp")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -2294,16 +2295,17 @@ class HuntStore:
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
     @staticmethod
-    def normalize_twin_key(raw_key: str) -> str:
-        return re.sub(r"[^A-Za-z0-9._-]", "_", str(raw_key)).lstrip(".") or "_"
+    def twin_key(program_id: str) -> str:
+        """Path-safe per-program twin folder derived strictly from `program_id` (no `shared_code_family` sharing).
+
+        The readable sanitized prefix is lossy (`a/b` and `a_b` both become `a_b`), so a sha256[:8] of the raw
+        `program_id` keeps distinct programs in distinct folders."""
+        raw = str(program_id)
+        readable = re.sub(r"[^A-Za-z0-9._-]", "_", raw).lstrip(".")[:64] or "_"
+        return f"{readable}-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
 
     def twin_key_for_program(self, program: sqlite3.Row | dict[str, Any]) -> str:
-        """Compute the sanitized per-program twin directory key strictly from `program_id`."""
-        return self.normalize_twin_key(str(program["program_id"]))
-
-    def twin_key(self, program_id: str) -> str:
-        """Path-safe per-program twin folder derived strictly from `program_id` (no `shared_code_family` sharing)."""
-        return self.normalize_twin_key(str(program_id))
+        return self.twin_key(str(program["program_id"]))
 
     def write_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:

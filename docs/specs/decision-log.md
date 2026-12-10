@@ -1181,6 +1181,13 @@
 
 ---
 
+## Turn 68 — Twin Sidecars Isolated Strictly by `program_id` (Collision-Proof Keys)
+
+- **Decision (PR #58):** twin sidecars (`routes`, `graphql_ops`, `flags`, `sinks`, `hosts`) live under `twins_dir/<twin_key(program_id)>/`; `shared_code_family` no longer shares a twin across programs. `HuntStore.twin_key()` is `<sanitized program_id[:64]>-<sha256(program_id)[:8]>`: the readable prefix is lossy (`acme/corp`, `acme_corp`, `acme corp` all sanitize to `acme_corp`), so the hash suffix keeps distinct programs in distinct folders; `normalize_twin_key` is deleted. Existing unsuffixed twin folders are not migrated (single-operator v8; the next scout regenerates them).
+- **External Check — PASS:** `tests/core/test_twin_isolation.py` (cross-program isolation across all nine consumers incl. programs sharing handle + `shared_code_family`; five sanitization-colliding ids map to five keys; `..`/hidden ids never produce dot-leading keys). **FAIL:** two programs resolving to one twin folder.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
