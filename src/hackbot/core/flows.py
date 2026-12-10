@@ -14,7 +14,6 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from hackbot.core.redact import (
     CREDENTIAL_HEADERS,
-    PRIVATE_KEY_HEADER_RE,
     is_sensitive_key,
     redact_body_text,
     redact_text,
@@ -65,10 +64,6 @@ _BINARY_MIME_EXACT: frozenset[str] = frozenset(
         "application/font-woff",
         "application/font-woff2",
     }
-)
-
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
 
 
@@ -217,13 +212,6 @@ def extract_fts_trigram_terms(pattern: str) -> list[str]:
     return [pat]
 
 
-def _redact_pem_blocks(text: str) -> str:
-    if not text or "PRIVATE KEY-----" not in text:
-        return text
-    out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
-    return PRIVATE_KEY_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", out)
-
-
 def _redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
     """Scrub userinfo, sensitive query parameters, and secret patterns from *url* using `core.redact`."""
     if not url:
@@ -231,7 +219,7 @@ def _redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
     try:
         parts = urlsplit(url)
     except ValueError:
-        return _redact_pem_blocks(redact_text(url, extra_secrets=extra_secrets))
+        return redact_text(url, extra_secrets=extra_secrets)
     netloc = parts.netloc
     if "@" in netloc:
         _, hostport = netloc.rsplit("@", 1)
@@ -248,7 +236,7 @@ def _redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
         query = urlencode(red_pairs, doseq=True)
     else:
         query = ""
-    return _redact_pem_blocks(urlunsplit((parts.scheme, netloc, path, query, fragment)))
+    return redact_text(urlunsplit((parts.scheme, netloc, path, query, fragment)), extra_secrets=extra_secrets)
 
 
 def _redact_headers(headers: dict[str, str], *, extra_secrets: list[str] | None = None) -> dict[str, str]:
@@ -259,7 +247,7 @@ def _redact_headers(headers: dict[str, str], *, extra_secrets: list[str] | None 
         if kl in CREDENTIAL_HEADERS or is_sensitive_key(str(k)):
             cleaned[k] = "[REDACTED]"
         else:
-            cleaned[k] = _redact_pem_blocks(redact_text(str(v), extra_secrets=extra_secrets))
+            cleaned[k] = redact_text(str(v), extra_secrets=extra_secrets)
     return cleaned
 
 
@@ -279,10 +267,9 @@ def _redact_flow_body(
             if is_sensitive_key(fk):
                 red_pairs.append((fk, "[REDACTED]"))
             else:
-                red_pairs.append((fk, _redact_pem_blocks(redact_text(fv, extra_secrets=extra_secrets))))
+                red_pairs.append((fk, redact_text(fv, extra_secrets=extra_secrets)))
         return urlencode(red_pairs, doseq=True)
-    red = redact_body_text(body, extra_secrets=extra_secrets)
-    return _redact_pem_blocks(red) if red is not None else None
+    return redact_body_text(body, extra_secrets=extra_secrets)
 
 
 def build_curl_command(

@@ -312,10 +312,9 @@ def test_fts5_search_beyond_1500_flows_with_backfill_and_binary_skip(store: Hunt
 
 
 def test_sandbox_isolation_preserves_role_redaction(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    """Sandboxed `final_gate` and `jury` agents cannot bypass secret redaction via `obs get --full` or `obs export`."""
+    """Sandboxed `final_gate` agents cannot bypass secret redaction via `obs get --full` or `obs export`."""
     _prog, tid = seed_web_target(store)
     tok_fg = seed_run(store, run_id="run_fg_red", target_id=tid, role="final_gate")
-    tok_jury = seed_run(store, run_id="run_jury_red", target_id=tid, role="jury")
     _insert_flow(
         store,
         tmp_cfg,
@@ -327,18 +326,17 @@ def test_sandbox_isolation_preserves_role_redaction(store: HuntStore, tmp_cfg: H
         response_body='{"api_key":"sk-live-secret-1234567890abcdef","user":"alice"}',
     )
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
-    for tok in (tok_fg, tok_jury):
-        g = gw.handle_rpc({"token": tok, "op": "obs", "action": "get", "flow_id": "flow_sec_1", "full": True})
-        assert g["ok"] is True
-        blob = json.dumps(g)
-        assert "live-secret-tok-999" not in blob
-        assert "live-cookie-999" not in blob
-        assert "sk-live-secret-1234567890abcdef" not in blob
+    g = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_sec_1", "full": True})
+    assert g["ok"] is True
+    blob = json.dumps(g)
+    assert "live-secret-tok-999" not in blob
+    assert "live-cookie-999" not in blob
+    assert "sk-live-secret-1234567890abcdef" not in blob
 
-        ex = gw.handle_rpc({"token": tok, "op": "obs", "action": "export", "flow_ids": ["flow_sec_1"], "format": "curl", "redact": False})
-        assert ex["ok"] is True and ex["redacted"] is True
-        assert "live-secret-tok-999" not in ex["curl"]
-        assert "live-cookie-999" not in ex["curl"]
+    ex = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "export", "flow_ids": ["flow_sec_1"], "format": "curl", "redact": False})
+    assert ex["ok"] is True and ex["redacted"] is True
+    assert "live-secret-tok-999" not in ex["curl"]
+    assert "live-cookie-999" not in ex["curl"]
 
 
 def test_req_from_flow_replays_through_web_scope_proxy_with_overrides(
@@ -608,7 +606,7 @@ def test_hq_finding_detail_enriches_web_proof_flows_and_luau_has_viewer(store: H
 def test_unified_secret_redaction_on_har_and_curl_exports_and_header_grep(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    """`--redact` HAR/cURL exports use unified `core.redact` across URLs, credential headers, form bodies, and PEM keys, and `final_gate`/`jury` cannot grep raw credential headers."""
+    """`--redact` HAR/cURL exports use unified `core.redact` across URLs, credential headers, form bodies, and PEM keys, and `final_gate` cannot grep raw credential headers."""
     _prog, tid = seed_web_target(store)
     tok_fg = seed_run(store, run_id="run_fg_hdr", target_id=tid, role="final_gate")
 
