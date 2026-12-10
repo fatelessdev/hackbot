@@ -1220,6 +1220,17 @@
 
 ---
 
+## Turn 68 — Post-Merge Sweep: Dead Variant Shims, Katana Loopback Idle Tail, Test-Suite Isolation & Speed
+
+- **Decision:**
+  1. **Dead `hasattr` shims deleted (`runtime/runner.py`, `runtime/orchestrator.py`):** `variant_first_message`, `variant_role_options`, `start_web_target` and `on_web_run_turn_end` are unconditional in `surfaces/web/pipeline.py`, and `ipc.list_chats` is unconditional on the IPC client; the `hasattr` guards (and the unreachable `cartographer` fallback in `start_targets`) are gone, per AGENTS §2.
+  2. **Katana loopback idle tail (`surfaces/web/stage0.py`):** katana exits only after one full `-timeout` of queue idleness (measured: identical URL set at timeout 8/3/1 against loopback, wall = 1 s + timeout), so loopback bases now run `-timeout 1`; public targets keep `-timeout 8`. This replaces the test-only argv rewrite that previously hid the cost.
+  3. **Test suite (`pyproject.toml`, `tests/conftest.py`, `tests/virtual_pacing.py`):** `pytest-xdist` is a dev dependency and `addopts = "-n auto"`; `pythonpath = ["src", "."]` makes any checkout test its own `src/` (not the editable install). `tests/virtual_pacing.py` (hooks re-exported by `tests/conftest.py`) virtualizes `time.sleep`/`time.monotonic` only in the pacing modules (`gateway.server`, `web.stage0`, `web.crawl`) so the live rate limiter's logic runs unchanged without wall-clock waits, and fails loud if a new `clock is time.monotonic` site appears outside that list. An autouse `_isolated_default_config` fixture points `get_config()` at a private tmp dir for every test: `HuntStore(db_path)` without `config=` previously wrote fixture twins and `events.jsonl` lines into the operator's real `var/` (the "orphaned" `var/twins/prg_s0*` and `s0-subpath` dirs were test pollution). Eight fixtures labelling `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N` (6.5) as `high` now say `medium`.
+  4. **Not changed — flow-file credentials:** `WebScopeProxy` keeps raw request headers in `var/flows/*.json.gz`. The sandbox never mounts `var/flows` (only `cacheDir`/`toolsDir`), gateway flow reads redact headers, and `hb jwt` discovers SPA-minted bearer JWTs from `request_headers` (`jwt_proto._collect_flow_jwts`); stripping them would break that with no exposure reduction. Credentials stay out of the step cache (`workflow._cache_put`) only.
+- **External Check — PASS:** the documented `.venv/bin/python -m pytest -q` (no `PYTHONPATH`, no `-p`) runs 604 passed / 3 skipped in ~11 s (was 3 min 28 s serial); `tests/web/test_stage0_security.py::test_stage0_katana_enforces_proxy_and_scope_flags_live_loopback` fails with `-timeout 8` restored; a full run writes 0 files under the real `var/` or data dir (with the autouse fixture removed, `test_template0_v8_upgrades.py` alone leaks 3); a scan scoring every CVSS literal in `tests/`, `evals/`, `skills/`, `docs/specs/` with `core.cvss` finds 0 severity mismatches. **FAIL:** any test writing the operator's `var/`, a loopback katana argv with `-timeout 8`, or a remaining `hasattr(web_pipe, ...)` guard.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

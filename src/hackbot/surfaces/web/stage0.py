@@ -810,7 +810,7 @@ def collect_live_stage0(
                                 "-ct",
                                 "15s" if is_local else "20s",
                                 "-timeout",
-                                "8",
+                                "1" if is_local else "8",  # katana exits only after one full -timeout of queue idleness; loopback answers in ms
                                 "-c",
                                 "4" if is_local else "2",
                                 "-rl",

@@ -378,12 +378,7 @@ class Orchestrator:
                 if getattr(self.cfg, "web_proxy_enabled", False) and tid not in self._web_proxies:
                     await self._start_web_proxy(tid)
                 self.store.set_target_status(tid, "scouting")
-                web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "start_web_target"):
-                    web_pipe.start_web_target(self, tid)
-                else:
-                    # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
-                    self.new_run(tid, "cartographer")
+                load_surface_module("web", "pipeline").start_web_target(self, tid)
                 self.store.append_event("target_started", {"target_id": tid, "surface_type": surface})
                 await self.flush()
                 continue
@@ -929,7 +924,7 @@ class Orchestrator:
                     break
 
         # 2. Live Zeron `WatchChats` lookup (`chat["harnessSessionId"]`) for non-airgap or early-turn runs.
-        if not resolved and run["chat_id"] and hasattr(self.ipc, "list_chats"):
+        if not resolved and run["chat_id"]:
             chat_id = str(run["chat_id"])
             with contextlib.suppress(Exception):
                 chats = await self.ipc.list_chats()
@@ -1040,9 +1035,7 @@ class Orchestrator:
                         return
                 txt = assistant_text(frame).strip()
                 if txt:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    if hasattr(web_pipe, "on_web_run_turn_end"):
-                        web_pipe.on_web_run_turn_end(self, run, txt)
+                    load_surface_module("web", "pipeline").on_web_run_turn_end(self, run, txt)
                     return
                 await self.replace(run, "its session went idle without finishing")
                 return
@@ -1060,9 +1053,7 @@ class Orchestrator:
                 self.retry_after.pop(rid, None)
                 self.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
             frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
-            web_pipe = load_surface_module("web", "pipeline")
-            if hasattr(web_pipe, "on_web_run_turn_end"):
-                web_pipe.on_web_run_turn_end(self, run, assistant_text(frame))
+            load_surface_module("web", "pipeline").on_web_run_turn_end(self, run, assistant_text(frame))
             return
         end = turn_end(session)
         if end is not None and self.answered(rid, end) and self.turn_seen.get(rid) != end[0]:
