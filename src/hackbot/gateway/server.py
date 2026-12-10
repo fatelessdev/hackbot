@@ -885,7 +885,11 @@ class GatewayHandler(V7Ops):
 
         body_hash = sha256_text(resp_body)
         web_ops = load_surface_module("web", "ops")
-        auto_ids = web_ops.extract_auto_ids(status, resp_body, resp.get("content_type"))
+        auto_ids = [
+            a
+            for a in web_ops.extract_response_artifacts(status, resp_headers, resp_body, resp.get("content_type"))
+            if a["artifact_class"] == "dataflow_id"
+        ]
         signals = web_ops.compute_auto_signals(
             self.store,
             target_id=target_id,
@@ -923,20 +927,20 @@ class GatewayHandler(V7Ops):
             unreliable=1 if is_waf else 0,
         )
         self.store.insert_observation(obs)
-        # Add-On A (T4.3): passive 0-token multi-step workflow stitching on 2xx state-changing requests.
-        try:
-            wf_mod = load_surface_module("web", "workflow")
-            wf_mod.record_step_and_stitch(
-                self.store,
-                target_id=target_id,
-                actor=actor,
-                method=method.upper(),
-                status=status,
-                url=cur_url,
-                request_body=body,
-            )
-        except Exception:
-            pass
+        # Add-On A: passive 0-token cross-actor workflow provenance DAG stitching on qualifying mutations.
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
+            try:
+                wf_mod = load_surface_module("web", "workflow")
+                wf_mod.record_step_and_stitch(
+                    self.store,
+                    target_id=target_id,
+                    method=method.upper(),
+                    status=status,
+                    url=cur_url,
+                    request_body=body,
+                )
+            except Exception:
+                pass
         receipt = web_ops.build_compact_receipt(
             flow_id=flow_id,
             status=status,
@@ -1019,19 +1023,29 @@ class GatewayHandler(V7Ops):
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
-        def caller(a: str, m: str, u: str, b: Any) -> dict[str, Any]:
+        def caller(
+            a: str,
+            m: str,
+            u: str,
+            b: Any,
+            extra_headers: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
             body = b if (b is None or isinstance(b, str)) else json.dumps(b)
-            extra_hdrs = (
-                {"Content-Type": "application/json"}
-                if isinstance(body, str) and body.lstrip().startswith(("{", "["))
-                else None
-            )
-            res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
+            merged_hdrs: dict[str, str] = {}
+            if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+                merged_hdrs["Content-Type"] = "application/json"
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    if hk.lower() == "content-type":
+                        merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
+                    merged_hdrs[hk] = hv
+            hdrs_arg = merged_hdrs or None
+            res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=hdrs_arg)
             if res.get("ok") is False and res.get("error") == "host_rate_limit":
                 wait_s = float(res.get("retry_after_s") or 0.0)
                 if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
                     time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
+                    res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=hdrs_arg)
             return res
 
         if mode in ("id_swap", "matrix", "soft404", "error-precedence") and not url.strip():
