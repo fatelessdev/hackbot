@@ -90,6 +90,10 @@ class SurfaceDriver(Protocol):
         """Return a platform report submitter instance if this surface provides one, else None."""
         ...
 
+    def make_browser_broker(self, store: "HuntStore", cfg: "HackbotConfig") -> Any:
+        """Return a human-handoff browser broker if this surface provides one, else None."""
+        ...
+
     def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
         """Return Droid `hbSandbox` dictionary for `(target_id, role)`."""
         ...

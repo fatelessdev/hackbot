@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
@@ -910,11 +911,8 @@ class Orchestrator:
                 if cand is not None:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
-                    if cand_row is not None and t_row is not None and has_driver(str(t_row["surface_type"])):
-                        drv = driver_for(str(t_row["surface_type"]))
-                        await asyncio.to_thread(
-                            drv.prepare_candidate_assignment, self.store, self.cfg, tid, cand_row, new
-                        )
+                    if cand_row is not None and t_row is not None and has_driver(str(t_row["surface_type"])) and not driver_for(str(t_row["surface_type"])).uses_workcopy:
+                        self.store.set_current_cand(str(new["run_id"]), int(cand_row["cand_id"]))
                 self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
                 await self.flush()
                 return

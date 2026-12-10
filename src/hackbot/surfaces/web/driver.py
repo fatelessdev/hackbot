@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss
-from hackbot.core.models import Program, Target
+from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_loads, utc_now_iso
 
@@ -74,6 +74,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     platform = str(p["platform"]) if p else "unknown"
     anti_ai = str(p["anti_ai_status"]) if (p and "anti_ai_status" in p.keys()) else "unknown"
@@ -82,10 +83,10 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     in_scope = [str(x) for x in (scope.get("include") or [])]
     out_scope = [str(x) for x in (scope.get("exclude") or [])]
-    hosts = store.read_twin_sidecar(handle, "hosts")
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    hosts = store.read_twin_sidecar(program_id, "hosts")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     sessions = store.conn.execute(
         "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
         (target_id,),
@@ -286,17 +287,42 @@ class WebSurfaceDriver:
                 if h and "*" not in h and h not in seed_hosts:
                     seed_hosts.append(h)
             if seed_hosts:
-                store.merge_twin_sidecar(str(p["handle"]), "hosts", seed_hosts)
+                store.merge_twin_sidecar(str(p["program_id"]), "hosts", seed_hosts)
 
         dossier = compile_surface_dossier(store, target_id, shared)
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
+
+    def _check_anti_ai_eligible(self, orch: Any, target_id: str, t: Any) -> bool:
+        if getattr(orch.cfg, "allow_local_fixture_scope", False):
+            return True
+        prog = orch.store.get_program(str(t["program_id"]))
+        anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
+        if is_anti_ai_eligible(anti_ai):
+            return True
+        orch.store.append_event(
+            "anti_ai_denied",
+            {
+                "target_id": target_id,
+                "program_id": str(t["program_id"]),
+                "anti_ai_status": anti_ai,
+                "via": "orchestrator",
+            },
+        )
+        orch._pause(
+            target_id,
+            f"anti_ai_denied: program anti_ai_status={anti_ai!r}; "
+            f"run `hb hq verify-policy {target_id} --status allowed|restricted`",
+        )
+        return False
 
     def start_target(self, orch: Any, target_id: str) -> bool:
         from hackbot.variants import resolve_web_variant
 
         t = orch.store.get_target(target_id)
         if t is None:
+            return False
+        if not self._check_anti_ai_eligible(orch, target_id, t):
             return False
         orch.launcher.prepare(target_id)
         orch.store.set_target_status(target_id, "scouting")
@@ -473,13 +499,15 @@ class WebSurfaceDriver:
 
     async def check_runtime_health(self, orch: Any, target_id: str) -> bool:
         """Verify/start the local transparent scope proxy for *target_id* when `web_proxy_enabled=True`."""
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        if str(t["status"]) == "queued" and not self._check_anti_ai_eligible(orch, target_id, t):
+            return False
         if not getattr(orch.cfg, "web_proxy_enabled", False):
             return True
         from hackbot.surfaces.web import proxy as proxy_mod
 
-        t = orch.store.get_target(target_id)
-        if t is None:
-            return False
         proxy = orch._web_proxies.get(target_id)
         if proxy is not None:
             if not proxy.is_alive():
@@ -618,7 +646,6 @@ class WebSurfaceDriver:
         campaign_mode: str = str(kwargs.get("campaign_mode") or "bounty")
         max_rps: float = float(kwargs.get("max_rps", 0.8))
         allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
-        allow_prohibited: bool = bool(kwargs.get("allow_prohibited", False))
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
@@ -658,7 +685,7 @@ class WebSurfaceDriver:
             raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
 
         anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
-        if anti_ai == "prohibited" and not allow_prohibited:
+        if anti_ai == "prohibited":
             raise ValueError(
                 f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
             )
@@ -713,16 +740,26 @@ class WebSurfaceDriver:
             "anti_ai_status": anti_ai,
             "in_scope_count": len(in_scope),
         }
+        warnings: list[str] = []
         if stale_warning:
-            out["warning"] = stale_warning
-        elif anti_ai in ("unknown", "restricted"):
-            out["warning"] = f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
+            warnings.append(stale_warning)
+        if anti_ai in ("unknown", "restricted"):
+            warnings.append(
+                f"anti_ai_status={anti_ai}: verify program AI policy manually with `hb hq verify-policy {tid} --status allowed|restricted` before starting hunt"
+            )
+        if warnings:
+            out["warnings"] = warnings
         return out
 
     def make_submitter(self, cfg: "HackbotConfig") -> Any:
         from hackbot.surfaces.web.browse import BountyChromeSubmitter
 
         return BountyChromeSubmitter(cfg)
+
+    def make_browser_broker(self, store: "HuntStore", cfg: "HackbotConfig") -> Any:
+        from hackbot.surfaces.web.browse import BrowserABroker
+
+        return BrowserABroker(store, config=cfg)
 
     def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
         t = store.get_target(target_id)
@@ -851,6 +888,22 @@ class WebSurfaceDriver:
             hit = store.get_oob_hit(hid)
             if hit is None or str(hit["target_id"]) != target_id:
                 raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+            source_status = str(hit["source_status"] if "source_status" in hit.keys() else "valid").strip().lower()
+            if source_status != "valid":
+                source_reason = str(hit["source_reason"] if "source_reason" in hit.keys() else "").strip()
+                reason_suffix = f" ({source_reason})" if source_reason else ""
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has invalid source_status={source_status!r}{reason_suffix}; "
+                    "cannot cite unverified or self-originated OOB callbacks as proof"
+                )
+            hit_ts = str(
+                (hit["interaction_at"] if "interaction_at" in hit.keys() and hit["interaction_at"] else hit["received_at"])
+                or ""
+            ).strip()
+            if not store.has_observation_at_or_before(target_id, hit_ts):
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
+                )
         for art in artifacts:
             p = Path(art)
             if not p.is_file():

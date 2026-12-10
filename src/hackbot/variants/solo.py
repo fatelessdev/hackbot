@@ -13,23 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 from hackbot.variants.common import (
     load_dossier_brief_parts,
-    run_deterministic_step0 as _shared_step0,
     start_step0_and_optional_decompile,
 )
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
-
-
-def run_deterministic_step0(
-    store: "HuntStore",
-    cfg: "HackbotConfig",
-    target_id: str,
-    *,
-    extra_signals: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    return _shared_step0(store, cfg, target_id, variant_name="var-04-solo", extra_signals=extra_signals)
 
 
 def start_solo_target(orch: Any, target_id: str) -> None:
