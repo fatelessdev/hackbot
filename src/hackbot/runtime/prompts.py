@@ -32,9 +32,8 @@ SKILLS = {
 WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "cartographer": ("bb-web-hunt",),
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
-    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime"),
+    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime", "bb-web-desync"),
     "verifier": ("bb-web-verify",),
-    "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),
     "final_gate": ("bb-web-verify",),
 }
@@ -78,8 +77,9 @@ _WEB_HUNTER_EXAMPLES = [
     'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction; requires --flow)',
     'hb jwt inspect --actor user_a && hb jwt tamper --actor user_a --mode hs256 --pubkey-file <pem> --claims-json \'{"role":"admin"}\'   # modes: all|alg_none|hs256|kid|jku|claim',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
+    'hb desync "<url>" --mode cl-te|te-cl|h2-cl|h2-te --actor user_a   # bounded host-layer HTTP/1.1 & HTTP/2 framing timing diagnostic',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
-    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime',
+    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime | reverse-proxy/CDN framing -> bb-web-desync',
     'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter (or bare key: value): title, at, version: live, then body story',
     'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason',
 ]
@@ -119,8 +119,10 @@ def sections(doc: str) -> dict[int, str]:
     return out
 
 
-def load_sections(cfg: HackbotConfig, *, surface_type: str = "code") -> dict[int, str]:
-    doc = PROMPTS_WEB_DOC if surface_type == "web" else PROMPTS_DOC
+def load_sections(cfg: HackbotConfig, *, surface_type: str = "code", role: str = "") -> dict[int, str]:
+    from hackbot.surfaces.registry import driver_for, has_driver
+
+    doc = driver_for(surface_type).prompt_doc(role) if has_driver(surface_type) else PROMPTS_DOC
     return sections((cfg.repo_root / doc).read_text(encoding="utf-8"))
 
 
@@ -150,10 +152,14 @@ def first_message(
 ) -> str:
     """The role's prompt with its placeholders filled, the scout's subagent prompt for it to hand out, the brief,
     inlined skills for a harness that can't load Droid's (agy), and the Pointer Envelope."""
+    from hackbot.surfaces.registry import driver_for, has_driver
+
     surface = str(target["surface_type"])
-    is_web = surface == "web" and role in WEB_SECTION
-    texts = load_sections(cfg, surface_type="web" if is_web else "code")
-    text = texts[WEB_SECTION[role] if is_web else SECTION[role]]
+    drv = driver_for(surface) if has_driver(surface) else driver_for("code")
+    doc = drv.prompt_doc(role)
+    is_web_doc = doc == PROMPTS_WEB_DOC and role in WEB_SECTION
+    texts = sections((cfg.repo_root / doc).read_text(encoding="utf-8"))
+    text = texts[WEB_SECTION[role] if is_web_doc else SECTION[role]]
     fills = {
         "<target path>": str(target["source_path"]),
         "<shared folder>": str(target["shared_folder"]),
@@ -171,7 +177,7 @@ def first_message(
     for key, value in fills.items():
         text = text.replace(key, value)
     parts = [text]
-    if is_web and role in ("web_deep", "verifier", "chainer", "final_gate") and WEB_SECTION["report"] in texts:
+    if is_web_doc and role in ("web_deep", "verifier", "chainer", "final_gate") and WEB_SECTION["report"] in texts:
         parts.append("Report format (§8):\n" + texts[WEB_SECTION["report"]])
     if role == "scout_lead":
         sub = texts[SECTION["scout_sub"]]
@@ -190,7 +196,7 @@ def first_message(
         "role": role,
         "target_id": target["target_id"],
         "surface_type": target["surface_type"],
-        **({"target_path": src_path} if src_path and surface not in ("web", "mobile") else {}),
+        **({"target_path": src_path} if src_path and drv.uses_workcopy else {}),
         **({"work_path": str(work_path)} if work_path else {}),
         # Agents 3, 4, and final_gate get no shared folder: hunter notes there can leak verdicts or anchor judgment.
         **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker", "final_gate") else {}),

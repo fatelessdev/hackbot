@@ -5,11 +5,13 @@
 
 local Text = require("@ds/text")
 local Badge = require("@ds/badge").Badge
+local Banner = require("@ds/banner").Banner
 local Button = require("@ds/button")
 local IconButton = require("@ds/icon_button").IconButton
 local Breadcrumbs = require("@ds/layout").Breadcrumbs
 local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
+local Switch = require("@ds/switch")
 local Tabs = require("@ds/tabs")
 local TextField = require("@ds/text_field")
 local Tile = require("@ds/tile")
@@ -18,6 +20,13 @@ local status = require("@ds/status")
 -- An agent this quiet is worth a look (Hackbot nudges, then replaces it, on its own).
 local QUIET = 600
 local WORKING = { proving = true, checking = true, tiebreak = true } :: { [string]: boolean }
+local SEV_ORDER = { "critical", "high", "medium", "low" }
+local SEV_RANK = { critical = 0, high = 1, medium = 2, low = 3 } :: { [string]: number }
+local SORT_MODES = {
+	{ key = "stage", label = "Stage" },
+	{ key = "severity", label = "Severity" },
+	{ key = "age", label = "Newest" },
+}
 
 return function(zeron: any, hb: any, P: any): any
 	-- A verdict as a chip: "Agent 2: proved", coloured only when it proved.
@@ -41,13 +50,34 @@ return function(zeron: any, hb: any, P: any): any
 		local err = ui.use_state(nil :: string?)
 		local tab = ui.use_state("candidates")
 		local only = ui.use_state(nil :: string?)
+		local sev_filter = ui.use_state(nil :: string?)
+		local query = ui.use_state("")
+		local sort_by = ui.use_state("stage")
+		local selected = ui.use_state({} :: { [number]: boolean })
+		local bulk_dismissing = ui.use_state(false)
 		local note = ui.use_state("")
 		local busy = ui.use_state(false)
+		local exporting = ui.use_state(false)
 		local over = ui.use_state(nil :: any)
+		local expanded_actor = ui.use_state(nil :: string?)
+		local cookies_in = ui.use_state("")
+		local header_in = ui.use_state("")
+		local merge_in = ui.use_state(true)
+		local auto_opened_sessions = false
 		local function load()
 			hb({ "hq", "target", props.id }, function(data: any, why: string?)
 				if data then
 					d:set(data)
+					if not auto_opened_sessions and type(data.sessions) == "table" then
+						for _, s in data.sessions do
+							if s.status == "expired" or s.jwt_expired == true then
+								auto_opened_sessions = true
+								tab:set("sessions")
+								expanded_actor:set(s.actor)
+								break
+							end
+						end
+					end
 				end
 				err:set(why)
 			end)
@@ -56,7 +86,7 @@ return function(zeron: any, hb: any, P: any): any
 			ui.after(0, load)
 			zeron.every(10, load)
 		end)
-		local function act(args: { string }, said: (string | ((data: any) -> string?))?)
+		local function act(args: { string }, said: (string | ((data: any) -> string?))?, opts: { stdin: string?, timeout: number? }?, after: ((data: any) -> ())?)
 			if busy:peek() then
 				return
 			end
@@ -64,6 +94,9 @@ return function(zeron: any, hb: any, P: any): any
 			hb(args, function(data: any, why: string?)
 				busy:set(false)
 				if data then
+					if after then
+						after(data)
+					end
 					local msg: string? = if type(said) == "function" then (said :: (any) -> string?)(data) else (said :: string?)
 					if msg then
 						zeron.toast(msg)
@@ -72,6 +105,21 @@ return function(zeron: any, hb: any, P: any): any
 					props.changed()
 				else
 					zeron.toast(why or "That didn't work")
+				end
+			end, opts)
+		end
+		local function export_target(fmt: string, label: string)
+			if busy:peek() then
+				return
+			end
+			busy:set(true)
+			hb({ "hq", "export", "--target", props.id, "--format", fmt, "--save" }, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					exporting:set(false)
+					zeron.toast(`Exported {P.count(data.count or 0, "report")} ({label}) to {data.output}`)
+				else
+					zeron.toast(why or "Export failed")
 				end
 			end)
 		end
@@ -82,77 +130,397 @@ return function(zeron: any, hb: any, P: any): any
 			return props.row() or {}
 		end
 
+		local function toggle_select(cid: number)
+			local cur = selected:peek()
+			local next_sel: { [number]: boolean } = {}
+			for k, v in cur do
+				next_sel[k] = v
+			end
+			if next_sel[cid] then
+				next_sel[cid] = nil
+			else
+				next_sel[cid] = true
+			end
+			selected:set(next_sel)
+		end
+		local function clear_selection()
+			selected:set({})
+			bulk_dismissing:set(false)
+		end
+		local function selected_ids(): { number }
+			local out: { number } = {}
+			for cid, on in selected:get() do
+				if on then
+					table.insert(out, cid)
+				end
+			end
+			table.sort(out)
+			return out
+		end
+		local function run_bulk(action: string, reason: string?)
+			local ids = selected_ids()
+			if #ids == 0 or busy:peek() then
+				return
+			end
+			local args: { string } = { "hq", "bulk", action }
+			if reason and string.match(reason, "%S") then
+				table.insert(args, "--reason")
+				table.insert(args, reason)
+			end
+			for _, cid in ids do
+				table.insert(args, tostring(cid))
+			end
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					local n = if type(data.updated) == "table" then #data.updated else #ids
+					clear_selection()
+					zeron.toast(`Updated {P.count(n, "candidate")}`)
+					load()
+					props.changed()
+				else
+					zeron.toast(why or "That didn't work")
+				end
+			end)
+		end
+		local function export_selected()
+			local ids = selected_ids()
+			if #ids == 0 or busy:peek() then
+				return
+			end
+			local args: { string } = { "hq", "export", "--format", "markdown" }
+			for _, cid in ids do
+				table.insert(args, "--cand-id")
+				table.insert(args, tostring(cid))
+			end
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data and type(data.content) == "string" then
+					local copied = pcall(ui.clipboard.write, data.content)
+					zeron.toast(if copied then `Copied {P.count(#ids, "redacted report")}` else "Exported, but clipboard write failed")
+				else
+					zeron.toast(why or "Export failed")
+				end
+			end)
+		end
+
 		local function candidate(c0: any, _i: number, now: any): Node
-			return ui.column {
+			local cid = tonumber(c0.id) or 0
+			local function is_checked(): boolean
+				return selected:get()[cid] == true
+			end
+			return ui.row {
 				w_full = true,
-				gap = "$space.2",
+				gap = "$space.3",
 				px = "$space.4",
 				py = "$space.3",
-				cursor = "pointer",
+				items = "start",
 				hover = { bg = "$hover" },
-				on_click = function()
-					props.finding(c0.id)
-				end,
-				ui.row {
-					w_full = true,
-					gap = "$space.3",
-					items = "start",
-					ui.column {
-						grow = 1,
-						basis = 0,
-						min_w = 0,
-						gap = "$zeron.space.hair",
-						P.name_text(c0.title),
-						Text { P.join { table.concat(c0.where, ", "), `by {c0.by}` }, literal = true, style = "caption", tone = "tertiary", wrap = true },
-					},
+				ui.div {
+					id = `hackbot-hq-select-{cid}`,
+					role = "checkbox",
+					label = `Select candidate {cid}`,
+					focusable = true,
+					shrink = 0,
+					w = 18,
+					h = 18,
+					mt = 2,
+					rounded = "$radius.sm",
+					border = 1,
+					items = "center",
+					justify = "center",
+					cursor = "pointer",
+					border_color = function(): string
+						return if is_checked() then P.YOU else "$text.disabled"
+					end,
+					bg = function(): string
+						return if is_checked() then P.YOU else "#00000000"
+					end,
+					on_click = function()
+						toggle_select(cid)
+					end,
+					ui.show(is_checked, P.glyph("check", "$text.primary", 12)),
+				},
+				ui.column {
+					grow = 1,
+					basis = 0,
+					min_w = 0,
+					gap = "$space.2",
+					cursor = "pointer",
+					on_click = function()
+						props.finding(c0.id)
+					end,
 					ui.row {
-						shrink = 0,
-						gap = "$zeron.space.tight",
-						items = "center",
-						ui.show(function(): boolean
-							return WORKING[now:get().status] == true
-						end, P.ring(12)),
-						ui.text {
-							function(): string
-								return now:get().stage
-							end,
-							text_size = "$font.size.sm",
-							line_height = "$font.line.md",
-							color = function(): string
-								local st = now:get().status
-								return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
-							end,
+						w_full = true,
+						gap = "$space.3",
+						items = "start",
+						ui.column {
+							grow = 1,
+							basis = 0,
+							min_w = 0,
+							gap = "$zeron.space.hair",
+							ui.row {
+								w_full = true,
+								gap = "$space.2",
+								items = "center",
+								flex_wrap = true,
+								ui.presence(function(): string
+									return tostring(now:get().severity or "")
+								end, function(sev: string): Node
+									if sev == "" then
+										return ui.div {}
+									end
+									return Badge { P.SEVERITY[sev] or sev, tone = P.severity_tone(sev) :: any }
+								end),
+								P.name_text(c0.title),
+							},
+							Text { P.join { table.concat(c0.where, ", "), `by {c0.by}`, P.ago(c0.age) }, literal = true, style = "caption", tone = "tertiary", wrap = true },
+						},
+						ui.row {
+							shrink = 0,
+							gap = "$zeron.space.tight",
+							items = "center",
+							ui.show(function(): boolean
+								return WORKING[now:get().status] == true
+							end, P.ring(12)),
+							ui.text {
+								function(): string
+									return now:get().stage
+								end,
+								text_size = "$font.size.sm",
+								line_height = "$font.line.md",
+								color = function(): string
+									local st = now:get().status
+									return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
+								end,
+							},
 						},
 					},
+					ui.presence(function(): string
+						local key: { string } = {}
+						for _, v in now:get().verdicts do
+							table.insert(key, `{v.who}:{v.verdict}:{v.rule}`)
+						end
+						return table.concat(key, "|")
+					end, function(key: string): Node
+						if key == "" then
+							return ui.div {}
+						end
+						local out: { Node } = {}
+						for _, v in now:peek().verdicts do
+							table.insert(out, chip(v))
+						end
+						return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
+					end, { w_full = true }),
 				},
-				ui.presence(function(): string
-					local key: { string } = {}
-					for _, v in now:get().verdicts do
-						table.insert(key, `{v.who}:{v.verdict}:{v.rule}`)
-					end
-					return table.concat(key, "|")
-				end, function(key: string): Node
-					if key == "" then
-						return ui.div {}
-					end
-					local out: { Node } = {}
-					for _, v in now:peek().verdicts do
-						table.insert(out, chip(v))
-					end
-					return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
-				end, { w_full = true }),
 			}
 		end
 
 		local candidates = ui.computed(function(): { any }
 			local out: { any } = {}
+			local st_f = only:get()
+			local sev_f = sev_filter:get()
+			local q = string.lower(query:get() or "")
 			for _, c in (d:get() or { candidates = {} }).candidates do
-				if only:get() == nil or c.status == only:get() then
+				local ok = true
+				if st_f ~= nil and c.status ~= st_f then
+					ok = false
+				end
+				if ok and sev_f ~= nil and (c.severity or "") ~= sev_f then
+					ok = false
+				end
+				if ok and q ~= "" then
+					local hay = string.lower(`{c.title or ""} {table.concat(c.where or {}, " ")} {c.by or ""}`)
+					if string.find(hay, q, 1, true) == nil then
+						ok = false
+					end
+				end
+				if ok then
 					table.insert(out, c)
 				end
 			end
+			local mode = sort_by:get()
+			if mode == "severity" then
+				table.sort(out, function(a: any, b: any): boolean
+					local ra = SEV_RANK[a.severity or ""] or 9
+					local rb = SEV_RANK[b.severity or ""] or 9
+					if ra ~= rb then
+						return ra < rb
+					end
+					return (tonumber(a.id) or 0) > (tonumber(b.id) or 0)
+				end)
+			elseif mode == "age" then
+				table.sort(out, function(a: any, b: any): boolean
+					local aa = tonumber(a.age) or 999999999
+					local ab = tonumber(b.age) or 999999999
+					if aa ~= ab then
+						return aa < ab
+					end
+					return (tonumber(a.id) or 0) > (tonumber(b.id) or 0)
+				end)
+			end
 			return out
 		end)
+
+		local function filter_bar(): Node
+			local sev_links: { Node } = {
+				P.link {
+					id = "hackbot-hq-sev-all",
+					label = "All severities",
+					on_click = function()
+						sev_filter:set(nil)
+					end,
+					ui.text {
+						"All severities",
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = function(): string
+							return if sev_filter:get() == nil then "$text.primary" else "$text.tertiary"
+						end,
+					},
+				},
+			}
+			for _, sev in SEV_ORDER do
+				table.insert(sev_links, P.link {
+					id = `hackbot-hq-sev-{sev}`,
+					label = P.SEVERITY[sev] or sev,
+					on_click = function()
+						sev_filter:set(if sev_filter:peek() == sev then nil else sev)
+					end,
+					ui.text {
+						P.SEVERITY[sev] or sev,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = function(): string
+							return if sev_filter:get() == sev then "$text.primary" else "$text.tertiary"
+						end,
+					},
+				})
+			end
+			local sort_btns: { Node } = {}
+			for _, m in SORT_MODES do
+				table.insert(sort_btns, P.link {
+					id = `hackbot-hq-sort-{m.key}`,
+					label = `Sort by {m.label}`,
+					on_click = function()
+						sort_by:set(m.key)
+					end,
+					ui.text {
+						m.label,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = function(): string
+							return if sort_by:get() == m.key then "$text.primary" else "$text.tertiary"
+						end,
+					},
+				})
+			end
+			return ui.column {
+				w_full = true,
+				gap = "$space.2",
+				ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					TextField { id = "hackbot-hq-search", value = query, placeholder = "Search title, location, or reporter…", grow = 1, w_full = true },
+				},
+				ui.row {
+					w_full = true,
+					gap = "$space.3",
+					items = "center",
+					flex_wrap = true,
+					ui.row { grow = 1, min_w = 0, gap = "$space.3", flex_wrap = true, table.unpack(sev_links) },
+					ui.row { shrink = 0, gap = "$space.2", items = "center", Text { "Sort:", style = "caption", tone = "tertiary" }, table.unpack(sort_btns) },
+				},
+			}
+		end
+
+		local function bulk_bar(): Node
+			return ui.show(function(): boolean
+				return #selected_ids() > 0
+			end, ui.column {
+				w_full = true,
+				gap = "$space.2",
+				px = "$space.3",
+				py = "$space.2",
+				rounded = "$radius.md",
+				bg = "$zeron.secondary.bg",
+				ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					Text {
+						function(): string
+							return P.count(#selected_ids(), "selected")
+						end,
+						style = "caption",
+						tone = "primary",
+						grow = 1,
+					},
+					Button {
+						"Select all",
+						tone = "ghost",
+						size = "sm",
+						on_click = function()
+							local all: { [number]: boolean } = {}
+							for _, c in candidates:peek() do
+								local cid = tonumber(c.id)
+								if cid then
+									all[cid] = true
+								end
+							end
+							selected:set(all)
+						end,
+					},
+					Button {
+						"Clear",
+						tone = "ghost",
+						size = "sm",
+						on_click = clear_selection,
+					},
+					Button {
+						"Hold",
+						id = "hackbot-hq-bulk-hold",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							run_bulk("hold", nil)
+						end,
+					},
+					Button {
+						"Dismiss…",
+						id = "hackbot-hq-bulk-dismiss",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							bulk_dismissing:set(not bulk_dismissing:peek())
+						end,
+					},
+					Button {
+						"Export",
+						id = "hackbot-hq-bulk-export",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = export_selected,
+					},
+				},
+				P.Ask {
+					open = bulk_dismissing,
+					placeholder = `Why aren't these bugs? Agents on {props.id} will read this.`,
+					send = "Dismiss selected",
+					busy = is_busy,
+					on_send = function(text: string)
+						run_bulk("dismiss", text)
+					end,
+				},
+			})
+		end
 
 		-- The legend, which is the filter: every status there is any of.
 		local function legend(): Node
@@ -205,7 +573,7 @@ return function(zeron: any, hb: any, P: any): any
 					return ui.div {}
 				end
 				local s = x.scout
-				local is_web = x.surface == "web" or x.surface == "mobile"
+				local is_web = x.surface == "web"
 				local rows: { Node } = {}
 				if s.ended == nil then
 					table.insert(rows, Settings.Row {
@@ -289,7 +657,249 @@ return function(zeron: any, hb: any, P: any): any
 				return (d:get() or {})[field] or {}
 			end)
 		end
-		local notes, learned = listed("notes"), listed("learned")
+		local notes, learned, sessions = listed("notes"), listed("learned"), listed("sessions")
+		local function is_session_expired(s: any): boolean
+			return s.status == "expired" or s.jwt_expired == true
+		end
+		local function session_summary(s: any): string
+			local parts: { string } = {}
+			if type(s.cookie_names) == "table" and #s.cookie_names > 0 then
+				table.insert(parts, `Cookies: {table.concat(s.cookie_names, ", ")}`)
+			end
+			if type(s.header_names) == "table" and #s.header_names > 0 then
+				table.insert(parts, `Headers: {table.concat(s.header_names, ", ")}`)
+			end
+			local auth = if type(s.auth) == "table" then s.auth else {}
+			if auth.auth_kind == "jwt" then
+				local alg = if auth.alg and auth.alg ~= "" then `JWT {auth.alg}` else "JWT"
+				table.insert(parts, alg)
+				if type(s.expires_in_s) == "number" then
+					if s.expires_in_s <= 0 then
+						table.insert(parts, `expired {P.ago(-s.expires_in_s)} ago`)
+					else
+						table.insert(parts, `expires in {P.ago(s.expires_in_s)}`)
+					end
+				end
+			else
+				table.insert(parts, "Opaque token")
+				if s.age ~= nil then
+					table.insert(parts, `updated {P.ago(s.age)} ago`)
+				end
+			end
+			return P.join(parts)
+		end
+		local function session_row(s0: any, _i: number, now: any): Node
+			local actor = tostring(s0.actor or s0.actor_profile or "")
+			local function toggle_expand()
+				if expanded_actor:peek() == actor then
+					expanded_actor:set(nil)
+				else
+					cookies_in:set("")
+					header_in:set("")
+					merge_in:set(true)
+					expanded_actor:set(actor)
+				end
+			end
+			return ui.column {
+				w_full = true,
+				Settings.Row {
+					label = actor,
+					description = function(): string
+						return session_summary(now:get())
+					end,
+					on_click = toggle_expand,
+					badge = ui.presence(function(): string
+						return if is_session_expired(now:get()) then "expired" else "valid"
+					end, function(st: string): Node
+						return Badge {
+							if st == "expired" then "Expired" else "Valid",
+							tone = if st == "expired" then "warning" else "info",
+						}
+					end),
+					control = ui.row {
+						gap = "$space.2",
+						items = "center",
+						shrink = 0,
+						Button {
+							"Check",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "session-check", props.id, actor, "--probe" }, nil, nil, function(res: any)
+									local list = res.sessions or {}
+									local item = list[1]
+									local pr = item and item.probe
+									if pr and pr.ok then
+										zeron.toast(`{actor} valid (HTTP {pr.status or "ok"})`)
+									elseif pr and pr.status then
+										zeron.toast(`{actor} failed probe (HTTP {pr.status})`)
+									elseif pr and pr.error then
+										zeron.toast(`{actor}: {pr.error}`)
+									else
+										zeron.toast(`Checked {actor}`)
+									end
+								end)
+							end,
+						},
+						IconButton {
+							icon = "close",
+							label = `Delete {actor}`,
+							size = "sm",
+							on_click = function()
+								if expanded_actor:peek() == actor then
+									expanded_actor:set(nil)
+								end
+								act({ "hq", "session-delete", props.id, actor }, `Deleted {actor}`)
+							end,
+						},
+					},
+				},
+				ui.show(function(): boolean
+					return expanded_actor:get() == actor
+				end, ui.column {
+					w_full = true,
+					px = "$space.4",
+					pb = "$space.4",
+					pt = "$space.2",
+					gap = "$space.3",
+					TextField {
+						value = cookies_in,
+						label = "Cookies JSON (merged with existing)",
+						placeholder = '{"session_id": "..."}',
+						w_full = true,
+					},
+					TextField {
+						value = header_in,
+						label = "Header (Key: Value)",
+						placeholder = "Authorization: Bearer ...",
+						w_full = true,
+					},
+					ui.row {
+						w_full = true,
+						items = "center",
+						justify = "between",
+						gap = "$space.3",
+						ui.row {
+							gap = "$space.2",
+							items = "center",
+							Switch {
+								value = merge_in,
+								label = "Merge with existing credentials",
+								on_change = function(on: boolean)
+									merge_in:set(on)
+								end,
+							},
+							Text { "Merge with existing credentials", style = "caption", tone = "secondary" },
+						},
+						ui.row {
+							gap = "$space.2",
+							items = "center",
+							Button {
+								"Cancel",
+								tone = "secondary",
+								size = "sm",
+								on_click = function()
+									cookies_in:set("")
+									header_in:set("")
+									expanded_actor:set(nil)
+								end,
+							},
+							Button {
+								"Save and verify",
+								tone = "primary",
+								size = "sm",
+								busy = is_busy,
+								on_click = function()
+									local ck = cookies_in:peek()
+									local hd = header_in:peek()
+									if not string.match(ck, "%S") and not string.match(hd, "%S") then
+										zeron.toast("Enter cookies JSON or a header first")
+										return
+									end
+									-- Pass inline credentials over stdin so secrets never appear in process argv.
+									local stdin_json = ui.json.encode({
+										cookies_json = if string.match(ck, "%S") then ck else nil,
+										header = if string.match(hd, "%S") then hd else nil,
+										merge = merge_in:peek(),
+									})
+									act(
+										{ "hq", "session-set", props.id, actor, "--stdin", "--probe" },
+										nil,
+										{ stdin = stdin_json },
+										function(res: any)
+											cookies_in:set("")
+											header_in:set("")
+											expanded_actor:set(nil)
+											local pr = res.probe
+											if pr and pr.ok then
+												zeron.toast(`Saved & verified {actor} (HTTP {pr.status or "ok"})`)
+											elseif pr and pr.status then
+												zeron.toast(`Saved {actor}, probe returned HTTP {pr.status}`)
+											else
+												zeron.toast(`Saved {actor} credentials`)
+											end
+										end
+									)
+								end,
+							},
+						},
+					},
+				}),
+			}
+		end
+		local function sessions_tab(): Node
+			return ui.column {
+				w_full = true,
+				Settings.Each(sessions, session_row, { key = function(s: any): any
+					return s.actor or s.actor_profile
+				end }),
+				ui.show(function(): boolean
+					return #sessions:get() == 0
+				end, Settings.Group { Settings.Row { label = "No sessions yet", description = "Register actor cookies or bearer tokens with hb session set or hb session import." } }),
+			}
+		end
+		local function expiry_banner(): Node
+			return ui.presence(function(): string
+				local x = d:get()
+				local r = row()
+				local is_paused = (x and x.status == "paused") or r.status == "paused"
+				local why = (x and x.paused and x.paused ~= "" and x.paused) or (r.paused and r.paused ~= "" and r.paused) or ""
+				local exp_actors: { string } = {}
+				for _, s in sessions:get() do
+					if is_session_expired(s) then
+						table.insert(exp_actors, tostring(s.actor or s.actor_profile or ""))
+					end
+				end
+				if #exp_actors == 0 and not (is_paused and string.find(string.lower(why), "session", 1, true) ~= nil) then
+					return ""
+				end
+				return `{if is_paused then "1" else "0"}|{table.concat(exp_actors, ",")}|{why}`
+			end, function(key: string): Node
+				if key == "" then
+					return ui.div {}
+				end
+				local paused_flag, actors_str, why = string.match(key, "^(%d)|([^|]*)|(.*)$")
+				local is_paused = paused_flag == "1"
+				local title = if why and why ~= ""
+					then `Hunt paused: {why}`
+					elseif is_paused then `Hunt paused: {actors_str} session expired`
+					else `{actors_str} session expired`
+				return Banner {
+					tone = "warning",
+					title = title,
+					body = "Refresh credentials below to resume.",
+					action = if is_paused
+						then {
+							label = "Resume",
+							on_click = function()
+								act({ "hq", "hunt", props.id }, "Resumed")
+							end,
+						}
+						else nil,
+				}
+			end, { w_full = true })
+		end
 		local function learned_tab(): Node
 			local by = { key = function(f: any): any
 				return f.id
@@ -363,11 +973,34 @@ return function(zeron: any, hb: any, P: any): any
 							return P.join { r.about or "", state }
 						end),
 					},
+					Button {
+						"Export reports",
+						id = "hackbot-hq-target-export",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							exporting:set(not exporting:peek())
+						end,
+					},
 					ui.switch(function(): string
 						local x = d:get()
+						if (x and x.status == "paused") or row().status == "paused" then
+							return "paused"
+						end
 						local hunting = if x and x.hunting ~= nil then x.hunting else row().hunting
 						return if hunting then "on" else "off"
 					end, {
+						paused = Button {
+							"Resume",
+							id = "hackbot-hq-target-resume",
+							tone = "primary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "hunt", props.id }, "Resumed")
+							end,
+						},
 						on = Button {
 							"Rest",
 							id = "hackbot-hq-target-rest",
@@ -392,6 +1025,56 @@ return function(zeron: any, hb: any, P: any): any
 						},
 					}),
 				},
+				expiry_banner(),
+				ui.show(function(): boolean
+					return exporting:get()
+				end, ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					P.caption("Export target reports as"),
+					Button {
+						"SARIF",
+						id = "hackbot-hq-target-export-sarif",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("sarif", "SARIF")
+						end,
+					},
+					Button {
+						"JSONL",
+						id = "hackbot-hq-target-export-jsonl",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("jsonl", "JSONL")
+						end,
+					},
+					Button {
+						"HTML",
+						id = "hackbot-hq-target-export-html",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("html", "HTML")
+						end,
+					},
+					Button {
+						"Markdown",
+						id = "hackbot-hq-target-export-markdown",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("markdown", "Markdown")
+						end,
+					},
+				}),
 				ui.column {
 					w_full = true,
 					gap = "$space.2",
@@ -428,6 +1111,9 @@ return function(zeron: any, hb: any, P: any): any
 						{ value = "learned", label = "Learned", count = function(): number
 							return #notes:get() + #learned:get()
 						end },
+						{ value = "sessions", label = "Sessions", count = function(): number
+							return #sessions:get()
+						end },
 					},
 					rule = true,
 				},
@@ -438,6 +1124,8 @@ return function(zeron: any, hb: any, P: any): any
 						return ui.column { w_full = true, py = "$space.7", items = "center", label = "Candidates", status.Spinner { size = 16 } }
 					elseif kind == "failed" then
 						return EmptyState { icon = "danger-triangle", title = "Can't read this target", body = err:peek() or "", size = "sm", action = { label = "Try again", on_click = load } }
+					elseif kind == "sessions" then
+						return sessions_tab()
 					elseif kind == "learned" then
 						return learned_tab()
 					elseif kind == "agents" then
@@ -453,13 +1141,16 @@ return function(zeron: any, hb: any, P: any): any
 					end
 					return ui.column {
 						w_full = true,
+						gap = "$space.3",
+						filter_bar(),
+						bulk_bar(),
 						Settings.Each(candidates, candidate, { key = function(c: any): any
 							return c.id
 						end }),
 						ui.show(function(): boolean
 							return #candidates:get() == 0
 						end, Settings.Group { Settings.Row { label = function(): string
-							return if only:get() then "None like that" else "No candidates yet"
+							return if only:get() or sev_filter:get() or (query:get() or "") ~= "" then "None like that" else "No candidates yet"
 						end, description = "The scout lists what looks wrong as it reads." } }),
 					}
 				end, { w_full = true }),

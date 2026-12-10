@@ -5,6 +5,7 @@ sandbox for an agent that runs on the host. Mixed into `GatewayHandler`, which o
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import re
@@ -13,18 +14,22 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core import cvss
+from hackbot.core import cvss, fs_safe
 from hackbot.core.models import severity_floor
 from hackbot.core.paths import notes_path
 from hackbot.core.paths import work_path as _work_path
 from hackbot.core.redact import redact_text
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
-from hackbot.surfaces.registry import driver_for, load_surface_module
+from hackbot.surfaces.registry import driver_for
 
-buildjobs = load_surface_module("code", "buildjobs")
-buildrunner = load_surface_module("code", "buildrunner")
-seeds = load_surface_module("code", "seeds")
+
+def _surface_module(surface: str, submodule: str) -> Any:
+    return importlib.import_module(f"hackbot.surfaces.{surface}.{submodule}")
+
+buildjobs = _surface_module("code", "buildjobs")
+buildrunner = _surface_module("code", "buildrunner")
+seeds = _surface_module("code", "seeds")
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -39,19 +44,19 @@ _COMMON = frozenset({
 })
 _WEB_HUNTER_OPS = _COMMON | {
     "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
-    "sweep", "probe", "crawl", "race", "oob_new", "oob_poll",
+    "sweep", "probe", "crawl", "race", "desync", "oob_new", "oob_poll",
     "js_mirror", "js_decompile", "js_extract",
-    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import",
+    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import", "session_delete",
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
-# `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
-LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
+# `final_gate`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
+LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "desync", "oob_new", "js_mirror"})
 # Synchronous gateway RPC ops that perform rate-limited network requests or heavy I/O and must run on
 # `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
 _NETWORK_SYNC_OPS: frozenset[str] = frozenset({
     "sweep", "probe", "crawl",
-    "js_mirror", "js_decompile", "js_extract",
+    "js_mirror", "js_decompile",
     "oob_new", "oob_poll", "oob_list",
 })
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
@@ -67,7 +72,6 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -81,7 +85,6 @@ ROLE_NAME = {
     "tiebreaker": "agent 4",
     "web_deep": "web_deep",
     "verifier": "verifier",
-    "jury": "jury",
     "chainer": "chainer",
     "final_gate": "final_gate",
 }
@@ -359,7 +362,7 @@ class V7Ops:
         return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        web_ops = load_surface_module("web", "ops")
+        web_ops = _surface_module("web", "ops")
         return web_ops.page_evidence_index(
             self.store,
             str(run["target_id"]),
@@ -416,7 +419,24 @@ class V7Ops:
                 return {"ok": False, "error": f"no candidate {cid} on this target"}
             if str(cand["status"]) != "queued":
                 return {"ok": False, "error": f"candidate {cid} cannot be amended (status={cand['status']}, must be queued)"}
+            if payload.get("file"):
+                try:
+                    cpath = fs_safe.resolve_confined_path(
+                        payload["file"],
+                        self._allowed_workspace_roots(run),
+                        require_file=True,
+                    )
+                except (ValueError, OSError) as exc:
+                    return {"ok": False, "error": f"candidate file rejected: {exc}"}
+                web_ops = _surface_module("web", "ops")
+                try:
+                    parsed = web_ops.parse_markdown_submission(cpath)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
             locs = payload.get("locations") or payload.get("at")
+            if isinstance(locs, str):
+                locs = [locs]
             ok = self.store.amend_candidate(
                 int(cand["cand_id"]),
                 title=" ".join(str(payload["title"]).split()) if payload.get("title") else None,
@@ -431,13 +451,19 @@ class V7Ops:
         if str(run["role"]) not in HUNTER_ROLES and str(run["role"]) != "chainer":
             return {"ok": False, "error": "only hunters or chainer add candidates"}
         if payload.get("file"):
-            notes = self.notes_path(tid, str(run["role"]), run_id=str(run["run_id"])).resolve()
-            raw_cfile = Path(str(payload["file"]))
-            cpath = (raw_cfile if raw_cfile.is_absolute() else (notes / raw_cfile)).resolve()
-            if not cpath.is_file():
-                return {"ok": False, "error": f"candidate file not found: {raw_cfile}"}
-            web_ops = load_surface_module("web", "ops")
-            parsed = web_ops.parse_markdown_submission(cpath)
+            try:
+                cpath = fs_safe.resolve_confined_path(
+                    payload["file"],
+                    self._allowed_workspace_roots(run),
+                    require_file=True,
+                )
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"candidate file rejected: {exc}"}
+            web_ops = _surface_module("web", "ops")
+            try:
+                parsed = web_ops.parse_markdown_submission(cpath)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
         t = self._target(run)
         is_web = str(t["surface_type"]) in ("web", "mobile")
@@ -497,11 +523,32 @@ class V7Ops:
             out_res["budget"] = budget
         return out_res
 
+    def _allowed_workspace_roots(self, run: dict[str, Any]) -> tuple[Path, ...]:
+        """Return the caller's allowed workspace root directories (notes_path, plus shared_folder if configured)."""
+        tid = str(run["target_id"])
+        role = str(run["role"])
+        roots: list[Path] = [self.notes_path(tid, role, run_id=str(run["run_id"]))]
+        if role != "final_gate":
+            t = self._target(run)
+            if t and t["shared_folder"]:
+                roots.append(Path(str(t["shared_folder"])))
+        return tuple(roots)
+
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
         """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
-        from hackbot.core.util import compute_run_budget
+        from hackbot.core.util import compute_run_budget, parse_iso_ts, utc_now_iso
 
-        return compute_run_budget(self.config, run.get("started_at"))
+        started_at = run.get("started_at")
+        lockout_s = 0.0
+        tid = str(run.get("target_id") or "")
+        if tid and started_at:
+            try:
+                lockout_s = self.store.total_locked_seconds(
+                    tid, parse_iso_ts(str(started_at)).timestamp(), parse_iso_ts(utc_now_iso()).timestamp()
+                )
+            except ValueError:
+                lockout_s = 0.0
+        return compute_run_budget(self.config, started_at, excluded_seconds=lockout_s)
 
     # -------------------------------------------------------------------- scope
     def _op_scope(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -542,7 +589,7 @@ class V7Ops:
     def _op_prior(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Agent 3 or 4 records its own reading of the candidate it holds; only then does it see the earlier agents'
         work, and the earlier proof is applied to its copy."""
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
 
         cand = self._own_candidate(run, payload.get("cand_id"))
         if cand is None:
@@ -620,12 +667,15 @@ class V7Ops:
             vfile = payload.get("file")
             payload = {k: v for k, v in payload.items() if k != "file"}
         if vfile:
-            notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
-            raw_vfile = Path(str(vfile))
-            vpath = (raw_vfile if raw_vfile.is_absolute() else (notes / raw_vfile)).resolve()
-            if not vpath.is_file():
-                return {"ok": False, "error": f"verdict file not found: {raw_vfile}"}
-            web_ops = load_surface_module("web", "ops")
+            try:
+                vpath = fs_safe.resolve_confined_path(
+                    vfile,
+                    self._allowed_workspace_roots(run),
+                    require_file=True,
+                )
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"verdict file rejected: {exc}"}
+            web_ops = _surface_module("web", "ops")
             try:
                 parsed = web_ops.parse_markdown_submission(vpath)
             except ValueError as exc:
@@ -651,7 +701,7 @@ class V7Ops:
             fields["origin_tag"] = str(payload["origin_tag"]).strip()
 
         if is_web:
-            web_pipeline = load_surface_module("web", "pipeline")
+            web_pipeline = _surface_module("web", "pipeline")
             if verdict == "drop":
                 fields["drop_rule"] = payload.get("rule") or payload.get("drop_rule")
                 if payload.get("duplicate_of") is not None:
@@ -674,9 +724,9 @@ class V7Ops:
                 report_arg = payload.get("report") or payload.get("report_path")
                 if report_arg:
                     notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
-                    raw_rep = Path(str(report_arg))
-                    path = (raw_rep if raw_rep.is_absolute() else (notes / raw_rep)).resolve()
-                    if not path.is_relative_to(notes) or not path.is_file():
+                    try:
+                        path = fs_safe.resolve_confined_path(report_arg, (notes,), require_file=True)
+                    except (ValueError, OSError):
                         return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
                     markdown = path.read_text(encoding="utf-8", errors="replace")
                     report, report_path = (pipeline.report_title(markdown, str(cand["title"])), markdown), path
@@ -690,6 +740,7 @@ class V7Ops:
                     report=report,
                     filing=filing,
                     auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                    notifier=self.notifier,
                     **fields,
                 )
             except pipeline.VerdictRefused as exc:
@@ -706,7 +757,7 @@ class V7Ops:
                 out_v["budget"] = budget
             return out_v
 
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
         # The cheap refusals first: a proof's change set is captured and dry-run only for a verdict that can stand.
         held = self.store.get_run(str(run["run_id"]))["current_cand_id"]
         if held is None or int(held) != cand_id:
@@ -821,6 +872,7 @@ class V7Ops:
                 report=report,
                 filing=filing,
                 auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                notifier=self.notifier,
                 **fields,
             )
         except pipeline.VerdictRefused as exc:
@@ -910,7 +962,7 @@ class V7Ops:
 
     def _record_build(self, job: buildjobs.Job) -> None:
         """The build's record (`builds.jsonl`, which `proved` checks), written when it ends, followed or not."""
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
 
         if not job.ran:
             self.store.append_event("build_not_run", {"run_id": job.run_id, "command": shlex.join(job.argv), "message": job.message})

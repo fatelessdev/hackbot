@@ -10,6 +10,7 @@ External binaries degrade gracefully: a missing tool is recorded in `unknowns[]`
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import gzip
@@ -21,18 +22,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
+import yaml
+
+from hackbot.core import fs_safe
 from hackbot.core.paths import SafePathError, safe_check_existing_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import sha256_text
 from hackbot.surfaces.web.evidence_index import merge_evidence_index
 from hackbot.surfaces.web.sweep import receipt_body
 
 if TYPE_CHECKING:  # pragma: no cover
+    from hackbot.gateway.hostexec import ProcResult
     from hackbot.gateway.server import GatewayHandler
     from hackbot.surfaces.web.scope import ScopeChecker
 
 _JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue")
 _MAX_FILES = 400
 _MAX_MIRROR = 50
+_JSLUICE_BATCH_SIZE = 50
+_JSLUICE_CONCURRENCY = 4
+_JSLUICE_INNER_CONCURRENCY = 4
 # ast-grep structural sink patterns (DOM-XSS / code-exec / origin-trust sinks worth a human look).
 _SINK_PATTERNS: tuple[tuple[str, str], ...] = (
     ("dangerouslySetInnerHTML", "dangerouslySetInnerHTML"),
@@ -41,6 +49,28 @@ _SINK_PATTERNS: tuple[tuple[str, str], ...] = (
     ("document_write", "document.write($A)"),
     ("postMessage", "$W.postMessage($A, $B)"),
 )
+# ast-grep scan --inline-rules requires an explicit language per YAML rule document;
+# cover JavaScript (.js/.mjs/.cjs/.jsx), TypeScript (.ts), and Tsx (.tsx) in one pass.
+_AST_GREP_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("JavaScript", ""),
+    ("TypeScript", "__ts"),
+    ("Tsx", "__tsx"),
+)
+
+
+def _build_sink_inline_rules() -> tuple[str, dict[str, str]]:
+    """Build a multi-document inline YAML rule string and ruleId->sink label map from `_SINK_PATTERNS`."""
+    docs: list[dict[str, Any]] = []
+    id_to_label: dict[str, str] = {}
+    for label, pattern in _SINK_PATTERNS:
+        for language, suffix in _AST_GREP_LANGUAGES:
+            rule_id = f"{label}{suffix}"
+            id_to_label[rule_id] = label
+            docs.append({"id": rule_id, "language": language, "rule": {"pattern": pattern}})
+    return yaml.safe_dump_all(docs, sort_keys=False), id_to_label
+
+
+_SINK_INLINE_RULES_YAML, _SINK_RULE_ID_TO_LABEL = _build_sink_inline_rules()
 _GRAPHQL_RE = re.compile(r"\b(query|mutation|subscription)\b[ \t]*([A-Za-z_]\w*)?[ \t]*(\([^)]*\))?[ \t]*\{", re.S)
 _SOURCEMAP_LINE_RE = re.compile(r"^[ \t]*//[#@][ \t]*sourceMappingURL=([^\s'\"`]+)", re.M)
 _SOURCEMAP_BLOCK_RE = re.compile(r"/\*[#@][ \t]*sourceMappingURL=([^\s*]+)\s*\*/")
@@ -229,6 +259,21 @@ def _tool_available(path: str) -> bool:
     return bool(path) and (Path(path).exists() or shutil.which(path) is not None)
 
 
+async def _run_offline_async(
+    handler: "GatewayHandler",
+    argv: list[str],
+    *,
+    ro_binds: list[tuple[str, str]] | None = None,
+    rw_binds: list[tuple[str, str]] | None = None,
+    timeout_s: float = 120.0,
+) -> "ProcResult":
+    """Run an offline decompiler tool inside `bwrap --unshare-all` (no network) on the active event loop."""
+    from hackbot.gateway import hostexec
+
+    wrapped, env = hostexec.wrap_offline_argv(handler.config, argv, ro_binds=ro_binds or [], rw_binds=rw_binds or [])
+    return await handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s)
+
+
 def _run_offline(
     handler: "GatewayHandler",
     argv: list[str],
@@ -238,11 +283,9 @@ def _run_offline(
     timeout_s: float = 120.0,
 ) -> tuple[str, str]:
     """Run an offline decompiler tool inside `bwrap --unshare-all` (no network); returns (stdout, stderr)."""
-    from hackbot.gateway import hostexec
     from hackbot.gateway.server import run_coro_blocking
 
-    wrapped, env = hostexec.wrap_offline_argv(handler.config, argv, ro_binds=ro_binds or [], rw_binds=rw_binds or [])
-    res = run_coro_blocking(handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s))
+    res = run_coro_blocking(_run_offline_async(handler, argv, ro_binds=ro_binds, rw_binds=rw_binds, timeout_s=timeout_s))
     return res.stdout.decode("utf-8", errors="replace"), res.stderr.decode("utf-8", errors="replace")
 
 
@@ -357,42 +400,65 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     return {"ok": True, "mirrored": mirrored, "count": len(mirrored), "errors": errors, "js_dir": str(jsdir)}
 
 
-def _collect_files(base: Path, suffixes: tuple[str, ...]) -> list[Path]:
+def _collect_files(base: Path, suffixes: tuple[str, ...], *, allowed_root: Path | None = None) -> list[Path]:
+    root = allowed_root.resolve(strict=False) if allowed_root is not None else None
+
+    def _is_confined(p: Path) -> Path | None:
+        if p.is_symlink():
+            return None
+        try:
+            resolved = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if root is not None and resolved != root and not resolved.is_relative_to(root):
+            return None
+        return resolved if resolved.is_file() else None
+
     if base.is_symlink():
         return []
     if base.is_file():
-        return [base]
+        resolved = _is_confined(base)
+        return [resolved] if resolved is not None else []
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
         for fn in sorted(filenames):
             full = Path(dirpath) / fn
-            if full.is_symlink():
+            if full.suffix.lower() not in suffixes or len(out) >= _MAX_FILES:
                 continue
-            if full.is_file() and full.suffix.lower() in suffixes and len(out) < _MAX_FILES:
-                out.append(full)
+            resolved = _is_confined(full)
+            if resolved is not None:
+                out.append(resolved)
     return out
+
+
+def _resolve_js_path(handler: "GatewayHandler", target_id: str, raw_path: Any, *, create_default: bool) -> tuple[Path, Path, Path]:
+    """Return ``(base, shared_root, jsdir)`` with *raw_path* confined strictly inside the target's ``shared_folder``."""
+    t = handler.store.get_target(target_id)
+    if t is None or not t["shared_folder"]:
+        raise fs_safe.PathConfinementError("target shared_folder is not configured")
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
+    shared_root = shared.resolve(strict=True)
+    jsdir = safe_mkdir(shared_root, shared_root / "js") if create_default else (shared_root / "js")
+    if raw_path:
+        base = fs_safe.resolve_confined_path(raw_path, (jsdir, shared_root), require_file=False)
+        return base, shared_root, jsdir
+    return safe_check_existing_path(shared_root, jsdir), shared_root, jsdir
 
 
 def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     try:
-        shared = _shared_dir(handler, target_id)
-        jsdir = safe_mkdir(shared, shared / "js")
-        if payload.get("path"):
-            base = safe_check_existing_path(shared, str(payload.get("path")))
-        else:
-            base = safe_check_existing_path(shared, jsdir)
-    except FileNotFoundError:
-        return {"ok": False, "error": f"path {payload.get('path') or 'js'} does not exist"}
-    except SafePathError as exc:
-        return {"ok": False, "error": str(exc)}
+        base, shared, jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=True)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
 
     try:
         out_dir = safe_mkdir(shared, jsdir / "decompiled")
         unknowns: list[str] = []
         sourcemaps: list[dict[str, Any]] = []
-        for js in _collect_files(base, (".js", ".mjs", ".cjs")):
+        for js in _collect_files(base, (".js", ".mjs", ".cjs"), allowed_root=shared):
             if "decompiled" in js.parts:
                 continue
             for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
@@ -428,7 +494,7 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
         else:
             unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
 
-        wasm_files = _collect_files(base, (".wasm",))
+        wasm_files = _collect_files(base, (".wasm",), allowed_root=shared)
         wasm_decompiled: list[str] = []
         if wasm_files:
             if _tool_available(handler.config.wasm_decompile_bin):
@@ -456,8 +522,18 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
     }
 
 
-def _jsluice(handler: "GatewayHandler", mode: str, path: Path) -> list[dict[str, Any]]:
-    stdout, _err = _run_offline(handler, [handler.config.jsluice_bin, mode, str(path)], ro_binds=[(str(path), str(path))])
+async def _jsluice_batch_async(
+    handler: "GatewayHandler",
+    mode: str,
+    base: Path,
+    chunk: list[Path],
+) -> list[dict[str, Any]]:
+    """Run `jsluice <mode> -c 4` over a bounded chunk of files in a single offline sandbox."""
+    if not chunk:
+        return []
+    argv = [handler.config.jsluice_bin, mode, "-c", str(_JSLUICE_INNER_CONCURRENCY), *(str(p) for p in chunk)]
+    res = await _run_offline_async(handler, argv, ro_binds=[(str(base), str(base))])
+    stdout = res.stdout.decode("utf-8", errors="replace")
     rows: list[dict[str, Any]] = []
     for line in stdout.splitlines():
         line = line.strip()
@@ -472,55 +548,50 @@ def _jsluice(handler: "GatewayHandler", mode: str, path: Path) -> list[dict[str,
     return rows
 
 
-def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    target_id = str(run["target_id"])
-    t = handler.store.get_target(target_id)
-    shared = Path(str(t["shared_folder"]))
-    shared.mkdir(parents=True, exist_ok=True)
-    jsdir = shared / "js"
-    raw_base = payload.get("path")
+async def _ast_grep_sinks_async(handler: "GatewayHandler", base: Path) -> list[dict[str, Any]]:
+    """Run all `_SINK_PATTERNS` in a single `ast-grep scan --inline-rules` invocation."""
+    argv = [
+        handler.config.ast_grep_bin,
+        "scan",
+        "--inline-rules",
+        _SINK_INLINE_RULES_YAML,
+        "--json",
+        str(base),
+    ]
     try:
-        base = safe_check_existing_path(shared, str(raw_base)) if raw_base else safe_check_existing_path(shared, jsdir)
-    except FileNotFoundError:
-        return {"ok": False, "error": f"path {raw_base or jsdir} does not exist"}
-    except SafePathError as exc:
-        return {"ok": False, "error": str(exc)}
-    files = _collect_files(base, _JS_SUFFIXES)
-    unknowns: list[str] = []
-    urls: set[str] = set()
-    api_paths: set[str] = set()
-    secrets: list[dict[str, Any]] = []
-    sinks: list[dict[str, Any]] = []
+        res = await _run_offline_async(handler, argv, ro_binds=[(str(base), str(base))])
+    except Exception:  # pragma: no cover - ast-grep best-effort
+        return []
+    if res.returncode != 0:
+        return []
+    stdout = res.stdout.decode("utf-8", errors="replace").strip()
+    if not stdout.startswith("["):
+        return []
+    try:
+        matches = json.loads(stdout)
+    except ValueError:
+        return []
+    if not isinstance(matches, list):
+        return []
+    counts: dict[str, int] = {}
+    for m in matches:
+        if not isinstance(m, dict):
+            continue
+        rule_id = str(m.get("ruleId") or "")
+        label = _SINK_RULE_ID_TO_LABEL.get(rule_id)
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    return [{"sink": label, "count": counts[label]} for label, _ in _SINK_PATTERNS if counts.get(label)]
 
-    if _tool_available(handler.config.jsluice_bin):
-        for f in files:
-            for row in _jsluice(handler, "urls", f):
-                u = str(row.get("url") or "")
-                if not u:
-                    continue
-                urls.add(u[:300])
-                parsed = urlparse(u)
-                if parsed.path and (parsed.path.startswith("/api") or "/v1" in parsed.path or "/v2" in parsed.path or "graphql" in parsed.path.lower()):
-                    api_paths.add(parsed.path[:200])
-                elif u.startswith("/"):
-                    api_paths.add(u.split("?", 1)[0][:200])
-            for row in _jsluice(handler, "secrets", f):
-                secrets.append({"file": f.name, "kind": str(row.get("kind") or row.get("name") or "secret")})
-    else:
-        unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
 
-    if _tool_available(handler.config.ast_grep_bin):
-        for label, pattern in _SINK_PATTERNS:
-            try:
-                stdout, _err = _run_offline(handler, [handler.config.ast_grep_bin, "run", "-p", pattern, "--json", str(base)], ro_binds=[(str(base), str(base))])
-                matches = json.loads(stdout) if stdout.strip().startswith("[") else []
-                if matches:
-                    sinks.append({"sink": label, "count": len(matches)})
-            except Exception:  # pragma: no cover - ast-grep best-effort
-                continue
-    else:
-        unknowns.append("ast-grep not installed: structural DOM-sink scan skipped")
+def _secret_entry(row: dict[str, Any], fallback_name: str) -> dict[str, str]:
+    """Build a secret record using basename only so full host paths never leak into output."""
+    raw_fn = row.get("filename")
+    fname = (Path(str(raw_fn)).name if raw_fn else "") or fallback_name
+    return {"file": fname, "kind": str(row.get("kind") or row.get("name") or "secret")}
 
+
+def _extract_graphql_ops_from_files(shared: Path, files: list[Path]) -> list[dict[str, str]]:
     graphql_ops: list[dict[str, str]] = []
     gql_seen: set[tuple[str, str]] = set()
     for f in files:
@@ -533,32 +604,105 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
             if key not in gql_seen:
                 gql_seen.add(key)
                 graphql_ops.append(op)
+    return graphql_ops
 
-    prog = handler.store.get_program(str(t["program_id"]))
+
+def _persist_extract_outputs(
+    handler: "GatewayHandler",
+    program_id: str,
+    api_paths: set[str],
+    graphql_ops: list[dict[str, str]],
+    sinks: list[dict[str, Any]],
+    shared: Path,
+    idx_path: Path,
+    index_updates: dict[str, Any],
+) -> None:
+    prog = handler.store.get_program(program_id)
     if prog is not None:
-        program_id = str(prog["program_id"])
+        resolved_program_id = str(prog["program_id"])
         if api_paths:
-            handler.store.merge_twin_sidecar(program_id, "routes", sorted(api_paths))
+            handler.store.merge_twin_sidecar(resolved_program_id, "routes", sorted(api_paths))
         if graphql_ops:
-            handler.store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in graphql_ops])
+            handler.store.merge_twin_sidecar(resolved_program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in graphql_ops])
         if sinks:
-            handler.store.merge_twin_sidecar(program_id, "sinks", [f"{s['sink']}:{s['count']}" for s in sinks])
+            handler.store.merge_twin_sidecar(resolved_program_id, "sinks", [f"{s['sink']}:{s['count']}" for s in sinks])
+    merge_evidence_index(idx_path, index_updates, root=shared)
+
+
+async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    target_id = str(run["target_id"])
+    t = handler.store.get_target(target_id)
+    try:
+        base, shared, _jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=False)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
+    assert t is not None
+    files = await asyncio.to_thread(_collect_files, base, _JS_SUFFIXES, allowed_root=shared)
+    unknowns: list[str] = []
+    urls: set[str] = set()
+    api_paths: set[str] = set()
+    secrets: list[dict[str, Any]] = []
+    sinks: list[dict[str, Any]] = []
+
+    if _tool_available(handler.config.jsluice_bin):
+        chunks = [files[i : i + _JSLUICE_BATCH_SIZE] for i in range(0, len(files), _JSLUICE_BATCH_SIZE)]
+        sem = asyncio.Semaphore(_JSLUICE_CONCURRENCY)
+
+        async def _run_batch(mode: str, chunk: list[Path]) -> tuple[str, list[Path], list[dict[str, Any]]]:
+            async with sem:
+                rows = await _jsluice_batch_async(handler, mode, base, chunk)
+                return mode, chunk, rows
+
+        batch_tasks = [_run_batch("urls", chunk) for chunk in chunks] + [_run_batch("secrets", chunk) for chunk in chunks]
+        for mode, chunk, rows in await asyncio.gather(*batch_tasks):
+            if mode == "urls":
+                for row in rows:
+                    u = str(row.get("url") or "")
+                    if not u:
+                        continue
+                    urls.add(u[:300])
+                    parsed = urlparse(u)
+                    if parsed.path and (parsed.path.startswith("/api") or "/v1" in parsed.path or "/v2" in parsed.path or "graphql" in parsed.path.lower()):
+                        api_paths.add(parsed.path[:200])
+                    elif u.startswith("/"):
+                        api_paths.add(u.split("?", 1)[0][:200])
+            else:
+                fallback_name = chunk[0].name if chunk else base.name
+                for row in rows:
+                    secrets.append(_secret_entry(row, fallback_name))
+    else:
+        unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
+
+    if _tool_available(handler.config.ast_grep_bin):
+        if files:
+            sinks = await _ast_grep_sinks_async(handler, base)
+    else:
+        unknowns.append("ast-grep not installed: structural DOM-sink scan skipped")
+
+    graphql_ops = await asyncio.to_thread(_extract_graphql_ops_from_files, shared, files)
 
     idx_path = shared / "evidence-index.json"
+    index_updates = {
+        "target_id": target_id,
+        "files_scanned": len(files),
+        "routes": sorted(api_paths)[:100],
+        "urls_count": len(urls),
+        "graphql_ops": [f"{o['type']} {o['name']}" for o in graphql_ops][:100],
+        "sinks": sinks,
+        "secrets_count": len(secrets),
+        "unknowns": unknowns,
+    }
     try:
-        merge_evidence_index(
+        await asyncio.to_thread(
+            _persist_extract_outputs,
+            handler,
+            str(t["program_id"]),
+            api_paths,
+            graphql_ops,
+            sinks,
+            shared,
             idx_path,
-            {
-                "target_id": target_id,
-                "files_scanned": len(files),
-                "routes": sorted(api_paths)[:100],
-                "urls_count": len(urls),
-                "graphql_ops": [f"{o['type']} {o['name']}" for o in graphql_ops][:100],
-                "sinks": sinks,
-                "secrets_count": len(secrets),
-                "unknowns": unknowns,
-            },
-            root=shared,
+            index_updates,
         )
     except SafePathError as exc:
         return {"ok": False, "error": str(exc)}
@@ -577,3 +721,9 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
         "evidence_index": str(idx_path),
         "unknowns": unknowns,
     }
+
+
+def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    from hackbot.gateway.server import run_coro_blocking
+
+    return run_coro_blocking(extract_async(handler, run, payload))

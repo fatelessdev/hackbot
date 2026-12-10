@@ -6,13 +6,14 @@ import json
 import re
 import shutil
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core import cvss
+from hackbot.core import cvss, fs_safe
 from hackbot.core.models import Fact, is_anti_ai_eligible
-from hackbot.core.paths import notes_path
-from hackbot.core.redact import redact_body_text, redact_text
+from hackbot.core.paths import notes_path, safe_mkdir
+from hackbot.core.redact import redact_body_text, redact_data, redact_headers, redact_text, redact_url
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
@@ -21,7 +22,7 @@ from hackbot.runtime import pipeline
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
 
-WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "jury", "chainer", "final_gate"})
+WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate"})
 _VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
 _CVSS_IN_TEXT_RE = re.compile(r"CVSS:3\.1/[A-Za-z0-9:/]+")
 
@@ -78,10 +79,11 @@ def record_web_verdict(
     report: tuple[str, str] | None = None,
     filing: tuple[str, str | None] | None = None,
     auto_submit_minutes: int = 10,
+    notifier: Callable[[str, dict[str, Any]], Any] | None = None,
     **fields: object,
 ) -> tuple[str, pipeline.Route]:
     """Record a web role's verdict (Template 1 routing: Plane B `web_deep` / `chainer` skips
-    self-verification -> `tiebreak` (`final_gate`); `verifier` / `jury` proves -> `tiebreak`
+    self-verification -> `tiebreak` (`final_gate`); `verifier` proves -> `tiebreak`
     or drops -> `closed`; `final_gate` finalizes `reported`/`unproved`/`closed`)."""
     role = str(run["role"])
     if role not in WEB_VERDICT_ROLES:
@@ -103,7 +105,7 @@ def record_web_verdict(
             f"candidate {cand_id} is already finalized ({cur_status}); {role} cannot reopen or re-verdict it"
         )
 
-    if role in ("verifier", "jury", "final_gate"):
+    if role in ("verifier", "final_gate"):
         held = run["current_cand_id"]
         if held is None or int(held) != int(cand_id):
             raise pipeline.VerdictRefused(
@@ -117,7 +119,7 @@ def record_web_verdict(
             route = pipeline.Route("closed", role)
         else:
             route = pipeline.Route("unproved", role)
-    elif role in ("verifier", "jury"):
+    elif role == "verifier":
         if verdict == "proved":
             route = pipeline.Route("tiebreak")  # Fresh Neon final_gate
         elif verdict == "drop":
@@ -133,6 +135,7 @@ def record_web_verdict(
         else:
             route = pipeline.Route("closed", "final_gate")
 
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     final_title = ""
     final_markdown = ""
     if route.needs_report:
@@ -148,12 +151,13 @@ def record_web_verdict(
             cvss_vector=str(fields.get("cvss_vector") or "").strip(),
             cwe=str(fields.get("cwe") or "").strip(),
         )
-        final_title, final_markdown = redact_text(report[0]), redact_text(synced_md)
+        final_title = redact_text(report[0], extra_secrets=session_secrets)
+        final_markdown = redact_text(synced_md, extra_secrets=session_secrets)
         target_flow_ids = {
             str(r["flow_id"])
             for r in store.conn.execute("SELECT flow_id FROM observations WHERE target_id=?", (str(run["target_id"]),)).fetchall()
         }
-        lint_res = lint_report_text(final_markdown, existing_flow_ids=target_flow_ids)
+        lint_res = lint_report_text(final_markdown, existing_flow_ids=target_flow_ids, extra_secrets=session_secrets)
         if not lint_res["ok"]:
             raise pipeline.VerdictRefused(format_lint_errors(lint_res))
 
@@ -164,7 +168,12 @@ def record_web_verdict(
         if run["current_cand_id"] is not None and int(run["current_cand_id"]) == int(cand_id):
             store.set_current_cand(str(run["run_id"]), None)
         if report is not None and not route.needs_report:
-            store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+            store.set_draft(
+                cand_id=cand_id,
+                run_id=str(run["run_id"]),
+                title=redact_text(report[0], extra_secrets=session_secrets),
+                markdown=redact_text(report[1], extra_secrets=session_secrets),
+            )
         filed = ""
         if route.needs_report and report is not None and filing is not None:
             decision, hold_reason = filing
@@ -184,7 +193,7 @@ def record_web_verdict(
                 self_proved=bool(route.self_proved),
                 auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
             )
-            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
+            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""), notifier=notifier)
     same_family_gate = False
     if role == "final_gate":
         fg_fam = str(run["model_family"] or "").strip().lower()
@@ -230,19 +239,29 @@ def _stage_final_gate_artifacts(
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
     if raw_artifacts:
-        from hackbot.core.paths import safe_copy_file, safe_mkdir
-
+        t = store.get_target(target_id)
+        allowed_roots: list[Path] = []
+        prover_role = str(latest_proved["role"] or "").strip()
+        prover_run_id = str(latest_proved["run_id"] or "").strip() or None
+        if prover_role:
+            allowed_roots.append(notes_path(cfg, target_id, prover_role, run_id=prover_run_id))
+        if t and t["shared_folder"]:
+            allowed_roots.append(Path(str(t["shared_folder"])))
         fg_notes.mkdir(parents=True, exist_ok=True)
         dest_dir = safe_mkdir(fg_notes, fg_notes / f"artifacts-{cid}")
         for idx, raw_path in enumerate(raw_artifacts):
-            src = Path(raw_path)
-            if src.is_symlink() or not src.is_file():
+            try:
+                src = fs_safe.resolve_confined_path(raw_path, allowed_roots, require_file=True)
+            except (ValueError, OSError):
                 continue
             dst = dest_dir / src.name
             if dst.exists() and dst.resolve() != src.resolve():
                 dst = dest_dir / f"{idx}_{src.name}"
-            if dst.resolve() != src.resolve():
-                safe_copy_file(fg_notes, src, dst)
+            if dst.resolve(strict=False) != src.resolve():
+                try:
+                    fs_safe.copy_confined_file(src, dst, src_roots=allowed_roots, dest_root=fg_notes)
+                except (ValueError, OSError):
+                    continue
             staged.append(str(dst))
     return staged, proof_flows, control_flows, oob_hits
 
@@ -400,33 +419,7 @@ def _build_final_gate_evidence_pack(
                 }
             )
 
-    def _redact_evidence_headers(hdrs: dict[str, Any]) -> dict[str, Any]:
-        """Redact live Cookie / Set-Cookie / Authorization / API-key secret values in evidence packs while preserving names & schemes."""
-        out: dict[str, Any] = {}
-        for k, v in (hdrs or {}).items():
-            kl = str(k).lower()
-            sv = str(v)
-            if kl == "cookie":
-                parts = []
-                for seg in sv.split(";"):
-                    name, eq, _val = seg.strip().partition("=")
-                    if eq and name:
-                        parts.append(f"{name}=[REDACTED]")
-                out[k] = "; ".join(parts) if parts else "[REDACTED]"
-            elif kl == "set-cookie":
-                segs = sv.split(";")
-                first_name, eq, _val = segs[0].strip().partition("=")
-                attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
-                red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
-                out[k] = f"{red}; {attrs}" if attrs else red
-            elif kl in ("authorization", "proxy-authorization"):
-                parts = sv.strip().split(None, 1)
-                out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"
-            elif kl in ("x-api-key", "x-auth-token"):
-                out[k] = "[REDACTED]"
-            else:
-                out[k] = v
-        return out
+    session_secrets = store.active_session_secrets(target_id)
 
     def _load_flow(fid: str) -> dict[str, Any]:
         obs = _get_obs(fid)
@@ -444,19 +437,25 @@ def _build_final_gate_evidence_pack(
             sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
             req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
             resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-            req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
-            resp_hdrs = _redact_evidence_headers(
-                web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+            req_hdrs = redact_headers(
+                web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}),
+                extra_secrets=session_secrets,
             )
-        ent = safe_json_loads(obs["entities_json"], {})
-        clean_req = redact_body_text(req_body)
-        clean_resp = redact_body_text(resp_body) or ""
+            resp_hdrs = redact_headers(
+                web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {}),
+                extra_secrets=session_secrets,
+            )
+        ent = redact_data(safe_json_loads(obs["entities_json"], {}), extra_secrets=session_secrets)
+        req_ct = next((str(v) for k, v in req_hdrs.items() if str(k).lower() == "content-type"), None)
+        resp_ct = next((str(v) for k, v in resp_hdrs.items() if str(k).lower() == "content-type"), None) or obs["content_type"]
+        clean_req = redact_body_text(req_body, content_type=req_ct, extra_secrets=session_secrets)
+        clean_resp = redact_body_text(resp_body, content_type=resp_ct, extra_secrets=session_secrets) or ""
         return {
             "flow_id": fid,
             "ts": obs["ts"],
             "actor": obs["actor_profile"],
             "method": obs["method"],
-            "url": url,
+            "url": redact_url(url, extra_secrets=session_secrets),
             "status": int(obs["status"]),
             "body_len": len(resp_body.encode("utf-8")),
             "signals": ent.get("signals", []) if isinstance(ent, dict) else [],
@@ -526,15 +525,15 @@ def _build_final_gate_evidence_pack(
                         }
                     )
             if rfid not in cand_flows and len(related_entity_flows) < 25:
-                clean_req_p = (redact_body_text(req_s) or "")[:240] if req_s else None
-                clean_resp_p = " ".join((redact_body_text(resp_s) or "")[:320].split())
+                clean_req_p = (redact_body_text(req_s, extra_secrets=session_secrets) or "")[:240] if req_s else None
+                clean_resp_p = " ".join((redact_body_text(resp_s, extra_secrets=session_secrets) or "")[:320].split())
                 related_entity_flows.append(
                     {
                         "flow_id": rfid,
                         "ts": row["ts"],
                         "actor": str(row["actor_profile"]),
                         "method": meth,
-                        "url": url_s,
+                        "url": redact_url(url_s, extra_secrets=session_secrets),
                         "status": int(row["status"]),
                         "is_write": is_write,
                         "matched_objects": matched,
@@ -622,7 +621,11 @@ def _build_final_gate_evidence_pack(
         "locations": sorted(cand_locs),
         "candidate_object_ids": tracked_objs,
         "overlapping_candidates": overlaps,
-        "draft_lint": lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
+        "draft_lint": lint_report_text(
+            draft_text,
+            existing_flow_ids=target_flow_ids,
+            extra_secrets=session_secrets,
+        ),
         **({"cvss_metrics_to_verify": cvss_metrics_to_verify} if cvss_metrics_to_verify else {}),
         **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],
@@ -775,6 +778,41 @@ def close_idle_final_gate_if_drained(
     if hasattr(orch, "outbox"):
         orch.outbox.append(("end", rid, ""))
     return True
+
+
+def advance_web_verification(
+    orch: Any,
+    target_id: str,
+    *,
+    producers_done: bool,
+    label: str = "",
+    meta: dict[str, Any] | None = None,
+) -> bool:
+    """Unified web verification & target completion coordinator.
+
+    Dispatches fresh `final_gate` sessions for `tiebreak` candidates, closes idle `final_gate` runs
+    once all upstream producers are done, and delegates final target completion to `pipeline.complete_target`.
+    """
+    from hackbot.surfaces.registry import driver_for
+
+    store: HuntStore = orch.store
+    cands = store.list_candidates(target_id)
+    tiebreaks = sorted(
+        [c for c in cands if str(c["status"]) == "tiebreak"],
+        key=lambda c: candidate_priority_key(store, c),
+    )
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
+    if not close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
+        return False
+    end_run = (lambda r: orch.outbox.append(("end", str(r["run_id"]), ""))) if hasattr(orch, "outbox") else None
+    return pipeline.complete_target(
+        store,
+        driver_for("web"),
+        orch.cfg,
+        target_id,
+        meta=meta,
+        end_run=end_run,
+    )
 
 
 def settled_target_ledger(store: HuntStore, target_id: str) -> list[dict[str, Any]]:
@@ -1064,6 +1102,13 @@ def variant_role_options(
     )
 
 
+def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
+    """Delegate per-hunt variant state reset to the active in-repo web variant."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(cfg, "web_variant", None)).reset_state(cfg, store, target_id)
+
+
 def dispatch_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
     from hackbot.variants import resolve_web_variant
@@ -1099,7 +1144,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
     # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
     # cleanly respawns on resume instead of closing the target early.
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     carto_live = store.live_run(target_id, "cartographer")
     has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
@@ -1138,13 +1184,15 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
             store.set_current_cand(str(ver_live["run_id"]), cid)
             orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
 
-    # 3. Lazily spawn a Fresh Neon final_gate session per tiebreak candidate (zero cross-candidate context leakage)
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
-
-    # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
+    # 3 & 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile),
+    # then advance unified verification & target completion via `advance_web_verification`.
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
+    has_chainer = any(
+        r["role"] == "chainer" and str(r["status"]) in ("running", "done")
+        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    )
+    producers_done = False
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is not None:
@@ -1155,12 +1203,9 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
                 return
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
-        elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):
-            store.set_target_status(target_id, "done")
-            store.append_event("target_done", {"target_id": target_id})
+        else:
+            producers_done = True
     elif not stage1_live and not pass_a_pending and has_chainer:
-        chainer_done = store.live_run(target_id, "chainer") is None
-        if close_idle_final_gate_if_drained(orch, target_id, producers_done=chainer_done, tiebreaks=tiebreaks):
-            if str(t["status"]) != "done":
-                store.set_target_status(target_id, "done")
-                store.append_event("target_done", {"target_id": target_id})
+        producers_done = store.live_run(target_id, "chainer") is None
+
+    advance_web_verification(orch, target_id, producers_done=producers_done)

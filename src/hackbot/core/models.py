@@ -46,19 +46,22 @@ class Target:
     updated_at: str
     freshness_tier: str = "normal"
     ev_score: float = 0.0
+    ev_pinned: int = 0
     commit_shas_json: str = "{}"
     last_audited_shas_json: str = "{}"
     apk_path: str | None = None
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
+    paused_from_status: str | None = None
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
+    hunt_epoch: int = 1
 
 
 @dataclass(slots=True)
 class Run:
     run_id: str
     target_id: str
-    role: str  # scout_lead | scout_sub | prover | checker | tiebreaker | cartographer | web_broad | web_deep | verifier | jury | chainer | final_gate
+    role: str  # scout_lead | scout_sub | prover | checker | tiebreaker | cartographer | web_broad | web_deep | verifier | chainer | final_gate
     harness: str
     model_id: str
     model_family: str
@@ -78,6 +81,7 @@ class Run:
     queued_at: str | None = None
     nudge_count: int = 0
     retry_count: int = 0
+    context_tokens: int = 0
     retry_after_at: str | None = None
     silent_nudge_at: str | None = None
     silent_nudge_cand_id: int | None = None
@@ -87,6 +91,7 @@ class Run:
     watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
+    hunt_epoch: int = 1
     wave: int = 1
 
 

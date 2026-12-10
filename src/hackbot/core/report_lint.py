@@ -8,14 +8,20 @@ from typing import Any
 
 from hackbot.core import cvss as _cvss
 from hackbot.core.redact import (
+    ANTHROPIC_API_KEY_RE,
+    AUTH_DIGEST_SECRET_RE,
     AWS_ACCESS_KEY_RE,
     GITHUB_TOKEN_RE,
     GOOGLE_API_KEY_RE,
     HB_TOKEN_RE,
     JWT_RE,
+    MODERN_PROVIDER_KEY_RE,
     OPENAI_API_KEY_RE,
     PRIVATE_KEY_HEADER_RE,
+    SLACK_TOKEN_RE,
     STRIPE_LIVE_KEY_RE,
+    URL_CREDENTIALS_RE,
+    is_extractable_session_secret,
 )
 
 FLOW_ID_REF_RE = re.compile(r"\bflow_[0-9A-Za-z]{10,}\b")
@@ -26,10 +32,11 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("local_path", re.compile(r"(?:/home/(?!operator(?![A-Za-z0-9_-]))[A-Za-z0-9_.-]+|/opt/hb-tools|/var/flows|/tmp/hb-)")),
     ("pseudo_header", re.compile(r"\bX-HB-(?:Actor|Flow-Id)\s*:", re.I)),
     ("raw_jwt", JWT_RE),
+    ("raw_bearer", AUTH_DIGEST_SECRET_RE),
     (
         "raw_bearer",
         re.compile(
-            r"\bAuthorization\s*:\s*(?:Bearer|Basic|Token|Digest)\s+"
+            r"\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+"
             r"(?!\[REDACTED\]|<[^>]+>|REDACTED\b)[A-Za-z0-9._~+/=-]{8,}",
             re.I,
         ),
@@ -48,8 +55,12 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw_secret_token", AWS_ACCESS_KEY_RE),
     ("raw_secret_token", GITHUB_TOKEN_RE),
     ("raw_secret_token", STRIPE_LIVE_KEY_RE),
+    ("raw_secret_token", ANTHROPIC_API_KEY_RE),
     ("raw_secret_token", OPENAI_API_KEY_RE),
+    ("raw_secret_token", SLACK_TOKEN_RE),
     ("raw_secret_token", GOOGLE_API_KEY_RE),
+    ("raw_secret_token", MODERN_PROVIDER_KEY_RE),
+    ("url_credentials", URL_CREDENTIALS_RE),
     (
         "truncated_hex",
         re.compile(
@@ -114,12 +125,18 @@ def format_lint_errors(result: dict[str, Any]) -> str:
     return f"report failed lint ({len(issues)} issue(s)): " + "; ".join(parts)
 
 
-def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None) -> dict[str, Any]:
+def lint_report_text(
+    markdown: str,
+    *,
+    existing_flow_ids: set[str] | None = None,
+    extra_secrets: list[str] | None = None,
+) -> dict[str, Any]:
     """Check a vulnerability report for leaked paths/secrets, truncated hex digests, nonexistent flow IDs,
     document-level CVSS score/vector/severity consistency, and advisory §8 sections."""
     text = markdown or ""
     lines = text.splitlines()
     findings: list[dict[str, Any]] = []
+    clean_secrets = [s for s in (extra_secrets or []) if is_extractable_session_secret(s)]
 
     valid_vectors: list[_ParsedVector] = []
     declared_severities: list[tuple[int, str]] = []
@@ -130,6 +147,10 @@ def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None
         for kind, pat in _LINT_PATTERNS:
             for m in pat.finditer(line):
                 findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
+        for sec in clean_secrets:
+            if sec in line:
+                findings.append({"line": lineno, "kind": "session_secret", "match": "[REDACTED_SESSION_SECRET]"})
+                break
 
         if existing_flow_ids is not None:
             for fm in FLOW_ID_REF_RE.finditer(line):

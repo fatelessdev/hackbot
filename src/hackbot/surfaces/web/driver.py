@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from hackbot.core import cvss
+from hackbot.core import cvss, fs_safe
+from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
-from hackbot.core.util import safe_json_loads, utc_now_iso
+from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
+
+log = logging.getLogger("hackbot.surfaces.web.driver")
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 
-WEB_ROLES = ("cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate")
+WEB_ROLES = ("cartographer", "web_broad", "web_deep", "verifier", "chainer", "final_gate")
+WEB_PROMPT_ROLES = frozenset({"", "cartographer", "web_broad", "web_deep", "verifier", "chainer", "ideation", "final_gate", "report"})
+WEB_NON_CANDIDATE_ROLES = frozenset({"cartographer", "web_broad", "web_deep", "chainer"})
+WEB_COVERAGE_HOOK_TIMEOUT_S = 30
 POLICY_INLINE_MAX_CHARS = 4000
 POLICY_INLINE_MAX_LINES = 60
 
@@ -283,13 +291,20 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
 class WebSurfaceDriver:
     surface_types: tuple[str, ...] = ("web",)
+    surface_labels: dict[str, str] = {"web": "live web"}
+    uses_workcopy: bool = False
+    non_candidate_roles: frozenset[str] = WEB_NON_CANDIDATE_ROLES
+
+    def _shared_dir(self, cfg: "HackbotConfig", target: Any, target_id: str) -> Path:
+        raw = str(target["shared_folder"] or "").strip() if target is not None else ""
+        return Path(raw) if raw else (cfg.work_dir / target_id / "shared")
 
     def prepare(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
         """Prepare target workspace folders and compile initial Tier-0 `<shared>/surface-dossier.md` + `unknowns[]`."""
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
-        shared = Path(str(t["shared_folder"]))
+        shared = self._shared_dir(cfg, t, target_id)
         shared.mkdir(parents=True, exist_ok=True)
         for sub in ("scratch", "js", "har", "artifacts"):
             safe_mkdir(shared, shared / sub)
@@ -303,6 +318,7 @@ class WebSurfaceDriver:
             role_notes.mkdir(parents=True, exist_ok=True)
             safe_mkdir(role_notes, role_notes / "scratch")
         # Reset web coverage stop state (target-level + per-run) and inspected-flows tracker on fresh hunt/rerun
+        from hackbot.surfaces.web import pipeline as web_pipe
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
 
@@ -310,6 +326,7 @@ class WebSurfaceDriver:
         for p_cov in Path(cfg.var_dir).glob(f"web-coverage-{target_id}-*.json"):
             p_cov.unlink(missing_ok=True)
         inspected_flows_path(cfg.var_dir, target_id).unlink(missing_ok=True)
+        web_pipe.reset_web_variant_state(cfg, store, target_id)
 
         # Seed hosts sidecar from explicit scope URLs so Stage 0 starts warm immediately
         p = store.get_program(str(t["program_id"]))
@@ -327,6 +344,752 @@ class WebSurfaceDriver:
         dossier = compile_surface_dossier(store, target_id, shared)
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
+
+    def _check_anti_ai_eligible(self, orch: Any, target_id: str, t: Any) -> bool:
+        if getattr(orch.cfg, "allow_local_fixture_scope", False):
+            return True
+        prog = orch.store.get_program(str(t["program_id"]))
+        anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
+        if is_anti_ai_eligible(anti_ai):
+            return True
+        orch.store.append_event(
+            "anti_ai_denied",
+            {
+                "target_id": target_id,
+                "program_id": str(t["program_id"]),
+                "anti_ai_status": anti_ai,
+                "via": "orchestrator",
+            },
+        )
+        orch._pause(
+            target_id,
+            f"anti_ai_denied: program anti_ai_status={anti_ai!r}; "
+            f"run `hb hq verify-policy {target_id} --status allowed|restricted`",
+        )
+        return False
+
+    def start_target(self, orch: Any, target_id: str) -> bool:
+        from hackbot.variants import resolve_web_variant
+
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        if not self._check_anti_ai_eligible(orch, target_id, t):
+            return False
+        orch.launcher.prepare(target_id)
+        orch.store.set_target_status(target_id, "scouting")
+        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+        orch.store.append_event("target_started", {"target_id": target_id, "surface_type": str(t["surface_type"])})
+        return True
+
+    def dispatch_target(self, orch: Any, target_id: str) -> None:
+        from hackbot.variants import resolve_web_variant
+
+        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+
+    def resume_target(self, orch: Any, target_id: str) -> bool:
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        wrapup = getattr(orch, "_proxy_wrapup_deadlines", None)
+        if isinstance(wrapup, dict):
+            wrapup.pop(target_id, None)
+        runs = orch.store.list_runs(target_id=target_id)
+        prior = t["paused_from_status"] if "paused_from_status" in t.keys() and t["paused_from_status"] else None
+        if prior in ("queued", "scouting", "verifying", "chaining"):
+            restored = str(prior)
+        else:
+            restored = "chaining" if any(str(r["role"]) == "chainer" for r in runs) else "scouting"
+        orch.store.resume_target_status(target_id, restored, cleared_by="operator")
+
+        # Clear transient 410 watchdog latch and reset prior errored/refused runs to `ended` so
+        # solo (`dispatch_solo_target`) and template-1 (`_can_spawn_web_role`) get a fresh retry budget.
+        watchdog_state = getattr(orch, "_web_watchdog_state", None)
+        retry_after = getattr(orch, "retry_after", None)
+        had_errored_deep = False
+        for run in runs:
+            rid = str(run["run_id"])
+            rstatus = str(run["status"] or "")
+            if rstatus in ("errored", "safety_refusal"):
+                if str(run["role"]) == "web_deep":
+                    had_errored_deep = True
+                orch.store.update_run_status(rid, "ended", ended=True)
+            if isinstance(watchdog_state, dict):
+                st = watchdog_state.get(rid)
+                if isinstance(st, dict) and st.pop("gone_410_paused", None) is not None:
+                    orch.store.update_run_sync(rid, watchdog_state_json=json.dumps(st, sort_keys=True, default=str))
+            if isinstance(retry_after, dict) and rid in retry_after:
+                retry_after.pop(rid, None)
+                orch.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
+
+        # Relay variant (`var-08-relay`): restore `relay_state` cleanly so paused/errored waves
+        # relaunch on the next tick instead of immediately re-pausing in `_pause_errored_wave()`.
+        relay_state = orch.store.get_relay_state(target_id)
+        if relay_state is not None:
+            deep_live = orch.store.live_run(target_id, "web_deep")
+            current_wave = int(relay_state["current_wave"] or 0)
+            wave_state = str(relay_state["wave_state"] or "idle")
+            if deep_live is not None:
+                if wave_state == "paused":
+                    orch.store.upsert_relay_state(
+                        target_id,
+                        wave_state="running",
+                        active_run_id=str(deep_live["run_id"]),
+                    )
+            elif current_wave >= 1 and (wave_state == "paused" or had_errored_deep):
+                if current_wave <= 1:
+                    orch.store.upsert_relay_state(
+                        target_id,
+                        current_wave=0,
+                        wave_state="idle",
+                        active_run_id=None,
+                        draining_run_id=None,
+                        draining_reason=None,
+                        wrapup_sent_for_run=None,
+                        wrapup_sent_at=None,
+                        wrapup_trigger=None,
+                    )
+                else:
+                    orch.store.upsert_relay_state(
+                        target_id,
+                        current_wave=current_wave - 1,
+                        wave_state="archived",
+                        active_run_id=None,
+                        draining_run_id=None,
+                        draining_reason="wave_retry",
+                        wrapup_sent_for_run=None,
+                        wrapup_sent_at=None,
+                        wrapup_trigger=None,
+                    )
+            elif current_wave == 0 and wave_state == "paused":
+                orch.store.upsert_relay_state(target_id, wave_state="idle", active_run_id=None)
+
+        if restored != "queued":
+            for run in orch.store.list_runs(target_id=target_id, status="running"):
+                if run["current_cand_id"] is not None:
+                    n = run["current_cand_id"]
+                    orch.post(
+                        run,
+                        f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.",
+                    )
+                else:
+                    orch.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+        orch.store.append_event(
+            "target_resumed",
+            {"target_id": target_id, "surface_type": str(t["surface_type"]), "status": restored},
+        )
+        return True
+
+    def on_run_turn_end(self, orch: Any, run: Any, assistant_output: str) -> None:
+        from hackbot.surfaces.web import pipeline as web_pipe
+
+        web_pipe.on_web_run_turn_end(orch, run, assistant_output)
+
+    def build_launch_spec(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        run: Any,
+        target: Any,
+        base_text: str,
+        work_path: Path | None,
+        notes_path: Path,
+    ) -> dict[str, Any]:
+        from hackbot.surfaces.web import pipeline as web_pipe
+
+        tid = str(run["target_id"])
+        role = str(run["role"])
+        text = base_text
+        custom = web_pipe.variant_first_message(
+            cfg, store, run=run, target=target, base_text=text, work_path=work_path, notes_path=notes_path
+        )
+        if custom:
+            text = custom
+        role_opts = dict(web_pipe.variant_role_options(cfg, store, run=run, target=target) or {})
+
+        prog = store.get_program(str(target["program_id"]))
+        pol = str(prog["policy_text"] or "").strip() if prog else ""
+        if pol and "## Program Rules & Engagement Policy" not in text:
+            if role == "final_gate":
+                policy_root = notes_path
+                policy_root.mkdir(parents=True, exist_ok=True)
+                policy_file = notes_path / "program-policy.md"
+            else:
+                policy_root = self._shared_dir(cfg, target, tid)
+                policy_root.mkdir(parents=True, exist_ok=True)
+                policy_file = policy_root / "program-policy.md"
+            policy_ok = False
+            if policy_root.is_dir():
+                try:
+                    safe_write_text(policy_root, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                    policy_ok = True
+                except SafePathError:
+                    policy_ok = False
+            text += "\n\n---\n## Program Rules & Engagement Policy\n" + format_inline_policy(
+                pol, policy_file=policy_file if policy_ok else None
+            )
+
+        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
+        if role_opts.get("allow_live_web_tools") is False:
+            # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
+            sandbox["allowNetwork"] = False
+            sandbox.pop("proxyUrl", None)
+            sandbox.pop("proxyCaFile", None)
+        elif sandbox.get("allowNetwork") and sandbox.get("proxyUrl"):
+            eff_rps = cfg.effective_host_rps(float(prog["max_rps"]) if prog else cfg.max_rps_per_host)
+            text += (
+                "\n\n---\n"
+                "## Native Web Network via Local Transparent Scope Proxy\n"
+                "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
+                "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
+                "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
+                "- **Multi-actor sessions (works inside your sandbox):** Register as many distinct named test accounts as needed via "
+                "`hb session set <actor> --cookies-json '{\"session\":\"...\"}'` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
+                "then pass `-H 'X-HB-Actor: <actor>'` or `-H 'X-HB-Actor: unauth'`. "
+                "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
+                f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
+                "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
+                "- **Never bypass the proxy** (never unset proxy env vars, pass proxy-bypass flags, or open direct socket/TLS connections such as `openssl`): if the proxy refuses connections, report the failure immediately and stop.\n"
+            )
+
+        attach_stop_hook = (
+            role in ("web_deep", "web_broad")
+            and role_opts.get("allow_live_web_tools", True) is not False
+            and role_opts.get("enable_stop_hook", True) is not False
+        )
+        return {
+            "text": text,
+            "sandbox": sandbox,
+            "role_options": role_opts,
+            "stop_hook": {"role": role, "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S} if attach_stop_hook else None,
+            "sync_cache_dir": None,
+        }
+
+    def prepare_candidate_assignment(
+        self,
+        store: "HuntStore",
+        cfg: "HackbotConfig",
+        target_id: str,
+        cand: Any,
+        run: Any,
+    ) -> str | None:
+        if str(run["role"]) != "final_gate":
+            return None
+        from hackbot.surfaces.web import pipeline as web_pipe
+
+        return web_pipe.prepare_final_gate_candidate(store, cfg, target_id, cand, run)
+
+    async def _start_proxy(self, orch: Any, target_id: str) -> Any:
+        from hackbot.surfaces.web import proxy as proxy_mod
+
+        t = orch.store.get_target(target_id)
+        shared = self._shared_dir(orch.cfg, t, target_id)
+        shared.mkdir(parents=True, exist_ok=True)
+        proxy = proxy_mod.WebScopeProxy(
+            orch.store,
+            orch.cfg,
+            target_id,
+            port=0,
+            allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
+            notifier=getattr(orch, "notifier", None),
+        )
+        await proxy.start()
+        orch._web_proxies[target_id] = proxy
+        return proxy
+
+    async def _hard_fail_dead_proxy(self, orch: Any, target_id: str, proxy_url: str, reason: str) -> None:
+        """Hard-fail every active run and halt the target when its local scope proxy dies.
+        Never allow silent direct-egress fallback."""
+        logging.getLogger("hackbot.orchestrator").error(
+            "web_proxy_dead target=%s proxy=%s reason=%s — hard-failing active runs", target_id, proxy_url, reason
+        )
+        failed_runs: list[str] = []
+        for run in orch.store.list_runs(target_id=target_id, status="running"):
+            rid = str(run["run_id"])
+            failed_runs.append(rid)
+            orch.store.update_run_status(rid, "errored", ended=True)
+            orch.store.set_current_cand(rid, None)
+            if hasattr(orch, "_requeue_held_candidate"):
+                orch._requeue_held_candidate(str(run["role"]), run["current_cand_id"])
+            await orch._end(rid)
+        proxy = orch._web_proxies.pop(target_id, None)
+        if proxy is not None:
+            with contextlib.suppress(Exception):
+                await proxy.stop()
+        from hackbot.surfaces.web import proxy as proxy_mod
+
+        with contextlib.suppress(OSError, ValueError):
+            proxy_mod.proxy_state_path(orch.cfg, target_id).unlink(missing_ok=True)
+        orch.store.append_event(
+            "web_proxy_dead",
+            {"target_id": target_id, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},
+        )
+        orch._pause(target_id, f"web_proxy_dead: scope proxy {proxy_url} died ({reason}); halted {len(failed_runs)} active run(s)")
+
+    async def check_runtime_health(self, orch: Any, target_id: str) -> bool:
+        """Verify/start the local transparent scope proxy for *target_id* when `web_proxy_enabled=True`."""
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        if str(t["status"]) == "queued" and not self._check_anti_ai_eligible(orch, target_id, t):
+            return False
+        if not getattr(orch.cfg, "web_proxy_enabled", False):
+            return True
+        from hackbot.surfaces.web import proxy as proxy_mod
+
+        proxy = orch._web_proxies.get(target_id)
+        if proxy is not None:
+            if not proxy.is_alive():
+                await self._hard_fail_dead_proxy(orch, target_id, proxy.url, "server not serving")
+                return False
+            ok, reason = await proxy_mod.probe_proxy_url(proxy.url)
+            if not ok:
+                await self._hard_fail_dead_proxy(orch, target_id, proxy.url, reason)
+                return False
+            return True
+
+        live_net_runs = [
+            r
+            for r in orch.store.list_runs(target_id=target_id, status="running")
+            if str(r["role"]) in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
+        ]
+        pjson = proxy_mod.proxy_state_path(orch.cfg, target_id)
+        stale_url = "(missing)"
+        if pjson.is_file() and not pjson.is_symlink():
+            try:
+                pdata = json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                    stale_url = str(pdata["proxy_url"])
+            except Exception:
+                stale_url = "(corrupt proxy state)"
+        if live_net_runs:
+            ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
+            if not ok:
+                await self._hard_fail_dead_proxy(
+                    orch, target_id, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}"
+                )
+                return False
+            return True
+        try:
+            await self._start_proxy(orch, target_id)
+            log.info("web_proxy_restored target=%s url=%s", target_id, orch._web_proxies[target_id].url)
+            return True
+        except Exception as exc:
+            await self._hard_fail_dead_proxy(orch, target_id, stale_url, f"failed to start scope proxy: {exc}")
+            return False
+
+    async def cleanup_target(self, orch: Any, target_id: str) -> None:
+        now = parse_iso_ts(utc_now_iso()).timestamp()
+        wrapup_s = float(getattr(orch.cfg, "paused_proxy_wrapup_seconds", 300.0))
+        t = orch.store.get_target(target_id)
+        if t is None or t["status"] == "done":
+            orch._proxy_wrapup_deadlines.pop(target_id, None)
+            proxy = orch._web_proxies.pop(target_id, None)
+            if proxy is not None:
+                with contextlib.suppress(Exception):
+                    await proxy.stop()
+            return
+        if t["status"] == "paused":
+            live_runs = orch.store.list_runs(target_id=target_id, status="running")
+            if live_runs:
+                deadline = orch._proxy_wrapup_deadlines.setdefault(target_id, now + wrapup_s)
+                if now < deadline:
+                    return
+            orch._proxy_wrapup_deadlines.pop(target_id, None)
+            proxy = orch._web_proxies.pop(target_id, None)
+            if proxy is not None:
+                with contextlib.suppress(Exception):
+                    await proxy.stop()
+        else:
+            orch._proxy_wrapup_deadlines.pop(target_id, None)
+
+    async def maybe_steer_run(self, orch: Any, run: Any, now: float) -> None:
+        """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
+        rid = str(run["run_id"])
+        tid = str(run["target_id"])
+        role = str(run["role"])
+        chat_id = str(run["chat_id"] or "")
+        if not chat_id:
+            return
+        try:
+            from hackbot.surfaces.web import watchdog
+
+            state = orch._web_watchdog_state.setdefault(rid, {})
+            before_json = safe_json_dumps(state)
+            await orch._ensure_run_session_id(run)
+
+            gone = watchdog.is_target_gone_410(orch.store, tid, now=now)
+            if gone is not None and not state.get("gone_410_paused"):
+                state["gone_410_paused"] = True
+                orch.store.set_run_watchdog_state(rid, state)
+                paths_str = ", ".join(gone["distinct_paths"][:4])
+                orch._pause(tid, f"target_gone_410: {gone['consecutive_410']} consecutive HTTP 410 Gone across {paths_str}")
+                orch.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
+                log.warning("target_gone_410 target=%s run=%s paths=%s", tid, rid, gone["distinct_paths"])
+                stop_prompt = (
+                    f"[Target Unavailable — 410 Gone] {gone['consecutive_410']} consecutive requests across "
+                    f"multiple paths ({paths_str}) returned HTTP 410 Gone. "
+                    "Target has been paused so you do not waste turns against an unavailable host. "
+                    "File any already-proved findings now and wrap up."
+                )
+                await orch.ipc.command(chat_id, {"kind": "steer", "prompt": stop_prompt})
+                return
+
+            decision = watchdog.evaluate_web_hunter_steer(orch.store, orch.cfg, run, now=now, state=state)
+            if decision is not None:
+                trigger, prompt = decision
+                orch.store.set_run_watchdog_state(rid, state)
+                await orch.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
+                orch.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
+                orch.store.append_event(
+                    "hunter_steered",
+                    {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
+                )
+                log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
+                return
+
+            handoff_note = watchdog.should_escalate_unrecovered_fixation(orch.store, run, now=now, state=state)
+            if safe_json_dumps(state) != before_json:
+                orch.store.set_run_watchdog_state(rid, state)
+            if handoff_note is not None:
+                state["escalated"] = True
+                orch.store.set_run_watchdog_state(rid, state)
+                t_row = orch.store.get_target(tid)
+                if t_row is not None and t_row["shared_folder"]:
+                    with contextlib.suppress(OSError):
+                        sf = Path(str(t_row["shared_folder"]))
+                        sf.mkdir(parents=True, exist_ok=True)
+                        safe_write_text(sf, "watchdog-handoff.md", handoff_note + "\n")
+                orch.store.append_event(
+                    "watchdog_escalated",
+                    {
+                        "run_id": rid,
+                        "target_id": tid,
+                        "role": role,
+                        "steer_count": int(state.get("steer_count") or 0),
+                        "consecutive_unrecovered_steers": int(state.get("consecutive_unrecovered_steers") or 0),
+                    },
+                )
+                log.warning("watchdog_escalated target=%s run=%s role=%s — rotating session", tid, rid, role)
+                await orch.replace(
+                    run,
+                    f"exhausted {int(state.get('consecutive_unrecovered_steers') or 0)} unrecovered fixation steers; ruled-out handoff written to watchdog-handoff.md",
+                )
+                return
+        except Exception as exc:
+            log.warning("hunter_steer_failed run=%s error=%s", rid, exc)
+
+    def target_warning(self, target: Any, program: Any) -> str | None:
+        del target
+        if program is not None:
+            anti_ai = str(program["anti_ai_status"] or "unknown")
+            if anti_ai in ("unknown", "restricted"):
+                return f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
+        return None
+
+    def has_active_children(self, cfg: "HackbotConfig", run: Any, now: float) -> bool:
+        del cfg, run, now
+        return False
+
+    def prompt_doc(self, role: str) -> str:
+        return "docs/specs/prompts-web.md" if role in WEB_PROMPT_ROLES else "docs/specs/prompts.md"
+
+    def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
+        """Register a live web target (from catalog, scope import files, or manual scope)."""
+        from hackbot.surfaces.base import mint_surface_target_id
+        from hackbot.surfaces.web import intake, scope as scope_mod
+
+        from_catalog: str | None = kwargs.get("from_catalog")
+        platform: str = str(kwargs.get("platform") or "yeswehack")
+        handle: str | None = kwargs.get("handle")
+        urls: list[str] | None = kwargs.get("urls")
+        excludes: list[str] | None = kwargs.get("excludes")
+        import_files: list[str | Path] | None = kwargs.get("import_files")
+        import_format: str = str(kwargs.get("import_format") or "auto")
+        headers: dict[str, str] | None = kwargs.get("headers")
+        name: str = str(kwargs.get("name") or "")
+        policy_text: str = str(kwargs.get("policy_text") or "")
+        policy_file: str | Path | None = kwargs.get("policy_file")
+        campaign_mode: str = str(kwargs.get("campaign_mode") or "bounty")
+        max_rps: float = float(kwargs.get("max_rps", 0.8))
+        allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
+        ev_score: float | None = kwargs.get("ev_score")
+        freshness_tier: str | None = kwargs.get("freshness_tier")
+        operator_ev: float = float(kwargs.get("operator_ev", 5.0))
+        program_id: str | None = kwargs.get("program_id")
+
+        in_scope = [u.strip() for u in (urls or []) if u.strip()]
+        operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
+        out_scope = list(dict.fromkeys(operator_excludes))
+        operator_policy = (policy_text or "").strip()
+        stale_warning: str | None = None
+        entry: dict[str, Any] | None = None
+        program_url = ""
+        classifications: list[tuple[str, list[str]]] = []
+        imported_meta: dict[str, Any] | None = None
+
+        if policy_file is not None:
+            if policy_text:
+                raise ValueError("specify either --policy-text or --policy-file, not both")
+            policy_path = Path(policy_file)
+            if not policy_path.is_file():
+                raise ValueError(f"policy file not found: {policy_file}")
+            try:
+                policy_text = policy_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ValueError(f"failed to read policy file {policy_file}: {exc}") from exc
+            operator_policy = policy_text.strip()
+
+        if import_files:
+            from hackbot.surfaces.web import scope_import
+
+            imported = scope_import.import_scope_files(import_files, fmt=import_format)
+            in_scope = list(dict.fromkeys([*in_scope, *imported.include]))
+            out_scope = list(dict.fromkeys([*out_scope, *imported.exclude]))
+            imported_meta = {
+                "files": [str(p) for p in import_files],
+                "format": imported.format,
+                "formats": list(imported.formats),
+                "include_count": len(imported.include),
+                "exclude_count": len(imported.exclude),
+                "warnings": list(imported.warnings),
+            }
+
+        linked_pid = (program_id or "").strip()
+        existing_prog = None
+        if linked_pid:
+            existing_prog = store.get_program(linked_pid)
+            if existing_prog is None:
+                raise ValueError(f"program {linked_pid!r} not found")
+
+        if from_catalog:
+            stale, age_h = intake.catalog_staleness(cfg)
+            if stale:
+                stale_warning = f"catalog is stale ({age_h}h old; run `hb intake sync`)"
+            entry = intake.find_catalog_program(cfg, from_catalog, platform=platform if platform != "other" else None)
+            if entry is None:
+                raise ValueError(f"program {from_catalog!r} not found in local catalog (run `hb intake sync`)")
+            platform = str(entry["platform"])
+            handle = str(entry["handle"])
+            program_url = str(entry.get("url") or "")
+            in_scope = in_scope or list(entry.get("in_scope") or [])
+            catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
+            out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
+            catalog_policy = str(entry.get("policy_text") or "")
+            policy_text = policy_text or catalog_policy
+            classifications.append(
+                (str(entry.get("anti_ai_status") or "unknown"), list(entry.get("anti_ai_hits") or []))
+            )
+            if catalog_policy:
+                classifications.append(intake.classify_anti_ai(catalog_policy))
+
+        if operator_policy:
+            classifications.append(intake.classify_anti_ai(operator_policy))
+
+        existing_scope: dict[str, Any] = safe_json_loads(existing_prog["scope_json"], {}) if existing_prog is not None else {}
+        existing_in_scope = [str(u).strip() for u in (existing_scope.get("include") or []) if str(u).strip()]
+        existing_out_scope = [str(e).strip() for e in (existing_scope.get("exclude") or []) if str(e).strip()]
+        merged_in_scope = list(dict.fromkeys([*existing_in_scope, *in_scope])) if existing_prog is not None else in_scope
+        merged_out_scope = list(dict.fromkeys([*existing_out_scope, *out_scope])) if existing_prog is not None else out_scope
+
+        clean_handle = "-".join((name or handle or (str(existing_prog["handle"]) if existing_prog is not None else "")).split()).strip()
+        if not clean_handle:
+            raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
+        if not merged_in_scope:
+            raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
+
+        merged_in_scope = scope_mod.validate_scope_entries(merged_in_scope, kind="include")
+        merged_out_scope = scope_mod.validate_scope_entries(merged_out_scope, kind="exclude")
+
+        effective_policy = policy_text or (str(existing_prog["policy_text"] or "") if existing_prog is not None else "")
+        if existing_prog is not None:
+            existing_status = str(existing_prog["anti_ai_status"] or "unknown").strip().lower()
+            classifications.append((existing_status, []))
+            existing_policy = str(existing_prog["policy_text"] or "").strip()
+            if existing_policy:
+                classifications.append(intake.classify_anti_ai(existing_policy))
+        anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
+        if anti_ai == "prohibited":
+            url_hint = f" ({program_url})" if program_url else ""
+            raise ValueError(
+                f"program {clean_handle!r}{url_hint} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
+            )
+
+        explicit_tier: str | None = None
+        if freshness_tier is not None:
+            explicit_tier = str(freshness_tier).strip().lower()
+            if explicit_tier not in intake.FRESHNESS_TIERS:
+                raise ValueError(
+                    f"invalid freshness_tier {freshness_tier!r}; expected one of {', '.join(intake.FRESHNESS_TIERS)}"
+                )
+
+        if ev_score is not None or explicit_tier is not None:
+            if explicit_tier is not None:
+                target_freshness = explicit_tier
+            else:
+                target_freshness = str(entry.get("freshness_tier") or "normal") if entry is not None else "normal"
+            if ev_score is not None:
+                target_ev = round(max(0.0, min(10.0, float(ev_score))), 2)
+            elif entry is not None:
+                target_ev = intake.compute_ev_score(entry, freshness_tier=target_freshness)
+            else:
+                target_ev = operator_ev
+            target_ev_pinned = 1
+        elif entry is not None:
+            target_freshness = str(entry.get("freshness_tier") or "normal")
+            target_ev = round(max(0.0, min(10.0, float(entry.get("ev_score", operator_ev)))), 2)
+            target_ev_pinned = 0
+        else:
+            target_freshness = "normal"
+            target_ev = operator_ev
+            target_ev_pinned = 1
+
+        now = utc_now_iso()
+        db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
+        db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
+        clean_rps = max(0.05, min(10.0, float(max_rps)))
+
+        if existing_prog is not None:
+            pid = str(existing_prog["program_id"])
+            tid = mint_surface_target_id(store, clean_handle, "web")
+            scope: dict[str, Any] = dict(existing_scope)
+            scope["include"] = merged_in_scope
+            scope["exclude"] = merged_out_scope
+            scope.setdefault("blocked_paths", [])
+            if allow_self_lockout:
+                scope["allow_self_lockout_paths"] = True
+            merged_headers = dict(safe_json_loads(existing_prog["required_headers_json"], {}) or {})
+            merged_headers.update(headers or {})
+            prog_plat = str(existing_prog["platform"]) if (platform == "yeswehack" and not from_catalog and str(existing_prog["platform"]) != "oss") else db_plat
+            store.upsert_program(
+                Program(
+                    program_id=pid,
+                    platform=prog_plat,  # type: ignore[arg-type]
+                    handle=str(existing_prog["handle"]),
+                    signal_gated=int(existing_prog["signal_gated"]),
+                    auto_signup_allowed=int(existing_prog["auto_signup_allowed"]),
+                    max_rps=clean_rps,
+                    shared_code_family=existing_prog["shared_code_family"],
+                    scope_json=json.dumps(scope, sort_keys=True),
+                    approved_scope_hash=compute_scope_hash(scope),
+                    approved_by=str(existing_prog["approved_by"] or "operator"),
+                    required_headers_json=json.dumps(merged_headers, sort_keys=True),
+                    anti_ai_status=anti_ai,
+                    policy_text=effective_policy,
+                    status=str(existing_prog["status"] or "active"),
+                    updated_at=now,
+                )
+            )
+            db_plat = prog_plat
+        else:
+            tid = f"tgt_{clean_handle}"
+            pid = f"prg_{clean_handle}"
+            if store.get_target(tid):
+                raise ValueError(f"{clean_handle} is already a target")
+            scope = {"include": merged_in_scope, "exclude": merged_out_scope, "blocked_paths": []}
+            if allow_self_lockout:
+                scope["allow_self_lockout_paths"] = True
+            store.upsert_program(
+                Program(
+                    program_id=pid,
+                    platform=db_plat,  # type: ignore[arg-type]
+                    handle=clean_handle,
+                    max_rps=clean_rps,
+                    scope_json=json.dumps(scope, sort_keys=True),
+                    approved_scope_hash=compute_scope_hash(scope),
+                    approved_by="operator",
+                    required_headers_json=json.dumps(headers or {}, sort_keys=True),
+                    anti_ai_status=anti_ai,
+                    policy_text=effective_policy,
+                    updated_at=now,
+                )
+            )
+        store.upsert_target(
+            Target(
+                target_id=tid,
+                program_id=pid,
+                campaign_mode=db_mode,
+                surface_type="web",
+                source_path="",
+                shared_folder=str(cfg.work_dir / tid / "shared"),
+                freshness_tier=target_freshness,
+                ev_score=target_ev,
+                ev_pinned=target_ev_pinned,
+                updated_at=now,
+            )
+        )
+        store.append_event(
+            "operator",
+            {"title": "You added a web target", "target_id": tid, "program_id": pid, "platform": db_plat, "anti_ai_status": anti_ai},
+        )
+        out: dict[str, Any] = {
+            "ok": True,
+            "target": tid,
+            "program": pid,
+            "platform": db_plat,
+            "url": program_url,
+            "anti_ai_status": anti_ai,
+            "anti_ai_hits": anti_ai_hits,
+            "ev_score": target_ev,
+            "freshness_tier": target_freshness,
+            "ev_pinned": bool(target_ev_pinned),
+            "in_scope_count": len(merged_in_scope),
+            "out_of_scope_count": len(merged_out_scope),
+        }
+        warnings: list[str] = []
+        if imported_meta is not None:
+            out["imported"] = imported_meta
+            warnings.extend(imported_meta["warnings"])
+        if stale_warning:
+            warnings.append(stale_warning)
+        if anti_ai in ("unknown", "restricted"):
+            url_suffix = f" ({program_url})" if program_url else ""
+            warnings.append(
+                f"anti_ai_status={anti_ai}: verify program AI policy manually with `hb hq verify-policy {tid} --status allowed|restricted` before starting hunt{url_suffix}"
+            )
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    def make_submitter(self, cfg: "HackbotConfig") -> Any:
+        from hackbot.surfaces.web.browse import BountyChromeSubmitter
+
+        return BountyChromeSubmitter(cfg)
+
+    def make_browser_broker(self, store: "HuntStore", cfg: "HackbotConfig") -> Any:
+        from hackbot.surfaces.web.browse import BrowserABroker
+
+        return BrowserABroker(store, config=cfg)
+
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        return compile_surface_dossier(store, target_id, shared)
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        from hackbot.surfaces.web.jwt_proto import describe_session_auth
+
+        return describe_session_auth(session_row)
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        from hackbot.surfaces.web.scope import ScopeChecker
+
+        return ScopeChecker(
+            scope_obj,
+            approved_scope_hash,
+            anti_ai_status=anti_ai_status,
+            allow_local_fixture=allow_local_fixture,
+        )
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        from hackbot.surfaces.web.browse import detect_captcha_or_auth_wall
+
+        return detect_captcha_or_auth_wall(text)
 
     def role_sandbox(
         self,
@@ -346,16 +1109,18 @@ class WebSurfaceDriver:
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
-            from hackbot.surfaces.web import pipeline as web_pipe
+            from hackbot.variants import resolve_web_variant
 
-            if hasattr(web_pipe, "variant_role_options"):
-                opts = web_pipe.variant_role_options(cfg, store, run={"role": role, "target_id": target_id}, target=t) or {}
-                if opts.get("allow_live_web_tools") is False:
-                    live_web_role = False
+            opts = resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+                cfg, store, run={"role": role, "target_id": target_id}, target=t
+            ) or {}
+            if opts.get("allow_live_web_tools") is False:
+                live_web_role = False
         out["allowNetwork"] = bool(live_web_role)
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
-        shared = str(t["shared_folder"])
+        shared_dir = self._shared_dir(cfg, t, target_id)
+        shared = str(shared_dir)
         proxy_invalid_reason = ""
         if live_web_role:
             from hackbot.surfaces.web.proxy import (
@@ -409,7 +1174,7 @@ class WebSurfaceDriver:
             out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury: isolated from mutable hunter shared folder.
+            # Verifier: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out
@@ -480,10 +1245,19 @@ class WebSurfaceDriver:
                 raise ValueError(
                     f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
                 )
+        t = store.get_target(target_id)
+        allowed_roots: list[Path] = [
+            notes_path(cfg, target_id, str(run["role"]), run_id=str(run["run_id"])),
+        ]
+        if t and t["shared_folder"]:
+            allowed_roots.append(Path(str(t["shared_folder"])))
+        resolved_artifacts: list[str] = []
         for art in artifacts:
-            p = Path(art)
-            if not p.is_file():
-                raise ValueError(f"artifact path {art!r} does not exist on disk")
+            try:
+                p = fs_safe.resolve_confined_path(art, allowed_roots, require_file=True)
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"artifact path rejected: {exc}") from exc
+            resolved_artifacts.append(str(p))
 
         severity = str(payload.get("severity") or "").strip().lower()
         cvss_vec = str(payload.get("cvss") or payload.get("cvss_vector") or "").strip()
@@ -505,7 +1279,7 @@ class WebSurfaceDriver:
                     "control_flows": control_flows,
                     "no_control_reason": no_control_reason or None,
                     "oob_hits": oob_hits,
-                    "artifacts": artifacts,
+                    "artifacts": resolved_artifacts,
                 }
             ),
             "severity": severity,
@@ -546,3 +1320,8 @@ class WebSurfaceDriver:
 
     def remove_workcopies(self, cfg: "HackbotConfig", target_id: str) -> None:
         return None
+
+    def proxy_control_paths(self, cfg: "HackbotConfig", target_id: str) -> tuple[Path, Path] | None:
+        from hackbot.surfaces.web.proxy import proxy_control_socket_path, proxy_control_token_path
+
+        return (proxy_control_socket_path(cfg, target_id), proxy_control_token_path(cfg, target_id))

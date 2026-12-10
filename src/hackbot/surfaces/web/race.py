@@ -39,6 +39,7 @@ from hackbot.surfaces.web.dns_pin import (
     open_pinned_asyncio_connection,
     resolve_and_validate_ips,
 )
+from hackbot.surfaces.web.ops import is_silent_noop
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.gateway.server import GatewayHandler
@@ -49,9 +50,6 @@ MAX_SPREAD_MS = 25
 VALID_SYNC_MODES = frozenset({"auto", "h2_single_packet", "last_byte", "gather"})
 _HOP_BY_HOP_HEADERS = frozenset(
     {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "host"}
-)
-_NOOP_FALSE_KEYS = frozenset(
-    {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
 )
 
 
@@ -126,23 +124,6 @@ def _apply_set_overrides(body: Any, headers: dict[str, str], overrides: dict[str
     return parsed_body, hdrs
 
 
-def _is_negative_noop_2xx(rbody: str) -> bool:
-    s = (rbody or "").strip()
-    if not s or s in ("{}", "[]", "null", "false"):
-        return True
-    if s.startswith("{"):
-        try:
-            parsed = json.loads(s)
-        except ValueError:
-            return False
-        if isinstance(parsed, dict):
-            if not parsed:
-                return True
-            if any(k in parsed and parsed[k] is False for k in _NOOP_FALSE_KEYS):
-                return True
-    return False
-
-
 def _resolve_single_spec(
     handler: "GatewayHandler",
     target_id: str,
@@ -197,8 +178,8 @@ def _resolve_single_spec(
     if parsed.query:
         path_and_query = f"{path_and_query}?{parsed.query}"
 
-    # Auto-infer JSON Content-Type when caller passes a JSON object/array body without explicit Content-Type
-    if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+    # Auto-infer JSON Content-Type when caller passes a structured body or JSON string without explicit Content-Type
+    if isinstance(body, (dict, list)) or (isinstance(body, str) and body.lstrip().startswith(("{", "["))):
         if not any(k.lower() == "content-type" for k in extra_headers):
             extra_headers["Content-Type"] = "application/json"
 
@@ -390,6 +371,11 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "statuses": statuses,
     }
 
+    from hackbot.gateway.server import classify_rate_or_waf
+
+    run_id = str(run["run_id"]) if run and run["run_id"] else None
+    waf_freeze_hosts: set[str] = set()
+    endpoint_429_keys: set[tuple[str, str]] = set()
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
     substantive_success = 0
@@ -399,10 +385,37 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             continue
         status = int(resp.get("status", 0))
         rbody = str(resp.get("body", ""))
+        resp_headers = dict(resp.get("headers") or {})
+        rate_waf = classify_rate_or_waf(status, rbody, resp_headers)
+        resp_is_waf = False
+        spec_host = spec.host
+        spec_path_shape = canonical_path_shape(spec.url)
+        if rate_waf == "waf_freeze":
+            resp_is_waf = True
+            if spec_host not in waf_freeze_hosts:
+                waf_freeze_hosts.add(spec_host)
+                handler._record_waf_freeze(prog, target_id, spec_host, status, source="race", run_id=run_id)
+        elif rate_waf == "endpoint_429":
+            ep_key = (spec_host, spec_path_shape)
+            if ep_key not in endpoint_429_keys:
+                endpoint_429_keys.add(ep_key)
+                ep_outcome, _until = handler.guard.trigger_endpoint_429(spec_host, spec_path_shape)
+                if ep_outcome == "waf_freeze":
+                    resp_is_waf = True
+                    if spec_host not in waf_freeze_hosts:
+                        waf_freeze_hosts.add(spec_host)
+                        handler._record_waf_freeze(prog, target_id, spec_host, status, source="race", run_id=run_id)
+                else:
+                    handler.store.append_event(
+                        "endpoint_429_cooldown",
+                        {"target_id": target_id, "host": spec_host, "path_shape": spec_path_shape, "via": "race"},
+                    )
+            elif spec_host in waf_freeze_hosts:
+                resp_is_waf = True
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
-            if not _is_negative_noop_2xx(rbody):
+            if not is_silent_noop(spec.method, status, rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
             handler,
@@ -415,7 +428,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             spec.body,
             resp,
             burst_meta=burst_meta,
-            run_id=str(run["run_id"]) if run and run["run_id"] else None,
+            run_id=run_id,
+            unreliable=1 if resp_is_waf else 0,
         )
         entry: dict[str, Any] = {
             "index": i,
@@ -999,11 +1013,25 @@ async def _shared_session_burst(
         async def _one(spec: _RaceRequestSpec) -> dict[str, Any]:
             t0 = time.perf_counter()
             starts.append(t0)
-            data = spec.body_bytes if spec.body is not None else None
+            req_headers = dict(spec.headers)
+            if spec.body is None:
+                data: bytes | None = None
+            elif isinstance(spec.body, bytes):
+                data = spec.body
+            elif isinstance(spec.body, (dict, list)):
+                data = json.dumps(spec.body).encode("utf-8")
+                if not any(k.lower() == "content-type" for k in req_headers):
+                    req_headers["Content-Type"] = "application/json"
+            elif isinstance(spec.body, str):
+                data = spec.body.encode("utf-8")
+                if spec.body.lstrip().startswith(("{", "[")) and not any(k.lower() == "content-type" for k in req_headers):
+                    req_headers["Content-Type"] = "application/json"
+            else:
+                data = str(spec.body).encode("utf-8")
             resp = await session.request(
                 spec.method,
                 spec.url,
-                headers=spec.headers,
+                headers=req_headers,
                 data=data,
                 allow_redirects=False,
                 verify=True,
@@ -1043,6 +1071,7 @@ def _persist_race_flow(
     *,
     burst_meta: dict[str, Any] | None = None,
     run_id: str | None = None,
+    unreliable: int = 0,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -1081,7 +1110,7 @@ def _persist_race_flow(
             flow_file_ref=str(flow_path),
             entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
-            unreliable=0,
+            unreliable=unreliable,
             run_id=run_id,
         )
     )

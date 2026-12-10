@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
+from hackbot.core.redact import scan_secret_leaks
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
 from hackbot.core.net import verify_resolved_host_public
@@ -199,7 +200,24 @@ def parse_har_entries(har_data: dict[str, Any], scope_checker: ScopeChecker) -> 
         if not scope_checker.check_url(url).allowed:
             continue
         req_headers = {str(h["name"]): str(h.get("value", "")) for h in (req.get("headers") or []) if isinstance(h, dict) and h.get("name")}
-        resp_headers = {str(h["name"]): str(h.get("value", "")) for h in (resp.get("headers") or []) if isinstance(h, dict) and h.get("name")}
+        resp_headers: dict[str, str | list[str]] = {}
+        resp_hdr_keys: dict[str, str] = {}
+        for h in resp.get("headers") or []:
+            if not isinstance(h, dict) or not h.get("name"):
+                continue
+            hk = str(h["name"])
+            hv = str(h.get("value", ""))
+            low = hk.lower()
+            ek = resp_hdr_keys.get(low)
+            if ek is None:
+                resp_hdr_keys[low] = hk
+                resp_headers[hk] = hv
+            else:
+                cur = resp_headers[ek]
+                if isinstance(cur, list):
+                    cur.append(hv)
+                else:
+                    resp_headers[ek] = [cur, hv]
         content = resp.get("content") or {}
         body = str(content.get("text") or "")
         if content.get("encoding") == "base64" and body:
@@ -758,33 +776,31 @@ class BrowserABroker:
             return None
         if not scope_checker.check_url(f_url).allowed:
             return None
+        from hackbot.surfaces.web import ops as web_ops
+
         body = str(flow.get("response_body", ""))
-        flow_id = new_ulid("flow_")
-        self.config.flows_dir.mkdir(parents=True, exist_ok=True)
-        flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
-        with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-            gz.write(json.dumps({"actor": actor, **flow}, ensure_ascii=True))
-        host = urlparse(f_url).hostname or ""
-        obs = Observation(
-            flow_id=flow_id,
-            ts=utc_now_iso(),
+        req_headers = flow.get("request_headers") if isinstance(flow.get("request_headers"), dict) else {}
+        resp_headers = flow.get("response_headers") if isinstance(flow.get("response_headers"), dict) else {}
+        extra_ent = dict(flow.get("entities")) if isinstance(flow.get("entities"), dict) else None
+        persisted = web_ops.persist_observation(
+            self.store,
+            self.config.flows_dir,
             target_id=target_id,
-            actor_profile=actor,
-            host=host,
+            actor=actor,
             method=str(flow.get("method", "GET")).upper(),
-            path_shape=canonical_path_shape(f_url),
+            url=f_url,
+            req_headers=req_headers,
+            req_body=str(flow["request_body"]) if flow.get("request_body") is not None else None,
             status=int(flow.get("status", 200)),
+            resp_headers=resp_headers,
+            resp_body=body,
             content_type=flow.get("content_type") or None,
-            body_hash=sha256_text(body),
-            body_len=len(body.encode("utf-8")),
-            flow_file_ref=str(flow_path),
-            entities_json=safe_json_dumps(flow.get("entities", {})),
-            scope_status="in_scope",
-            unreliable=0,
+            flow_payload={"actor": actor, **flow},
+            extra_entities=extra_ent,
+            stitch_workflow=True,
             run_id=run_id,
         )
-        self.store.insert_observation(obs)
-        return flow_id
+        return str(persisted["flow_id"])
 
     def run_action(
         self,
@@ -1579,6 +1595,17 @@ class BountyChromeSubmitter:
         chrome_dir = self.config.bounty_chrome_dir
         if "bounty-chrome" not in str(chrome_dir).replace("\\", "/") and "chromium-dumbass" not in str(chrome_dir).replace("\\", "/"):
             raise PermissionError(f"Refusing non-bounty Chrome profile path: {chrome_dir}")
+
+        # Fail-closed secret check before any report text leaves the host for a bounty platform
+        combined = "\n".join(str(v) for v in (fields or {}).values() if isinstance(v, str) and v)
+        audit = scan_secret_leaks(combined)
+        if not audit["clean"]:
+            return {
+                "status": "blocked_secret_leak",
+                "submission_url": None,
+                "reason": f"Secret check blocked submission: {audit['issue_count']} unredacted secret(s) detected",
+                "secret_audit": audit,
+            }
 
         if platform == "hackerone":
             url = f"https://hackerone.com/{program_handle}/reports/new"

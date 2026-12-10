@@ -10,7 +10,7 @@ running through `WebScopeProxy` against real loopback HTTP & HTTPS upstream serv
    `169.254.169.254` / RFC1918 SSRF are blocked fail-closed with HTTP 403.
 6. WAF signature response triggers `waf_freeze` and short-circuits subsequent requests with HTTP 429 + Retry-After.
 7. `WebSurfaceDriver.role_sandbox()` enables `allowNetwork=True` + `proxyUrl`/`proxyCaFile` for live web roles
-   while keeping `final_gate`/`jury` offline.
+   while keeping `final_gate` offline.
 """
 
 from __future__ import annotations
@@ -272,8 +272,8 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
             # 9. Real Headless Chromium (`agent-browser --proxy`) loads in-scope page through WebScopeProxy!
             ab = Path(cfg.agent_browser_bin)
             if ab.is_file():
-                # Clear WAF freeze on 127.0.0.1 first so browser test runs cleanly
-                proxy.guard._frozen_until.clear()
+                # Clear WAF freeze on 127.0.0.1 (in-memory + SQLite) first so browser test runs cleanly
+                proxy.guard.unfreeze("127.0.0.1")
                 obs_before = len(store.list_observations(tid, limit=500))
                 ab_proc = subprocess.run(
                     [
@@ -676,7 +676,7 @@ def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
             # Part 3: Clean restart/resume (status='scouting', 0 running runs, empty _web_proxies) restores fresh proxy!
             store.set_target_status(tid, "scouting")
             orch2 = Orchestrator(store, ipc, config=cfg, target_ids=[tid], notifier=lambda *a: None)
-            await orch2._check_web_proxies()
+            await orch2._check_runtime_health()
             try:
                 assert tid in orch2._web_proxies and orch2._web_proxies[tid].is_alive()
                 sb = drv.role_sandbox(cfg, store, tid, "web_deep")
@@ -812,6 +812,64 @@ def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path
     finally:
         store.close()
         srv.shutdown()
+
+
+def test_proxy_waf_freeze_persists_to_sqlite_inserts_fact_notifies_discord_and_blocks_gateway(tmp_path: Path) -> None:
+    from hackbot.gateway.server import GatewayHandler
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    alerts: list[tuple[str, dict[str, Any]]] = []
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="waf-share-lab",
+            platform="yeswehack",
+            urls=[up["http_url"]],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            notifier=lambda title, data: alerts.append((title, data)),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                r1 = client.get(f"{up['http_url']}/waf-block")
+                assert r1.status_code == 403
+                # Subsequent request is short-circuited with 429 by the proxy guard
+                r2 = client.get(f"{up['http_url']}/api/ping")
+                assert r2.status_code == 429
+
+            # Shared SQLite waf_freezes table, waf fact, and Discord alert are all recorded
+            active = store.list_active_waf_freezes()
+            assert "127.0.0.1" in active and active["127.0.0.1"] > 0
+            prog_id = str(store.get_target(tid)["program_id"])
+            waf_facts = [f for f in store.search_facts("*", program_id=prog_id, limit=50) if f["fact_kind"] == "waf"]
+            assert len(waf_facts) == 1 and "127.0.0.1" in str(waf_facts[0]["summary"])
+            assert len(alerts) == 1
+            assert alerts[0][0] == "Hackbot WAF Cooldown Triggered"
+            assert alerts[0][1]["host"] == "127.0.0.1" and alerts[0][1]["source"] == "proxy"
+
+            # Separate GatewayHandler reading the same SQLite store immediately enforces the proxy's freeze
+            gw = GatewayHandler(store, config=cfg, notifier=lambda *a: None)
+            assert "127.0.0.1" in gw.guard.frozen_hosts()
+            ok, reason, wait_s = gw.guard.check_and_consume("127.0.0.1", 0.8)
+            assert ok is False and reason == "waf_frozen" and wait_s > 0
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        if "up_ca" in up:
+            up["up_ca"].cleanup()
 
 
 def test_websocket_ws_and_wss_relay_actor_injection_frames_and_signals(tmp_path: Path) -> None:
@@ -1791,3 +1849,36 @@ def test_core_net_rejects_empty_dns_zone_ids_and_unparseable_ips() -> None:
         verify_resolved_host_public("https://zone.example/", resolver=lambda *a, **kw: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("fe80::1%eth0", 443))])
     with pytest.raises(PermissionError):
         verify_resolved_host_public("https://garbage.example/", resolver=lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 443))])
+
+
+def test_proxy_waf_freeze_uses_redacted_core_notify_and_records_target_lockout(tmp_path: Path, monkeypatch: Any) -> None:
+    import time
+    import httpx
+    from hackbot.core import notify as core_notify
+
+    cfg = _make_cfg(tmp_path)
+    cfg.discord_webhook_url = "https://discord.invalid/hook"
+    store = HuntStore(cfg.db_path, config=cfg)
+    sent: list[dict[str, Any]] = []
+
+    def _fake_post(url: str, *, json: dict[str, Any], timeout: float) -> Any:
+        sent.append({"url": url, "json": json})
+        return type("Resp", (), {"is_success": True, "status_code": 204, "text": ""})()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="waf-notify-lab", urls=["https://api.example.com"])["target"]
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=True)
+        proxy.guard.trigger_waf_freeze("api.example.com", target_id=tid, status=429, source="proxy")
+        proxy._record_waf_freeze("api.example.com", 429, reason="HTTP 429 WAF block on api.example.com (/api)")
+
+        assert len(sent) == 1
+        assert "api.example.com" in sent[0]["json"]["content"]
+        assert proxy._record_waf_freeze is not None
+        assert hasattr(core_notify, "dispatch_webhooks")
+        # Verify target_lockouts recorded the WAF freeze interval for this target
+        locked_s = store.total_locked_seconds(tid, 0.0, time.time() + cfg.waf_freeze_seconds + 60.0)
+        assert locked_s >= float(cfg.waf_freeze_seconds) - 2.0
+    finally:
+        store.close()
+

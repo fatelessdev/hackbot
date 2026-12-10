@@ -28,9 +28,9 @@ local IDLE = 45
 local HUES = { "orange", "violet", "emerald", "sky", "rose", "amber", "indigo", "teal" }
 
 -- One hb call: `done(data)`, or `done(nil, why)`. hb prints one JSON object
--- on stdout even when it fails.
-local function hb(args: { string }, done: (data: any, why: string?) -> ())
-	zeron.run("hb", args, { timeout = 60 }):after(function(res: any)
+-- on stdout even when it fails. Optional `opts.stdin` pipes secrets without argv.
+local function hb(args: { string }, done: (data: any, why: string?) -> (), opts: { stdin: string?, timeout: number? }?)
+	zeron.run("hb", args, { timeout = (opts and opts.timeout) or 60, stdin = opts and opts.stdin }):after(function(res: any)
 		local ok, data = pcall(ui.json.decode, res.stdout or "")
 		if ok and type(data) == "table" and data.ok then
 			done(data)
@@ -109,7 +109,6 @@ local ROLE_ORDER = {
 	"Web Broad",
 	"Web Deep",
 	"Verifier",
-	"Jury",
 	"Chainer",
 	"Final Gate",
 }
@@ -225,15 +224,12 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		view:set({ kind = "add" })
 	end
 	local function on_added(d: any)
-		-- Catalog adds return `warnings` (stale catalog, AI policy, import notes); a local folder returns one `warning`.
+		-- Target adds (catalog, manual web, local folder) return `warnings` when readiness notes apply.
 		local notes: { string } = {}
 		if type(d.warnings) == "table" then
 			for _, w in d.warnings do
 				table.insert(notes, tostring(w))
 			end
-		end
-		if type(d.warning) == "string" and d.warning ~= "" then
-			table.insert(notes, d.warning)
 		end
 		last_warning:set(if #notes > 0 then table.concat(notes, "\n") else nil)
 		zeron.toast(if #(d.submodules or {}) > 0 then `Added, with {P.count(#d.submodules, "submodule")} filled` else "Added. Press Start when you're ready.")
@@ -278,7 +274,19 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		local icon: any, ink: any = "shield-check", P.YOU
 		local title, under = w0.title, ""
 		local action: Node
-		if w0.kind == "paused" then
+		if w0.kind == "session_expired" then
+			icon, ink = "danger-triangle", P.STUCK
+			title = `{target_name(w0.target)}: {w0.actor or "actor"} session expired`
+			under = "Refresh credentials to resume hunting"
+			action = Button {
+				"Refresh",
+				tone = "secondary",
+				size = "sm",
+				on_click = function()
+					open_target(w0.target)
+				end,
+			}
+		elseif w0.kind == "paused" then
 			icon, ink = "danger-triangle", P.STUCK
 			title = `{target_name(w0.target)} stopped`
 			under = w0.title
@@ -705,7 +713,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				end, Settings.Section {
 					title = "Waiting for you",
 					Settings.Each(waiting, waiting_row, { key = function(w: any): any
-						return `{w.kind}:{w.report or w.target}`
+						return `{w.kind}:{w.report or w.target}:{w.actor or ""}`
 					end }),
 				}),
 			},
@@ -801,6 +809,27 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	return ui.column {
 		w_full = true,
 		h_full = true,
+		ui.presence(function(): string
+			if data:get() ~= nil and err:get() ~= nil then
+				return err:get() or ""
+			end
+			return ""
+		end, function(why: string): Node
+			if why == "" then
+				return ui.div {}
+			end
+			return ui.div {
+				w_full = true,
+				px = "$space.4",
+				pt = "$space.3",
+				Banner {
+					tone = "warning",
+					title = "Showing last reading — refresh failed",
+					body = why,
+					action = { label = "Try again", on_click = load },
+				},
+			}
+		end, { w_full = true }),
 		ui.presence(function(): string
 			local v = view:get()
 			if data:get() == nil then

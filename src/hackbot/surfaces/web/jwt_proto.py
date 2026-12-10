@@ -9,18 +9,41 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime as dt
 import gzip
 import hashlib
 import hmac
 import io
 import json
 import re
+import time
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+
+from hackbot.core import fs_safe
+from hackbot.core.paths import notes_path
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.core.store import HuntStore
+
+
+def _allowed_roots_from_run(
+    store: "HuntStore | None",
+    run: dict[str, Any] | None,
+    allowed_roots: Iterable[Path | None] | None = None,
+) -> tuple[Path, ...] | None:
+    if allowed_roots is not None:
+        return tuple(Path(r) for r in allowed_roots if r is not None)
+    if store is None or run is None:
+        return None
+    tid = str(run["target_id"])
+    role = str(run["role"])
+    roots: list[Path] = [notes_path(store.config, tid, role, run_id=str(run["run_id"]))]
+    t = store.get_target(tid)
+    if t and t["shared_folder"]:
+        roots.append(Path(str(t["shared_folder"])))
+    return tuple(roots)
 
 _KID_INJECTION = "../../../../dev/null"
 _MAX_JWKS_PARSE_BYTES = 2 * 1024 * 1024
@@ -196,20 +219,47 @@ def extract_jwt_from_session(sess: Any) -> str | None:
 
 
 def describe_session_auth(sess: Any) -> dict[str, Any]:
-    """Return safe, non-secret auth metadata for a `sessions` row (JWT header + claims, NEVER raw signature/secret)."""
+    """Return safe, non-secret auth metadata for a `sessions` row (JWT header + claims + exp status, NEVER raw signature/secret)."""
     tok = extract_jwt_from_session(sess)
     if not tok:
         return {"auth_kind": "opaque"}
     info = jwt_inspect(tok)
     if not info.get("ok"):
         return {"auth_kind": "opaque"}
-    return {
+    claims = info.get("claims") if isinstance(info.get("claims"), dict) else {}
+    flags = list(info.get("flags") or [])
+    out: dict[str, Any] = {
         "auth_kind": "jwt",
         "alg": info.get("alg"),
         "kid": info.get("kid"),
-        "claims": info.get("claims"),
-        "flags": info.get("flags"),
+        "claims": claims,
+        "flags": flags,
     }
+    raw_exp = claims.get("exp")
+    exp_ts: float | None = None
+    if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
+        exp_ts = float(raw_exp)
+    elif isinstance(raw_exp, str) and raw_exp.strip():
+        try:
+            exp_ts = float(raw_exp.strip())
+        except ValueError:
+            exp_ts = None
+    if exp_ts is not None:
+        expires_in_s = int(exp_ts - time.time())
+        is_expired = expires_in_s <= 0
+        if is_expired and "EXPIRED" not in flags:
+            flags.append("EXPIRED")
+        out["expired"] = is_expired
+        out["expires_in_s"] = expires_in_s
+        try:
+            out["expires_at"] = (
+                dt.datetime.fromtimestamp(exp_ts, tz=dt.timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        except (OverflowError, OSError, ValueError):
+            pass
+    return out
 
 
 def jwt_tamper(
@@ -219,11 +269,22 @@ def jwt_tamper(
     claims: dict[str, Any] | None = None,
     pubkey_file: str | None = None,
     jku_url: str | None = None,
+    allowed_roots: Iterable[Path | None] | None = None,
 ) -> dict[str, Any]:
     try:
         header, payload, _sig = _split(token)
     except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"cannot parse JWT: {exc}"}
+
+    resolved_pubkey: Path | None = None
+    if pubkey_file:
+        if allowed_roots is not None:
+            try:
+                resolved_pubkey = fs_safe.resolve_confined_path(pubkey_file, allowed_roots, require_file=True)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"pubkey_file rejected: {exc}"}
+        else:
+            resolved_pubkey = Path(pubkey_file)
 
     variants: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
@@ -245,13 +306,13 @@ def jwt_tamper(
         }
 
     if _want("hs256"):
-        if pubkey_file:
+        if resolved_pubkey is not None:
             try:
-                raw_bytes = Path(pubkey_file).read_bytes()
+                raw_bytes = resolved_pubkey.read_bytes()
                 secret = raw_bytes
                 raw_text = raw_bytes.decode("utf-8", errors="replace")
                 if raw_text.lstrip().startswith("{") and '"keys"' in raw_text:
-                    extracted = _extract_public_keys_from_text(raw_text, str(pubkey_file))
+                    extracted = _extract_public_keys_from_text(raw_text, str(resolved_pubkey))
                     orig_kid = str(header.get("kid") or "").strip()
                     chosen_pem = b""
                     if orig_kid:
@@ -609,14 +670,17 @@ def resolve_target_pubkeys(
             if len(pubkeys) >= 4:
                 break
 
-    if shared_folder is not None and shared_folder.is_dir():
+    if shared_folder is not None and shared_folder.is_dir() and not shared_folder.is_symlink():
         for pattern in ("*.pem", "*jwks*.json"):
             for cand_file in list(shared_folder.glob(pattern))[:4]:
+                if cand_file.is_symlink():
+                    continue
                 try:
+                    safe_cand = fs_safe.resolve_confined_path(cand_file, (shared_folder,), require_file=True)
                     pubkeys.extend(
-                        _extract_public_keys_from_text(cand_file.read_text(encoding="utf-8", errors="replace"), cand_file.name)
+                        _extract_public_keys_from_text(safe_cand.read_text(encoding="utf-8", errors="replace"), safe_cand.name)
                     )
-                except OSError:
+                except (ValueError, OSError):
                     pass
     return pubkeys
 
@@ -705,6 +769,7 @@ def handle_jwt_op(
     *,
     store: "HuntStore | None" = None,
     run: dict[str, Any] | None = None,
+    allowed_roots: Iterable[Path | None] | None = None,
 ) -> dict[str, Any]:
     action = str(payload.get("action", "inspect"))
     # The JWT travels under "jwt": the reserved "token" key is the caller's capability token.
@@ -751,6 +816,7 @@ def handle_jwt_op(
             claims=claims if isinstance(claims, dict) else None,
             pubkey_file=payload.get("pubkey_file"),
             jku_url=jku_url,
+            allowed_roots=_allowed_roots_from_run(store, run, allowed_roots),
         )
     return {"ok": False, "error": f"unknown jwt action {action!r}; use inspect or tamper"}
 
@@ -882,7 +948,7 @@ def _coerce_proto_bytes(
 ) -> tuple[bytes | None, bool, str | None]:
     raw = (data or "").strip()
     if not raw:
-        return None, False, "proto decode requires data (base64/hex payload, file path, or flow_id)"
+        return None, False, "proto decode requires data (base64/hex payload or flow_id)"
     part_norm = (part or "auto").strip().lower()
     if part_norm not in ("auto", "request", "response"):
         return None, False, f"invalid part {part!r}; use auto, request, or response"
@@ -946,16 +1012,6 @@ def _coerce_proto_bytes(
         )
         return raw_out, False, None
 
-    p = Path(raw)
-    if len(raw) < 4096 and p.is_file():
-        file_bytes = p.read_bytes()
-        if grpc_web_text:
-            try:
-                return _decode_grpc_web_text(file_bytes.decode("ascii")), True, None
-            except (UnicodeDecodeError, binascii.Error, ValueError) as exc:
-                return None, True, f"grpc-web-text decode failed: {exc}"
-        return file_bytes, False, None
-
     if grpc_web_text:
         try:
             return _decode_grpc_web_text(raw), True, None
@@ -983,7 +1039,7 @@ def _coerce_proto_bytes(
     try:
         return binascii.unhexlify(hexed), False, None
     except (binascii.Error, ValueError):
-        return None, False, "could not interpret data as base64, hex, a file path, or a flow_id"
+        return None, False, "could not interpret data as base64, hex, or a flow_id"
 
 
 def _normalize_typedef(typedef: dict[str, Any]) -> dict[str, Any]:

@@ -96,7 +96,7 @@ def restrict_tool_ids_for(
     `search_sessions_cli`, `automation-*`, MCP), while `bwrap` (`allowNetwork=False`) physically
     enforces offline roles. `web_search` is omitted for offline roles.
     """
-    offline = role in ("scout_lead", "scout_sub", "final_gate", "jury") or not allow_live_web_tools
+    offline = role in ("scout_lead", "scout_sub", "final_gate") or not allow_live_web_tools
     tools = list(BASE_CLI_TOOLS)
     if offline:
         tools = [t for t in tools if t != "web_search"]
@@ -298,7 +298,6 @@ class HackbotConfig:
     web_broad: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_BROAD", TEST_FLASH_MODEL))
     web_deep: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_DEEP", PROD_OPUS_MODEL))
     verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", PROD_OPUS_MODEL))
-    jury: tuple[str, str] = field(default_factory=lambda: _web_role_default("JURY", TEST_FLASH_MODEL))
     chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", PROD_OPUS_MODEL))
     final_gate: tuple[str, str] = field(default_factory=lambda: _web_role_default("FINAL_GATE", ("agy", "gemini-4-neon-high")))
     web_variant: str = field(
@@ -342,6 +341,9 @@ class HackbotConfig:
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )
+    max_tokens_per_run: int = field(
+        default_factory=lambda: max(0, int(os.environ.get("HACKBOT_MAX_TOKENS_PER_RUN", "0")))
+    )
     # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
     def script_mode_for(self, role: str) -> str:
         if role in ("cartographer", "web_broad"):
@@ -369,6 +371,12 @@ class HackbotConfig:
     otp_imap_user: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_EMAIL", "hackbot-otp@gmail.com"))
     otp_imap_app_password: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_APP_PASSWORD", ""))
     discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
+    slack_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_SLACK_WEBHOOK", ""))
+    generic_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK", ""))
+    generic_webhook_secret: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK_SECRET", ""))
+    notify_min_severity: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_NOTIFY_MIN_SEVERITY", "low").strip().lower() or "low"
+    )
     researcher_handle: str = field(default_factory=lambda: os.environ.get("HACKBOT_RESEARCHER_HANDLE", ""))
 
     # An agent quiet this long in a turn is nudged, then replaced (orchestrator.py).
@@ -387,6 +395,12 @@ class HackbotConfig:
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0
     max_redirect_hops: int = 5
+
+    # Optional opt-in single-flight session reauth hooks (disabled by default; JSON map of "<target_id>:<actor>" or "<actor>" -> {"cmd": [...], "timeout_s": 30, "cooldown_s": 300})
+    session_reauth_hooks_json: str = field(default_factory=lambda: os.environ.get("HACKBOT_SESSION_REAUTH_HOOKS", ""))
+    session_reauth_cooldown_s: float = field(
+        default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_SESSION_REAUTH_COOLDOWN_S", "300")))
+    )
 
     # Host-mediated static analysis (`hb static`)
     hb_cache_root: Path = field(default_factory=lambda: Path(os.environ.get("HACKBOT_CACHE_ROOT", HB_CACHE_ROOT)))

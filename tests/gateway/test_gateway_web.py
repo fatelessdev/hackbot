@@ -178,7 +178,9 @@ def test_v8_compact_receipt_auto_signals_evidence_index_and_file_submission(stor
     })
 
     # File-based candidate submission + candidate amend + overlap advisory
-    md = tmp_path / "cand.md"
+    notes_dir = gw.notes_path("tgt_gw", "web_deep")
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    md = notes_dir / "cand.md"
     md.write_text(
         "---\ntitle: Cross-tenant order read\nat:\n  - GET /v1/orders/{id}\nchecked: Verified negative control\n---\nuser_b reads user_a canary.\n",
         encoding="utf-8",
@@ -453,6 +455,47 @@ def test_obs_list_filter_scans_beyond_latest_500_observations(store: HuntStore, 
     assert found_ids == ["flow_scan_0001", "flow_scan_0000"], f"Filter missed flows older than 500: {found_ids}"
 
 
+def test_shared_sqlite_waf_freeze_and_status_token_budget_telemetry(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.gateway.server import RateAndWafGuard
+
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_status_tok", target_id=tid, role="web_deep")
+    store.update_run_sync("run_status_tok", context_tokens=23456)
+
+    # 1. RateAndWafGuard without a store remains purely in-memory
+    mem_clock = [1000.0]
+    mem_guard = RateAndWafGuard(tmp_cfg, clock=lambda: mem_clock[0])
+    mem_guard.trigger_waf_freeze("Solo.Example.Com")
+    assert mem_guard.frozen_remaining("solo.example.com") == float(tmp_cfg.waf_freeze_seconds)
+    assert store.list_active_waf_freezes(now_epoch=mem_clock[0]) == {}
+
+    # 2. Two independent RateAndWafGuard instances sharing SQLite see each other's UTC-epoch freezes
+    shared_epoch = [1_700_000_000.0]
+    g_proxy = RateAndWafGuard(tmp_cfg, store=store, wall_clock=lambda: shared_epoch[0])
+    g_gw = RateAndWafGuard(tmp_cfg, store=store, wall_clock=lambda: shared_epoch[0])
+    g_proxy.trigger_waf_freeze("API.Example.Com", target_id=tid, status=403, source="proxy")
+    assert g_gw.frozen_remaining("api.example.com") == float(tmp_cfg.waf_freeze_seconds)
+    ok, reason, wait_s = g_gw.check_and_consume("api.example.com", 0.8)
+    assert ok is False and reason == "waf_frozen" and wait_s == float(tmp_cfg.waf_freeze_seconds)
+    assert "api.example.com" in g_gw.frozen_hosts()
+
+    # After cooldown elapses, both guards and SQLite release the freeze
+    shared_epoch[0] += tmp_cfg.waf_freeze_seconds + 1.0
+    assert g_gw.frozen_remaining("api.example.com") == 0.0
+    assert g_gw.frozen_hosts() == {}
+    ok2, reason2, _ = g_gw.check_and_consume("api.example.com", 0.8)
+    assert ok2 is True and reason2 == "ok"
+
+    # 3. _op_status exposes context_tokens and budget for authenticated runs
+    gw = GatewayHandler(store, config=tmp_cfg, notifier=lambda *a: None)
+    host_status = gw.handle_rpc({"op": "status"})
+    assert host_status["ok"] is True and "context_tokens" not in host_status and "budget" not in host_status
+    run_status = gw.handle_rpc({"token": tok, "op": "status"})
+    assert run_status["ok"] is True
+    assert run_status["context_tokens"] == 23456
+    assert run_status["budget"] is not None and run_status["budget"]["budget_m"] == float(tmp_cfg.max_hunt_minutes)
+
+
 def test_gateway_executor_pool_sizing_and_routing(
     store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -465,7 +508,7 @@ def test_gateway_executor_pool_sizing_and_routing(
     assert tmp_cfg.gateway_network_workers == 8
     assert _NETWORK_SYNC_OPS == frozenset({
         "sweep", "probe", "crawl",
-        "js_mirror", "js_decompile", "js_extract",
+        "js_mirror", "js_decompile",
         "oob_new", "oob_poll", "oob_list",
     })
 
@@ -686,10 +729,10 @@ def test_concurrent_rate_limited_sweeps_and_crawls_keep_metadata_under_10ms(
     assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
 
 
-def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
+def test_obs_list_redacts_secrets_for_final_gate_and_avoids_redos(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    """`final_gate` and `jury` must only search redacted bodies in `obs_list`, and pattern matching must be linear-time."""
+    """`final_gate` must only search redacted bodies in `obs_list`, and pattern matching must be linear-time."""
     import gzip
     import time
     from hackbot.core.models import Observation
@@ -697,7 +740,6 @@ def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
 
     _prog, tid = seed_web_target(store)
     tok_fg = seed_run(store, run_id="run_obs_fg", target_id=tid, role="final_gate")
-    tok_jury = seed_run(store, run_id="run_obs_jury", target_id=tid, role="jury")
     tok_hunter = seed_run(store, run_id="run_obs_hunter", target_id=tid, role="web_deep")
 
     jwt_canary = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX3NlY3JldCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
@@ -767,9 +809,9 @@ def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
 
-    # 1. final_gate and jury cannot match redacted password, token, or JWT values via obs_list body_grep,
+    # 1. final_gate cannot match redacted password, token, or JWT values via obs_list body_grep,
     #    while non-sensitive fields in both request and response remain searchable.
-    for role_tok in (tok_fg, tok_jury):
+    for role_tok in (tok_fg,):
         for secret_needle in ("HB_REDACTED_CANARY_X", "REQ_PASS_CANARY_991", "TOK_SECRET_CANARY_777", "SflKxwRJSMeKKF2"):
             res = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": secret_needle})
             assert res["ok"] is True

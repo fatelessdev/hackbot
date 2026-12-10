@@ -674,7 +674,7 @@ def test_h2_packaging_and_install_script_parity() -> None:
 
     assert '"h2>=4.1"' in pyproject_text
     assert 'semgrep slither-analyzer solc-select "h2>=4.1"' in install_text
-    assert 'pyjwt cryptography blackboxprotobuf "h2>=4.1"' in install_text
+    assert 'install -e "${REPO_ROOT}[browser]"' in install_text
     assert '"${REPO_ROOT}/scripts/build-hb-zipapp.sh" "${HB_TOOLS}/bin/hb"' in install_text
     assert "python -m zipapp" not in install_text
 

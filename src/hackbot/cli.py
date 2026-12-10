@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import importlib.util
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,19 +29,21 @@ from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kin
 from hackbot.core.util import safe_json_dumps
 
 
-OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
+OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
-    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
+    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "oob",
+    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "desync", "oob",
     "js", "jwt", "proto", "evidence-index", "session",
 })
-HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
+HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook", "doctor"})
+_OPERATOR_ENV_PREFIXES = ("HACKBOT_", "HB_", "ZERON_")
+_DOCTOR_PYTHON_IMPORTS = ("curl_cffi", "httpx", "yaml", "websockets", "jwt", "cryptography", "blackboxprotobuf")
 BUILD_POLL_S = 0.5
 
 
@@ -68,10 +73,16 @@ class HbClient:
         # A gateway restart unlinks and recreates the socket (systemd RestartSec, a variant bounce). Ride out a
         # brief outage at connect time rather than failing a whole in-flight hunt: retry only before any bytes are
         # sent, so a non-idempotent op (candidate add, verdict) is never silently replayed.
-        try:
-            self.connect_retry_s = float(os.environ.get("HB_CONNECT_RETRY_S", "30"))
-        except ValueError:
-            self.connect_retry_s = 30.0
+        # Host callers without a capability token fast-fail in 2s by default; sandboxed agents retain 30s.
+        default_retry_s = 30.0 if self.cap_token else 2.0
+        raw_retry = os.environ.get("HB_CONNECT_RETRY_S")
+        if raw_retry is None or not raw_retry.strip():
+            self.connect_retry_s = default_retry_s
+        else:
+            try:
+                self.connect_retry_s = float(raw_retry)
+            except ValueError:
+                self.connect_retry_s = default_retry_s
 
     def _timeout_for(self, op: str) -> float:
         """Static jobs may queue behind another job and then run up to their own limit."""
@@ -104,7 +115,12 @@ class HbClient:
             raise HbError("AF_UNIX sockets require Linux/POSIX runtime")
         deadline = time.monotonic() + max(self.connect_retry_s, 0.0)
         delay = 0.25
+        warned = False
         last: str = f"gateway socket not found at {self.socket_path}"
+        hint = (
+            "Run 'hb doctor' or start the gateway with "
+            "'systemctl --user start hackbot-gateway.service' (or 'hb daemon'), or set HB_SOCKET."
+        )
         while True:
             if self.socket_path.exists():
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -117,9 +133,15 @@ class HbClient:
                     last = f"gateway socket error: {exc}"  # listener gone mid-bounce; retry
                 except OSError as exc:
                     sock.close()
-                    raise HbError(f"gateway socket error: {exc}") from exc
+                    raise HbError(f"gateway socket error: {exc}. {hint}", payload={"socket": str(self.socket_path), "hint": hint}) from exc
             if time.monotonic() >= deadline:
-                raise HbError(last)
+                raise HbError(f"{last}. {hint}", payload={"socket": str(self.socket_path), "hint": hint})
+            if not warned:
+                sys.stderr.write(
+                    f"[hb] waiting for gateway socket at {self.socket_path} "
+                    f"(retrying up to {self.connect_retry_s:g}s)...\n"
+                )
+                warned = True
             time.sleep(min(delay, max(deadline - time.monotonic(), 0.0)))
             delay = min(delay * 2, 2.0)
 
@@ -180,9 +202,10 @@ def sweep(
     method: str = "GET",
     actor_owner: str = "user_a",
     actor_probe: str = "user_b",
+    resume: str | None = None,
 ) -> dict[str, Any]:
     return _default_client().call(
-        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe
+        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe, resume=resume
     )
 
 
@@ -192,6 +215,10 @@ def obs_list(*, limit: int = 50) -> dict[str, Any]:
 
 def obs_get(flow_id: str) -> dict[str, Any]:
     return _default_client().call("obs", action="get", flow_id=flow_id)
+
+
+def obs_diff(flow_a: str, flow_b: str, *, raw_headers: bool = False) -> dict[str, Any]:
+    return _default_client().call("obs", action="diff", flow_a=flow_a, flow_b=flow_b, raw_headers=raw_headers)
 
 
 def fact_add(
@@ -260,12 +287,28 @@ def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
     """The gateway's counters and, on the host, the hunt database's targets, runs, candidates and reports."""
     if client.cap_token:  # a worker: what the gateway tells it, nothing more
         return client.call("status")
+    from hackbot.core.export import resolve_report_verdict
     from hackbot.core.store import HuntStore
 
     counters = _gateway_counters(client)
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
+        report_rows: list[dict[str, Any]] = []
+        for r in store.list_reports():
+            verdict = resolve_report_verdict(store, r)
+            report_rows.append(
+                {
+                    "report_id": r["report_id"],
+                    "cand_id": r["cand_id"],
+                    "title": r["title"],
+                    "neon_verdict": r["neon_verdict"],
+                    "operator_status": r["operator_status"],
+                    "severity": str(verdict["severity"]) if verdict is not None and verdict["severity"] else None,
+                    "cvss_vector": str(verdict["cvss_vector"]) if verdict is not None and verdict["cvss_vector"] else None,
+                    "cwe": str(verdict["cwe"]) if verdict is not None and verdict["cwe"] else None,
+                }
+            )
         return {
             "ok": True,
             "vpn_mode": cfg.vpn_mode,
@@ -279,7 +322,7 @@ def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
                 for t in store.list_targets()
                 for c in store.list_candidates(str(t["target_id"]))
             ],
-            "reports": [{k: r[k] for k in ("report_id", "cand_id", "title", "neon_verdict", "operator_status")} for r in store.list_reports()],
+            "reports": report_rows,
             "bootstrap_vdps_cleared": store.count_triaged_bootstrap_vdps(),
         }
     finally:
@@ -299,7 +342,10 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         what = args.sub
         if what == "show":
             counters = _gateway_counters(client)
-            return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
+            frozen = dict(store.list_active_waf_freezes())
+            for host, secs in (counters.get("frozen_hosts") or {}).items():
+                frozen[host] = max(float(frozen.get(host, 0.0)), float(secs))
+            return hq.snapshot(store, cfg, frozen=frozen, gateway=bool(counters))
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
         if what == "finding":
@@ -307,13 +353,19 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "log":
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
-            return hq.retry(cfg)
+            return hq.retry(cfg, target_id=args.target, store=store)
+        if what == "unfreeze":
+            return hq.unfreeze(store, cfg, args.id, host=args.host)
         if what == "retry-filing":
             return hq.retry_filing(store, cfg, args.id)
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
             return hq.set_hunting(store, cfg, args.id, what == "hunt", force=bool(getattr(args, "force", False)))
+        if what == "stop":
+            return hq.stop_target(store, cfg, args.id)
+        if what == "abort":
+            return hq.abort_run(store, cfg, args.id)
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -322,14 +374,38 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
-        if what in ("approve", "hold", "dismiss", "submitted"):
+        if what == "scrub":
+            return hq.scrub_report(store, cfg, args.id)
+        if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
+        if what == "bulk":
+            return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
+        if what == "edit-report":
+            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
+            return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
+        if what == "resume-captcha":
+            return hq.resume_captcha(store, cfg, args.id, retry_filing=bool(getattr(args, "retry", False)))
         if what == "complete-handoff":
             return hq.complete_handoff(store, cfg, str(args.id), url=getattr(args, "url", None))
         if what == "open":
             return hq.open_path(store, cfg, args.id)
         if what == "start":
             return hq.start_loop()
+        if what == "export":
+            raw_cids = args.cand_id or []
+            return hq.export_reports(
+                store,
+                cfg,
+                fmt=args.format,
+                output=args.output,
+                save=bool(getattr(args, "save", False)),
+                target_id=args.target,
+                cand_id=raw_cids[0] if len(raw_cids) == 1 else None,
+                cand_ids=raw_cids if len(raw_cids) > 1 else None,
+                operator_status=args.status,
+                neon_verdict=args.verdict,
+                min_severity=args.min_severity,
+            )
         if what == "add":
             return hq.add_target(store, cfg, Path(args.repo), args.name or "", program_id=args.program)
         if what == "add-web":
@@ -346,11 +422,73 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 headers=_parse_headers(args.header) or None,
                 name=args.name or "",
                 policy_text=args.policy_text or "",
+                policy_file=args.policy_file,
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                ev_score=args.ev_score,
+                freshness_tier=args.freshness_tier,
                 program_id=args.program,
             )
+        if what == "session-set":
+            cookies_val: Any = args.cookies_json
+            headers_val: dict[str, str] = _parse_headers(args.header)
+            jwt_val: str | None = None
+            merge_val = bool(args.merge)
+            probe_val = bool(args.probe)
+            probe_url_val: str | None = args.url
+            if getattr(args, "stdin", False):
+                raw_in = sys.stdin.read().strip()
+                if raw_in:
+                    try:
+                        payload = json.loads(raw_in)
+                    except ValueError as exc:
+                        raise HbError(f"invalid --stdin JSON payload: {exc}") from exc
+                    if not isinstance(payload, dict):
+                        raise HbError("--stdin payload must be a JSON object")
+                    if payload.get("cookies") is not None:
+                        cookies_val = payload["cookies"]
+                    elif payload.get("cookies_json") is not None and str(payload["cookies_json"]).strip():
+                        cookies_val = str(payload["cookies_json"]).strip()
+                    if isinstance(payload.get("headers"), dict):
+                        headers_val.update({str(k): str(v) for k, v in payload["headers"].items()})
+                    raw_hdr = payload.get("header")
+                    if isinstance(raw_hdr, str) and raw_hdr.strip():
+                        headers_val.update(_parse_headers([ln for ln in raw_hdr.splitlines() if ln.strip()]))
+                    elif isinstance(raw_hdr, list):
+                        headers_val.update(_parse_headers([str(x) for x in raw_hdr if str(x).strip()]))
+                    if payload.get("jwt_raw"):
+                        jwt_val = str(payload["jwt_raw"]).strip()
+                    if "merge" in payload:
+                        merge_val = bool(payload["merge"])
+                    if "probe" in payload:
+                        probe_val = bool(payload["probe"])
+                    if payload.get("url"):
+                        probe_url_val = str(payload["url"]).strip()
+            return hq.session_set(
+                store,
+                cfg,
+                args.id,
+                args.actor,
+                cookies=cookies_val,
+                headers=headers_val or None,
+                jwt_raw=jwt_val,
+                merge=merge_val,
+                probe=probe_val,
+                probe_url=probe_url_val,
+            )
+        if what == "session-check":
+            actor_name = getattr(args, "actor_opt", None) or getattr(args, "actor", None)
+            return hq.session_check(
+                store,
+                cfg,
+                args.id,
+                actor=actor_name,
+                probe=bool(args.probe),
+                probe_url=args.url,
+            )
+        if what == "session-delete":
+            return hq.session_delete(store, cfg, args.id, args.actor)
         if what == "verify-policy":
             return hq.verify_web_policy(
                 store,
@@ -454,7 +592,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         raise HbError("hb coverage-hook runs on the host, not in a sandbox")
     from hackbot.core.store import HuntStore
     from hackbot.core.util import parse_iso_ts, utc_now_iso
-    from hackbot.surfaces.registry import driver_for, load_surface_module
+    from hackbot.surfaces.registry import driver_for
 
     try:
         hook = json.loads(sys.stdin.read() or "{}")
@@ -477,7 +615,8 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                 if getattr(args, "socket", None)
                 else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
             )
-            web_cov = load_surface_module("web", "coverage")
+            from hackbot.surfaces.web import coverage as web_cov
+
             if not web_cov.is_gateway_socket_alive(sock_to_check):
                 store.append_event(
                     "web_coverage_gateway_down",
@@ -528,7 +667,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
             return None
         if not lead_sid:
             return None
-        coverage = load_surface_module("code", "coverage")
+        from hackbot.surfaces.code import coverage
         state_path = coverage.state_path(cfg.var_dir, args.target)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -580,8 +719,7 @@ def _build(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig) -> int:
     follows it, or returns its result once it has ended. Returns the command's exit code."""
     import base64
 
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     argv = list(args.command)
     if argv[:1] == ["--"]:
@@ -628,8 +766,7 @@ def _abs(path: str | None) -> str | None:
 
 def _cap_builds_slice(store: Any) -> None:
     """The safety net (spec §3.7): a command run without `hb build` still can't take the machine's last memory."""
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     net = buildrunner.slice_safety_net()
     try:
@@ -774,19 +911,42 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
 def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         raise HbError("hb intake runs on the host, not in an agent sandbox")
-    from hackbot.surfaces.registry import load_surface_module
-
-    intake = load_surface_module("web", "intake")
+    from hackbot.core.store import HuntStore
+    from hackbot.surfaces.web import intake
     if args.sub == "sync":
-        return intake.sync_catalog(cfg)
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            return intake.sync_catalog(cfg, store=store)
+        finally:
+            store.close()
     if args.sub == "search":
-        return intake.search_catalog(
-            cfg,
-            platform=args.platform,
-            bounty_only=args.bounty_only,
-            query=args.query,
-            limit=args.limit,
-        )
+        try:
+            return intake.search_catalog(
+                cfg,
+                platform=args.platform,
+                bounty_only=args.bounty_only,
+                query=args.query,
+                min_bounty=args.min_bounty,
+                min_ev=args.min_ev,
+                freshness=args.freshness,
+                anti_ai=args.anti_ai,
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+    if args.sub == "rescore":
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            return intake.rescore_queued_targets(store, cfg)
+        finally:
+            store.close()
+    if args.sub == "show":
+        try:
+            return intake.show_catalog_program(cfg, args.handle, platform=args.platform)
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
@@ -972,7 +1132,34 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
-def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[str, Any]:
+def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None, cfg: HackbotConfig | None = None) -> dict[str, Any]:
+    if args.sub == "export":
+        if cl is not None and cl.cap_token:
+            raise HbError("hb report export is host-only: not available to agents")
+        from hackbot.core.export import export_reports
+        from hackbot.core.store import HuntStore
+
+        config = cfg or (cl.config if cl is not None else get_config())
+        config.ensure_dirs()
+        store = HuntStore(config.db_path, config=config)
+        try:
+            title = f"Hackbot Security Report — {args.target}" if args.target else "Hackbot Security Report"
+            return export_reports(
+                store,
+                fmt=args.format,
+                output=args.output,
+                target_id=args.target,
+                cand_id=args.cand_id,
+                operator_status=args.status,
+                neon_verdict=args.verdict,
+                min_severity=args.min_severity,
+                title=title,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        finally:
+            store.close()
+
     from hackbot.core.report_lint import FLOW_ID_REF_RE, lint_report_text
 
     if args.sub == "lint":
@@ -1021,10 +1208,22 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
         if args.sub == "list":
             return cl.call("session_list")
         if args.sub == "import":
-            return cl.call("session_import", actor=args.actor, flow_id=args.from_flow)
-        if args.sub == "set":
             if args.actor is not None:
                 target_hint: str | None = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            return cl.call(
+                "session_import",
+                target_id=target_hint,
+                actor=actor,
+                flow_id=args.from_flow,
+                merge=bool(getattr(args, "merge", False)),
+            )
+        if args.sub == "set":
+            if args.actor is not None:
+                target_hint = args.target_or_actor
                 actor = args.actor
             else:
                 target_hint = None
@@ -1043,6 +1242,7 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 actor=actor,
                 cookies=cookies,
                 headers=headers,
+                merge=bool(getattr(args, "merge", False)),
             )
         if args.sub == "check":
             target_hint = args.target
@@ -1054,83 +1254,93 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 "session_check",
                 target_id=target_hint,
                 actor=actor,
+                probe=bool(getattr(args, "probe", False)),
+                url=getattr(args, "url", None),
             )
+        if args.sub == "delete":
+            if args.actor is not None:
+                target_hint = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            return cl.call(
+                "session_delete",
+                target_id=target_hint,
+                actor=actor,
+            )
+        if args.sub == "login":
+            raise HbError("hb session login is host-only (requires headed Browser A on host)")
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
-    from hackbot.core.store import HuntStore, validate_actor_profile
-    from hackbot.gateway.server import normalize_session_credentials
+    from hackbot.core.store import HuntStore
+    from hackbot.runtime import sessions as session_svc
 
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         if args.sub == "list":
-            rows = store.list_sessions(args.target)
-            return {
-                "ok": True,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "expires_at": r["expires_at"],
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+            return session_svc.list_sessions(store, args.target)
         if args.sub == "set":
             if not args.actor:
-                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value]")
-            target_id = args.target_or_actor
-            try:
-                actor = validate_actor_profile(args.actor)
-            except ValueError as exc:
-                raise HbError(str(exc)) from exc
+                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value] [--merge]")
             raw_cookies = sys.stdin.read().strip() if getattr(args, "cookies_stdin", False) else args.cookies_json
-            try:
-                cookies, headers, jwt_raw = normalize_session_credentials(
-                    raw_cookies,
-                    _parse_headers(args.header),
-                )
-            except (ValueError, json.JSONDecodeError) as exc:
-                raise HbError(f"invalid session credentials: {exc}") from exc
-            store.save_session(
-                target_id,
-                actor,
-                cookies=cookies,
-                headers=headers,
-                jwt_raw=jwt_raw,
-                status="valid",
+            res = session_svc.set_session(
+                store,
+                args.target_or_actor,
+                args.actor,
+                cookies_raw=raw_cookies,
+                headers_raw=_parse_headers(args.header),
+                merge=bool(getattr(args, "merge", False)),
             )
-            return {
-                "ok": True,
-                "target_id": target_id,
-                "actor": actor,
-                "status": "valid",
-                "cookie_names": sorted(cookies.keys()),
-                "header_names": sorted(headers.keys()),
-                "has_jwt": bool(jwt_raw),
-            }
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session set failed"))
+            return res
+        if args.sub == "import":
+            if not args.actor:
+                raise HbError("usage on host: hb session import <target> <actor> --from-flow <flow_id> [--merge]")
+            res = session_svc.import_session(
+                store,
+                args.target_or_actor,
+                args.actor,
+                args.from_flow,
+                merge=bool(getattr(args, "merge", False)),
+            )
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session import failed"))
+            return res
         if args.sub == "check":
             if not args.target:
-                raise HbError("usage on host: hb session check <target> [--actor ...]")
-            rows = store.list_sessions(args.target)
-            if args.actor:
-                want = str(args.actor).strip().lower()
-                rows = [r for r in rows if str(r["actor_profile"]).lower() == want]
-            return {
-                "ok": True,
-                "target_id": args.target,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+                raise HbError("usage on host: hb session check <target> [--actor ...] [--probe] [--url ...]")
+            return session_svc.check_sessions(
+                store,
+                args.target,
+                actor=args.actor,
+                probe=bool(getattr(args, "probe", False)),
+                probe_url=getattr(args, "url", None),
+                cfg=cfg,
+            )
+        if args.sub == "delete":
+            if not args.actor:
+                raise HbError("usage on host: hb session delete <target> <actor>")
+            res = session_svc.delete_session(store, args.target_or_actor, args.actor)
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session delete failed"))
+            return res
+        if args.sub == "login":
+            res = session_svc.login_session(
+                store,
+                cfg,
+                args.target,
+                args.actor,
+                url=getattr(args, "url", None),
+                no_wait=bool(getattr(args, "no_wait", False)),
+                probe=bool(getattr(args, "probe", False)),
+                probe_url=getattr(args, "probe_url", None),
+            )
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session login failed"))
+            return res
         raise HbError(f"unknown session subcommand {args.sub!r}")
     finally:
         store.close()
@@ -1177,16 +1387,33 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start", "retry"):
+    for name in ("show", "log", "pause", "resume", "start"):
         hq_sub.add_parser(name)
-    for name in ("target", "rest", "forget", "open"):
+    rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
+    rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
+    for name in ("target", "rest", "stop", "abort", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
+    uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
+    uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
+    uf.add_argument("--host", default=None, help="Specific hostname to unfreeze (default: all frozen hosts)")
     hunt_p = hq_sub.add_parser("hunt", help="Start hunting a target (a finished one reruns on new commits only)")
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold"):
+    for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
+    blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
+    blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
+    blk_hq.add_argument("ids", nargs="+", type=int)
+    blk_hq.add_argument("--reason", default=None)
+    ed_hq = hq_sub.add_parser("edit-report", help="Edit a candidate report's title and/or markdown")
+    ed_hq.add_argument("id", type=int)
+    ed_hq.add_argument("--title", default=None)
+    ed_hq.add_argument("--markdown", default=None)
+    ed_hq.add_argument("--markdown-stdin", action="store_true", help="Read markdown body from stdin")
+    rc_hq = hq_sub.add_parser("resume-captcha", help="Focus/open bounty browser for a CAPTCHA-paused report or retry filing")
+    rc_hq.add_argument("id", type=int)
+    rc_hq.add_argument("--retry", action="store_true", help="Retry automated filing after solving CAPTCHA")
     hq_sub.add_parser("retry-filing", help="Clear a stopped auto-submit and retry filing").add_argument("id", type=int)
     q = hq_sub.add_parser("note")
     q.add_argument("id")
@@ -1202,6 +1429,15 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ch_hq.add_argument("--url", default=None, help="Optional submitted report URL when completing a Browser B filing handoff")
     hq_sub.add_parser("limit").add_argument("n", type=int)
     hq_sub.add_parser("autosubmit", help="File what the final gate approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
+    ex_hq = hq_sub.add_parser("export", help="Export redacted reports (SARIF, JSONL, HTML, or Markdown) without changing status")
+    ex_hq.add_argument("-f", "--format", default="markdown", choices=("sarif", "jsonl", "html", "markdown"))
+    ex_hq.add_argument("-o", "--output", default=None, help="Output file or directory path (omit for JSON content payload)")
+    ex_hq.add_argument("--save", action="store_true", help="Write export to default path under ~/.local/share/hackbot/exports/")
+    ex_hq.add_argument("--target", default=None, help="Filter by target_id")
+    ex_hq.add_argument("--cand-id", type=int, action="append", default=None, help="Filter by candidate id (repeatable)")
+    ex_hq.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
+    ex_hq.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
+    ex_hq.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
@@ -1223,9 +1459,36 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
+    adw.add_argument("--policy-file", default=None, help="Path to local file containing full live program policy text")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
+    adw.add_argument(
+        "--freshness-tier",
+        default=None,
+        choices=("hot", "fresh", "normal", "stale"),
+        help="Explicit freshness tier override (hot|fresh|normal|stale); pins target against catalog rescoring",
+    )
+
+    hq_ss = hq_sub.add_parser("session-set", help="Set or refresh actor credentials for a target (supports --stdin JSON so secrets never appear in argv)")
+    hq_ss.add_argument("id", help="Target id")
+    hq_ss.add_argument("actor", help="Actor profile name (e.g. user_a)")
+    hq_ss.add_argument("--stdin", action="store_true", help="Read JSON payload ({cookies_json, header, headers, jwt_raw, merge, probe, url}) from stdin")
+    hq_ss.add_argument("--cookies-json", default=None)
+    hq_ss.add_argument("-H", "--header", action="append", default=[])
+    hq_ss.add_argument("--merge", action="store_true", help="Merge with existing stored cookies/headers instead of replacing")
+    hq_ss.add_argument("--probe", action="store_true", help="Run a live verification probe after saving")
+    hq_ss.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    hq_sc = hq_sub.add_parser("session-check", help="Inspect or live-probe actor sessions for a target")
+    hq_sc.add_argument("id", help="Target id")
+    hq_sc.add_argument("actor", nargs="?", default=None, help="Optional actor profile name")
+    hq_sc.add_argument("--actor", dest="actor_opt", default=None)
+    hq_sc.add_argument("--probe", action="store_true", help="Send a live GET probe with stored credentials")
+    hq_sc.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    hq_sd = hq_sub.add_parser("session-delete", help="Delete an actor session from a target")
+    hq_sd.add_argument("id", help="Target id")
+    hq_sd.add_argument("actor", help="Actor profile name")
     vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
     vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")
     vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
@@ -1245,6 +1508,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
+
+    _add("doctor", help="Run host preflight diagnostics for socket, env, Python packages, tools, and Zeron IPC token")
 
     # req (first-class scoped HTTP helper via WebScopeProxy)
     rq = _add("req", help="Send one scoped HTTP request via WebScopeProxy and return clean JSON (flow_id, status, headers, body)")
@@ -1278,6 +1543,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pb.add_argument("--header-name", default=None, help="Header name to fuzz with --values")
     pb.add_argument("--values", default=None, help="Comma-separated header values for --header-name")
     pb.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+    pb.add_argument("--resume", default=None, help="Resume an interrupted mutation replay or parameter-mining run from a saved checkpoint_id")
 
     # crawl (authenticated scoped BFS HTML/form/link/schema crawler)
     cr = _add("crawl", help="Authenticated scoped BFS crawler mapping logged-in pages, HTML forms/inputs, and learned OpenAPI schemas")
@@ -1286,11 +1552,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cr.add_argument("--max-pages", type=int, default=25, help="Max pages to crawl (1..50; default: 25)")
     cr.add_argument("--max-depth", type=int, default=2, help="Max BFS link depth (0..3; default: 2)")
 
-    # report lint & cvss
-    rp = _add("report", help="Lint a draft/final vulnerability report before filing")
+    # report lint & export
+    rp = _add("report", help="Lint a draft/final vulnerability report or export host reports")
     rp_sub = rp.add_subparsers(dest="sub", required=True)
     rp_l = rp_sub.add_parser("lint", help="Check report for local paths, pseudo-headers, raw tokens/cookies, or private keys")
     rp_l.add_argument("file", help="Path to markdown report file")
+    rp_e = rp_sub.add_parser("export", help="Export redacted reports as SARIF 2.1.0, JSONL, HTML, or Markdown (host only)")
+    rp_e.add_argument("-f", "--format", default="sarif", choices=("sarif", "jsonl", "html", "markdown"))
+    rp_e.add_argument("-o", "--output", default=None, help="Output file path, directory path (for markdown), or '-' for stdout")
+    rp_e.add_argument("--target", default=None, help="Filter by target_id")
+    rp_e.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    rp_e.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
+    rp_e.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
+    rp_e.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
 
     cv = _add("cvss", help="Compute exact CVSS 3.1 base score and severity band from a vector")
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
@@ -1317,6 +1591,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
+    sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
     rc_race = _add("race", help="Single-packet HTTP/2 or last-byte race burst (<=10 concurrent requests)")
@@ -1347,6 +1622,16 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         default=None,
         help="Path to JSON file containing a list of request objects or {\"requests\":[...], \"sync_mode\":\"...\"}",
     )
+
+    # desync
+    ds = _add("desync", help="Bounded HTTP/1.1 & HTTP/2 protocol framing timing diagnostic (<=2 probes)")
+    ds.add_argument("url")
+    ds.add_argument("--mode", choices=("cl-te", "te-cl", "h2-cl", "h2-te"), default="cl-te")
+    ds.add_argument("-X", "--method", default="POST")
+    ds.add_argument("--actor", default="user_a")
+    ds.add_argument("-H", "--header", action="append", default=[])
+    ds.add_argument("--timeout", type=float, default=None, help="Bounded socket timeout in seconds (0.2..15.0)")
+    ds.add_argument("--probes", type=int, default=1, choices=(1, 2), help="Number of diagnostic probes (1 or 2)")
 
     # oob
     oob = _add("oob", help="Host-managed Interactsh OOB canary allocator, lister & poller")
@@ -1423,6 +1708,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     )
     ob_j.add_argument("flow_id", help="Captured flow_id to inspect for JWTs")
     ob_j.add_argument("--pubkey-flow", default=None, help="Optional flow_id carrying the server PEM/JWKS public key")
+    ob_d = ob_sub.add_parser(
+        "diff",
+        help="Structurally diff two captured flows (JSON keys/values across arrays, HTML blocks/links, and headers)",
+    )
+    ob_d.add_argument("flow_a", help="Baseline flow_id")
+    ob_d.add_argument("flow_b", help="Comparison flow_id")
+    ob_d.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
     _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
@@ -1447,16 +1739,24 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     )
 
     # intake & session
-    itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
+    itk = _add("intake", help="Sync, search, and rescore public bounty-targets-data catalog (host only)")
     itk_sub = itk.add_subparsers(dest="sub", required=True)
-    itk_sub.add_parser("sync")
-    itk_s = itk_sub.add_parser("search")
+    itk_sub.add_parser("sync", help="Download public catalog snapshots, update local diff ledger, and rescore queued targets")
+    itk_s = itk_sub.add_parser("search", help="Search local catalog with EV/freshness/bounty filters")
     itk_s.add_argument("--platform", default=None)
     itk_s.add_argument("--bounty-only", action="store_true")
+    itk_s.add_argument("--min-bounty", type=float, default=None, help="Minimum max_bounty threshold")
+    itk_s.add_argument("--min-ev", type=float, default=None, help="Minimum EV score threshold (0.0..10.0)")
+    itk_s.add_argument("--freshness", default=None, choices=("hot", "fresh", "normal", "stale"), help="Filter by local diff freshness tier")
     itk_s.add_argument("--query", default=None)
+    itk_s.add_argument("--anti-ai", default=None, choices=("allowed", "restricted", "unknown", "prohibited"), help="Filter by Anti-AI policy status")
     itk_s.add_argument("--limit", type=int, default=25)
+    itk_sub.add_parser("rescore", help="Refresh ev_score and freshness_tier for queued unpinned catalog targets")
+    itk_show = itk_sub.add_parser("show", help="Show full catalog entry and untruncated policy text for a program")
+    itk_show.add_argument("handle", help="Program handle or name from synced catalog")
+    itk_show.add_argument("--platform", default=None, choices=("yeswehack", "intigriti", "hackerone", "bugcrowd"))
 
-    ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
+    ses = _add("session", help="Manage actor sessions (list/set/import/check/delete/login; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
     ses_l = ses_sub.add_parser("list")
     ses_l.add_argument("--target", default=None)
@@ -1466,12 +1766,27 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_s.add_argument("--cookies-json", default=None)
     ses_s.add_argument("--cookies-stdin", action="store_true", help="Read cookies JSON object from stdin (zero shell quoting)")
     ses_s.add_argument("-H", "--header", action="append", default=[])
-    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
-    ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
+    ses_s.add_argument("--merge", action="store_true", help="Merge incoming cookies/headers with existing stored credentials")
+    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (sandbox: <actor>; host: <target> <actor>)")
+    ses_i.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
+    ses_i.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
     ses_i.add_argument("--from-flow", required=True, help="Captured login/auth flow_id from hb req / hb obs")
-    ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
+    ses_i.add_argument("--merge", action="store_true", help="Merge imported credentials with existing stored session")
+    ses_c = ses_sub.add_parser("check", help="Inspect or live-probe stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
     ses_c.add_argument("target", nargs="?", default=None, help="Actor name in sandbox (optional), or target_id on host")
     ses_c.add_argument("--actor", default=None)
+    ses_c.add_argument("--probe", action="store_true", help="Send a live GET probe with stored credentials")
+    ses_c.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    ses_d = ses_sub.add_parser("delete", help="Delete a stored actor session (sandbox: hb session delete <actor>; host: hb session delete <target> <actor>)")
+    ses_d.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
+    ses_d.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
+    ses_lg = ses_sub.add_parser("login", help="Interactive Browser A login for an actor via BrowserABroker (host only)")
+    ses_lg.add_argument("target", help="Target id (e.g. tgt_...)")
+    ses_lg.add_argument("actor", help="Actor profile name (e.g. user_a)")
+    ses_lg.add_argument("--url", default=None, help="Optional login URL (defaults to last 2xx or first in-scope URL)")
+    ses_lg.add_argument("--no-wait", action="store_true", help="Return handoff_id immediately without blocking for Enter")
+    ses_lg.add_argument("--probe", action="store_true", help="Run a live --probe verification after syncing cookies")
+    ses_lg.add_argument("--probe-url", default=None, help="Optional URL to probe when --probe is set")
 
     # fact
     fc = _add("fact", help="Read Target Brief, search, or record durable facts (incl. ruled_out / gate dead-ends)")
@@ -1529,7 +1844,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ca_l.add_argument("--status", default=None)
     ca_sub.add_parser("show").add_argument("cand_id", type=int)
 
-    # verdicts (prover/checker/tiebreaker or web_deep/verifier/jury/chainer/final_gate)
+    # verdicts (prover/checker/tiebreaker or web_deep/verifier/chainer/final_gate)
     vd = _add("verdict", help="Record your verdict on a candidate")
     vd.add_argument("cand_id", type=int)
     vd.add_argument("verdict_or_file", help="drop|proved|unproved, OR path to a verdict.md file")
@@ -1605,6 +1920,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     cmd = args.cmd
     if cmd == "daemon":
         return _run_daemon(args.socket, args.allow_local_scope, config)
+    if cmd == "doctor":
+        return _host_doctor(config, cl)
     if cmd == "hq":
         return _host_hq(args, config, cl)
     if cmd == "intake":
@@ -1613,12 +1930,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb stage0 runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import stage0 as st0
 
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
         try:
-            st0 = load_surface_module("web", "stage0")
             return st0.collect_live_stage0(
                 store,
                 config,
@@ -1632,14 +1948,15 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb proxy runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import proxy as proxy_mod
 
         _configure_service_logging("proxy")
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
-        proxy_mod = load_surface_module("web", "proxy")
 
         async def _serve_proxy() -> dict[str, Any]:
+            from hackbot.core.notify import dispatch_webhooks
+
             proxy = proxy_mod.WebScopeProxy(
                 store,
                 config,
@@ -1647,6 +1964,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 host=str(args.host),
                 port=int(args.port),
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
+                notifier=lambda title, detail: dispatch_webhooks(config, title, detail, store=store),
             )
             info = await proxy.start()
             print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)
@@ -1671,7 +1989,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "req":
         return _req_cmd(args)
     if cmd == "report":
-        return _report_cmd(args, cl)
+        return _report_cmd(args, cl, config)
     if cmd == "cvss":
         from hackbot.core import cvss as cvss_mod
 
@@ -1705,6 +2023,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             header_name=args.header_name,
             values=values_list,
             headers=_parse_headers(args.header) or None,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "crawl":
         return cl.call(
@@ -1731,6 +2050,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             path_filter=getattr(args, "path_filter", None),
             field=args.field,
             canary=args.canary,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "race":
         sync_mode = getattr(args, "sync_mode", "auto") or "auto"
@@ -1791,6 +2111,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             count=args.count,
             sync_mode=sync_mode,
         )
+    if cmd == "desync":
+        return cl.call(
+            "desync",
+            url=args.url,
+            mode=args.mode,
+            method=args.method,
+            actor=args.actor,
+            headers=_parse_headers(args.header) or None,
+            timeout=args.timeout,
+            probes=args.probes,
+        )
     if cmd == "oob":
         if args.sub == "new":
             return cl.call("oob_new", label=args.label)
@@ -1820,10 +2151,22 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         )
     if cmd == "proto":
         if args.sub == "decode":
+            data_val = str(args.data or "").strip()
+            if data_val and not data_val.startswith("flow_") and len(data_val) < 4096:
+                p = Path(data_val)
+                if p.is_file():
+                    raw_bytes = p.read_bytes()
+                    if args.grpc_web_text:
+                        try:
+                            data_val = raw_bytes.decode("ascii")
+                        except UnicodeDecodeError as exc:
+                            raise HbError(f"grpc-web-text file {p} is not valid ASCII: {exc}") from exc
+                    else:
+                        data_val = base64.b64encode(raw_bytes).decode("ascii")
             return cl.call(
                 "proto",
                 action="decode",
-                data=args.data,
+                data=data_val,
                 part=args.part,
                 grpc_web_text=bool(args.grpc_web_text),
             )
@@ -1837,6 +2180,14 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             grpc_web_text=bool(args.grpc_web_text),
         )
     if cmd == "obs":
+        if args.sub == "diff":
+            return cl.call(
+                "obs",
+                action="diff",
+                flow_a=args.flow_a,
+                flow_b=args.flow_b,
+                raw_headers=bool(args.raw_headers),
+            )
         if args.sub == "jwt":
             return cl.call(
                 "obs",
@@ -1980,14 +2331,221 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     raise HbError(f"unsupported command {cmd!r}")
 
 
+def _check_executable(bin_spec: str) -> bool:
+    if not bin_spec:
+        return False
+    if os.path.sep in bin_spec or (os.path.altsep and os.path.altsep in bin_spec):
+        p = Path(bin_spec)
+        return p.is_file() and os.access(p, os.X_OK)
+    return shutil.which(bin_spec) is not None
+
+
+def _host_doctor(config: HackbotConfig, cl: HbClient) -> dict[str, Any]:
+    """Host-only preflight check: socket, operator env, Python deps, external tools, and Zeron IPC token."""
+    if cl.cap_token:
+        raise HbError("hb doctor runs on the host, not in an agent sandbox")
+
+    checks: dict[str, dict[str, Any]] = {}
+
+    # 1. Gateway socket reachability (single quick probe, no retry loop)
+    sock_path = cl.socket_path
+    sock_hint = (
+        f"Start the gateway with 'systemctl --user start hackbot-gateway.service' "
+        f"or 'hb daemon', or set HB_SOCKET (checked {sock_path})."
+    )
+    if not hasattr(socket, "AF_UNIX"):
+        checks["gateway_socket"] = {
+            "ok": False,
+            "path": str(sock_path),
+            "detail": "AF_UNIX sockets require Linux/POSIX runtime",
+            "hint": sock_hint,
+        }
+    elif not sock_path.exists():
+        checks["gateway_socket"] = {
+            "ok": False,
+            "path": str(sock_path),
+            "detail": f"socket not found at {sock_path}",
+            "hint": sock_hint,
+        }
+    else:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(1.0)
+            probe.connect(str(sock_path))
+            checks["gateway_socket"] = {
+                "ok": True,
+                "path": str(sock_path),
+                "detail": f"reachable at {sock_path}",
+                "hint": None,
+            }
+        except OSError as exc:
+            checks["gateway_socket"] = {
+                "ok": False,
+                "path": str(sock_path),
+                "detail": f"socket connect failed: {exc}",
+                "hint": sock_hint,
+            }
+        finally:
+            probe.close()
+
+    # 2. ~/.config/hackbot/env keys
+    env_path = Path.home() / ".config" / "hackbot" / "env"
+    if not env_path.is_file():
+        checks["operator_env"] = {
+            "ok": False,
+            "path": str(env_path),
+            "keys": [],
+            "ignored_keys": [],
+            "detail": f"env file not found at {env_path}",
+            "hint": f"Create {env_path} with HACKBOT_*, HB_*, or ZERON_* settings (e.g. HB_SOCKET=/run/hackbot/hb.sock).",
+        }
+    else:
+        loaded_keys: list[str] = []
+        ignored_keys: list[str] = []
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, eq, _val = line.partition("=")
+            key = key.strip()
+            if eq and key.startswith(_OPERATOR_ENV_PREFIXES):
+                loaded_keys.append(key)
+            else:
+                ignored_keys.append(key or line)
+        if ignored_keys:
+            checks["operator_env"] = {
+                "ok": False,
+                "path": str(env_path),
+                "keys": loaded_keys,
+                "ignored_keys": ignored_keys,
+                "detail": f"unrecognized entries in {env_path}: {', '.join(ignored_keys)}",
+                "hint": f"Only HACKBOT_*, HB_*, and ZERON_* KEY=VALUE lines are loaded from {env_path}.",
+            }
+        else:
+            checks["operator_env"] = {
+                "ok": True,
+                "path": str(env_path),
+                "keys": loaded_keys,
+                "ignored_keys": [],
+                "detail": f"loaded {len(loaded_keys)} key(s) from {env_path}",
+                "hint": None,
+            }
+
+    # 3. Required Python runtime imports
+    installed_mods: list[str] = []
+    missing_mods: list[str] = []
+    for mod in _DOCTOR_PYTHON_IMPORTS:
+        if importlib.util.find_spec(mod) is not None:
+            installed_mods.append(mod)
+        else:
+            missing_mods.append(mod)
+    checks["python_imports"] = {
+        "ok": not missing_mods,
+        "installed": installed_mods,
+        "missing": missing_mods,
+        "detail": (
+            f"all {len(installed_mods)} required Python packages importable"
+            if not missing_mods
+            else f"missing Python packages: {', '.join(missing_mods)}"
+        ),
+        "hint": (
+            None
+            if not missing_mods
+            else "Install missing runtime dependencies with 'pip install -e .' (or 'uv pip install -e .') in the hackbot virtualenv."
+        ),
+    }
+
+    # 4. External host tools
+    tool_specs = {
+        "bwrap": config.bwrap_bin,
+        "prlimit": config.prlimit_bin,
+        "agent-browser": config.agent_browser_bin,
+        "subfinder": config.subfinder_bin,
+        "pd-httpx": config.pd_httpx_bin,
+        "katana": config.katana_bin,
+        "gau": config.gau_bin,
+        "interactsh": config.interactsh_bin,
+        "jsluice": config.jsluice_bin,
+        "wakaru": config.wakaru_bin,
+        "ast-grep": config.ast_grep_bin,
+        "semgrep": config.semgrep_bin,
+        "slither": config.slither_bin,
+    }
+    found_tools: list[str] = []
+    missing_tools: list[str] = []
+    for name, bin_spec in tool_specs.items():
+        if _check_executable(bin_spec):
+            found_tools.append(name)
+        else:
+            missing_tools.append(name)
+    checks["external_tools"] = {
+        "ok": not missing_tools,
+        "found": found_tools,
+        "missing": missing_tools,
+        "detail": (
+            f"all {len(found_tools)} external tools available"
+            if not missing_tools
+            else f"missing external tools: {', '.join(missing_tools)}"
+        ),
+        "hint": (
+            None
+            if not missing_tools
+            else "Run deploy/arch/install-arch.sh (or set HACKBOT_*_BIN / AGENT_BROWSER_BIN) to install missing host tools."
+        ),
+    }
+
+    # 5. Zeron IPC token path
+    token_path = config.ipc_token_path
+    token_ok = False
+    token_detail = f"IPC token not found at {token_path}"
+    if token_path.is_file():
+        try:
+            token_text = token_path.read_text(encoding="utf-8", errors="replace").strip()
+            if token_text:
+                token_ok = True
+                token_detail = f"IPC token present at {token_path}"
+            else:
+                token_detail = f"IPC token file is empty at {token_path}"
+        except OSError as exc:
+            token_detail = f"IPC token unreadable at {token_path}: {exc}"
+    checks["zeron_ipc_token"] = {
+        "ok": token_ok,
+        "path": str(token_path),
+        "detail": token_detail,
+        "hint": (
+            None
+            if token_ok
+            else f"Start Zeron daemon-v2 or set ZERON_IPC_TOKEN_PATH / ZERON_DATA_DIR (expected token at {token_path})."
+        ),
+    }
+
+    hints: list[str] = []
+    for name, check in checks.items():
+        if not check["ok"]:
+            hint_text = str(check.get("hint") or check.get("detail") or "")
+            if hint_text:
+                hints.append(hint_text)
+            sys.stderr.write(f"[hb doctor] {name}: {check['detail']} — {hint_text}\n")
+
+    return {
+        "ok": all(c["ok"] for c in checks.values()),
+        "checks": checks,
+        "hints": hints,
+    }
+
+
 def _load_operator_env() -> None:
     """``~/.config/hackbot/env`` for the operator's own hb, as the services read it. Never in an agent's sandbox."""
     path = Path.home() / ".config" / "hackbot" / "env"
     if os.environ.get("HB_CAP_TOKEN") or not path.is_file():
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        key, eq, value = line.strip().partition("=")
-        if eq and key.startswith("HACKBOT_"):
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, eq, value = line.partition("=")
+        key = key.strip()
+        if eq and key.startswith(_OPERATOR_ENV_PREFIXES):
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]  # as systemd's EnvironmentFile reads it
@@ -2006,6 +2564,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         found = airgap.find_token_file(Path.cwd())
         if found is not None:
             cl.cap_token = found.read_text(encoding="utf-8").strip()
+            if cl.cap_token and not os.environ.get("HB_CONNECT_RETRY_S", "").strip():
+                cl.connect_retry_s = 30.0
     try:
         if args.cmd == "build":
             return _build(args, cl, cl.config)
@@ -2020,10 +2580,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(decision) + "\n")
             return 0
         res = dispatch(args, cl)
+        if args.cmd == "report" and getattr(args, "sub", None) == "export" and (not getattr(args, "output", None) or args.output == "-"):
+            content = str(res.get("content", "")) if isinstance(res, dict) else ""
+            sys.stdout.write(content)
+            return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
         out_json = json.dumps(res, ensure_ascii=True) if args.cmd == "crawl" else safe_json_dumps(res)
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
     except HbError as exc:
+        if isinstance(exc.payload, dict) and exc.payload.get("hint"):
+            sys.stderr.write(f"[hb] hint: {exc.payload['hint']}\n")
         sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
         return 1
     except Exception as exc:  # pragma: no cover - defensive CLI JSON guarantee
