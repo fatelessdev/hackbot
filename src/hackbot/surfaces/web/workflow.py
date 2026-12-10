@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
+import fnmatch
 import gzip
 import json
 import re
@@ -44,7 +45,7 @@ from hackbot.surfaces.web.ops import (
     extract_response_artifacts,
     normalize_artifact_value,
 )
-from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS
+from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, _normal_path
 from hackbot.surfaces.web.sweep import _mask_volatile, body_signature, receipt_body
 
 CallerFn = Callable[[str, str, str, Any, dict[str, str] | None], dict[str, Any]]
@@ -147,12 +148,12 @@ def _cache_put(
 
 
 def _is_self_lockout_url(url: str) -> bool:
-    path = (urlparse(url).path or "/").lower()
-    for pat in DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS:
-        prefix = pat.rstrip("*").lower()
-        if path.startswith(prefix):
-            return True
-    return False
+    raw_path = urlparse(url).path if "://" in url else url.split("?", 1)[0].split("#", 1)[0]
+    path = _normal_path(raw_path)
+    return any(
+        fnmatch.fnmatchcase(path, _normal_path(pat).rstrip("/") or "/")
+        for pat in DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS
+    )
 
 
 def _load_flow_raw(flow_file_ref: str | None) -> dict[str, Any]:
