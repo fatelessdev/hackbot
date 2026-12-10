@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.export import export_reports as _core_export_reports
 from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
 from hackbot.core.redact import redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
@@ -537,8 +538,8 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             "id": rep["report_id"],
             "by": ROLES.get(str(rep["written_by"]), ""),
             "self_proved": bool(rep["self_proved"]),
-            "title": rep["polished_title"] or rep["title"],
-            "markdown": rep["polished_markdown"] or rep["markdown"],
+            "title": redact_text(str(rep["polished_title"] or rep["title"])),
+            "markdown": redact_text(str(rep["polished_markdown"] or rep["markdown"])),
             "neon": {"verdict": rep["neon_verdict"], "note": rep["neon_note"] or ""} if rep["neon_verdict"] else None,
             "split": _split(rep),
             "severity": _severity(store, rep),
@@ -602,6 +603,7 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
         store.force_full_reaudit(target_id)
         _mark(store, "You forced a full re-audit", target_id=target_id)
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
+        store.begin_hunt_epoch(target_id)
         store.set_target_status(target_id, "queued")
     settings = read_settings(cfg)
     now = [x for x in settings["hunting"] if x != target_id]
@@ -709,18 +711,16 @@ def forget(store: HuntStore, fact_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
-EXPORT_FORMATS = ("markdown", "sarif", "hackerone", "bugcrowd", "intigriti", "yeswehack")
 _PLATFORM_SUBMIT_URLS = {
     "hackerone": "https://hackerone.com/{handle}/reports/new",
     "bugcrowd": "https://bugcrowd.com/engagements/{handle}/submissions/new",
     "intigriti": "https://app.intigriti.com/programs/{handle}/submit",
     "yeswehack": "https://yeswehack.com/programs/{handle}/report",
 }
-_SARIF_LEVELS = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
 
 
 def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reason: str | None = None, url: str | None = None) -> dict[str, Any]:
-    """A report's buttons: ``approve`` (the report is copied; nothing is submitted), ``hold``, ``dismiss`` (not a bug),
+    """A report's decision buttons: ``approve`` (marks approved without submitting), ``hold``, ``dismiss`` (not a bug),
     ``submitted`` (the person filed it, with its URL), or ``reopen`` (restores pending without auto-submit). Any of them stops the auto-submit timer."""
     rep = store.report_for(int(cand_id))
     if rep is None:
@@ -918,178 +918,48 @@ def resume_captcha(
     return {"ok": True, "report_id": rid, "operator_status": "captcha_paused", "opened": opened, "url": url, "note": note}
 
 
-def _parse_sarif_location(raw: str) -> dict[str, Any]:
-    loc = raw.strip()
-    m = re.match(r"^([^:\s]+):(\d+)$", loc)
-    if m:
-        return {
-            "physicalLocation": {
-                "artifactLocation": {"uri": m.group(1)},
-                "region": {"startLine": int(m.group(2))},
-            }
-        }
-    if re.match(r"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+", loc) or loc.startswith(("http://", "https://", "/")):
-        return {"logicalLocations": [{"name": loc, "kind": "endpoint"}]}
-    return {"physicalLocation": {"artifactLocation": {"uri": loc or "unknown"}}}
-
-
-def _export_item(store: HuntStore, cand_id: int) -> dict[str, Any]:
-    c = store.get_candidate(int(cand_id))
-    if c is None:
-        raise KeyError(f"candidate {cand_id} not found")
-    rep = store.report_for(int(cand_id))
-    verdicts = list(store.list_verdicts(int(cand_id)))
-    proved = None
-    for v in reversed(verdicts):
-        if v["verdict"] == "proved":
-            proved = v
-            break
-    t = store.get_target(str(c["target_id"]))
-    prog = store.get_program(str(t["program_id"])) if t else None
-    raw_title = str((rep["polished_title"] or rep["title"]) if rep else c["title"])
-    raw_md = str((rep["polished_markdown"] or rep["markdown"]) if rep else (c["attacker_story"] or ""))
-    severity = _severity(store, rep) if rep else (str(proved["severity"] or "") if proved else "")
-    cwe = str((proved["cwe"] if proved else "") or "")
-    cvss = str((proved["cvss_vector"] if proved else "") or "")
-    where = [redact_text(str(w)) for w in safe_json_loads(c["locations_json"], [])]
-    return {
-        "id": int(c["cand_id"]),
-        "target": str(c["target_id"]),
-        "program": str(prog["handle"]) if prog else str(c["target_id"]),
-        "platform": str(prog["platform"]) if prog else "",
-        "title": redact_text(raw_title),
-        "markdown": redact_text(raw_md),
-        "story": redact_text(str(c["attacker_story"] or "")),
-        "severity": severity or "medium",
-        "cwe": cwe,
-        "cvss": cvss,
-        "where": where,
-    }
-
-
-def _build_sarif(items: list[dict[str, Any]]) -> dict[str, Any]:
-    rules_by_id: dict[str, dict[str, Any]] = {}
-    results: list[dict[str, Any]] = []
-    for item in items:
-        rule_id = item["cwe"] or f"HB-{item['id']}"
-        level = _SARIF_LEVELS.get(item["severity"].lower(), "warning")
-        if rule_id not in rules_by_id:
-            rule_name = KINDS.get(rule_id, item["title"])
-            tags = [t for t in ("security", item["cwe"], f"severity:{item['severity']}") if t]
-            rules_by_id[rule_id] = {
-                "id": rule_id,
-                "name": re.sub(r"[^A-Za-z0-9_]", "", rule_id) or f"HB{item['id']}",
-                "shortDescription": {"text": rule_name},
-                "defaultConfiguration": {"level": level},
-                "properties": {"tags": tags},
-            }
-        locations = [_parse_sarif_location(w) for w in item["where"]] or [_parse_sarif_location(item["target"])]
-        results.append({
-            "ruleId": rule_id,
-            "level": level,
-            "message": {"text": f"{item['title']}\n\n{item['markdown']}".strip()},
-            "locations": locations,
-            "properties": {
-                "candidateId": item["id"],
-                "target": item["target"],
-                "severity": item["severity"],
-                **({"cvss": item["cvss"]} if item["cvss"] else {}),
-                **({"cwe": item["cwe"]} if item["cwe"] else {}),
-            },
-        })
-    return {
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "Hackbot",
-                        "version": "0.3.0",
-                        "informationUri": "https://github.com/fatelessdev/hackbot",
-                        "rules": list(rules_by_id.values()),
-                    }
-                },
-                "results": results,
-            }
-        ],
-    }
-
-
-def _format_platform_template(fmt: str, item: dict[str, Any]) -> str:
-    where = ", ".join(item["where"]) or item["target"]
-    cwe_line = item["cwe"] or "N/A"
-    cvss_line = item["cvss"] or "N/A"
-    sev_line = item["severity"].capitalize()
-    if fmt == "hackerone":
-        return (
-            f"# {item['title']}\n\n"
-            f"- **Asset:** {where}\n"
-            f"- **Weakness:** {cwe_line}\n"
-            f"- **Severity:** {sev_line} ({cvss_line})\n\n"
-            f"## Summary & Steps to Reproduce\n\n{item['markdown']}\n"
-        )
-    if fmt == "bugcrowd":
-        return (
-            f"# {item['title']}\n\n"
-            f"**Target:** {item['program']} ({where})\n"
-            f"**VRT / CWE:** {cwe_line}\n"
-            f"**Severity:** {sev_line} | **CVSS:** {cvss_line}\n\n"
-            f"## Description & Proof of Concept\n\n{item['markdown']}\n"
-        )
-    if fmt == "intigriti":
-        return (
-            f"# {item['title']}\n\n"
-            f"- **Domain / Endpoint:** {where}\n"
-            f"- **Vulnerability Type:** {cwe_line}\n"
-            f"- **Severity / CVSS:** {sev_line} ({cvss_line})\n\n"
-            f"## Description, PoC & Impact\n\n{item['markdown']}\n"
-        )
-    # yeswehack
-    return (
-        f"# {item['title']}\n\n"
-        f"- **Scope:** {where}\n"
-        f"- **Vulnerability Type (CWE):** {cwe_line}\n"
-        f"- **CVSS:** {cvss_line} ({sev_line})\n\n"
-        f"## Details & Reproduction\n\n{item['markdown']}\n"
-    )
-
-
 def export_reports(
     store: HuntStore,
     cfg: HackbotConfig,
-    cand_ids: list[int],
     *,
     fmt: str = "markdown",
-    out_path: Path | None = None,
+    output: str | Path | None = None,
+    save: bool = False,
+    target_id: str | None = None,
+    cand_id: int | None = None,
+    cand_ids: list[int] | None = None,
+    operator_status: str | None = None,
+    neon_verdict: str | None = None,
+    min_severity: str | None = None,
 ) -> dict[str, Any]:
-    """Export one or more candidate reports as redacted Markdown, SARIF 2.1.0 JSON, or a bounty platform template."""
-    if fmt not in EXPORT_FORMATS:
-        raise ValueError(f"unknown export format {fmt!r}: {', '.join(EXPORT_FORMATS)}")
-    seen: list[int] = []
-    for raw in cand_ids:
-        cid = int(raw)
-        if cid not in seen:
-            seen.append(cid)
-    if not seen:
-        raise ValueError("export requires at least one candidate id")
-    items = [_export_item(store, cid) for cid in seen]
-    out: dict[str, Any] = {"ok": True, "format": fmt, "count": len(items)}
-    if fmt == "sarif":
-        sarif_doc = _build_sarif(items)
-        content = json.dumps(sarif_doc, indent=2) + "\n"
-        out["sarif"] = sarif_doc
-    elif fmt == "markdown":
-        content = "\n---\n\n".join(f"# {it['title']}\n\n{it['markdown']}\n" for it in items)
-    else:
-        content = "\n---\n\n".join(_format_platform_template(fmt, it) for it in items)
-    out["content"] = content
-    if out_path is not None:
-        dest = Path(out_path).expanduser()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
-        out["out"] = str(dest)
-    return out
+    """Read-only export for Hackbot HQ. Never mutates ``operator_status``."""
+    out_target: str | Path | None = output
+    if save and (out_target is None or not str(out_target).strip() or str(out_target).strip() == "-"):
+        norm_fmt = str(fmt or "markdown").strip().lower()
+        exports_dir = cfg.var_dir / "exports"
+        if cand_id is not None and not cand_ids:
+            stem = f"cand-{int(cand_id)}"
+        elif cand_ids and len(cand_ids) == 1 and cand_id is None:
+            stem = f"cand-{int(cand_ids[0])}"
+        elif target_id:
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(target_id)).strip("-") or "target"
+        else:
+            stem = "all-reports"
+        ext_map = {"sarif": ".sarif", "jsonl": ".jsonl", "html": ".html", "markdown": "-markdown"}
+        out_target = exports_dir / f"{stem}{ext_map.get(norm_fmt, f'.{norm_fmt}')}"
+    title = f"Hackbot Security Report — {target_id}" if target_id else "Hackbot Security Report"
+    return _core_export_reports(
+        store,
+        fmt=fmt,
+        output=out_target,
+        target_id=target_id,
+        cand_id=cand_id,
+        cand_ids=cand_ids,
+        operator_status=operator_status,
+        neon_verdict=neon_verdict,
+        min_severity=min_severity,
+        title=title,
+    )
 
 
 def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:

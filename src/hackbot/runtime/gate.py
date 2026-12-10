@@ -183,7 +183,7 @@ class Filer:
         return {"report_id": rid, "operator_status": "auto_submitted_neon", **sub}
 
     def operator_action(self, report_id: str, action: str, *, note: str | None = None, url: str | None = None) -> dict[str, Any]:
-        """HQ's buttons (spec §5): Approve & copy, Hold, Not a bug, Submitted (with URL), Reopen. Any of them stops the timer."""
+        """HQ's decision buttons (spec §5): Approve, Hold, Not a bug, Submitted (with URL), Reopen. Any of them stops the timer."""
         rep = self.store.get_report(report_id)
         if rep is None:
             raise KeyError(f"report {report_id} not found")

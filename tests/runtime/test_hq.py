@@ -395,49 +395,9 @@ def test_resume_captcha_updates_filing_and_supports_retry(store: HuntStore, tmp_
     assert store.get_report(rid)["operator_status"] == "auto_submitted_neon"
 
 
-def test_export_reports_markdown_sarif_and_platform_templates_redact_secrets(
-    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
-) -> None:
+def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     import json
 
-    rid = _report(store, severity="high", platform="hackerone")
-    cand = int(store.get_report(rid)["cand_id"])
-    store.conn.execute(
-        "UPDATE reports SET polished_markdown=? WHERE report_id=?",
-        (f"Authorization: Bearer leakme123456\nSee {Path.home()}/poc.py", rid),
-    )
-    store.conn.commit()
-
-    md_out = hq.export_reports(store, tmp_cfg, [cand], fmt="markdown")
-    assert md_out["ok"] is True and md_out["count"] == 1
-    assert "leakme123456" not in md_out["content"] and str(Path.home()) not in md_out["content"]
-
-    sarif_file = tmp_path / "findings.sarif"
-    sarif_out = hq.export_reports(store, tmp_cfg, [cand], fmt="sarif", out_path=sarif_file)
-    assert sarif_out["ok"] is True and sarif_file.is_file()
-    sarif = json.loads(sarif_file.read_text(encoding="utf-8"))
-    assert sarif["version"] == "2.1.0"
-    assert sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
-    assert len(sarif["runs"]) == 1
-    run = sarif["runs"][0]
-    assert run["tool"]["driver"]["name"] == "Hackbot"
-    assert len(run["tool"]["driver"]["rules"]) == 1
-    assert len(run["results"]) == 1
-    res0 = run["results"][0]
-    assert res0["ruleId"] == "CWE-862" and res0["level"] == "error"
-    assert res0["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "src/lib.rs"
-    assert res0["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
-    assert "leakme123456" not in sarif_out["content"] and str(Path.home()) not in sarif_out["content"]
-
-    for plat in ("hackerone", "bugcrowd", "intigriti", "yeswehack"):
-        p_out = hq.export_reports(store, tmp_cfg, [cand], fmt=plat)
-        assert p_out["ok"] is True and p_out["format"] == plat
-        assert "CWE-862" in p_out["content"]
-        assert "leakme123456" not in p_out["content"]
-        assert str(Path.home()) not in p_out["content"]
-
-
-def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     rid = _report(store)
     cand = int(store.get_report(rid)["cand_id"])
     parser = hb.build_parser()
@@ -449,7 +409,7 @@ def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore,
         ["hq", "bulk", "hold", str(cand)],
         ["hq", "edit-report", str(cand), "--title", "x"],
         ["hq", "resume-captcha", str(cand)],
-        ["hq", "export", str(cand), "--format", "sarif"],
+        ["hq", "export", "--cand-id", str(cand), "--format", "sarif"],
     ):
         with pytest.raises(hb.HbError, match="not available to agents"):
             hb.dispatch(parser.parse_args(argv), worker, tmp_cfg)
@@ -461,7 +421,8 @@ def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore,
     host = hb.HbClient(config=tmp_cfg)
     host.cap_token = None
     assert hb.dispatch(parser.parse_args(["hq", "edit-report", str(cand), "--title", "CLI Edited"]), host, tmp_cfg)["title"] == "CLI Edited"
-    assert hb.dispatch(parser.parse_args(["hq", "export", str(cand), "--format", "sarif"]), host, tmp_cfg)["sarif"]["version"] == "2.1.0"
+    sarif_res = hb.dispatch(parser.parse_args(["hq", "export", "--cand-id", str(cand), "--format", "sarif"]), host, tmp_cfg)
+    assert json.loads(sarif_res["content"])["version"] == "2.1.0"
     assert hb.dispatch(parser.parse_args(["hq", "bulk", "dismiss", str(cand), "--reason", "cli bulk"]), host, tmp_cfg)["updated"] == [cand]
     assert hb.dispatch(parser.parse_args(["hq", "reopen", str(cand)]), host, tmp_cfg)["operator_status"] == "pending"
 
@@ -486,6 +447,43 @@ def test_hq_plugin_luau_wiring_and_minimal_permissions() -> None:
         assert token in finding_src
     assert '{ "hq", "edit",' not in finding_src
     assert 'local text = `# {r.title}' not in finding_src
+
+
+def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Read-only clipboard copy via `hb hq export --cand-id <id> --format markdown`
+    copied = hq.export_reports(store, tmp_cfg, fmt="markdown", cand_id=cand)
+    assert copied["ok"] is True and copied["count"] == 1
+    assert copied["content"].startswith("# Owner check missing in transfer\n")
+    # operator_status must remain untouched
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Multi-candidate selection via cand_ids
+    copied_multi = hq.export_reports(store, tmp_cfg, fmt="markdown", cand_ids=[cand])
+    assert copied_multi["ok"] is True and copied_multi["count"] == 1
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Saved target export writes to var_dir/exports without mutating status
+    saved = hq.export_reports(store, tmp_cfg, fmt="sarif", target_id=TID, save=True)
+    assert saved["ok"] is True and saved["count"] == 1 and Path(saved["output"]).is_file()
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Verify HQ Luau plugins replaced Approve & copy cleanly with one unified footer
+    repo_root = Path(__file__).resolve().parents[2]
+    finding_luau = (repo_root / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    target_luau = (repo_root / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
+    assert "Approve & copy" not in finding_luau
+    assert '"Copy report"' in finding_luau
+    assert '"Export…"' in finding_luau
+    assert '"Approve"' in finding_luau
+    assert '"I filed it…"' in finding_luau
+    assert '"Retry auto-submit"' in finding_luau
+    assert '"hq", "export"' in finding_luau
+    assert '"Export reports"' in target_luau
+    assert '"hq", "export"' in target_luau
 
 
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

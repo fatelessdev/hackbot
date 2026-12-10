@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from hackbot.core.git_safe import SAFE_GIT_ARGS, git_env
 from hackbot.core.models import severity_floor
 from hackbot.core.redact import redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
@@ -305,9 +306,17 @@ def _changed(source: Path, repo: str, old: str, new: str, path_in_repo: str) -> 
     if old == new:
         return False
     done = subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(source / repo), "diff", "--quiet", f"{old}..{new}", "--", path_in_repo],
+        [
+            "git",
+            *SAFE_GIT_ARGS,
+            "-C", str(source / repo),
+            "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+            f"{old}..{new}", "--", path_in_repo,
+        ],
         capture_output=True,
+        env=git_env(),
         timeout=60,
+        check=False,
     )
     return done.returncode != 0  # 1: changed; anything else (unknown commit): treat as changed
 

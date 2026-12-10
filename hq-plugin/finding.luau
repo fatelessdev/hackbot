@@ -13,15 +13,6 @@ local TextArea = require("@ds/text_area")
 local TextField = require("@ds/text_field")
 local status = require("@ds/status")
 
-local EXPORT_FORMATS = {
-	{ key = "markdown", label = "Markdown" },
-	{ key = "sarif", label = "SARIF 2.1.0" },
-	{ key = "hackerone", label = "HackerOne" },
-	{ key = "bugcrowd", label = "Bugcrowd" },
-	{ key = "intigriti", label = "Intigriti" },
-	{ key = "yeswehack", label = "YesWeHack" },
-}
-
 return function(zeron: any, hb: any, P: any): any
 	local function mono(t: string, quiet: boolean?): Node
 		return Text { t, literal = true, style = "mono", tone = if quiet then "tertiary" else "primary", wrap = true }
@@ -376,34 +367,56 @@ return function(zeron: any, hb: any, P: any): any
 					size = "sm",
 					on_click = function()
 						asking:set(false)
+						exporting:set(false)
 						confirming_retry:set(false)
 						filing:set(not filing:peek())
 					end,
 				})
-				table.insert(actions, Button {
-					"Copy report",
-					id = "hackbot-hq-copy",
-					tone = "secondary",
-					size = "sm",
-					busy = is_busy("export"),
-					on_click = function()
-						act({ "hq", "export", tostring(f.id), "--format", "markdown" }, function(data: any)
+			end
+			table.insert(actions, Button {
+				"Copy report",
+				id = "hackbot-hq-copy",
+				tone = "secondary",
+				size = "sm",
+				busy = is_busy("copy"),
+				on_click = function()
+					if busy:peek() then
+						return
+					end
+					busy:set("copy")
+					hb({ "hq", "export", "--cand-id", tostring(f.id), "--format", "markdown" }, function(data: any, why: string?)
+						busy:set(nil)
+						if data and type(data.content) == "string" then
 							local copied = pcall(ui.clipboard.write, data.content)
-							zeron.toast(if copied then "Redacted report copied." else "The clipboard didn't take it")
-						end)
-					end,
-				})
-			elseif open then
+							zeron.toast(if copied then "Report copied." else "Couldn't write to the clipboard")
+						else
+							zeron.toast(why or "Couldn't export report")
+						end
+					end)
+				end,
+			})
+			table.insert(actions, Button {
+				"Export…",
+				id = "hackbot-hq-export",
+				tone = "secondary",
+				size = "sm",
+				on_click = function()
+					asking:set(false)
+					filing:set(false)
+					confirming_retry:set(false)
+					exporting:set(not exporting:peek())
+				end,
+			})
+			if open then
 				table.insert(actions, Button {
-					"Approve & copy",
+					"Approve",
 					id = "hackbot-hq-approve",
 					tone = if r.operator == "captcha_paused" or r.split then "secondary" else "primary",
 					size = "sm",
 					busy = is_busy("approve"),
 					on_click = function()
-						act({ "hq", "approve", tostring(f.id) }, function(data: any)
-							local copied = pcall(ui.clipboard.write, data.report)
-							zeron.toast(if copied then "Redacted report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
+						act({ "hq", "approve", tostring(f.id) }, function()
+							zeron.toast("Approved. Nothing was submitted.")
 						end)
 					end,
 				})
@@ -419,6 +432,7 @@ return function(zeron: any, hb: any, P: any): any
 						if interrupted then
 							asking:set(false)
 							filing:set(false)
+							exporting:set(false)
 							confirming_retry:set(not confirming_retry:peek())
 						else
 							do_retry()
@@ -448,6 +462,7 @@ return function(zeron: any, hb: any, P: any): any
 					size = "sm",
 					on_click = function()
 						filing:set(false)
+						exporting:set(false)
 						confirming_retry:set(false)
 						asking:set(not asking:peek())
 					end,
@@ -461,6 +476,7 @@ return function(zeron: any, hb: any, P: any): any
 					size = "sm",
 					on_click = function()
 						asking:set(false)
+						exporting:set(false)
 						confirming_retry:set(false)
 						filing:set(not filing:peek())
 					end,
@@ -476,32 +492,6 @@ return function(zeron: any, hb: any, P: any): any
 					on_click = function()
 						act({ "hq", "reopen", tostring(f.id) }, function()
 							zeron.toast("Reopened for review (auto-submit cleared)")
-						end)
-					end,
-				})
-			end
-			table.insert(actions, Button {
-				"Export…",
-				id = "hackbot-hq-export",
-				tone = "ghost",
-				size = "sm",
-				on_click = function()
-					exporting:set(not exporting:peek())
-				end,
-			})
-			local export_btns: { Node } = {}
-			for _, ef in EXPORT_FORMATS do
-				table.insert(export_btns, Button {
-					ef.label,
-					id = `hackbot-hq-export-{ef.key}`,
-					tone = "secondary",
-					size = "sm",
-					busy = is_busy("export"),
-					on_click = function()
-						act({ "hq", "export", tostring(f.id), "--format", ef.key }, function(data: any)
-							local copied = pcall(ui.clipboard.write, data.content)
-							exporting:set(false)
-							zeron.toast(if copied then `Copied redacted {ef.label}` else "Exported, but clipboard write failed")
 						end)
 					end,
 				})
@@ -600,7 +590,59 @@ return function(zeron: any, hb: any, P: any): any
 					gap = "$space.2",
 					items = "center",
 					flex_wrap = true,
-					table.unpack(export_btns),
+					P.caption("Export as"),
+					Button {
+						"SARIF",
+						id = "hackbot-hq-export-sarif",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "sarif", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved SARIF to {data.output}`)
+							end)
+						end,
+					},
+					Button {
+						"JSONL",
+						id = "hackbot-hq-export-jsonl",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "jsonl", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved JSONL to {data.output}`)
+							end)
+						end,
+					},
+					Button {
+						"HTML",
+						id = "hackbot-hq-export-html",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "html", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved HTML to {data.output}`)
+							end)
+						end,
+					},
+					Button {
+						"Markdown",
+						id = "hackbot-hq-export-markdown",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "markdown", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved Markdown to {data.output}`)
+							end)
+						end,
+					},
 				}),
 				if #actions > 0
 					then ui.row {
