@@ -344,6 +344,64 @@ def test_proxy_blocks_metadata_ip_when_local_scope_disabled(tmp_path: Path) -> N
         store.close()
 
 
+def test_proxy_allows_path_scoped_https_and_blocks_root_and_excluded_paths(tmp_path: Path) -> None:
+    """Path-scoped HTTPS target must pass CONNECT via check_host, return 200 on allowed paths,
+    and enforce full path scope + path exclusions inside _forward_http (returning 403 without hitting upstream)."""
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="path-scoped-https",
+            urls=[f"{up['https_url']}/app"],
+            excludes=[f"{up['https_url']}/app/admin", "localhost"],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_verify_tls=False,
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+            with httpx.Client(proxy=proxy.url, verify=tls_ctx, timeout=10.0) as client:
+                # Allowed path under /app succeeds with 200
+                r_ok = client.get(f"{up['https_url']}/app/orders")
+                assert r_ok.status_code == 200
+                assert r_ok.json()["path"] == "/app/orders"
+
+                # Root path is outside /app and must be rejected with 403 inside _forward_http
+                r_root = client.get(f"{up['https_url']}/")
+                assert r_root.status_code == 403
+                assert "scope_denied" in r_root.text
+
+                # Path-scoped exclusion under /app/admin must be rejected with 403 inside _forward_http
+                r_excl = client.get(f"{up['https_url']}/app/admin")
+                assert r_excl.status_code == 403
+                assert "scope_denied" in r_excl.text
+
+                r_excl_sub = client.get(f"{up['https_url']}/app/admin/users")
+                assert r_excl_sub.status_code == 403
+                assert "scope_denied" in r_excl_sub.text
+
+            # Verify upstream only saw the allowed /app/orders request
+            seen_paths = [h["path"] for h in up["in_hits"]]
+            assert seen_paths == ["/app/orders"]
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()
+
+
 def test_p0_1_in_sandbox_session_set_check_and_zero_ambient_cookie_leak(tmp_path: Path) -> None:
     """P0.1 verification:
     1) Upstream `Set-Cookie` (e.g. Bob signup) NEVER contaminates WebScopeProxy's shared httpx client.

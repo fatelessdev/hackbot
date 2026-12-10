@@ -125,12 +125,19 @@ def _tool_available(path: str) -> bool:
     return bool(path) and (Path(path).exists() or shutil.which(path) is not None)
 
 
-def _run_offline(handler: "GatewayHandler", argv: list[str], *, ro_binds: list[tuple[str, str]] | None = None, timeout_s: float = 120.0) -> tuple[str, str]:
+def _run_offline(
+    handler: "GatewayHandler",
+    argv: list[str],
+    *,
+    ro_binds: list[tuple[str, str]] | None = None,
+    rw_binds: list[tuple[str, str]] | None = None,
+    timeout_s: float = 120.0,
+) -> tuple[str, str]:
     """Run an offline decompiler tool inside `bwrap --unshare-all` (no network); returns (stdout, stderr)."""
     from hackbot.gateway import hostexec
     from hackbot.gateway.server import run_coro_blocking
 
-    wrapped, env = hostexec.wrap_offline_argv(handler.config, argv, ro_binds=ro_binds or [])
+    wrapped, env = hostexec.wrap_offline_argv(handler.config, argv, ro_binds=ro_binds or [], rw_binds=rw_binds or [])
     res = run_coro_blocking(handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s))
     return res.stdout.decode("utf-8", errors="replace"), res.stderr.decode("utf-8", errors="replace")
 
@@ -265,7 +272,13 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
         unbundled = False
         if _tool_available(handler.config.wakaru_bin):
             try:
-                _run_offline(handler, [handler.config.wakaru_bin, "unpacker", str(base), "--output", str(out_dir / "wakaru")], ro_binds=[(str(base), str(base))])
+                wakaru_out = safe_mkdir(shared, out_dir / "wakaru")
+                _run_offline(
+                    handler,
+                    [handler.config.wakaru_bin, "unpacker", str(base), "--output", str(wakaru_out)],
+                    ro_binds=[(str(base), str(base))],
+                    rw_binds=[(str(wakaru_out), str(wakaru_out))],
+                )
                 unbundled = True
             except Exception as exc:  # pragma: no cover - defensive
                 unknowns.append(f"wakaru unbundle failed: {exc}")
