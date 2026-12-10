@@ -61,14 +61,15 @@ def test_hq_shows_the_queue_reports_and_what_waits_for_you(store: HuntStore, tmp
 
 def test_a_paused_target_says_why(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _report(store)
-    store.set_target_status(TID, "paused")
-    hq.write_heartbeat(tmp_cfg, paused={TID: "agent 2's turn failed: 429"})
+    store.pause_target(TID, "agent 2's turn failed: 429")
+    hq.write_heartbeat(tmp_cfg)
     s = hq.snapshot(store, tmp_cfg)
     assert s["targets"][0]["paused"] == "agent 2's turn failed: 429"
     assert ("paused", "agent 2's turn failed: 429") in [(w["kind"], w["title"]) for w in s["waiting"]]
 
-    # Without a specific heartbeat reason, error-stopped targets fall back to "Stopped" (not "Paused").
-    hq.write_heartbeat(tmp_cfg, paused={})
+    # Without a specific pause lockout reason, error-stopped targets fall back to "Stopped" (not "Paused").
+    store.close_lockouts(TID, kind="paused")
+    hq.write_heartbeat(tmp_cfg)
     store.append_event("target_paused", {"target_id": TID})
     s_fallback = hq.snapshot(store, tmp_cfg)
     assert s_fallback["targets"][0]["paused"] == "Stopped"

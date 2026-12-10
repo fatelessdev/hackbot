@@ -168,20 +168,31 @@ class CodeSurfaceDriver:
         t = orch.store.get_target(target_id)
         if t is None:
             return False
-        orch.paused_why.pop(target_id, None)
-        orch.store.set_target_status(target_id, "verifying" if t["scout_ended_at"] else "scouting")
-        roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
-        for role in roles:
-            run = orch.store.live_run(target_id, role)
-            if run is None:
-                if role != "tiebreaker":  # agent 4 starts when a candidate needs it
-                    orch.new_run(target_id, role)
-            elif run["role"] == "scout_lead":
-                orch.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
-            elif run["current_cand_id"] is not None:
-                n = run["current_cand_id"]
-                orch.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
-        orch.store.append_event("target_resumed", {"target_id": target_id})
+        prior = t["paused_from_status"] if "paused_from_status" in t.keys() and t["paused_from_status"] else None
+        if prior in ("queued", "scouting", "verifying", "chaining"):
+            restored = str(prior)
+        else:
+            restored = "verifying" if t["scout_ended_at"] else "scouting"
+        orch.store.resume_target_status(target_id, restored, cleared_by="operator")
+        if restored != "queued":
+            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
+            for role in roles:
+                run = orch.store.live_run(target_id, role)
+                if run is None:
+                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
+                        orch.new_run(target_id, role)
+                elif run["role"] == "scout_lead":
+                    orch.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+                elif run["current_cand_id"] is not None:
+                    n = run["current_cand_id"]
+                    orch.post(
+                        run,
+                        f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.",
+                    )
+        orch.store.append_event(
+            "target_resumed",
+            {"target_id": target_id, "surface_type": str(t["surface_type"]), "status": restored},
+        )
         return True
 
     def on_run_turn_end(self, orch: Any, run: Any, assistant_output: str) -> None:
@@ -384,6 +395,10 @@ class CodeSurfaceDriver:
         for role in CODE_AGENT_ROLES:
             folder = work_path(cfg, target_id, role).parent
             workcopy.remove(folder, work_root=cfg.work_dir)
+
+    def proxy_control_paths(self, cfg: "HackbotConfig", target_id: str) -> tuple[Path, Path] | None:
+        del cfg, target_id
+        return None
 
     def head_shas(self, source_path: str | Path) -> dict[str, str]:
         return workcopy.head_shas(str(source_path))

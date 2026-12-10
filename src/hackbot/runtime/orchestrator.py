@@ -225,8 +225,12 @@ class Orchestrator:
         self._recovered = False
         self._web_proxies: dict[str, Any] = {}
         self._proxy_wrapup_deadlines: dict[str, float] = {}
-        self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
+
+    @property
+    def paused_why(self) -> dict[str, str]:
+        """Current pause reasons backed directly by SQLite `target_lockouts` (single source of truth)."""
+        return self.store.paused_reasons()
 
     def _hydrate_sync_state(self) -> None:
         for run in self.store.list_runs(status="running"):
@@ -268,8 +272,7 @@ class Orchestrator:
             self._recover_starts()
             self._recovered = True
         self._follow()
-        paused = {str(t["target_id"]): self.paused_why.get(str(t["target_id"]), "") for t in self.store.list_targets(status="paused")}
-        hq.write_heartbeat(self.cfg, paused=paused)
+        hq.write_heartbeat(self.cfg)
         # §3.7 #9: skip `list_sessions()` when paused with 0 active runs.
         active_runs = self.store.list_runs(status="running")
         if not self.hunting and not active_runs:
@@ -298,7 +301,7 @@ class Orchestrator:
         now = hq.read_settings(self.cfg)
         if now["retry"] != self._retry:
             self._retry = now["retry"]
-            self.resume()
+            self.resume(target_id=now.get("retry_target"))
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
 
@@ -494,9 +497,17 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
-    def resume(self) -> None:
-        """HQ's "Try again": paused targets go on where they stopped via their SurfaceDriver."""
-        for t in self.store.list_targets(status="paused"):
+    def resume(self, target_id: str | None = None) -> None:
+        """HQ's "Try again": dispatch paused target(s) through `SurfaceDriver.resume_target()`."""
+        clean_tid = (target_id or "").strip() or None
+        if clean_tid is not None:
+            t = self.store.get_target(clean_tid)
+            if t is None or str(t["status"]) != "paused":
+                return
+            targets = [t]
+        else:
+            targets = self.store.list_targets(status="paused")
+        for t in targets:
             tid = str(t["target_id"])
             surface = str(t["surface_type"])
             if not has_driver(surface):
@@ -522,8 +533,7 @@ class Orchestrator:
     def _pause(self, target_id: str, why: str) -> None:
         """Never switch models quietly after a failure (a quota, a provider error): stop the target and say so."""
         log.error("target_paused target=%s why=%s", target_id, why)
-        self.store.set_target_status(target_id, "paused")
-        self.paused_why[target_id] = why
+        self.store.pause_target(target_id, why)
         self.store.append_event("target_paused", {"target_id": target_id, "why": why})
         self.notifier("Hackbot paused a target", {"target_id": target_id, "why": why})
 

@@ -25,14 +25,17 @@ import collections
 import contextlib
 import datetime as dt
 import gzip
+import hmac
 import http.cookiejar
 import ipaddress
 import json
 import logging
 import os
+import secrets
 import socket
 import ssl
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -642,11 +645,30 @@ def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope
     }
 
 
-def proxy_state_path(cfg: "HackbotConfig", target_id: str) -> Path:
+def _validate_target_id_segment(target_id: str, *, label: str) -> str:
     tid = str(target_id or "").strip()
     if not tid or "/" in tid or "\\" in tid or ".." in tid or tid in (".", ".."):
-        raise ValueError(f"invalid target_id for proxy state: {target_id!r}")
+        raise ValueError(f"invalid target_id for {label}: {target_id!r}")
+    return tid
+
+
+def proxy_state_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    tid = _validate_target_id_segment(target_id, label="proxy state")
     return proxy_state_dir(cfg) / f"{tid}.json"
+
+
+def proxy_control_dir(cfg: "HackbotConfig") -> Path:
+    return cfg.var_dir / "run"
+
+
+def proxy_control_socket_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    tid = _validate_target_id_segment(target_id, label="proxy control socket")
+    return proxy_control_dir(cfg) / f"{tid}.proxy.ctl.sock"
+
+
+def proxy_control_token_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    tid = _validate_target_id_segment(target_id, label="proxy control token")
+    return proxy_control_dir(cfg) / f"{tid}.proxy.ctl.token"
 
 
 # --------------------------------------------------------------------------- WebScopeProxy
@@ -664,10 +686,11 @@ class WebScopeProxy:
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] | None = None,
         upstream_verify_tls: bool = True,
+        notifier: Callable[[str, dict[str, Any]], None] | None = None,
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
     ) -> None:
-        from hackbot.gateway.server import RateAndWafGuard
+        from hackbot.gateway.server import RateAndWafGuard, send_discord_webhook
 
         self.store = store
         self.cfg = cfg
@@ -678,6 +701,9 @@ class WebScopeProxy:
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self.upstream_verify_tls = upstream_verify_tls
+        self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (
+            lambda title, detail: send_discord_webhook(cfg.discord_webhook_url, title, detail)
+        )
         self.stream_idle_timeout_s = max(0.05, float(stream_idle_timeout_s))
 
         t = store.get_target(target_id)
@@ -706,6 +732,10 @@ class WebScopeProxy:
         self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
+        self._ctl_server: asyncio.AbstractServer | None = None
+        self._ctl_token: str = ""
+        self.control_socket_path: Path = proxy_control_socket_path(cfg, target_id)
+        self._ctl_token_path: Path = proxy_control_token_path(cfg, target_id)
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
 
@@ -746,6 +776,37 @@ class WebScopeProxy:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
+        # Bind host-only 0600 Unix control socket in 0700 `<var_dir>/run` (outside all bwrap sandbox mounts)
+        # with a host-only 0600 random token so sandboxed agents can neither reach nor unfreeze WAF locks.
+        ctl_dir = proxy_control_dir(self.cfg)
+        ctl_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ctl_dir, 0o700)
+        with contextlib.suppress(OSError):
+            self.control_socket_path.unlink(missing_ok=True)
+        self._ctl_token = secrets.token_hex(24)
+        self._ctl_token_path.write_text(self._ctl_token, encoding="utf-8")
+        os.chmod(self._ctl_token_path, 0o600)
+        ctl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            ctl_raw = str(self.control_socket_path)
+            if len(os.fsencode(ctl_raw)) >= 104 and hasattr(os, "O_DIRECTORY") and Path("/proc/self/fd").is_dir():
+                dfd = os.open(str(self.control_socket_path.parent), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    ctl_sock.bind(f"/proc/self/fd/{dfd}/{self.control_socket_path.name}")
+                finally:
+                    os.close(dfd)
+            else:
+                ctl_sock.bind(ctl_raw)
+            os.chmod(self.control_socket_path, 0o600)
+            ctl_sock.listen(64)
+            ctl_sock.setblocking(False)
+            self._ctl_server = await asyncio.start_unix_server(
+                self._handle_control_client,
+                sock=ctl_sock,
+            )
+        except Exception:
+            ctl_sock.close()
+            raise
         # Persist proxy metadata exclusively in host-owned `<var_dir>/proxies/<target_id>.json` (0o700 dir)
         # and point `ca_bundle` at the host-owned CA bundle (`0o644`) outside all agent `writableRoots`.
         state_dir = proxy_state_dir(self.cfg)
@@ -756,6 +817,7 @@ class WebScopeProxy:
             "ok": True,
             "target_id": self.target_id,
             "proxy_url": self.url,
+            "control_socket": str(self.control_socket_path),
             "pid": os.getpid(),
             "ca_cert": str(self.ca.cert_path),
             "ca_bundle": str(self.ca_bundle),
@@ -766,12 +828,19 @@ class WebScopeProxy:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(info, indent=2, sort_keys=True))
         os.chmod(state_file, 0o600)
-        self.store.append_event("web_proxy_started", {"target_id": self.target_id, "proxy_url": self.url, "pid": os.getpid()})
-        log.info("web_proxy_started target=%s url=%s pid=%d", self.target_id, self.url, os.getpid())
+        self.store.append_event(
+            "web_proxy_started",
+            {"target_id": self.target_id, "proxy_url": self.url, "control_socket": str(self.control_socket_path), "pid": os.getpid()},
+        )
+        log.info("web_proxy_started target=%s url=%s ctl=%s pid=%d", self.target_id, self.url, self.control_socket_path, os.getpid())
         return info
 
     async def stop(self) -> None:
-        was_running = self._server is not None
+        was_running = self._server is not None or self._ctl_server is not None
+        if self._ctl_server is not None:
+            self._ctl_server.close()
+            await self._ctl_server.wait_closed()
+            self._ctl_server = None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -780,10 +849,118 @@ class WebScopeProxy:
             await self._client.aclose()
             self._client = None
         with contextlib.suppress(OSError):
+            self.control_socket_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self._ctl_token_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
             proxy_state_path(self.cfg, self.target_id).unlink(missing_ok=True)
         self.ca.cleanup()
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
+
+    def _notify(self, title: str, payload: dict[str, Any]) -> None:
+        try:
+            self.notifier(title, payload)
+        except Exception as exc:
+            log.warning("proxy_notify_failed target=%s title=%s error=%s", self.target_id, title, exc)
+
+    def _record_waf_freeze(self, host: str, status: int, *, reason: str) -> None:
+        now_iso = utc_now_iso()
+        expires_iso = utc_now_iso(self.cfg.waf_freeze_seconds)
+        self.store.open_lockout(
+            self.target_id,
+            "waf_freeze",
+            scope_key=host.lower(),
+            reason=reason,
+            started_at=now_iso,
+            expires_at=expires_iso,
+        )
+        self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+        self._notify(
+            "Hackbot WAF Cooldown Triggered",
+            {
+                "target_id": self.target_id,
+                "host": host,
+                "status": status,
+                "freeze_s": self.cfg.waf_freeze_seconds,
+                "source": "proxy",
+            },
+        )
+
+    def _verify_control_peer(self, writer: asyncio.StreamWriter, token: str) -> tuple[bool, str]:
+        if hasattr(socket, "SO_PEERCRED"):
+            raw_sock = writer.get_extra_info("socket")
+            if raw_sock is not None:
+                try:
+                    cred = raw_sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                    _pid, uid, _gid = struct.unpack("3i", cred)
+                    if uid != os.getuid():
+                        return False, "unauthorized: peer uid mismatch"
+                except OSError:
+                    pass
+        if not self._ctl_token or not token or not hmac.compare_digest(token, self._ctl_token):
+            return False, "unauthorized: host-only control token required"
+        return True, "ok"
+
+    async def _handle_control_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            req = safe_json_loads(line.decode("utf-8", errors="replace").strip(), None)
+            if not isinstance(req, dict):
+                reply: dict[str, Any] = {"ok": False, "error": "invalid JSON request"}
+            else:
+                ok_auth, auth_err = self._verify_control_peer(writer, str(req.get("token") or ""))
+                if not ok_auth:
+                    reply = {"ok": False, "error": auth_err}
+                else:
+                    cmd = str(req.get("cmd") or req.get("op") or "").strip().lower()
+                    if cmd == "status":
+                        reply = {
+                            "ok": True,
+                            "target_id": self.target_id,
+                            "proxy_url": self.url,
+                            "control_socket": str(self.control_socket_path),
+                            "frozen_hosts": self.guard.frozen_hosts(),
+                        }
+                    elif cmd == "unfreeze":
+                        host_raw = req.get("host")
+                        norm_host = str(host_raw).strip().lower() if host_raw and str(host_raw).strip() else None
+                        unfrozen = self.guard.unfreeze(norm_host)
+                        if norm_host:
+                            self.store.close_lockouts(
+                                self.target_id,
+                                kind="waf_freeze",
+                                scope_key=norm_host,
+                                cleared_by="operator",
+                            )
+                        else:
+                            self.store.close_lockouts(
+                                self.target_id,
+                                kind="waf_freeze",
+                                cleared_by="operator",
+                            )
+                        self.store.append_event(
+                            "waf_unfrozen",
+                            {"target_id": self.target_id, "hosts": unfrozen, "host_filter": norm_host, "via": "proxy_ctl"},
+                        )
+                        reply = {
+                            "ok": True,
+                            "target_id": self.target_id,
+                            "unfrozen": unfrozen,
+                            "frozen_hosts": self.guard.frozen_hosts(),
+                        }
+                    else:
+                        reply = {"ok": False, "error": f"unknown control command: {cmd!r}"}
+            writer.write((json.dumps(reply, sort_keys=True) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                writer.write((json.dumps({"ok": False, "error": str(exc)}, sort_keys=True) + "\n").encode("utf-8"))
+                await writer.drain()
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
 
     def _check_scope_and_resolve(self, url: str, host_only: bool = False) -> tuple[bool, str, list[str]]:
         if not self.allow_local_fixture_scope:
@@ -1444,7 +1621,7 @@ class WebScopeProxy:
         rate_waf = classify_rate_or_waf(status, resp_body.decode("utf-8", errors="replace"), resp_hdrs)
         if rate_waf == "waf_freeze":
             self.guard.trigger_waf_freeze(host)
-            self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+            self._record_waf_freeze(host, status, reason=f"HTTP {status} WAF block on {host} ({path_shape})")
         elif rate_waf == "endpoint_429":
             ra_raw = resp_headers_obj.get("retry-after", "").strip()
             ep_cooldown = 60.0
@@ -1452,7 +1629,7 @@ class WebScopeProxy:
                 ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
             ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape, cooldown_s=ep_cooldown)
             if ep_outcome == "waf_freeze":
-                self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+                self._record_waf_freeze(host, status, reason=f"HTTP {status} multi-endpoint 429 escalation on {host} ({path_shape})")
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
@@ -1472,7 +1649,24 @@ class WebScopeProxy:
                     self._auth_fail_streak[actor] = streak
                     if streak >= 3:
                         self.store.set_session_status(self.target_id, actor, "expired")
+                        self.store.open_lockout(
+                            self.target_id,
+                            "session_expired",
+                            scope_key=actor,
+                            reason=f"actor {actor} hit {streak} consecutive auth failures (HTTP {status} on {path_shape})",
+                        )
                         self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
+                        self._notify(
+                            "Hackbot Session Expired",
+                            {
+                                "target_id": self.target_id,
+                                "actor": actor,
+                                "status": status,
+                                "path": path_shape,
+                                "streak": streak,
+                                "source": "proxy",
+                            },
+                        )
             elif 200 <= status < 400:
                 self._auth_fail_streak[actor] = 0
         elif actor.startswith("auth_") and 200 <= status < 300:
