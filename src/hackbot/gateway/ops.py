@@ -348,7 +348,7 @@ class V7Ops:
         return self._op_candidate(run, {**payload, "action": "show"})
 
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
+        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         web_ops = load_surface_module("web", "ops")

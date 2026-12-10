@@ -653,7 +653,7 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
         cfg.ensure_dirs()
         store = HuntStore(cfg.db_path, config=cfg)
         try:
-            return store.compact_brief(str(args.target))
+            return store.compact_brief(str(args.target), run_id=getattr(args, "run_id", None))
         finally:
             store.close()
     res = cl.call("compact_brief")
@@ -1276,6 +1276,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
+    cb.add_argument("--run-id", default=None, help="Run id when invoked on host by PreCompact hook")
 
     # intake & session
     itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
