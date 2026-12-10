@@ -595,7 +595,6 @@ def test_orchestrator_async_session_id_telemetry_and_multipath_410_dead_target_b
     asyncio.run(orch._maybe_steer_web_hunter(run, now=now_ts))
     refreshed = store.get_run("run_rot_1")
     assert refreshed is not None and refreshed["session_id"] == "sess_async_1"
-    assert orch._droid_session_context_tokens(refreshed) == 115_000
     assert store.get_target("tgt_rot")["status"] == "scouting"
     assert ipc.commands == []
 

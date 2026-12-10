@@ -200,7 +200,9 @@ class Launcher:
                 allow_subagents=False,  # its subagents are workstream agents (spawn-agent), not Task
                 allowed_skills=prompts.skills_for(role),
                 hb_cap_token=token,
-                hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
+                hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(
+                    self.cfg, self.store, tid, role, run_id=str(run["run_id"])
+                ),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
             opts["droidSession"]["hbPreCompactHook"] = {
@@ -228,7 +230,7 @@ class Launcher:
         elif on_host(str(run["harness"])):
             is_web = str(t["surface_type"]) in ("web", "mobile")
             work = None if is_web else work_path(self.cfg, tid, role)
-            notes = notes_path(self.cfg, tid, role)
+            notes = notes_path(self.cfg, tid, role, run_id=str(run["run_id"]))
             if work is not None:
                 work.mkdir(parents=True, exist_ok=True)
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
@@ -250,7 +252,7 @@ class Launcher:
         else:
             is_web = str(t["surface_type"]) in ("web", "mobile")
             work = None if is_web else work_path(self.cfg, tid, role)
-            notes = notes_path(self.cfg, tid, role)
+            notes = notes_path(self.cfg, tid, role, run_id=str(run["run_id"]))
             if work is not None:
                 work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
@@ -276,12 +278,16 @@ class Launcher:
                 pol = str(prog["policy_text"] or "").strip() if prog else ""
                 if pol and "## Program Rules & Engagement Policy" not in text:
                     web_drv = load_surface_module("web", "driver")
-                    shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else (work / "shared")
-                    policy_file = shared_dir / "program-policy.md"
+                    if role == "final_gate":
+                        policy_root = notes
+                        policy_file = notes / "program-policy.md"
+                    else:
+                        policy_root = Path(str(t["shared_folder"])) if t["shared_folder"] else (work / "shared")
+                        policy_file = policy_root / "program-policy.md"
                     policy_ok = False
-                    if shared_dir.is_dir():
+                    if policy_root.is_dir():
                         try:
-                            safe_write_text(shared_dir, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                            safe_write_text(policy_root, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
                             policy_ok = True
                         except SafePathError:
                             policy_ok = False
@@ -289,7 +295,7 @@ class Launcher:
                         pol, policy_file=policy_file if policy_ok else None
                     )
             drv = driver_for(str(t["surface_type"]))
-            sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
+            sandbox = drv.role_sandbox(self.cfg, self.store, tid, role, run_id=str(run["run_id"]))
             if role_opts.get("allow_live_web_tools") is False:
                 # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
                 sandbox["allowNetwork"] = False
@@ -337,10 +343,14 @@ class Launcher:
                     if attach_web_stop_hook
                     else None
                 ),
-                hb_pre_compact_hook={
-                    "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
-                    "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
-                },
+                hb_pre_compact_hook=(
+                    None
+                    if role == "final_gate"
+                    else {
+                        "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
+                        "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+                    }
+                ),
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.
