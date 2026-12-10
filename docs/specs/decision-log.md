@@ -1159,6 +1159,14 @@
 - **Merge follow-up — operator override:** `hb hq hunt <id> --force` (code/web3 only; web targets refuse) calls `store.force_full_reaudit()`, which clears `last_audited_shas_json` and `scout_ended_at` so the next `prepare` runs a fresh full scout on an identical commit instead of `target_skipped_unchanged`. External check: `tests/code/test_commit_gate_delta_coverage.py` asserts the forced prepare is `skipped=False` with no delta manifest and a web target raises.
 ---
 
+## Turn 68 — WebSocket/SSE Relay, Realtime Signals, HAR Capture & `bb-web-realtime`
+
+- **Decision (PR #45):** `WebScopeProxy` relays HTTP `101` WebSocket upgrades (bidirectional frame pumps, masked/unmasked per direction, frames + transcript persisted as one `101` flow with `ws_frames`) and streams `text/event-stream` SSE with a `stream_idle_timeout_s` idle cut; passive realtime signals and HAR capture feed `X-HB-Signals`; `bb-web-realtime` is registered for `web_deep` in `WEB_SKILLS`, `prompts-web.md` and `templates/tool-and-skill-delivery.md`. Merge follow-up: both pump tasks are cancelled in a `finally`, so a cancelled handler (proxy stop) never orphans a pump holding client/upstream sockets.
+- **Registry ↔ spec invariant:** `tests/test_spec_parity.py::test_web_skill_registry_matches_specs_and_turn1_reminder_budget` requires every `WEB_SKILLS` entry to have a budgeted `SKILL.md`, a row in the delivery-spec skill table and a mention in `prompts-web.md`, and caps each role's Turn-1 `name: description` reminder at < 4,000 chars (~1,000 tokens; `web_deep` is ~1,350 chars with 10 skills). It failed on PR #45 as submitted (missing spec row).
+- **External Check — PASS:** `tests/web/test_web_proxy.py` WebSocket/SSE relay tests plus the parity test. **FAIL:** a registered skill missing from a spec, a role over the Turn-1 cap, or a relay pump surviving its handler.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

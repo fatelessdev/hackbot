@@ -1719,11 +1719,14 @@ class WebScopeProxy:
             s2c = asyncio.create_task(
                 _pump(up_reader, writer, direction="s2c", in_mask=False, out_mask=False)
             )
-            done, pending = await asyncio.wait({c2s, s2c}, return_when=asyncio.FIRST_COMPLETED)
-            if pending:
-                # Allow brief grace window for peer close-handshake frame before cancelling.
-                await asyncio.wait(pending, timeout=0.5)
-                for task in pending:
+            try:
+                done, pending = await asyncio.wait({c2s, s2c}, return_when=asyncio.FIRST_COMPLETED)
+                if pending:
+                    # Allow brief grace window for peer close-handshake frame before cancelling.
+                    await asyncio.wait(pending, timeout=0.5)
+            finally:
+                # Also runs when this handler itself is cancelled (proxy stop): never orphan a pump holding sockets.
+                for task in (c2s, s2c):
                     if not task.done():
                         task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):

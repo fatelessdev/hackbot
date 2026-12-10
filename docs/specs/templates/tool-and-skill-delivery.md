@@ -73,11 +73,12 @@ Droid renders allowed skills as 1-line `name: <trigger>` entries in `<system-rem
 | **`bb-web-races-ssrf`** *(Micro)* | `<= 30` lines | Coupons/credits/invites/quotas or webhooks/URL-fetchers/PDF-exports | `web_deep`, `chainer` | `hb race` (`<= 10` HTTP/2 burst) and `hb oob` (`interactsh` allocate/poll) + impact-gating bare DNS pings |
 | **`bb-web-jwt-proto`** *(Micro)* | `<= 30` lines | JWT/JWE tokens, gRPC-Web/Protobuf bodies, `.wasm` client crypto | `web_broad`, `web_deep`, `chainer` | `hb jwt inspect\|tamper` (`alg:none`, RS256→HS256, `kid`, `jku`), `hb proto decode`, `wasm-decompile` |
 | **`bb-web-cache`** *(Micro)* | `<= 30` lines | Headers confirm a caching layer (`CF-Cache-Status`, `X-Cache`, `Age`, `Surrogate-Control`) | `web_deep` | `hb sweep --mode cache-poison` (clean follow-up must replay the canary or HIT), cache-deception path probes, `X-HB-Signals` cache signals |
+| **`bb-web-realtime`** *(Micro)* | `<= 30` lines | HTTP `101` WebSocket upgrades, `text/event-stream` SSE, `ws://`/`wss://` routes | `web_deep` | WebSocket/SSE relayed through `WebScopeProxy` (frames + transcript in the flow, `ws_frames`), passive realtime signals, HAR capture |
 
 ---
 
 ## External Check (Pass / Fail Criterion)
 
 1. **Zero Drift & Budget Gate (`tests/test_spec_parity.py`):**
-   - **PASS:** (a) All 8 `skills/bb-web-*/SKILL.md` parse cleanly with `description <= 200` chars and `<= 55` (core) / `<= 30` (micro) lines; (b) `0` stale references to retired Droid `hb_*` wrappers or git worktrees survive across active specs or skills; (c) Turn-1 skill reminder footprint stays `< 1,000` tokens with `0` extra tool schemas.
+   - **PASS:** (a) All `skills/bb-web-*/SKILL.md` parse cleanly with `description <= 200` chars and `<= 55` (core) / `<= 30` (micro) lines; (b) `0` stale references to retired Droid `hb_*` wrappers or git worktrees survive across active specs or skills; (c) Turn-1 skill reminder footprint stays `< 1,000` tokens with `0` extra tool schemas.
    - **FAIL:** Any skill exceeding budget, any reintroduced dual wrapper surface, or any stale spec reference.
