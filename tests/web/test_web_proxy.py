@@ -329,7 +329,13 @@ def test_proxy_blocks_metadata_ip_when_local_scope_disabled(tmp_path: Path) -> N
     cfg = _make_cfg(tmp_path)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
-        tid = hq.add_web_target(store, cfg, handle="pub-app", urls=["https://app.example.com"])["target"]
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="pub-app",
+            urls=["https://app.example.com"],
+            policy_text="AI tools are allowed.",
+        )["target"]
         proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=False)
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -1264,7 +1270,7 @@ def test_realtime_signals_har_parsing_and_micro_skill_recommendation(tmp_path: P
 
         # 2. `parse_har_entries` preserves `_webSocketMessages` for in-scope entries and drops out-of-scope entries
         scope_obj = {"include": ["https://app.example.com"], "exclude": [], "blocked_paths": []}
-        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj))
+        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed")
         har = {
             "log": {
                 "entries": [

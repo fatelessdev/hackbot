@@ -215,6 +215,90 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
 
 
+def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_web_deep", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_web_deep"),
+        title="Unauthenticated billing invoice export",
+        locations=["GET /api/v1/invoices/export"],
+        shipped_version="live",
+        attacker_story="unauthenticated caller exports tenant invoices",
+    )
+    store.set_candidate_status(cid, "held")
+
+    snap = hq.snapshot(store, tmp_cfg)
+    (target_row,) = [t for t in snap["targets"] if t["id"] == tid]
+    assert target_row["queue"]["held"] == 1
+    assert snap["week"]["held"] == 1
+    assert snap["week"]["open"] == 0
+    assert snap["week"]["candidates"] == 1
+
+    td = hq.target_detail(store, tid)
+    assert td["candidates"][0]["status"] == "held"
+    assert td["candidates"][0]["stage"] == "held for operator review"
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    parts_luau = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+    target_luau = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    running_luau = (plugin_dir / "running.luau").read_text(encoding="utf-8")
+
+    # Every backend role emitted by snapshot() (all hq.ROLES except scout_sub) must appear in init.luau's role order.
+    for role_key, role_label in hq.ROLES.items():
+        if role_key == "scout_sub":
+            continue
+        assert f'"{role_label}"' in init_luau, f"hq-plugin/init.luau missing role {role_label!r} ({role_key})"
+    assert 'P.count(#agents, "agent")' in init_luau
+    assert "table.sort(extra)" in init_luau
+
+    # Held state must be wired across M.STATES, segment(), target stage color, week_card(), and running.luau.
+    reported_idx = parts_luau.index('{ key = "reported", one = "reported" }')
+    held_idx = parts_luau.index('{ key = "held", one = "held" }')
+    tiebreak_idx = parts_luau.index('{ key = "tiebreak", one = "with agent 4" }')
+    assert reported_idx < held_idx < tiebreak_idx
+    assert "held = M.STUCK" in parts_luau
+    assert 'st == "held" or st == "unproved"' in target_luau
+    assert "held = w.held or 0" in init_luau
+    assert '{ w.held or 0, "held" }' in init_luau
+    assert 'week("held")' in running_luau
+    assert '"Held for operator review"' in running_luau
+
+
+def test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+    import re
+
+    from tests.seed import seed_web_target
+
+    src = Path(__file__).resolve().parents[2] / "src" / "hackbot"
+    emitted = set()
+    for f in (src / "runtime" / "orchestrator.py", src / "variants" / "relay.py", src / "cli.py"):
+        emitted |= set(re.findall(r'append_event\(\s*"([a-z0-9_]+)"', f.read_text(encoding="utf-8")))
+    web_events = {
+        "web_proxy_dead", "target_gone_410", "hunter_steered", "safety_refusal", "transient_retry", "frontier_restarted",
+        "run_ended_stuck", "outbox_error", "orchestrator_error", "relay_wave_started", "relay_wrapup_nudge", "web_coverage_gateway_down",
+    }
+    assert web_events <= emitted, sorted(web_events - emitted)
+    assert web_events <= set(hq._EVENTS)
+
+    _prog, tid = seed_web_target(store)
+    tmp_cfg.events_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_cfg.events_log_path.open("a", encoding="utf-8") as fh:
+        for kind in sorted(web_events):
+            fh.write(json.dumps({"ts": "2026-12-10T10:00:00Z", "kind": kind, "target_id": tid}) + "\n")
+    acts = hq.activity(store, tmp_cfg, limit=50)
+    assert {a["title"] for a in acts} == {hq._EVENTS[k][1] for k in web_events}
+
+    (row,) = [t for t in hq.snapshot(store, tmp_cfg)["targets"] if t["id"] == tid]
+    assert row["surface"] == "web"
+    assert hq._final_reviewer(store.get_target(tid)) == "Final Gate"
+    assert hq._final_reviewer(None) == "Agent 4"
+
+
 def test_hq_waiting_surfaces_browser_a_and_b_handoffs_and_completes_them(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     import json
     import subprocess

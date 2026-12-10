@@ -32,7 +32,7 @@ SKILLS = {
 WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "cartographer": ("bb-web-hunt",),
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
-    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-realtime"),
+    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime"),
     "verifier": ("bb-web-verify",),
     "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),
@@ -165,6 +165,8 @@ def first_message(
     rerun = ""
     if earlier_run:
         rerun = f"On this rerun: the earlier run's candidates, verdicts and reasons are in {earlier_run['candidates_path']}, judged on commits {json.dumps(earlier_run['commit_shas'])}."
+        if earlier_run.get("delta_manifest_path"):
+            rerun += f" Changed files since those commits are listed in {earlier_run['delta_manifest_path']}."
     text = _RERUN.sub(rerun, text)
     for key, value in fills.items():
         text = text.replace(key, value)
