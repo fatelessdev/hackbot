@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.core.models import Fact, Program, Target
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
@@ -137,7 +138,7 @@ def model_name(model: Any) -> str:
 
 
 def _split(rep: Any) -> bool:
-    """Agent 4 held it (or the host did, under the target's bar): the person decides."""
+    """The final reviewer held it (or the host did, under the target's bar): the person decides."""
     return str(rep["neon_verdict"] or "") in ("HOLD", "REJECT")
 
 
@@ -146,20 +147,28 @@ def _severity(store: HuntStore, rep: Any) -> str:
     return str(v["severity"] or "") if v else ""
 
 
+def _final_reviewer(t: Any) -> str:
+    """Who takes the last look before filing: Final Gate on web/mobile, Agent 4 (tiebreaker) on code/web3."""
+    return ROLES["final_gate"] if t is not None and str(t["surface_type"]) in ("web", "mobile") else ROLES["tiebreaker"]
+
+
 def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     """What happens to a report if the person says nothing: ``state``, ``in`` (seconds to go), ``words``."""
     def out(state: str, words: str, left: int | None = None) -> dict[str, Any]:
         return {"state": state, "words": words, "in": left}
 
     status = str(rep["operator_status"])
-    if status == "auto_submitted_neon":
-        return out("filed", "Filed for you after agent 4 cleared it.")
-    if status == "captcha_paused":
-        return out("captcha", "The platform wants a person: finish it in the bounty browser.")
-    if status != "pending":
-        return out("none", "")
     cand = store.get_candidate(int(rep["cand_id"]))
     t = store.get_target(str(cand["target_id"])) if cand else None
+    who = _final_reviewer(t)
+    if status == "auto_submitted_neon":
+        return out("filed", f"Filed for you after {who} cleared it.")
+    if status == "captcha_paused":
+        return out("captcha", "The platform wants a person: finish it in the bounty browser.")
+    if status == "approved" and rep["submit_note"]:
+        return out("stopped", str(rep["submit_note"]))
+    if status != "pending":
+        return out("none", "")
     prog = store.get_program(str(t["program_id"])) if t else None
     settings = read_settings(cfg)
     if rep["submit_note"]:
@@ -167,7 +176,7 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     if not prog or prog["platform"] not in PLATFORMS:
         return out("yours", "It isn't on a bounty platform, so it won't file itself.")
     if _split(rep):
-        return out("yours", "Agent 4 held it, so it won't file itself.")
+        return out("yours", f"{who} held it, so it won't file itself.")
     if not settings["auto_submit"]:
         return out("yours", "You file this one.")
     if settings["paused"]:
@@ -176,8 +185,8 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     left = max(0, int((parse_iso_ts(str(due)) - parse_iso_ts(utc_now_iso())).total_seconds())) if due else 0
     when = f"in {left // 60 + 1}m" if left else "next"
     if not rep["neon_verdict"]:
-        return out("yours", "Agent 4 gave no word on filing it, so it won't file itself.")
-    return out("due", f"Agent 4 cleared it. It files {when} unless you hold it.", left)
+        return out("yours", f"{who} gave no word on filing it, so it won't file itself.")
+    return out("due", f"{who} cleared it. It files {when} unless you hold it.", left)
 
 
 def _agent(r: Any) -> dict[str, Any]:
@@ -240,6 +249,22 @@ _EVENTS = {
     "filed": ("check", "Filed a report"),
     "not_filed": ("danger-triangle", "Couldn't file a report"),
     "file_error": ("danger-triangle", "Couldn't file a report"),
+    "filing_retry_requested": ("working", "Retrying filing"),
+    "handoff_waiting": ("danger-triangle", "Waiting for human browser action"),
+    "handoff_completed": ("check", "Completed browser handoff"),
+    # v8 web failure / steering / relay events (runtime/orchestrator.py, variants/relay.py, cli.py)
+    "web_proxy_dead": ("danger-triangle", "The scope proxy stopped"),
+    "target_gone_410": ("close-circle", "The target is gone (410)"),
+    "hunter_steered": ("working", "Steered a hunter"),
+    "safety_refusal": ("danger-triangle", "A model refused for safety"),
+    "transient_retry": ("clock-circle", "Retrying after a hiccup"),
+    "frontier_restarted": ("working", "Restarted the hunt frontier"),
+    "run_ended_stuck": ("danger-triangle", "An agent ended stuck"),
+    "outbox_error": ("danger-triangle", "Couldn't deliver a message"),
+    "orchestrator_error": ("danger-triangle", "The orchestrator hit an error"),
+    "relay_wave_started": ("working", "Started a relay wave"),
+    "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
+    "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -278,7 +303,8 @@ def activity(store: HuntStore, cfg: HackbotConfig, *, limit: int = 3) -> list[di
             words = {"proved": "proved it", "drop": "dropped it", "unproved": "couldn't prove it"}.get(str(e.get("verdict")), str(e.get("verdict")))
             icon, title = ("shield-check" if e.get("verdict") == "proved" else "close-circle"), f"{ROLES.get(str(e.get('role')), 'An agent')} {words}"
         elif kind == "final_look":
-            icon, title = ("shield-check", "Agent 4 cleared a report") if e.get("verdict") == "SUBMIT_APPROVED" else ("info-circle", "Agent 4 held a report")
+            who = _final_reviewer(store.get_target(_event_target(store, e)))
+            icon, title = ("shield-check", f"{who} cleared a report") if e.get("verdict") == "SUBMIT_APPROVED" else ("info-circle", f"{who} held a report")
         elif kind in _EVENTS:
             icon, title = _EVENTS[kind]
             title = str(e.get("title") or title)
@@ -316,13 +342,15 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "id": tid,
         "name": prog["handle"] if prog else tid,
         "about": SURFACES.get(str(t["surface_type"]), str(t["surface_type"])),
+        "surface": str(t["surface_type"]),
         "status": t["status"],
         "hunting": tid in settings["hunting"],
         "paused": (str(paused.get(tid) or "") or "Paused") if t["status"] == "paused" else "",
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
-        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "captcha_paused")),
+        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "approved", "captcha_paused"))
+        + len(store.list_handoffs(status="waiting_human", target_id=tid, browser="browser_a")),
         "age": _age(t["updated_at"]),
     }
 
@@ -332,15 +360,54 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     hb = read_heartbeat(cfg)
     running = [r for r in store.list_runs(status="running") if r["role"] != "scout_sub"]
     waiting: list[dict[str, Any]] = []
-    for rep in [*store.list_reports(operator_status="pending"), *store.list_reports(operator_status="captcha_paused")]:
+    open_handoffs = store.list_handoffs(status="waiting_human")
+    handoff_by_report = {str(h["report_id"]): h for h in open_handoffs if h["report_id"]}
+    attached_handoffs: set[str] = set()
+    for rep in [
+        *store.list_reports(operator_status="pending"),
+        *store.list_reports(operator_status="approved"),
+        *store.list_reports(operator_status="captcha_paused"),
+    ]:
         kind = "captcha" if rep["operator_status"] == "captcha_paused" else "split" if _split(rep) else "report"
         c = store.get_candidate(int(rep["cand_id"]))
-        waiting.append({"kind": kind, "report": rep["report_id"], "candidate": rep["cand_id"], "target": c["target_id"], "severity": _severity(store, rep),
-                        "title": rep["polished_title"] or rep["title"], "age": _age(rep["created_at"]), "filing": filing(store, cfg, rep)})
+        item: dict[str, Any] = {
+            "kind": kind,
+            "report": rep["report_id"],
+            "candidate": rep["cand_id"],
+            "target": c["target_id"],
+            "severity": _severity(store, rep),
+            "title": rep["polished_title"] or rep["title"],
+            "age": _age(rep["created_at"]),
+            "filing": filing(store, cfg, rep),
+        }
+        hoff = handoff_by_report.get(str(rep["report_id"]))
+        if hoff is not None:
+            item["handoff"] = hoff["handoff_id"]
+            item["browser"] = hoff["browser"]
+            item["url"] = hoff["url"]
+            attached_handoffs.add(str(hoff["handoff_id"]))
+        waiting.append(item)
+    for h in open_handoffs:
+        if str(h["handoff_id"]) in attached_handoffs:
+            continue
+        waiting.append(
+            {
+                "kind": "handoff",
+                "handoff": h["handoff_id"],
+                "browser": h["browser"],
+                "target": h["target_id"],
+                "actor": h["actor_profile"],
+                "report": h["report_id"],
+                "url": h["url"],
+                "title": h["message"]
+                or ("Human action required in Browser A" if h["browser"] == "browser_a" else "Human action required in Browser B"),
+                "age": _age(h["created_at"]),
+            }
+        )
     paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
         waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Paused"), "age": _age(t["updated_at"])})
-    rank = {"captcha": 0, "report": 0, "split": 1, "paused": 2}
+    rank = {"captcha": 0, "handoff": 0, "report": 0, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
     beat = _age(hb.get("at"))
@@ -512,6 +579,18 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     rep = store.report_for(int(cand_id))
     if rep is None:
         raise ValueError("that candidate has no report")
+    if action == "approve":
+        _title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
+        lint_res = lint_report_text(str(md or ""))
+        if not lint_res["ok"]:
+            return {
+                "ok": False,
+                "report_id": str(rep["report_id"]),
+                "operator_status": str(rep["operator_status"]),
+                "error": format_lint_errors(lint_res),
+                "issues": lint_res["issues"],
+                "issue_count": lint_res["issue_count"],
+            }
     done = Filer(store, cfg).operator_action(str(rep["report_id"]), action, note=reason, url=url)
     c = store.get_candidate(int(cand_id))
     if action == "dismiss" and reason and reason.strip():
@@ -524,6 +603,67 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
         title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
         return {**done, "ok": True, "report": f"# {title}\n\n{md}\n"}
     return {**done, "ok": True}
+
+
+def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:
+    """Clear a stopped or CAPTCHA-paused filing state and re-queue auto-submit."""
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    done = Filer(store, cfg).retry_filing(str(rep["report_id"]))
+    _mark(store, "You retried auto-submit", cand_id=int(cand_id))
+    return {**done, "ok": True}
+
+
+def complete_handoff(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    handoff_id: str,
+    *,
+    url: str | None = None,
+    broker: Any | None = None,
+) -> dict[str, Any]:
+    """Complete a pending Browser A or Browser B human handoff."""
+    hoff = store.get_handoff(handoff_id)
+    if hoff is None:
+        raise KeyError(f"handoff {handoff_id} not found")
+    if str(hoff["status"]) != "waiting_human":
+        raise ValueError(f"handoff {handoff_id} is already {hoff['status']}")
+    if str(hoff["browser"]) == "browser_a":
+        if broker is None:
+            from hackbot.surfaces.registry import load_surface_module
+
+            broker = load_surface_module("web", "browse").BrowserABroker(store, config=cfg)
+        res = broker.complete_handoff(handoff_id)
+        if res.get("ok"):
+            _mark(store, "You completed a browser handoff", handoff_id=handoff_id, target_id=hoff["target_id"])
+        return res
+
+    # Browser B handoff (CAPTCHA / login / 2FA during report filing)
+    report_id = str(hoff["report_id"]) if hoff["report_id"] else None
+    if report_id and url:
+        Filer(store, cfg).operator_action(report_id, "submitted", url=url)
+    else:
+        store.resolve_handoff(handoff_id, status="completed")
+    store.append_event(
+        "handoff_completed",
+        {
+            "handoff_id": handoff_id,
+            "browser": "browser_b",
+            "target_id": hoff["target_id"],
+            "report_id": report_id,
+            **({"submission_url": url} if url else {}),
+        },
+    )
+    _mark(store, "You completed a report handoff", handoff_id=handoff_id, report_id=report_id)
+    return {
+        "ok": True,
+        "handoff_id": handoff_id,
+        "status": "completed",
+        "browser": "browser_b",
+        "report_id": report_id,
+        **({"submission_url": url} if url else {}),
+    }
 
 
 def open_path(store: HuntStore, cfg: HackbotConfig, what: str) -> dict[str, Any]:
@@ -592,8 +732,11 @@ def add_web_target(
 
     intake = load_surface_module("web", "intake")
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
-    out_scope = [e.strip() for e in (excludes or []) if e.strip()]
+    operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
+    out_scope = list(dict.fromkeys(operator_excludes))
+    operator_policy = (policy_text or "").strip()
     stale_warning: str | None = None
+    classifications: list[tuple[str, list[str]]] = []
 
     if from_catalog:
         stale, age_h = intake.catalog_staleness(cfg)
@@ -605,8 +748,18 @@ def add_web_target(
         platform = str(entry["platform"])
         handle = str(entry["handle"])
         in_scope = in_scope or list(entry.get("in_scope") or [])
-        out_scope = out_scope or list(entry.get("out_of_scope") or [])
-        policy_text = policy_text or str(entry.get("policy_text") or "")
+        catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
+        out_scope = list(dict.fromkeys([*catalog_out_scope, *operator_excludes]))
+        catalog_policy = str(entry.get("policy_text") or "")
+        policy_text = policy_text or catalog_policy
+        classifications.append(
+            (str(entry.get("anti_ai_status") or "unknown"), list(entry.get("anti_ai_hits") or []))
+        )
+        if catalog_policy:
+            classifications.append(intake.classify_anti_ai(catalog_policy))
+
+    if operator_policy:
+        classifications.append(intake.classify_anti_ai(operator_policy))
 
     clean_handle = "-".join((name or handle or "").split()).strip()
     if not clean_handle:
@@ -614,7 +767,7 @@ def add_web_target(
     if not in_scope:
         raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
 
-    anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
+    anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
     if anti_ai == "prohibited" and not allow_prohibited:
         raise ValueError(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"

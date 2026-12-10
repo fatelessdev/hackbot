@@ -649,8 +649,11 @@ class WebScopeProxy:
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
-    def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
-        dec = self.checker.check_url(url)
+    def _check_scope_and_ssrf(self, url: str, host_only: bool = False) -> tuple[bool, str]:
+        if host_only:
+            dec = self.checker.check_host((urlparse(url).hostname or "").lower())
+        else:
+            dec = self.checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
             return False, f"scope_denied: {dec.reason}"
@@ -1212,7 +1215,7 @@ class WebScopeProxy:
             host = host.strip("[]")
             port = int(port_str) if port_str.isdigit() else 443
         probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
-        ok, err = self._check_scope_and_ssrf(probe_url)
+        ok, err = self._check_scope_and_ssrf(probe_url, host_only=True)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
             await writer.drain()
