@@ -70,10 +70,10 @@ for link in "$HOME/.foundry/bin"/*; do
   if [ -L "${link}" ]; then ln -sfnr "$(readlink -f "${link}")" "${link}"; fi
 done
 
-echo "[hackbot-arch] Installing semgrep, slither-analyzer, solc-select, socksio into ${HB_TOOLS}/venv..."
+echo "[hackbot-arch] Installing semgrep, slither-analyzer, solc-select, h2, socksio into ${HB_TOOLS}/venv..."
 [ -x "${HB_TOOLS}/venv/bin/python" ] || python -m venv "${HB_TOOLS}/venv"
 "${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade pip
-"${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade semgrep slither-analyzer solc-select socksio
+"${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade semgrep slither-analyzer solc-select "h2>=4.1" socksio
 for tool in semgrep slither solc-select solc crytic-compile; do
   if [ -x "${HB_TOOLS}/venv/bin/${tool}" ]; then
     ln -sfn "${HB_TOOLS}/venv/bin/${tool}" "${HB_TOOLS}/bin/${tool}"

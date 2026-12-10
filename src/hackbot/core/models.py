@@ -50,7 +50,7 @@ class Target:
     commit_shas_json: str = "{}"
     last_audited_shas_json: str = "{}"
     apk_path: str | None = None
-    status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
+    status: str = "queued"  # queued | scouting | verifying | chaining | done | paused | archived
     paused_from_status: str | None = None
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None

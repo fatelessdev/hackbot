@@ -34,6 +34,9 @@ package-dir = {"" = "src"}
 where = ["src"]
 include = ["hackbot*"]
 
+[tool.setuptools.package-data]
+hackbot = ["surfaces/web/ast_grep_rules/*.yml", "surfaces/web/ast_grep_rules/rules/*.yml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]

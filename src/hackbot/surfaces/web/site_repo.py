@@ -28,17 +28,13 @@ from typing import TYPE_CHECKING, Any
 
 from hackbot.core.paths import SafePathError, safe_copy_file, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
-from hackbot.surfaces.web import html_forms, js_intel, schema
+from hackbot.surfaces.web import html_forms, js_intel, schema, spa_analyzer
 from hackbot.surfaces.web.evidence_index import merge_evidence_index
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 
-_HIDDEN_ROUTE_RE = re.compile(r"""["'`](/api/(?:internal|admin|debug|private|staff|beta)/[A-Za-z0-9_./{}:-]+)["'`]""")
-_FLAG_RE = re.compile(r"""(?:__FEATURE_FLAGS__|__FLAGS__|featureFlags|isFeatureEnabled|useFlag)[^;\n]{0,120}""")
-_CLIENT_ROLE_RE = re.compile(r"""(?:isAdmin|role\s*===?\s*["'](?:admin|staff|owner|superadmin)["']|hasRole\s*\()""")
-_DOM_SINK_RE = re.compile(r"""(?:dangerouslySetInnerHTML|\.innerHTML\s*=|document\.write\s*\(|postMessage\s*\(|eval\s*\()""")
 _OBFUSCATED_RE = re.compile(r"""(?:_0x[0-9a-f]{4,}|\\x[0-9a-f]{2}(?:\\x[0-9a-f]{2}){8,})""", re.I)
 
 
@@ -152,7 +148,7 @@ def materialize_site_repo(
                 rel = f.relative_to(decompiled)
                 if any(part.endswith("-src") for part in rel.parts[:-1]):
                     continue
-                if f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".jsx"):
+                if f.suffix.lower() in spa_analyzer.SPA_SOURCE_SUFFIXES:
                     dest = src_unb / rel
                     try:
                         text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
@@ -168,15 +164,15 @@ def materialize_site_repo(
                     safe_copy_file(shared, f, dest, src_root=shared)
                     wasm_files.append(str(dest))
 
-        # Always copy top-level `.js`, `.mjs`, `.cjs`, and `.wasm` assets from `<shared>/js/`
-        # (even when `<shared>/js/decompiled/` exists).
+        # Always copy top-level source and `.wasm` assets from `<shared>/js/`
+        # (even when `<shared>/js/decompiled/` exists), skipping bundles already unpacked via sourcemaps.
         for f in sorted(js_dir.iterdir()):
             if f.is_symlink() or not f.is_file():
                 continue
             if f.name in recovered_bundles:
                 continue
             suf = f.suffix.lower()
-            if suf in (".js", ".mjs", ".cjs"):
+            if suf in spa_analyzer.SPA_SOURCE_SUFFIXES:
                 dest = src_unb / f.name
                 if dest.is_symlink():
                     raise SafePathError(f"refusing to write through symlink: {dest}")
@@ -222,7 +218,10 @@ def materialize_site_repo(
                 seen_gql.add(k)
                 gql_ops.append({"type": op_type, "name": op_name, "snippet": f"{op_type} {op_name}"})
 
-    routes = sorted(set(store.read_twin_sidecar(program_id, "routes")))
+    manifest_info = spa_analyzer.parse_framework_manifests([repo / "pages", repo / "src", js_dir], root=shared)
+    routes = sorted(set([*store.read_twin_sidecar(program_id, "routes"), *manifest_info["routes"]]))
+    if manifest_info["routes"]:
+        store.merge_twin_sidecar(program_id, "routes", manifest_info["routes"])
     hosts = sorted(set(store.read_twin_sidecar(program_id, "hosts")))
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
     for obs in store.list_observations(target_id, limit=500):
@@ -278,15 +277,29 @@ def materialize_site_repo(
         slug = re.sub(r"[^A-Za-z0-9._-]", "_", ep)[:80]
         safe_write_text(shared, api_flows / f"{slug}.json", json.dumps({"endpoint": ep, "flows": entries[:25]}, indent=2), encoding="utf-8")
 
-    # 4. Write UI metadata files (`site-repo/ui/`)
+    # 4. Write UI metadata files (`site-repo/ui/`), populating listeners & feature flags statically when `ui_artifacts` is empty
+    static_src_scan = spa_analyzer.scan_sinks_and_ui_static(repo / "src", rel_prefix="site-repo/src", root=shared)
+    static_listeners = list(static_src_scan["event_listeners"])
+    static_flags = dict(static_src_scan["feature_flags"])
+    for fk, fv in manifest_info["feature_flags"].items():
+        static_flags.setdefault(fk, fv)
+    pages_dir = repo / "pages"
+    if pages_dir.is_dir() and not pages_dir.is_symlink():
+        static_pages_scan = spa_analyzer.scan_sinks_and_ui_static(pages_dir, rel_prefix="site-repo/pages", include_html=True, root=shared)
+        static_listeners.extend(static_pages_scan["event_listeners"])
+        for fk, fv in static_pages_scan["feature_flags"].items():
+            static_flags.setdefault(fk, fv)
+
     ui = ui_artifacts or {}
+    event_listeners_out = ui.get("event_listeners") if ui.get("event_listeners") else static_listeners
+    feature_flags_out = ui.get("feature_flags") if ui.get("feature_flags") else static_flags
     safe_write_text(shared, ui_dir / "react-tree.json", json.dumps(ui.get("react_tree", {}), indent=2), encoding="utf-8")
-    safe_write_text(shared, ui_dir / "event-listeners.json", json.dumps(ui.get("event_listeners", []), indent=2), encoding="utf-8")
-    safe_write_text(shared, ui_dir / "feature-flags.json", json.dumps(ui.get("feature_flags", {}), indent=2), encoding="utf-8")
+    safe_write_text(shared, ui_dir / "event-listeners.json", json.dumps(event_listeners_out, indent=2), encoding="utf-8")
+    safe_write_text(shared, ui_dir / "feature-flags.json", json.dumps(feature_flags_out, indent=2), encoding="utf-8")
     safe_write_text(shared, ui_dir / "webmcp-tools.json", json.dumps(ui.get("webmcp_tools", []), indent=2), encoding="utf-8")
 
     # 5. Offline white-box scan for `<shared>/attack-targets.md` (0 RPS!)
-    findings = scan_site_repo_targets(repo, gql_ops=gql_ops)
+    findings = scan_site_repo_targets(repo, gql_ops=gql_ops, static_scan=static_src_scan, manifest_info=manifest_info)
     total_src_bytes = sum(sf.stat().st_size for sf in all_src_files if sf.is_file())
     ssr_fallback = len(all_src_files) == 0
     if ssr_fallback:
@@ -317,12 +330,16 @@ def materialize_site_repo(
     }
     safe_write_text(shared, repo / "manifest.json", json.dumps(manifest, indent=2), encoding="utf-8")
 
+    capped_evidence_leads, _omitted_ev = spa_analyzer.cap_whitebox_leads(findings, max_total=100)
     evidence_patch = {
         "target_id": target_id,
         "hosts": hosts,
         "routes": routes[:100],
+        "manifest_routes": manifest_info["routes"][:100],
+        "frameworks": manifest_info["frameworks"],
         "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
-        "whitebox_leads": findings[:100],
+        "whitebox_leads": capped_evidence_leads,
+        "event_listeners_count": len(event_listeners_out),
         "unknowns": unknowns,
     }
     merge_evidence_index(shared / "evidence-index.json", evidence_patch, root=shared)
@@ -350,36 +367,40 @@ def materialize_site_repo(
     }
 
 
-def scan_site_repo_targets(repo: Path, *, gql_ops: list[dict[str, str]] | None = None) -> list[dict[str, Any]]:
+def scan_site_repo_targets(
+    repo: Path,
+    *,
+    gql_ops: list[dict[str, str]] | None = None,
+    static_scan: dict[str, Any] | None = None,
+    manifest_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Pure-offline 0-RPS white-box pattern scan across `site-repo/src/` citing exact `site-repo/src/<file>:<line>`."""
-    hits: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, int]] = set()
-    src_root = repo / "src"
-    if src_root.is_dir() and not src_root.is_symlink():
-        for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
-            for fn in sorted(filenames):
-                sf = Path(dirpath) / fn
-                if sf.is_symlink() or not sf.is_file():
-                    continue
-                rel = "site-repo/" + str(sf.relative_to(repo)).replace("\\", "/")
-                try:
-                    file_text = safe_read_text(repo, sf, encoding="utf-8", errors="replace")
-                except (SafePathError, OSError):
-                    continue
-                for lineno, line in enumerate(file_text.splitlines(), 1):
-                    for kind, rx in (
-                        ("hidden_route", _HIDDEN_ROUTE_RE),
-                        ("feature_flag", _FLAG_RE),
-                        ("client_only_role_check", _CLIENT_ROLE_RE),
-                        ("dom_sink", _DOM_SINK_RE),
-                    ):
-                        m = rx.search(line)
-                        if m:
-                            key = (kind, rel, lineno)
-                            if key not in seen:
-                                seen.add(key)
-                                hits.append({"kind": kind, "location": f"{rel}:{lineno}", "snippet": m.group(0)[:140]})
+    scan = (
+        static_scan
+        if static_scan is not None
+        else spa_analyzer.scan_sinks_and_ui_static(repo / "src", rel_prefix="site-repo/src", root=repo)
+    )
+    hits: list[dict[str, Any]] = list(scan["whitebox_leads"])
+    wasm_dir = repo / "src" / "wasm"
+    if wasm_dir.is_dir() and not wasm_dir.is_symlink():
+        for wf in sorted(wasm_dir.iterdir()):
+            if not wf.is_symlink() and wf.is_file() and (wf.suffix.lower() == ".wasm" or wf.name.endswith(".wasm.dcmp")):
+                hits.append(
+                    {
+                        "kind": "wasm_module",
+                        "location": f"site-repo/src/wasm/{wf.name}",
+                        "snippet": wf.name,
+                    }
+                )
+    if manifest_info:
+        for mh in manifest_info.get("manifest_hits") or []:
+            hits.append(
+                {
+                    "kind": "manifest_route",
+                    "location": f"manifest:{mh['framework']}({mh['source']})",
+                    "snippet": str(mh["route"])[:140],
+                }
+            )
     for op in gql_ops or []:
         if op["type"] == "mutation":
             hits.append({"kind": "graphql_mutation", "location": "site-repo/api/graphql-schema.graphql", "snippet": f"mutation {op['name']}"})
@@ -393,14 +414,28 @@ def write_attack_targets_md(
     *,
     ssr_fallback: bool = False,
 ) -> Path:
+    capped_findings, omitted_findings = spa_analyzer.cap_whitebox_leads(findings)
+    lead_lines = [
+        f"- **[{h['kind']}]** `{h['location']}` — `{h['snippet']}`"
+        for h in capped_findings
+    ]
+    if omitted_findings > 0:
+        lead_lines.append(
+            f"- *(+{omitted_findings} additional leads omitted by per-file/per-category caps — inspect `site-repo/src/` or `evidence-index.json`)*"
+        )
+    indexed_summary = (
+        f"{len(capped_findings)} shown / {len(findings)} total"
+        if omitted_findings > 0
+        else str(len(findings))
+    )
     lines = [
         "# White-Box Offline Attack Targets (`site-repo/`, 0 RPS)",
         "",
         f"- **Mode:** {'SSR / API-First Fallback (`site-repo/api/`)' if ssr_fallback else 'Decompiled SPA White-Box Audit (`site-repo/src/`)'}",
-        f"- **Offline Leads Indexed:** {len(findings)}",
+        f"- **Offline Leads Indexed:** {indexed_summary}",
         "",
         "## Priority Code-Backed Leads (`site-repo/src/<file>:<line>`)",
-        *([f"- **[{h['kind']}]** `{h['location']}` — `{h['snippet']}`" for h in findings[:60]] or ["- *(none found statically — inspect `site-repo/api/`)*"]),
+        *(lead_lines or ["- *(none found statically — inspect `site-repo/api/`)*"]),
         "",
         "## Explicit `unknowns[]`",
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none)*"]),

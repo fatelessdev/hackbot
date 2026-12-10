@@ -771,19 +771,23 @@ def test_race_cooldown_after_session_validation_and_json_body_serialization(
     monkeypatch.setattr(_srv, "CurlAsyncSession", FakeCurlSession)
     monkeypatch.setattr(_srv, "resolve_for_pin", fake_resolve)
 
-    starts: list[float] = []
-    out = asyncio.run(
-        web_race._shared_session_burst(
-            gw,
-            "POST",
-            "https://api.example.com/v1/redeem",
-            {},
-            {"coupon": "SAVE50", "qty": 1},
-            2,
-            starts,
+    specs = [
+        web_race._RaceRequestSpec(
+            url="https://api.example.com/v1/redeem",
+            method="POST",
+            actor="user_b",
+            extra_headers={},
+            body={"coupon": "SAVE50", "qty": 1},  # type: ignore[arg-type]
+            headers={},
+            scheme="https",
+            host="api.example.com",
+            port=443,
+            path_and_query="/v1/redeem",
         )
-    )
-    assert len(out) == 2
+        for _ in range(2)
+    ]
+    out = asyncio.run(web_race._shared_session_burst(gw, specs))
+    assert len(out.responses) == 2
     assert len(captured) == 2
     for hdrs, data in captured:
         assert hdrs.get("Content-Type") == "application/json"

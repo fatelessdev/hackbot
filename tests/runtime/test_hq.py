@@ -533,6 +533,338 @@ def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: Hu
     assert '"hq", "export"' in target_luau
 
 
+def test_parse_markdown_blocks_and_finding_report_blocks(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    md = (
+        "# Cross-tenant write\n\n"
+        "A **cross-tenant** write via `org_id` and [proof](https://example.test/p).\n\n"
+        "> Quoted impact note with _emphasis_ preserved cleanly for `user_a`.\n\n"
+        "- First item with **bold**\n"
+        "- Second item\n\n"
+        "1. Step one\n"
+        "2. Step two\n\n"
+        "| Actor | Status |\n"
+        "| --- | --- |\n"
+        "| `user_a` | 200 |\n"
+        "| `user_b` | 403 |\n\n"
+        "```http\n"
+        "POST /api/v1/projects HTTP/1.1\n"
+        "Host: acme.test\n"
+        "```\n"
+    )
+    blocks = hq.parse_markdown_blocks(md)
+    assert [b["type"] for b in blocks] == ["heading", "paragraph", "blockquote", "list", "list", "table", "code"]
+    assert blocks[0] == {"type": "heading", "level": 1, "text": "Cross-tenant write"}
+    assert "org_id" in blocks[1]["text"] and "**" not in blocks[1]["text"] and "`" not in blocks[1]["text"]
+    assert "user_a" in blocks[2]["text"] and "_" not in blocks[2]["text"].replace("user_a", "")
+    assert blocks[3] == {"type": "list", "ordered": False, "items": ["First item with bold", "Second item"]}
+    assert blocks[4] == {"type": "list", "ordered": True, "items": ["Step one", "Step two"]}
+    assert blocks[5] == {"type": "table", "headers": ["Actor", "Status"], "rows": [["user_a", "200"], ["user_b", "403"]]}
+    assert blocks[6] == {"type": "code", "lang": "http", "code": "POST /api/v1/projects HTTP/1.1\nHost: acme.test"}
+
+    rid = _report(store)
+    f = hq.finding_detail(store, int(store.get_report(rid)["cand_id"]), tmp_cfg)
+    assert isinstance(f["report"]["blocks"], list) and len(f["report"]["blocks"]) > 0
+    assert isinstance(f["verdicts"][-1]["exploit"]["out"], dict)
+    assert set(f["verdicts"][-1]["exploit"]["out"].keys()) == {"text", "total_bytes", "truncated"}
+
+
+def test_output_metadata_tracks_bytes_and_truncation(tmp_path: Path) -> None:
+    small = tmp_path / "small.txt"
+    small.write_text("hello\nworld\n", encoding="utf-8")
+    out_small = hq._output(small, limit=20_000)
+    assert out_small == {"text": "hello\nworld\n", "total_bytes": 12, "truncated": False}
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"A" * 20_500)
+    out_big = hq._output(big, limit=20_000)
+    assert out_big["total_bytes"] == 20_500
+    assert out_big["truncated"] is True
+    assert len(out_big["text"]) == 20_000
+
+    assert hq._output(None) == {"text": "", "total_bytes": 0, "truncated": False}
+    assert hq._output(tmp_path / "does-not-exist.txt") == {"text": "(missing)", "total_bytes": 0, "truncated": False}
+
+
+def test_finding_detail_enriches_chain_of_candidates(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    _report(store)
+    scout = store.get_run("run_scout")
+    parent_id = store.add_candidate(
+        target_id=TID,
+        reporter=scout,
+        title="Leak org UUID",
+        locations=["src/api.rs:12"],
+        shipped_version="v1",
+        attacker_story="unauthenticated UUID leak",
+    )
+    store.set_candidate_status(parent_id, "reported")
+    child_id = store.add_candidate(
+        target_id=TID,
+        reporter=scout,
+        title="Cross-tenant write",
+        locations=["src/api.rs:44"],
+        shipped_version="v1",
+        attacker_story="grafts leaked UUID",
+        chain_of=[parent_id, 999999],
+    )
+
+    fd = hq.finding_detail(store, child_id, tmp_cfg)
+    assert fd["chain_of"] == [
+        {"id": parent_id, "title": "Leak org UUID", "status": "reported", "stage": "report written", "exists": True},
+        {"id": 999999, "title": "Candidate 999999", "status": "unknown", "stage": "unknown", "exists": False},
+    ]
+
+
+def test_hq_evidence_loads_flow_oob_artifact_and_blocks_traversal(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+    import gzip
+    import json
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_ev_1", target_id=tid, role="web_deep")
+    run = store.get_run("run_ev_1")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=run,
+        title="Evidence test candidate",
+        locations=["POST /api/v1/projects"],
+        shipped_version="live",
+        attacker_story="story",
+    )
+
+    # Seed gzipped HTTP flow observation
+    flow_file = tmp_path / "flow_p1.json.gz"
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://acme.test/api/v1/projects",
+                "method": "POST",
+                "actor": "user_b",
+                "status": 200,
+                "request_headers": {"Content-Type": "application/json"},
+                "request_body": '{"org_id":"victim"}',
+                "response_headers": {"Content-Type": "application/json"},
+                "response_body": '{"status":"created"}',
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_p1",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_b",
+            host="acme.test",
+            method="POST",
+            path_shape="/api/v1/projects",
+            status=200,
+            content_type="application/json",
+            body_hash="abc123",
+            body_len=20,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+
+    # Seed OOB probe + hit
+    probe_id = store.add_oob_probe(target_id=tid, run_id="run_ev_1", label="ssrf", canary_host="tok_ev_1.oob.test")
+    hit_id = store.add_oob_hit(
+        probe_id=probe_id,
+        target_id=tid,
+        protocol="dns",
+        remote_ip="10.24.8.19",
+        raw_request="DNS A query: tok_ev_1.oob.test",
+        hit_id="hit_ev_1",
+    )
+
+    # Seed artifacts inside candidate dir + outside secret file + escaping symlink
+    cand_dir = store.candidate_dir(cid)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "proof.log").write_text("line1\nline2\n", encoding="utf-8")
+    (cand_dir / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+    escape_link = cand_dir / "escape.txt"
+    escape_link.symlink_to(outside)
+
+    client = hb.HbClient(config=tmp_cfg)
+    flow_res = hb.dispatch(hb.build_parser().parse_args(["hq", "evidence", str(cid), "--kind", "flow", "--ref", "flow_p1"]), client, tmp_cfg)
+    assert flow_res["ok"] is True and flow_res["status"] == 200 and flow_res["request_body"] == '{"org_id":"victim"}'
+
+    oob_res = hb.dispatch(hb.build_parser().parse_args(["hq", "evidence", str(cid), "--kind", "oob", "--ref", hit_id]), client, tmp_cfg)
+    assert oob_res["ok"] is True and oob_res["protocol"] == "dns" and "tok_ev_1" in oob_res["raw_request"]
+
+    art_res = hb.dispatch(hb.build_parser().parse_args(["hq", "evidence", str(cid), "--kind", "artifact", "--ref", "proof.log"]), client, tmp_cfg)
+    assert art_res["ok"] is True and art_res["binary"] is False and art_res["text"] == "line1\nline2\n"
+
+    bin_res = hq.evidence_detail(store, tmp_cfg, cid, "artifact", "shot.png")
+    assert bin_res["ok"] is True and bin_res["binary"] is True and bin_res["text"] == ""
+
+    # Path traversal, absolute path outside cand_dir, and symlink escape must be rejected
+    for bad_ref in ("../secret.txt", str(outside), "escape.txt"):
+        with pytest.raises(ValueError, match="candidate folder"):
+            hq.evidence_detail(store, tmp_cfg, cid, "artifact", bad_ref)
+
+    # Worker tokens cannot call hb hq evidence
+    worker = hb.HbClient(config=tmp_cfg)
+    worker.cap_token = "hb_worker"
+    with pytest.raises(hb.HbError, match="operator"):
+        hb.dispatch(hb.build_parser().parse_args(["hq", "evidence", str(cid), "--kind", "flow", "--ref", "flow_p1"]), worker, tmp_cfg)
+
+
+def test_open_path_cross_platform_and_error_checks(store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    cand_dir = store.candidate_dir(1)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+
+    launched: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int = 0, err: str = "") -> None:
+            self._rc = rc
+            self.stderr = type("_Err", (), {"read": lambda _s: err})()
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._rc
+
+    def _fake_popen(cmd: list[str], **_kwargs: object) -> _FakeProc:
+        launched.append(cmd)
+        return _FakeProc(0)
+
+    # macOS dispatches `open`
+    monkeypatch.setattr(hq.sys, "platform", "darwin")
+    monkeypatch.setattr(hq.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(hq.subprocess, "Popen", _fake_popen)
+    res_mac = hq.open_path(store, tmp_cfg, "1")
+    assert res_mac["ok"] is True and res_mac["launcher"] == "open"
+    assert launched[-1] == ["/usr/bin/open", str(cand_dir)]
+
+    # Linux headless without DISPLAY or WAYLAND_DISPLAY raises actionable error
+    monkeypatch.setattr(hq.sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    with pytest.raises(ValueError, match="headless Linux"):
+        hq.open_path(store, tmp_cfg, "1")
+
+    # Linux with DISPLAY but missing xdg-open never returns ok=True
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setattr(hq.shutil, "which", lambda _name: None)
+    with pytest.raises(ValueError, match="not installed"):
+        hq.open_path(store, tmp_cfg, "1")
+
+    # Linux with DISPLAY and xdg-open succeeds
+    monkeypatch.setattr(hq.shutil, "which", lambda name: f"/usr/bin/{name}")
+    res_linux = hq.open_path(store, tmp_cfg, "1")
+    assert res_linux["ok"] is True and res_linux["launcher"] == "xdg-open"
+    assert launched[-1] == ["/usr/bin/xdg-open", str(cand_dir)]
+
+    # Non-zero launcher exit surfaces stderr error
+    monkeypatch.setattr(hq.subprocess, "Popen", lambda _cmd, **_kw: _FakeProc(3, "no application registered"))
+    with pytest.raises(ValueError, match="no application registered"):
+        hq.open_path(store, tmp_cfg, "1")
+
+
+def test_hq_evidence_caps_response_payload_size_and_finding_uses_settings_group_tables(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import gzip
+    import json
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_ev_cap", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_ev_cap"),
+        title="Payload cap candidate",
+        locations=["POST /api/v1/export"],
+        shipped_version="live",
+        attacker_story="huge payload evidence",
+    )
+
+    # 1. Flow with >64 headers, oversized header values, and huge escaped request/response bodies
+    big_headers = {f"X-Hdr-{i}": "V" * 4_000 for i in range(80)}
+    flow_file = tmp_path / "flow_big.json.gz"
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://acme.test/api/v1/export",
+                "method": "POST",
+                "actor": "user_b",
+                "status": 200,
+                "request_headers": big_headers,
+                "request_body": ('"\\' * 15_000),
+                "response_headers": big_headers,
+                "response_body": ('"\\' * 15_000),
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_big",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_b",
+            host="acme.test",
+            method="POST",
+            path_shape="/api/v1/export",
+            status=200,
+            content_type="application/json",
+            body_hash="big123",
+            body_len=30_000,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+    flow_res = hq.evidence_detail(store, tmp_cfg, cid, "flow", "flow_big")
+    flow_wire = json.dumps(flow_res, ensure_ascii=False).encode("utf-8")
+    assert flow_res["ok"] is True and flow_res["truncated"] is True
+    assert len(flow_wire) <= hq.EVIDENCE_MAX_RESPONSE_BYTES
+    assert len(flow_res["request_headers"]) <= hq.EVIDENCE_MAX_HEADER_COUNT
+    assert len(flow_res["response_headers"]) <= hq.EVIDENCE_MAX_HEADER_COUNT
+
+    # Tight explicit cap also enforces response payload size on headers + bodies
+    tight_flow = hq.evidence_detail(store, tmp_cfg, cid, "flow", "flow_big", max_response_bytes=2_048)
+    assert tight_flow["truncated"] is True
+    assert len(json.dumps(tight_flow, ensure_ascii=False).encode("utf-8")) <= 2_048
+
+    # 2. OOB hit with huge multi-byte/escaped raw_request respects response cap
+    probe_id = store.add_oob_probe(target_id=tid, run_id="run_ev_cap", label="ssrf", canary_host="cap.oob.test")
+    hit_id = store.add_oob_hit(
+        probe_id=probe_id,
+        target_id=tid,
+        protocol="http",
+        remote_ip="198.51.100.10",
+        raw_request="é" * 18_000,
+        hit_id="hit_big",
+    )
+    oob_res = hq.evidence_detail(store, tmp_cfg, cid, "oob", hit_id, max_response_bytes=4_096)
+    assert oob_res["ok"] is True and oob_res["truncated"] is True
+    assert len(json.dumps(oob_res, ensure_ascii=False).encode("utf-8")) <= 4_096
+
+    # 3. Artifact with heavy JSON-escaping characters respects response cap
+    cand_dir = store.candidate_dir(cid)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "escaped.log").write_text(('"\n\\' * 6_000), encoding="utf-8")
+    art_res = hq.evidence_detail(store, tmp_cfg, cid, "artifact", "escaped.log", max_response_bytes=4_096)
+    assert art_res["ok"] is True and art_res["truncated"] is True
+    assert len(json.dumps(art_res, ensure_ascii=False).encode("utf-8")) <= 4_096
+
+    # 4. Zeron HQ plugin renders Markdown table blocks with native Settings.Group rows (no @ds/table or $border.subtle)
+    finding_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    assert "@ds/table" not in finding_luau
+    assert "$border.subtle" not in finding_luau
+    table_section = finding_luau[finding_luau.index('elseif btype == "table" then') :]
+    table_section = table_section[: table_section.index("return out")]
+    assert "Settings.Group(trows)" in table_section
+
+
 def test_hq_plugin_renders_stale_poll_error_banner_and_reads_stdout_json() -> None:
     plugin_path = Path(__file__).resolve().parents[2] / "hq-plugin" / "init.luau"
     src = plugin_path.read_text(encoding="utf-8")

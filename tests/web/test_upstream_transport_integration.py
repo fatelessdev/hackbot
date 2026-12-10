@@ -22,6 +22,7 @@ import subprocess
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -385,10 +386,24 @@ def test_mtls_and_private_ca_across_proxy_gateway_and_race(tmp_path: Path, monke
             cfg.client_cert = str(pki["cli_cert"])
             cfg.client_key = str(pki["cli_key"])
             handler = gateway.GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
-            starts: list[float] = []
-            burst = asyncio.run(race._shared_session_burst(handler, "GET", f"{mtls_url}/race-mtls", {}, None, 2, starts))
-            assert len(burst) == 2
-            assert all(isinstance(x, dict) and x["status"] == 200 for x in burst)
+            parsed_mtls = urlparse(mtls_url)
+            mtls_specs = [
+                race._RaceRequestSpec(
+                    url=f"{mtls_url}/race-mtls",
+                    method="GET",
+                    actor="user_a",
+                    extra_headers={},
+                    body=None,
+                    scheme="https",
+                    host=str(parsed_mtls.hostname or "127.0.0.1"),
+                    port=int(parsed_mtls.port or 443),
+                    path_and_query="/race-mtls",
+                )
+                for _ in range(2)
+            ]
+            outcome = asyncio.run(race._shared_session_burst(handler, mtls_specs))
+            assert len(outcome.responses) == 2
+            assert all(isinstance(x, dict) and x["status"] == 200 for x in outcome.responses)
         finally:
             store.close()
     finally:
@@ -504,10 +519,24 @@ def test_http_and_socks5_upstream_proxy_routing_and_credential_redaction(tmp_pat
             http_seen.clear()
             cfg.upstream_proxy = http_proxy_url
             handler = gateway.GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
-            starts: list[float] = []
-            burst = asyncio.run(race._shared_session_burst(handler, "GET", f"{target_url}/race-proxy", {}, None, 2, starts))
-            assert len(burst) == 2
-            assert all(isinstance(x, dict) and x["status"] == 200 for x in burst)
+            parsed_target = urlparse(target_url)
+            proxy_specs = [
+                race._RaceRequestSpec(
+                    url=f"{target_url}/race-proxy",
+                    method="GET",
+                    actor="user_a",
+                    extra_headers={},
+                    body=None,
+                    scheme="http",
+                    host=str(parsed_target.hostname or "127.0.0.1"),
+                    port=int(parsed_target.port or 80),
+                    path_and_query="/race-proxy",
+                )
+                for _ in range(2)
+            ]
+            outcome = asyncio.run(race._shared_session_burst(handler, proxy_specs))
+            assert len(outcome.responses) == 2
+            assert all(isinstance(x, dict) and x["status"] == 200 for x in outcome.responses)
             assert any("/race-proxy" in entry for entry in http_seen)
         finally:
             store.close()
