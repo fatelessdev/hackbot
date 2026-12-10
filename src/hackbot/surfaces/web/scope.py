@@ -76,8 +76,11 @@ def _normal_path(raw: str) -> str:
     return p if p.startswith("/") else "/" + p
 
 
-def _parse_entry(entry: str) -> tuple[str, str]:
-    """Parse a scope entry into normalized (host_pattern, path_pattern)."""
+def _parse_entry(entry: str, *, strip_port: bool = False) -> tuple[str, str]:
+    """Parse a scope entry into normalized (host_pattern, path_pattern).
+
+    ``strip_port=True`` is used for EXCLUSIONS only: `admin.example.com:443` must exclude the host on every
+    port (fail closed). Includes keep the port so a port-qualified include never broadens to all ports."""
     e = entry.strip()
     if "://" in e:
         p = urlparse(e)
@@ -86,15 +89,19 @@ def _parse_entry(entry: str) -> tuple[str, str]:
     else:
         e_host, _, rest = e.partition("/")
         e_host = e_host.lower()
+        if strip_port:
+            e_host = e_host.rsplit("]:", 1)[0] + "]" if e_host.startswith("[") and "]:" in e_host else (
+                e_host.rsplit(":", 1)[0] if e_host.count(":") == 1 else e_host
+            )
         e_path = _normal_path(rest) if rest else ""
     if e_path == "/":
         e_path = ""
     return e_host, e_path
 
 
-def _entry_matches(host: str, path: str, entry: str) -> bool:
+def _entry_matches(host: str, path: str, entry: str, *, strip_port: bool = False) -> bool:
     """A scope entry: a host glob, or a URL whose host and path (a prefix, or a glob) both have to match."""
-    e_host, e_path = _parse_entry(entry)
+    e_host, e_path = _parse_entry(entry, strip_port=strip_port)
     if not e_host or not _host_matches(host, e_host):
         return False
     if not e_path:
@@ -198,7 +205,7 @@ class ScopeChecker:
                     return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
 
         for ex in self.exclude:
-            e_host, e_path = _parse_entry(ex)
+            e_host, e_path = _parse_entry(ex, strip_port=True)
             if e_host and not e_path and _host_matches(h, e_host):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
@@ -231,7 +238,7 @@ class ScopeChecker:
 
         path = _normal_path(parsed.path)
         for ex in self.exclude:
-            if _entry_matches(host, path, ex):
+            if _entry_matches(host, path, ex, strip_port=True):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
         for bp in self.blocked_paths:

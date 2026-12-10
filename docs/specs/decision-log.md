@@ -998,6 +998,13 @@
 
 ---
 
+## Stitch PR #22 — Host-Only CONNECT Scope Check & Split Metadata vs Third-Party Blocklists (P1)
+- **Primary Evidence:** `stitch-loops/maintain-product-excellence/proxy-blocks-path-scoped-https-and-cloud-targets/audit.md`: `_handle_connect` probed a synthetic root URL (rejecting path-scoped HTTPS targets) and `HARDCODED_BLOCKED_HOSTS` ran ahead of exact cloud/SSO inclusions.
+- **Changes Applied:** `ScopeChecker.check_host` for CONNECT (paths enforced post-TLS); `METADATA_BLOCKED_HOSTS` always block, `THIRD_PARTY_BLOCKED_HOSTS` are bypassed only by an EXACT (non-wildcard) include; `_verify_host_public` still runs after every allowed decision (DNS-rebinding guard covers overrides). Review fix: exclusion entries are parsed with `strip_port=True` — counterexample `exclude: admin.example.com:443` previously left the host IN scope (fail-open). Port-qualified INCLUDES still fail closed until Stitch PR #2's port-aware matcher lands.
+- **External Check — PASS:** `test_port_qualified_exclusions_fail_closed_on_every_port` + full suite green. **FAIL:** any excluded host reachable on any port, or any wildcard include bypassing the third-party blocklist.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -188,3 +188,16 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
             assert not meta_checker.check_url(f"http://{meta_host}/latest/meta-data/").allowed
 
 
+
+
+def test_port_qualified_exclusions_fail_closed_on_every_port() -> None:
+    """Counterexample (Stitch PR #22 review): `admin.example.com:443` in `exclude` used to leave the host IN scope."""
+    from hackbot.surfaces.web.scope import ScopeChecker, compute_scope_hash
+
+    scope = {"include": ["*.example.com", "[2001:db8::1]"], "exclude": ["admin.example.com:443", "[2001:db8::1]:8443"]}
+    sc = ScopeChecker(scope, compute_scope_hash(scope))
+    for url in ("https://admin.example.com/x", "http://admin.example.com:8080/x", "https://admin.example.com./x"):
+        assert sc.check_url(url).allowed is False, url
+    assert sc.check_host("admin.example.com").allowed is False
+    assert sc.check_url("https://[2001:db8::1]/x").allowed is False
+    assert sc.check_url("https://app.example.com/x").allowed is True
