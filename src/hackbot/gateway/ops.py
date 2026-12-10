@@ -46,7 +46,7 @@ _WEB_HUNTER_OPS = _COMMON | {
     "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
     "sweep", "probe", "crawl", "race", "oob_new", "oob_poll",
     "js_mirror", "js_decompile", "js_extract",
-    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import",
+    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import", "session_delete",
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,

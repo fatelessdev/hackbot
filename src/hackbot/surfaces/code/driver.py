@@ -337,6 +337,29 @@ class CodeSurfaceDriver:
         del store, cfg
         return None
 
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        del store, target_id, shared
+        return None
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        del session_row
+        return {"auth_kind": "opaque"}
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        del scope_obj, approved_scope_hash, anti_ai_status, allow_local_fixture
+        return None
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        del text
+        return None
+
     def role_sandbox(
         self,
         cfg: "HackbotConfig",

@@ -90,50 +90,16 @@ log = logging.getLogger("hackbot.gateway")
 _T = TypeVar("_T")
 
 
-def normalize_session_credentials(
-    cookies_raw: Any = None,
-    headers_raw: Any = None,
-    jwt_raw: str | None = None,
-) -> tuple[dict[str, str], dict[str, str], str | None]:
-    """Normalize actor session cookies/headers and auto-extract bearer JWT + `Cookie` header pairs."""
-    cookies: dict[str, str] = {}
-    if isinstance(cookies_raw, str) and cookies_raw.strip():
-        parsed = json.loads(cookies_raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("cookies must be a JSON object")
-        cookies = {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
-    elif isinstance(cookies_raw, dict):
-        cookies = {str(k).strip(): str(v).strip() for k, v in cookies_raw.items() if str(k).strip()}
-    elif cookies_raw is not None:
-        raise ValueError("cookies must be a mapping or JSON object string")
-
-    headers: dict[str, str] = {}
-    if isinstance(headers_raw, dict):
-        for hk, hv in headers_raw.items():
-            k = str(hk).strip()
-            v = str(hv).strip()
-            if not k:
-                continue
-            if k.lower() == "cookie":
-                for part in v.split(";"):
-                    ck, sep, cv = part.partition("=")
-                    ck = ck.strip()
-                    if sep and ck and ck not in cookies:
-                        cookies[ck] = cv.strip()
-                continue
-            headers[k] = v
-    elif headers_raw is not None:
-        raise ValueError("headers must be a mapping")
-
-    jwt_tok = str(jwt_raw).strip() if jwt_raw else None
-    if not jwt_tok:
-        for hk, hv in headers.items():
-            if hk.lower() == "authorization" and hv.lower().startswith("bearer "):
-                cand = hv[7:].strip()
-                if cand.count(".") >= 2:
-                    jwt_tok = cand
-                    break
-    return cookies, headers, jwt_tok
+from hackbot.runtime.sessions import (
+    SessionReauthCoordinator,
+    check_sessions as _svc_check_sessions,
+    delete_session as _svc_delete_session,
+    handle_session_expired as _svc_handle_session_expired,
+    import_session as _svc_import_session,
+    list_sessions as _svc_list_sessions,
+    normalize_session_credentials,
+    set_session as _svc_set_session,
+)
 
 
 _WAF_HOST_MARKERS = (
@@ -463,6 +429,7 @@ class GatewayHandler(V7Ops):
         self.heavy_compute = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
+        self._reauth = SessionReauthCoordinator(self.config, clock=clock)
         # Track flows inspected via `hb obs get` so the Stop #1 coverage gate knows which alerts were already reviewed.
         self._inspected_flows: dict[str, set[str]] = {}
         # Lazy host-managed `interactsh-client` lifecycle manager (started on first `oob_new`).
@@ -731,6 +698,8 @@ class GatewayHandler(V7Ops):
                 return self._op_session_import(run, payload)
             if op == "session_check":
                 return self._op_session_check(run, payload)
+            if op == "session_delete":
+                return self._op_session_delete(run, payload)
             if op in ("oob_new", "oob_poll", "oob_list"):
                 return self._op_oob(run, op, payload)
             if op in ("js_mirror", "js_decompile"):
@@ -899,6 +868,11 @@ class GatewayHandler(V7Ops):
         )
         session_tripped = False
         if sess and not has_auth_override and is_auth_fail:
+            sess_updated = str(sess["updated_at"] or "")
+            if not hasattr(self, "_auth_fail_updated_at"):
+                self._auth_fail_updated_at: dict[tuple[str, str], str] = {}
+            if sess_updated and self._auth_fail_updated_at.get(streak_key) not in (None, sess_updated):
+                self._auth_fail_streak.pop(streak_key, None)
             prior_ok = self.store.conn.execute(
                 "SELECT 1 FROM observations WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?) "
                 "AND path_shape = ? AND status BETWEEN 200 AND 299 "
@@ -906,20 +880,28 @@ class GatewayHandler(V7Ops):
                 (target_id, actor, req_path_shape),
             ).fetchone()
             if prior_ok is not None:
+                self._auth_fail_updated_at[streak_key] = sess_updated
                 streak = self._auth_fail_streak.get(streak_key, 0) + 1
                 self._auth_fail_streak[streak_key] = streak
                 if streak >= 3:
                     session_tripped = True
-                    self.store.set_session_status(target_id, actor, "expired")
-                    self.store.open_lockout(
+                    _svc_handle_session_expired(
+                        self.store,
+                        self.config,
                         target_id,
-                        "session_expired",
-                        scope_key=actor,
-                        reason=f"actor {actor} hit {streak} consecutive auth failures (HTTP {status} on {req_path_shape})",
+                        actor,
+                        streak=streak,
+                        via="gateway",
+                        status=status,
+                        path_shape=req_path_shape,
+                        reauth_coordinator=self._reauth,
+                        clear_streak_cb=self._clear_actor_streak,
+                        notifier=self.notifier,
                     )
-                    self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
         elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
+            if hasattr(self, "_auth_fail_updated_at"):
+                self._auth_fail_updated_at.pop(streak_key, None)
 
         sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in CREDENTIAL_HEADERS}
         web_ops = _surface_module("web", "ops")
@@ -2141,105 +2123,32 @@ class GatewayHandler(V7Ops):
         rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), run_id=rid)
         return {"ok": True, "facts": [dict(r) for r in rows]}
 
+    def _clear_actor_streak(self, target_id: str, actor: str) -> None:
+        self._auth_fail_streak.pop((target_id, actor), None)
+        if hasattr(self, "_auth_fail_updated_at"):
+            self._auth_fail_updated_at.pop((target_id, actor), None)
+        self._reauth.clear_actor_state(target_id, actor)
+
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        tid = str(run["target_id"])
-        jp_mod = _surface_module("web", "jwt_proto")
-        rows = self.store.list_sessions(tid)
-        sessions = []
-        for r in rows:
-            auth = jp_mod.describe_session_auth(r)
-            ck = safe_json_loads(r["cookies_json"], {}) if "cookies_json" in r.keys() else {}
-            hd = safe_json_loads(r["headers_json"], {}) if "headers_json" in r.keys() else {}
-            sessions.append(
-                {
-                    "session_id": r["session_id"],
-                    "actor": r["actor_profile"],
-                    "actor_profile": r["actor_profile"],
-                    "status": r["status"] if "status" in r.keys() else "valid",
-                    "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
-                    "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-                    "has_jwt": auth.get("auth_kind") == "jwt",
-                    "expires_at": r["expires_at"],
-                    "updated_at": r["updated_at"],
-                    "auth": auth,
-                }
-            )
-        return {"ok": True, "target_id": tid, "sessions": sessions}
+        return _svc_list_sessions(self.store, str(run["target_id"]))
 
     def _op_session_set(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_set refused (run belongs to {tid}, not {target_hint})"}
-        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
-        try:
-            actor = validate_actor_profile(raw_actor)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        try:
-            cookies, headers, jwt_raw = normalize_session_credentials(
-                payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
-                payload.get("headers"),
-                payload.get("jwt_raw"),
-            )
-        except (ValueError, json.JSONDecodeError) as exc:
-            return {"ok": False, "error": f"invalid session credentials: {exc}"}
-        if not cookies and not headers and not jwt_raw:
-            return {"ok": False, "error": "session_set requires at least one cookie (--cookies-json), header (-H), or jwt_raw"}
-        self.store.save_session(
+        return _svc_set_session(
+            self.store,
             tid,
-            actor,
-            cookies=cookies,
-            headers=headers,
-            jwt_raw=jwt_raw,
+            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            cookies_raw=payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
+            headers_raw=payload.get("headers"),
+            jwt_raw=payload.get("jwt_raw"),
             expires_at=str(payload["expires_at"]) if payload.get("expires_at") else None,
-            status="valid",
+            merge=bool(payload.get("merge", False)),
+            run_id=str(run["run_id"]),
+            clear_streak_cb=self._clear_actor_streak,
         )
-        self._auth_fail_streak.pop((tid, actor), None)
-        t_row = self.store.get_target(tid)
-        if t_row is not None and t_row["shared_folder"]:
-            from hackbot.core.paths import SafePathError
-
-            try:
-                web_drv = _surface_module("web", "driver")
-                web_drv.compile_surface_dossier(self.store, tid, Path(str(t_row["shared_folder"])))
-            except SafePathError as exc:
-                return {"ok": False, "error": str(exc)}
-            except Exception:
-                pass
-        cookie_names = sorted(cookies.keys())
-        header_names = sorted(headers.keys())
-        jp_mod = _surface_module("web", "jwt_proto")
-        auth_meta = jp_mod.describe_session_auth(
-            {"jwt_raw": jwt_raw, "cookies_json": json.dumps(cookies), "headers_json": json.dumps(headers)}
-        )
-        has_jwt = auth_meta.get("auth_kind") == "jwt"
-        self.store.append_event(
-            "session_set",
-            {
-                "target_id": tid,
-                "run_id": run["run_id"],
-                "actor": actor,
-                "cookie_names": cookie_names,
-                "header_names": header_names,
-                "has_jwt": has_jwt,
-            },
-        )
-        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, has_jwt)
-        return {
-            "ok": True,
-            "target_id": tid,
-            "actor": actor,
-            "status": "valid",
-            "cookie_names": cookie_names,
-            "header_names": header_names,
-            "has_jwt": has_jwt,
-            **(
-                {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
-                if has_jwt
-                else {}
-            ),
-        }
 
     def _op_session_import(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Import actor session credentials directly from a captured flow_id (Set-Cookie / JSON bearer token / request auth)."""
@@ -2247,110 +2156,15 @@ class GatewayHandler(V7Ops):
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_import refused (run belongs to {tid}, not {target_hint})"}
-        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
-        try:
-            actor = validate_actor_profile(raw_actor)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        fid = str(payload.get("flow_id") or "").strip()
-        if not fid:
-            return {"ok": False, "error": "session_import requires `flow_id`"}
-        obs = self.store.get_observation(fid)
-        if not obs or str(obs["target_id"]) != tid:
-            return {"ok": False, "error": f"flow {fid!r} not found for this target"}
-        fpath = Path(str(obs["flow_file_ref"] or ""))
-        if not fpath.is_file():
-            return {"ok": False, "error": f"flow file for {fid!r} is missing"}
-        try:
-            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                raw = json.loads(gz.read())
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"failed reading flow {fid!r}: {exc}"}
-
-        cookies: dict[str, str] = {}
-        headers: dict[str, str] = {}
-        jwt_raw: str | None = None
-        extracted_from: list[str] = []
-
-        resp_hdrs = raw.get("response_headers") or raw.get("headers") or {}
-        req_hdrs = raw.get("request_headers") or {}
-        if isinstance(resp_hdrs, dict):
-            for hk, hv in resp_hdrs.items():
-                if str(hk).lower() != "set-cookie":
-                    continue
-                vals = hv if isinstance(hv, list) else [str(hv)]
-                for sc in vals:
-                    # Handle comma-joined or single Set-Cookie values carefully (Expires=..., GMT contains a comma).
-                    for part in re.split(r",\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)", str(sc)):
-                        pair = part.split(";", 1)[0].strip()
-                        ck, sep, cv = pair.partition("=")
-                        ck = ck.strip()
-                        if sep and ck and cv.strip():
-                            cookies[ck] = cv.strip()
-                if cookies:
-                    extracted_from.append("response.set-cookie")
-
-        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-        if isinstance(resp_body, str) and resp_body.lstrip().startswith("{"):
-            try:
-                parsed = json.loads(resp_body)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                candidates = [parsed]
-                for subk in ("data", "auth", "session", "result", "user"):
-                    if isinstance(parsed.get(subk), dict):
-                        candidates.append(parsed[subk])
-                for obj in candidates:
-                    for tk in ("access_token", "accessToken", "token", "jwt", "id_token", "idToken", "session_token"):
-                        tv = obj.get(tk)
-                        if isinstance(tv, str) and len(tv.strip()) >= 12:
-                            tok = tv.strip()
-                            headers["Authorization"] = f"Bearer {tok}"
-                            if tok.count(".") >= 2:
-                                jwt_raw = tok
-                            extracted_from.append(f"response.json.{tk}")
-                            break
-                    if "Authorization" in headers:
-                        break
-
-        if not cookies and not headers and isinstance(req_hdrs, dict):
-            for hk, hv in req_hdrs.items():
-                low = str(hk).lower()
-                if low == "cookie":
-                    for part in str(hv).split(";"):
-                        ck, sep, cv = part.partition("=")
-                        ck = ck.strip()
-                        if sep and ck and cv.strip():
-                            cookies[ck] = cv.strip()
-                    if cookies:
-                        extracted_from.append("request.cookie")
-                elif low == "authorization" and str(hv).strip():
-                    headers["Authorization"] = str(hv).strip()
-                    if str(hv).lower().startswith("bearer "):
-                        cand = str(hv)[7:].strip()
-                        if cand.count(".") >= 2:
-                            jwt_raw = cand
-                    extracted_from.append("request.authorization")
-
-        if not cookies and not headers and not jwt_raw:
-            return {
-                "ok": False,
-                "error": f"no Set-Cookie, JSON bearer token, or request auth found in {fid!r}",
-            }
-        res = self._op_session_set(
-            run,
-            {
-                "actor": actor,
-                "cookies": cookies,
-                "headers": headers,
-                "jwt_raw": jwt_raw,
-            },
+        return _svc_import_session(
+            self.store,
+            tid,
+            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            str(payload.get("flow_id") or ""),
+            merge=bool(payload.get("merge", False)),
+            run_id=str(run["run_id"]),
+            clear_streak_cb=self._clear_actor_streak,
         )
-        if res.get("ok"):
-            res["flow_id"] = fid
-            res["extracted_from"] = extracted_from
-        return res
 
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
@@ -2360,11 +2174,34 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": f"cross-target session_check refused (run belongs to {tid}, not {target_hint})"}
         if target_hint and not target_hint.startswith("tgt_") and not actor_raw:
             actor_raw = target_hint
-        res = self._op_session_list(run, payload)
-        actor_filter = actor_raw.lower()
-        if actor_filter:
-            res["sessions"] = [s for s in res["sessions"] if str(s["actor_profile"]).lower() == actor_filter]
-        return res
+        probe = bool(payload.get("probe", False))
+        if probe and self._is_live_network_disabled(run):
+            return {
+                "ok": False,
+                "error": f"op 'session_check --probe' requires live network access (disabled for offline {run['role']!r} run)",
+            }
+        return _svc_check_sessions(
+            self.store,
+            tid,
+            actor=actor_raw or None,
+            probe=probe,
+            probe_url=str(payload.get("url") or "").strip() or None,
+            cfg=self.config,
+            clear_streak_cb=self._clear_actor_streak,
+        )
+
+    def _op_session_delete(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        tid = str(run["target_id"])
+        target_hint = str(payload.get("target_id") or "").strip()
+        if target_hint.startswith("tgt_") and target_hint != tid:
+            return {"ok": False, "error": f"cross-target session_delete refused (run belongs to {tid}, not {target_hint})"}
+        return _svc_delete_session(
+            self.store,
+            tid,
+            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            run_id=str(run["run_id"]),
+            clear_streak_cb=self._clear_actor_streak,
+        )
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         race_mod = _surface_module("web", "race")
