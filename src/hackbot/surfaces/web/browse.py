@@ -36,23 +36,9 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
+from hackbot.core.net import verify_resolved_host_public
 from hackbot.surfaces.web.scope import ScopeChecker
 
-
-def _verify_host_public(url: str, *, resolver: Any = None) -> None:
-    """Reject URLs whose resolved IPs include private, loopback, link-local, or reserved addresses."""
-    host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
-    if not host:
-        raise OSError("missing hostname")
-    getaddr = resolver or socket.getaddrinfo
-    infos = getaddr(host, urlparse(url).port or 443, type=socket.SOCK_STREAM)
-    if not infos:
-        raise OSError(f"DNS returned no addresses for {host}")
-    for info in infos:
-        ip_str = str(info[4][0])
-        ip = ipaddress.ip_address(ip_str)
-        if not ip.is_global:
-            raise OSError(f"non-public IP {ip_str} for host {host}")
 
 _CAPTCHA_MARKERS = (
     "g-recaptcha",
@@ -824,7 +810,7 @@ class BrowserABroker:
                 return {"ok": False, "error": f"scope denied: {dec.reason}"}
             if not allow_local_fixture_scope:
                 try:
-                    _verify_host_public(url_str, resolver=dns_resolver)
+                    verify_resolved_host_public(url_str, resolver=dns_resolver)
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
                     return {"ok": False, "error": f"ssrf denied: {exc}"}

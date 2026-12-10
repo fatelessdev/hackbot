@@ -14,10 +14,7 @@ from urllib.parse import urlparse
 from curl_cffi import CurlOpt
 from curl_cffi.requests import Session as CurlSession
 
-from hackbot.surfaces.registry import load_surface_module
-
-_web_scope = load_surface_module("web", "scope")
-_is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
+from hackbot.core.net import is_private_or_metadata_ip
 
 CURL_IMPERSONATE = "chrome"
 DEFAULT_DNS_TTL_SECONDS = 30.0
@@ -66,7 +63,7 @@ def resolve_and_verify_ips(
     clean_host = (host or "").strip().strip("[]")
     if not clean_host:
         raise PermissionError("missing hostname for DNS check")
-    if not allow_local_fixture_scope and _is_private_or_metadata_ip(clean_host):
+    if not allow_local_fixture_scope and is_private_or_metadata_ip(clean_host):
         raise PermissionError(f"DNS resolved to blocked private/metadata IP: {clean_host}")
     infos = resolver(clean_host, port, type=socket.SOCK_STREAM)
     validated: list[str] = []
@@ -78,10 +75,10 @@ def resolve_and_verify_ips(
         except ValueError:
             raise PermissionError(f"DNS resolved to unparseable IP address: {ip_raw}") from None
         if not allow_local_fixture_scope:
-            if _is_private_or_metadata_ip(ip_raw):
+            if is_private_or_metadata_ip(ip_raw):
                 raise PermissionError(f"DNS resolved to blocked private/metadata IP: {ip_raw}")
             if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                if _is_private_or_metadata_ip(str(addr.ipv4_mapped)):
+                if is_private_or_metadata_ip(str(addr.ipv4_mapped)):
                     raise PermissionError(f"DNS resolved to blocked private/metadata IP: {ip_raw}")
         validated.append(ip_raw)
     ordered = list(_order_and_dedupe_ips(validated))

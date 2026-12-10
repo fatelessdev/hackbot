@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
+from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config, resolve_gateway_socket_path
 from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
@@ -61,8 +61,7 @@ class HbClient:
         config: HackbotConfig | None = None,
     ) -> None:
         self.config = config or get_config()
-        sock_env = os.environ.get("HB_SOCKET")
-        self.socket_path = Path(socket_path) if socket_path else Path(sock_env or self.config.gateway_socket_path)
+        self.socket_path = resolve_gateway_socket_path(socket_path, default=self.config.gateway_socket_path)
         self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
         # A gateway restart unlinks and recreates the socket (systemd RestartSec, a variant bounce). Ride out a
@@ -390,11 +389,9 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
             run_id = str(getattr(args, "run_id", None) or "").strip() or None
-            sock_env = os.environ.get("HB_SOCKET")
-            sock_to_check: Path = (
-                Path(args.socket)
-                if getattr(args, "socket", None)
-                else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
+            sock_to_check: Path = resolve_gateway_socket_path(
+                getattr(args, "socket", None),
+                default=cfg.gateway_socket_path,
             )
             web_cov = load_surface_module("web", "coverage")
             if not web_cov.is_gateway_socket_alive(sock_to_check):

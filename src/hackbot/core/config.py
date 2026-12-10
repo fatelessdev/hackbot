@@ -116,6 +116,21 @@ def restrict_tool_ids_for(
 
 
 DAEMON_ENGINE_PORT = 27690
+DEFAULT_GATEWAY_SOCKET_PATH = "/run/hackbot/hb.sock"
+
+
+def resolve_gateway_socket_path(
+    explicit: str | Path | None = None,
+    *,
+    default: str | Path | None = None,
+) -> Path:
+    """Resolve the canonical gateway AF_UNIX socket path (`HB_SOCKET` -> default -> `/run/hackbot/hb.sock`)."""
+    if explicit:
+        return Path(explicit)
+    env_val = (os.environ.get("HB_SOCKET") or "").strip()
+    if env_val:
+        return Path(env_val)
+    return Path(default) if default else Path(DEFAULT_GATEWAY_SOCKET_PATH)
 
 
 def _daemon_data_dir() -> Path:
@@ -232,9 +247,7 @@ class HackbotConfig:
     repo_root: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parents[3])))
     )
-    gateway_socket_path: Path = field(
-        default_factory=lambda: Path(os.environ.get("HB_SOCKET") or "/run/hackbot/hb.sock")
-    )
+    gateway_socket_path: Path = field(default_factory=resolve_gateway_socket_path)
     data_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_DATA_DIR", str(Path.home() / ".local" / "share" / "hackbot")))
     )
@@ -372,6 +385,14 @@ class HackbotConfig:
     stall_timeout_seconds: int = 300
     # A running `hb build` counts as its agent's progress for at most this long.
     build_cpu_progress_s: float = 3600.0
+
+    # Gateway RPC executor pool sizing (isolated fast metadata vs. slow network/I/O lanes)
+    gateway_fast_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_FAST_WORKERS", "4")))
+    )
+    gateway_network_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_NETWORK_WORKERS", "8")))
+    )
 
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0

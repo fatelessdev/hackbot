@@ -13,9 +13,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from hackbot.core.config import DEFAULT_GATEWAY_SOCKET_PATH
 from hackbot.core.paths import CACHE, CACHE_ENV, SANDBOX_PATH, TOOLS
 
-HB_SOCKET_PATH = "/run/hackbot/hb.sock"
+HB_SOCKET_PATH = DEFAULT_GATEWAY_SOCKET_PATH
 
 SYSTEM_RO_BINDS = (
     "/usr",

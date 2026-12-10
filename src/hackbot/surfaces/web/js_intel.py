@@ -293,9 +293,9 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     _prog, _tgt, checker = handler._scope_checker_for_target(target_id)
     verify_pub: Callable[[str], None] | None = None
     if not getattr(handler, "allow_local_fixture_scope", False):
-        from hackbot.surfaces.web.browse import _verify_host_public
+        from hackbot.core.net import verify_resolved_host_public
 
-        verify_pub = _verify_host_public
+        verify_pub = verify_resolved_host_public
 
     def _flow_resp_headers(reply_obj: dict[str, Any]) -> dict[str, Any]:
         hdrs: dict[str, Any] = dict(reply_obj.get("headers") or {})

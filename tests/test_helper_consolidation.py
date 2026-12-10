@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from hackbot import cli
-from hackbot.core.config import HackbotConfig
+from hackbot.core.config import DEFAULT_GATEWAY_SOCKET_PATH, HackbotConfig, resolve_gateway_socket_path
 from hackbot.core.models import Observation, Program, Target
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_scope_hash, utc_now_iso
@@ -119,10 +119,22 @@ def test_gateway_shared_helpers_headers_pacing_and_all_four_flow_readers(
         )
     )
 
+    sent_headers: list[dict[str, str]] = []
+    clock_now = [100.0]
+
+    def _advancing_clock() -> float:
+        clock_now[0] += 5.0
+        return clock_now[0]
+
+    def _fake_http(m: str, u: str, h: dict[str, str], b: str | None) -> dict[str, Any]:
+        sent_headers.append(dict(h))
+        return {"status": 200, "headers": {"Content-Type": "application/json"}, "body": '{"ok":true}'}
+
     gw = GatewayHandler(
         store,
         config=tmp_cfg,
-        http_transport=lambda m, u, h, b: {"status": 200, "headers": {"Content-Type": "application/json"}, "body": '{"ok":true}'},
+        http_transport=_fake_http,
+        clock=_advancing_clock,
         dns_resolver=lambda host, port=443, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
     )
 
@@ -139,6 +151,23 @@ def test_gateway_shared_helpers_headers_pacing_and_all_four_flow_readers(
     res_http = gw._execute_scoped_http(run, tid, "user_a", "GET", "https://api.example.com/v1/items/1")
     assert res_http["ok"] is True
     assert hdr_calls == [(tid, "user_a")]
+
+    # Turn 65 has_auth_override guard preserved via assemble_session_headers:
+    # expired session blocks normal requests, but explicit Authorization override still proceeds.
+    store.set_session_status(tid, "user_a", "expired")
+    res_expired = gw._execute_scoped_http(run, tid, "user_a", "GET", "https://api.example.com/v1/items/1")
+    assert res_expired["ok"] is False and "session_expired" in str(res_expired["error"])
+    res_override = gw._execute_scoped_http(
+        run,
+        tid,
+        "user_a",
+        "GET",
+        "https://api.example.com/v1/items/1",
+        extra_headers={"Authorization": "Bearer custom-override-token"},
+    )
+    assert res_override["ok"] is True
+    assert sent_headers[-1].get("Authorization") == "Bearer custom-override-token"
+    store.set_session_status(tid, "user_a", "valid")
 
     # 2. _op_sweep and _op_probe share _execute_paced_http
     paced_calls: list[tuple[str, bool]] = []
@@ -269,7 +298,12 @@ def test_hb_socket_zeron_ipc_port_and_workstream_stop_hook_forwarding(
     tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     custom_sock = tmp_path / "isolated.sock"
+    monkeypatch.delenv("HB_SOCKET", raising=False)
+    assert resolve_gateway_socket_path() == Path(DEFAULT_GATEWAY_SOCKET_PATH)
+    assert resolve_gateway_socket_path(default=tmp_path / "fallback.sock") == tmp_path / "fallback.sock"
     monkeypatch.setenv("HB_SOCKET", str(custom_sock))
+    assert resolve_gateway_socket_path() == custom_sock
+    assert resolve_gateway_socket_path(tmp_path / "explicit.sock") == tmp_path / "explicit.sock"
     monkeypatch.setenv("ZERON_IPC_PORT", "28888")
     cfg = HackbotConfig(data_dir=tmp_path / "d", var_dir=tmp_path / "v", work_dir=tmp_path / "w")
     assert cfg.gateway_socket_path == custom_sock

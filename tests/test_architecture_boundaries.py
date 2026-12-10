@@ -95,3 +95,24 @@ def test_variant_registry_registers_unified_web_variants() -> None:
     assert resolve_web_variant("relay").name == "var-08-relay"
     with pytest.raises(ValueError, match="unknown web variant"):
         normalize_variant_name("nonexistent-variant")
+
+
+RETIRED_ENV_VARS: tuple[str, ...] = (
+    "HACKBOT_SOCK",
+    "HACKBOT_SOCKET",
+    "ZERON_ENGINE_PORT",
+)
+
+
+def test_no_retired_legacy_env_vars_in_src() -> None:
+    """Enforce zero legacy socket/IPC environment fallbacks (`HB_SOCKET` and `ZERON_IPC_PORT` only)."""
+    import re
+
+    pattern = re.compile(r"\b(?:" + "|".join(re.escape(v) for v in RETIRED_ENV_VARS) + r")\b")
+    violations: list[str] = []
+    for py in sorted(SRC_ROOT.rglob("*.py")):
+        for lineno, line in enumerate(py.read_text(encoding="utf-8").splitlines(), start=1):
+            m = pattern.search(line)
+            if m:
+                violations.append(f"{py.relative_to(SRC_ROOT)}:{lineno}: retired env var {m.group(0)}")
+    assert not violations, "Retired legacy env vars remain in src/hackbot:\n" + "\n".join(violations)
