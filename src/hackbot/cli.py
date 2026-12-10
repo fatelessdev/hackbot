@@ -305,7 +305,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             counters = _gateway_counters(client)
             return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
         if what == "target":
-            return hq.target_detail(store, args.id)
+            return hq.target_detail(store, args.id, cfg)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "log":
@@ -335,7 +335,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "start":
             return hq.start_loop()
         if what == "add":
-            return hq.add_target(store, cfg, Path(args.repo), args.name or "")
+            return hq.add_target(store, cfg, Path(args.repo), args.name or "", program_id=args.program)
         if what == "add-web":
             return hq.add_web_target(
                 store,
@@ -353,6 +353,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                program_id=args.program,
             )
         if what == "verify-policy":
             return hq.verify_web_policy(
@@ -473,26 +474,33 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         surface = str(t["surface_type"])
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
+            run_id = str(getattr(args, "run_id", None) or "").strip() or None
             sock_env = os.environ.get("HACKBOT_SOCKET")
-            sock_to_check: Path | None = (
+            sock_to_check: Path = (
                 Path(args.socket)
                 if getattr(args, "socket", None)
-                else (
-                    Path(sock_env)
-                    if sock_env
-                    else (cfg.gateway_socket_path if cfg.gateway_socket_path.exists() else None)
-                )
+                else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
             )
-            if sock_to_check is not None:
-                web_cov = load_surface_module("web", "coverage")
-                if not web_cov.is_gateway_socket_alive(sock_to_check):
-                    store.append_event(
-                        "web_coverage_gateway_down",
-                        {"target_id": args.target, "surface": surface, "role": role, "socket": str(sock_to_check)},
-                    )
-                    return None
+            web_cov = load_surface_module("web", "coverage")
+            if not web_cov.is_gateway_socket_alive(sock_to_check):
+                store.append_event(
+                    "web_coverage_gateway_down",
+                    {
+                        "target_id": args.target,
+                        "surface": surface,
+                        "role": role,
+                        "run_id": run_id,
+                        "socket": str(sock_to_check),
+                    },
+                )
+                return None
             result = driver_for(surface).coverage_check(
-                cfg, store, args.target, role=role, transcript_path=hook.get("transcript_path")
+                cfg,
+                store,
+                args.target,
+                role=role,
+                run_id=run_id,
+                transcript_path=hook.get("transcript_path"),
             )
             if result.get("block"):
                 store.append_event(
@@ -501,6 +509,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                         "target_id": args.target,
                         "surface": surface,
                         "role": role,
+                        "run_id": run_id,
                         "unread": len(result.get("unread") or []),
                         "open_todos": len(result.get("open_todos") or []),
                     },
@@ -515,6 +524,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                     "target_id": args.target,
                     "surface": surface,
                     "role": role,
+                    "run_id": run_id,
                     "unread": len(result.get("unread") or []),
                     "open_todos": len(result.get("open_todos") or []),
                 },
@@ -756,7 +766,7 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
         try:
             return store.compact_brief(
                 str(args.target),
-                run_id=getattr(args, "run_id", None),
+                run_id=getattr(args, "run_id", None) or getattr(args, "run", None),
                 transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
             )
         finally:
@@ -1196,10 +1206,12 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
+    ad.add_argument("--program", default=None, help="Existing program_id to attach this target to (e.g. prg_acme)")
     adw = hq_sub.add_parser("add-web", help="Add a live web target (manual or from catalog)")
     adw.add_argument("--from-catalog", default=None, help="Program handle from synced bounty-targets-data catalog")
     adw.add_argument("--platform", default="yeswehack", choices=("yeswehack", "intigriti", "hackerone", "bugcrowd", "other"))
     adw.add_argument("--handle", default=None)
+    adw.add_argument("--program", default=None, help="Existing program_id to attach this web target to (e.g. prg_acme)")
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
     adw.add_argument("--import-file", action="append", default=[], help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, or URL list (repeatable)")
@@ -1355,10 +1367,18 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_t.add_argument("--pubkey-file", default=None)
     jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku (defaults to latest hb oob probe)")
 
-    pr_p = _add("proto", help="Offline Protobuf/gRPC wire decoder")
+    pr_p = _add("proto", help="Offline Protobuf/gRPC-Web wire decoder and encoder")
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
     pr_d = pr_sub.add_parser("decode")
-    pr_d.add_argument("data", help="Base64/hex payload or file path")
+    pr_d.add_argument("data", help="Base64/hex payload, file path, or flow_id")
+    pr_d.add_argument("--part", default="auto", choices=("auto", "request", "response"), help="Flow body part to decode (default: auto)")
+    pr_d.add_argument("--grpc-web-text", action="store_true", help="Force gRPC-Web-Text base64 chunk decoding")
+    pr_e = pr_sub.add_parser("encode")
+    pr_e.add_argument("--message-json", required=True, help="JSON object of Protobuf field values (hex strings for bytes fields)")
+    pr_e.add_argument("--typedef-json", required=True, help="JSON object of blackboxprotobuf field typedefs")
+    pr_e.add_argument("--grpc-web", action="store_true", help="Wrap encoded message in a 5-byte gRPC-Web frame")
+    pr_e.add_argument("--gzip", action="store_true", help="Gzip-compress payload inside a gRPC-Web frame (flag 0x01)")
+    pr_e.add_argument("--grpc-web-text", action="store_true", help="Base64-encode gRPC-Web frame as grpc-web-text")
 
     # obs & evidence-index
     ob = _add("obs", help="List or inspect captured observations")
@@ -1407,7 +1427,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
-    cb.add_argument("--run-id", default=None, help="Run id when invoked on host by PreCompact hook")
+    cb.add_argument(
+        "--run-id",
+        "--run",
+        dest="run_id",
+        default=None,
+        help="Run id for wave-scoped fact filtering and PreCompact hook steering",
+    )
 
     # intake & session
     itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
@@ -1546,7 +1572,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     ch = _add("coverage-hook", help="Surface-aware coverage stop hook (host only; reads Droid's hook JSON on stdin)")
     ch.add_argument("--target", required=True)
-    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad) for per-role stop state")
+    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad)")
+    ch.add_argument("--run-id", dest="run_id", default=None, help="Active run ID for run-scoped stop state and budget lookup")
 
     # static (host-run, sandboxed, serialized)
     sa = _add("static", help="Run a host-sandboxed static analyzer over a workspace subpath")
@@ -1733,7 +1760,23 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             jku_url=args.jku_url,
         )
     if cmd == "proto":
-        return cl.call("proto", action="decode", data=args.data)
+        if args.sub == "decode":
+            return cl.call(
+                "proto",
+                action="decode",
+                data=args.data,
+                part=args.part,
+                grpc_web_text=bool(args.grpc_web_text),
+            )
+        return cl.call(
+            "proto",
+            action="encode",
+            message=args.message_json,
+            typedef=args.typedef_json,
+            grpc_web=bool(args.grpc_web),
+            gzip=bool(args.gzip),
+            grpc_web_text=bool(args.grpc_web_text),
+        )
     if cmd == "obs":
         if args.sub == "diff":
             return cl.call(

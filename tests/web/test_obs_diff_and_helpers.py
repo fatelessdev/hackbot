@@ -446,51 +446,49 @@ def test_workflow_masked_readback_404_fail_closed_and_intermediate_step_replay(s
     _pid, tid = seed_web_target(store)
 
     # 1. Volatile-only JSON readback difference must NOT count as genuine transition
-    assert (
-        web_workflow._is_genuine_transition(
-            {"ok": True, "status": 200, "body": '{"status":"ok"}', "flow_id": "f1"},
-            "POST",
-            readback_before='{"status":"draft","updated_at":"2026-01-01T00:00:00Z","request_id":"r1"}',
-            readback_after='{"status":"draft","updated_at":"2026-01-01T00:00:09Z","request_id":"r2"}',
-            readback_after_status=200,
-        )
-        is False
+    ok_vol, _, _ = web_workflow._is_genuine_transition(
+        {"ok": True, "status": 200, "body": '{"status":"ok"}', "flow_id": "f1"},
+        "POST",
+        readback_before='{"status":"draft","updated_at":"2026-01-01T00:00:00Z","request_id":"r1"}',
+        readback_after='{"status":"draft","updated_at":"2026-01-01T00:00:09Z","request_id":"r2"}',
+        readback_after_status=200,
     )
+    assert ok_vol is False
 
     # 2. Unexpected 404 read-back fails closed for POST, succeeds for DELETE
-    assert (
-        web_workflow._is_genuine_transition(
-            {"ok": True, "status": 200, "body": '{"status":"ok"}', "flow_id": "f2"},
-            "POST",
-            readback_before='{"status":"draft"}',
-            readback_after=None,
-            readback_after_status=404,
-        )
-        is False
+    ok_post_404, _, _ = web_workflow._is_genuine_transition(
+        {"ok": True, "status": 200, "body": '{"status":"ok"}', "flow_id": "f2"},
+        "POST",
+        readback_before='{"status":"draft"}',
+        readback_after=None,
+        readback_after_status=404,
     )
-    assert (
-        web_workflow._is_genuine_transition(
-            {"ok": True, "status": 200, "body": '{"deleted":1}', "flow_id": "f3"},
-            "DELETE",
-            readback_before='{"status":"draft"}',
-            readback_after=None,
-            readback_after_status=404,
-        )
-        is True
+    assert ok_post_404 is False
+
+    ok_del_404, _, _ = web_workflow._is_genuine_transition(
+        {"ok": True, "status": 200, "body": '{"deleted":1}', "flow_id": "f3"},
+        "DELETE",
+        readback_before='{"status":"draft"}',
+        readback_after=None,
+        readback_after_status=404,
     )
+    assert ok_del_404 is True
 
     # 3. Intermediate step replay on replay_after_revoke & mid_flow_actor_swap:
     # Step 3 checks `paid == True` (so step_skip fails with 400), but omits actor check!
-    # Without replaying Step 2 as owner_actor, replay_after_revoke & mid_flow_actor_swap would miss the bug.
+    # Replaying Step 2 as owner_actor via _run_prefix catches both replay_after_revoke & mid_flow_actor_swap
+    # and attaches `readback_diff` to the mutation entry.
     orders: dict[str, dict[str, Any]] = {}
     seq = [0]
 
-    def wf_caller(actor: str, method: str, url: str, body: Any) -> dict[str, Any]:
+    def wf_caller(
+        actor: str, method: str, url: str, body: Any, extra_headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         if method == "POST" and url.endswith("/orders"):
             seq[0] += 1
-            oid = f"ord_{seq[0]}"
+            oid = f"ord_{seq[0]:04d}"
             orders[oid] = {"id": oid, "paid": False, "status": "draft"}
-            return {"ok": True, "status": 201, "body": json.dumps(orders[oid]), "auto_ids": [{"field": "id", "value": oid}], "flow_id": f"f_c_{oid}"}
+            return {"ok": True, "status": 201, "body": json.dumps(orders[oid]), "flow_id": f"f_c_{oid}"}
         if method == "GET":
             oid = url.rsplit("/", 1)[-1]
             return {"ok": True, "status": 200, "body": json.dumps(orders[oid]), "flow_id": f"f_g_{oid}"}
@@ -509,14 +507,64 @@ def test_workflow_masked_readback_404_fail_closed_and_intermediate_step_replay(s
             return {"ok": True, "status": 200, "body": json.dumps(orders[oid]), "flow_id": f"f_fin_{oid}"}
         return {"ok": True, "status": 404, "body": "{}", "flow_id": "f_404"}
 
-    wf_id = store.upsert_workflow(
+    wf_id = store.upsert_workflow_graph(
         target_id=tid,
         name="POST /orders -> POST /orders/{id}/pay -> POST /orders/{id}/finalize",
-        actor="user_a",
-        steps=[
-            {"step": 1, "flow_id": "f1", "method": "POST", "url": "https://api.example.com/orders", "seed_id": "ord_seed", "produced_ids": [{"field": "id", "value": "ord_seed"}]},
-            {"step": 2, "flow_id": "f2", "method": "POST", "url": "https://api.example.com/orders/ord_seed/pay", "seed_id": "ord_seed"},
-            {"step": 3, "flow_id": "f3", "method": "POST", "url": "https://api.example.com/orders/ord_seed/finalize", "seed_id": "ord_seed"},
+        actors=["user_a"],
+        nodes=[
+            {
+                "node_id": "wfn_1",
+                "step_index": 0,
+                "flow_id": "f1",
+                "actor_profile": "user_a",
+                "method": "POST",
+                "path_shape": "/orders",
+                "url": "https://api.example.com/orders",
+                "request_template": {"url": "https://api.example.com/orders"},
+                "readback_hint": {},
+            },
+            {
+                "node_id": "wfn_2",
+                "step_index": 1,
+                "flow_id": "f2",
+                "actor_profile": "user_a",
+                "method": "POST",
+                "path_shape": "/orders/{id}/pay",
+                "url": "https://api.example.com/orders/ord_seed/pay",
+                "request_template": {"url": "https://api.example.com/orders/ord_seed/pay"},
+                "readback_hint": {},
+            },
+            {
+                "node_id": "wfn_3",
+                "step_index": 2,
+                "flow_id": "f3",
+                "actor_profile": "user_a",
+                "method": "POST",
+                "path_shape": "/orders/{id}/finalize",
+                "url": "https://api.example.com/orders/ord_seed/finalize",
+                "request_template": {"url": "https://api.example.com/orders/ord_seed/finalize"},
+                "readback_hint": {},
+            },
+        ],
+        edges=[
+            {
+                "edge_id": "wfe_1",
+                "src_node_id": "wfn_1",
+                "dst_node_id": "wfn_2",
+                "edge_kind": "dataflow_id",
+                "artifact_class": "dataflow_id",
+                "src_locator": "$.id",
+                "dst_locator": "url_path:1",
+            },
+            {
+                "edge_id": "wfe_2",
+                "src_node_id": "wfn_1",
+                "dst_node_id": "wfn_3",
+                "edge_kind": "dataflow_id",
+                "artifact_class": "dataflow_id",
+                "src_locator": "$.id",
+                "dst_locator": "url_path:1",
+            },
         ],
         status="detected",
     )
@@ -570,25 +618,35 @@ def test_race_cooldown_after_session_validation_and_json_body_serialization(
         headers = {"content-type": "application/json"}
         text = '{"ok":true}'
 
-    class FakeAsyncClient:
+    class FakeCurlSession:
         def __init__(self, *a: Any, **kw: Any) -> None:
             pass
 
-        async def __aenter__(self) -> "FakeAsyncClient":
+        async def __aenter__(self) -> "FakeCurlSession":
             return self
 
         async def __aexit__(self, *a: Any) -> None:
             return None
 
-        async def request(self, method: str, url: str, *, headers: dict[str, str], content: bytes | None) -> FakeResp:
-            captured.append((dict(headers), content))
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            data: bytes | None = None,
+            **kw: Any,
+        ) -> FakeResp:
+            captured.append((dict(headers), data))
             return FakeResp()
 
     from hackbot.gateway import server as _srv
-    import httpx
 
-    monkeypatch.setattr(_srv, "CurlAsyncSession", None)
-    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    async def fake_resolve(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(_srv, "CurlAsyncSession", FakeCurlSession)
+    monkeypatch.setattr(_srv, "resolve_for_pin", fake_resolve)
 
     starts: list[float] = []
     out = asyncio.run(
