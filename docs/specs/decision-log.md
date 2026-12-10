@@ -946,6 +946,47 @@
 
 ---
 
+## Stitch PR #47 — Symlink-Safe Host Writes Into Agent-Writable `shared/` & `notes/` (P0)
+- **Primary Evidence:** `stitch-loops/harden-application-security/symlink-traversal-in-host-writes-escapes-agent-sandbox/audit.md` (verified on `4c63216`): hunters hold RW bind mounts on `shared/` and `notes/`, and >12 host handlers performed unchecked `Path.mkdir`/`write_text`/`shutil.copy2` into them, so a planted symlink yields arbitrary host file creation/overwrite.
+- **Changes Applied (Zero Fallbacks):**
+  1. **`core/paths.py` Linux-native helpers:** `safe_mkdir`/`safe_write_text`/`safe_write_bytes`/`safe_read_text`/`safe_copy_file`/`safe_check_existing_path` walk every component with `dir_fd` + `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` and raise `SafePathError`. The Stitch PR's non-POSIX `_walk_fallback` path and `getattr(os, "O_NOFOLLOW", 0)` silent-degradation constants were deleted (AGENTS.md §2); flags bind directly to `os.O_*`.
+  2. **Routed host sinks:** web `js_intel`, `site_repo`, `driver`, `crawl`, `html_forms`, `browse`, `ops`, `pipeline`, `proxy`, `stage0`, `gateway/ops.py::_op_prior`, plus audit-tweak sinks `variants/common.py` (Step 0 dirs, `primitives.md`, `auto-signals.json`, dossier truncation), `variants/relay.py::compile_unanchored_handoff`, and `runtime/runner.py` (`program-policy.md` is now rewritten from SQLite `policy_text` on every spawn instead of trusting a pre-existing file).
+  3. **Deferred by design:** `relay-state.json` is retired outright by Stitch PR #71 (SQLite wave state), `archive_wave_notes` by PR #6, and `solo-bounces.json` is decided with PR #36 vs #12 — no interim move is made here to avoid churn.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_safe_paths.py`, `tests/gateway/test_symlink_hardening.py` (incl. `test_variant_step0_and_relay_handoff_refuse_symlinked_shared_files`, which FAILS on the unpatched Stitch commit `3528d62` and PASSES here) and the full `pytest` suite are green; planted file/dir symlinks never create or modify the outside target.
+  - **FAIL:** Any host write into `shared/`/`notes/` that follows a symlink, any reintroduced non-POSIX fallback, or any red test.
+## Turn 68 — Move Web Proxy State & CA Bundle to Host-Owned Directory With Strict URL/Path Validation
+- **Root Cause:** `WebScopeProxy.start()` wrote `proxy.json` and `proxy-ca-bundle.pem` inside `<shared>/`, which is mounted read-write in hunter `writableRoots` (`cartographer`, `web_broad`, `web_deep`), allowing a hunter to forge `proxy_url` or `ca_bundle` for `verifier`/`chainer`, `Orchestrator`, and `scripts/run-variant.sh web-shell`.
+- **Changes Applied:**
+  1. **`surfaces/web/proxy.py`:** Moved `proxy_state_path(cfg, target_id)` to host-owned `<var_dir>/proxies/<target_id>.json` (`0o700` dir, `0o600` file), stopped copying `proxy-ca-bundle.pem` into `<shared>/` (pointing `ca_bundle` directly at host-owned `<data_dir>/proxy-ca/ca-bundle.pem`, `0o644`), and added `validate_proxy_url()` (strict `http` loopback `127.0.0.1`/`::1` + valid TCP port) and `validate_proxy_ca_bundle()` (non-symlink regular file resolving inside `<data_dir>/proxy-ca`, excluding `ca.key`), enforced in `probe_proxy_url_sync()` and `probe_proxy_url()`.
+  2. **`surfaces/web/driver.py`, `runtime/orchestrator.py`, `scripts/run-variant.sh`:** Switched all proxy state readers/unlinkers to host-owned `proxy_state_path(cfg, target_id)` (`$HACKBOT_VAR_DIR/proxies/$TID.json` in `web-shell`) with strict URL/CA bundle validation and fail-closed `web_proxy_dead` handling; forged `<shared>/proxy.json` is ignored completely.
+  3. **`tests/web/test_web_proxy.py`, `tests/web/test_pipeline_web.py`:** Added regression tests proving proxy state/CA bundle stay outside all hunter `writableRoots`, forged `<shared>/proxy.json` cannot alter `verifier`/`chainer`/`web_deep` sandboxes, and non-loopback URLs or outside/symlinked CA paths are rejected.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `test_web_proxy.py`, `test_pipeline_web.py`, `test_architecture_boundaries.py`, `test_spec_parity.py`, and core/code/gateway/runtime/web suites pass with zero failures; `bash -n scripts/run-variant.sh` exits `0`.
+  - **FAIL:** Any `<shared>/proxy.json` or `<shared>/proxy-ca-bundle.pem` written by `WebScopeProxy`, any forged `<shared>/proxy.json` affecting `role_sandbox`, or any non-loopback `proxy_url` / outside `ca_bundle` accepted.
+## Turn 68 — Harden Web Intake Anti-AI ToS Classifier, Scope Exclusion Union, Flat Target Fallback & Sync Staleness
+- **Primary Evidence (Web Intake Fail-Open Audit):**
+  1. `_ANTI_AI_ALLOWED_RES` (`src/hackbot/surfaces/web/intake.py:34-36`) matched negated automation bans (`"No automated testing is allowed."`) as `allowed`, while `_ANTI_AI_PROHIBITED_RES` (`intake.py:25-28`) missed common direct and subject-first bans on AI reports, agents, tools, and automated testing/scanning.
+  2. `_normalize_catalog_entry` (`intake.py:98-128`) defaulted `targets = raw.get("targets") or {}`, making the flat top-level `in_scope`/`out_of_scope` fallback dead code, and truncated `policy_text` to 4,000 characters.
+  3. `add_web_target` (`src/hackbot/runtime/hq.py:598-621`) ignored saved catalog `anti_ai_status`, re-classified only the truncated `policy_text`, and overwrote catalog `out_of_scope` entries whenever an operator passed `--exclude`.
+  4. `sync_catalog` (`intake.py:131-168`) unconditionally wrote a fresh `synced_at` timestamp to `meta.json` even when every platform fetch failed, masking stale or missing catalogs.
+- **Changes Applied (Fail-Closed, Zero Shims):**
+  1. **Anti-AI Classifier & Strict Precedence Merge (`src/hackbot/surfaces/web/intake.py`):** Expanded `_ANTI_AI_PROHIBITED_RES` for direct and subject-first AI and automated testing/scanning bans, added a clause-level negation guard directly in `_ANTI_AI_ALLOWED_RES`, and added `merge_anti_ai_status()` enforcing strict `prohibited > restricted > allowed > unknown` precedence with deduplicated matching hits.
+  2. **Flat Target Fallback & Failed Sync Staleness (`src/hackbot/surfaces/web/intake.py`):** Fixed `_normalize_catalog_entry()` to fall back to top-level `in_scope`/`out_of_scope` when `targets` is absent, non-dict, or missing nested lists (including `targets: {}`); updated `sync_catalog()` to preserve prior `synced_at` (or write `null`) when `counts` is empty, and hardened `catalog_staleness()` to return `(True, None)` when `synced_at` is missing/null.
+  3. **Full-Policy Status Preservation & Exclusion Union (`src/hackbot/runtime/hq.py`):** Updated `add_web_target()` to merge saved catalog `anti_ai_status`/`anti_ai_hits` with catalog and operator `policy_text` via `merge_anti_ai_status()`, and to compute an ordered, deduplicated union of catalog `out_of_scope` and operator `excludes` while keeping the `allow_prohibited` refusal gate intact.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_intake_and_scope.py` proves negated ban rejection (`"No automated testing is allowed."` -> `prohibited` and zero `_ANTI_AI_ALLOWED_RES` match), direct/subject-first AI & automated scanning bans, `merge_anti_ai_status` strict precedence, flat `targets` fallback, full-policy `anti_ai_status` preservation across 4,000-char truncation, ordered deduplicated `out_of_scope` + `--exclude` union, and `sync_catalog`/`catalog_staleness` behavior on first-ever failure, subsequent total failure, and partial sync; (2) full `pytest`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass cleanly.
+  - **FAIL:** Any red test, any negated automation ban classifying as `allowed`, any catalog `out_of_scope` dropped when `--exclude` is supplied, any truncated-policy `prohibited` bypass, or any total sync failure refreshing `synced_at`.
+
+---
+
+## Stitch PR #6 — Symlink-Safe `archive_wave_notes` (Variant 08 Relay, P1)
+- **Primary Evidence:** `stitch-loops/harden-application-security/relay-note-archiving-overwrites-arbitrary-host-files/audit.md`: a Wave 1 `web_deep` hunter could plant `notes/web_deep/.wave1-archive -> <host dir>` so Wave 2 handoff's `shutil.rmtree`/`shutil.move` deleted/overwrote arbitrary host files.
+- **Changes Applied:** `archive_wave_notes` walks with `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` dir fds (no `getattr` fallbacks), replaces symlinked/non-dir archive entries, deletes stale archive subtrees via fd-anchored `shutil.rmtree(name, dir_fd=archive_fd)` and moves with `os.rename(..., src_dir_fd, dst_dir_fd)`. `relay-state.json` relocation is owned by Stitch PR #71 (SQLite wave state).
+- **External Check — PASS:** `tests/web/test_variant_08_relay.py` symlink cases (archive symlink + dangling symlink) leave host canaries untouched while scratch files archive and `report-*.md`/`verdict-*.md` stay; full suite green. **FAIL:** any host path outside `notes/web_deep/` modified.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -11,12 +11,14 @@ External binaries degrade gracefully: a missing tool is recorded in `unknowns[]`
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from hackbot.core.paths import SafePathError, safe_check_existing_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import new_ulid, sha256_text
 from hackbot.surfaces.web.sweep import receipt_body
 
@@ -48,21 +50,38 @@ def _sanitize_source_path(src: str) -> str:
     return "/".join(parts) or f"source-{sha256_text(src)[:12]}.js"
 
 
-def unpack_sourcemap(map_text: str, out_dir: Path) -> list[str]:
+def _ensure_safe_out_dir(out_dir: Path) -> Path:
+    """Ensure ``out_dir`` exists without traversing or creating through any symlink."""
+    if out_dir.is_symlink():
+        raise SafePathError(f"refusing to write through symlinked output directory: {out_dir}")
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise SafePathError(f"output path is not a directory: {out_dir}")
+        return out_dir
+    # Find nearest existing ancestor and create missing components safely with dir_fd + O_NOFOLLOW.
+    anc = out_dir.parent
+    while not anc.exists() and not anc.is_symlink() and anc != anc.parent:
+        anc = anc.parent
+    if anc.is_symlink():
+        raise SafePathError(f"refusing to create output directory under symlinked ancestor: {anc}")
+    return safe_mkdir(anc, out_dir)
+
+
+def unpack_sourcemap(map_text: str, out_dir: Path, *, root: Path | None = None) -> list[str]:
     """Unpack a `.js.map` source map into original `.ts`/`.tsx`/`.vue`/`.js` files (pure Python)."""
     data = json.loads(map_text)
     if not isinstance(data, dict):
         raise ValueError("source map is not a JSON object")
     sources = data.get("sources") or []
     contents = data.get("sourcesContent") or []
+    eff_root = root if root is not None else _ensure_safe_out_dir(out_dir)
     written: list[str] = []
     for i, src in enumerate(sources):
         if i >= len(contents) or contents[i] is None:
             continue
         dest = out_dir / _sanitize_source_path(str(src))
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(contents[i]), encoding="utf-8")
-        written.append(str(dest))
+        safe_path = safe_write_text(eff_root, dest, str(contents[i]), encoding="utf-8")
+        written.append(str(safe_path))
     return written
 
 
@@ -127,19 +146,28 @@ def handle_js_op(handler: "GatewayHandler", run: dict[str, Any], op: str, payloa
     return {"ok": False, "error": f"unknown js op {op!r}"}
 
 
-def _shared_js_dir(handler: "GatewayHandler", target_id: str) -> Path:
+def _shared_dir(handler: "GatewayHandler", target_id: str) -> Path:
     t = handler.store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")
-    d = Path(str(t["shared_folder"])) / "js"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
+    return shared
+
+
+def _shared_js_dir(handler: "GatewayHandler", target_id: str) -> Path:
+    shared = _shared_dir(handler, target_id)
+    return safe_mkdir(shared, shared / "js")
 
 
 def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     actor = str(payload.get("actor", "user_a"))
-    jsdir = _shared_js_dir(handler, target_id)
+    try:
+        shared = _shared_dir(handler, target_id)
+        jsdir = safe_mkdir(shared, shared / "js")
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
     urls: list[str] = []
     if isinstance(payload.get("urls"), list) and payload["urls"]:
         urls.extend(str(u) for u in payload["urls"] if str(u).strip())
@@ -154,84 +182,113 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     seen: set[str] = set()
     mirrored: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    for u in urls:
-        if u in seen or len(mirrored) >= _MAX_MIRROR:
-            continue
-        seen.add(u)
-        reply = handler._execute_scoped_http(run, target_id, actor, "GET", u)
-        if reply.get("ok") is False and reply.get("flow_id") is None:
-            errors.append({"url": u, "error": reply.get("error")})
-            continue
-        body = receipt_body(reply)
-        name = _slug(u) + ".js"
-        (jsdir / name).write_text(body, encoding="utf-8", errors="replace")
-        entry: dict[str, Any] = {"url": u, "file": str(jsdir / name), "flow_id": reply.get("flow_id"), "bytes": len(body.encode("utf-8"))}
-        map_reply = handler._execute_scoped_http(run, target_id, actor, "GET", u + ".map")
-        if map_reply.get("ok") is not False and int(map_reply.get("status", 0)) == 200:
-            map_body = receipt_body(map_reply)
-            if map_body.strip().startswith("{"):
-                (jsdir / (name + ".map")).write_text(map_body, encoding="utf-8", errors="replace")
-                entry["source_map"] = True
-        mirrored.append(entry)
+    try:
+        for u in urls:
+            if u in seen or len(mirrored) >= _MAX_MIRROR:
+                continue
+            seen.add(u)
+            reply = handler._execute_scoped_http(run, target_id, actor, "GET", u)
+            if reply.get("ok") is False and reply.get("flow_id") is None:
+                errors.append({"url": u, "error": reply.get("error")})
+                continue
+            body = receipt_body(reply)
+            name = _slug(u) + ".js"
+            dest_js = safe_write_text(shared, jsdir / name, body, encoding="utf-8", errors="replace")
+            entry: dict[str, Any] = {"url": u, "file": str(dest_js), "flow_id": reply.get("flow_id"), "bytes": len(body.encode("utf-8"))}
+            map_reply = handler._execute_scoped_http(run, target_id, actor, "GET", u + ".map")
+            if map_reply.get("ok") is not False and int(map_reply.get("status", 0)) == 200:
+                map_body = receipt_body(map_reply)
+                if map_body.strip().startswith("{"):
+                    safe_write_text(shared, jsdir / (name + ".map"), map_body, encoding="utf-8", errors="replace")
+                    entry["source_map"] = True
+            mirrored.append(entry)
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
     return {"ok": True, "mirrored": mirrored, "count": len(mirrored), "errors": errors, "js_dir": str(jsdir)}
 
 
 def _collect_files(base: Path, suffixes: tuple[str, ...]) -> list[Path]:
+    if base.is_symlink():
+        return []
     if base.is_file():
         return [base]
     out: list[Path] = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in suffixes and len(out) < _MAX_FILES:
-            out.append(p)
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+        for fn in sorted(filenames):
+            full = Path(dirpath) / fn
+            if full.is_symlink():
+                continue
+            if full.is_file() and full.suffix.lower() in suffixes and len(out) < _MAX_FILES:
+                out.append(full)
     return out
 
 
 def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
-    jsdir = _shared_js_dir(handler, target_id)
-    base = Path(str(payload.get("path"))) if payload.get("path") else jsdir
-    if not base.exists():
-        return {"ok": False, "error": f"path {base} does not exist"}
-    out_dir = jsdir / "decompiled"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    unknowns: list[str] = []
-    sourcemaps: list[dict[str, Any]] = []
-    for js in _collect_files(base, (".js", ".mjs", ".cjs")):
-        if "decompiled" in js.parts:
-            continue
-        for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
-            if cand.is_file():
-                try:
-                    written = unpack_sourcemap(cand.read_text(encoding="utf-8", errors="replace"), out_dir / (js.stem + "-src"))
-                    sourcemaps.append({"js": js.name, "sources_written": len(written)})
-                except (ValueError, json.JSONDecodeError) as exc:
-                    unknowns.append(f"source map {cand.name} unparseable: {exc}")
-                break
-
-    unbundled = False
-    if _tool_available(handler.config.wakaru_bin):
-        try:
-            _run_offline(handler, [handler.config.wakaru_bin, "unpacker", str(base), "--output", str(out_dir / "wakaru")], ro_binds=[(str(base), str(base))])
-            unbundled = True
-        except Exception as exc:  # pragma: no cover - defensive
-            unknowns.append(f"wakaru unbundle failed: {exc}")
-    else:
-        unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
-
-    wasm_files = _collect_files(base, (".wasm",))
-    wasm_decompiled: list[str] = []
-    if wasm_files:
-        if _tool_available(handler.config.wasm_decompile_bin):
-            for w in wasm_files:
-                try:
-                    stdout, _err = _run_offline(handler, [handler.config.wasm_decompile_bin, str(w)], ro_binds=[(str(w), str(w))])
-                    dest = out_dir / (w.stem + ".wasm.dcmp")
-                    dest.write_text(stdout, encoding="utf-8", errors="replace")
-                    wasm_decompiled.append(str(dest))
-                except Exception as exc:  # pragma: no cover - defensive
-                    unknowns.append(f"wasm-decompile failed on {w.name}: {exc}")
+    try:
+        shared = _shared_dir(handler, target_id)
+        jsdir = safe_mkdir(shared, shared / "js")
+        if payload.get("path"):
+            base = safe_check_existing_path(shared, str(payload.get("path")))
         else:
-            unknowns.append(f"{len(wasm_files)} .wasm module(s) found but wasm-decompile not installed")
+            base = safe_check_existing_path(shared, jsdir)
+    except FileNotFoundError:
+        return {"ok": False, "error": f"path {payload.get('path') or 'js'} does not exist"}
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    try:
+        out_dir = safe_mkdir(shared, jsdir / "decompiled")
+        unknowns: list[str] = []
+        sourcemaps: list[dict[str, Any]] = []
+        for js in _collect_files(base, (".js", ".mjs", ".cjs")):
+            if "decompiled" in js.parts:
+                continue
+            for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
+                if cand.is_symlink():
+                    unknowns.append(f"skipped symlinked source map {cand.name}")
+                    break
+                if cand.is_file():
+                    try:
+                        map_text = safe_read_text(shared, cand, encoding="utf-8", errors="replace")
+                    except SafePathError:
+                        unknowns.append(f"skipped symlinked source map {cand.name}")
+                        break
+                    try:
+                        written = unpack_sourcemap(map_text, out_dir / (js.stem + "-src"), root=shared)
+                        sourcemaps.append({"js": js.name, "sources_written": len(written)})
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        unknowns.append(f"source map {cand.name} unparseable: {exc}")
+                    break
+
+        unbundled = False
+        if _tool_available(handler.config.wakaru_bin):
+            try:
+                _run_offline(handler, [handler.config.wakaru_bin, "unpacker", str(base), "--output", str(out_dir / "wakaru")], ro_binds=[(str(base), str(base))])
+                unbundled = True
+            except Exception as exc:  # pragma: no cover - defensive
+                unknowns.append(f"wakaru unbundle failed: {exc}")
+        else:
+            unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
+
+        wasm_files = _collect_files(base, (".wasm",))
+        wasm_decompiled: list[str] = []
+        if wasm_files:
+            if _tool_available(handler.config.wasm_decompile_bin):
+                for w in wasm_files:
+                    try:
+                        stdout, _err = _run_offline(handler, [handler.config.wasm_decompile_bin, str(w)], ro_binds=[(str(w), str(w))])
+                        dest = safe_write_text(shared, out_dir / (w.stem + ".wasm.dcmp"), stdout, encoding="utf-8", errors="replace")
+                        wasm_decompiled.append(str(dest))
+                    except SafePathError:
+                        raise
+                    except Exception as exc:  # pragma: no cover - defensive
+                        unknowns.append(f"wasm-decompile failed on {w.name}: {exc}")
+            else:
+                unknowns.append(f"{len(wasm_files)} .wasm module(s) found but wasm-decompile not installed")
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
 
     return {
         "ok": True,
@@ -263,10 +320,15 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
     target_id = str(run["target_id"])
     t = handler.store.get_target(target_id)
     shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
     jsdir = shared / "js"
-    base = Path(str(payload.get("path"))) if payload.get("path") else jsdir
-    if not base.exists():
-        return {"ok": False, "error": f"path {base} does not exist"}
+    raw_base = payload.get("path")
+    try:
+        base = safe_check_existing_path(shared, str(raw_base)) if raw_base else safe_check_existing_path(shared, jsdir)
+    except FileNotFoundError:
+        return {"ok": False, "error": f"path {raw_base or jsdir} does not exist"}
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
     files = _collect_files(base, _JS_SUFFIXES)
     unknowns: list[str] = []
     urls: set[str] = set()
@@ -307,8 +369,8 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
     gql_seen: set[tuple[str, str]] = set()
     for f in files:
         try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
+        except (SafePathError, OSError):
             continue
         for op in reconstruct_graphql(text):
             key = (op["type"], op["name"])
@@ -337,7 +399,10 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
         "unknowns": unknowns,
     }
     idx_path = shared / "evidence-index.json"
-    idx_path.write_text(json.dumps(index, indent=2, ensure_ascii=True), encoding="utf-8")
+    try:
+        safe_write_text(shared, idx_path, json.dumps(index, indent=2, ensure_ascii=True), encoding="utf-8")
+    except SafePathError as exc:
+        return {"ok": False, "error": str(exc)}
 
     return {
         "ok": True,
