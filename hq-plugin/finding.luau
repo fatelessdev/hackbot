@@ -112,6 +112,81 @@ return function(zeron: any, hb: any, P: any): any
 			table.unpack(children),
 		}
 	end
+	local FlowCard = ui.component(function(props: { flow: any, quiet: boolean? }): Node
+		local f = props.flow
+		local expanded = ui.use_state(false)
+		local found = f.found == true
+		local status_code = if type(f.status) == "number" then tostring(f.status) else ""
+		local status_tone = if type(f.status) == "number" and f.status >= 400 then "danger" elseif type(f.status) == "number" and f.status >= 200 and f.status < 300 then "success" else "neutral"
+		local headline = if found then `{f.method or "GET"} {f.url or f.flow_id}` else tostring(f.flow_id)
+		local subline = if found then P.join { tostring(f.flow_id), if f.actor and f.actor ~= "" then tostring(f.actor) else nil, if type(f.body_len) == "number" then `{f.body_len} B` else nil } else "Flow payload not found"
+		local req_hdr_str = format_headers(f.request_headers)
+		local resp_hdr_str = format_headers(f.response_headers)
+		local has_curl = type(f.curl) == "string" and f.curl ~= ""
+
+		return ui.column {
+			w_full = true,
+			gap = "$space.2",
+			px = "$space.4",
+			py = "$space.3",
+			ui.row {
+				w_full = true,
+				gap = "$space.2",
+				items = "center",
+				if status_code ~= "" then Badge { status_code, tone = status_tone } else nil,
+				ui.column {
+					grow = 1,
+					min_w = 0,
+					gap = "$zeron.space.hair",
+					mono(headline, props.quiet),
+					P.caption(subline),
+				},
+				if found
+					then Button {
+						function(): string
+							return if expanded:get() then "Hide" else "Inspect"
+						end,
+						tone = "ghost",
+						size = "sm",
+						on_click = function()
+							expanded:set(not expanded:peek())
+						end,
+					}
+					else nil,
+				if has_curl
+					then Button {
+						"Copy as cURL",
+						tone = "secondary",
+						size = "sm",
+						on_click = function()
+							copy_text(f.curl, "cURL")
+						end,
+					}
+					else nil,
+			},
+			if found
+				then ui.show(function(): boolean
+					return expanded:get()
+				end, ui.column {
+					w_full = true,
+					gap = "$space.2",
+					px = "$space.3",
+					py = "$space.2",
+					rounded = "$radius.md",
+					bg = "$zeron.secondary.bg",
+					Text { "Request", style = "caption", tone = "primary" },
+					mono(`{f.method or "GET"} {f.url or ""}`),
+					if req_hdr_str ~= "" then mono(req_hdr_str, true) else nil,
+					if type(f.request_body) == "string" and f.request_body ~= "" then mono(f.request_body) else nil,
+					if f.request_body_truncated then P.caption("Request body preview truncated at 8 KiB") else nil,
+					Text { `Response ({status_code})`, style = "caption", tone = "primary", mt = "$space.1" },
+					if resp_hdr_str ~= "" then mono(resp_hdr_str, true) else nil,
+					if type(f.response_body) == "string" and f.response_body ~= "" then mono(f.response_body, true) else nil,
+					if f.response_body_truncated then P.caption("Response body preview truncated at 8 KiB") else nil,
+				})
+				else nil,
+		}
+	end)
 
 	local function render_markdown_blocks(blocks: any): { Node }
 		local out: { Node } = {}
@@ -770,18 +845,18 @@ return function(zeron: any, hb: any, P: any): any
 					table.insert(nodes, control_card)
 				end
 
-				-- Interactive captured web flows & OOB hits
+				-- Interactive captured web flows (FlowCard + Copy as cURL) & OOB hits
 				if type(proved.web_proof) == "table" then
 					local wp = proved.web_proof
 					local flow_rows: { Node } = {}
-					if type(wp.proof_flows) == "table" then
-						for _, fid in ipairs(wp.proof_flows) do
-							table.insert(flow_rows, evidence_row(f.id, "flow", tostring(fid), tostring(fid), "Primary exploit"))
+					if type(wp.proof_flow_details) == "table" and #wp.proof_flow_details > 0 then
+						for _, flow_item in ipairs(wp.proof_flow_details) do
+							table.insert(flow_rows, FlowCard { flow = flow_item })
 						end
 					end
-					if type(wp.control_flows) == "table" then
-						for _, fid in ipairs(wp.control_flows) do
-							table.insert(flow_rows, evidence_row(f.id, "flow", tostring(fid), tostring(fid), "Control"))
+					if type(wp.control_flow_details) == "table" and #wp.control_flow_details > 0 then
+						for _, flow_item in ipairs(wp.control_flow_details) do
+							table.insert(flow_rows, FlowCard { flow = flow_item, quiet = true })
 						end
 					elseif type(wp.no_control_reason) == "string" and wp.no_control_reason ~= "" then
 						table.insert(flow_rows, Settings.Row { label = "Negative control", description = wp.no_control_reason })
@@ -794,7 +869,7 @@ return function(zeron: any, hb: any, P: any): any
 					if #flow_rows > 0 then
 						table.insert(nodes, Settings.Section {
 							title = "Captured web flows & OOB hits",
-							description = "Click a flow or OOB hit to load full request and response details.",
+							description = "Inspect HTTP transcripts, copy reproducible cURL commands, or load OOB hit payloads.",
 							Settings.Group(flow_rows),
 						})
 					end
