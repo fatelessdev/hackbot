@@ -964,6 +964,19 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** `test_web_proxy.py`, `test_pipeline_web.py`, `test_architecture_boundaries.py`, `test_spec_parity.py`, and core/code/gateway/runtime/web suites pass with zero failures; `bash -n scripts/run-variant.sh` exits `0`.
   - **FAIL:** Any `<shared>/proxy.json` or `<shared>/proxy-ca-bundle.pem` written by `WebScopeProxy`, any forged `<shared>/proxy.json` affecting `role_sandbox`, or any non-loopback `proxy_url` / outside `ca_bundle` accepted.
+## Turn 68 — Harden Web Intake Anti-AI ToS Classifier, Scope Exclusion Union, Flat Target Fallback & Sync Staleness
+- **Primary Evidence (Web Intake Fail-Open Audit):**
+  1. `_ANTI_AI_ALLOWED_RES` (`src/hackbot/surfaces/web/intake.py:34-36`) matched negated automation bans (`"No automated testing is allowed."`) as `allowed`, while `_ANTI_AI_PROHIBITED_RES` (`intake.py:25-28`) missed common direct and subject-first bans on AI reports, agents, tools, and automated testing/scanning.
+  2. `_normalize_catalog_entry` (`intake.py:98-128`) defaulted `targets = raw.get("targets") or {}`, making the flat top-level `in_scope`/`out_of_scope` fallback dead code, and truncated `policy_text` to 4,000 characters.
+  3. `add_web_target` (`src/hackbot/runtime/hq.py:598-621`) ignored saved catalog `anti_ai_status`, re-classified only the truncated `policy_text`, and overwrote catalog `out_of_scope` entries whenever an operator passed `--exclude`.
+  4. `sync_catalog` (`intake.py:131-168`) unconditionally wrote a fresh `synced_at` timestamp to `meta.json` even when every platform fetch failed, masking stale or missing catalogs.
+- **Changes Applied (Fail-Closed, Zero Shims):**
+  1. **Anti-AI Classifier & Strict Precedence Merge (`src/hackbot/surfaces/web/intake.py`):** Expanded `_ANTI_AI_PROHIBITED_RES` for direct and subject-first AI and automated testing/scanning bans, added a clause-level negation guard directly in `_ANTI_AI_ALLOWED_RES`, and added `merge_anti_ai_status()` enforcing strict `prohibited > restricted > allowed > unknown` precedence with deduplicated matching hits.
+  2. **Flat Target Fallback & Failed Sync Staleness (`src/hackbot/surfaces/web/intake.py`):** Fixed `_normalize_catalog_entry()` to fall back to top-level `in_scope`/`out_of_scope` when `targets` is absent, non-dict, or missing nested lists (including `targets: {}`); updated `sync_catalog()` to preserve prior `synced_at` (or write `null`) when `counts` is empty, and hardened `catalog_staleness()` to return `(True, None)` when `synced_at` is missing/null.
+  3. **Full-Policy Status Preservation & Exclusion Union (`src/hackbot/runtime/hq.py`):** Updated `add_web_target()` to merge saved catalog `anti_ai_status`/`anti_ai_hits` with catalog and operator `policy_text` via `merge_anti_ai_status()`, and to compute an ordered, deduplicated union of catalog `out_of_scope` and operator `excludes` while keeping the `allow_prohibited` refusal gate intact.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_intake_and_scope.py` proves negated ban rejection (`"No automated testing is allowed."` -> `prohibited` and zero `_ANTI_AI_ALLOWED_RES` match), direct/subject-first AI & automated scanning bans, `merge_anti_ai_status` strict precedence, flat `targets` fallback, full-policy `anti_ai_status` preservation across 4,000-char truncation, ordered deduplicated `out_of_scope` + `--exclude` union, and `sync_catalog`/`catalog_staleness` behavior on first-ever failure, subsequent total failure, and partial sync; (2) full `pytest`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass cleanly.
+  - **FAIL:** Any red test, any negated automation ban classifying as `allowed`, any catalog `out_of_scope` dropped when `--exclude` is supplied, any truncated-policy `prohibited` bypass, or any total sync failure refreshing `synced_at`.
 
 ---
 
