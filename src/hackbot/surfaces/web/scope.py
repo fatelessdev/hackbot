@@ -232,7 +232,7 @@ class ScopeChecker:
                 self.anti_ai_status,
             )
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
+        if parsed.scheme not in ("http", "https", "ws", "wss"):
             return ScopeDecision(False, f"unsupported URL scheme: {parsed.scheme!r}")
         host = (parsed.hostname or "").lower()
         if not host:
