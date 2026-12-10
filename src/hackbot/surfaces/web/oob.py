@@ -8,10 +8,10 @@ Host-managed live `interactsh-client` integration:
   independent probes over one daemon while filtering out bare-domain startup DNS noise and matching
   sub-subdomain exfil (`<data>.<canary_host>`) strictly on DNS label boundaries via `full-id`.
 - Zero fake fallback on `oob_new`: if `interactsh-client` is missing, exits, or cannot register,
-  `oob_new` fails loudly (`ok=False, daemon_alive=False`). On `oob_poll`, persisted SQLite hits (or
-  offline review roles `verifier`/`final_gate`/`jury`) return `ok=True, daemon_alive=False,
-  source="store_cache"` even after daemon shutdown, while an active hunter polling a dead daemon with
-  zero stored hits still fails loudly (`ok=False`).
+  `oob_new` fails loudly (`ok=False, daemon_alive=False`). On `oob_poll` after daemon shutdown, only
+  offline review roles `verifier`/`final_gate`/`jury` read persisted SQLite hits as `ok=True,
+  daemon_alive=False, source="store_cache"`; an active hunter always fails loudly (`ok=False`, stored hits
+  attached). Callback sources count only when globally routable (stdlib `ipaddress.is_global`).
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ import json
 import os
 import re
 import secrets
-import socket
 import subprocess
 import threading
 import time
@@ -43,13 +42,6 @@ _PROTOCOLS = ("dns", "http", "https", "smtp", "ldap")
 _DEFAULT_START_TIMEOUT_S = 15.0
 _OFFLINE_REVIEW_ROLES = frozenset({"verifier", "final_gate", "jury"})
 _FRAC_SEC_RE = re.compile(r"(\.\d{6})\d+")
-_RFC1918_NETS: tuple[ipaddress.IPv4Network, ...] = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-)
-_RFC6598_CGNAT = ipaddress.ip_network("100.64.0.0/10")
-_RFC4193_ULA = ipaddress.ip_network("fc00::/7")
 
 
 class OobUnavailableError(RuntimeError):
@@ -122,36 +114,12 @@ def _extract_ip(remote_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address
     return ip
 
 
-def _local_host_egress_ips(config: "HackbotConfig | None" = None) -> set[str]:
-    """Collect host interface IPs and any configured `HACKBOT_HOST_EGRESS_IPS` without outbound calls."""
-    ips: set[str] = set()
-    env_raw = os.environ.get("HACKBOT_HOST_EGRESS_IPS", "")
-    cfg_raw = getattr(config, "oob_host_egress_ips", ()) if config is not None else ()
-    raw_items: list[str] = [p.strip() for p in env_raw.split(",") if p.strip()]
-    if isinstance(cfg_raw, str):
-        raw_items.extend(p.strip() for p in cfg_raw.split(",") if p.strip())
-    else:
-        raw_items.extend(str(p).strip() for p in (cfg_raw or ()) if str(p).strip())
-    for item in raw_items:
-        parsed = _extract_ip(item)
-        if parsed is not None:
-            ips.add(str(parsed))
-    with contextlib.suppress(OSError):
-        for info in socket.getaddrinfo(socket.gethostname(), None):
-            addr = info[4][0]
-            parsed = _extract_ip(str(addr))
-            if parsed is not None:
-                ips.add(str(parsed))
-    return ips
+def _classify_remote_ip(remote_ip: str, *, allow_local_fixture_scope: bool = False) -> tuple[str, str]:
+    """Classify an OOB callback source IP into `(source_status, source_reason)`.
 
-
-def _classify_remote_ip(
-    remote_ip: str,
-    *,
-    allow_local_fixture_scope: bool = False,
-    host_egress_ips: set[str] | None = None,
-) -> tuple[str, str]:
-    """Classify an OOB callback source IP into `(source_status, source_reason)`."""
+    Only globally routable sources (stdlib `ipaddress.is_global`) prove a target-originated callback; any
+    private/CGNAT/ULA/documentation/reserved source could be our own host, a sibling container, or a spoof.
+    """
     if not str(remote_ip or "").strip():
         return "invalid", "missing_remote_ip"
     ip = _extract_ip(remote_ip)
@@ -159,23 +127,11 @@ def _classify_remote_ip(
         return "invalid", "invalid_remote_ip"
     if allow_local_fixture_scope:
         return "valid", "local_fixture_scope"
-    if ip.is_loopback:
-        return "invalid", "loopback_ip"
-    if ip.is_unspecified:
-        return "invalid", "unspecified_ip"
-    if ip.is_link_local:
-        return "invalid", "link_local_ip"
-    if isinstance(ip, ipaddress.IPv4Address):
-        if any(ip in net for net in _RFC1918_NETS):
-            return "invalid", "rfc1918_private_ip"
-        if ip in _RFC6598_CGNAT:
-            return "invalid", "cgnat_private_ip"
-    elif ip in _RFC4193_ULA:
-        return "invalid", "ula_private_ip"
-    if ip.is_multicast:
-        return "invalid", "multicast_ip"
-    if host_egress_ips and str(ip) in host_egress_ips:
-        return "invalid", "host_egress_ip"
+    for attr, reason in (("is_loopback", "loopback_ip"), ("is_unspecified", "unspecified_ip"), ("is_link_local", "link_local_ip"), ("is_multicast", "multicast_ip"), ("is_private", "private_ip")):
+        if getattr(ip, attr):
+            return "invalid", reason
+    if not ip.is_global:
+        return "invalid", "non_global_ip"
     return "valid", "external_ip"
 
 
@@ -397,7 +353,6 @@ def _normalize_hit(
     row: dict[str, Any],
     *,
     allow_local_fixture_scope: bool = False,
-    host_egress_ips: set[str] | None = None,
 ) -> dict[str, str]:
     proto = str(row.get("protocol") or row.get("proto") or "dns").strip().lower()
     if proto not in _PROTOCOLS:
@@ -414,7 +369,6 @@ def _normalize_hit(
     source_status, source_reason = _classify_remote_ip(
         clean_remote,
         allow_local_fixture_scope=allow_local_fixture_scope,
-        host_egress_ips=host_egress_ips,
     )
     return {
         "protocol": proto,
@@ -505,7 +459,6 @@ def handle_oob_op(
     else:
         probes = list(store.list_oob_probes(target_id))
 
-    host_egress = _local_host_egress_ips(config)
     deadline = time.monotonic() + wait_seconds
     all_hits: list[dict[str, Any]] = []
     new_count = 0
@@ -528,7 +481,6 @@ def handle_oob_op(
                 hit = _normalize_hit(
                     raw,
                     allow_local_fixture_scope=local_fixture,
-                    host_egress_ips=host_egress,
                 )
                 key = (hit["protocol"], hit["remote_ip"], hit["raw_request"], hit["interaction_at"])
                 if key in seen:
@@ -586,7 +538,8 @@ def handle_oob_op(
 
     daemon_alive = mgr.is_alive()
     if not daemon_alive:
-        if all_hits or is_offline_reviewer or not probes:
+        # Offline review roles read persisted hits; an active hunter fails loud (stored hits still attached).
+        if is_offline_reviewer:
             return {
                 "ok": True,
                 "daemon_alive": False,

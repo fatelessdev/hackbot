@@ -107,7 +107,6 @@ def test_false_positive_traps_rejected_across_matcher_ingestion_and_validate_pro
     )
     cand = store.get_candidate(cid)
 
-    monkeypatch.setenv("HACKBOT_HOST_EGRESS_IPS", "198.51.100.77")
     fake_bin = _write_fake_interactsh(tmp_path / "fake-interactsh-client")
     tmp_cfg.interactsh_bin = str(fake_bin)
     tmp_cfg.allow_local_fixture_scope = False
@@ -124,7 +123,7 @@ def test_false_positive_traps_rejected_across_matcher_ingestion_and_validate_pro
         # Trap 1a: full-id-less row containing canary_host in raw-request MUST be rejected
         spoofed_no_full_id = {
             "protocol": "http",
-            "remote-address": "203.0.113.9",
+            "remote-address": "8.8.4.4",
             "raw-request": f"GET /?ref={canary_host} HTTP/1.1\r\nHost: evil.example\r\n\r\n",
             "timestamp": "2026-12-10T10:00:00Z",
         }
@@ -134,7 +133,7 @@ def test_false_positive_traps_rejected_across_matcher_ingestion_and_validate_pro
         spoofed_prefix = {
             "protocol": "dns",
             "full-id": f"evil{sub}.{uid}",
-            "remote-address": "203.0.113.9",
+            "remote-address": "8.8.4.4",
             "raw-request": f"A? evil{canary_host}",
             "timestamp": "2026-12-10T10:00:00Z",
         }
@@ -190,7 +189,7 @@ def test_false_positive_traps_rejected_across_matcher_ingestion_and_validate_pro
             {
                 "protocol": "http",
                 "full-id": f"{sub}.{uid}",
-                "remote-address": "203.0.113.9",
+                "remote-address": "8.8.4.4",
                 "raw-request": f"GET /zero-trigger HTTP/1.1\r\nHost: {canary_host}\r\n\r\n",
                 "timestamp": "2026-12-10T10:00:06Z",
             },
@@ -208,16 +207,16 @@ def test_false_positive_traps_rejected_across_matcher_ingestion_and_validate_pro
         assert by_ip["127.0.0.1:41234"]["source_status"] == "invalid"
         assert by_ip["127.0.0.1:41234"]["source_reason"] == "loopback_ip"
         assert by_ip["10.0.0.5"]["source_status"] == "invalid"
-        assert by_ip["10.0.0.5"]["source_reason"] == "rfc1918_private_ip"
+        assert by_ip["10.0.0.5"]["source_reason"] == "private_ip"
         assert by_ip["169.254.169.254"]["source_status"] == "invalid"
         assert by_ip["169.254.169.254"]["source_reason"] == "link_local_ip"
         assert by_ip["0.0.0.0"]["source_status"] == "invalid"
         assert by_ip["0.0.0.0"]["source_reason"] == "unspecified_ip"
         assert by_ip["198.51.100.77"]["source_status"] == "invalid"
-        assert by_ip["198.51.100.77"]["source_reason"] == "host_egress_ip"
-        assert by_ip["203.0.113.9"]["source_status"] == "valid"
-        assert by_ip["203.0.113.9"]["source_reason"] == "external_ip"
-        assert by_ip["203.0.113.9"]["interaction_at"] == "2026-12-10T10:00:06Z"
+        assert by_ip["198.51.100.77"]["source_reason"] == "private_ip"  # TEST-NET-2 documentation range (stdlib is_private)
+        assert by_ip["8.8.4.4"]["source_status"] == "valid"
+        assert by_ip["8.8.4.4"]["source_reason"] == "external_ip"
+        assert by_ip["8.8.4.4"]["interaction_at"] == "2026-12-10T10:00:06Z"
 
         # validate_proof MUST reject every invalid-source hit even if an observation exists
         for invalid_ip in ("127.0.0.1:41234", "10.0.0.5", "169.254.169.254", "0.0.0.0", "198.51.100.77"):
@@ -225,7 +224,7 @@ def test_false_positive_traps_rejected_across_matcher_ingestion_and_validate_pro
                 drv.validate_proof(tmp_cfg, store, run_deep, cand, _proof_payload([by_ip[invalid_ip]["hit_id"]]))
 
         # validate_proof MUST reject the public-IP hit when zero target observations exist
-        pub_hit_id = by_ip["203.0.113.9"]["hit_id"]
+        pub_hit_id = by_ip["8.8.4.4"]["hit_id"]
         with pytest.raises(ValueError, match="no prior gateway observation"):
             drv.validate_proof(tmp_cfg, store, run_deep, cand, _proof_payload([pub_hit_id]))
 
@@ -297,7 +296,7 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
                     {
                         "protocol": "http",
                         "full-id": f"{sub_ssrf}.{uid}",
-                        "remote-address": "203.0.113.9",
+                        "remote-address": "8.8.4.4",
                         "raw-request": ssrf_raw,
                         "timestamp": "2026-12-10T10:00:05.123456789Z",
                     }
@@ -309,7 +308,7 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
                     {
                         "protocol": "http",
                         "full-id": f"{sub_xxe}.{uid}",
-                        "remote-address": "203.0.113.10",
+                        "remote-address": "8.8.8.8",
                         "raw-request": xxe_raw,
                         "timestamp": "2026-12-10T10:00:07Z",
                     }
@@ -337,8 +336,13 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
         gw._oob_manager.stop()
         assert gw._oob_manager.is_alive() is False
 
-        # Post-shutdown: oob_poll with persisted hits returns ok=True, daemon_alive=False, source='store_cache'
-        for tok in (tok_hunter, tok_verifier, tok_fg, tok_jury):
+        # Post-shutdown: a live hunter fails loud even with persisted hits (they stay attached for context)
+        hunter_cached = gw.handle_rpc({"token": tok_hunter, "op": "oob_poll", "probe_id": pid_ssrf})
+        assert hunter_cached["ok"] is False and "oob_daemon_not_running" in hunter_cached["error"]
+        assert [h["hit_id"] for h in hunter_cached["hits"]] == [ssrf_hit["hit_id"]]
+
+        # Offline review roles read persisted hits: ok=True, daemon_alive=False, source='store_cache'
+        for tok in (tok_verifier, tok_fg, tok_jury):
             res = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": pid_ssrf})
             assert res["ok"] is True
             assert res["daemon_alive"] is False
@@ -401,11 +405,11 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
         ev = json.loads(ev_text)
         assert len(ev["oob_hits"]) == 2
         ev_by_id = {h["hit_id"]: h for h in ev["oob_hits"]}
-        assert ev_by_id[ssrf_hit["hit_id"]]["remote_ip"] == "203.0.113.9"
+        assert ev_by_id[ssrf_hit["hit_id"]]["remote_ip"] == "8.8.4.4"
         assert ev_by_id[ssrf_hit["hit_id"]]["source_status"] == "valid"
         assert ev_by_id[ssrf_hit["hit_id"]]["interaction_at"] == "2026-12-10T10:00:05.123456Z"
         assert "[REDACTED]" in ev_by_id[ssrf_hit["hit_id"]]["raw_request"]
-        assert ev_by_id[xxe_hit_id]["remote_ip"] == "203.0.113.10"
+        assert ev_by_id[xxe_hit_id]["remote_ip"] == "8.8.8.8"
     finally:
         gw.close()
 
@@ -485,7 +489,7 @@ def test_legacy_sqlite_oob_hits_table_migrates_idempotently(tmp_path: Path) -> N
             received_at TEXT NOT NULL
         );
         INSERT INTO oob_hits VALUES (
-            'ooh_legacy', '{pid}', '{tid}', 'http', '203.0.113.9', 'GET / HTTP/1.1', '2026-12-10T09:00:00Z'
+            'ooh_legacy', '{pid}', '{tid}', 'http', '8.8.4.4', 'GET / HTTP/1.1', '2026-12-10T09:00:00Z'
         );
         """
     )
