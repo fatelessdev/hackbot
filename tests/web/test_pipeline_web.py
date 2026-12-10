@@ -395,9 +395,16 @@ def test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_networ
 
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
-    shared = Path(store.get_target(tid)["shared_folder"])
-    (shared / "proxy.json").write_text(
-        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(shared / "proxy-ca-bundle.pem")}),
+    from hackbot.surfaces.web.proxy import proxy_ca_dir, proxy_state_path
+
+    ca_dir = proxy_ca_dir(tmp_cfg)
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    ca_bundle = ca_dir / "ca-bundle.pem"
+    ca_bundle.write_text("DUMMY CA", encoding="utf-8")
+    pstate = proxy_state_path(tmp_cfg, tid)
+    pstate.parent.mkdir(parents=True, exist_ok=True)
+    pstate.write_text(
+        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(ca_bundle)}),
         encoding="utf-8",
     )
 
@@ -443,12 +450,19 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
 
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
-    shared = Path(store.get_target(tid)["shared_folder"])
-    (shared / "proxy.json").write_text(
+    from hackbot.surfaces.web.proxy import proxy_ca_dir, proxy_state_path
+
+    ca_dir = proxy_ca_dir(tmp_cfg)
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    ca_bundle = ca_dir / "ca-bundle.pem"
+    ca_bundle.write_text("DUMMY CA", encoding="utf-8")
+    pstate = proxy_state_path(tmp_cfg, tid)
+    pstate.parent.mkdir(parents=True, exist_ok=True)
+    pstate.write_text(
         json.dumps(
             {
                 "proxy_url": "http://127.0.0.1:18080",
-                "ca_bundle": str(shared / "proxy-ca-bundle.pem"),
+                "ca_bundle": str(ca_bundle),
                 "allow_local_fixture_scope": True,
             }
         ),
@@ -473,7 +487,7 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
     sb = seen_ds[0]["hbSandbox"]
     assert sb["allowNetwork"] is True
     assert sb["proxyUrl"] == "http://127.0.0.1:18080"
-    assert sb["proxyCaFile"] == str(shared / "proxy-ca-bundle.pem")
+    assert sb["proxyCaFile"] == str(ca_bundle.resolve())
     assert sb["proxyNoProxy"] == ""
     assert sb["surface"] == "web"
 
@@ -489,9 +503,16 @@ def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(
 
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
-    shared = Path(store.get_target(tid)["shared_folder"])
-    (shared / "proxy.json").write_text(
-        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(shared / "proxy-ca-bundle.pem")}),
+    from hackbot.surfaces.web.proxy import proxy_ca_dir, proxy_state_path
+
+    ca_dir = proxy_ca_dir(tmp_cfg)
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    ca_bundle = ca_dir / "ca-bundle.pem"
+    ca_bundle.write_text("DUMMY CA", encoding="utf-8")
+    pstate = proxy_state_path(tmp_cfg, tid)
+    pstate.parent.mkdir(parents=True, exist_ok=True)
+    pstate.write_text(
+        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(ca_bundle)}),
         encoding="utf-8",
     )
     seed_run(store, run_id="run_env_deep", target_id=tid, role="web_deep")
@@ -629,3 +650,59 @@ def test_final_gate_hold_report_syncs_authoritative_cvss_and_clears_auto_submit_
     events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     ev_reasons = [e.get("reason") for e in events if e.get("kind") == "auto_submit_skipped"]
     assert "held_for_operator" in ev_reasons
+
+
+def test_forged_shared_proxy_json_ignored_and_invalid_host_state_rejected(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    """Writing a forged `<shared>/proxy.json` must never alter role_sandbox for verifier/chainer/hunters,
+    and non-loopback proxy_url or outside ca_bundle in host state must be rejected."""
+    from hackbot.surfaces.web.proxy import proxy_ca_dir, proxy_state_path
+
+    _prog, tid = seed_web_target(store)
+    drv = driver_for("web")
+    drv.prepare(tmp_cfg, store, tid)
+    shared = Path(store.get_target(tid)["shared_folder"])
+    outside = tmp_path / "outside.pem"
+    outside.write_text("OUTSIDE", encoding="utf-8")
+
+    # 1. Forged <shared>/proxy.json alone has zero effect on verifier or chainer
+    (shared / "proxy.json").write_text(
+        json.dumps({"proxy_url": "http://127.0.0.1:19999", "ca_bundle": str(outside), "allow_local_fixture_scope": True}),
+        encoding="utf-8",
+    )
+    for role in ("verifier", "chainer", "web_deep"):
+        sb = drv.role_sandbox(tmp_cfg, store, tid, role)
+        assert "proxyUrl" not in sb
+        assert "proxyCaFile" not in sb
+
+    # 2. Valid host-owned proxy state takes precedence over forged <shared>/proxy.json
+    ca_dir = proxy_ca_dir(tmp_cfg)
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    ca_bundle = ca_dir / "ca-bundle.pem"
+    ca_bundle.write_text("HOST CA", encoding="utf-8")
+    pstate = proxy_state_path(tmp_cfg, tid)
+    pstate.parent.mkdir(parents=True, exist_ok=True)
+    pstate.write_text(
+        json.dumps({"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(ca_bundle)}),
+        encoding="utf-8",
+    )
+    for role in ("verifier", "chainer"):
+        sb = drv.role_sandbox(tmp_cfg, store, tid, role)
+        assert sb["proxyUrl"] == "http://127.0.0.1:18080"
+        assert sb["proxyCaFile"] == str(ca_bundle.resolve())
+        assert sb["proxyCaFile"] != str(outside)
+
+    # 3. Non-loopback proxy_url or outside ca_bundle in host state is rejected
+    for bad in (
+        {"proxy_url": "http://10.0.0.1:8080", "ca_bundle": str(ca_bundle)},
+        {"proxy_url": "http://127.0.0.1:18080", "ca_bundle": str(outside)},
+    ):
+        pstate.write_text(json.dumps(bad), encoding="utf-8")
+        tmp_cfg.web_proxy_enabled = False
+        sb_bad = drv.role_sandbox(tmp_cfg, store, tid, "verifier")
+        assert "proxyUrl" not in sb_bad
+        assert "proxyCaFile" not in sb_bad
+        tmp_cfg.web_proxy_enabled = True
+        with pytest.raises(RuntimeError, match="web_proxy_dead"):
+            drv.role_sandbox(tmp_cfg, store, tid, "verifier")

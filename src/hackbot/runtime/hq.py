@@ -595,8 +595,11 @@ def add_web_target(
     intake = load_surface_module("web", "intake")
     scope_mod = load_surface_module("web", "scope")
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
-    out_scope = [e.strip() for e in (excludes or []) if e.strip()]
+    operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
+    out_scope = list(dict.fromkeys(operator_excludes))
+    operator_policy = (policy_text or "").strip()
     stale_warning: str | None = None
+    classifications: list[tuple[str, list[str]]] = []
     imported_meta: dict[str, Any] | None = None
 
     if import_files:
@@ -623,8 +626,18 @@ def add_web_target(
         platform = str(entry["platform"])
         handle = str(entry["handle"])
         in_scope = in_scope or list(entry.get("in_scope") or [])
-        out_scope = out_scope or list(entry.get("out_of_scope") or [])
-        policy_text = policy_text or str(entry.get("policy_text") or "")
+        catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
+        out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
+        catalog_policy = str(entry.get("policy_text") or "")
+        policy_text = policy_text or catalog_policy
+        classifications.append(
+            (str(entry.get("anti_ai_status") or "unknown"), list(entry.get("anti_ai_hits") or []))
+        )
+        if catalog_policy:
+            classifications.append(intake.classify_anti_ai(catalog_policy))
+
+    if operator_policy:
+        classifications.append(intake.classify_anti_ai(operator_policy))
 
     clean_handle = "-".join((name or handle or "").split()).strip()
     if not clean_handle:
@@ -635,7 +648,7 @@ def add_web_target(
     in_scope = scope_mod.validate_scope_entries(in_scope, kind="include")
     out_scope = scope_mod.validate_scope_entries(out_scope, kind="exclude")
 
-    anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
+    anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
     if anti_ai == "prohibited" and not allow_prohibited:
         raise ValueError(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
