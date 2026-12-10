@@ -1866,7 +1866,7 @@ class GatewayHandler(V7Ops):
     _OBS_MAX_BODY_CHARS = 32_768
 
     def _allowed_judge_flow_ids(self, run: dict[str, Any]) -> set[str]:
-        """Return flow_ids visible to an assigned-candidate judge (`final_gate` / `jury`):
+        """Return flow_ids visible to an assigned-candidate judge (`final_gate`):
         flows cited by its assigned/verdicted candidate(s) or produced by its `oracle_replay` calls."""
         tid = str(run["target_id"])
         rid = str(run["run_id"])
