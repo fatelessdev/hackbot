@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.surfaces.registry import load_surface_module
@@ -103,6 +104,22 @@ class Filer:
 
     def _file(self, rep: Any, prog: Any, v: Any) -> dict[str, Any]:
         rid = str(rep["report_id"])
+        lint_res = lint_report_text(str(rep["polished_markdown"] or ""))
+        if not lint_res["ok"]:
+            note = f"Blocked before submission: {format_lint_errors(lint_res)}"
+            self.store.set_submit_note(rid, note)
+            self.store.append_event("not_filed", {"report_id": rid, "reason": note, "issues": lint_res["issues"]})
+            self.notifier(
+                "Hackbot blocked a report from auto-submit (lint failed)",
+                {"report_id": rid, "reason": note, "issues": lint_res["issues"]},
+            )
+            return {
+                "report_id": rid,
+                "operator_status": "pending",
+                "status": "lint_blocked",
+                "reason": note,
+                "issues": lint_res["issues"],
+            }
         # Said first: if this process dies after the click, the note stops a second report. Claimed in one statement,
         # so a hold from Hackbot HQ, or another filer, between `due` and here wins.
         if not self.store.claim_for_filing(rid, "Filing started and didn't finish. Check the platform before filing it again."):

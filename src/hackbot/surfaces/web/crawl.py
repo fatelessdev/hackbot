@@ -62,6 +62,7 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
     if t is None:
         return {"ok": False, "error": f"target {tid!r} not found"}
     p = handler.store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else tid
     shared = Path(str(t["shared_folder"]))
 
@@ -75,7 +76,7 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
     base_host = (urlparse(start_url).hostname or "").lower()
     queue: deque[tuple[str, int]] = deque([(start_url, 0)])
     # Also seed any known unvisited concrete routes on the same origin (never literal placeholder shapes)
-    for rt in handler.store.read_twin_sidecar(handle, "routes")[:15]:
+    for rt in handler.store.read_twin_sidecar(program_id, "routes")[:15]:
         if (
             rt.startswith("/")
             and not rt.lower().endswith(_SKIP_EXT)
@@ -189,12 +190,12 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
     all_forms = html_forms.read_forms_artifact(shared)
     all_meta_csrf = html_forms.read_meta_csrf_artifact(shared)
     if discovered_routes:
-        handler.store.merge_twin_sidecar(handle, "routes", discovered_routes)
+        handler.store.merge_twin_sidecar(program_id, "routes", discovered_routes)
     openapi_doc = schema.learn_openapi_from_observations(
         handler.store,
         tid,
         handle=handle,
-        extra_routes=handler.store.read_twin_sidecar(handle, "routes"),
+        extra_routes=handler.store.read_twin_sidecar(program_id, "routes"),
         forms=all_forms,
     )
     from hackbot.core.paths import SafePathError, safe_write_text

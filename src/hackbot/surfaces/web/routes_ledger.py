@@ -70,7 +70,7 @@ def compile_routes_ledger(
     if t is None:
         return {"ok": False, "error": f"target {target_id!r} not found"}
     p = store.get_program(str(t["program_id"]))
-    handle = str(p["handle"]) if p else target_id
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     shared = Path(str(t["shared_folder"]))
     api_dir = shared / "site-repo" / "api"
 
@@ -191,7 +191,7 @@ def compile_routes_ledger(
                     acc["doc_body_params"].add(fname)
 
     # 3. Twin `routes` sidecar (JS bundles, Katana, Stage 0, crawls)
-    for raw_rt in store.read_twin_sidecar(handle, "routes"):
+    for raw_rt in store.read_twin_sidecar(program_id, "routes"):
         rt = str(raw_rt or "").strip()
         if not rt:
             continue

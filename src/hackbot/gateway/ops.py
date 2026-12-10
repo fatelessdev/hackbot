@@ -60,7 +60,7 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -219,8 +219,8 @@ class V7Ops:
             return None
         return cand if cand is not None and cand["target_id"] == run["target_id"] else None
 
-    def notes_path(self, target_id: str, role: str) -> Path:
-        return notes_path(self.config, target_id, role)
+    def notes_path(self, target_id: str, role: str, run_id: str | None = None) -> Path:
+        return notes_path(self.config, target_id, role, run_id=run_id)
 
     def _blind(self, run: dict[str, Any], cand: sqlite3.Row) -> bool:
         """Agent 3 or 4 sees no earlier verdict on a candidate that hasn't yet gone past it until it has recorded its own
@@ -348,7 +348,9 @@ class V7Ops:
         return self._op_candidate(run, {**payload, "action": "show"})
 
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
+        if str(run["role"]) == "final_gate":
+            return {"ok": False, "error": "final_gate isolation: compact-brief is disabled for final_gate runs"}
+        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         web_ops = load_surface_module("web", "ops")
@@ -423,7 +425,7 @@ class V7Ops:
         if str(run["role"]) not in HUNTER_ROLES and str(run["role"]) != "chainer":
             return {"ok": False, "error": "only hunters or chainer add candidates"}
         if payload.get("file"):
-            notes = self.notes_path(tid, str(run["role"])).resolve()
+            notes = self.notes_path(tid, str(run["role"]), run_id=str(run["run_id"])).resolve()
             raw_cfile = Path(str(payload["file"]))
             cpath = (raw_cfile if raw_cfile.is_absolute() else (notes / raw_cfile)).resolve()
             if not cpath.is_file():
@@ -508,12 +510,17 @@ class V7Ops:
         policy_out = list(policy_facts)
         if not policy_out and policy_text:
             policy_out = [ln.strip() for ln in policy_text.splitlines() if ln.strip() and not ln.strip().startswith("#")][:10]
-        shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
-        policy_file = str(shared / "program-policy.md") if (shared and (shared / "program-policy.md").is_file()) else None
+        if str(run["role"]) == "final_gate":
+            fg_notes = self.notes_path(str(run["target_id"]), "final_gate", run_id=str(run["run_id"]))
+            policy_file = str(fg_notes / "program-policy.md") if (fg_notes / "program-policy.md").is_file() else None
+        else:
+            shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+            policy_file = str(shared / "program-policy.md") if (shared and (shared / "program-policy.md").is_file()) else None
         out: dict[str, Any] = {
             "ok": True,
             "program": p["handle"] if p else None,
             "platform": p["platform"] if p else None,
+            "anti_ai_status": str(p["anti_ai_status"]) if p else "unknown",
             "scope": safe_json_loads(p["scope_json"], {}) if p else {},
             "policy": policy_out,
             "reporting_bar": severity_floor(str(t["campaign_mode"])),
@@ -560,7 +567,7 @@ class V7Ops:
         if role == "tiebreaker" and draft is not None:
             from hackbot.core.paths import SafePathError, safe_write_text
 
-            notes_root = self.notes_path(str(run["target_id"]), role)
+            notes_root = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"]))
             notes_root.mkdir(parents=True, exist_ok=True)
             path = notes_root / f"report-{cid}.md"
             if path.is_symlink():
@@ -607,7 +614,7 @@ class V7Ops:
             vfile = payload.get("file")
             payload = {k: v for k, v in payload.items() if k != "file"}
         if vfile:
-            notes = self.notes_path(str(run["target_id"]), role).resolve()
+            notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
             raw_vfile = Path(str(vfile))
             vpath = (raw_vfile if raw_vfile.is_absolute() else (notes / raw_vfile)).resolve()
             if not vpath.is_file():
@@ -660,7 +667,7 @@ class V7Ops:
                 fields.update(proof_fields)
                 report_arg = payload.get("report") or payload.get("report_path")
                 if report_arg:
-                    notes = self.notes_path(str(run["target_id"]), role).resolve()
+                    notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
                     raw_rep = Path(str(report_arg))
                     path = (raw_rep if raw_rep.is_absolute() else (notes / raw_rep)).resolve()
                     if not path.is_relative_to(notes) or not path.is_file():
@@ -792,7 +799,7 @@ class V7Ops:
             if payload.get("proof_author") in AGENT_ROLES and role != "prover":
                 fields["proof_author"] = payload["proof_author"]
             if payload.get("report"):
-                notes = self.notes_path(str(run["target_id"]), role).resolve()
+                notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
                 path = Path(str(payload["report"])).resolve()
                 if not path.is_relative_to(notes) or not path.is_file():
                     return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
@@ -866,7 +873,9 @@ class V7Ops:
             argv=argv,
             cwd=cwd,
             key=buildrunner.normalize_command(argv, work, cwd=cwd),
-            sandbox=driver_for(str(self._target(run)["surface_type"])).role_sandbox(self.config, self.store, tid, role),
+            sandbox=driver_for(str(self._target(run)["surface_type"])).role_sandbox(
+                self.config, self.store, tid, role, run_id=rid
+            ),
             dir=jobs.job_dir(job_id),
             env=env,
             run_id=rid,
@@ -958,4 +967,9 @@ class V7Ops:
         """The sandbox an agent's commands run in, for an agent on Antigravity (agent 4 by default), which runs
         outside Daemon's sandbox."""
         t = self._target(run)
-        return {"ok": True, "hbSandbox": driver_for(str(t["surface_type"])).role_sandbox(self.config, self.store, str(run["target_id"]), str(run["role"]))}
+        return {
+            "ok": True,
+            "hbSandbox": driver_for(str(t["surface_type"])).role_sandbox(
+                self.config, self.store, str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"])
+            ),
+        }

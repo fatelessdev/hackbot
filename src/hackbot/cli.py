@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, normalize_fact_kind
+from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
 
@@ -317,7 +317,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
-            return hq.set_hunting(store, cfg, args.id, what == "hunt")
+            return hq.set_hunting(store, cfg, args.id, what == "hunt", force=bool(getattr(args, "force", False)))
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -345,6 +345,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 handle=args.handle,
                 urls=list(args.url or []),
                 excludes=list(args.exclude or []),
+                import_files=list(args.import_file or []) or None,
+                import_format=args.import_format,
                 headers=_parse_headers(args.header) or None,
                 name=args.name or "",
                 policy_text=args.policy_text or "",
@@ -352,11 +354,99 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
             )
+        if what == "verify-policy":
+            return hq.verify_web_policy(
+                store,
+                cfg,
+                args.id,
+                status=args.status,
+                policy_text=args.policy_text,
+                policy_file=Path(args.policy_file) if args.policy_file else None,
+            )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
         raise HbError(str(exc.args[0]) if exc.args else str(exc)) from exc
     finally:
         store.close()
+
+
+def _host_scope_test(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
+    """Host-side dry-run URL scope tester against a registered target or local scope file(s)."""
+    if client.cap_token:
+        raise HbError("hb scope test is host-only: not available inside agent sandboxes")
+    target_id = getattr(args, "target", None)
+    scope_files = list(getattr(args, "scope_file", None) or [])
+    if bool(target_id) == bool(scope_files):
+        raise HbError("hb scope test requires exactly one of --target <target_id> or --scope-file <path>")
+
+    from hackbot.core.util import compute_scope_hash
+    from hackbot.surfaces.web.scope import ScopeChecker, validate_scope_entries
+    from hackbot.surfaces.web.scope_import import import_scope_files
+
+    out: dict[str, Any] = {"ok": True}
+    allow_local = bool(getattr(args, "allow_local_scope", False))
+
+    if target_id:
+        from hackbot.core.store import HuntStore
+
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            tgt = store.get_target(str(target_id))
+            if tgt is None:
+                raise HbError(f"target {target_id!r} not found")
+            prog = store.get_program(str(tgt["program_id"]))
+            if prog is None:
+                raise HbError(f"program {tgt['program_id']!r} not found for target {target_id!r}")
+            anti_ai_status = str(prog["anti_ai_status"] or "unknown")
+            checker = ScopeChecker(
+                str(prog["scope_json"]),
+                str(prog["approved_scope_hash"]),
+                anti_ai_status=anti_ai_status,
+                allow_local_fixture=allow_local,
+            )
+            out["target"] = str(target_id)
+            out["program"] = str(prog["program_id"])
+            out["anti_ai_status"] = anti_ai_status
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        finally:
+            store.close()
+    else:
+        try:
+            imported = import_scope_files(scope_files, fmt=str(getattr(args, "import_format", "auto") or "auto"))
+            in_scope = validate_scope_entries(imported.include, kind="include")
+            out_scope = validate_scope_entries(imported.exclude, kind="exclude")
+            scope_obj: dict[str, Any] = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
+            checker = ScopeChecker(
+                scope_obj,
+                compute_scope_hash(scope_obj),
+                anti_ai_status="allowed",
+                allow_local_fixture=allow_local,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        out["scope_files"] = [str(p) for p in scope_files]
+        out["format"] = imported.format
+        out["formats"] = list(imported.formats)
+        if imported.warnings:
+            out["warnings"] = list(imported.warnings)
+
+    results: list[dict[str, Any]] = []
+    for raw_url in args.urls:
+        dec = checker.check_url(str(raw_url))
+        results.append(
+            {
+                "url": str(raw_url),
+                "allowed": dec.allowed,
+                "reason": dec.reason,
+                "matched_rule": dec.matched_rule,
+            }
+        )
+    out["results"] = results
+    out["allowed_count"] = sum(1 for r in results if r["allowed"])
+    out["denied_count"] = sum(1 for r in results if not r["allowed"])
+    return out
 
 
 def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> dict[str, Any] | None:
@@ -449,12 +539,15 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         )
         source = Path(str(t["source_path"]))
         shas = store.commit_shas(args.target)
+        delta_manifest = coverage.load_delta_manifest(Path(str(t["shared_folder"])), expected_commit_shas=shas)
         decision, new = coverage.decide(
             {
                 **state,
                 "subagent_working": working,
                 "unread": lambda: coverage.unread_list(
-                    coverage.files_that_exist(source, shas), coverage.read_ranges(family), source
+                    coverage.files_that_exist(source, shas, delta_manifest=delta_manifest),
+                    coverage.read_ranges(family),
+                    source,
                 ),
                 "last_message": coverage.last_assistant_text(hook["transcript_path"]) if hook.get("transcript_path") else "",
             }
@@ -654,10 +747,18 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
     if not cl.cap_token and getattr(args, "target", None):
         from hackbot.core.store import HuntStore
 
+        try:  # Droid's PreCompact hook passes its input (incl. this session's `transcript_path`) on stdin
+            hook = json.loads(sys.stdin.read() or "{}") if not sys.stdin.isatty() else {}
+        except (ValueError, OSError):
+            hook = {}
         cfg.ensure_dirs()
         store = HuntStore(cfg.db_path, config=cfg)
         try:
-            return store.compact_brief(str(args.target))
+            return store.compact_brief(
+                str(args.target),
+                run_id=getattr(args, "run_id", None),
+                transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
+            )
         finally:
             store.close()
     res = cl.call("compact_brief")
@@ -863,7 +964,7 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[str, Any]:
-    from hackbot.surfaces.web.ops import _FLOW_ID_REF_RE, lint_report_text
+    from hackbot.core.report_lint import FLOW_ID_REF_RE, lint_report_text
 
     if args.sub == "lint":
         path = Path(str(args.file))
@@ -871,7 +972,7 @@ def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[st
             return {"ok": False, "error": f"report file not found: {path}"}
         md = path.read_text(encoding="utf-8", errors="replace")
         existing_flow_ids: set[str] | None = None
-        cited = list(dict.fromkeys(_FLOW_ID_REF_RE.findall(md)))
+        cited = list(dict.fromkeys(FLOW_ID_REF_RE.findall(md)))
         if cited and cl is not None and cl.cap_token:
             found_ids: set[str] = set()
             for off in range(0, len(cited), 25):
@@ -1069,8 +1170,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     for name in ("show", "log", "pause", "resume", "start", "retry"):
         hq_sub.add_parser(name)
-    for name in ("target", "hunt", "rest", "forget", "open"):
+    for name in ("target", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
+    hunt_p = hq_sub.add_parser("hunt", help="Start hunting a target (a finished one reruns on new commits only)")
+    hunt_p.add_argument("id")
+    hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
@@ -1098,12 +1202,24 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--handle", default=None)
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
+    adw.add_argument("--import-file", action="append", default=[], help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, or URL list (repeatable)")
+    adw.add_argument(
+        "--import-format",
+        default="auto",
+        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        help="Format of --import-file inputs (default: auto)",
+    )
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
+    vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")
+    vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
+    vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
+    vp.add_argument("--policy-text", default=None, help="Inline program policy text")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
@@ -1169,17 +1285,17 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
 
     # sweep
-    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, or workflow sweep")
+    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, cache, or workflow sweep")
     sw.add_argument(
         "target",
         nargs="?",
         default="",
-        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
+        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence, cache-poison, cache-deception; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
     )
     sw.add_argument(
         "--mode",
         default="id_swap",
-        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow"),
+        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow", "cache-poison", "cache-deception"),
     )
     sw.add_argument("-X", "--method", default="GET")
     sw.add_argument("--actor-owner", "--actor", dest="actor_owner", default="user_a")
@@ -1250,13 +1366,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_l = ob_sub.add_parser("list")
     ob_l.add_argument("--limit", type=int, default=50)
     ob_l.add_argument("--offset", type=int, default=0)
-    ob_l.add_argument("--filter", default=None, help="Case-insensitive regex/substring filter")
-    ob_l.add_argument("--path", default=None, help="Path substring/regex filter")
+    ob_l.add_argument("--filter", default=None, help="Case-insensitive substring filter; `a|b` matches any term (no regex)")
+    ob_l.add_argument("--path", default=None, help="Case-insensitive path substring; `a|b` matches any term (no regex)")
     ob_l.add_argument("--status", default=None, help="HTTP status filter (e.g. 200, 2xx, 403,500)")
     ob_l.add_argument("--method", default=None, help="HTTP verb filter (GET, POST, ...)")
     ob_l.add_argument("--actor", default=None, help="Actor profile filter")
     ob_l.add_argument("--since", default=None, help="ISO timestamp prefix filter (ts >= since)")
-    ob_l.add_argument("--body-grep", default=None, help="Regex/substring match inside stored response bodies")
+    ob_l.add_argument("--body-grep", default=None, help="Case-insensitive substring inside stored bodies; `a|b` matches any term (no regex)")
     ob_l.add_argument("--summary", action="store_true", help="Group counts by (method, path_shape, actor, status)")
     ob_g = ob_sub.add_parser("get")
     ob_g.add_argument("flow_ids", nargs="+", help="One or more flow_ids to inspect")
@@ -1291,6 +1407,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
+    cb.add_argument("--run-id", default=None, help="Run id when invoked on host by PreCompact hook")
 
     # intake & session
     itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
@@ -1410,7 +1527,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pr.add_argument("--severity", required=True, choices=("none", "low", "medium", "high", "critical"))
     pr.add_argument("--view", required=True)
 
-    _add("scope", help="The program's scope, policy and reporting bar")
+    sc = _add("scope", help="The program's scope, policy and reporting bar (host: `hb scope test ...`)")
+    sc_sub = sc.add_subparsers(dest="scope_sub", required=False)
+    sc_t = sc_sub.add_parser("test", help="Dry-run URLs against a registered target or local scope file (host only)")
+    sc_t.add_argument("urls", nargs="+", help="One or more URLs to test against scope rules")
+    sc_t.add_argument("--target", default=None, help="Registered target id (e.g. tgt_acme)")
+    sc_t.add_argument("--scope-file", action="append", default=[], help="Local scope file to evaluate against (repeatable)")
+    sc_t.add_argument(
+        "--import-format",
+        default="auto",
+        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        help="Format of --scope-file inputs (default: auto)",
+    )
+    sc_t.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/private fixture IPs during dry-run")
 
     bd = _add("build", help="Run a build or test command with memory admission: hb build -- <command>")
     bd.add_argument("command", nargs=argparse.REMAINDER)
@@ -1742,6 +1871,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "prior":
         return cl.call("prior", cand_id=args.cand_id, stance=args.stance, severity=args.severity, view=args.view)
     if cmd == "scope":
+        if getattr(args, "scope_sub", None) == "test":
+            return _host_scope_test(args, config, cl)
         return cl.call("scope")
     if cmd == "static":
         if args.sub == "semgrep":
@@ -1769,7 +1900,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cl = HbClient(socket_path=args.socket)
-    if not cl.cap_token and args.cmd in AGENT_COMMANDS:
+    if not cl.cap_token and args.cmd in AGENT_COMMANDS and not (args.cmd == "scope" and getattr(args, "scope_sub", None) == "test"):
         # An agent on the host (agent 4 by default) has no HB_CAP_TOKEN: its token is in `.hb-token` above its work folder.
         from hackbot.gateway import airgap
 

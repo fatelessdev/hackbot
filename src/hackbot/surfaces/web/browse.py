@@ -239,19 +239,51 @@ def parse_har_entries(har_data: dict[str, Any], scope_checker: ScopeChecker) -> 
             except Exception:
                 pass
         req_body = (req.get("postData") or {}).get("text") if isinstance(req.get("postData"), dict) else None
-        flows.append(
-            {
-                "url": url,
-                "method": str(req.get("method", "GET")).upper(),
-                "status": int(resp.get("status", 0)),
-                "content_type": str(content.get("mimeType") or resp_headers.get("content-type") or resp_headers.get("Content-Type") or ""),
-                "request_headers": req_headers,
-                "request_body": req_body,
-                "response_headers": resp_headers,
-                "response_body": body,
-                "elapsed_ms": int(round(float(entry.get("time") or 0))),
-            }
-        )
+        status = int(resp.get("status", 0))
+        ct = str(content.get("mimeType") or resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        raw_ws_msgs = entry.get("_webSocketMessages")
+        ws_messages: list[dict[str, Any]] = []
+        if isinstance(raw_ws_msgs, list) and raw_ws_msgs:
+            captured_bytes = 0
+            max_ws_bytes = 8 * 1024 * 1024
+            transcript_lines: list[str] = []
+            for msg in raw_ws_msgs:
+                if not isinstance(msg, dict):
+                    continue
+                data_str = str(msg.get("data") or "")
+                data_len = len(data_str.encode("utf-8", errors="replace"))
+                if captured_bytes + data_len > max_ws_bytes:
+                    break
+                captured_bytes += data_len
+                m_type = str(msg.get("type") or "")
+                ws_messages.append(
+                    {
+                        "type": m_type,
+                        "time": msg.get("time"),
+                        "opcode": msg.get("opcode"),
+                        "data": data_str,
+                    }
+                )
+                if data_str:
+                    transcript_lines.append(data_str)
+            if not body and transcript_lines:
+                body = "\n".join(transcript_lines)
+            if not ct and status == 101:
+                ct = "application/websocket"
+        flow_rec: dict[str, Any] = {
+            "url": url,
+            "method": str(req.get("method", "GET")).upper(),
+            "status": status,
+            "content_type": ct,
+            "request_headers": req_headers,
+            "request_body": req_body,
+            "response_headers": resp_headers,
+            "response_body": body,
+            "elapsed_ms": int(round(float(entry.get("time") or 0))),
+        }
+        if ws_messages:
+            flow_rec["ws_messages"] = ws_messages
+        flows.append(flow_rec)
     return flows
 
 

@@ -31,13 +31,15 @@ def seed_run(store: HuntStore, *, run_id: str = "run_hunt1", target_id: str = "t
     return raw_tok
 
 
-def seed_web_target(store: HuntStore) -> tuple[str, str]:
+def seed_web_target(store: HuntStore, *, anti_ai_status: str = "allowed", policy_text: str = "") -> tuple[str, str]:
     prog = make_program(
         "prg_gw",
         platform="bugcrowd",
         handle="acme-bc",
         scope_obj={"include": ["api.example.com"], "exclude": ["admin.example.com"], "blocked_paths": ["/logout"]},
         max_rps=0.8,
+        anti_ai_status=anti_ai_status,
+        policy_text=policy_text,
     )
     store.upsert_program(prog)
     shared = store.config.work_dir / "tgt_gw" / "shared"

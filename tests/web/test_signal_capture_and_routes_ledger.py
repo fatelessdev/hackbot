@@ -57,7 +57,12 @@ def _seed_loopback_target(
     )
     store.upsert_target(tgt)
     tok = seed_run(store, target_id=target_id, role="web_deep")
-    checker = ScopeChecker(prog.scope_json, prog.approved_scope_hash, allow_local_fixture=True)
+    checker = ScopeChecker(
+        prog.scope_json,
+        prog.approved_scope_hash,
+        allow_local_fixture=True,
+        anti_ai_status=prog.anti_ai_status,
+    )
     return tok, shared, checker
 
 
@@ -443,7 +448,7 @@ def test_stage0_parses_large_openapi_oidc_jwks_sitemap_and_meta_csrf(
         assert "/api/v1/tail-endpoint" in oa_stage0["routes"]
         assert "/api/v1/orders/{order_id}" in oa_stage0["routes"]
 
-        routes_sidecar = store.read_twin_sidecar("acme", "routes")
+        routes_sidecar = store.read_twin_sidecar("prog_unified", "routes")
         assert "/api/v1/tail-endpoint" in routes_sidecar
         assert "/oauth/token" in routes_sidecar
         assert "/portal/reports" in routes_sidecar
@@ -587,7 +592,7 @@ def test_crawl_skips_placeholders_and_deduplicates_paginated_query_links(
 
     tok, shared, _ = _seed_loopback_target(store, cfg, base_url, target_id="tgt_crawl_pag")
     # Seed literal canonical placeholder routes that MUST be skipped
-    store.merge_twin_sidecar("acme", "routes", ["/orders/:num", "/users/:uuid", "/tokens/:hex", "/inv/:id", "/items"])
+    store.merge_twin_sidecar("prog_unified", "routes", ["/orders/:num", "/users/:uuid", "/tokens/:hex", "/inv/:id", "/items"])
     handler = GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
     run = dict(store.get_run_by_token_hash(sha256_text(tok)) or {})
     try:
@@ -650,7 +655,7 @@ def test_hb_routes_ledger_merges_sources_collapses_oracles_and_works_offline(
     )
 
     # 3. Twin JS sidecar route
-    store.merge_twin_sidecar("acme", "routes", ["/api/js-secret-route"])
+    store.merge_twin_sidecar("prog_unified", "routes", ["/api/js-secret-route"])
 
     # 4. SQLite observations: 1x GET /api/invoices?period=2026 (user_a 200) + 5x identical 403s (user_b)
     from hackbot.surfaces.web import ops as web_ops
