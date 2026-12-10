@@ -813,6 +813,8 @@ class WebSurfaceDriver:
         campaign_mode: str = str(kwargs.get("campaign_mode") or "bounty")
         max_rps: float = float(kwargs.get("max_rps", 0.8))
         allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
+        ev_score: float | None = kwargs.get("ev_score")
+        freshness_tier: str | None = kwargs.get("freshness_tier")
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
         program_id: str | None = kwargs.get("program_id")
 
@@ -821,6 +823,7 @@ class WebSurfaceDriver:
         out_scope = list(dict.fromkeys(operator_excludes))
         operator_policy = (policy_text or "").strip()
         stale_warning: str | None = None
+        entry: dict[str, Any] | None = None
         program_url = ""
         classifications: list[tuple[str, list[str]]] = []
         imported_meta: dict[str, Any] | None = None
@@ -912,6 +915,35 @@ class WebSurfaceDriver:
                 f"program {clean_handle!r}{url_hint} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
             )
 
+        explicit_tier: str | None = None
+        if freshness_tier is not None:
+            explicit_tier = str(freshness_tier).strip().lower()
+            if explicit_tier not in intake.FRESHNESS_TIERS:
+                raise ValueError(
+                    f"invalid freshness_tier {freshness_tier!r}; expected one of {', '.join(intake.FRESHNESS_TIERS)}"
+                )
+
+        if ev_score is not None or explicit_tier is not None:
+            if explicit_tier is not None:
+                target_freshness = explicit_tier
+            else:
+                target_freshness = str(entry.get("freshness_tier") or "normal") if entry is not None else "normal"
+            if ev_score is not None:
+                target_ev = round(max(0.0, min(10.0, float(ev_score))), 2)
+            elif entry is not None:
+                target_ev = intake.compute_ev_score(entry, freshness_tier=target_freshness)
+            else:
+                target_ev = operator_ev
+            target_ev_pinned = 1
+        elif entry is not None:
+            target_freshness = str(entry.get("freshness_tier") or "normal")
+            target_ev = round(max(0.0, min(10.0, float(entry.get("ev_score", operator_ev)))), 2)
+            target_ev_pinned = 0
+        else:
+            target_freshness = "normal"
+            target_ev = operator_ev
+            target_ev_pinned = 1
+
         now = utc_now_iso()
         db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
         db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
@@ -980,7 +1012,9 @@ class WebSurfaceDriver:
                 surface_type="web",
                 source_path="",
                 shared_folder=str(cfg.work_dir / tid / "shared"),
-                ev_score=operator_ev,
+                freshness_tier=target_freshness,
+                ev_score=target_ev,
+                ev_pinned=target_ev_pinned,
                 updated_at=now,
             )
         )
@@ -996,6 +1030,9 @@ class WebSurfaceDriver:
             "url": program_url,
             "anti_ai_status": anti_ai,
             "anti_ai_hits": anti_ai_hits,
+            "ev_score": target_ev,
+            "freshness_tier": target_freshness,
+            "ev_pinned": bool(target_ev_pinned),
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
         }

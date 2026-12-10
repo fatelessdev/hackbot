@@ -301,6 +301,7 @@ class CodeSurfaceDriver:
                 source_path=str(repo),
                 shared_folder=str(cfg.work_dir / tid / "shared"),
                 ev_score=operator_ev,
+                ev_pinned=1,
                 updated_at=now,
             )
         )
