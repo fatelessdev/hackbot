@@ -1357,6 +1357,16 @@
 
 ---
 
+## Turn 68 — Canonicalize URL Paths in `ScopeChecker` and Workflow Self-Lockout Checks (PR #4)
+- **Primary Evidence:** `surfaces/web/scope.py` (`_normal_path`, `_parse_scope_entry`, `_entry_matches`, `ScopeChecker.check_url`) and `surfaces/web/workflow.py` (`_is_self_lockout_url`). Single-pass unquoting without dot-segment resolution allowed `/./admin`, `/public/../admin`, `/%2e/admin`, `/%252e/logout`, and backslash paths past exclusions and self-lockout guards while upstream clients (`httpx.URL`) collapsed them on the wire.
+- **Changes Applied (Zero Fallbacks):**
+  1. Upgraded `_normal_path` to bounded iterative percent-decoding (up to 3 passes until fixed point), backslash-to-slash conversion, repeated-slash collapse before and after `posixpath.normpath` (handling `posixpath.normpath('//a') == '//a'`), and trailing-slash preservation.
+  2. Normalized both scope-entry paths (`_parse_scope_entry`) and candidate request paths (`_entry_matches`, `ScopeChecker.check_url` blocked-path checks) through `_normal_path`, preserving `#10` port/scheme/CIDR validation.
+  3. Unified `workflow._is_self_lockout_url` onto `_normal_path` + `fnmatchcase` against `DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS`.
+- **External Check — PASS:** `tests/core/test_store_and_scope.py::test_scope_checker_and_workflow_canonicalize_dot_segments_and_encodings` and raw wire `tests/web/test_web_proxy.py::test_proxy_blocks_dot_segment_and_encoded_scope_bypasses` block all dot-segment/encoded bypasses with HTTP 403 `scope_denied` and 0 upstream hits. **FAIL:** any dot-segment, double-encoded, or backslash bypass reaching upstream.
+
+---
+
 ## Turn 68 — Unified Session Lifecycle Service, Runtime Auto-Pause Expiry Guard & Hackbot HQ Credential Manager
 - **Primary Sources Audited:** `src/hackbot/cli.py` (`_session_cmd`, `_host_hq`, `build_parser`), `src/hackbot/core/store.py` (`save_session`, `upsert_session`), `src/hackbot/surfaces/web/jwt_proto.py` (`describe_session_auth`), `src/hackbot/surfaces/web/proxy.py` (3-strike expiry breaker), `src/hackbot/gateway/server.py` (session RPCs & expiry breaker), `src/hackbot/gateway/ops.py` (`_WEB_HUNTER_OPS`), `src/hackbot/runtime/hq.py` (`_EVENTS`, `snapshot`, `target_detail`, `set_hunting`), `src/hackbot/runtime/orchestrator.py` (`tick`, `resume`), and `hq-plugin/{init,target}.luau`.
 - **Changes Applied (Zero Fallbacks, Full-Stack Parity):**
