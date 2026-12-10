@@ -19,7 +19,7 @@ from typing import Any, Protocol
 from hackbot.core.git_safe import SAFE_GIT_ARGS, git_env
 from hackbot.core.models import severity_floor
 from hackbot.core.notify import collect_session_secrets, dispatch_webhooks_async, meets_severity_threshold
-from hackbot.core.redact import redact_data, redact_text
+from hackbot.core.redact import redact_data, redact_text, scan_secret_leaks
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import FINAL_STATUSES, HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
@@ -208,10 +208,12 @@ def record_verdict(
     if verdict == "proved" and role != "prover" and "proof_author" not in fields:
         fields["proof_author"] = role
 
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     redacted_report: tuple[str, str] | None = None
     if nxt.status == "reported" and report is not None and filing is not None:
-        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
-        lint_res = lint_report_text(markdown)
+        title = redact_text(report[0], extra_secrets=session_secrets)
+        markdown = redact_text(report[1], extra_secrets=session_secrets)  # the Operator's copy button copies these
+        lint_res = lint_report_text(markdown, extra_secrets=session_secrets)
         if not lint_res["ok"]:
             raise VerdictRefused(format_lint_errors(lint_res))
         redacted_report = (title, markdown)
@@ -220,7 +222,12 @@ def record_verdict(
     store.set_candidate_status(cand_id, nxt.status, final_by=nxt.final_by)
     store.set_current_cand(run["run_id"], None)
     if nxt.needs_draft and report is not None:
-        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+        store.set_draft(
+            cand_id=cand_id,
+            run_id=str(run["run_id"]),
+            title=redact_text(report[0], extra_secrets=session_secrets),
+            markdown=redact_text(report[1], extra_secrets=session_secrets),
+        )
     filed = ""
     if redacted_report is not None and filing is not None:
         title, markdown = redacted_report
@@ -261,21 +268,29 @@ def record_filing(
         verdict, note = "HOLD", "Not cleared to file: the report is empty."
     if verdict == "SUBMIT_APPROVED" and severity not in allowed:
         verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     if verdict == "SUBMIT_APPROVED":
-        lint_res = lint_report_text(str(rep["markdown"] or ""))
+        lint_res = lint_report_text(str(rep["markdown"] or ""), extra_secrets=session_secrets)
         if not lint_res["ok"]:
             verdict, note = "HOLD", f"Not cleared to file: {format_lint_errors(lint_res)}"
     platform = str(prog["platform"]) if prog is not None else ""
-    if decision == "approve" and verdict == "HOLD":
-        # An approve downgraded by an egress gate (empty / below bar / lint) is a hold: keep candidates.status in sync.
-        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict == "SUBMIT_APPROVED":
-        store.set_final_look(
-            report_id, verdict=verdict, note=None,
-            polished_title=redact_text(str(rep["title"]).strip()), polished_markdown=redact_text(str(rep["markdown"]).strip()),
-        )
+        polished_title = redact_text(str(rep["title"]).strip(), extra_secrets=session_secrets)
+        polished_markdown = redact_text(str(rep["markdown"]).strip(), extra_secrets=session_secrets)
+        leak_audit = scan_secret_leaks(f"{polished_title}\n{polished_markdown}", extra_secrets=session_secrets)
+        if not leak_audit["clean"]:
+            verdict, note = "HOLD", f"Not cleared to file: secret check found {leak_audit['issue_count']} leak(s)."
+            store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+        else:
+            store.set_final_look(
+                report_id, verdict=verdict, note=None,
+                polished_title=polished_title, polished_markdown=polished_markdown,
+            )
     else:
         store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+    if decision == "approve" and verdict == "HOLD":
+        # An approve downgraded by an egress gate (empty / below bar / lint / secret check) is a hold: keep candidates.status in sync.
+        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict != "SUBMIT_APPROVED" or platform not in PLATFORMS:
         store.clear_auto_submit_after(report_id)
         skip_reason = (

@@ -1890,6 +1890,15 @@ class HuntStore:
             (int(cand_id),),
         )
 
+    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
+        return self._all(
+            """
+            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
+            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
+            """,
+            (int(cand_id),),
+        )
+
     # ------------------------------------------------------------------ reports
     def add_report(
         self, *, cand_id: int, written_by: str, title: str, markdown: str, self_proved: bool, auto_submit_after: str | None
@@ -1995,17 +2004,21 @@ class HuntStore:
         self,
         report_id: str,
         *,
+        title: str | None = None,
+        markdown: str | None = None,
         polished_title: str | None = None,
         polished_markdown: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             UPDATE reports
-            SET polished_title=COALESCE(?, polished_title),
+            SET title=COALESCE(?, title),
+                markdown=COALESCE(?, markdown),
+                polished_title=COALESCE(?, polished_title),
                 polished_markdown=COALESCE(?, polished_markdown)
             WHERE report_id=?
             """,
-            (polished_title, polished_markdown, report_id),
+            (title, markdown, polished_title, polished_markdown, report_id),
         )
         self.conn.commit()
 
@@ -2025,7 +2038,6 @@ class HuntStore:
         if matched:
             self.conn.commit()
         return len(matched)
-
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:
         pid = probe_id or new_ulid("oob_")
@@ -2720,6 +2732,44 @@ class HuntStore:
             return 0
         row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
+
+    def active_session_secrets(self, target_id: str | None = None) -> list[str]:
+        """Extract non-empty live credential strings (>= 12 chars, non-trivial) from stored sessions for redaction."""
+        from hackbot.core.redact import is_extractable_session_secret, is_sensitive_key
+
+        secrets: set[str] = set()
+
+        def _add(val: Any) -> None:
+            s = str(val or "").strip()
+            if is_extractable_session_secret(s):
+                secrets.add(s)
+
+        for row in self.list_sessions(target_id):
+            _add(row["jwt_raw"])
+            cookies = safe_json_loads(row["cookies_json"], {})
+            if isinstance(cookies, dict):
+                for v in cookies.values():
+                    _add(v)
+            headers = safe_json_loads(row["headers_json"], {})
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    sv = str(v or "").strip()
+                    if not sv:
+                        continue
+                    kl = str(k).lower()
+                    if kl in ("authorization", "proxy-authorization"):
+                        parts = sv.split(None, 1)
+                        if len(parts) == 2:
+                            _add(parts[1])
+                        _add(sv)
+                    elif kl in ("cookie", "set-cookie"):
+                        for seg in sv.split(";"):
+                            _n, eq, val = seg.strip().partition("=")
+                            if eq:
+                                _add(val)
+                    elif is_sensitive_key(str(k)):
+                        _add(sv)
+        return sorted(secrets, key=len, reverse=True)
 
     # ------------------------------------------------- actor leases
     def get_actor_lease(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:

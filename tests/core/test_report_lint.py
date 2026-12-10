@@ -207,9 +207,9 @@ def test_record_verdict_blocks_on_lint_failure_and_persists_when_fixed(store: Hu
     prior(store, "run_tiebreaker", cid, stance="real", severity="high")
     tb = store.get_run("run_tiebreaker")
 
-    # redact_text() now scrubs PEM private keys before linting; use a non-operator local path to verify blocking lint.
-    leaking_md = "# Auth bypass\n\nLeaked host path: /home/alice/secrets.txt\n"
-    with pytest.raises(pipeline.VerdictRefused, match="local_path"):
+    # redact_text() scrubs PEM private keys and /home/<user> paths before linting; use a pseudo-header to verify blocking lint.
+    leaking_md = "# Auth bypass\n\nX-HB-Actor: user_a\n"
+    with pytest.raises(pipeline.VerdictRefused, match="pseudo_header"):
         pipeline.record_verdict(
             store,
             tb,

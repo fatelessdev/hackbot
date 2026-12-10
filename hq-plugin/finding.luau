@@ -91,6 +91,50 @@ return function(zeron: any, hb: any, P: any): any
 		return proof("info-circle", P.STUCK, `{v.who} couldn't prove it`, under, body)
 	end
 
+	local SECRET_LABELS: { [string]: string } = {
+		raw_cookie = "Raw cookie header",
+		private_key = "Private key header",
+		raw_bearer = "Authorization header",
+		raw_jwt = "Raw JWT",
+		auth_header = "Auth header",
+		api_key = "API key",
+		local_path = "Local path",
+		url_secret = "URL secret",
+		url_credentials = "URL credentials",
+		json_secret = "JSON secret",
+		csrf_input = "CSRF input",
+		session_secret = "Session secret",
+		credit_card = "Payment card",
+		ssn = "SSN",
+		pii_email = "Email address",
+	}
+
+	local function secret_check(r: any): Node?
+		if not r or type(r.secret_audit) ~= "table" then
+			return nil
+		end
+		local sa = r.secret_audit
+		if sa.clean then
+			return proof("shield-check", OK, "Secret check passed", "No live credentials or local paths found", {})
+		end
+		local n = tonumber(sa.issue_count) or (if type(sa.issues) == "table" then #sa.issues else 0)
+		local rows: { Node } = {}
+		if type(sa.issues) == "table" then
+			for i, issue in ipairs(sa.issues) do
+				if i > 8 then
+					table.insert(rows, P.caption(`+{#sa.issues - 8} more`))
+					break
+				end
+				local ln = tonumber(issue.line) or 0
+				local where = if ln > 0 then `Line {ln}` else "Report"
+				local kind_lbl = SECRET_LABELS[tostring(issue.kind or "")] or tostring(issue.kind or "Secret")
+				local snip = tostring(issue.snippet or "[REDACTED_PREVIEW]")
+				table.insert(rows, mono(`• {where} · {kind_lbl} · {snip}`))
+			end
+		end
+		return proof("danger-triangle", P.STUCK, "Secret check blocked approval", `{P.count(n, "credential leak")} found in report draft`, rows)
+	end
+
 	local function neon(r: any): Node?
 		if not r then
 			return nil
@@ -169,6 +213,10 @@ return function(zeron: any, hb: any, P: any): any
 			local look = neon(r)
 			if look then
 				table.insert(steps, look)
+			end
+			local check = secret_check(r)
+			if check then
+				table.insert(steps, check)
 			end
 			local more: { Node } = {
 				Settings.Row { label = "Where", stacked = true, control = mono(table.concat(f.where, "\n")) },
@@ -319,6 +367,45 @@ return function(zeron: any, hb: any, P: any): any
 				local now = d:get()
 				return if now and now.report then now.report.filing.words else ""
 			end
+			local sa = if type(r.secret_audit) == "table" then r.secret_audit else nil
+			local blocked = sa ~= nil and not sa.clean
+			local leak_count = if sa then (tonumber(sa.issue_count) or (if type(sa.issues) == "table" then #sa.issues else 0)) else 0
+			local function scrub_and_approve()
+				if busy:peek() then
+					return
+				end
+				busy:set("scrub")
+				hb({ "hq", "scrub", tostring(f.id) }, function(sdata: any, swhy: string?)
+					if not sdata then
+						busy:set(nil)
+						zeron.toast(swhy or "Scrub failed")
+						return
+					end
+					if sdata.clean then
+						busy:set("approve")
+						hb({ "hq", "approve", tostring(f.id) }, function(adata: any, awhy: string?)
+							busy:set(nil)
+							if adata and adata.ok ~= false then
+								zeron.toast("Report scrubbed and approved. Nothing was submitted.")
+								load()
+								if props.changed then
+									(props.changed :: any)()
+								end
+							else
+								zeron.toast((adata and adata.error) or awhy or "Approval failed after scrub")
+								load()
+							end
+						end)
+					else
+						busy:set(nil)
+						zeron.toast("Some secrets could not be scrubbed automatically")
+						load()
+						if props.changed then
+							(props.changed :: any)()
+						end
+					end
+				end)
+			end
 			local done = ({
 				approved = "Approved, not filed. Record the platform URL once submitted.",
 				submitted = if r.url and r.url ~= "" then `Filed: {r.url}` else "Filed.",
@@ -408,18 +495,36 @@ return function(zeron: any, hb: any, P: any): any
 				end,
 			})
 			if open then
-				table.insert(actions, Button {
-					"Approve",
-					id = "hackbot-hq-approve",
-					tone = if r.operator == "captcha_paused" or r.split then "secondary" else "primary",
-					size = "sm",
-					busy = is_busy("approve"),
-					on_click = function()
-						act({ "hq", "approve", tostring(f.id) }, function()
-							zeron.toast("Approved. Nothing was submitted.")
-						end)
-					end,
-				})
+				if blocked then
+					table.insert(actions, Button {
+						"Scrub & approve",
+						id = "hackbot-hq-scrub-approve",
+						tone = if r.operator == "captcha_paused" then "secondary" else "primary",
+						size = "sm",
+						busy = function(): boolean
+							local b = busy:get()
+							return b == "scrub" or b == "approve"
+						end,
+						on_click = scrub_and_approve,
+					})
+				else
+					table.insert(actions, Button {
+						"Approve",
+						id = "hackbot-hq-approve",
+						tone = if r.operator == "captcha_paused" or r.split then "secondary" else "primary",
+						size = "sm",
+						busy = is_busy("approve"),
+						on_click = function()
+							act({ "hq", "approve", tostring(f.id) }, function(data: any)
+								if data and data.ok == false then
+									zeron.toast(data.error or "Approval blocked")
+									return
+								end
+								zeron.toast("Approved. Nothing was submitted.")
+							end)
+						end,
+					})
+				end
 			end
 			if can_retry then
 				table.insert(actions, Button {
@@ -583,6 +688,7 @@ return function(zeron: any, hb: any, P: any): any
 						end)
 					end,
 				},
+				if (open or is_approved) and blocked then Text { `{P.count(leak_count, "secret")} must be scrubbed before approving or filing.`, style = "caption", color = P.STUCK, wrap = true } else nil,
 				ui.show(function(): boolean
 					return exporting:get()
 				end, ui.row {
@@ -663,7 +769,8 @@ return function(zeron: any, hb: any, P: any): any
 				local f = d:get()
 				if f then
 					local r = f.report
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.url or ""}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.title or ""}|{#(r.markdown or "")}|{if r.neon then r.neon.verdict else ""}` else ""}`
+					local sa_key = if r and type(r.secret_audit) == "table" then `{r.secret_audit.clean}|{r.secret_audit.issue_count}` else ""
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.url or ""}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.title or ""}|{#(r.markdown or "")}|{if r.neon then r.neon.verdict else ""}|{sa_key}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node
