@@ -1366,8 +1366,21 @@
 - **External Check — PASS:** `tests/core/test_store_and_scope.py::test_scope_checker_and_workflow_canonicalize_dot_segments_and_encodings` and raw wire `tests/web/test_web_proxy.py::test_proxy_blocks_dot_segment_and_encoded_scope_bypasses` block all dot-segment/encoded bypasses with HTTP 403 `scope_denied` and 0 upstream hits. **FAIL:** any dot-segment, double-encoded, or backslash bypass reaching upstream.
 
 ---
+## Turn 68 — Pin Validated DNS IPs in `WebScopeProxy`, `httpx` Fallbacks & `pd-httpx` Stage-0 Probes (CWE-918)
+- **Root Cause:** `WebScopeProxy._check_scope_and_ssrf` validated DNS via `_verify_host_public` and discarded the resolved IPs before `httpx.AsyncClient.request` performed a second unpinned lookup; the same unpinned pattern occurred in the `httpx` fallback paths of `gateway/server.py:async_http_request`, `surfaces/web/race.py:_shared_session_burst`, and `surfaces/web/stage0.py:_probe_hosts_pd_httpx`.
+- **Changes Applied:**
+  1. **Hardened `_verify_host_public` (`surfaces/web/browse.py`):** Reuses `_is_private_or_metadata_ip` (rejecting multicast, CGNAT, and IPv4-mapped private addresses) and returns the deduplicated validated IP list (IPv4 first).
+  2. **Shared DNS-Pinning `httpcore` Backend (`surfaces/web/dns_pin.py`):** `PinnedDNSNetworkBackend`, `PinnedDNSAsyncHTTPTransport`, `create_pinned_async_transport`, `attach_pinned_dns_backend`, and `pinned_dns_context` resolve DNS once, reject mixed public+private answers before dialing, and dial the validated IP directly while preserving original `Host` header, IPv6 bracket formatting, and TLS SNI (`server_hostname`).
+  3. **Wired Across All `httpx` Paths & Stage-0 `pd-httpx`:** Enabled in `WebScopeProxy` (single lookup per request/CONNECT), `gateway/server.py` (`async_http_request` fallback), `surfaces/web/race.py` (`_shared_session_burst` fallback), and `surfaces/web/stage0.py` (`-deny` private CIDRs when `allow_local_fixture_scope=False` + `-http-proxy` when a live `WebScopeProxy` is active).
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_web_proxy.py` DNS rebinding regression test confirms zero loopback canary hits and exactly 1 DNS lookup; (2) HTTPS SNI + cert verification + `Host` header preservation, multicast/IPv4-mapped/mixed-IP rejection, `gateway`/`race` `httpx` fallback pinning, and `stage0` `pd-httpx` `-deny`/`-http-proxy` tests pass; (3) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/gateway/`, `tests/core/`, `tests/code/`, `tests/runtime/`, and sandbox-compatible `tests/web/` suites pass with zero failures.
+  - **FAIL:** Any DNS rebinding hit to loopback, >1 DNS lookup per pinned request, broken TLS SNI/cert verification, or architecture boundary violation.
 
-## Turn 68 — Zero-Trust Projection Gateway, Per-Run Actor Leases, `X-HB-Run-Id` Proxy Isolation & Host-Executed `OracleVerifier`
+- **PR #28 Merge Follow-Ups (Zero Fallbacks, Single-Source `core/net.py`):** Moved `is_private_or_metadata_ip` and `verify_resolved_host_public` (rejecting empty DNS, IPv6 zone IDs, multicast, unparseable IPs with `PermissionError`) into stdlib-only `src/hackbot/core/net.py`; deleted `browse._verify_host_public`, `scope._is_private_or_metadata_ip`, and `gateway/http_pool.py`'s dynamic `_web_scope` binding outright; pinned WebSocket upstream dials in `WebScopeProxy._forward_websocket`; dropped broken sync `stage0._active_proxy_url(shared)` while keeping `-deny` CIDR guards on `pd-httpx`; preserved `#55`/`#78` deletion of dead httpx fallbacks in `gateway/server.py` and `race.py`.
+
+---
+
+## Turn 69 — Zero-Trust Projection Gateway, Per-Run Actor Leases, `X-HB-Run-Id` Proxy Isolation & Host-Executed `OracleVerifier`
 - **Primary Evidence (Gen 4 `final_gate` Cross-Run Audit & Variant 08 Unanchored Relay Spec):**
   1. Flat `_COMMON` in `gateway/ops.py` and unfiltered `compile_target_brief` / `compact_brief` / `_op_fact` leaked prior-wave `ruled_out`/`gate` beliefs into Wave 2 hunters and hunter narratives into `final_gate`.
   2. `final_gate` mounted `shared/` read-only, launched on host with `access="full-access"`, and lacked blind `hb prior` gating and scoped `_op_obs` isolation.
@@ -1379,11 +1392,12 @@
   3. **Filesystem & Host-Launch Leak Closure (`surfaces/web/driver.py`, `runtime/prompts.py`, `runtime/runner.py`):** Removed `shared` from `readOnlyRoots` for `verifier`/`jury`/`final_gate`, omitted `shared_folder` from web verification Pointer Envelopes, and disabled host `access="full-access"` execution for all web roles so every web judge runs inside `bwrap`.
   4. **Per-Run Actor Leases & `WebScopeProxy` Isolation (`core/store.py`, `gateway/server.py`, `surfaces/web/proxy.py`, `surfaces/web/driver.py`):** Added `actor_leases` with `fencing_token` + `expires_at` guarding `_op_session_set`; bound sandbox `proxyUrl` credentials and verified `Proxy-Authorization` / `X-HB-Run-Id` in `WebScopeProxy`, keying `_auth_fail_streak`, `_session_seen_updated`, and `_path_baselines` by `(run_id, actor_profile)` while keeping global host RPS/WAF guards intact.
   5. **Host-Executed Deterministic `OracleVerifier` (`surfaces/web/oracle.py`, `gateway/server.py`, `cli.py`, `surfaces/web/pipeline.py`):** Added `OracleVerifier` routing strictly through `WebScopeProxy` with `MAX_REPLAYS_PER_DOCKET = 10`, immutable `X-HB-Flow-Id` persistence linked to parent `flow_id` and `run_id`, `oracle_replay` RPC + `hb oracle replay` CLI, automatic `ruled_out` closure check in `_op_fact`, and `run_borderline_oracle_check` in `surfaces/web/pipeline.py`.
-- **Turn 68 External Check — PASS:**
+- **Turn 69 External Check — PASS:**
   - **PASS:** (1) `tests/web/test_zero_trust_gateway_oracle.py` verifies blind `final_gate` prior gating + scoped `_op_obs`, Wave 2 zero prior-epoch `ruled_out`/`gate` projection across `_op_fact`/`compile_target_brief`/`compact_brief`/`PreCompact`, zero `shared/` mounts & zero host `full-access` for web judges, actor lease enforcement & live loopback `WebScopeProxy` `(run_id, actor_profile)` isolation, and live loopback `OracleVerifier` replay cap + out-of-scope rejection + refuted `ruled_out` closure detection; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the full `tests/{core,code,gateway,runtime,web}/` suite pass cleanly.
   - **FAIL:** Any red test, any AST architecture boundary violation, any leaked `ruled_out`/`gate` row in Wave 2, any unblinded `final_gate` narrative pre-`hb prior`, any web `full-access` launch, or any oracle replay bypassing `WebScopeProxy`.
 
 ---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
