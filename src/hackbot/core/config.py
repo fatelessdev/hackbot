@@ -291,7 +291,6 @@ class HackbotConfig:
     web_variant: str = field(
         default_factory=lambda: normalize_web_variant(os.environ.get("HACKBOT_WEB_VARIANT", DEFAULT_WEB_VARIANT))
     )
-    solo_max_bounces: int = 1
     relay_max_waves: int = field(default_factory=lambda: max(1, int(os.environ.get("HACKBOT_RELAY_MAX_WAVES", "2"))))
     relay_min_wave2_minutes: float = field(default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_RELAY_MIN_WAVE2_MINUTES", "12"))))
     relay_wave1_soft_share: float = 0.60
