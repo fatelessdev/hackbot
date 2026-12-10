@@ -1,7 +1,7 @@
 """Unit and gateway tests for the host-layer `hb desync` engine and `bb-web-desync` micro-skill.
 
 Covers:
-1. Role ACLs (`cartographer`, `web_broad`, `web_deep`, `chainer` allowed; `verifier`, `jury`, `final_gate`, offline runs denied).
+1. Role ACLs (`cartographer`, `web_broad`, `web_deep`, `chainer` allowed; `verifier`, `final_gate`, offline runs denied).
 2. Policy enforcement: scope exclusion, RFC1918/metadata IP blocking, WAF freeze, >=15s per-host cooldown, safe-harbor & actor headers, and <=2 probe cap.
 3. Local mock HTTP/1.1 (TCP + TLS ALPN `http/1.1`) and HTTP/2 (TLS ALPN `h2`) listeners verifying raw wire framing preservation, timing delta reporting, and SQLite + `flows/*.json.gz` persistence.
 4. `WebSurfaceDriver.validate_proof` acceptance of persisted `probe_flow_id` and `control_flow_id`.
@@ -136,13 +136,13 @@ def test_desync_role_acls_and_offline_gating(tmp_cfg: HackbotConfig, store: Hunt
     assert "desync" in LIVE_NETWORK_OPS
     for allowed_role in ("cartographer", "web_broad", "web_deep", "chainer"):
         assert "desync" in ROLE_OPS[allowed_role]
-    for denied_role in ("verifier", "jury", "final_gate"):
+    for denied_role in ("verifier", "final_gate"):
         assert "desync" not in ROLE_OPS[denied_role]
 
     _, tid = seed_web_target(store, anti_ai_status="allowed")
     gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
     try:
-        for i, denied_role in enumerate(("verifier", "jury", "final_gate")):
+        for i, denied_role in enumerate(("verifier", "final_gate")):
             tok = seed_run(store, run_id=f"run_denied_{i}", target_id=tid, role=denied_role)
             res = gw.handle_rpc({"token": tok, "op": "desync", "url": "http://127.0.0.1:9999/", "mode": "cl-te"})
             assert not res["ok"]
@@ -159,8 +159,7 @@ def test_desync_role_acls_and_offline_gating(tmp_cfg: HackbotConfig, store: Hunt
 
 
 # --------------------------------------------------------------------------- 2. Scope, SSRF, WAF Freeze, Cooldown
-@pytest.mark.asyncio
-async def test_desync_policy_scope_ssrf_waf_and_cooldown(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
+def test_desync_policy_scope_ssrf_waf_and_cooldown(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
     now = [1000.0]
 
     def private_dns(host: str, port: int, **_: Any) -> list[Any]:
@@ -176,7 +175,8 @@ async def test_desync_policy_scope_ssrf_waf_and_cooldown(tmp_cfg: HackbotConfig,
         clock_fn=lambda: now[0],
         dns_resolver=private_dns,
     )
-    try:
+
+    async def _run() -> None:
         # Out of scope
         res_oos = await gw.handle_rpc_async(
             {"token": tok, "op": "desync", "url": "https://evil.other.com/api", "mode": "cl-te"}
@@ -209,13 +209,15 @@ async def test_desync_policy_scope_ssrf_waf_and_cooldown(tmp_cfg: HackbotConfig,
         assert not res_cd["ok"]
         assert res_cd["error"] == "desync_cooldown"
         assert res_cd["retry_after_s"] == pytest.approx(10.0, abs=0.2)
+
+    try:
+        asyncio.run(_run())
     finally:
         gw.close()
 
 
 # --------------------------------------------------------------------------- 3. Mock HTTP/1.1 Listener (CL.TE & TE.CL)
-@pytest.mark.asyncio
-async def test_desync_h1_cl_te_and_te_cl_wire_framing_and_validate_proof(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
+def test_desync_h1_cl_te_and_te_cl_wire_framing_and_validate_proof(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
     received_raw: list[bytes] = []
 
     async def handle_h1(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -242,9 +244,6 @@ async def test_desync_h1_cl_te_and_te_cl_wire_framing_and_validate_proof(tmp_cfg
         finally:
             writer.close()
 
-    server = await asyncio.start_server(handle_h1, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-
     now = [2000.0]
     tid, tok, gw = _seed_local_gateway(
         tmp_cfg,
@@ -254,7 +253,10 @@ async def test_desync_h1_cl_te_and_te_cl_wire_framing_and_validate_proof(tmp_cfg
         required_headers={"X-Safe-Harbor": "yes"},
         clock_fn=lambda: now[0],
     )
-    try:
+
+    async def _run() -> None:
+        server = await asyncio.start_server(handle_h1, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
         async with server:
             # CL.TE probe (also test probe cap: requesting 99 clamps to 2)
             res_clte = await gw.handle_rpc_async(
@@ -349,13 +351,15 @@ async def test_desync_h1_cl_te_and_te_cl_wire_framing_and_validate_proof(tmp_cfg
             assert b"Transfer-Encoding: chunked\r\n" in tecl_wire
             assert b"Content-Length: 6\r\n" in tecl_wire
             assert tecl_wire.endswith(b"\r\n\r\n0\r\n\r\n")
+
+    try:
+        asyncio.run(_run())
     finally:
         gw.close()
 
 
 # --------------------------------------------------------------------------- 4. Mock HTTP/2 TLS (ALPN h2) Listener
-@pytest.mark.asyncio
-async def test_desync_h2_cl_and_h2_te_over_tls_alpn(tmp_path: Path, tmp_cfg: HackbotConfig, store: HuntStore) -> None:
+def test_desync_h2_cl_and_h2_te_over_tls_alpn(tmp_path: Path, tmp_cfg: HackbotConfig, store: HuntStore) -> None:
     server_ctx, client_ctx = _make_self_signed_tls_contexts(tmp_path, ["h2"])
     received_h2: list[tuple[list[tuple[str, str]], bytes]] = []
 
@@ -428,9 +432,6 @@ async def test_desync_h2_cl_and_h2_te_over_tls_alpn(tmp_path: Path, tmp_cfg: Hac
         finally:
             writer.close()
 
-    server = await asyncio.start_server(handle_h2, "127.0.0.1", 0, ssl=server_ctx)
-    port = server.sockets[0].getsockname()[1]
-
     now = [3000.0]
     tid, tok, gw = _seed_local_gateway(
         tmp_cfg,
@@ -440,7 +441,10 @@ async def test_desync_h2_cl_and_h2_te_over_tls_alpn(tmp_path: Path, tmp_cfg: Hac
         clock_fn=lambda: now[0],
     )
     gw.desync_ssl_context = client_ctx  # type: ignore[attr-defined]
-    try:
+
+    async def _run() -> None:
+        server = await asyncio.start_server(handle_h2, "127.0.0.1", 0, ssl=server_ctx)
+        port = server.sockets[0].getsockname()[1]
         async with server:
             res_h2cl = await gw.handle_rpc_async(
                 {
@@ -484,6 +488,9 @@ async def test_desync_h2_cl_and_h2_te_over_tls_alpn(tmp_path: Path, tmp_cfg: Hac
             te_hdrs, te_body = received_h2[-1]
             assert ("transfer-encoding", "chunked") in [(k.lower(), v) for k, v in te_hdrs]
             assert te_body == b"1\r\nA"
+
+    try:
+        asyncio.run(_run())
     finally:
         gw.close()
 

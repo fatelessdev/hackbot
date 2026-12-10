@@ -293,3 +293,31 @@ def test_report_titles_and_an_empty_report_is_never_cleared(store: HuntStore) ->
     rid = store.add_report(cand_id=cid, written_by="tiebreaker", title="t", markdown="# t\n##\n", self_proved=False, auto_submit_after=utc_now_iso())
     assert "empty" in record_filing(store, rid, "approve", None, "high")
     assert store.get_report(rid)["neon_verdict"] == "HOLD"
+
+
+def test_changed_blocks_malicious_git_config_payloads(tmp_path: Path) -> None:
+    from hackbot.runtime.pipeline import _changed
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "a.rs").write_text("v1\n", encoding="utf-8")
+    (repo / "b.rs").write_text("same\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text("*.rs diff=evil\n", encoding="utf-8")
+    old = _snapshot(repo)
+    (repo / "a.rs").write_text("v2\n", encoding="utf-8")
+    new = _snapshot(repo)
+
+    c_fs = tmp_path / "canary_fs"
+    c_ext = tmp_path / "canary_ext"
+    c_txt = tmp_path / "canary_txt"
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(
+            f"\n[core]\n\tfsmonitor = touch {c_fs}\n"
+            f"[diff]\n\texternal = touch {c_ext}\n"
+            f"[diff \"evil\"]\n\ttextconv = touch {c_txt}\n"
+        )
+
+    assert _changed(tmp_path, "repo", old, new, "a.rs") is True
+    assert _changed(tmp_path, "repo", old, new, "b.rs") is False
+    assert not c_fs.exists() and not c_ext.exists() and not c_txt.exists()
