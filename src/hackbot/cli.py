@@ -217,6 +217,10 @@ def obs_get(flow_id: str) -> dict[str, Any]:
     return _default_client().call("obs", action="get", flow_id=flow_id)
 
 
+def obs_diff(flow_a: str, flow_b: str, *, raw_headers: bool = False) -> dict[str, Any]:
+    return _default_client().call("obs", action="diff", flow_a=flow_a, flow_b=flow_b, raw_headers=raw_headers)
+
+
 def fact_add(
     fact_kind: str,
     summary: str,
@@ -363,6 +367,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
+        if what == "scrub":
+            return hq.scrub_report(store, cfg, args.id)
         if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
         if what == "bulk":
@@ -1369,7 +1375,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold", "reopen"):
+    for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
     blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
     blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
@@ -1640,6 +1646,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     )
     ob_j.add_argument("flow_id", help="Captured flow_id to inspect for JWTs")
     ob_j.add_argument("--pubkey-flow", default=None, help="Optional flow_id carrying the server PEM/JWKS public key")
+    ob_d = ob_sub.add_parser(
+        "diff",
+        help="Structurally diff two captured flows (JSON keys/values across arrays, HTML blocks/links, and headers)",
+    )
+    ob_d.add_argument("flow_a", help="Baseline flow_id")
+    ob_d.add_argument("flow_b", help="Comparison flow_id")
+    ob_d.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
     _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
@@ -2042,6 +2055,14 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             grpc_web_text=bool(args.grpc_web_text),
         )
     if cmd == "obs":
+        if args.sub == "diff":
+            return cl.call(
+                "obs",
+                action="diff",
+                flow_a=args.flow_a,
+                flow_b=args.flow_b,
+                raw_headers=bool(args.raw_headers),
+            )
         if args.sub == "jwt":
             return cl.call(
                 "obs",
