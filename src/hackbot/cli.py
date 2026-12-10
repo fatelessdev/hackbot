@@ -363,8 +363,15 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
-        if what in ("approve", "hold", "dismiss", "submitted"):
+        if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
+        if what == "bulk":
+            return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
+        if what == "edit-report":
+            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
+            return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
+        if what == "resume-captcha":
+            return hq.resume_captcha(store, cfg, args.id, retry_filing=bool(getattr(args, "retry", False)))
         if what == "complete-handoff":
             return hq.complete_handoff(store, cfg, str(args.id), url=getattr(args, "url", None))
         if what == "open":
@@ -372,6 +379,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "start":
             return hq.start_loop()
         if what == "export":
+            raw_cids = args.cand_id or []
             return hq.export_reports(
                 store,
                 cfg,
@@ -379,7 +387,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 output=args.output,
                 save=bool(getattr(args, "save", False)),
                 target_id=args.target,
-                cand_id=args.cand_id,
+                cand_id=raw_cids[0] if len(raw_cids) == 1 else None,
+                cand_ids=raw_cids if len(raw_cids) > 1 else None,
                 operator_status=args.status,
                 neon_verdict=args.verdict,
                 min_severity=args.min_severity,
@@ -1278,8 +1287,20 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold"):
+    for name in ("approve", "hold", "reopen"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
+    blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
+    blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
+    blk_hq.add_argument("ids", nargs="+", type=int)
+    blk_hq.add_argument("--reason", default=None)
+    ed_hq = hq_sub.add_parser("edit-report", help="Edit a candidate report's title and/or markdown")
+    ed_hq.add_argument("id", type=int)
+    ed_hq.add_argument("--title", default=None)
+    ed_hq.add_argument("--markdown", default=None)
+    ed_hq.add_argument("--markdown-stdin", action="store_true", help="Read markdown body from stdin")
+    rc_hq = hq_sub.add_parser("resume-captcha", help="Focus/open bounty browser for a CAPTCHA-paused report or retry filing")
+    rc_hq.add_argument("id", type=int)
+    rc_hq.add_argument("--retry", action="store_true", help="Retry automated filing after solving CAPTCHA")
     hq_sub.add_parser("retry-filing", help="Clear a stopped auto-submit and retry filing").add_argument("id", type=int)
     q = hq_sub.add_parser("note")
     q.add_argument("id")
@@ -1300,7 +1321,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ex_hq.add_argument("-o", "--output", default=None, help="Output file or directory path (omit for JSON content payload)")
     ex_hq.add_argument("--save", action="store_true", help="Write export to default path under ~/.local/share/hackbot/exports/")
     ex_hq.add_argument("--target", default=None, help="Filter by target_id")
-    ex_hq.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    ex_hq.add_argument("--cand-id", type=int, action="append", default=None, help="Filter by candidate id (repeatable)")
     ex_hq.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
     ex_hq.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
     ex_hq.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))

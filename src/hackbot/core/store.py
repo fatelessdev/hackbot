@@ -1956,6 +1956,41 @@ class HuntStore:
         self.conn.execute("UPDATE reports SET auto_submit_after=NULL WHERE report_id=?", (report_id,))
         self.conn.commit()
 
+    def update_report_text(
+        self,
+        report_id: str,
+        *,
+        polished_title: str | None = None,
+        polished_markdown: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE reports
+            SET polished_title=COALESCE(?, polished_title),
+                polished_markdown=COALESCE(?, polished_markdown)
+            WHERE report_id=?
+            """,
+            (polished_title, polished_markdown, report_id),
+        )
+        self.conn.commit()
+
+    def supersede_dismissal_facts(self, target_id: str, candidate_title: str) -> int:
+        """Mark active operator dismissal facts for a candidate as superseded."""
+        prefix = f"Not a bug ({candidate_title}): "
+        rows = self._all(
+            "SELECT fact_id, summary FROM facts WHERE target_id=? AND fact_kind='architecture' AND superseded_by IS NULL",
+            (target_id,),
+        )
+        matched = [str(r["fact_id"]) for r in rows if str(r["summary"]).startswith(prefix)]
+        for fid in matched:
+            self.conn.execute(
+                "UPDATE facts SET superseded_by=fact_id WHERE fact_id=? AND superseded_by IS NULL",
+                (fid,),
+            )
+        if matched:
+            self.conn.commit()
+        return len(matched)
+
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:
         pid = probe_id or new_ulid("oob_")
