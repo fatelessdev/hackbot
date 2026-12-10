@@ -497,13 +497,13 @@ def test_hq_snapshot_emits_web_anti_ai_readiness_warnings_and_catalog_flow(
     assert by_handle["acme-prohibited"]["anti_ai_status"] == "prohibited"
 
     res_allowed = hq.add_web_target(store, tmp_cfg, from_catalog="acme-allowed", platform="yeswehack")
-    assert "warning" not in res_allowed
+    assert "warnings" not in res_allowed
 
     res_restricted = hq.add_web_target(store, tmp_cfg, from_catalog="acme-restricted", platform="yeswehack")
-    assert "anti_ai_status=restricted" in res_restricted["warning"]
+    assert any("anti_ai_status=restricted" in w for w in res_restricted["warnings"])
 
     res_unknown = hq.add_web_target(store, tmp_cfg, from_catalog="acme-unknown", platform="yeswehack")
-    assert "anti_ai_status=unknown" in res_unknown["warning"]
+    assert any("anti_ai_status=unknown" in w for w in res_unknown["warnings"])
 
     with pytest.raises(ValueError, match="prohibits AI"):
         hq.add_web_target(store, tmp_cfg, from_catalog="acme-prohibited", platform="yeswehack")
