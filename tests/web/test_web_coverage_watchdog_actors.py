@@ -157,7 +157,7 @@ def test_item_a_cli_coverage_hook_dispatches_web_surface_blocks_once_and_allows_
     store.merge_twin_sidecar(str(prog["handle"]), "routes", ["/api/v1/orders/1", "/api/v1/billing/invoices"])
     store.save_session(tid, "user_a", cookies={"s": "a"}, headers={})
     store.save_session(tid, "user_b", cookies={"s": "b"}, headers={})
-    _insert_obs(store, tid, flow_id="flow_a1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/orders/{id}", actor="user_a")
+    _insert_obs(store, tid, flow_id="flow_a1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/orders/:num", actor="user_a")
 
     monkeypatch.setenv("HACKBOT_DATA_DIR", str(tmp_cfg.data_dir))
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
@@ -811,3 +811,88 @@ def test_item_a_coverage_hook_blocks_once_when_todo_in_progress_even_with_zero_u
     gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
     assert len(gaps["open_todos"]) == 1
     assert gaps["open_todos"][0]["status"] == "in_progress"
+
+
+def test_watchdog_helper_edge_cases_exception_safety_gate_keys_and_403_spray(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hackbot.surfaces.web import watchdog
+
+    base = datetime(2026, 12, 6, 10, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Exception safety: failing read before prompt assembly leaves state & steered_gates untouched
+    _p1, t1 = _make_web(store, prog_id="prg_we1", tid="tgt_we1", handle="we1")
+    driver_for("web").prepare(tmp_cfg, store, t1)
+    r1 = _make_run_at(store, run_id="run_we1", tid=t1, role="web_deep", started_at=_iso_offset(base, 0))
+    for i in range(25):
+        _insert_obs(
+            store,
+            t1,
+            flow_id=f"we1_{i}",
+            ts=_iso_offset(base, 10 + i * 3),
+            method="POST",
+            path="/api/locked",
+            status=403,
+            body_hash="locked_hash",
+        )
+    now1 = parse_iso_ts(_iso_offset(base, 120)).timestamp()
+    state1: dict[str, Any] = {}
+    with monkeypatch.context() as m:
+        m.setattr(watchdog, "inventory_web_surface", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state1)
+    assert "steer_count" not in state1
+    assert "last_steer_ts" not in state1
+    assert "last_checkpoint_obs" not in state1
+    assert "last_checkpoint_ts" not in state1
+    assert state1.get("steered_gates", {}) == {}
+
+    # 2. static_gate_fixation records gate_key & base_gate_key, NOT ep_gate_key, yet dedups against ep_gate_key
+    res1 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state1)
+    assert res1 is not None and res1[0] == "static_gate_fixation"
+    expected_base = "app.example.com|POST|/api/locked|403"
+    expected_gate = f"{expected_base}|locked_hash"
+    expected_ep = "app.example.com|POST|/api/locked|4xx"
+    assert expected_gate in state1["steered_gates"]
+    assert expected_base in state1["steered_gates"]
+    assert expected_ep not in state1["steered_gates"]
+
+    # If ep_gate_key was recorded (e.g. by gate_status_fixation), static_gate_fixation must dedup against it
+    state_ep: dict[str, Any] = {"steered_gates": {expected_ep: now1 - 60.0}}
+    assert watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state_ep) is None
+
+    # 3. blind_403_spray triggers and deduplicates within GATE_DEDUP_SECONDS
+    _p2, t2 = _make_web(store, prog_id="prg_we2", tid="tgt_we2", handle="we2")
+    driver_for("web").prepare(tmp_cfg, store, t2)
+    r2 = _make_run_at(store, run_id="run_we2", tid=t2, role="web_deep", started_at=_iso_offset(base, 0))
+    for i in range(45):
+        _insert_obs(
+            store,
+            t2,
+            flow_id=f"we2_{i}",
+            ts=_iso_offset(base, 10 + i * 2),
+            method="GET",
+            path=f"/api/secret/{i}",
+            status=403,
+            body_hash=f"b_{i}",
+        )
+    state2: dict[str, Any] = {}
+    now2 = parse_iso_ts(_iso_offset(base, 120)).timestamp()
+    res2 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r2, now=now2, state=state2)
+    assert res2 is not None and res2[0] == "blind_403_spray"
+    assert "app.example.com|*|403_spray" in state2["steered_gates"]
+    # Past global cooldown (10m) but within GATE_DEDUP_SECONDS (30m): still deduped
+    for i in range(45, 90):
+        _insert_obs(
+            store,
+            t2,
+            flow_id=f"we2_{i}",
+            ts=_iso_offset(base, 700 + (i - 45) * 2),
+            method="GET",
+            path=f"/api/secret/{i}",
+            status=403,
+            body_hash=f"b_{i}",
+        )
+    now2_later = parse_iso_ts(_iso_offset(base, 800)).timestamp()
+    assert watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r2, now=now2_later, state=state2) is None
+
