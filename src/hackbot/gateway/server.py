@@ -2041,6 +2041,9 @@ class GatewayHandler(V7Ops):
         return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
 
     def _op_proto(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "decode").strip().lower()
+        if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "decode":
+            return {"ok": False, "error": f"proto {action!r} is read-only for the {run['role']} role; only proto decode is allowed"}
         jp_mod = load_surface_module("web", "jwt_proto")
         return jp_mod.handle_proto_op(self.store, run, payload)
 

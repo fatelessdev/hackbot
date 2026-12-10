@@ -1231,10 +1231,18 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_t.add_argument("--pubkey-file", default=None)
     jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku (defaults to latest hb oob probe)")
 
-    pr_p = _add("proto", help="Offline Protobuf/gRPC wire decoder")
+    pr_p = _add("proto", help="Offline Protobuf/gRPC-Web wire decoder and encoder")
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
     pr_d = pr_sub.add_parser("decode")
-    pr_d.add_argument("data", help="Base64/hex payload or file path")
+    pr_d.add_argument("data", help="Base64/hex payload, file path, or flow_id")
+    pr_d.add_argument("--part", default="auto", choices=("auto", "request", "response"), help="Flow body part to decode (default: auto)")
+    pr_d.add_argument("--grpc-web-text", action="store_true", help="Force gRPC-Web-Text base64 chunk decoding")
+    pr_e = pr_sub.add_parser("encode")
+    pr_e.add_argument("--message-json", required=True, help="JSON object of Protobuf field values (hex strings for bytes fields)")
+    pr_e.add_argument("--typedef-json", required=True, help="JSON object of blackboxprotobuf field typedefs")
+    pr_e.add_argument("--grpc-web", action="store_true", help="Wrap encoded message in a 5-byte gRPC-Web frame")
+    pr_e.add_argument("--gzip", action="store_true", help="Gzip-compress payload inside a gRPC-Web frame (flag 0x01)")
+    pr_e.add_argument("--grpc-web-text", action="store_true", help="Base64-encode gRPC-Web frame as grpc-web-text")
 
     # obs & evidence-index
     ob = _add("obs", help="List or inspect captured observations")
@@ -1589,7 +1597,23 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             jku_url=args.jku_url,
         )
     if cmd == "proto":
-        return cl.call("proto", action="decode", data=args.data)
+        if args.sub == "decode":
+            return cl.call(
+                "proto",
+                action="decode",
+                data=args.data,
+                part=args.part,
+                grpc_web_text=bool(args.grpc_web_text),
+            )
+        return cl.call(
+            "proto",
+            action="encode",
+            message=args.message_json,
+            typedef=args.typedef_json,
+            grpc_web=bool(args.grpc_web),
+            gzip=bool(args.gzip),
+            grpc_web_text=bool(args.grpc_web_text),
+        )
     if cmd == "obs":
         if args.sub == "jwt":
             return cl.call(
