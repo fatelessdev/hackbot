@@ -536,9 +536,19 @@ class V7Ops:
 
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
         """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
-        from hackbot.core.util import compute_run_budget
+        from hackbot.core.util import compute_run_budget, parse_iso_ts, utc_now_iso
 
-        return compute_run_budget(self.config, run.get("started_at"))
+        started_at = run.get("started_at")
+        lockout_s = 0.0
+        tid = str(run.get("target_id") or "")
+        if tid and started_at:
+            try:
+                lockout_s = self.store.total_locked_seconds(
+                    tid, parse_iso_ts(str(started_at)).timestamp(), parse_iso_ts(utc_now_iso()).timestamp()
+                )
+            except ValueError:
+                lockout_s = 0.0
+        return compute_run_budget(self.config, started_at, excluded_seconds=lockout_s)
 
     # -------------------------------------------------------------------- scope
     def _op_scope(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:

@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
@@ -142,6 +143,7 @@ CREATE TABLE IF NOT EXISTS runs (
     queued_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
     retry_after_at TEXT,
     silent_nudge_at TEXT,
     silent_nudge_cand_id INTEGER,
@@ -335,6 +337,15 @@ CREATE TABLE IF NOT EXISTS drafts (
     markdown TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (cand_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS waf_freezes (
+    host TEXT PRIMARY KEY,
+    frozen_until_epoch REAL NOT NULL,
+    target_id TEXT,
+    status INTEGER,
+    source TEXT NOT NULL DEFAULT 'http',
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS reports (
@@ -640,6 +651,7 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("context_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_after_at", "TEXT"),
                 ("silent_nudge_at", "TEXT"),
                 ("silent_nudge_cand_id", "INTEGER"),
@@ -1350,14 +1362,14 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
+                nudge_count, retry_count, context_tokens, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
                 unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
                 status, hunt_epoch, last_progress_at, started_at, ended_at, wave
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
+                :nudge_count, :retry_count, :context_tokens, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
                 :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
                 :status, :hunt_epoch, :last_progress_at, :started_at, :ended_at, :wave
             )
@@ -1468,6 +1480,7 @@ class HuntStore:
         queued_at: str | None = None,
         nudge_count: int | None = None,
         retry_count: int | None = None,
+        context_tokens: int | None = None,
         retry_after_at: str | None = None,
         clear_retry_after: bool = False,
         silent_nudge_at: str | None = None,
@@ -1507,6 +1520,9 @@ class HuntStore:
         if retry_count is not None:
             sets.append("retry_count=?")
             vals.append(int(retry_count))
+        if context_tokens is not None:
+            sets.append("context_tokens=?")
+            vals.append(max(0, int(context_tokens)))
         if clear_retry_after:
             sets.append("retry_after_at=NULL")
         elif retry_after_at is not None:
@@ -1550,6 +1566,90 @@ class HuntStore:
         payload = safe_json_dumps(state)
         with self.conn:
             self.conn.execute("UPDATE runs SET watchdog_state_json=? WHERE run_id=?", (payload, run_id))
+
+    # -------------------------------------------------------------- waf_freezes
+    def set_waf_freeze(
+        self,
+        host: str,
+        frozen_until_epoch: float,
+        *,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+        started_at_epoch: float | None = None,
+    ) -> None:
+        h = host.strip().lower()
+        if not h:
+            return
+        now_iso = utc_now_iso()
+        start_e = time.time() if started_at_epoch is None else float(started_at_epoch)
+        until_e = float(frozen_until_epoch)
+        src = str(source or "http")
+        self.conn.execute(
+            """
+            INSERT INTO waf_freezes(host, frozen_until_epoch, target_id, status, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host) DO UPDATE SET
+                frozen_until_epoch=MAX(waf_freezes.frozen_until_epoch, excluded.frozen_until_epoch),
+                target_id=COALESCE(excluded.target_id, waf_freezes.target_id),
+                status=COALESCE(excluded.status, waf_freezes.status),
+                source=excluded.source,
+                updated_at=excluded.updated_at
+            """,
+            (h, until_e, target_id, status, src, now_iso),
+        )
+        tid = str(target_id or "").strip()
+        if tid and until_e > start_e:
+            from datetime import datetime, timezone
+
+            started_iso = datetime.fromtimestamp(start_e, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            expires_iso = datetime.fromtimestamp(until_e, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            reason = f"HTTP {status} WAF freeze on {h} ({src})" if status is not None else f"WAF freeze on {h} ({src})"
+            self.open_lockout(
+                tid,
+                "waf_freeze",
+                scope_key=h,
+                reason=reason,
+                started_at=started_iso,
+                expires_at=expires_iso,
+            )
+        self.conn.commit()
+
+    def clear_waf_freeze(self, host: str | None = None, *, now_epoch: float | None = None) -> list[str]:
+        """Delete active/stored SQLite WAF freeze row(s) for *host* (or all hosts if None) and return cleared active hosts."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        with self.conn:
+            if host is not None and str(host).strip():
+                h = str(host).strip().lower()
+                row = self._one("SELECT frozen_until_epoch FROM waf_freezes WHERE host=?", (h,))
+                self.conn.execute("DELETE FROM waf_freezes WHERE host=?", (h,))
+                return [h] if (row is not None and float(row["frozen_until_epoch"]) > now) else []
+            rows = self._all("SELECT host FROM waf_freezes WHERE frozen_until_epoch > ? ORDER BY host", (now,))
+            self.conn.execute("DELETE FROM waf_freezes")
+            return [str(r["host"]) for r in rows]
+
+    def get_waf_freeze(self, host: str, *, now_epoch: float | None = None) -> float | None:
+        h = host.strip().lower()
+        if not h:
+            return None
+        now = time.time() if now_epoch is None else float(now_epoch)
+        row = self._one("SELECT frozen_until_epoch FROM waf_freezes WHERE host=?", (h,))
+        if row is None:
+            return None
+        until = float(row["frozen_until_epoch"])
+        if until <= now:
+            self.conn.execute("DELETE FROM waf_freezes WHERE host=? AND frozen_until_epoch <= ?", (h, now))
+            self.conn.commit()
+            return None
+        return until
+
+    def list_active_waf_freezes(self, *, now_epoch: float | None = None) -> dict[str, float]:
+        now = time.time() if now_epoch is None else float(now_epoch)
+        rows = self._all(
+            "SELECT host, frozen_until_epoch FROM waf_freezes WHERE frozen_until_epoch > ? ORDER BY host",
+            (now,),
+        )
+        return {str(r["host"]): round(float(r["frozen_until_epoch"]) - now, 1) for r in rows}
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
@@ -2307,7 +2407,12 @@ class HuntStore:
             if earliest_iso:
                 from hackbot.core.util import compute_run_budget
 
-                b = compute_run_budget(self.config, earliest_iso)
+                lockout_s = (
+                    self.total_locked_seconds(target_id, earliest_ts, time.time())
+                    if earliest_ts is not None
+                    else 0.0
+                )
+                b = compute_run_budget(self.config, earliest_iso, excluded_seconds=lockout_s)
                 if b is not None:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
