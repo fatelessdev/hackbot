@@ -349,6 +349,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.forget(store, args.id)
         if what in ("approve", "hold", "dismiss", "submitted"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
+        if what == "complete-handoff":
+            return hq.complete_handoff(store, cfg, str(args.id), url=getattr(args, "url", None))
         if what == "open":
             return hq.open_path(store, cfg, args.id)
         if what == "start":
@@ -1103,6 +1105,9 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sb_hq = hq_sub.add_parser("submitted", help="You filed the report yourself")
     sb_hq.add_argument("id", type=int)
     sb_hq.add_argument("--url", required=True)
+    ch_hq = hq_sub.add_parser("complete-handoff", help="Confirm completion of a Browser A or Browser B human handoff")
+    ch_hq.add_argument("id", help="Handoff ID (e.g. hoff_...)")
+    ch_hq.add_argument("--url", default=None, help="Optional submitted report URL when completing a Browser B filing handoff")
     hq_sub.add_parser("limit").add_argument("n", type=int)
     hq_sub.add_parser("autosubmit", help="File what the final gate approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
     ad = hq_sub.add_parser("add")
