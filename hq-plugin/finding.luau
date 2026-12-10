@@ -121,6 +121,7 @@ return function(zeron: any, hb: any, P: any): any
 		local edit_title = ui.use_state("")
 		local edit_md = ui.use_state("")
 		local exporting = ui.use_state(false)
+		local confirming_retry = ui.use_state(false)
 		local function load()
 			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
 				if data then
@@ -247,7 +248,7 @@ return function(zeron: any, hb: any, P: any): any
 							`Written by {r.by}`,
 							if r.self_proved then "agents 2 and 3 couldn't prove it; agent 4 did" else nil,
 						} :: any,
-						trail = if r.operator ~= "auto_submitted_neon"
+						trail = if r.operator ~= "submitted" and r.operator ~= "auto_submitted_neon"
 							then Button {
 								"Edit",
 								id = "hackbot-hq-edit-report",
@@ -316,18 +317,30 @@ return function(zeron: any, hb: any, P: any): any
 			if not r then
 				return ui.div {}
 			end
+			local is_filed = r.operator == "submitted" or r.operator == "auto_submitted_neon"
+			local is_approved = r.operator == "approved"
+			local is_stopped = r.filing.state == "stopped"
 			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
-			local can_file = open or (r.operator == "approved" and not r.url)
-			local can_reopen = (r.operator == "approved" and not r.url) or r.operator == "dismissed"
+			local can_reopen = is_approved or r.operator == "dismissed"
+			local can_retry = not is_filed and r.operator ~= "dismissed" and (is_stopped or r.operator == "captcha_paused")
+			local interrupted = is_stopped and string.find(r.filing.words or "", "Filing started and didn't finish", 1, true) ~= nil
 			local function said(): string
 				local now = d:get()
 				return if now and now.report then now.report.filing.words else ""
 			end
 			local done = ({
-				approved = if r.url then `Filed: {r.url}` else "You approved it. Nothing was submitted.",
+				approved = "Approved, not filed. Record the platform URL once submitted.",
+				submitted = if r.url and r.url ~= "" then `Filed: {r.url}` else "Filed.",
+				auto_submitted_neon = if r.url and r.url ~= "" then `Filed: {r.url}` else nil,
 				dismissed = "You said it's not a bug.",
 				held = "On hold.",
-			} :: { [string]: string })[r.operator]
+			} :: { [string]: string? })[r.operator]
+			local function do_retry()
+				act({ "hq", "retry-filing", tostring(f.id) }, function()
+					confirming_retry:set(false)
+					zeron.toast("Queued to retry auto-submit")
+				end)
+			end
 			local actions: { Node } = {}
 			if r.operator == "captcha_paused" then
 				table.insert(actions, Button {
@@ -355,7 +368,30 @@ return function(zeron: any, hb: any, P: any): any
 					end,
 				})
 			end
-			if open then
+			if is_approved then
+				table.insert(actions, Button {
+					"I filed it…",
+					id = "hackbot-hq-filed",
+					tone = "primary",
+					size = "sm",
+					on_click = function()
+						asking:set(false)
+						confirming_retry:set(false)
+						filing:set(not filing:peek())
+					end,
+				})
+				table.insert(actions, Button {
+					"Copy report",
+					id = "hackbot-hq-copy",
+					tone = "secondary",
+					size = "sm",
+					on_click = function()
+						local text = `# {r.title}\n\n{r.markdown}\n`
+						local copied = pcall(ui.clipboard.write, text)
+						zeron.toast(if copied then "Report copied." else "The clipboard didn't take it")
+					end,
+				})
+			elseif open then
 				table.insert(actions, Button {
 					"Approve & copy",
 					id = "hackbot-hq-approve",
@@ -369,6 +405,26 @@ return function(zeron: any, hb: any, P: any): any
 						end)
 					end,
 				})
+			end
+			if can_retry then
+				table.insert(actions, Button {
+					"Retry auto-submit",
+					id = "hackbot-hq-retry-filing",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("retry-filing"),
+					on_click = function()
+						if interrupted then
+							asking:set(false)
+							filing:set(false)
+							confirming_retry:set(not confirming_retry:peek())
+						else
+							do_retry()
+						end
+					end,
+				})
+			end
+			if open or is_approved then
 				if r.operator ~= "held" then
 					table.insert(actions, Button {
 						"Hold",
@@ -386,20 +442,24 @@ return function(zeron: any, hb: any, P: any): any
 				table.insert(actions, Button {
 					"Not a bug…",
 					id = "hackbot-hq-notabug",
-					tone = if r.split then "secondary" else "ghost",
+					tone = if not is_approved and r.split then "secondary" else "ghost",
 					size = "sm",
 					on_click = function()
+						filing:set(false)
+						confirming_retry:set(false)
 						asking:set(not asking:peek())
 					end,
 				})
 			end
-			if can_file then
+			if open then
 				table.insert(actions, Button {
 					"I filed it…",
 					id = "hackbot-hq-filed",
-					tone = if r.operator == "approved" then "primary" else "ghost",
+					tone = "ghost",
 					size = "sm",
 					on_click = function()
+						asking:set(false)
+						confirming_retry:set(false)
 						filing:set(not filing:peek())
 					end,
 				})
@@ -451,6 +511,62 @@ return function(zeron: any, hb: any, P: any): any
 				px = "$space.4",
 				pb = "$space.3",
 				Settings.Rule(),
+				if done then P.caption(done) else nil,
+				if is_stopped
+					then ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						P.glyph("info-circle", P.STUCK),
+						ui.text { `Auto-submit stopped: {r.filing.words}`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = P.STUCK, wrap = true, grow = 1, min_w = 0 },
+					}
+					else ui.show(function(): boolean
+						return said() ~= ""
+					end, P.caption(said)),
+				ui.show(function(): boolean
+					return confirming_retry:get()
+				end, ui.column {
+					w_full = true,
+					gap = "$space.2",
+					px = "$space.3",
+					py = "$space.2",
+					rounded = "$radius.md",
+					bg = "$zeron.secondary.bg",
+					ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						P.glyph("danger-triangle", P.STUCK),
+						ui.text {
+							"Filing started and didn't finish. Check the platform first to make sure this report wasn't already submitted before retrying.",
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = P.STUCK,
+							wrap = true,
+							grow = 1,
+							min_w = 0,
+						},
+					},
+					ui.row {
+						gap = "$space.2",
+						Button {
+							"Retry anyway",
+							id = "hackbot-hq-retry-confirm",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy("retry-filing"),
+							on_click = do_retry,
+						},
+						Button {
+							"Cancel",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								confirming_retry:set(false)
+							end,
+						},
+					},
+				}),
 				P.Ask {
 					open = asking,
 					placeholder = `Why isn't it a bug? Agents on {f.target} will read this.`,
@@ -484,10 +600,6 @@ return function(zeron: any, hb: any, P: any): any
 					flex_wrap = true,
 					table.unpack(export_btns),
 				}),
-				if done then P.caption(done) else nil,
-				ui.show(function(): boolean
-					return said() ~= ""
-				end, P.caption(said)),
 				if #actions > 0
 					then ui.row {
 						w_full = true,

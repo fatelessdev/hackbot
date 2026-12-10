@@ -89,18 +89,47 @@ local function hue_of(name: string): string
 	return HUES[n % #HUES + 1]
 end
 
+local ROLE_ORDER = {
+	"Scout",
+	"Agent 2",
+	"Agent 3",
+	"Agent 4",
+	"Cartographer",
+	"Web Broad",
+	"Web Deep",
+	"Verifier",
+	"Jury",
+	"Chainer",
+	"Final Gate",
+}
+
 -- "Scout · 2 × Agent 2 · Agent 3".
 local function mix(agents: { any }): string
 	local n: { [string]: number } = {}
 	for _, a in agents do
-		n[a.role] = (n[a.role] or 0) + 1
+		if type(a.role) == "string" and a.role ~= "" then
+			n[a.role] = (n[a.role] or 0) + 1
+		end
 	end
+	local seen: { [string]: boolean } = {}
 	local out: { string } = {}
-	for _, k in { "Scout", "Agent 2", "Agent 3", "Agent 4" } do
+	for _, k in ROLE_ORDER do
+		seen[k] = true
 		local c = n[k]
 		if c then
 			table.insert(out, if c == 1 then k else `{c} × {k}`)
 		end
+	end
+	local extra: { string } = {}
+	for k in n do
+		if not seen[k] then
+			table.insert(extra, k)
+		end
+	end
+	table.sort(extra)
+	for _, k in extra do
+		local c = n[k]
+		table.insert(out, if c == 1 then k else `{c} × {k}`)
 	end
 	return P.join(out)
 end
@@ -456,8 +485,9 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			return if n == 0 then "Nothing needs you." elseif n == 1 then "1 thing needs you." else `{n} things need you.`
 		end
 		local function live(): string
-			local m = mix(read().agents)
-			return if m ~= "" then m else "Nothing running"
+			local agents = read().agents or {}
+			local m = mix(agents)
+			return if m ~= "" then m elseif #agents > 0 then P.count(#agents, "agent") else "Nothing running"
 		end
 		return ui.column {
 			w_full = true,

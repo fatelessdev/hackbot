@@ -103,9 +103,49 @@ def test_approving_copies_the_report_and_submits_nothing(store: HuntStore, tmp_c
     out = hq.decide(store, tmp_cfg, cand, "approve")
     rep = store.get_report(rid)
     assert out["report"].startswith("# Owner check missing in transfer\n") and rep["operator_status"] == "approved" and rep["submission_url"] is None
+    # Unfiled approved report stays in waiting queues and for_you counts until a URL is recorded.
+    snap = hq.snapshot(store, tmp_cfg)
+    assert [w["report"] for w in snap["waiting"]] == [rid]
+    assert snap["targets"][0]["for_you"] == 1
+    assert hq.finding_detail(store, cand, tmp_cfg)["report"]["operator"] == "approved"
+
+    # Recording submission URL transitions to submitted and removes it from waiting queues.
+    sub = hq.decide(store, tmp_cfg, cand, "submitted", url="https://h1/r/1")
+    assert sub["operator_status"] == "submitted"
+    assert store.get_report(rid)["operator_status"] == "submitted"
+    assert store.get_report(rid)["submission_url"] == "https://h1/r/1"
+    snap_after = hq.snapshot(store, tmp_cfg)
+    assert snap_after["waiting"] == [] and snap_after["targets"][0]["for_you"] == 0
+
     with pytest.raises(ValueError, match="no report"):
         hq.decide(store, tmp_cfg, cand + 99, "approve")
     assert hb.build_parser().parse_args(["hq", "submitted", str(cand), "--url", "https://h1/r/1"]).url == "https://h1/r/1"
+
+
+def test_hq_retry_filing_clears_stopped_state_without_changing_target_retry(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, minutes=0)
+    cand = int(store.get_report(rid)["cand_id"])
+    store.set_submit_note(rid, "The bounty browser isn't connected yet, so nothing was sent.")
+    assert hq.finding_detail(store, cand, tmp_cfg)["report"]["filing"]["state"] == "stopped"
+
+    # Approving a stopped report still preserves the stopped notice so HQ can display Retry auto-submit.
+    hq.decide(store, tmp_cfg, cand, "approve")
+    fd_approved = hq.finding_detail(store, cand, tmp_cfg)
+    assert fd_approved["report"]["operator"] == "approved"
+    assert fd_approved["report"]["filing"]["state"] == "stopped"
+
+    # CLI `hb hq retry-filing <cand>` clears submit_note and resets operator_status to pending.
+    client = hb.HbClient(config=tmp_cfg)
+    client.cap_token = None
+    res = hb.dispatch(hb.build_parser().parse_args(["hq", "retry-filing", str(cand)]), client, tmp_cfg)
+    assert res["ok"] is True and res["operator_status"] == "pending"
+    rep = store.get_report(rid)
+    assert rep["operator_status"] == "pending" and rep["submit_note"] == ""
+
+    # `hb hq retry` still only bumps the target-resume settings counter.
+    before = hq.read_settings(tmp_cfg)["retry"]
+    res_target = hb.dispatch(hb.build_parser().parse_args(["hq", "retry"]), client, tmp_cfg)
+    assert res_target["ok"] is True and res_target["settings"]["retry"] == before + 1
 
 
 def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_target(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
@@ -268,18 +308,31 @@ def test_edit_report_and_approve_redact_secrets_and_home_paths(store: HuntStore,
     assert "[REDACTED]" in edited["title"]
     assert "[REDACTED_API_KEY]" in edited["markdown"]
 
-    # Even if raw unredacted text was in DB, decide("approve") redacts before returning
+    # Raw unredacted local path in DB is blocked by the approve lint gate
     store.conn.execute(
         "UPDATE reports SET polished_markdown=? WHERE report_id=?",
-        (f"Cookie: sid=topsecret\nPath: {secret_home}", rid),
+        ("Path: /home/alice/secrets.txt", rid),
+    )
+    store.conn.commit()
+    blocked = hq.decide(store, tmp_cfg, cand, "approve")
+    assert blocked["ok"] is False
+    assert any(i["kind"] == "local_path" for i in blocked["issues"])
+
+    # Non-lint-blocked secret patterns in DB are still scrubbed by decide("approve") before returning
+    store.conn.execute(
+        "UPDATE reports SET polished_markdown=? WHERE report_id=?",
+        ("Cookie: sid=topsecret\nProof verified.", rid),
     )
     store.conn.commit()
     approved = hq.decide(store, tmp_cfg, cand, "approve")
+    assert approved["ok"] is True
     assert "topsecret" not in approved["report"]
-    assert str(Path.home()) not in approved["report"]
     assert "[REDACTED]" in approved["report"]
 
-    # auto_submitted_neon refuses edit
+    # submitted and auto_submitted_neon refuse edit
+    store.set_operator_status(rid, "submitted")
+    with pytest.raises(ValueError, match="already filed"):
+        hq.edit_report(store, cand, title="Nope")
     store.set_operator_status(rid, "auto_submitted_neon")
     with pytest.raises(ValueError, match="already filed"):
         hq.edit_report(store, cand, title="Nope")
@@ -400,3 +453,153 @@ def test_hq_plugin_luau_wiring_and_minimal_permissions() -> None:
     finding_src = (plugin_dir / "finding.luau").read_text(encoding="utf-8")
     for token in ('require("@ds/text_area")', 'require("@ds/text_field")', "hackbot-hq-edit-report", "hackbot-hq-reopen", "hackbot-hq-resume-captcha", '"resume-captcha"', '"reopen"', '"edit"', '"export"'):
         assert token in finding_src
+
+
+def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_web_deep", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_web_deep"),
+        title="Unauthenticated billing invoice export",
+        locations=["GET /api/v1/invoices/export"],
+        shipped_version="live",
+        attacker_story="unauthenticated caller exports tenant invoices",
+    )
+    store.set_candidate_status(cid, "held")
+
+    snap = hq.snapshot(store, tmp_cfg)
+    (target_row,) = [t for t in snap["targets"] if t["id"] == tid]
+    assert target_row["queue"]["held"] == 1
+    assert snap["week"]["held"] == 1
+    assert snap["week"]["open"] == 0
+    assert snap["week"]["candidates"] == 1
+
+    td = hq.target_detail(store, tid)
+    assert td["candidates"][0]["status"] == "held"
+    assert td["candidates"][0]["stage"] == "held for operator review"
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    parts_luau = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+    target_luau = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    running_luau = (plugin_dir / "running.luau").read_text(encoding="utf-8")
+
+    # Every backend role emitted by snapshot() (all hq.ROLES except scout_sub) must appear in init.luau's role order.
+    for role_key, role_label in hq.ROLES.items():
+        if role_key == "scout_sub":
+            continue
+        assert f'"{role_label}"' in init_luau, f"hq-plugin/init.luau missing role {role_label!r} ({role_key})"
+    assert 'P.count(#agents, "agent")' in init_luau
+    assert "table.sort(extra)" in init_luau
+
+    # Held state must be wired across M.STATES, segment(), target stage color, week_card(), and running.luau.
+    reported_idx = parts_luau.index('{ key = "reported", one = "reported" }')
+    held_idx = parts_luau.index('{ key = "held", one = "held" }')
+    tiebreak_idx = parts_luau.index('{ key = "tiebreak", one = "with agent 4" }')
+    assert reported_idx < held_idx < tiebreak_idx
+    assert "held = M.STUCK" in parts_luau
+    assert 'st == "held" or st == "unproved"' in target_luau
+    assert "held = w.held or 0" in init_luau
+    assert '{ w.held or 0, "held" }' in init_luau
+    assert 'week("held")' in running_luau
+    assert '"Held for operator review"' in running_luau
+
+
+def test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+    import re
+
+    from tests.seed import seed_web_target
+
+    src = Path(__file__).resolve().parents[2] / "src" / "hackbot"
+    emitted = set()
+    for f in (src / "runtime" / "orchestrator.py", src / "variants" / "relay.py", src / "cli.py"):
+        emitted |= set(re.findall(r'append_event\(\s*"([a-z0-9_]+)"', f.read_text(encoding="utf-8")))
+    web_events = {
+        "web_proxy_dead", "target_gone_410", "hunter_steered", "safety_refusal", "transient_retry", "frontier_restarted",
+        "run_ended_stuck", "outbox_error", "orchestrator_error", "relay_wave_started", "relay_wrapup_nudge", "web_coverage_gateway_down",
+    }
+    assert web_events <= emitted, sorted(web_events - emitted)
+    assert web_events <= set(hq._EVENTS)
+
+    _prog, tid = seed_web_target(store)
+    tmp_cfg.events_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_cfg.events_log_path.open("a", encoding="utf-8") as fh:
+        for kind in sorted(web_events):
+            fh.write(json.dumps({"ts": "2026-12-10T10:00:00Z", "kind": kind, "target_id": tid}) + "\n")
+    acts = hq.activity(store, tmp_cfg, limit=50)
+    assert {a["title"] for a in acts} == {hq._EVENTS[k][1] for k in web_events}
+
+    (row,) = [t for t in hq.snapshot(store, tmp_cfg)["targets"] if t["id"] == tid]
+    assert row["surface"] == "web"
+    assert hq._final_reviewer(store.get_target(tid)) == "Final Gate"
+    assert hq._final_reviewer(None) == "Agent 4"
+
+
+def test_hq_waiting_surfaces_browser_a_and_b_handoffs_and_completes_them(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+    import subprocess
+    from typing import Any
+    from hackbot.surfaces.web.browse import AgentBrowserDriver, BrowserABroker
+
+    rid = _report(store, minutes=0)
+    store.set_operator_status(rid, "captcha_paused", note="Turnstile on HackerOne")
+    hb_hoff = store.create_handoff(
+        browser="browser_b",
+        target_id=TID,
+        report_id=rid,
+        url="https://hackerone.com/acme-sec/reports/new",
+        message="Turnstile on HackerOne",
+    )
+    ha_hoff = store.create_handoff(
+        browser="browser_a",
+        target_id=TID,
+        actor_profile="user_a",
+        url="https://app.acme.test/login",
+        message="Log in as user_a in Browser A",
+    )
+
+    snap = hq.snapshot(store, tmp_cfg)
+    waiting = snap["waiting"]
+    # Browser B handoff is attached to the captcha report item (not duplicated); Browser A handoff is its own item
+    captcha_items = [w for w in waiting if w["kind"] == "captcha"]
+    handoff_items = [w for w in waiting if w["kind"] == "handoff"]
+    assert len(captcha_items) == 1 and captcha_items[0]["handoff"] == hb_hoff["handoff_id"]
+    assert len(handoff_items) == 1 and handoff_items[0]["handoff"] == ha_hoff["handoff_id"]
+    assert handoff_items[0]["browser"] == "browser_a" and handoff_items[0]["actor"] == "user_a"
+
+    # CLI parser accepts `hb hq complete-handoff <id> [--url ...]`
+    parsed = hb.build_parser(sandboxed=False).parse_args(["hq", "complete-handoff", hb_hoff["handoff_id"], "--url", "https://hackerone.com/reports/99"])
+    assert parsed.sub == "complete-handoff" and parsed.id == hb_hoff["handoff_id"] and parsed.url == "https://hackerone.com/reports/99"
+
+    # Complete Browser B handoff with URL -> marks report approved with URL & resolves handoff
+    res_b = hq.complete_handoff(store, tmp_cfg, hb_hoff["handoff_id"], url="https://hackerone.com/reports/99")
+    assert res_b["ok"] is True and res_b["status"] == "completed"
+    assert store.get_handoff(hb_hoff["handoff_id"])["status"] == "completed"
+    assert store.get_report(rid)["submission_url"] == "https://hackerone.com/reports/99"
+
+    # Complete Browser A handoff -> pulls live HttpOnly cookies and saves to sessions
+    def fake_ab(argv: list[str], *, env: dict[str, str] | None = None, timeout: float = 45.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"success": True, "data": {"cookies": [{"name": "sid", "value": "fresh_cookie", "httpOnly": True}]}}),
+            "",
+        )
+
+    broker = BrowserABroker(
+        store,
+        config=tmp_cfg,
+        driver=AgentBrowserDriver(binary="/opt/hb-tools/bin/agent-browser", executable_path="/usr/bin/chromium", cmd_runner=fake_ab),
+    )
+    res_a = hq.complete_handoff(store, tmp_cfg, ha_hoff["handoff_id"], broker=broker)
+    assert res_a["ok"] is True and res_a["synced_cookie_names"] == ["sid"]
+    assert store.get_handoff(ha_hoff["handoff_id"])["status"] == "completed"
+    assert json.loads(store.get_session(TID, "user_a")["cookies_json"])["sid"] == "fresh_cookie"
+
+    # Waiting queue is now clear of both handoffs
+    snap_after = hq.snapshot(store, tmp_cfg)
+    assert not [w for w in snap_after["waiting"] if w["kind"] in ("captcha", "handoff")]

@@ -186,7 +186,7 @@ def _normalize_catalog_entry(platform: str, raw: dict[str, Any]) -> dict[str, An
         "offers_bounty": offers_bounty,
         "in_scope": _extract_assets(in_raw),
         "out_of_scope": _extract_assets(out_raw),
-        "policy_text": policy_text[:4000],
+        "policy_text": policy_text,
         "anti_ai_status": anti_ai,
         "anti_ai_hits": anti_ai_hits,
     }
@@ -294,8 +294,8 @@ def search_catalog(
             or q in str(r.get("name", "")).lower()
             or any(q in str(a).lower() for a in (r.get("in_scope") or []))
         ]
-    # Never surface prohibited programs at the top; sort allowed/unknown before restricted/prohibited
-    rank = {"allowed": 0, "unknown": 1, "restricted": 2, "prohibited": 3}
+    # Never surface prohibited programs at the top; sort verified-eligible (allowed/restricted) before unknown/prohibited
+    rank = {"allowed": 0, "restricted": 1, "unknown": 2, "prohibited": 3}
     rows.sort(key=lambda r: (rank.get(str(r.get("anti_ai_status", "unknown")), 2), -len(r.get("in_scope") or []), str(r.get("handle", ""))))
     return {
         "ok": True,

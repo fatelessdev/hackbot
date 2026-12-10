@@ -255,7 +255,7 @@ return function(zeron: any, hb: any, P: any): any
 								line_height = "$font.line.md",
 								color = function(): string
 									local st = now:get().status
-									return if st == "reported" then P.YOU elseif st == "unproved" or st == "held" then P.STUCK else "$text.tertiary"
+									return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
 								end,
 							},
 						},
