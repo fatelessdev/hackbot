@@ -24,6 +24,7 @@ from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import yaml
 
+from hackbot.core import fs_safe
 from hackbot.core.paths import SafePathError, safe_check_existing_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import sha256_text
 from hackbot.surfaces.web.evidence_index import merge_evidence_index
@@ -399,42 +400,65 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     return {"ok": True, "mirrored": mirrored, "count": len(mirrored), "errors": errors, "js_dir": str(jsdir)}
 
 
-def _collect_files(base: Path, suffixes: tuple[str, ...]) -> list[Path]:
+def _collect_files(base: Path, suffixes: tuple[str, ...], *, allowed_root: Path | None = None) -> list[Path]:
+    root = allowed_root.resolve(strict=False) if allowed_root is not None else None
+
+    def _is_confined(p: Path) -> Path | None:
+        if p.is_symlink():
+            return None
+        try:
+            resolved = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if root is not None and resolved != root and not resolved.is_relative_to(root):
+            return None
+        return resolved if resolved.is_file() else None
+
     if base.is_symlink():
         return []
     if base.is_file():
-        return [base]
+        resolved = _is_confined(base)
+        return [resolved] if resolved is not None else []
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
         for fn in sorted(filenames):
             full = Path(dirpath) / fn
-            if full.is_symlink():
+            if full.suffix.lower() not in suffixes or len(out) >= _MAX_FILES:
                 continue
-            if full.is_file() and full.suffix.lower() in suffixes and len(out) < _MAX_FILES:
-                out.append(full)
+            resolved = _is_confined(full)
+            if resolved is not None:
+                out.append(resolved)
     return out
+
+
+def _resolve_js_path(handler: "GatewayHandler", target_id: str, raw_path: Any, *, create_default: bool) -> tuple[Path, Path, Path]:
+    """Return ``(base, shared_root, jsdir)`` with *raw_path* confined strictly inside the target's ``shared_folder``."""
+    t = handler.store.get_target(target_id)
+    if t is None or not t["shared_folder"]:
+        raise fs_safe.PathConfinementError("target shared_folder is not configured")
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
+    shared_root = shared.resolve(strict=True)
+    jsdir = safe_mkdir(shared_root, shared_root / "js") if create_default else (shared_root / "js")
+    if raw_path:
+        base = fs_safe.resolve_confined_path(raw_path, (jsdir, shared_root), require_file=False)
+        return base, shared_root, jsdir
+    return safe_check_existing_path(shared_root, jsdir), shared_root, jsdir
 
 
 def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     try:
-        shared = _shared_dir(handler, target_id)
-        jsdir = safe_mkdir(shared, shared / "js")
-        if payload.get("path"):
-            base = safe_check_existing_path(shared, str(payload.get("path")))
-        else:
-            base = safe_check_existing_path(shared, jsdir)
-    except FileNotFoundError:
-        return {"ok": False, "error": f"path {payload.get('path') or 'js'} does not exist"}
-    except SafePathError as exc:
-        return {"ok": False, "error": str(exc)}
+        base, shared, jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=True)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
 
     try:
         out_dir = safe_mkdir(shared, jsdir / "decompiled")
         unknowns: list[str] = []
         sourcemaps: list[dict[str, Any]] = []
-        for js in _collect_files(base, (".js", ".mjs", ".cjs")):
+        for js in _collect_files(base, (".js", ".mjs", ".cjs"), allowed_root=shared):
             if "decompiled" in js.parts:
                 continue
             for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
@@ -470,7 +494,7 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
         else:
             unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
 
-        wasm_files = _collect_files(base, (".wasm",))
+        wasm_files = _collect_files(base, (".wasm",), allowed_root=shared)
         wasm_decompiled: list[str] = []
         if wasm_files:
             if _tool_available(handler.config.wasm_decompile_bin):
@@ -608,19 +632,12 @@ def _persist_extract_outputs(
 async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     t = handler.store.get_target(target_id)
-    if t is None:
-        raise KeyError(f"target {target_id} not found")
-    shared = Path(str(t["shared_folder"]))
-    shared.mkdir(parents=True, exist_ok=True)
-    jsdir = shared / "js"
-    raw_base = payload.get("path")
     try:
-        base = safe_check_existing_path(shared, str(raw_base)) if raw_base else safe_check_existing_path(shared, jsdir)
-    except FileNotFoundError:
-        return {"ok": False, "error": f"path {raw_base or jsdir} does not exist"}
-    except SafePathError as exc:
-        return {"ok": False, "error": str(exc)}
-    files = await asyncio.to_thread(_collect_files, base, _JS_SUFFIXES)
+        base, shared, _jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=False)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
+    assert t is not None
+    files = await asyncio.to_thread(_collect_files, base, _JS_SUFFIXES, allowed_root=shared)
     unknowns: list[str] = []
     urls: set[str] = set()
     api_paths: set[str] = set()
