@@ -80,6 +80,7 @@ class Run:
     queued_at: str | None = None
     nudge_count: int = 0
     retry_count: int = 0
+    context_tokens: int = 0
     retry_after_at: str | None = None
     silent_nudge_at: str | None = None
     silent_nudge_cand_id: int | None = None

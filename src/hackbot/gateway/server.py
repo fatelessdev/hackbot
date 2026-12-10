@@ -203,9 +203,18 @@ class _TokenBucket:
 class RateAndWafGuard:
     """Enforces raw-ISP <= 0.8 RPS/host, <= 2.5 RPS global, and 15-min WAF cooldowns."""
 
-    def __init__(self, config: HackbotConfig, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        config: HackbotConfig,
+        *,
+        clock: Callable[[], float] | None = None,
+        store: HuntStore | None = None,
+        wall_clock: Callable[[], float] | None = None,
+    ) -> None:
         self.config = config
         self.clock = clock or time.monotonic
+        self.store = store
+        self.wall_clock = wall_clock or (clock if clock is not None else time.time)
         eff_global = config.effective_global_rps()
         self._global = _TokenBucket(
             rate=eff_global,
@@ -220,10 +229,18 @@ class RateAndWafGuard:
         self._lock = threading.RLock()
 
     def frozen_remaining(self, host: str) -> float:
-        until = self._frozen_until.get(host.lower())
-        if until is None:
-            return 0.0
-        return max(0.0, round(until - self.clock(), 2))
+        h = host.lower()
+        local_rem = 0.0
+        until = self._frozen_until.get(h)
+        if until is not None:
+            local_rem = max(0.0, round(until - self.clock(), 2))
+        store_rem = 0.0
+        if self.store is not None:
+            now_epoch = self.wall_clock()
+            db_until = self.store.get_waf_freeze(h, now_epoch=now_epoch)
+            if db_until is not None:
+                store_rem = max(0.0, round(db_until - now_epoch, 2))
+        return max(local_rem, store_rem)
 
     def check_and_consume(self, host: str, program_max_rps: float, *, path_shape: str | None = None) -> tuple[bool, str, float]:
         with self._lock:
@@ -233,10 +250,11 @@ class RateAndWafGuard:
         now = self.clock()
         h = host.lower()
         frozen_at = self._frozen_until.get(h)
-        if frozen_at is not None and now < frozen_at:
-            return False, "waf_frozen", round(frozen_at - now, 2)
         if frozen_at is not None and now >= frozen_at:
             del self._frozen_until[h]
+        rem = self.frozen_remaining(h)
+        if rem > 0.0:
+            return False, "waf_frozen", rem
         if path_shape is not None:
             ep_key = (h, path_shape)
             ep_until = self._endpoint_cooldown.get(ep_key)
@@ -266,13 +284,41 @@ class RateAndWafGuard:
             return False, "global_rate_limit", round(wait_g, 2)
         return True, "ok", 0.0
 
-    def trigger_waf_freeze(self, host: str) -> float:
+    def trigger_waf_freeze(
+        self,
+        host: str,
+        *,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+    ) -> float:
         with self._lock:
+            h = host.lower()
             until = self.clock() + self.config.waf_freeze_seconds
-            self._frozen_until[host.lower()] = until
+            self._frozen_until[h] = until
+            if self.store is not None:
+                now_epoch = self.wall_clock()
+                until_epoch = now_epoch + self.config.waf_freeze_seconds
+                self.store.set_waf_freeze(
+                    h,
+                    until_epoch,
+                    target_id=target_id,
+                    status=status,
+                    source=source,
+                    started_at_epoch=now_epoch,
+                )
             return until
 
-    def trigger_endpoint_429(self, host: str, path_shape: str, *, cooldown_s: float = 60.0) -> tuple[str, float]:
+    def trigger_endpoint_429(
+        self,
+        host: str,
+        path_shape: str,
+        *,
+        cooldown_s: float = 60.0,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+    ) -> tuple[str, float]:
         """Apply a 60s single-endpoint cooldown; escalate to 15-min host WAF freeze if >=2 distinct endpoints hit 429 in 60s."""
         with self._lock:
             now = self.clock()
@@ -284,12 +330,16 @@ class RateAndWafGuard:
             self._recent_429_paths[h] = recent
             distinct_paths = {p for _, p in recent}
             if len(distinct_paths) >= 2:
-                return "waf_freeze", self.trigger_waf_freeze(h)
+                return "waf_freeze", self.trigger_waf_freeze(h, target_id=target_id, status=status, source=source)
             return "endpoint_429", until
 
     def frozen_hosts(self) -> dict[str, float]:
         now = self.clock()
-        return {h: round(t - now, 1) for h, t in self._frozen_until.items() if t > now}
+        out = {h: round(t - now, 1) for h, t in self._frozen_until.items() if t > now}
+        if self.store is not None:
+            for h, rem in self.store.list_active_waf_freezes(now_epoch=self.wall_clock()).items():
+                out[h] = max(out.get(h, 0.0), rem)
+        return out
 
     def unfreeze(self, host: str | None = None) -> list[str]:
         """Clear active WAF freeze(s) and endpoint 429 cooldowns for *host* (or all hosts if None)."""
@@ -301,12 +351,19 @@ class RateAndWafGuard:
                 self._recent_429_paths.pop(h, None)
                 for k in [k for k in self._endpoint_cooldown if k[0] == h]:
                     self._endpoint_cooldown.pop(k, None)
-                return [h] if (until is not None and until > now) else []
-            unfrozen = sorted(h for h, until in self._frozen_until.items() if until > now)
+                cleared_db = (
+                    self.store.clear_waf_freeze(h, now_epoch=self.wall_clock())
+                    if self.store is not None
+                    else []
+                )
+                return [h] if ((until is not None and until > now) or h in cleared_db) else []
+            unfrozen = {h for h, until in self._frozen_until.items() if until > now}
             self._frozen_until.clear()
             self._endpoint_cooldown.clear()
             self._recent_429_paths.clear()
-            return unfrozen
+            if self.store is not None:
+                unfrozen.update(self.store.clear_waf_freeze(None, now_epoch=self.wall_clock()))
+            return sorted(unfrozen)
 
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
@@ -379,7 +436,7 @@ class GatewayHandler(V7Ops):
             max_workers=network_workers, thread_name_prefix="hb-network"
         )
         self.sweeper = ParameterSweeper(store)
-        self.guard = RateAndWafGuard(self.config, clock=clock)
+        self.guard = RateAndWafGuard(self.config, clock=clock, store=self.store)
         self.http_transport = http_transport or self._default_http_transport
         # Injectable async burst transport (None -> hb race opens a real shared HTTP/2 CurlAsyncSession).
         self.async_http_transport = async_http_transport
@@ -697,6 +754,7 @@ class GatewayHandler(V7Ops):
             "frozen_hosts": self.guard.frozen_hosts(),
         }
         if run is not None:
+            out["context_tokens"] = int(run.get("context_tokens") or 0)
             budget = self._run_budget_info(run)
             if budget is not None:
                 out["budget"] = budget
@@ -937,7 +995,7 @@ class GatewayHandler(V7Ops):
         source: str = "http",
         run_id: str | None = None,
     ) -> None:
-        self.guard.trigger_waf_freeze(host)
+        self.guard.trigger_waf_freeze(host, target_id=target_id, status=status, source=source)
         now_iso = utc_now_iso()
         self.store.open_lockout(
             target_id,

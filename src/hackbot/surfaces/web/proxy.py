@@ -62,7 +62,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from websockets.exceptions import PayloadTooBig, ProtocolError as WsProtocolError
 from websockets.frames import Frame as WsFrame, Opcode as WsOpcode
 
-from hackbot.core.models import Observation, is_anti_ai_eligible
+from hackbot.core.models import Fact, Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.core.net import verify_resolved_host_public
@@ -725,7 +725,7 @@ class WebScopeProxy:
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
         self.program_max_rps = float(self.program.get("max_rps") or cfg.max_rps_per_host)
-        self.guard = RateAndWafGuard(cfg)
+        self.guard = RateAndWafGuard(cfg, store=self.store)
         self._auth_fail_streak: dict[str, int] = {}
         self._session_seen_updated: dict[str, str] = {}
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
@@ -1597,7 +1597,7 @@ class WebScopeProxy:
         rate_waf = classify_rate_or_waf(status, resp_body.decode("utf-8", errors="replace"), resp_hdrs)
         if rate_waf == "waf_freeze":
             is_waf = True
-            self.guard.trigger_waf_freeze(host)
+            self.guard.trigger_waf_freeze(host, target_id=self.target_id, status=status, source="proxy")
             _record_proxy_waf_fact(status)
             self._record_waf_freeze(host, status, reason=f"HTTP {status} WAF block on {host} ({path_shape})")
         elif rate_waf == "endpoint_429":
@@ -1605,7 +1605,14 @@ class WebScopeProxy:
             ep_cooldown = 60.0
             if ra_raw.isdigit():
                 ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
-            ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape, cooldown_s=ep_cooldown)
+            ep_outcome, _until = self.guard.trigger_endpoint_429(
+                host,
+                path_shape,
+                cooldown_s=ep_cooldown,
+                target_id=self.target_id,
+                status=status,
+                source="proxy",
+            )
             if ep_outcome == "waf_freeze":
                 is_waf = True
                 _record_proxy_waf_fact(status)

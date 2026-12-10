@@ -342,7 +342,10 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         what = args.sub
         if what == "show":
             counters = _gateway_counters(client)
-            return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
+            frozen = dict(store.list_active_waf_freezes())
+            for host, secs in (counters.get("frozen_hosts") or {}).items():
+                frozen[host] = max(float(frozen.get(host, 0.0)), float(secs))
+            return hq.snapshot(store, cfg, frozen=frozen, gateway=bool(counters))
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
         if what == "finding":
@@ -359,6 +362,10 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
             return hq.set_hunting(store, cfg, args.id, what == "hunt", force=bool(getattr(args, "force", False)))
+        if what == "stop":
+            return hq.stop_target(store, cfg, args.id)
+        if what == "abort":
+            return hq.abort_run(store, cfg, args.id)
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -1284,7 +1291,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
-    for name in ("target", "rest", "forget", "open"):
+    for name in ("target", "rest", "stop", "abort", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
     uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
