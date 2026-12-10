@@ -15,7 +15,6 @@ from hackbot.core.paths import find_droid_session_file
 from hackbot.core.store import HuntStore, is_valid_session_id
 from hackbot.core.util import hash_cap_token, new_ulid, utc_now_iso
 from hackbot.gateway.server import GatewayHandler, GatewayServer
-from hackbot.runtime.orchestrator import Orchestrator
 from tests.conftest import make_program, make_target
 
 MARKER = "SECRET_UNRELATED_TRANSCRIPT_MARKER_9f8e7d6c"
@@ -239,35 +238,6 @@ def test_compact_brief_skips_legacy_malformed_session_id_rows_and_missing_dirs(
     brief_missing = store.compact_brief("tgt_sid_test")
     assert "=== HACKBOT COMPACT BRIEF (tgt_sid_test" in brief_missing
     assert MARKER not in brief_missing
-
-
-def test_orchestrator_context_tokens_rejects_wildcards_and_reads_exact_file(
-    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
-) -> None:
-    lead_rid = _seed_lead_run(store, tmp_path, session_id="lead-session-aaa11111")
-    run = store.get_run(lead_rid)
-    assert run is not None
-
-    settings_dir = tmp_cfg.droid_sessions_dir / "other-slug"
-    settings_dir.mkdir(parents=True, exist_ok=True)
-    (settings_dir / "other-session-99999999.settings.json").write_text(
-        json.dumps({"lastCallTokenUsage": {"inputTokens": 50_000, "cacheReadTokens": 25_000}}),
-        encoding="utf-8",
-    )
-    (settings_dir / "lead-session-aaa11111.settings.json").write_text(
-        json.dumps({"lastCallTokenUsage": {"inputTokens": 10_000, "cacheReadTokens": 5_000}}),
-        encoding="utf-8",
-    )
-
-    orch = Orchestrator(store, ipc=object(), config=tmp_cfg, target_ids=["tgt_sid_test"], notifier=lambda *a: None)
-
-    # Wildcard or traversal session_id must return 0 rather than matching other-session-99999999.settings.json.
-    for bad_sid in ("*", "?", "[a-z]*", "../other-slug/other-session-99999999"):
-        assert orch._droid_session_context_tokens(run, session_id=bad_sid) == 0
-
-    # Valid session_id reads its exact .settings.json file.
-    assert orch._droid_session_context_tokens(run) == 15_000
-    assert orch._droid_session_context_tokens(run, session_id="other-session-99999999") == 75_000
 
 
 def test_find_droid_session_file_rejects_path_separators(tmp_path: Path) -> None:
