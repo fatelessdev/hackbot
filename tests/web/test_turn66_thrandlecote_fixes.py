@@ -577,7 +577,7 @@ def test_final_gate_same_family_flag_enriched_overlap_and_idle_close(store: Hunt
     assert "do NOT call `hb candidate show` on sibling IDs" in brief
 
     # Verify enriched overlap pack includes locations + story_preview
-    pack_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{c2['cand_id']}.json"
+    pack_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / fg_rid / f"evidence-{c2['cand_id']}.json"
     pack = json.loads(pack_path.read_text(encoding="utf-8"))
     assert len(pack["overlapping_candidates"]) == 1
     ov = pack["overlapping_candidates"][0]
@@ -586,7 +586,7 @@ def test_final_gate_same_family_flag_enriched_overlap_and_idle_close(store: Hunt
     assert "First story" in ov["story_preview"]
 
     # Record a HOLD verdict and verify message + same_family_gate event
-    rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{c2['cand_id']}.md"
+    rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / fg_rid / f"report-{c2['cand_id']}.md"
     rep.write_text("# Chain\n\nObserved flow_fg_proof_1.", encoding="utf-8")
     msg, route = web_pipe.record_web_verdict(
         store,

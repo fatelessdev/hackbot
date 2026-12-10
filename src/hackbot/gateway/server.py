@@ -931,7 +931,9 @@ class GatewayHandler(V7Ops):
             resp_body=resp_body,
             body_hash=body_hash,
         )
-        body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
+        body_file = web_ops.persist_body_file(
+            self.notes_path(target_id, str(run["role"]), run_id=str(run["run_id"])) / "scratch", flow_id, resp_body
+        )
 
         ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
         if has_auth_override:
