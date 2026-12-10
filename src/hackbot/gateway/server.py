@@ -1524,17 +1524,24 @@ class GatewayHandler(V7Ops):
                 flow_payload = {}
         entities = safe_json_loads(obs_dict.get("entities_json"), {})
         obs_dict.pop("flow_file_ref", None)
-        from hackbot.core.redact import redact_body_text, redact_data
+        from hackbot.core.redact import redact_body_text, redact_headers, redact_url
 
+        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
         if redact_secrets and flow_payload:
-            flow_payload["request_headers"] = redact_data(flow_payload.get("request_headers") or {})
-            flow_payload["response_headers"] = redact_data(flow_payload.get("response_headers") or {})
+            if flow_payload.get("url"):
+                flow_payload["url"] = redact_url(str(flow_payload["url"]), extra_secrets=extra_secrets)
+            flow_payload["request_headers"] = redact_headers(
+                flow_payload.get("request_headers") or {}, extra_secrets=extra_secrets
+            )
+            flow_payload["response_headers"] = redact_headers(
+                flow_payload.get("response_headers") or {}, extra_secrets=extra_secrets
+            )
             if flow_payload.get("request_body") is not None:
-                flow_payload["request_body"] = (redact_body_text(raw_req_str) or "")[:max_chars]
-            flow_payload["response_body"] = (redact_body_text(raw_resp_str) or "")[:max_chars]
+                flow_payload["request_body"] = (redact_body_text(raw_req_str, extra_secrets=extra_secrets) or "")[:max_chars]
+            flow_payload["response_body"] = (redact_body_text(raw_resp_str, extra_secrets=extra_secrets) or "")[:max_chars]
 
         if body_only:
-            out_body = (redact_body_text(raw_resp_str) or "") if redact_secrets else raw_resp_str
+            out_body = (redact_body_text(raw_resp_str, extra_secrets=extra_secrets) or "") if redact_secrets else raw_resp_str
             return {
                 "ok": True,
                 "flow_id": fid,
@@ -1552,15 +1559,18 @@ class GatewayHandler(V7Ops):
             if redact_secrets:
                 if sc_val:
                     sc_val = "[REDACTED]"
-                req_prev = (redact_body_text(raw_req_str) or "")[:300] if raw_req_str else None
-                resp_prev = " ".join((redact_body_text(raw_resp_str) or "")[:500].split())
+                req_prev = (redact_body_text(raw_req_str, extra_secrets=extra_secrets) or "")[:300] if raw_req_str else None
+                resp_prev = " ".join((redact_body_text(raw_resp_str, extra_secrets=extra_secrets) or "")[:500].split())
+            brief_url = flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}"
+            if redact_secrets:
+                brief_url = redact_url(str(brief_url), extra_secrets=extra_secrets)
             return {
                 "ok": True,
                 "flow_id": fid,
                 "ts": obs_dict.get("ts"),
                 "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
                 "method": flow_payload.get("method", obs_dict.get("method")),
-                "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+                "url": brief_url,
                 "status": flow_payload.get("status", obs_dict.get("status")),
                 "content_type": obs_dict.get("content_type"),
                 "body_len": actual_body_len,

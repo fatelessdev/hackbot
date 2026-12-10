@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from hackbot.core import cvss
 from hackbot.core.paths import notes_path
-from hackbot.core.redact import redact_body_text, redact_text
+from hackbot.core.redact import redact_body_text, redact_headers, redact_text, redact_url
 from hackbot.core.store import HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
@@ -139,6 +139,7 @@ def record_web_verdict(
         if filing[0] == "hold" and not (filing[1] or "").strip():
             raise pipeline.VerdictRefused("--file hold requires --hold-reason")
 
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     # Perform verdict, status, draft, and report writes atomically so a failure can never leave partial state.
     with store.conn:
         store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason.strip(), **fields)
@@ -146,7 +147,12 @@ def record_web_verdict(
         if run["current_cand_id"] is not None and int(run["current_cand_id"]) == int(cand_id):
             store.set_current_cand(str(run["run_id"]), None)
         if report is not None and not route.needs_report:
-            store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+            store.set_draft(
+                cand_id=cand_id,
+                run_id=str(run["run_id"]),
+                title=redact_text(report[0], extra_secrets=session_secrets),
+                markdown=redact_text(report[1], extra_secrets=session_secrets),
+            )
         filed = ""
         if route.needs_report and report is not None and filing is not None:
             decision, hold_reason = filing
@@ -156,7 +162,8 @@ def record_web_verdict(
                 cvss_vector=str(fields.get("cvss_vector") or "").strip(),
                 cwe=str(fields.get("cwe") or "").strip(),
             )
-            title, markdown = redact_text(report[0]), redact_text(synced_md)
+            title = redact_text(report[0], extra_secrets=session_secrets)
+            markdown = redact_text(synced_md, extra_secrets=session_secrets)
             # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
             store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=title, markdown=markdown)
             if title and title != str(cand["title"]):
@@ -358,33 +365,7 @@ def _build_final_gate_evidence_pack(
                 }
             )
 
-    def _redact_evidence_headers(hdrs: dict[str, Any]) -> dict[str, Any]:
-        """Redact live Cookie / Set-Cookie / Authorization / API-key secret values in evidence packs while preserving names & schemes."""
-        out: dict[str, Any] = {}
-        for k, v in (hdrs or {}).items():
-            kl = str(k).lower()
-            sv = str(v)
-            if kl == "cookie":
-                parts = []
-                for seg in sv.split(";"):
-                    name, eq, _val = seg.strip().partition("=")
-                    if eq and name:
-                        parts.append(f"{name}=[REDACTED]")
-                out[k] = "; ".join(parts) if parts else "[REDACTED]"
-            elif kl == "set-cookie":
-                segs = sv.split(";")
-                first_name, eq, _val = segs[0].strip().partition("=")
-                attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
-                red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
-                out[k] = f"{red}; {attrs}" if attrs else red
-            elif kl in ("authorization", "proxy-authorization"):
-                parts = sv.strip().split(None, 1)
-                out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"
-            elif kl in ("x-api-key", "x-auth-token"):
-                out[k] = "[REDACTED]"
-            else:
-                out[k] = v
-        return out
+    session_secrets = store.active_session_secrets(target_id)
 
     def _load_flow(fid: str) -> dict[str, Any]:
         obs = store.get_observation(fid)
@@ -406,21 +387,25 @@ def _build_final_gate_evidence_pack(
                     sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
                     req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
                     resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                    req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
-                    resp_hdrs = _redact_evidence_headers(
-                        web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+                    req_hdrs = redact_headers(
+                        web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}),
+                        extra_secrets=session_secrets,
+                    )
+                    resp_hdrs = redact_headers(
+                        web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {}),
+                        extra_secrets=session_secrets,
                     )
             except (OSError, ValueError):
                 pass
         ent = safe_json_loads(obs["entities_json"], {})
-        clean_req = redact_body_text(req_body)
-        clean_resp = redact_body_text(resp_body) or ""
+        clean_req = redact_body_text(req_body, extra_secrets=session_secrets)
+        clean_resp = redact_body_text(resp_body, extra_secrets=session_secrets) or ""
         return {
             "flow_id": fid,
             "ts": obs["ts"],
             "actor": obs["actor_profile"],
             "method": obs["method"],
-            "url": url,
+            "url": redact_url(url, extra_secrets=session_secrets),
             "status": int(obs["status"]),
             "body_len": len(resp_body.encode("utf-8")),
             "signals": ent.get("signals", []) if isinstance(ent, dict) else [],
@@ -492,15 +477,15 @@ def _build_final_gate_evidence_pack(
                         }
                     )
             if rfid not in cand_flows and len(related_entity_flows) < 25:
-                clean_req_p = (redact_body_text(req_s) or "")[:240] if req_s else None
-                clean_resp_p = " ".join((redact_body_text(resp_s) or "")[:320].split())
+                clean_req_p = (redact_body_text(req_s, extra_secrets=session_secrets) or "")[:240] if req_s else None
+                clean_resp_p = " ".join((redact_body_text(resp_s, extra_secrets=session_secrets) or "")[:320].split())
                 related_entity_flows.append(
                     {
                         "flow_id": rfid,
                         "ts": row["ts"],
                         "actor": str(row["actor_profile"]),
                         "method": meth,
-                        "url": url_s,
+                        "url": redact_url(url_s, extra_secrets=session_secrets),
                         "status": int(row["status"]),
                         "is_write": is_write,
                         "matched_objects": matched,
@@ -540,7 +525,11 @@ def _build_final_gate_evidence_pack(
         "locations": sorted(cand_locs),
         "candidate_object_ids": tracked_objs,
         "overlapping_candidates": overlaps,
-        "draft_lint": web_ops.lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
+        "draft_lint": web_ops.lint_report_text(
+            draft_text,
+            existing_flow_ids=target_flow_ids,
+            extra_secrets=session_secrets,
+        ),
         **({"cvss_metrics_to_verify": cvss_metrics_to_verify} if cvss_metrics_to_verify else {}),
         **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],

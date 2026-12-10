@@ -89,6 +89,46 @@ return function(zeron: any, hb: any, P: any): any
 		return proof("info-circle", P.STUCK, `{v.who} couldn't prove it`, under, body)
 	end
 
+	local SECRET_LABELS: { [string]: string } = {
+		raw_cookie = "Raw cookie header",
+		private_key = "Private key header",
+		raw_bearer = "Authorization header",
+		raw_jwt = "Raw JWT",
+		auth_header = "Auth header",
+		api_key = "API key",
+		local_path = "Local path",
+		url_secret = "URL secret",
+		json_secret = "JSON secret",
+		csrf_input = "CSRF input",
+		session_secret = "Session secret",
+	}
+
+	local function secret_check(r: any): Node?
+		if not r or type(r.secret_audit) ~= "table" then
+			return nil
+		end
+		local sa = r.secret_audit
+		if sa.clean then
+			return proof("shield-check", OK, "Secret check passed", "No live credentials or local paths found", {})
+		end
+		local n = tonumber(sa.issue_count) or (if type(sa.issues) == "table" then #sa.issues else 0)
+		local rows: { Node } = {}
+		if type(sa.issues) == "table" then
+			for i, issue in ipairs(sa.issues) do
+				if i > 8 then
+					table.insert(rows, P.caption(`+{#sa.issues - 8} more`))
+					break
+				end
+				local ln = tonumber(issue.line) or 0
+				local where = if ln > 0 then `Line {ln}` else "Report"
+				local kind_lbl = SECRET_LABELS[tostring(issue.kind or "")] or tostring(issue.kind or "Secret")
+				local snip = tostring(issue.snippet or "[REDACTED_PREVIEW]")
+				table.insert(rows, mono(`• {where} · {kind_lbl} · {snip}`))
+			end
+		end
+		return proof("danger-triangle", P.STUCK, "Secret check blocked approval", `{P.count(n, "credential leak")} found in report draft`, rows)
+	end
+
 	local function neon(r: any): Node?
 		if not r then
 			return nil
@@ -162,6 +202,10 @@ return function(zeron: any, hb: any, P: any): any
 			local look = neon(r)
 			if look then
 				table.insert(steps, look)
+			end
+			local check = secret_check(r)
+			if check then
+				table.insert(steps, check)
 			end
 			local more: { Node } = {
 				Settings.Row { label = "Where", stacked = true, control = mono(table.concat(f.where, "\n")) },
@@ -251,6 +295,46 @@ return function(zeron: any, hb: any, P: any): any
 				local now = d:get()
 				return if now and now.report then now.report.filing.words else ""
 			end
+			local sa = if type(r.secret_audit) == "table" then r.secret_audit else nil
+			local blocked = sa ~= nil and not sa.clean
+			local leak_count = if sa then (tonumber(sa.issue_count) or (if type(sa.issues) == "table" then #sa.issues else 0)) else 0
+			local function scrub_and_approve()
+				if busy:peek() then
+					return
+				end
+				busy:set("scrub")
+				hb({ "hq", "scrub", tostring(f.id) }, function(sdata: any, swhy: string?)
+					if not sdata then
+						busy:set(nil)
+						zeron.toast(swhy or "Scrub failed")
+						return
+					end
+					if sdata.clean then
+						busy:set("approve")
+						hb({ "hq", "approve", tostring(f.id) }, function(adata: any, awhy: string?)
+							busy:set(nil)
+							if adata then
+								local copied = pcall(ui.clipboard.write, adata.report)
+								zeron.toast(if copied then "Report scrubbed and copied. Nothing was submitted." else "Scrubbed and approved, but the clipboard didn't take it")
+								load()
+								if props.changed then
+									(props.changed :: any)()
+								end
+							else
+								zeron.toast(awhy or "Approval failed after scrub")
+								load()
+							end
+						end)
+					else
+						busy:set(nil)
+						zeron.toast("Some secrets could not be scrubbed automatically")
+						load()
+						if props.changed then
+							(props.changed :: any)()
+						end
+					end
+				end)
+			end
 			local done = ({
 				approved = if r.url then `Filed: {r.url}` else "You approved it. Nothing was submitted.",
 				dismissed = "You said it's not a bug.",
@@ -288,6 +372,7 @@ return function(zeron: any, hb: any, P: any): any
 					end,
 				},
 				if done then P.caption(done) else nil,
+				if open and blocked then Text { `{P.count(leak_count, "secret")} must be scrubbed before copying or filing.`, style = "caption", color = P.STUCK, wrap = true } else nil,
 				ui.show(function(): boolean
 					return said() ~= ""
 				end, P.caption(said)),
@@ -297,19 +382,31 @@ return function(zeron: any, hb: any, P: any): any
 						gap = "$space.2",
 						items = "center",
 						flex_wrap = true,
-						Button {
-							"Approve & copy",
-							id = "hackbot-hq-approve",
-							tone = if r.split then "secondary" else "primary",
-							size = "sm",
-							busy = is_busy("approve"),
-							on_click = function()
-								act({ "hq", "approve", tostring(f.id) }, function(data: any)
-									local copied = pcall(ui.clipboard.write, data.report)
-									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
-								end)
-							end,
-						},
+						if blocked
+							then Button {
+								"Scrub & approve",
+								id = "hackbot-hq-scrub-approve",
+								tone = "primary",
+								size = "sm",
+								busy = function(): boolean
+									local b = busy:get()
+									return b == "scrub" or b == "approve"
+								end,
+								on_click = scrub_and_approve,
+							}
+							else Button {
+								"Approve & copy",
+								id = "hackbot-hq-approve",
+								tone = if r.split then "secondary" else "primary",
+								size = "sm",
+								busy = is_busy("approve"),
+								on_click = function()
+									act({ "hq", "approve", tostring(f.id) }, function(data: any)
+										local copied = pcall(ui.clipboard.write, data.report)
+										zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
+									end)
+								end,
+							},
 						if r.operator == "held"
 							then nil
 							else Button {
@@ -354,7 +451,8 @@ return function(zeron: any, hb: any, P: any): any
 				local f = d:get()
 				if f then
 					local r = f.report
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{if r.neon then r.neon.verdict else ""}` else ""}`
+					local sa_key = if r and type(r.secret_audit) == "table" then `{r.secret_audit.clean}|{r.secret_audit.issue_count}` else ""
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{if r.neon then r.neon.verdict else ""}|{sa_key}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node

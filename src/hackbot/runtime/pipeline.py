@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Protocol
 
 from hackbot.core.models import severity_floor
-from hackbot.core.redact import redact_text
+from hackbot.core.redact import redact_text, scan_secret_leaks
 from hackbot.core.store import FINAL_STATUSES, HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
@@ -204,11 +204,18 @@ def record_verdict(
     store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason, **fields)
     store.set_candidate_status(cand_id, nxt.status, final_by=nxt.final_by)
     store.set_current_cand(run["run_id"], None)
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     if nxt.needs_draft and report is not None:
-        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+        store.set_draft(
+            cand_id=cand_id,
+            run_id=str(run["run_id"]),
+            title=redact_text(report[0], extra_secrets=session_secrets),
+            markdown=redact_text(report[1], extra_secrets=session_secrets),
+        )
     filed = ""
     if nxt.status == "reported" and report is not None and filing is not None:
-        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
+        title = redact_text(report[0], extra_secrets=session_secrets)
+        markdown = redact_text(report[1], extra_secrets=session_secrets)  # the Operator's copy button copies these
         rid = store.add_report(
             cand_id=cand_id,
             written_by=str(nxt.final_by),
@@ -239,11 +246,19 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
     if verdict == "SUBMIT_APPROVED" and severity not in allowed:
         verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
     platform = str(prog["platform"]) if prog is not None else ""
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     if verdict == "SUBMIT_APPROVED":
-        store.set_final_look(
-            report_id, verdict=verdict, note=None,
-            polished_title=redact_text(str(rep["title"]).strip()), polished_markdown=redact_text(str(rep["markdown"]).strip()),
-        )
+        polished_title = redact_text(str(rep["title"]).strip(), extra_secrets=session_secrets)
+        polished_markdown = redact_text(str(rep["markdown"]).strip(), extra_secrets=session_secrets)
+        leak_audit = scan_secret_leaks(f"{polished_title}\n{polished_markdown}", extra_secrets=session_secrets)
+        if not leak_audit["clean"]:
+            verdict, note = "HOLD", f"Not cleared to file: secret check found {leak_audit['issue_count']} leak(s)."
+            store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+        else:
+            store.set_final_look(
+                report_id, verdict=verdict, note=None,
+                polished_title=polished_title, polished_markdown=polished_markdown,
+            )
     else:
         store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
     if verdict != "SUBMIT_APPROVED" or platform not in PLATFORMS:

@@ -7,40 +7,67 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+_PLACEHOLDER_RE = re.compile(r"^(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>)$")
+
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)((?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)"
+    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
+)
+_AUTH_RAW_RE = re.compile(
+    r"(?i)((?:proxy-)?authorization\s*[:=]\s*)"
+    r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>)[A-Za-z0-9\-._~+/\u2026]{12,}=*"
+)
+_CUSTOM_AUTH_HEADER_RE = re.compile(
+    r"(?im)(?:^|(?<=[\s`\"']))("
+    r"(?:x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|"
+    r"x-access-token|x-session-id|x-secret-key|api-key)"
+    r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>))\S[^\r\n`\"']*"
+)
+_COOKIE_HEADER_RE = re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)([^\r\n]+)")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
+_HB_TOKEN_RE = re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b")
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_GH_TOKEN_RE = re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_STRIPE_KEY_RE = re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
+_SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
+_OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+_CSRF_INPUT_1_RE = re.compile(
+    r"""(?i)(<input\b[^>]*\bname\s*=\s*["']?_csrf["']?[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'])"""
+)
+_CSRF_INPUT_2_RE = re.compile(
+    r"""(?i)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'][^>]*\bname\s*=\s*["']?_csrf["']?)"""
+)
+_URL_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&\s\"'<>#]+)")
+_JSON_KV_RE = re.compile(r'(?i)"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]{4,})"')
+_LOCAL_HOME_UNIX_RE = re.compile(r"/home/(?!operator(?:/|$|[^A-Za-z0-9_.-]))[A-Za-z0-9_.-]+")
+_LOCAL_HOME_WIN_RE = re.compile(r"(?i)C:\\Users\\(?!operator(?:\\|$|[^A-Za-z0-9_.-]))[A-Za-z0-9_.-]+")
+_INTERNAL_PATH_RE = re.compile(r"(?:/opt/hb-tools|/var/flows|/tmp/hb-)[^\s\"'`<>]*")
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)"
-            r"(?!\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(
-            r"(?i)(authorization\s*[:=]\s*)"
-            r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]{12,}=*"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
-    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"), "[REDACTED_JWT]"),
-    (re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b"), "[REDACTED_HB_TOKEN]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
-    (
-        re.compile(
-            r"""(?i)(<input\b[^>]*\bname\s*=\s*["']?_csrf["']?[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'])"""
-        ),
-        r"\1[REDACTED]\3",
-    ),
-    (
-        re.compile(
-            r"""(?i)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'][^>]*\bname\s*=\s*["']?_csrf["']?)"""
-        ),
-        r"\1[REDACTED]\3",
-    ),
+    (_PEM_BLOCK_RE, "[REDACTED_PRIVATE_KEY]"),
+    (_PEM_HEADER_RE, "[REDACTED_PRIVATE_KEY]"),
+    (_AUTH_SCHEME_RE, r"\1[REDACTED]"),
+    (_AUTH_RAW_RE, r"\1[REDACTED]"),
+    (_CUSTOM_AUTH_HEADER_RE, r"\1[REDACTED]"),
+    (_COOKIE_HEADER_RE, r"\1[REDACTED]"),
+    (_JWT_RE, "[REDACTED_JWT]"),
+    (_HB_TOKEN_RE, "[REDACTED_HB_TOKEN]"),
+    (_AWS_KEY_RE, "[REDACTED_AWS_KEY]"),
+    (_GH_TOKEN_RE, "[REDACTED_GH_TOKEN]"),
+    (_STRIPE_KEY_RE, "[REDACTED_API_KEY]"),
+    (_GOOGLE_API_KEY_RE, "[REDACTED_API_KEY]"),
+    (_SLACK_TOKEN_RE, "[REDACTED_API_KEY]"),
+    (_OPENAI_KEY_RE, "[REDACTED_API_KEY]"),
+    (_CSRF_INPUT_1_RE, r"\1[REDACTED]\3"),
+    (_CSRF_INPUT_2_RE, r"\1[REDACTED]\3"),
 )
 
 _SENSITIVE_KEY_TOKENS = frozenset(
@@ -120,10 +147,52 @@ def is_sensitive_key(key: str) -> bool:
     return False
 
 
+def _is_placeholder(val: str) -> bool:
+    s = (val or "").strip()
+    return not s or bool(_PLACEHOLDER_RE.fullmatch(s))
+
+
+def _cookie_value_is_redacted(val: str) -> bool:
+    s = (val or "").strip()
+    if _is_placeholder(s):
+        return True
+    segs = [seg.strip() for seg in s.split(";") if seg.strip()]
+    if not segs:
+        return True
+    has_kv = False
+    for seg in segs:
+        if "=" not in seg:
+            continue
+        k, _, v = seg.partition("=")
+        kl = k.strip().lower()
+        if kl in ("path", "domain", "expires", "max-age", "samesite", "priority"):
+            continue
+        has_kv = True
+        if not _is_placeholder(v.strip()):
+            return False
+    return has_kv
+
+
+def _redact_url_query_in_text(match: re.Match[str]) -> str:
+    sep, key, val = match.group(1), match.group(2), match.group(3)
+    if is_sensitive_key(key) and not _is_placeholder(val):
+        return f"{sep}{key}=[REDACTED]"
+    return match.group(0)
+
+
+def _redact_json_kv_in_text(match: re.Match[str]) -> str:
+    key, colon, val = match.group(1), match.group(2), match.group(3)
+    if is_sensitive_key(key) and not _is_placeholder(val):
+        return f'"{key}"{colon}"[REDACTED]"'
+    return match.group(0)
+
+
 def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
     out = text
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
+    out = _URL_QUERY_PARAM_RE.sub(_redact_url_query_in_text, out)
+    out = _JSON_KV_RE.sub(_redact_json_kv_in_text, out)
     home = str(Path.home())
     if home and len(home) > 3:
         out = out.replace(home, "/home/operator")
@@ -131,9 +200,83 @@ def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
         if user and len(user) > 2:
             out = re.sub(rf"(?i)/home/{re.escape(user)}\b", "/home/operator", out)
             out = re.sub(rf"(?i)C:\\Users\\{re.escape(user)}\b", r"C:\\Users\\operator", out)
+    out = _LOCAL_HOME_UNIX_RE.sub("/home/operator", out)
+    out = _LOCAL_HOME_WIN_RE.sub(r"C:\\Users\\operator", out)
+    out = _INTERNAL_PATH_RE.sub("[REDACTED_PATH]", out)
     for sec in extra_secrets or []:
         if sec and len(sec) >= 6:
             out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+def redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
+    """Scrub userinfo credentials, sensitive query parameters, and embedded secrets from a URL."""
+    raw = str(url or "")
+    if not raw:
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return redact_text(raw, extra_secrets=extra_secrets)
+
+    netloc = parts.netloc
+    if "@" in netloc:
+        _userinfo, hostport = netloc.rsplit("@", 1)
+        netloc = f"[REDACTED]@{hostport}"
+
+    path = redact_text(parts.path, extra_secrets=extra_secrets)
+    query = parts.query
+    if query:
+        redacted_pairs: list[str] = []
+        for seg in query.split("&"):
+            if "=" in seg:
+                k, v = seg.split("=", 1)
+                if is_sensitive_key(k) and not _is_placeholder(v):
+                    redacted_pairs.append(f"{k}=[REDACTED]")
+                else:
+                    redacted_pairs.append(f"{k}={redact_text(v, extra_secrets=extra_secrets)}")
+            else:
+                redacted_pairs.append(redact_text(seg, extra_secrets=extra_secrets))
+        query = "&".join(redacted_pairs)
+
+    fragment = redact_text(parts.fragment, extra_secrets=extra_secrets) if parts.fragment else ""
+    return urlunsplit((parts.scheme, netloc, path, query, fragment))
+
+
+def redact_headers(headers: dict[str, Any], *, extra_secrets: list[str] | None = None) -> dict[str, Any]:
+    """Unified HTTP header redactor using `is_sensitive_key()` while preserving cookie names,
+    Set-Cookie attributes, and Authorization/Proxy-Authorization schemes."""
+    out: dict[str, Any] = {}
+    for k, v in (headers or {}).items():
+        ks = str(k)
+        kl = ks.lower()
+        if kl == "cookie":
+            sv = str(v)
+            parts = []
+            for seg in sv.split(";"):
+                name, eq, _val = seg.strip().partition("=")
+                if eq and name:
+                    parts.append(f"{name}=[REDACTED]")
+            out[k] = "; ".join(parts) if parts else "[REDACTED]"
+        elif kl == "set-cookie":
+            sv = str(v)
+            segs = sv.split(";")
+            first_name, eq, _val = segs[0].strip().partition("=")
+            attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
+            red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
+            out[k] = f"{red}; {attrs}" if attrs else red
+        elif kl in ("authorization", "proxy-authorization"):
+            sv = str(v).strip()
+            parts = sv.split(None, 1)
+            out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"
+        elif is_sensitive_key(ks):
+            out[k] = "[REDACTED]"
+        elif kl in ("location", "referer", "referrer") and isinstance(v, str):
+            out[k] = redact_url(v, extra_secrets=extra_secrets)
+        elif isinstance(v, str):
+            out[k] = redact_text(v, extra_secrets=extra_secrets)
+        else:
+            out[k] = redact_data(v, extra_secrets=extra_secrets)
     return out
 
 
@@ -195,3 +338,105 @@ def redact_body_text(body: str | None, *, extra_secrets: list[str] | None = None
         if isinstance(parsed, (_JsonObjectPairs, list)):
             return _dump_json_pairs(_redact_json_pairs(parsed, extra_secrets=extra_secrets))
     return redact_text(body, extra_secrets=extra_secrets)
+
+
+def _mask_cookie_snippet(prefix: str, value: str) -> str:
+    segs = [s.strip() for s in value.split(";") if s.strip()]
+    masked: list[str] = []
+    for seg in segs[:3]:
+        name, eq, _val = seg.partition("=")
+        if eq and name.strip():
+            masked.append(f"{name.strip()}=[REDACTED_PREVIEW]")
+    if masked:
+        return f"{prefix}{'; '.join(masked)}"[:80]
+    return f"{prefix}[REDACTED_PREVIEW]"[:80]
+
+
+def _mask_snippet(kind: str, raw_match: str, *, extra_secrets: list[str] | None = None) -> str:
+    """Ensure no raw secret material ever survives in `scan_secret_leaks()` output."""
+    if kind == "private_key":
+        return raw_match.strip()[:80]
+    if kind == "local_path":
+        masked = _LOCAL_HOME_UNIX_RE.sub("/home/[REDACTED]", raw_match)
+        masked = _LOCAL_HOME_WIN_RE.sub(r"C:\\Users\\[REDACTED]", masked)
+        masked = _INTERNAL_PATH_RE.sub("[REDACTED_PATH]", masked)
+        return masked[:80]
+    if kind == "session_secret":
+        return "[REDACTED_SESSION_SECRET]"
+    masked = redact_text(raw_match, extra_secrets=extra_secrets).strip()
+    if not masked or masked == raw_match.strip():
+        return "[REDACTED_PREVIEW]"
+    return masked[:80]
+
+
+_SCAN_DIRECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("local_path", _LOCAL_HOME_UNIX_RE),
+    ("local_path", _LOCAL_HOME_WIN_RE),
+    ("local_path", _INTERNAL_PATH_RE),
+    ("private_key", _PEM_HEADER_RE),
+    ("raw_jwt", _JWT_RE),
+    ("raw_bearer", _AUTH_SCHEME_RE),
+    ("raw_bearer", _AUTH_RAW_RE),
+    ("auth_header", _CUSTOM_AUTH_HEADER_RE),
+    ("api_key", _HB_TOKEN_RE),
+    ("api_key", _AWS_KEY_RE),
+    ("api_key", _GH_TOKEN_RE),
+    ("api_key", _STRIPE_KEY_RE),
+    ("api_key", _GOOGLE_API_KEY_RE),
+    ("api_key", _SLACK_TOKEN_RE),
+    ("api_key", _OPENAI_KEY_RE),
+    ("csrf_input", _CSRF_INPUT_1_RE),
+    ("csrf_input", _CSRF_INPUT_2_RE),
+)
+
+
+def scan_secret_leaks(text: str, *, extra_secrets: list[str] | None = None) -> dict[str, Any]:
+    """Fail-closed secret & local-path leak scanner.
+
+    Lives in `hackbot.core.redact` so `runtime/` and `surfaces/` share one source of truth
+    without violating architecture boundaries. Every returned `snippet` / `match` is masked so
+    raw secret values never escape into UI payloads or logs.
+    """
+    raw = text or ""
+    issues: list[dict[str, Any]] = []
+    clean_secrets = [s for s in (extra_secrets or []) if s and len(s) >= 6]
+
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        seen_on_line: set[tuple[str, str]] = set()
+
+        def _add(kind: str, snippet: str) -> None:
+            key = (kind, snippet)
+            if key not in seen_on_line:
+                seen_on_line.add(key)
+                issues.append({"line": lineno, "kind": kind, "snippet": snippet, "match": snippet})
+
+        for kind, pat in _SCAN_DIRECT_PATTERNS:
+            for m in pat.finditer(line):
+                _add(kind, _mask_snippet(kind, m.group(0), extra_secrets=clean_secrets))
+
+        for m in _COOKIE_HEADER_RE.finditer(line):
+            prefix, val = m.group(1), m.group(2)
+            if not _cookie_value_is_redacted(val):
+                _add("raw_cookie", _mask_cookie_snippet(prefix, val))
+
+        for m in _URL_QUERY_PARAM_RE.finditer(line):
+            sep, key, val = m.group(1), m.group(2), m.group(3)
+            if is_sensitive_key(key) and not _is_placeholder(val):
+                _add("url_secret", f"{sep}{key}=[REDACTED_PREVIEW]"[:80])
+
+        for m in _JSON_KV_RE.finditer(line):
+            key, val = m.group(1), m.group(3)
+            if is_sensitive_key(key) and not _is_placeholder(val):
+                _add("json_secret", f'"{key}": "[REDACTED_PREVIEW]"'[:80])
+
+        for sec in clean_secrets:
+            if sec in line:
+                _add("session_secret", "[REDACTED_SESSION_SECRET]")
+                break
+
+    return {
+        "ok": len(issues) == 0,
+        "clean": len(issues) == 0,
+        "issue_count": len(issues),
+        "issues": issues,
+    }

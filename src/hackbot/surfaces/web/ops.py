@@ -344,12 +344,7 @@ def strip_cdn_noise_headers(headers: dict[str, Any]) -> dict[str, Any]:
 
 
 _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("local_path", re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/opt/hb-tools|/var/flows|/tmp/hb-)")),
     ("pseudo_header", re.compile(r"\bX-HB-(?:Actor|Flow-Id)\s*:", re.I)),
-    ("raw_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b")),
-    ("raw_bearer", re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)),
-    ("raw_cookie", re.compile(r"\b(?:Cookie|Set-Cookie)\s*:\s*[^\n]*(?:session|sid|token|auth)=[A-Za-z0-9._~+/=-]{16,}", re.I)),
-    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     (
         "truncated_hex",
         re.compile(
@@ -842,11 +837,16 @@ def recommend_micro_skills(
     return recs
 
 
-def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None) -> dict[str, Any]:
+def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None, extra_secrets: list[str] | None = None) -> dict[str, Any]:
     """Check a vulnerability report for leaked paths/tokens, truncated hex digests, nonexistent flow IDs, CVSS score/severity mismatch, and §8 sections."""
     text = markdown or ""
     findings: list[dict[str, Any]] = []
     from hackbot.core import cvss as _cvss
+    from hackbot.core.redact import scan_secret_leaks
+
+    secret_audit = scan_secret_leaks(text, extra_secrets=extra_secrets)
+    for issue in secret_audit["issues"]:
+        findings.append({"line": issue["line"], "kind": issue["kind"], "match": issue["snippet"]})
 
     for lineno, line in enumerate(text.splitlines(), 1):
         for kind, pat in _LINT_PATTERNS:

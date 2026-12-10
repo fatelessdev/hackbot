@@ -1238,6 +1238,27 @@ class HuntStore:
         self.conn.execute("UPDATE reports SET auto_submit_after=NULL WHERE report_id=?", (report_id,))
         self.conn.commit()
 
+    def update_report_text(
+        self,
+        report_id: str,
+        *,
+        title: str,
+        markdown: str,
+        polished_title: str | None = None,
+        polished_markdown: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE reports
+            SET title=?, markdown=?,
+                polished_title=CASE WHEN ? IS NOT NULL THEN ? ELSE polished_title END,
+                polished_markdown=CASE WHEN ? IS NOT NULL THEN ? ELSE polished_markdown END
+            WHERE report_id=?
+            """,
+            (title, markdown, polished_title, polished_title, polished_markdown, polished_markdown, report_id),
+        )
+        self.conn.commit()
+
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:
         pid = probe_id or new_ulid("oob_")
@@ -1610,6 +1631,42 @@ class HuntStore:
     def count_target_sessions(self, target_id: str) -> int:
         row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
         return int(row["cnt"]) if row else 0
+
+    def active_session_secrets(self, target_id: str | None = None) -> list[str]:
+        """Extract non-empty live credential strings (len >= 6) from stored sessions for redaction."""
+        secrets: set[str] = set()
+
+        def _add(val: Any) -> None:
+            s = str(val or "").strip()
+            if len(s) >= 6:
+                secrets.add(s)
+
+        for row in self.list_sessions(target_id):
+            _add(row["jwt_raw"])
+            cookies = safe_json_loads(row["cookies_json"], {})
+            if isinstance(cookies, dict):
+                for v in cookies.values():
+                    _add(v)
+            headers = safe_json_loads(row["headers_json"], {})
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    sv = str(v or "").strip()
+                    if not sv:
+                        continue
+                    kl = str(k).lower()
+                    if kl in ("authorization", "proxy-authorization"):
+                        parts = sv.split(None, 1)
+                        if len(parts) == 2:
+                            _add(parts[1])
+                        _add(sv)
+                    elif kl in ("cookie", "set-cookie"):
+                        for seg in sv.split(";"):
+                            _n, eq, val = seg.strip().partition("=")
+                            if eq:
+                                _add(val)
+                    else:
+                        _add(sv)
+        return sorted(secrets, key=len, reverse=True)
 
     def insert_observation(self, obs: Observation) -> None:
         self.conn.execute(

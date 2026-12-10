@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Unified Core Redactor, Fail-Closed Filing Gates & Hackbot HQ Pre-Approval Secret Audit + One-Click Scrub
+- **Primary Evidence (Redaction & HQ Gap Audit):**
+  1. `core/redact.py` missed PEM private keys, custom auth headers (`X-CSRF-Token`, `X-Session-Token`, `Proxy-Authorization`), URL query secrets, SaaS keys (`sk_live_`, `AIza`, `xox*`), and JSON secrets in markdown, and zero callers passed active `sessions` credentials to `extra_secrets`.
+  2. `surfaces/web/pipeline.py` used a 6-header `_redact_evidence_headers()` subset and wrote raw URLs into evidence packs; `runtime/pipeline.py` and `surfaces/web/pipeline.py` wrote unredacted drafts; `runtime/hq.py` returned unredacted `_output()` proof files and approved reports without secret scanning; `surfaces/web/ops.py` duplicated secret regexes in advisory-only `_LINT_PATTERNS`.
+- **Changes Applied (Zero Fallbacks, Core Layer Isolation):**
+  1. **Unified Core Redactor & Scanner (`src/hackbot/core/redact.py`, `src/hackbot/core/store.py`):** Expanded `_SECRET_PATTERNS` + `redact_text()`, added `redact_url()`, `redact_headers()` (via `is_sensitive_key()`), and `scan_secret_leaks()` (strictly masked snippets, zero raw secrets) in `core/redact.py`, plus `HuntStore.active_session_secrets()` and `HuntStore.update_report_text()`.
+  2. **End-to-End Scrubbing & Fail-Closed Gates (`runtime/pipeline.py`, `runtime/gate.py`, `surfaces/web/pipeline.py`, `surfaces/web/ops.py`, `surfaces/web/browse.py`, `gateway/server.py`):** Deleted `_redact_evidence_headers()` and duplicate secret patterns in `surfaces/web/ops.py`; scrubbed drafts, evidence-pack URLs/headers, and gateway observations with active session secrets; gated `Filer._file()`, `BountyChromeSubmitter.submit_or_stage()`, and `hq.decide(..., "approve")` on `scan_secret_leaks()`.
+  3. **Hackbot HQ Secret Audit & One-Click Scrub (`runtime/hq.py`, `cli.py`, `hq-plugin/finding.luau`):** Scrubbed `_output()`, added `secret_audit` to `finding_detail()`, added `hq.scrub_report()` + `hb hq scrub <cand_id>`, and updated `hq-plugin/finding.luau` with the `Secret check` proof row and `Scrub & approve` footer CTA using existing Zeron design tokens.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/runtime/test_secret_audit_and_scrub.py` verifies unified redaction, `redact_url()`, `redact_headers()`, masked `scan_secret_leaks()`, active session secret scrubbing, fail-closed `Filer._file()` / `BountyChromeSubmitter.submit_or_stage()` / `hq.decide(..., "approve")`, and `hb hq scrub <cand_id>` recovery; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with zero boundary violations; (3) full `pytest` passes.
+  - **FAIL:** Any raw secret value in `secret_audit`, any unredacted report passing approval or filing, or any architecture boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

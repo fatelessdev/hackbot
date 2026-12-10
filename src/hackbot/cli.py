@@ -324,6 +324,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
+        if what == "scrub":
+            return hq.scrub_report(store, cfg, args.id)
         if what in ("approve", "hold", "dismiss", "submitted"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
         if what == "open":
@@ -1068,7 +1070,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     for name in ("target", "hunt", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold"):
+    for name in ("approve", "hold", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
     q = hq_sub.add_parser("note")
     q.add_argument("id")

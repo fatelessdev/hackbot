@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
-from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.core.models import Fact, Program, Target
+from hackbot.core.redact import redact_text, scan_secret_leaks
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
 from hackbot.core.util import compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.runtime.gate import PLATFORMS, Filer
 
 NOTE = OPERATOR_NOTE
 ROLES = {
@@ -388,14 +389,42 @@ def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
     }
 
 
-def _output(path: Any, limit: int = 20_000) -> str:
+def _output(path: Any, limit: int = 20_000, *, extra_secrets: list[str] | None = None) -> str:
     if not path:
         return ""
     try:
         with open(str(path), encoding="utf-8", errors="replace") as f:
-            return f.read(limit)
+            return redact_text(f.read(limit), extra_secrets=extra_secrets)
     except OSError:
         return "(missing)"
+
+
+def _audit_finding_secrets(
+    *,
+    title: str,
+    markdown: str,
+    proof_outputs: list[str] | None = None,
+    extra_secrets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run `scan_secret_leaks()` on report markdown (preserving 1-indexed line numbers), title, and proof outputs."""
+    issues: list[dict[str, Any]] = []
+    md_scan = scan_secret_leaks(markdown, extra_secrets=extra_secrets)
+    for item in md_scan["issues"]:
+        issues.append({"line": item["line"], "kind": item["kind"], "snippet": item["snippet"]})
+    title_scan = scan_secret_leaks(title, extra_secrets=extra_secrets)
+    for item in title_scan["issues"]:
+        issues.append({"line": 0, "kind": item["kind"], "snippet": item["snippet"]})
+    for out_text in proof_outputs or []:
+        if not out_text or out_text == "(missing)":
+            continue
+        out_scan = scan_secret_leaks(out_text, extra_secrets=extra_secrets)
+        for item in out_scan["issues"]:
+            issues.append({"line": 0, "kind": item["kind"], "snippet": item["snippet"]})
+    return {
+        "clean": len(issues) == 0,
+        "issue_count": len(issues),
+        "issues": issues,
+    }
 
 
 def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = None) -> dict[str, Any]:
@@ -403,8 +432,10 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
     c = store.get_candidate(int(cand_id))
     if not c:
         raise KeyError(f"candidate {cand_id} not found")
+    extra_secrets = store.active_session_secrets(str(c["target_id"]))
     rep = store.report_for(int(cand_id))
     verdicts = []
+    proof_outputs: list[str] = []
     for v in store.list_verdicts(int(cand_id)):
         item = _verdict(store, v)
         if "primitive_summary" in v.keys() and v["primitive_summary"]:
@@ -414,9 +445,15 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
         if v["verdict"] == "proved":
             raw_artifacts = safe_json_loads(v["proof_artifacts_json"], {}) if "proof_artifacts_json" in v.keys() else {}
             web_proof = raw_artifacts if isinstance(raw_artifacts, dict) and any(raw_artifacts.get(k) for k in ("proof_flows", "oob_hits", "artifacts")) else None
+            exp_out = _output(v["exploit_output_path"], extra_secrets=extra_secrets)
+            ctl_out = _output(v["control_output_path"], extra_secrets=extra_secrets)
+            if exp_out and exp_out != "(missing)":
+                proof_outputs.append(exp_out)
+            if ctl_out and ctl_out != "(missing)":
+                proof_outputs.append(ctl_out)
             item |= {
-                "exploit": {"cmd": v["exploit_cmd"], "out": _output(v["exploit_output_path"])},
-                "control": {"cmd": v["control_cmd"], "out": _output(v["control_output_path"])},
+                "exploit": {"cmd": v["exploit_cmd"], "out": exp_out},
+                "control": {"cmd": v["control_cmd"], "out": ctl_out},
                 "web_proof": web_proof,
                 "proof_by": ROLES.get(str(v["proof_author"] or v["role"]), str(v["proof_author"] or v["role"])),
                 "cwe": v["cwe"],
@@ -426,20 +463,37 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             }
         verdicts.append(item)
     report = None
+    secret_audit: dict[str, Any] | None = None
     if rep:
+        rep_title = str(rep["polished_title"] or rep["title"] or "")
+        rep_markdown = str(rep["polished_markdown"] or rep["markdown"] or "")
+        secret_audit = _audit_finding_secrets(
+            title=rep_title,
+            markdown=rep_markdown,
+            proof_outputs=proof_outputs,
+            extra_secrets=extra_secrets,
+        )
         report = {
             "id": rep["report_id"],
             "by": ROLES.get(str(rep["written_by"]), ""),
             "self_proved": bool(rep["self_proved"]),
-            "title": rep["polished_title"] or rep["title"],
-            "markdown": rep["polished_markdown"] or rep["markdown"],
+            "title": rep_title,
+            "markdown": rep_markdown,
             "neon": {"verdict": rep["neon_verdict"], "note": rep["neon_note"] or ""} if rep["neon_verdict"] else None,
             "split": _split(rep),
             "severity": _severity(store, rep),
             "filing": filing(store, cfg or store.config, rep),
             "operator": rep["operator_status"],
             "url": rep["submission_url"],
+            "secret_audit": secret_audit,
         }
+    else:
+        secret_audit = _audit_finding_secrets(
+            title="",
+            markdown="",
+            proof_outputs=proof_outputs,
+            extra_secrets=extra_secrets,
+        )
     return {
         **_candidate_row(store, c),
         "ok": True,
@@ -451,6 +505,7 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
         "chain_of": safe_json_loads(c["chain_of_json"], []),
         "verdicts": verdicts,
         "report": report,
+        "secret_audit": secret_audit,
         "folder": str(store.candidate_dir(int(cand_id))),
     }
 
@@ -506,14 +561,76 @@ def forget(store: HuntStore, fact_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+def scrub_report(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:
+    """Re-run `redact_text()` with active session secrets on a candidate's stored report and drafts,
+    persist the scrubbed text to SQLite, and return the updated `secret_audit`."""
+    c = store.get_candidate(int(cand_id))
+    if c is None:
+        raise KeyError(f"candidate {cand_id} not found")
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    extra_secrets = store.active_session_secrets(str(c["target_id"]))
+    clean_title = redact_text(str(rep["title"] or ""), extra_secrets=extra_secrets)
+    clean_md = redact_text(str(rep["markdown"] or ""), extra_secrets=extra_secrets)
+    clean_polished_title = (
+        redact_text(str(rep["polished_title"]), extra_secrets=extra_secrets)
+        if rep["polished_title"] is not None
+        else None
+    )
+    clean_polished_md = (
+        redact_text(str(rep["polished_markdown"]), extra_secrets=extra_secrets)
+        if rep["polished_markdown"] is not None
+        else None
+    )
+    rid = str(rep["report_id"])
+    store.update_report_text(
+        rid,
+        title=clean_title,
+        markdown=clean_md,
+        polished_title=clean_polished_title,
+        polished_markdown=clean_polished_md,
+    )
+    for draft in store.list_drafts(int(cand_id)):
+        store.set_draft(
+            cand_id=int(cand_id),
+            run_id=str(draft["run_id"]),
+            title=redact_text(str(draft["title"] or ""), extra_secrets=extra_secrets),
+            markdown=redact_text(str(draft["markdown"] or ""), extra_secrets=extra_secrets),
+        )
+    effective_title = clean_polished_title if clean_polished_title is not None else clean_title
+    effective_md = clean_polished_md if clean_polished_md is not None else clean_md
+    audit = _audit_finding_secrets(title=effective_title, markdown=effective_md, extra_secrets=extra_secrets)
+    if audit["clean"] and str(rep["submit_note"] or "").startswith("Secret check blocked"):
+        store.set_submit_note(rid, "")
+    _mark(store, "You scrubbed a report", cand_id=int(cand_id), clean=audit["clean"], issue_count=audit["issue_count"])
+    return {
+        "ok": True,
+        "cand_id": int(cand_id),
+        "report_id": rid,
+        "clean": audit["clean"],
+        "secret_audit": audit,
+    }
+
+
 def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reason: str | None = None, url: str | None = None) -> dict[str, Any]:
     """A report's buttons: ``approve`` (the report is copied; nothing is submitted), ``hold``, ``dismiss`` (not a bug)
     or ``submitted`` (the person filed it, with its URL). Any of them stops the auto-submit timer."""
     rep = store.report_for(int(cand_id))
     if rep is None:
         raise ValueError("that candidate has no report")
-    done = Filer(store, cfg).operator_action(str(rep["report_id"]), action, note=reason, url=url)
     c = store.get_candidate(int(cand_id))
+    if action == "approve":
+        extra_secrets = store.active_session_secrets(str(c["target_id"])) if c else []
+        title = str(rep["polished_title"] or rep["title"] or "")
+        md = str(rep["polished_markdown"] or rep["markdown"] or "")
+        audit = _audit_finding_secrets(title=title, markdown=md, extra_secrets=extra_secrets)
+        if not audit["clean"]:
+            raise ValueError(
+                f"Secret check blocked approval: {audit['issue_count']} unredacted secret(s) detected. "
+                f"Run `hb hq scrub {int(cand_id)}` first."
+            )
+    done = Filer(store, cfg).operator_action(str(rep["report_id"]), action, note=reason, url=url)
     if action == "dismiss" and reason and reason.strip():
         t = store.get_target(str(c["target_id"]))
         store.insert_fact(Fact(fact_id=new_ulid("fact_"), program_id=str(t["program_id"]), target_id=str(c["target_id"]), fact_kind="architecture",

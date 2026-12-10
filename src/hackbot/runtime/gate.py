@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.redact import scan_secret_leaks
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.surfaces.registry import load_surface_module
@@ -103,6 +104,20 @@ class Filer:
 
     def _file(self, rep: Any, prog: Any, v: Any) -> dict[str, Any]:
         rid = str(rep["report_id"])
+        cand = self.store.get_candidate(int(rep["cand_id"]))
+        extra_secrets = self.store.active_session_secrets(str(cand["target_id"])) if cand else []
+        title = str(rep["polished_title"] or rep["title"] or "")
+        markdown = str(rep["polished_markdown"] or rep["markdown"] or "")
+        audit = scan_secret_leaks(f"{title}\n{markdown}", extra_secrets=extra_secrets)
+        if not audit["clean"]:
+            note = (
+                f"Secret check blocked filing: {audit['issue_count']} unredacted secret(s) detected. "
+                "Scrub the report in Hackbot HQ before filing."
+            )
+            self.store.set_submit_note(rid, note)
+            self.store.append_event("not_filed", {"report_id": rid, "reason": note, "secret_audit": audit})
+            self.notifier("Hackbot blocked filing due to secret leak", {"report_id": rid, "reason": note})
+            return {"report_id": rid, "operator_status": "pending", "status": "blocked_secret_leak", "reason": note, "secret_audit": audit}
         # Said first: if this process dies after the click, the note stops a second report. Claimed in one statement,
         # so a hold from Hackbot HQ, or another filer, between `due` and here wins.
         if not self.store.claim_for_filing(rid, "Filing started and didn't finish. Check the platform before filing it again."):
