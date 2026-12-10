@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS targets (
     shared_folder TEXT NOT NULL,
     apk_path TEXT,
     status TEXT NOT NULL DEFAULT 'queued'
-        CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
+        CHECK (status IN ('queued','scouting','verifying','chaining','done','paused','archived')),
     paused_from_status TEXT,
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
@@ -631,6 +631,7 @@ class HuntStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
+        self._upgrade_targets_status_constraint()
         self._upgrade_sessions_program_scope()
         self._upgrade_actor_objects_program_scope()
         self._upgrade_candidates_status_constraint()
@@ -762,6 +763,70 @@ class HuntStore:
                     INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
                     VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
                 END;
+                COMMIT;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_targets_status_constraint(self) -> None:
+        """Rebuild legacy `targets` tables missing `'archived'` in the status CHECK constraint."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='targets'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "'archived'" in ddl:
+            return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(targets)")}
+        freshness_expr = "freshness_tier" if "freshness_tier" in cols else "'normal'"
+        ev_score_expr = "ev_score" if "ev_score" in cols else "0.0"
+        ev_pinned_expr = "ev_pinned" if "ev_pinned" in cols else "0"
+        commit_shas_expr = "commit_shas_json" if "commit_shas_json" in cols else "'{}'"
+        last_audited_expr = "last_audited_shas_json" if "last_audited_shas_json" in cols else "'{}'"
+        apk_path_expr = "apk_path" if "apk_path" in cols else "NULL"
+        paused_from_expr = "paused_from_status" if "paused_from_status" in cols else "NULL"
+        scout_ended_expr = "scout_ended_at" if "scout_ended_at" in cols else "NULL"
+        coverage_gaps_expr = "coverage_gaps_json" if "coverage_gaps_json" in cols else "NULL"
+        hunt_epoch_expr = "hunt_epoch" if "hunt_epoch" in cols else "1"
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                f"""
+                BEGIN IMMEDIATE;
+                CREATE TABLE targets__v8_archived (
+                    target_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
+                    campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
+                    freshness_tier TEXT NOT NULL DEFAULT 'normal',
+                    ev_score REAL NOT NULL DEFAULT 0.0,
+                    ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
+                    surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
+                    source_path TEXT NOT NULL,
+                    commit_shas_json TEXT NOT NULL DEFAULT '{{}}',
+                    last_audited_shas_json TEXT NOT NULL DEFAULT '{{}}',
+                    shared_folder TEXT NOT NULL,
+                    apk_path TEXT,
+                    status TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (status IN ('queued','scouting','verifying','chaining','done','paused','archived')),
+                    paused_from_status TEXT,
+                    scout_ended_at TEXT,
+                    coverage_gaps_json TEXT,
+                    hunt_epoch INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO targets__v8_archived(
+                    target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
+                    source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path,
+                    status, paused_from_status, scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
+                )
+                SELECT
+                    target_id, program_id, campaign_mode, {freshness_expr}, {ev_score_expr}, {ev_pinned_expr}, surface_type,
+                    source_path, {commit_shas_expr}, {last_audited_expr}, shared_folder, {apk_path_expr},
+                    status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {hunt_epoch_expr}, updated_at
+                FROM targets;
+                DROP TABLE targets;
+                ALTER TABLE targets__v8_archived RENAME TO targets;
+                CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
                 COMMIT;
                 """
             )
@@ -1127,12 +1192,20 @@ class HuntStore:
     def get_target(self, target_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM targets WHERE target_id=?", (target_id,))
 
-    def list_targets(self, *, status: str | None = None, campaign_mode: str | None = None) -> list[sqlite3.Row]:
+    def list_targets(
+        self,
+        *,
+        status: str | None = None,
+        campaign_mode: str | None = None,
+        include_archived: bool = True,
+    ) -> list[sqlite3.Row]:
         sql = "SELECT * FROM targets WHERE 1=1"
         args: list[Any] = []
         if status is not None:
             sql += " AND status=?"
             args.append(status)
+        elif not include_archived:
+            sql += " AND status != 'archived'"
         if campaign_mode is not None:
             sql += " AND campaign_mode=?"
             args.append(campaign_mode)
@@ -1144,6 +1217,245 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    def archive_target(self, target_id: str) -> None:
+        t = self.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        self.set_target_status(target_id, "archived")
+
+    def unarchive_target(self, target_id: str, *, status: str = "queued") -> None:
+        t = self.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        if status == "archived":
+            raise ValueError("unarchive_target requires a non-archived status")
+        self.set_target_status(target_id, status)
+
+    def delete_target(self, target_id: str) -> dict[str, Any]:
+        """Transactionally delete a target and all dependent rows across all child/grandchild tables.
+
+        Also deletes any additional child tables referencing `targets` (such as `target_lockouts`,
+        `sweep_checkpoints`, or `waf_freezes`) and removes the linked `programs` row when no other
+        target references it.
+        """
+        t = self.get_target(target_id)
+        if t is None:
+            raise KeyError(f"target {target_id} not found")
+        program_id = str(t["program_id"])
+        deleted_counts: dict[str, int] = {}
+        program_deleted = False
+
+        handled_tables = {
+            "handoffs",
+            "oob_hits",
+            "oob_probes",
+            "reports",
+            "drafts",
+            "priors",
+            "verdicts",
+            "candidates",
+            "actor_objects",
+            "facts",
+            "observations_fts",
+            "observations",
+            "sessions",
+            "workflow_breaks",
+            "workflow_edges",
+            "workflow_nodes",
+            "workflow_graphs",
+            "relay_state",
+            "target_lockouts",
+            "sweep_checkpoints",
+            "waf_freezes",
+            "runs",
+            "targets",
+            "programs",
+        }
+
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            cur = self.conn.execute(
+                "DELETE FROM handoffs WHERE target_id=? "
+                "OR report_id IN (SELECT report_id FROM reports WHERE cand_id IN (SELECT cand_id FROM candidates WHERE target_id=?))",
+                (target_id, target_id),
+            )
+            deleted_counts["handoffs"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM oob_hits WHERE target_id=? OR probe_id IN (SELECT probe_id FROM oob_probes WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["oob_hits"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM oob_probes WHERE target_id=?", (target_id,))
+            deleted_counts["oob_probes"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM reports WHERE cand_id IN (SELECT cand_id FROM candidates WHERE target_id=?)",
+                (target_id,),
+            )
+            deleted_counts["reports"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM drafts WHERE cand_id IN (SELECT cand_id FROM candidates WHERE target_id=?) "
+                "OR run_id IN (SELECT run_id FROM runs WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["drafts"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM priors WHERE cand_id IN (SELECT cand_id FROM candidates WHERE target_id=?) "
+                "OR run_id IN (SELECT run_id FROM runs WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["priors"] = cur.rowcount
+
+            self.conn.execute(
+                "UPDATE verdicts SET duplicate_of=NULL WHERE duplicate_of IN (SELECT cand_id FROM candidates WHERE target_id=?)",
+                (target_id,),
+            )
+            cur = self.conn.execute(
+                "DELETE FROM verdicts WHERE cand_id IN (SELECT cand_id FROM candidates WHERE target_id=?) "
+                "OR run_id IN (SELECT run_id FROM runs WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["verdicts"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM candidates WHERE target_id=?", (target_id,))
+            deleted_counts["candidates"] = cur.rowcount
+
+            self.conn.execute(
+                "UPDATE actor_objects SET read_verify_flow_id=NULL "
+                "WHERE read_verify_flow_id IN (SELECT flow_id FROM observations WHERE target_id=?)",
+                (target_id,),
+            )
+            cur = self.conn.execute("DELETE FROM actor_objects WHERE target_id=?", (target_id,))
+            deleted_counts["actor_objects"] = cur.rowcount
+
+            self.conn.execute(
+                "UPDATE facts SET superseded_by=NULL WHERE target_id=? "
+                "OR run_id IN (SELECT run_id FROM runs WHERE target_id=?) "
+                "OR superseded_by IN (SELECT fact_id FROM facts WHERE target_id=? OR run_id IN (SELECT run_id FROM runs WHERE target_id=?))",
+                (target_id, target_id, target_id, target_id),
+            )
+            cur = self.conn.execute(
+                "DELETE FROM facts WHERE target_id=? OR run_id IN (SELECT run_id FROM runs WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["facts"] = cur.rowcount
+
+            self.conn.execute(
+                "UPDATE facts SET proof_flow_id=NULL WHERE proof_flow_id IN (SELECT flow_id FROM observations WHERE target_id=?)",
+                (target_id,),
+            )
+            cur = self.conn.execute(
+                "DELETE FROM observations_fts WHERE target_id=? "
+                "OR flow_id IN (SELECT flow_id FROM observations WHERE target_id=? OR run_id IN (SELECT run_id FROM runs WHERE target_id=?))",
+                (target_id, target_id, target_id),
+            )
+            deleted_counts["observations_fts"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM observations WHERE target_id=? OR run_id IN (SELECT run_id FROM runs WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["observations"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM sessions WHERE target_id=?", (target_id,))
+            deleted_counts["sessions"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM workflow_breaks WHERE graph_id IN (SELECT graph_id FROM workflow_graphs WHERE target_id=?)",
+                (target_id,),
+            )
+            deleted_counts["workflow_breaks"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM workflow_edges WHERE graph_id IN (SELECT graph_id FROM workflow_graphs WHERE target_id=?)",
+                (target_id,),
+            )
+            deleted_counts["workflow_edges"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM workflow_nodes WHERE graph_id IN (SELECT graph_id FROM workflow_graphs WHERE target_id=?)",
+                (target_id,),
+            )
+            deleted_counts["workflow_nodes"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM workflow_graphs WHERE target_id=?", (target_id,))
+            deleted_counts["workflow_graphs"] = cur.rowcount
+
+            cur = self.conn.execute(
+                "DELETE FROM relay_state WHERE target_id=? OR active_run_id IN (SELECT run_id FROM runs WHERE target_id=?)",
+                (target_id, target_id),
+            )
+            deleted_counts["relay_state"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM target_lockouts WHERE target_id=?", (target_id,))
+            deleted_counts["target_lockouts"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM sweep_checkpoints WHERE target_id=?", (target_id,))
+            deleted_counts["sweep_checkpoints"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM waf_freezes WHERE target_id=?", (target_id,))
+            deleted_counts["waf_freezes"] = cur.rowcount
+
+            # Remove rows from any additional child tables referencing `targets` or carrying `target_id`
+            # (e.g. future surface child tables).
+            extra_tables = [
+                str(r[0])
+                for r in self.conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'facts_fts%'"
+                )
+            ]
+            for tbl in extra_tables:
+                if tbl in handled_tables:
+                    continue
+                q_tbl = '"' + tbl.replace('"', '""') + '"'
+                cols = {str(r[1]) for r in self.conn.execute(f"PRAGMA table_info({q_tbl})")}
+                fk_cols = [
+                    str(r[3])
+                    for r in self.conn.execute(f"PRAGMA foreign_key_list({q_tbl})")
+                    if str(r[2]) == "targets"
+                ]
+                target_cols = list(dict.fromkeys([*fk_cols, *(["target_id"] if "target_id" in cols else [])]))
+                if not target_cols:
+                    continue
+                where_clause = " OR ".join(f'"{c.replace(chr(34), chr(34) * 2)}"=?' for c in target_cols)
+                cur = self.conn.execute(f"DELETE FROM {q_tbl} WHERE {where_clause}", tuple(target_id for _ in target_cols))
+                deleted_counts[tbl] = cur.rowcount
+
+            self.conn.execute("UPDATE runs SET parent_run_id=NULL WHERE target_id=?", (target_id,))
+            cur = self.conn.execute("DELETE FROM runs WHERE target_id=?", (target_id,))
+            deleted_counts["runs"] = cur.rowcount
+
+            cur = self.conn.execute("DELETE FROM targets WHERE target_id=?", (target_id,))
+            deleted_counts["targets"] = cur.rowcount
+
+            rem = self.conn.execute("SELECT COUNT(*) AS cnt FROM targets WHERE program_id=?", (program_id,)).fetchone()
+            if rem is not None and int(rem["cnt"]) == 0:
+                extra_sessions = self.conn.execute("DELETE FROM sessions WHERE program_id=?", (program_id,)).rowcount
+                deleted_counts["sessions"] += extra_sessions
+                extra_actors = self.conn.execute("DELETE FROM actor_objects WHERE program_id=?", (program_id,)).rowcount
+                deleted_counts["actor_objects"] += extra_actors
+                self.conn.execute(
+                    "UPDATE facts SET superseded_by=NULL WHERE program_id=? "
+                    "OR superseded_by IN (SELECT fact_id FROM facts WHERE program_id=?)",
+                    (program_id, program_id),
+                )
+                extra_facts = self.conn.execute("DELETE FROM facts WHERE program_id=?", (program_id,)).rowcount
+                deleted_counts["facts"] += extra_facts
+                cur = self.conn.execute("DELETE FROM programs WHERE program_id=?", (program_id,))
+                deleted_counts["programs"] = cur.rowcount
+                program_deleted = cur.rowcount > 0
+
+        return {
+            "target_id": target_id,
+            "program_id": program_id,
+            "program_deleted": program_deleted,
+            "deleted_counts": deleted_counts,
+        }
 
     def update_target_ev(
         self,

@@ -70,10 +70,10 @@ for link in "$HOME/.foundry/bin"/*; do
   if [ -L "${link}" ]; then ln -sfnr "$(readlink -f "${link}")" "${link}"; fi
 done
 
-echo "[hackbot-arch] Installing semgrep, slither-analyzer, solc-select into ${HB_TOOLS}/venv..."
+echo "[hackbot-arch] Installing semgrep, slither-analyzer, solc-select, h2 into ${HB_TOOLS}/venv..."
 [ -x "${HB_TOOLS}/venv/bin/python" ] || python -m venv "${HB_TOOLS}/venv"
 "${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade pip
-"${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade semgrep slither-analyzer solc-select
+"${HB_TOOLS}/venv/bin/pip" install --quiet --upgrade semgrep slither-analyzer solc-select "h2>=4.1"
 for tool in semgrep slither solc-select solc crytic-compile; do
   if [ -x "${HB_TOOLS}/venv/bin/${tool}" ]; then
     ln -sfn "${HB_TOOLS}/venv/bin/${tool}" "${HB_TOOLS}/bin/${tool}"
@@ -119,13 +119,7 @@ echo "[hackbot-arch] Filling the read-only tools folder ${HB_TOOLS} (ADR-0011)..
 # Sandboxes see ${HB_TOOLS} read-only at /opt/hb-tools and never the Operator's home (~/.cargo can hold a
 # crates.io token), so hb, Foundry and Rust are copied here. Rerun this script after changing hackbot/*.py.
 install -d "${HB_TOOLS}/bin" "${HB_TOOLS}/rustup"
-hb_tmp="$(mktemp -d)"
-mkdir "${hb_tmp}/app"
-cp -r "${REPO_ROOT}/src/hackbot" "${hb_tmp}/app/hackbot"
-find "${hb_tmp}/app" -name __pycache__ -prune -exec rm -rf {} +
-printf 'from hackbot.cli import main\nraise SystemExit(main())\n' > "${hb_tmp}/app/__main__.py"
-python -m zipapp "${hb_tmp}/app" -p '/usr/bin/python3 -I' -c -o "${HB_TOOLS}/bin/hb"
-rm -rf "${hb_tmp}"
+"${REPO_ROOT}/scripts/build-hb-zipapp.sh" "${HB_TOOLS}/bin/hb"
 for f in forge cast anvil chisel; do
   [ -x "$HOME/.foundry/bin/$f" ] && install -m755 "$HOME/.foundry/bin/$f" "${HB_TOOLS}/bin/$f"
 done

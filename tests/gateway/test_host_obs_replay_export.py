@@ -587,20 +587,31 @@ def test_hq_finding_detail_enriches_web_proof_flows_and_luau_has_viewer(store: H
     cf = wp["control_flow_details"][0]
     assert cf["found"] is True and cf["status"] == 403 and cf["response_body_truncated"] is False
 
-    # Verify hq-plugin/finding.luau coordinates FlowCard + Copy as cURL cleanly inside tabbed `Proofs & Flows` view
+    # Verify hq-plugin/finding.luau coordinates FlowCard + Copy as cURL cleanly inside PR #42's tabbed `Proofs & Flows` view
     luau_src = (Path(__file__).resolve().parents[2] / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
     assert 'require("@ds/tabs")' in luau_src
+    assert 'label = "Report"' in luau_src
     assert 'label = "Proofs & Flows"' in luau_src
+    assert 'label = "Artifacts & Chain"' in luau_src
     assert "proof_flow_details" in luau_src
     assert "control_flow_details" in luau_src
     assert "Copy as cURL" in luau_src
     assert "ui.clipboard.write" in luau_src
     assert "FlowCard" in luau_src
-    # FlowCard must live inside verdict_proofs (Proofs & Flows tab), not duplicated in verdict_summary (Overview)
-    summary_section = luau_src.split("local function verdict_summary", 1)[1].split("local function verdict_proofs", 1)[0]
-    proofs_section = luau_src.split("local function verdict_proofs", 1)[1].split("local function count_proof_items", 1)[0]
-    assert "FlowCard" not in summary_section
+    # FlowCard must live inside proofs_tab (Proofs & Flows tab), not duplicated in verdict_card or report_tab
+    verdict_section = luau_src.split("local function verdict_card", 1)[1].split("local SECRET_LABELS", 1)[0]
+    report_section = luau_src.split("local function report_tab", 1)[1].split("local function proofs_tab", 1)[0]
+    proofs_section = luau_src.split("local function proofs_tab", 1)[1].split("local function artifacts_tab", 1)[0]
+    assert "FlowCard" not in verdict_section
+    assert "FlowCard" not in report_section
     assert "FlowCard" in proofs_section
+
+    # Deleting the target must also purge observations_fts rows cleanly (no orphaned FTS5 index entries)
+    assert store.get_observation_fts("flow_proof_hq") is not None
+    del_res = store.delete_target(tid)
+    assert del_res["deleted_counts"]["observations_fts"] >= 2
+    assert store.get_observation_fts("flow_proof_hq") is None
+    assert store.get_observation_fts("flow_ctrl_hq") is None
 
 
 def test_unified_secret_redaction_on_har_and_curl_exports_and_header_grep(

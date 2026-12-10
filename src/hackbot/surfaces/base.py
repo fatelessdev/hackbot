@@ -98,6 +98,18 @@ class SurfaceDriver(Protocol):
         """Register a new target for this surface in SQLite and initialize any surface prerequisites."""
         ...
 
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        """Validate updated target/program scope and policy; return `(validated_scope, new_policy_text, new_anti_ai_status)`."""
+        ...
+
     def target_warning(self, target: Any, program: Any) -> str | None:
         """Return a persistent readiness warning string for HQ display, or None."""
         ...

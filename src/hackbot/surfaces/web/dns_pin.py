@@ -267,3 +267,129 @@ def create_pinned_async_transport(
         retries=retries,
         socket_options=socket_options,
     )
+
+
+def build_tls_client_context(
+    *,
+    alpn_protocols: list[str] | tuple[str, ...] | None = None,
+    verify_tls: bool = True,
+) -> ssl.SSLContext:
+    """Create a TLS client `SSLContext` with optional ALPN protocols."""
+    if verify_tls:
+        ctx = ssl.create_default_context()
+    else:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    if alpn_protocols:
+        ctx.set_alpn_protocols(list(alpn_protocols))
+    return ctx
+
+
+def set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
+    """Enable `TCP_NODELAY` on an `asyncio.StreamWriter`'s underlying socket."""
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+async def resolve_and_validate_ips(
+    host: str,
+    port: int,
+    *,
+    allow_local_fixture_scope: bool = False,
+    pinned_ips: list[str] | None = None,
+    dns_resolver: SyncDnsResolver | None = None,
+    async_resolver: AsyncDnsResolver | None = None,
+) -> list[str]:
+    """Resolve (or accept `pinned_ips`), enforce SSRF/private-IP rules, and return IPv4-first validated IPs."""
+    raw_host = _normalize_host(host)
+    if not raw_host:
+        raise PermissionError("missing hostname")
+    if "%" in raw_host:
+        raise PermissionError(f"IPv6 zone identifier not allowed in host {raw_host!r}")
+
+    if pinned_ips is not None:
+        raw_ips = list(pinned_ips)
+    else:
+        try:
+            ipaddress.ip_address(raw_host)
+            raw_ips = [raw_host]
+        except ValueError:
+            overrides = _PINNED_DNS_OVERRIDE.get()
+            override_ips = overrides.get((raw_host, int(port))) if overrides else None
+            if override_ips:
+                raw_ips = list(override_ips)
+            elif async_resolver is not None:
+                raw_ips = [str(ip) for ip in await async_resolver(raw_host, int(port))]
+            elif dns_resolver is not None:
+                infos = dns_resolver(raw_host, int(port), type=socket.SOCK_STREAM)
+                raw_ips = [str(info[4][0]) for info in infos]
+            else:
+                infos = await asyncio.get_running_loop().getaddrinfo(raw_host, int(port), type=socket.SOCK_STREAM)
+                raw_ips = [str(info[4][0]) for info in infos]
+
+    return _order_and_validate_ips(
+        raw_host,
+        raw_ips,
+        allow_local_fixture_scope=allow_local_fixture_scope,
+    )
+
+
+async def open_pinned_asyncio_connection(
+    host: str,
+    port: int,
+    *,
+    use_tls: bool = False,
+    ssl_context: ssl.SSLContext | None = None,
+    alpn_protocols: list[str] | tuple[str, ...] | None = None,
+    verify_tls: bool = True,
+    timeout: float = 20.0,
+    tcp_nodelay: bool = True,
+    pinned_ips: list[str] | None = None,
+    allow_local_fixture_scope: bool = False,
+    dns_resolver: SyncDnsResolver | None = None,
+    async_resolver: AsyncDnsResolver | None = None,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str]:
+    """Open a DNS-pinned `asyncio` TCP/TLS connection with SSRF validation, explicit SNI, and optional `TCP_NODELAY`.
+
+    Returns ``(reader, writer, connected_ip)``.
+    """
+    raw_host = _normalize_host(host)
+    validated_ips = await resolve_and_validate_ips(
+        raw_host,
+        port,
+        allow_local_fixture_scope=allow_local_fixture_scope,
+        pinned_ips=pinned_ips,
+        dns_resolver=dns_resolver,
+        async_resolver=async_resolver,
+    )
+    tls_ctx = (
+        ssl_context
+        if ssl_context is not None
+        else (build_tls_client_context(alpn_protocols=alpn_protocols, verify_tls=verify_tls) if use_tls else None)
+    )
+
+    last_exc: Exception | None = None
+    for ip in validated_ips:
+        try:
+            if tls_ctx is not None:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(ip, port, ssl=tls_ctx, server_hostname=raw_host),
+                    timeout=timeout,
+                )
+            else:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(ip, port),
+                    timeout=timeout,
+                )
+            if tcp_nodelay:
+                set_tcp_nodelay(writer)
+            return reader, writer, ip
+        except Exception as exc:
+            last_exc = exc
+    raise RuntimeError(f"failed to connect to pinned address for {raw_host}:{port}: {last_exc}") from last_exc
+
