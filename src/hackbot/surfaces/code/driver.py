@@ -32,8 +32,15 @@ class CodeSurfaceDriver:
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
         return {"commit_shas": shas}
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
-        return cache.role_sandbox(cfg, store, target_id, role)
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
+        return cache.role_sandbox(cfg, store, target_id, role, run_id=run_id)
 
     def sync_role_cache(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, cache_dir: Path) -> str | None:
         return seeds.sync_role_cache(cfg.var_dir, cache.program_of(store, target_id), cache_dir)

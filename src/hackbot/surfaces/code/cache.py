@@ -114,13 +114,20 @@ def notes_path(cfg: "HackbotConfig", target_id: str, role: str) -> Path:
     return cfg.work_dir / target_id / "notes" / role
 
 
-def role_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+def role_sandbox(
+    cfg: "HackbotConfig",
+    store: "HuntStore",
+    target_id: str,
+    role: str,
+    run_id: str | None = None,
+) -> dict[str, object]:
     """Daemon's `hbSandbox` for a v7 role (spec §3.11): the target read-only for everyone; scouts write only the shared
     folder and have no network; agents 2, 3 and 4 write their work folder and their own notes folder, get the network
     on source targets, run each command in its own scope under `hackbot-builds.slice`, and keep a warm Cargo build
     folder and a copy of the program cache per role (`build_targets_dir`), so what one compiled (Cargo, Go, npm or
     anything else) is never in another's. Agent 2 also reads the scout's shared folder; agents 3 and 4 don't, since the scout's notes can
     carry agent 2's verdicts (`hb candidate add` feeds them back) and they judge before they see those."""
+    del run_id
     tgt = store.get_target(target_id)
     if tgt is None:
         raise KeyError(f"target {target_id} not found")

@@ -842,7 +842,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
     assert cand2_row is not None and fg_run_row is not None
 
     msg = prepare_final_gate_candidate(store, tmp_cfg, tid, cand2_row, fg_run_row)
-    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json"
+    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t47_fg_gate" / f"evidence-{cid2}.json"
     assert ev_path.is_file()
     ev = json.loads(ev_path.read_text(encoding="utf-8"))
     assert len(ev["proof_flows"]) == 1
@@ -1229,7 +1229,7 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
         )
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(c1["cand_id"]), store.get_run("run_t48_fg"))
-    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{c1['cand_id']}.md"
+    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_fg" / f"report-{c1['cand_id']}.md"
     assert "## Steps to Reproduce" in fg_rep.read_text(encoding="utf-8")
 
     fg_v = gw.handle_rpc({
@@ -1340,7 +1340,7 @@ def test_turn48_cvss_score_mismatch_lint_and_evidence_pack_flow_overlap_cookie_r
         )
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid2), store.get_run("run_t48_pk_fg"))
-    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
+    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_pk_fg" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
     assert any(o["cand_id"] == cid1 and "flow_shared_1" in o.get("shared_flows", []) for o in ev["overlapping_candidates"])
     pf = ev["proof_flows"][0]
     assert "supersecretcookie123456" not in json.dumps(pf)

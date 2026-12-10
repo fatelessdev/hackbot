@@ -1472,6 +1472,8 @@ class HuntStore:
         if active_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
             for ar in active_runs:
+                if str(ar["role"] or "") == "final_gate":
+                    continue
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
@@ -1775,6 +1777,36 @@ class HuntStore:
         entry = {"ts": utc_now_iso(), "kind": event_kind, **payload}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
+
+    def count_frontier_restarts(self, target_id: str, role: str, cand_id: int | None = None) -> int:
+        """Count prior `frontier_restarted` events matching `(target_id, role)` and optional `cand_id`."""
+        path = self.config.events_log_path
+        if not path.is_file():
+            return 0
+        count = 0
+        want_cand = int(cand_id) if cand_id is not None else None
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            ev = safe_json_loads(line, None)
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("kind") != "frontier_restarted":
+                continue
+            if str(ev.get("target_id") or "") != target_id or str(ev.get("role") or "") != role:
+                continue
+            if want_cand is not None:
+                raw_cid = ev.get("cand_id")
+                if raw_cid is None:
+                    continue
+                try:
+                    if int(raw_cid) != want_cand:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            count += 1
+        return count
 
     def candidate_dir(self, cand_id: int) -> Path:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""

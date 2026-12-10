@@ -946,6 +946,23 @@
 
 ---
 
+## Turn 68 — Isolate `final_gate` Per Run, Remove `shared/` & Compaction Leaks, Single-Owner Launch Prep & Per-Candidate Rotation Caps
+- **Primary Evidence (`docs/research/gen4-final-gate-cross-run-audit.md` + Source Audit):**
+  1. `notes_path()` (`core/paths.py:99-100`) shared one writable `notes/final_gate/` folder across all `final_gate` runs on a target, while `WebSurfaceDriver.role_sandbox()` (`surfaces/web/driver.py:320-324`) mounted hunter `shared/` read-only, enabling cross-candidate file contamination and hunter-prose anchoring.
+  2. `Launcher.launch()` (`runtime/runner.py:320`) attached target-wide `hbPreCompactHook` to `final_gate`, `V7Ops._op_compact_brief` (`gateway/ops.py:350-351`) served target-wide `compact_brief` to `final_gate`, and `HuntStore.compact_brief()` (`core/store.py:1474`) scraped `final_gate` transcripts for `OPERATOR_STEER`.
+  3. `dispatch_fresh_final_gate()` (`surfaces/web/pipeline.py:639-642`) and `Orchestrator.replace()` (`runtime/orchestrator.py:997-1002`) both called `prepare_final_gate_candidate()` before `Launcher.launch()` called it again, decompressing up to 1,200 flows twice and duplicating `final_gate_same_family` events; `prepare_final_gate_candidate()` also skipped rewriting existing `report-<cid>.md` drafts (`pipeline.py:572-582`).
+  4. `Orchestrator.replace()` (`runtime/orchestrator.py:994-995`) capped `final_gate` rotations target-wide instead of per candidate, pausing the target when a second distinct candidate stalled.
+- **Changes Applied (Zero Fallbacks, Zero Shims):**
+  1. **Per-Run Notes & Sandbox Isolation (`core/paths.py`, `surfaces/base.py`, `surfaces/web/driver.py`, `surfaces/code/{driver,cache}.py`, `runtime/{runner,orchestrator,prompts}.py`, `gateway/{ops,server}.py`, `surfaces/web/pipeline.py`):** `notes_path(cfg, target_id, role, run_id=None)` resolves `notes/final_gate/<run_id>/` when `role == "final_gate"` and `run_id` is set; propagated `run_id` through `role_sandbox`, `Launcher.launch`, `V7Ops`, `GatewayHandler`, `Orchestrator._droid_session_slug_dir`, and `prepare_final_gate_candidate`. Added explicit `elif role == "final_gate":` in `WebSurfaceDriver.role_sandbox()` with `readOnlyRoots = []` and `writableRoots = [notes]`, wrote `program-policy.md` into `final_gate`'s isolated notes folder, and omitted `shared_folder` from `final_gate`'s Pointer Envelope.
+  2. **Compaction Isolation (`runtime/runner.py`, `gateway/ops.py`, `core/store.py`):** Omitted `hbPreCompactHook` for `final_gate` in `Launcher.launch()`, rejected `role == "final_gate"` in `V7Ops._op_compact_brief`, and skipped `final_gate` runs when scraping `OPERATOR_STEER` in `HuntStore.compact_brief()`.
+  3. **Single-Owner Launch Materialization & Fresh Drafts (`surfaces/web/pipeline.py`, `runtime/orchestrator.py`):** Replaced `prepare_final_gate_candidate()` calls in `dispatch_fresh_final_gate()` and `Orchestrator.replace()` with `store.set_current_cand()`, keeping `Launcher.launch()` as the sole evidence-pack builder; removed the `if not rep_file.is_file():` guard so every `final_gate` run materializes a clean `report-<cid>.md` from SQLite.
+  4. **Per-Candidate Rotation Caps (`core/store.py`, `runtime/orchestrator.py`):** Added `HuntStore.count_frontier_restarts(target_id, role, cand_id=None)`, recorded `target_id` and `cand_id` in `frontier_restarted` events, and capped `final_gate` restarts at 1 per `(target_id, role, cand_id)`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_final_gate_isolation_and_dispatch.py` deterministically verifies all 6 invariants offline (per-run notes + zero `shared/` mount + verdict `--report` inside run folder; `hbPreCompactHook` absent + `_op_compact_brief` rejected + `compact_brief` ignores `final_gate` transcripts; single `_build_final_gate_evidence_pack` call and at most one `final_gate_same_family` event per run; unconditional clean `report-<cid>.md` rewrite; per-candidate rotation cap allowing Candidate 2 to rotate after Candidate 1 rotated); (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_turn66_thrandlecote_fixes.py`, and regression suites pass cleanly.
+  - **FAIL:** Any shared `notes/final_gate/` write across runs, any `shared/` mount or `hbPreCompactHook` on `final_gate`, duplicate evidence-pack builds, stale draft reuse, or target-wide rotation pause on a fresh candidate.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

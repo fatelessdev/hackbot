@@ -566,20 +566,19 @@ def prepare_final_gate_candidate(
     pre-assemble `evidence-<N>.json`, and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
-    fg_notes = notes_path(cfg, target_id, "final_gate")
+    fg_notes = notes_path(cfg, target_id, "final_gate", run_id=str(fg_run["run_id"]))
     fg_notes.mkdir(parents=True, exist_ok=True)
     rep_file = fg_notes / f"report-{cid}.md"
-    if not rep_file.is_file():
-        draft = store.get_draft(cid)
-        if draft is not None and str(draft["markdown"] or "").strip():
-            rep_file.write_text(str(draft["markdown"]), encoding="utf-8")
-        else:
-            locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-            rep_file.write_text(
-                f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
-                f"{cand['attacker_story']}\n",
-                encoding="utf-8",
-            )
+    draft = store.get_draft(cid)
+    if draft is not None and str(draft["markdown"] or "").strip():
+        rep_file.write_text(str(draft["markdown"]), encoding="utf-8")
+    else:
+        locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+        rep_file.write_text(
+            f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
+            f"{cand['attacker_story']}\n",
+            encoding="utf-8",
+        )
     staged_artifacts, proof_flows, control_flows = _stage_final_gate_artifacts(store, cfg, target_id, cid, fg_notes)
     pack_path, overlaps = _build_final_gate_evidence_pack(
         store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes
@@ -639,7 +638,8 @@ def dispatch_fresh_final_gate(
     if tiebreaks and fg_live is None:
         fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
         if fg_run is not None:
-            prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_run, label=label)
+            del label
+            store.set_current_cand(str(fg_run["run_id"]), int(tiebreaks[0]["cand_id"]))
 
 
 def close_idle_final_gate_if_drained(

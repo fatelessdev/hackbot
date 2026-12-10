@@ -759,7 +759,7 @@ class Orchestrator:
     def _droid_session_slug_dir(self, run: Any) -> Path | None:
         """Return `~/.factory/sessions/<cwd-slug>` for *run*'s notes directory when it exists on disk."""
         try:
-            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]))
+            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"]))
             slug = str(npath).replace("/", "-")
             cand = self.cfg.droid_sessions_dir / slug
             return cand if cand.is_dir() else None
@@ -991,16 +991,26 @@ class Orchestrator:
         await self._end(rid)
         if role in FRONTIER_LOCKED_ROLES:
             # §3.7 #5: Frontier no-downgrade lock — restart AT MOST ONCE on own model, then pause with alert!
-            restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
-            if restarts <= 1 and role != "tiebreaker":
+            if role == "final_gate" and cand is not None:
+                can_restart = self.store.count_frontier_restarts(tid, role, cand_id=int(cand)) < 1
+            else:
+                restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
+                can_restart = restarts <= 1 and role != "tiebreaker"
+            if can_restart:
                 new = self.new_run(tid, role, replacing=None)
                 if role == "final_gate" and cand is not None:
-                    cand_row = self.store.get_candidate(int(cand))
-                    t_row = self.store.get_target(tid)
-                    if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
-                        web_pipe = load_surface_module("web", "pipeline")
-                        web_pipe.prepare_final_gate_candidate(self.store, self.cfg, tid, cand_row, new)
-                self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
+                    self.store.set_current_cand(str(new["run_id"]), int(cand))
+                ev_payload: dict[str, Any] = {
+                    "target_id": tid,
+                    "run_id": rid,
+                    "by": new["run_id"],
+                    "role": role,
+                    "model": new["model_id"],
+                    "why": why,
+                }
+                if cand is not None:
+                    ev_payload["cand_id"] = int(cand)
+                self.store.append_event("frontier_restarted", ev_payload)
                 await self.flush()
                 return
             self.store.append_event("run_ended_stuck", {"run_id": rid, "role": role, "why": why})
