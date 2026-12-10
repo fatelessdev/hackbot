@@ -8,27 +8,37 @@ import re
 from pathlib import Path
 from typing import Any
 
+AUTH_SCHEME_SECRET_RE = re.compile(
+    r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)"
+    r"(?!\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
+)
+AUTH_RAW_SECRET_RE = re.compile(
+    r"(?i)(authorization\s*[:=]\s*)"
+    r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]{12,}=*"
+)
+COOKIE_HEADER_RE = re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+")
+API_KEY_HEADER_RE = re.compile(r"(?i)((?:x-api-key|x-auth-token)\s*[:=]\s*)(?!\[REDACTED\]|<[^>]+>)[^\r\n]+")
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")
+HB_TOKEN_RE = re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b")
+AWS_ACCESS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+GITHUB_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b")
+STRIPE_LIVE_KEY_RE = re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b")
+OPENAI_API_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")
+PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)"
-            r"(?!\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(
-            r"(?i)(authorization\s*[:=]\s*)"
-            r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]{12,}=*"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
-    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"), "[REDACTED_JWT]"),
-    (re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b"), "[REDACTED_HB_TOKEN]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (AUTH_SCHEME_SECRET_RE, r"\1[REDACTED]"),
+    (AUTH_RAW_SECRET_RE, r"\1[REDACTED]"),
+    (COOKIE_HEADER_RE, r"\1[REDACTED]"),
+    (API_KEY_HEADER_RE, r"\1[REDACTED]"),
+    (JWT_RE, "[REDACTED_JWT]"),
+    (HB_TOKEN_RE, "[REDACTED_HB_TOKEN]"),
+    (AWS_ACCESS_KEY_RE, "[REDACTED_AWS_KEY]"),
+    (GITHUB_TOKEN_RE, "[REDACTED_GH_TOKEN]"),
+    (STRIPE_LIVE_KEY_RE, "[REDACTED_API_KEY]"),
+    (OPENAI_API_KEY_RE, "[REDACTED_API_KEY]"),
+    (GOOGLE_API_KEY_RE, "[REDACTED_API_KEY]"),
     (
         re.compile(
             r"""(?i)(<input\b[^>]*\bname\s*=\s*["']?_csrf["']?[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'])"""

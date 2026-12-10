@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from hackbot.core.report_lint import FLOW_ID_REF_RE as _FLOW_ID_REF_RE
 from hackbot.core.util import canonical_path_shape, safe_json_loads, sha256_text
 
 if TYPE_CHECKING:
@@ -613,32 +614,6 @@ def strip_cdn_noise_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in (headers or {}).items() if str(k).lower() not in CDN_NOISE_HEADERS}
 
 
-_LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("local_path", re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/opt/hb-tools|/var/flows|/tmp/hb-)")),
-    ("pseudo_header", re.compile(r"\bX-HB-(?:Actor|Flow-Id)\s*:", re.I)),
-    ("raw_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b")),
-    ("raw_bearer", re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)),
-    ("raw_cookie", re.compile(r"\b(?:Cookie|Set-Cookie)\s*:\s*[^\n]*(?:session|sid|token|auth)=[A-Za-z0-9._~+/=-]{16,}", re.I)),
-    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    (
-        "truncated_hex",
-        re.compile(
-            r"(?:\b(?:[0-9a-f]{4,}(?:\.\.\.|\u2026)[0-9a-f]{3,}\b|(?=[0-9a-f]*\d)[0-9a-f]{6,}(?:\.\.\.|\u2026)(?![A-Za-z0-9]))|(?<![A-Za-z0-9])(?:\.\.\.|\u2026)(?=[0-9a-f]*\d)[0-9a-f]{6,}\b)",
-            re.I,
-        ),
-    ),
-)
-_CVSS_VEC_RE = re.compile(r"\bCVSS:3\.[01]/[A-Z:/]+\b")
-_CVSS_LINE_SCORE_RE = re.compile(
-    r"\b(CVSS:3\.[01]/[A-Z:/]+)`?\s*(?:[=:\-—,|]\s*(?:\*\*)?|\(\s*(?:\*\*)?)(\d{1,2}\.\d)(?:\*\*)?"
-)
-_CVSS_SCORE_BEFORE_VEC_RE = re.compile(
-    r"(?i)(?<!\d)(\d{1,2}\.\d)(?:\*\*)?(?:\s*(?:[,|/\-—:\(\[]\s*)+|\s+)(?:`|\*\*)?(CVSS:3\.[01]/[A-Z:/]+)\b"
-)
-_DECLARED_SEV_RE = re.compile(
-    r"(?im)^[\s>|*-]*(?:(?:\*\*)?severity(?:\*\*)?\s*(?:[:\-—]|\|)\s*(?:\*\*)?(low|medium|high|critical)\b|(?:\*\*)?(low|medium|high|critical)\s*[\-—:(]\s*cvss\b)"
-)
-
 _HIGH_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PRIVATE_KEY_LEAK", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
@@ -681,7 +656,6 @@ _DYN_ID_NORM_RE = re.compile(
     r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{2,12}_[0-9a-f]{6,}|[0-9a-f]{16,}|\d{3,})\b",
     re.I,
 )
-_FLOW_ID_REF_RE = re.compile(r"\bflow_[0-9A-Za-z]{10,}\b")
 
 
 def _norm_unit_template(text: str) -> str:
@@ -1110,88 +1084,6 @@ def recommend_micro_skills(
         recs.append({"skill": "bb-web-races-ssrf", "reason": "; ".join(race_ssrf_reasons[:2])})
 
     return recs
-
-
-def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None) -> dict[str, Any]:
-    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, nonexistent flow IDs, CVSS score/severity mismatch, and §8 sections."""
-    text = markdown or ""
-    findings: list[dict[str, Any]] = []
-    from hackbot.core import cvss as _cvss
-
-    for lineno, line in enumerate(text.splitlines(), 1):
-        for kind, pat in _LINT_PATTERNS:
-            for m in pat.finditer(line):
-                findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
-        if existing_flow_ids is not None:
-            for fm in _FLOW_ID_REF_RE.finditer(line):
-                fid = fm.group(0)
-                if fid not in existing_flow_ids:
-                    findings.append({"line": lineno, "kind": "nonexistent_flow_id", "match": fid})
-        seen_cvss_pairs: set[tuple[str, str]] = set()
-        cvss_pairs: list[tuple[str, str]] = [(m.group(1), m.group(2)) for m in _CVSS_LINE_SCORE_RE.finditer(line)]
-        for m in _CVSS_SCORE_BEFORE_VEC_RE.finditer(line):
-            score_s, vec_s = m.group(1), m.group(2)
-            # Ignore literal "CVSS 3.1" / "CVSS 3.0" version labels immediately preceding the vector (not a numeric score).
-            if score_s in ("3.0", "3.1") and line[: m.start(1)].rstrip().lower().endswith("cvss"):
-                continue
-            cvss_pairs.append((vec_s, score_s))
-        for vec_s, score_s in cvss_pairs:
-            if (vec_s, score_s) in seen_cvss_pairs:
-                continue
-            seen_cvss_pairs.add((vec_s, score_s))
-            try:
-                expected = _cvss.base_score(vec_s)
-                written = float(score_s)
-                if abs(written - expected) >= 0.05:
-                    findings.append(
-                        {
-                            "line": lineno,
-                            "kind": "cvss_score_mismatch",
-                            "match": f"prose score {written:.1f} != authoritative {expected:.1f} for {vec_s}",
-                        }
-                    )
-            except _cvss.CvssError:
-                pass
-
-    # Cross-check CVSS 3.1 vector vs declared Severity label when both appear in the report (parity with hb verdict)
-    vec_m = _CVSS_VEC_RE.search(text)
-    sev_m = _DECLARED_SEV_RE.search(text)
-    if vec_m and sev_m:
-        declared_sev = (sev_m.group(1) or sev_m.group(2) or "").lower()
-        why = _cvss.check(declared_sev, vec_m.group(0))
-        if why:
-            findings.append({"line": 0, "kind": "cvss_severity_mismatch", "match": why[:160]})
-
-    # Advisory §8 structure & CVSS flow-grounding warnings
-    low = text.lower()
-    warnings: list[str] = []
-    if vec_m and not _FLOW_ID_REF_RE.search(text):
-        try:
-            v_parts = dict(seg.split(":", 1) for seg in _cvss.normalize(vec_m.group(0)).split("/")[1:] if ":" in seg)
-            hi = [f"{k}:{v_parts[k]}" for k in ("C", "I", "A") if v_parts.get(k) == "H"]
-            if v_parts.get("S") == "C":
-                hi.append("S:C")
-            if hi:
-                warnings.append(f"high-impact CVSS metrics ({', '.join(hi)}) have no cited flow_id in report body")
-        except _cvss.CvssError:
-            pass
-    if len(text.splitlines()) >= 6:
-        for label, tokens in (
-            ("Severity / CVSS / CWE", ("cvss:", "cwe-")),
-            ("Steps to Reproduce", ("steps to reproduce", "reproduction")),
-            ("Negative Control", ("negative control", "control:")),
-            ("Impact", ("impact",)),
-        ):
-            if not any(tok in low for tok in tokens):
-                warnings.append(f"missing recommended §8 section: {label}")
-
-    return {
-        "ok": len(findings) == 0,
-        "clean": len(findings) == 0,
-        "issue_count": len(findings),
-        "issues": findings,
-        **({"warnings": warnings} if warnings else {}),
-    }
 
 
 def filter_security_headers(headers: dict[str, Any]) -> dict[str, str]:
