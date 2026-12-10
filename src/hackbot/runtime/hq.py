@@ -18,10 +18,10 @@ from typing import Any
 from hackbot.core.config import HackbotConfig
 from hackbot.core.export import export_reports as _core_export_reports
 from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
-from hackbot.core.redact import redact_text
+from hackbot.core.redact import redact_text, scan_secret_leaks
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
-from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import compute_run_budget, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
 from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.surfaces.registry import all_drivers
 
@@ -95,6 +95,8 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
         "max_parallel": max(1, min(MAX_PARALLEL, int(saved.get("max_parallel", 1)))),
         "auto_submit": bool(saved.get("auto_submit", False)),  # files nothing until the person says so
         "retry": int(saved.get("retry", 0)),  # bumped by "Try again": the loop clears what it paused
+        "stop_targets": [str(t) for t in saved.get("stop_targets", [])],
+        "abort_runs": [str(r) for r in saved.get("abort_runs", [])],
     }
     retry_target = str(saved.get("retry_target") or "").strip()
     if retry_target:
@@ -210,8 +212,20 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     return out("due", f"{who} cleared it. It files {when} unless you hold it.", left)
 
 
-def _agent(r: Any) -> dict[str, Any]:
+def _agent(r: Any, cfg: HackbotConfig | None = None, store: HuntStore | None = None) -> dict[str, Any]:
     role = str(r["role"])
+    keys = r.keys() if hasattr(r, "keys") else ()
+    context_tokens = int(r["context_tokens"] or 0) if "context_tokens" in keys else 0
+    lockout_s = 0.0
+    if store is not None and r["target_id"] and r["started_at"]:
+        try:
+            lockout_s = store.total_locked_seconds(
+                str(r["target_id"]),
+                parse_iso_ts(str(r["started_at"])).timestamp(),
+                parse_iso_ts(utc_now_iso()).timestamp(),
+            )
+        except ValueError:
+            lockout_s = 0.0
     return {
         "run_id": r["run_id"],
         "target": r["target_id"],
@@ -222,6 +236,8 @@ def _agent(r: Any) -> dict[str, Any]:
         "candidate": r["current_cand_id"],
         "for": _age(r["started_at"]),
         "quiet": _age(r["last_progress_at"]),
+        "context_tokens": context_tokens,
+        "budget": compute_run_budget(cfg, r["started_at"], excluded_seconds=lockout_s) if cfg is not None else None,
     }
 
 
@@ -278,7 +294,11 @@ _EVENTS = {
     "scout_ended": ("check", "The scout finished reading"),
     "candidate": ("pen-new-square", "New candidate"),
     "run_replaced": ("danger-triangle", "Replaced a stuck agent"),
+    "run_aborted": ("close-circle", "Aborted a run"),
+    "budget_exceeded": ("clock-circle", "Budget reached"),
+    "budget_grace_checkpoint": ("clock-circle", "Wrapping up before budget limit"),
     "waf_freeze": ("clock-circle", "Cooling down"),
+    "session_expired": ("danger-triangle", "Session expired"),
     "filed": ("check", "Filed a report"),
     "not_filed": ("danger-triangle", "Couldn't file a report"),
     "file_error": ("danger-triangle", "Couldn't file a report"),
@@ -298,6 +318,7 @@ _EVENTS = {
     "relay_wave_started": ("working", "Started a relay wave"),
     "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
     "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
+    "anti_ai_policy_prohibited": ("danger-triangle", "Paused: program policy now prohibits AI"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -451,7 +472,21 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     for t in store.list_targets(status="paused"):
         tid = str(t["target_id"])
         waiting.append({"kind": "paused", "target": tid, "title": store.latest_pause_reason(tid) or "Stopped", "age": _age(t["updated_at"])})
-    rank = {"captcha": 0, "handoff": 0, "report": 0, "split": 1, "paused": 2}
+    from hackbot.runtime import sessions as session_svc
+
+    for srow in store.list_sessions():
+        smeta = session_svc.describe_session_row(srow)
+        if smeta["status"] == "expired" or smeta["jwt_expired"]:
+            actor = str(smeta["actor"])
+            tid = str(smeta["target_id"])
+            waiting.append({
+                "kind": "session_expired",
+                "target": tid,
+                "actor": actor,
+                "title": f"{actor} session expired",
+                "age": _age(srow["updated_at"]),
+            })
+    rank = {"captcha": 0, "handoff": 0, "report": 0, "session_expired": 1, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
     beat = _age(hb.get("at"))
@@ -461,7 +496,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         "loop": {"alive": beat is not None and beat < 60, "beat": beat},
         "gateway": gateway,
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
-        "agents": [_agent(r) for r in running],
+        "agents": [_agent(r, cfg, store) for r in running],
         "waiting": waiting,
         "targets": [_target_row(store, t, running, settings) for t in store.list_targets()],
         "week": week(store),
@@ -473,6 +508,8 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
     settings = read_settings(cfg or store.config)
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
     order = {"tiebreak": 0, "checking": 1, "proving": 2, "queued": 3, "held": 4, "reported": 5, "unproved": 6, "closed": 7}
@@ -483,11 +520,17 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
         text = str(f["summary"])
         item = {"id": f["fact_id"], "text": text.removeprefix(NOTE), "age": _age(f["created_at"])}
         (notes if text.startswith(NOTE) else learned).append(item)
+    paused_reason = (store.latest_pause_reason(target_id) or "Paused") if t["status"] == "paused" else ""
+    sess_items = [
+        {**s, "age": _age(s.get("updated_at"))}
+        for s in session_svc.list_sessions(store, target_id)["sessions"]
+    ]
     return {
         "ok": True,
         "id": target_id,
         "surface": str(t["surface_type"]),
         "status": t["status"],
+        "paused": paused_reason,
         "hunting": target_id in settings["hunting"],
         "hq_paused": settings["paused"],
         "scout": {
@@ -496,20 +539,49 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
             "reasons": (gaps.get("reasons") or "") if isinstance(gaps, dict) else "",
         },
         "candidates": cands,
-        "agents": [{**_agent(r), "status": r["status"]} for r in runs],
+        "agents": [{**_agent(r, store.config, store), "status": r["status"]} for r in runs],
         "notes": notes,
         "learned": learned,
+        "sessions": sess_items,
     }
 
 
-def _output(path: Any, limit: int = 20_000) -> str:
+def _output(path: Any, limit: int = 20_000, *, extra_secrets: list[str] | None = None) -> str:
     if not path:
         return ""
     try:
         with open(str(path), encoding="utf-8", errors="replace") as f:
-            return f.read(limit)
+            return redact_text(f.read(limit), extra_secrets=extra_secrets)
     except OSError:
         return "(missing)"
+
+
+def _audit_finding_secrets(
+    *,
+    title: str,
+    markdown: str,
+    proof_outputs: list[str] | None = None,
+    extra_secrets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run `scan_secret_leaks()` on report markdown (preserving 1-indexed line numbers), title, and proof outputs."""
+    issues: list[dict[str, Any]] = []
+    md_scan = scan_secret_leaks(markdown, extra_secrets=extra_secrets)
+    for item in md_scan["issues"]:
+        issues.append({"line": item["line"], "kind": item["kind"], "snippet": item["snippet"]})
+    title_scan = scan_secret_leaks(title, extra_secrets=extra_secrets)
+    for item in title_scan["issues"]:
+        issues.append({"line": 0, "kind": item["kind"], "snippet": item["snippet"]})
+    for out_text in proof_outputs or []:
+        if not out_text or out_text == "(missing)":
+            continue
+        out_scan = scan_secret_leaks(out_text, extra_secrets=extra_secrets)
+        for item in out_scan["issues"]:
+            issues.append({"line": 0, "kind": item["kind"], "snippet": item["snippet"]})
+    return {
+        "clean": len(issues) == 0,
+        "issue_count": len(issues),
+        "issues": issues,
+    }
 
 
 def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = None) -> dict[str, Any]:
@@ -517,8 +589,10 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
     c = store.get_candidate(int(cand_id))
     if not c:
         raise KeyError(f"candidate {cand_id} not found")
+    extra_secrets = store.active_session_secrets(str(c["target_id"]))
     rep = store.report_for(int(cand_id))
     verdicts = []
+    proof_outputs: list[str] = []
     for v in store.list_verdicts(int(cand_id)):
         item = _verdict(store, v)
         if "primitive_summary" in v.keys() and v["primitive_summary"]:
@@ -528,9 +602,15 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
         if v["verdict"] == "proved":
             raw_artifacts = safe_json_loads(v["proof_artifacts_json"], {}) if "proof_artifacts_json" in v.keys() else {}
             web_proof = raw_artifacts if isinstance(raw_artifacts, dict) and any(raw_artifacts.get(k) for k in ("proof_flows", "oob_hits", "artifacts")) else None
+            exp_out = _output(v["exploit_output_path"], extra_secrets=extra_secrets)
+            ctl_out = _output(v["control_output_path"], extra_secrets=extra_secrets)
+            if exp_out and exp_out != "(missing)":
+                proof_outputs.append(exp_out)
+            if ctl_out and ctl_out != "(missing)":
+                proof_outputs.append(ctl_out)
             item |= {
-                "exploit": {"cmd": v["exploit_cmd"], "out": _output(v["exploit_output_path"])},
-                "control": {"cmd": v["control_cmd"], "out": _output(v["control_output_path"])},
+                "exploit": {"cmd": v["exploit_cmd"], "out": exp_out},
+                "control": {"cmd": v["control_cmd"], "out": ctl_out},
                 "web_proof": web_proof,
                 "proof_by": ROLES.get(str(v["proof_author"] or v["role"]), str(v["proof_author"] or v["role"])),
                 "cwe": v["cwe"],
@@ -540,20 +620,37 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             }
         verdicts.append(item)
     report = None
+    secret_audit: dict[str, Any] | None = None
     if rep:
+        rep_title = str(rep["polished_title"] or rep["title"] or "")
+        rep_markdown = str(rep["polished_markdown"] or rep["markdown"] or "")
+        secret_audit = _audit_finding_secrets(
+            title=rep_title,
+            markdown=rep_markdown,
+            proof_outputs=proof_outputs,
+            extra_secrets=extra_secrets,
+        )
         report = {
             "id": rep["report_id"],
             "by": ROLES.get(str(rep["written_by"]), ""),
             "self_proved": bool(rep["self_proved"]),
-            "title": redact_text(str(rep["polished_title"] or rep["title"])),
-            "markdown": redact_text(str(rep["polished_markdown"] or rep["markdown"])),
+            "title": redact_text(rep_title, extra_secrets=extra_secrets),
+            "markdown": redact_text(rep_markdown, extra_secrets=extra_secrets),
             "neon": {"verdict": rep["neon_verdict"], "note": rep["neon_note"] or ""} if rep["neon_verdict"] else None,
             "split": _split(rep),
             "severity": _severity(store, rep),
             "filing": filing(store, cfg or store.config, rep),
             "operator": rep["operator_status"],
             "url": rep["submission_url"],
+            "secret_audit": secret_audit,
         }
+    else:
+        secret_audit = _audit_finding_secrets(
+            title="",
+            markdown="",
+            proof_outputs=proof_outputs,
+            extra_secrets=extra_secrets,
+        )
     return {
         **_candidate_row(store, c),
         "ok": True,
@@ -565,6 +662,7 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
         "chain_of": safe_json_loads(c["chain_of_json"], []),
         "verdicts": verdicts,
         "report": report,
+        "secret_audit": secret_audit,
         "folder": str(store.candidate_dir(int(cand_id))),
     }
 
@@ -612,6 +710,14 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.begin_hunt_epoch(target_id)
         store.set_target_status(target_id, "queued")
+    elif on and t["status"] == "paused":
+        prior = t["paused_from_status"] if "paused_from_status" in t.keys() and t["paused_from_status"] else None
+        if prior in ("queued", "scouting", "verifying", "chaining"):
+            next_status = str(prior)
+        else:
+            next_status = "verifying" if t["scout_ended_at"] else ("scouting" if store.list_runs(target_id=target_id) else "queued")
+        store.resume_target_status(target_id, next_status, cleared_by="operator")
+        store.append_event("target_resumed", {"target_id": target_id})
     settings = read_settings(cfg)
     now = [x for x in settings["hunting"] if x != target_id]
     resumed = bool(on and settings["paused"])
@@ -619,6 +725,103 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
     if on:
         changes["paused"] = False
     return {"ok": True, "resumed": resumed, "settings": write_settings(cfg, **changes)}
+
+
+def stop_target(store: HuntStore, cfg: HackbotConfig, target_id: str) -> dict[str, Any]:
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    cur = read_settings(cfg)
+    hunting = [x for x in cur["hunting"] if x != target_id]
+    stops = list(cur["stop_targets"])
+    if target_id not in stops:
+        stops.append(target_id)
+    settings = write_settings(cfg, hunting=hunting, stop_targets=stops)
+    _mark(store, "You stopped a target", target_id=target_id)
+    return {"ok": True, "target": target_id, "settings": settings}
+
+
+def abort_run(store: HuntStore, cfg: HackbotConfig, run_id: str) -> dict[str, Any]:
+    run = store.get_run(run_id)
+    if not run:
+        raise KeyError(f"run {run_id} not found")
+    cur = read_settings(cfg)
+    aborts = list(cur["abort_runs"])
+    if run_id not in aborts:
+        aborts.append(run_id)
+    settings = write_settings(cfg, abort_runs=aborts)
+    _mark(store, "You aborted a run", run_id=run_id, target_id=str(run["target_id"]))
+    return {"ok": True, "run_id": run_id, "settings": settings}
+
+
+def session_set(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    actor: str,
+    *,
+    cookies: Any = None,
+    headers: dict[str, str] | None = None,
+    jwt_raw: str | None = None,
+    merge: bool = False,
+    probe: bool = False,
+    probe_url: str | None = None,
+) -> dict[str, Any]:
+    """Update or create an actor session from Hackbot HQ (never echoes raw secret values)."""
+    if not store.get_target(target_id):
+        raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
+    res = session_svc.set_session(
+        store,
+        target_id,
+        actor,
+        cookies_raw=cookies,
+        headers_raw=headers,
+        jwt_raw=jwt_raw,
+        merge=merge,
+    )
+    if not res.get("ok"):
+        raise ValueError(str(res.get("error") or "failed to save session"))
+    if probe:
+        chk = session_svc.check_sessions(store, target_id, actor=str(res["actor"]), probe=True, probe_url=probe_url, cfg=cfg)
+        if chk.get("sessions"):
+            s0 = chk["sessions"][0]
+            res["status"] = s0["status"]
+            if "probe" in s0:
+                res["probe"] = s0["probe"]
+    _mark(store, f"You updated {res['actor']} credentials", target_id=target_id, actor=res["actor"])
+    return res
+
+
+def session_check(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    actor: str | None = None,
+    *,
+    probe: bool = False,
+    probe_url: str | None = None,
+) -> dict[str, Any]:
+    """Inspect (and optionally live-probe) actor sessions for a target from Hackbot HQ."""
+    if not store.get_target(target_id):
+        raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
+    return session_svc.check_sessions(store, target_id, actor=actor, probe=probe, probe_url=probe_url, cfg=cfg)
+
+
+def session_delete(store: HuntStore, cfg: HackbotConfig, target_id: str, actor: str) -> dict[str, Any]:
+    """Delete an actor session from Hackbot HQ."""
+    if not store.get_target(target_id):
+        raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
+    res = session_svc.delete_session(store, target_id, actor)
+    if not res.get("ok"):
+        raise ValueError(str(res.get("error") or "session not found"))
+    _mark(store, f"You deleted {res['actor']} session", target_id=target_id, actor=res["actor"])
+    return res
 
 
 def verify_web_policy(
@@ -804,6 +1007,61 @@ def forget(store: HuntStore, fact_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+def scrub_report(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:
+    """Re-run `redact_text()` with active session secrets on a candidate's stored report and drafts,
+    persist the scrubbed text to SQLite, and return the updated `secret_audit`."""
+    c = store.get_candidate(int(cand_id))
+    if c is None:
+        raise KeyError(f"candidate {cand_id} not found")
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    extra_secrets = store.active_session_secrets(str(c["target_id"]))
+    clean_title = redact_text(str(rep["title"] or ""), extra_secrets=extra_secrets)
+    clean_md = redact_text(str(rep["markdown"] or ""), extra_secrets=extra_secrets)
+    clean_polished_title = (
+        redact_text(str(rep["polished_title"]), extra_secrets=extra_secrets)
+        if rep["polished_title"] is not None
+        else None
+    )
+    clean_polished_md = (
+        redact_text(str(rep["polished_markdown"]), extra_secrets=extra_secrets)
+        if rep["polished_markdown"] is not None
+        else None
+    )
+    rid = str(rep["report_id"])
+    store.update_report_text(
+        rid,
+        title=clean_title,
+        markdown=clean_md,
+        polished_title=clean_polished_title,
+        polished_markdown=clean_polished_md,
+    )
+    for draft in store.list_drafts(int(cand_id)):
+        store.set_draft(
+            cand_id=int(cand_id),
+            run_id=str(draft["run_id"]),
+            title=redact_text(str(draft["title"] or ""), extra_secrets=extra_secrets),
+            markdown=redact_text(str(draft["markdown"] or ""), extra_secrets=extra_secrets),
+        )
+    effective_title = clean_polished_title if clean_polished_title is not None else clean_title
+    effective_md = clean_polished_md if clean_polished_md is not None else clean_md
+    audit = _audit_finding_secrets(title=effective_title, markdown=effective_md, extra_secrets=extra_secrets)
+    if audit["clean"] and (
+        str(rep["submit_note"] or "").startswith("Secret check blocked")
+        or str(rep["submit_note"] or "").startswith("Blocked before submission:")
+    ):
+        store.set_submit_note(rid, "")
+    _mark(store, "You scrubbed a report", cand_id=int(cand_id), clean=audit["clean"], issue_count=audit["issue_count"])
+    return {
+        "ok": True,
+        "cand_id": int(cand_id),
+        "report_id": rid,
+        "clean": audit["clean"],
+        "secret_audit": audit,
+    }
+
+
 _PLATFORM_SUBMIT_URLS = {
     "hackerone": "https://hackerone.com/{handle}/reports/new",
     "bugcrowd": "https://bugcrowd.com/engagements/{handle}/submissions/new",
@@ -818,9 +1076,12 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     rep = store.report_for(int(cand_id))
     if rep is None:
         raise ValueError("that candidate has no report")
+    c = store.get_candidate(int(cand_id))
     if action == "approve":
-        _title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
-        lint_res = lint_report_text(str(md or ""))
+        extra_secrets = store.active_session_secrets(str(c["target_id"])) if c else []
+        title = str(rep["polished_title"] or rep["title"] or "")
+        md = str(rep["polished_markdown"] or rep["markdown"] or "")
+        lint_res = lint_report_text(md, extra_secrets=extra_secrets)
         if not lint_res["ok"]:
             return {
                 "ok": False,
@@ -830,8 +1091,21 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
                 "issues": lint_res["issues"],
                 "issue_count": lint_res["issue_count"],
             }
+        audit = _audit_finding_secrets(title=title, markdown=md, extra_secrets=extra_secrets)
+        if not audit["clean"]:
+            return {
+                "ok": False,
+                "report_id": str(rep["report_id"]),
+                "operator_status": str(rep["operator_status"]),
+                "error": (
+                    f"Secret check blocked approval: {audit['issue_count']} unredacted secret(s) detected. "
+                    f"Run `hb hq scrub {int(cand_id)}` first."
+                ),
+                "issues": audit["issues"],
+                "issue_count": audit["issue_count"],
+                "secret_audit": audit,
+            }
     done = Filer(store, cfg).operator_action(str(rep["report_id"]), action, note=reason, url=url)
-    c = store.get_candidate(int(cand_id))
     superseded = 0
     if action == "dismiss" and reason and reason.strip():
         t = store.get_target(str(c["target_id"]))
@@ -927,14 +1201,16 @@ def edit_report(
         raise ValueError(f"report {rep['report_id']} was already filed; cannot edit")
     if title is None and markdown is None:
         raise ValueError("edit-report requires --title and/or --markdown")
+    c = store.get_candidate(int(cand_id))
+    extra_secrets = store.active_session_secrets(str(c["target_id"])) if c else []
     clean_title: str | None = None
     if title is not None:
-        clean_title = redact_text(title.strip())
+        clean_title = redact_text(title.strip(), extra_secrets=extra_secrets)
         if not clean_title:
             raise ValueError("title cannot be empty")
     clean_md: str | None = None
     if markdown is not None:
-        clean_md = redact_text(markdown)
+        clean_md = redact_text(markdown, extra_secrets=extra_secrets)
         if not clean_md.strip():
             raise ValueError("markdown cannot be empty")
     rid = str(rep["report_id"])
@@ -1171,6 +1447,8 @@ def add_web_target(
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
+    ev_score: float | None = None,
+    freshness_tier: str | None = None,
     program_id: str | None = None,
 ) -> dict[str, Any]:
     """Register a live web target (from catalog, scope import files, or manual scope)."""
@@ -1193,6 +1471,8 @@ def add_web_target(
         campaign_mode=campaign_mode,
         max_rps=max_rps,
         allow_self_lockout=allow_self_lockout,
+        ev_score=ev_score,
+        freshness_tier=freshness_tier,
         operator_ev=OPERATOR_EV,
         program_id=program_id,
     )

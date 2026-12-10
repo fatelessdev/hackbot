@@ -16,9 +16,10 @@
    - `mid_flow_actor_swap`
    - `role_escalation_handoff`
    - `stale_token_reuse`
-4. Volatile-Field-Masked Read-Back Oracle: reuses `_mask_volatile` / `body_signature` from `sweep.py`,
-   requires both `readback_before` and `readback_after` signatures to exist and differ (zero `return True`
-   fallback), and records verified breaks in `workflow_breaks` with valid `proof_flow_ids_json`.
+4. Volatile-Field-Masked Read-Back Oracle: reuses `ops.py` (`is_silent_noop`, `has_genuine_state_change`,
+   `diff_flows`) and `body_signature`, requires both `readback_before` and `readback_after` to exist and
+   differ (failing closed on unexpected 404 read-backs except `DELETE`), attaches `readback_diff`, and
+   records verified breaks in `workflow_breaks` with valid `proof_flow_ids_json`.
 """
 
 from __future__ import annotations
@@ -40,13 +41,16 @@ from hackbot.core.redact import CREDENTIAL_HEADERS
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, safe_json_loads
 from hackbot.surfaces.web.ops import (
-    _is_empty_200_noop,
+    diff_flows,
     extract_request_artifacts,
     extract_response_artifacts,
+    has_genuine_state_change,
+    is_privileged_actor as _is_privileged_actor,
+    is_silent_noop,
     normalize_artifact_value,
 )
 from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, _normal_path
-from hackbot.surfaces.web.sweep import _mask_volatile, body_signature, receipt_body
+from hackbot.surfaces.web.sweep import body_signature, receipt_body
 
 CallerFn = Callable[[str, str, str, Any, dict[str, str] | None], dict[str, Any]]
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -61,21 +65,6 @@ _KEEP_TEMPLATE_HEADERS = frozenset(
         "x-xsrf-token",
         "x-idempotency-key",
         "x-requested-with",
-    }
-)
-_PRIVILEGED_ACTORS = frozenset(
-    {
-        "admin",
-        "staff",
-        "moderator",
-        "mod",
-        "operator",
-        "superadmin",
-        "superuser",
-        "owner",
-        "manager",
-        "reviewer",
-        "approver",
     }
 )
 _JSON_PATH_TOKEN_RE = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
@@ -288,11 +277,46 @@ def _replace_url_query_param(url: str, param_name: str, new_value: str) -> str:
     return urlunparse((pu.scheme, pu.netloc, pu.path, pu.params, urlencode(new_pairs), pu.fragment))
 
 
-def _is_privileged_actor(actor: str) -> bool:
-    low = (actor or "").strip().lower()
-    if low in _PRIVILEGED_ACTORS:
-        return True
-    return any(tag in low for tag in ("admin", "staff", "super", "mod", "operator"))
+def _lookup_observed_get_readback_url(
+    store: HuntStore,
+    target_id: str,
+    recorded_id: str | None,
+    live_id: str | None,
+) -> str | None:
+    """Discover a real read-back GET URL from observed 2xx GET flows containing `recorded_id` and substitute `live_id`."""
+    if not recorded_id or not live_id:
+        return None
+    rows = store.conn.execute(
+        """
+        SELECT host, path_shape, flow_file_ref
+        FROM observations
+        WHERE target_id=? AND UPPER(method)='GET' AND status BETWEEN 200 AND 299
+        ORDER BY ts DESC, rowid DESC
+        LIMIT 200
+        """,
+        (target_id,),
+    ).fetchall()
+    for r in rows:
+        raw = _load_flow_raw(r["flow_file_ref"])
+        url = str(raw.get("url") or f"https://{r['host']}{r['path_shape']}")
+        if not url or _is_self_lockout_url(url):
+            continue
+        pu = urlparse(url)
+        segs = [s for s in pu.path.split("/") if s]
+        if recorded_id in segs:
+            new_segs = [live_id if s == recorded_id else s for s in segs]
+            new_path = "/" + "/".join(new_segs)
+            candidate = urlunparse((pu.scheme, pu.netloc, new_path, pu.params, pu.query, pu.fragment))
+            if not _is_self_lockout_url(candidate):
+                return candidate
+        if pu.query:
+            pairs = parse_qsl(pu.query, keep_blank_values=True)
+            if any(v == recorded_id for _, v in pairs):
+                new_pairs = [(k, live_id if v == recorded_id else v) for k, v in pairs]
+                candidate = urlunparse((pu.scheme, pu.netloc, pu.path, pu.params, urlencode(new_pairs), pu.fragment))
+                if not _is_self_lockout_url(candidate):
+                    return candidate
+    return None
 
 
 def _normalize_produced_artifacts(items: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -528,12 +552,10 @@ def stitch_from_observations(store: HuntStore, target_id: str, *, window: int = 
     for idx in range(len(candidates)):
         comp_nodes.setdefault(_find(idx), []).append(idx)
 
-    # Index existing graphs by root flow_id or name so growing DAGs update in place
+    # Index existing graphs strictly by Step 1 root flow_id so distinct workflow runs never overwrite each other
     existing_by_root_flow: dict[str, str] = {}
-    existing_by_name: dict[str, str] = {}
     for g in store.list_workflow_graphs(target_id):
         gid_old = str(g["graph_id"])
-        existing_by_name[str(g["name"])] = gid_old
         g_nodes = store.list_workflow_nodes(gid_old)
         if g_nodes:
             existing_by_root_flow[str(g_nodes[0]["flow_id"])] = gid_old
@@ -552,7 +574,7 @@ def stitch_from_observations(store: HuntStore, target_id: str, *, window: int = 
         name = " -> ".join(f"{c['method']} {c['path_shape']}" for c in ordered_cands[:6])[:160]
 
         root_flow_id = ordered_cands[0]["flow_id"]
-        matched_gid = existing_by_root_flow.get(root_flow_id) or existing_by_name.get(name)
+        matched_gid = existing_by_root_flow.get(root_flow_id)
 
         idx_to_node_id: dict[int, str] = {}
         nodes_payload: list[dict[str, Any]] = []
@@ -649,10 +671,13 @@ def _is_genuine_transition(
     *,
     readback_before: str | None = None,
     readback_after: str | None = None,
+    readback_after_status: int | None = None,
+    readback_content_type: str = "",
 ) -> tuple[bool, str, str]:
-    """Confirm a real 2xx state transition using volatile-field-masked read-back signatures.
+    """Confirm a real 2xx state transition using consolidated ops.py no-op and masked structural diff helpers.
 
-    Requires BOTH `readback_before` and `readback_after` to exist and have distinct `body_signature`s.
+    Requires BOTH `readback_before` and `readback_after` to exist and differ (failing closed on unexpected
+    404 read-backs, except `DELETE` verbs where a 404 after prior 2xx read-back confirms deletion).
     """
     if reply.get("ok") is False and reply.get("flow_id") is None:
         return False, "", ""
@@ -663,23 +688,21 @@ def _is_genuine_transition(
     if "EMPTY_200_NOOP" in signals:
         return False, "", ""
     body = receipt_body(reply)
-    if _is_empty_200_noop(method, status, body):
+    if is_silent_noop(method, status, body):
+        return False, "", ""
+    # Fail closed on unexpected 404 read-backs (except DELETE verbs, where 404 after prior 2xx confirms deletion).
+    if readback_after_status == 404:
+        if method.upper() == "DELETE" and readback_before is not None:
+            return True, body_signature(readback_before), "http_404_deleted"
         return False, "", ""
     if readback_before is None or readback_after is None:
         return False, "", ""
-    # Explicitly mask volatile fields (timestamps, nonces, ETags, versions) via sweep.py helpers.
     before_sig = body_signature(readback_before)
     after_sig = body_signature(readback_after)
     if before_sig == after_sig:
         return False, before_sig, after_sig
-    # Double-check parsed JSON with _mask_volatile directly if both are JSON
-    sb, sa = readback_before.strip(), readback_after.strip()
-    if sb[:1] in ("{", "[") and sa[:1] in ("{", "["):
-        try:
-            if _mask_volatile(json.loads(sb)) == _mask_volatile(json.loads(sa)):
-                return False, before_sig, after_sig
-        except (ValueError, TypeError):
-            pass
+    if not has_genuine_state_change(readback_before, readback_after, content_type=readback_content_type):
+        return False, before_sig, after_sig
     return True, before_sig, after_sig
 
 
@@ -856,27 +879,41 @@ def _is_waf_frozen(reply: dict[str, Any]) -> bool:
     return reply.get("ok") is False and str(reply.get("error") or "") == "waf_frozen"
 
 
+def _compute_readback_diff(
+    before_resp: dict[str, Any] | None,
+    after_resp: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if before_resp is None or after_resp is None:
+        return None
+    return diff_flows(before_resp, after_resp)
+
+
 def _readback(
     url: str | None,
     actor: str,
     caller: CallerFn,
     *,
     fallback_actor: str | None = None,
-) -> tuple[str | None, str | None, bool]:
+) -> tuple[str | None, str | None, bool, int | None, dict[str, Any] | None]:
     if not url or _is_self_lockout_url(url):
-        return None, None, False
+        return None, None, False, None, None
     resp = caller(actor, "GET", url, None, None)
     if _is_waf_frozen(resp):
-        return None, resp.get("flow_id"), True
-    if 200 <= int(resp.get("status", 0)) < 300:
-        return receipt_body(resp), resp.get("flow_id"), False
+        return None, resp.get("flow_id"), True, None, resp
+    status = int(resp.get("status", 0))
+    if 200 <= status < 300:
+        body = receipt_body(resp)
+        return body, resp.get("flow_id"), False, status, {**resp, "body": body}
     if fallback_actor and fallback_actor != actor:
         resp2 = caller(fallback_actor, "GET", url, None, None)
         if _is_waf_frozen(resp2):
-            return None, resp2.get("flow_id"), True
-        if 200 <= int(resp2.get("status", 0)) < 300:
-            return receipt_body(resp2), resp2.get("flow_id"), False
-    return None, resp.get("flow_id"), False
+            return None, resp2.get("flow_id"), True, None, resp2
+        status2 = int(resp2.get("status", 0))
+        if 200 <= status2 < 300:
+            body2 = receipt_body(resp2)
+            return body2, resp2.get("flow_id"), False, status2, {**resp2, "body": body2}
+        return None, resp2.get("flow_id"), False, status2, resp2
+    return None, resp.get("flow_id"), False, status, resp
 
 
 def _dedupe_flow_ids(flow_ids: list[str | None]) -> list[str]:
@@ -956,15 +993,21 @@ class WorkflowBreaker:
         root_node = nodes[0]
         last_node = nodes[-1]
         root_actor = str(root_node["actor_profile"] or owner_actor)
+        root_rb_hint = safe_json_loads(root_node.get("readback_hint_json"), {})
+        recorded_root_id = str(root_rb_hint.get("primary_id_value") or "").strip() or None
         mutations: list[dict[str, Any]] = []
         broken_signals: list[str] = []
         break_ids: list[str] = []
         waf_aborted = False
+        mint_failures = 0
 
         def _rb_url(ctx: BindingContext, target_node: dict[str, Any]) -> str | None:
             fid_val = ctx.primary_resource_id
             if readback_url_template and fid_val:
                 return readback_url_template.replace("{id}", fid_val)
+            observed_url = _lookup_observed_get_readback_url(self.store, target_id, recorded_root_id, fid_val)
+            if observed_url:
+                return observed_url
             bound_target_url, _, _ = ctx.bind_request(
                 target_node,
                 incoming_by_node.get(str(target_node["node_id"]), []),
@@ -1003,6 +1046,7 @@ class WorkflowBreaker:
 
         def _run_prefix(end_exclusive: int) -> tuple[BindingContext, list[str], list[str], bool]:
             """Execute nodes `0 .. end_exclusive - 1` with their recorded actors."""
+            nonlocal mint_failures
             ctx = BindingContext()
             flow_ids: list[str] = []
             actor_seq: list[str] = []
@@ -1023,7 +1067,11 @@ class WorkflowBreaker:
                 if _is_waf_frozen(r):
                     return ctx, flow_ids, actor_seq, True
                 if not (200 <= int(r.get("status", 0)) < 400):
+                    if idx == 0 and ctx.primary_resource_id is None:
+                        mint_failures += 1
                     return ctx, flow_ids, actor_seq, False
+                if idx == 0 and ctx.primary_resource_id is None:
+                    mint_failures += 1
             return ctx, flow_ids, actor_seq, False
 
         # 1. step_skip (requires >= 3 nodes): execute root -> skip intermediate -> execute final node directly
@@ -1031,7 +1079,7 @@ class WorkflowBreaker:
             ctx, p_flows, p_actors, waf_aborted = _run_prefix(1)
             if not waf_aborted and ctx.primary_resource_id:
                 rb_url = _rb_url(ctx, last_node)
-                rb_before, rb_before_fid, waf_aborted = _readback(
+                rb_before, rb_before_fid, waf_aborted, _, rb_before_resp = _readback(
                     rb_url, root_actor, caller, fallback_actor=str(last_node["actor_profile"])
                 )
                 if not waf_aborted:
@@ -1045,13 +1093,17 @@ class WorkflowBreaker:
                         caller=caller,
                     )
                     waf_aborted = _is_waf_frozen(s_final)
-                    rb_after, rb_after_fid = None, None
+                    rb_after, rb_after_fid, rb_after_status, rb_after_resp = None, None, None, None
                     if not waf_aborted:
-                        rb_after, rb_after_fid, waf_aborted = _readback(
+                        rb_after, rb_after_fid, waf_aborted, rb_after_status, rb_after_resp = _readback(
                             rb_url, root_actor, caller, fallback_actor=final_actor
                         )
                     broken, before_sig, after_sig = _is_genuine_transition(
-                        s_final, str(last_node["method"]), readback_before=rb_before, readback_after=rb_after
+                        s_final,
+                        str(last_node["method"]),
+                        readback_before=rb_before,
+                        readback_after=rb_after,
+                        readback_after_status=rb_after_status,
                     )
                     skipped_ids = {str(n["node_id"]) for n in nodes[1:-1]}
                     violated_edge = next(
@@ -1082,6 +1134,7 @@ class WorkflowBreaker:
                             "break_id": bid,
                             "status": s_final.get("status"),
                             "proof_flow_ids": proof_flows,
+                            "readback_diff": _compute_readback_diff(rb_before_resp, rb_after_resp),
                         }
                     )
 
@@ -1102,7 +1155,7 @@ class WorkflowBreaker:
                 )
                 waf_aborted = _is_waf_frozen(r2_first)
                 if not waf_aborted and 200 <= int(r2_first.get("status", 0)) < 300:
-                    rb_mid, rb_mid_fid, waf_aborted = _readback(
+                    rb_mid, rb_mid_fid, waf_aborted, _, rb_mid_resp = _readback(
                         rb_url2, root_actor, caller, fallback_actor=step2_actor
                     )
                     if not waf_aborted:
@@ -1115,13 +1168,17 @@ class WorkflowBreaker:
                             caller=caller,
                         )
                         waf_aborted = _is_waf_frozen(r2_second)
-                        rb_after2, rb_after2_fid = None, None
+                        rb_after2, rb_after2_fid, rb_after2_status, rb_after2_resp = None, None, None, None
                         if not waf_aborted:
-                            rb_after2, rb_after2_fid, waf_aborted = _readback(
+                            rb_after2, rb_after2_fid, waf_aborted, rb_after2_status, rb_after2_resp = _readback(
                                 rb_url2, root_actor, caller, fallback_actor=step2_actor
                             )
                         broken_ooo, before_sig2, after_sig2 = _is_genuine_transition(
-                            r2_second, str(step2["method"]), readback_before=rb_mid, readback_after=rb_after2
+                            r2_second,
+                            str(step2["method"]),
+                            readback_before=rb_mid,
+                            readback_after=rb_after2,
+                            readback_after_status=rb_after2_status,
                         )
                         proof_flows2 = _dedupe_flow_ids(
                             [*p_flows2, r2_first.get("flow_id"), rb_mid_fid, r2_second.get("flow_id"), rb_after2_fid]
@@ -1150,6 +1207,7 @@ class WorkflowBreaker:
                                 "first_status": r2_first.get("status"),
                                 "second_status": r2_second.get("status"),
                                 "proof_flow_ids": proof_flows2,
+                                "readback_diff": _compute_readback_diff(rb_mid_resp, rb_after2_resp),
                             }
                         )
 
@@ -1158,7 +1216,7 @@ class WorkflowBreaker:
             ctx3, p_flows3, p_actors3, waf_aborted = _run_prefix(len(nodes) - 1)
             if not waf_aborted and ctx3.primary_resource_id:
                 rb_url3 = _rb_url(ctx3, last_node)
-                rb_before3, rb_before3_fid, waf_aborted = _readback(
+                rb_before3, rb_before3_fid, waf_aborted, _, rb_before3_resp = _readback(
                     rb_url3, root_actor, caller, fallback_actor=str(last_node["actor_profile"])
                 )
                 if not waf_aborted:
@@ -1171,13 +1229,17 @@ class WorkflowBreaker:
                         caller=caller,
                     )
                     waf_aborted = _is_waf_frozen(s_rev)
-                    rb_after3, rb_after3_fid = None, None
+                    rb_after3, rb_after3_fid, rb_after3_status, rb_after3_resp = None, None, None, None
                     if not waf_aborted:
-                        rb_after3, rb_after3_fid, waf_aborted = _readback(
+                        rb_after3, rb_after3_fid, waf_aborted, rb_after3_status, rb_after3_resp = _readback(
                             rb_url3, root_actor, caller, fallback_actor=str(last_node["actor_profile"])
                         )
                     broken_rev, before_sig3, after_sig3 = _is_genuine_transition(
-                        s_rev, str(last_node["method"]), readback_before=rb_before3, readback_after=rb_after3
+                        s_rev,
+                        str(last_node["method"]),
+                        readback_before=rb_before3,
+                        readback_after=rb_after3,
+                        readback_after_status=rb_after3_status,
                     )
                     proof_flows3 = _dedupe_flow_ids([*p_flows3, rb_before3_fid, s_rev.get("flow_id"), rb_after3_fid])
                     violated_edge3 = next(
@@ -1204,6 +1266,7 @@ class WorkflowBreaker:
                             "actor": revoked_actor,
                             "status": s_rev.get("status"),
                             "proof_flow_ids": proof_flows3,
+                            "readback_diff": _compute_readback_diff(rb_before3_resp, rb_after3_resp),
                         }
                     )
 
@@ -1212,7 +1275,7 @@ class WorkflowBreaker:
             ctx4, p_flows4, p_actors4, waf_aborted = _run_prefix(len(nodes) - 1)
             if not waf_aborted and ctx4.primary_resource_id:
                 rb_url4 = _rb_url(ctx4, last_node)
-                rb_before4, rb_before4_fid, waf_aborted = _readback(
+                rb_before4, rb_before4_fid, waf_aborted, _, rb_before4_resp = _readback(
                     rb_url4, root_actor, caller, fallback_actor=str(last_node["actor_profile"])
                 )
                 if not waf_aborted:
@@ -1225,13 +1288,17 @@ class WorkflowBreaker:
                         caller=caller,
                     )
                     waf_aborted = _is_waf_frozen(s_swap)
-                    rb_after4, rb_after4_fid = None, None
+                    rb_after4, rb_after4_fid, rb_after4_status, rb_after4_resp = None, None, None, None
                     if not waf_aborted:
-                        rb_after4, rb_after4_fid, waf_aborted = _readback(
+                        rb_after4, rb_after4_fid, waf_aborted, rb_after4_status, rb_after4_resp = _readback(
                             rb_url4, root_actor, caller, fallback_actor=str(last_node["actor_profile"])
                         )
                     broken_swap, before_sig4, after_sig4 = _is_genuine_transition(
-                        s_swap, str(last_node["method"]), readback_before=rb_before4, readback_after=rb_after4
+                        s_swap,
+                        str(last_node["method"]),
+                        readback_before=rb_before4,
+                        readback_after=rb_after4,
+                        readback_after_status=rb_after4_status,
                     )
                     proof_flows4 = _dedupe_flow_ids([*p_flows4, rb_before4_fid, s_swap.get("flow_id"), rb_after4_fid])
                     violated_edge4 = next(
@@ -1259,6 +1326,7 @@ class WorkflowBreaker:
                             "probe": probe_actor,
                             "status": s_swap.get("status"),
                             "proof_flow_ids": proof_flows4,
+                            "readback_diff": _compute_readback_diff(rb_before4_resp, rb_after4_resp),
                         }
                     )
 
@@ -1281,7 +1349,7 @@ class WorkflowBreaker:
                 ctx5, p_flows5, p_actors5, waf_aborted = _run_prefix(priv_idx)
                 if not waf_aborted and ctx5.primary_resource_id:
                     rb_url5 = _rb_url(ctx5, priv_node)
-                    rb_before5, rb_before5_fid, waf_aborted = _readback(
+                    rb_before5, rb_before5_fid, waf_aborted, _, rb_before5_resp = _readback(
                         rb_url5, root_actor, caller, fallback_actor=str(priv_node["actor_profile"])
                     )
                     if not waf_aborted:
@@ -1294,13 +1362,17 @@ class WorkflowBreaker:
                             caller=caller,
                         )
                         waf_aborted = _is_waf_frozen(s_esc)
-                        rb_after5, rb_after5_fid = None, None
+                        rb_after5, rb_after5_fid, rb_after5_status, rb_after5_resp = None, None, None, None
                         if not waf_aborted:
-                            rb_after5, rb_after5_fid, waf_aborted = _readback(
+                            rb_after5, rb_after5_fid, waf_aborted, rb_after5_status, rb_after5_resp = _readback(
                                 rb_url5, root_actor, caller, fallback_actor=str(priv_node["actor_profile"])
                             )
                         broken_esc, before_sig5, after_sig5 = _is_genuine_transition(
-                            s_esc, str(priv_node["method"]), readback_before=rb_before5, readback_after=rb_after5
+                            s_esc,
+                            str(priv_node["method"]),
+                            readback_before=rb_before5,
+                            readback_after=rb_after5,
+                            readback_after_status=rb_after5_status,
                         )
                         violated_edge5 = next(
                             (
@@ -1334,6 +1406,7 @@ class WorkflowBreaker:
                                 "tested_actor": low_actor,
                                 "status": s_esc.get("status"),
                                 "proof_flow_ids": proof_flows5,
+                                "readback_diff": _compute_readback_diff(rb_before5_resp, rb_after5_resp),
                             }
                         )
 
@@ -1347,7 +1420,7 @@ class WorkflowBreaker:
             ctx6, p_flows6, p_actors6, waf_aborted = _run_prefix(prefix_len)
             if not waf_aborted and ctx6.primary_resource_id and ctx6.stale_tokens:
                 rb_url6 = _rb_url(ctx6, target_node)
-                rb_before6, rb_before6_fid, waf_aborted = _readback(
+                rb_before6, rb_before6_fid, waf_aborted, _, rb_before6_resp = _readback(
                     rb_url6, root_actor, caller, fallback_actor=target_actor
                 )
                 if not waf_aborted:
@@ -1361,13 +1434,17 @@ class WorkflowBreaker:
                         override_tokens=dict(ctx6.stale_tokens),
                     )
                     waf_aborted = _is_waf_frozen(s_stale)
-                    rb_after6, rb_after6_fid = None, None
+                    rb_after6, rb_after6_fid, rb_after6_status, rb_after6_resp = None, None, None, None
                     if not waf_aborted:
-                        rb_after6, rb_after6_fid, waf_aborted = _readback(
+                        rb_after6, rb_after6_fid, waf_aborted, rb_after6_status, rb_after6_resp = _readback(
                             rb_url6, root_actor, caller, fallback_actor=target_actor
                         )
                     broken_stale, before_sig6, after_sig6 = _is_genuine_transition(
-                        s_stale, str(target_node["method"]), readback_before=rb_before6, readback_after=rb_after6
+                        s_stale,
+                        str(target_node["method"]),
+                        readback_before=rb_before6,
+                        readback_after=rb_after6,
+                        readback_after_status=rb_after6_status,
                     )
                     violated_edge6 = next(
                         (
@@ -1400,8 +1477,28 @@ class WorkflowBreaker:
                             "stale_classes": sorted(ctx6.stale_tokens.keys()),
                             "status": s_stale.get("status"),
                             "proof_flow_ids": proof_flows6,
+                            "readback_diff": _compute_readback_diff(rb_before6_resp, rb_after6_resp),
                         }
                     )
+
+        if not waf_aborted and not mutations and mint_failures > 0:
+            self.store.update_workflow_graph_status(workflow_id, "mint_failed")
+            return {
+                "ok": False,
+                "status": "mint_failed",
+                "error": "Step 1 minting returned no primary resource ID; no mutations executed",
+                "graph_id": workflow_id,
+                "workflow_id": workflow_id,
+                "name": str(graph["name"]),
+                "actors": graph["actors"],
+                "step_count": len(nodes),
+                "edge_count": len(edges),
+                "broken": False,
+                "signals": [],
+                "break_ids": [],
+                "mutations": [],
+                "waf_aborted": False,
+            }
 
         new_status = "broken" if broken_signals else "checked"
         self.store.update_workflow_graph_status(workflow_id, new_status)
@@ -1418,6 +1515,7 @@ class WorkflowBreaker:
 
         return {
             "ok": True,
+            "status": new_status,
             "graph_id": workflow_id,
             "workflow_id": workflow_id,
             "name": str(graph["name"]),

@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import threading
 import time
@@ -45,10 +46,10 @@ from hackbot.surfaces.web.browse import BrowserABroker
 from hackbot.surfaces.web.driver import compile_surface_dossier
 from hackbot.surfaces.web.evidence_index import merge_evidence_index
 from hackbot.surfaces.web.proxy import (
-    WebScopeProxy,
+    EphemeralWebScopeProxy,
     probe_proxy_url_sync,
     proxy_env_vars,
-    proxy_state_path,
+    read_proxy_state,
     validate_proxy_ca_bundle,
     validate_proxy_url,
 )
@@ -344,8 +345,8 @@ def _run_passive_cmd(
         capture_output=True,
         text=True,
         timeout=timeout_s,
-        check=False,
         env=env,
+        check=False,
     )
     return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
 
@@ -437,96 +438,6 @@ def _katana_scope_args(base: str, checker: ScopeChecker) -> list[str]:
             seen_cos.add(pat)
             args.extend(["-cos", pat])
     return args
-
-
-@contextlib.contextmanager
-def _stage0_katana_proxy(
-    store: "HuntStore",
-    cfg: "HackbotConfig",
-    target_id: str,
-    *,
-    allow_local_fixture_scope: bool,
-) -> Iterator[tuple[str, dict[str, str]]]:
-    """Ensure a live `WebScopeProxy` is available for Stage-0 `katana` requests, reusing an active one if present.
-
-    Reused state comes from the host-owned `<var_dir>/proxies/<target_id>.json` (Stitch PR #10) and is accepted
-    only if `validate_proxy_url` (loopback http) and `validate_proxy_ca_bundle` (host CA dir) both pass."""
-    state_file = proxy_state_path(cfg, target_id)
-    if state_file.is_file() and not state_file.is_symlink():
-        state = safe_json_loads(state_file.read_text(encoding="utf-8", errors="replace"), {})
-        existing_url = str((state or {}).get("proxy_url") or "").strip()
-        existing_ca = str((state or {}).get("ca_bundle") or "").strip()
-        try:
-            if existing_url:
-                validate_proxy_url(existing_url)
-            if existing_ca:
-                existing_ca = str(validate_proxy_ca_bundle(cfg, existing_ca))
-        except ValueError:
-            existing_url = ""
-        if existing_url:
-            ok, _reason = probe_proxy_url_sync(existing_url, timeout_s=1.0)
-            if ok:
-                env = dict(os.environ)
-                env.update(
-                    proxy_env_vars(
-                        existing_url,
-                        existing_ca,
-                        allow_local_fixture_scope=allow_local_fixture_scope,
-                    )
-                )
-                yield existing_url, env
-                return
-
-    proxy = WebScopeProxy(
-        store,
-        cfg,
-        target_id,
-        host="127.0.0.1",
-        port=0,
-        allow_local_fixture_scope=allow_local_fixture_scope,
-    )
-    ready = threading.Event()
-    holder: dict[str, Any] = {}
-    loop = asyncio.new_event_loop()
-
-    def _bg() -> None:
-        asyncio.set_event_loop(loop)
-
-        async def _main() -> None:
-            try:
-                holder["info"] = await proxy.start()
-                holder["stop_evt"] = asyncio.Event()
-            except Exception as exc:
-                holder["error"] = exc
-                ready.set()
-                return
-            ready.set()
-            await holder["stop_evt"].wait()
-            await proxy.stop()
-
-        try:
-            loop.run_until_complete(_main())
-        finally:
-            loop.close()
-
-    thread = threading.Thread(target=_bg, daemon=True, name=f"stage0-katana-proxy-{target_id}")
-    thread.start()
-    if not ready.wait(timeout=5.0):
-        raise RuntimeError("timed out starting temporary WebScopeProxy for katana")
-    if "error" in holder:
-        thread.join(timeout=2.0)
-        raise RuntimeError(f"failed to start WebScopeProxy for katana: {holder['error']}")
-
-    try:
-        env = dict(os.environ)
-        env.update(proxy.env())
-        yield proxy.url, env
-    finally:
-        stop_evt = holder.get("stop_evt")
-        if stop_evt is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(stop_evt.set)
-        thread.join(timeout=5.0)
 
 
 def _extra_bin_ro_binds(bin_path: str, cfg: "HackbotConfig") -> list[tuple[str, str]]:
@@ -633,12 +544,14 @@ def _probe_hosts_pd_httpx(
     *,
     req_headers: dict[str, str],
     rate_limit: int,
+    proxy_url: str | None = None,
+    proxy_env: dict[str, str] | None = None,
     timeout_s: float = 25.0,
     allow_local_fixture_scope: bool = False,
     upstream_transport: UpstreamTransportConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
-    to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
+    through `WebScopeProxy` to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
     if not urls:
         return []
     argv = [
@@ -660,16 +573,20 @@ def _probe_hosts_pd_httpx(
     ]
     if not allow_local_fixture_scope:
         argv.extend(["-deny", _PD_HTTPX_DENY_CIDRS])
-    if upstream_transport is not None:
+    if proxy_url:
+        argv.extend(["-http-proxy", proxy_url])
+    elif upstream_transport is not None:
         argv.extend(build_pd_httpx_flags(upstream_transport))
     for hk, hv in req_headers.items():
         argv.extend(["-H", f"{hk}: {hv}"])
+    env = {**os.environ, **proxy_env} if proxy_env else None
     proc = subprocess.run(
         argv,
         input="\n".join(urls) + "\n",
         capture_output=True,
         text=True,
         timeout=timeout_s,
+        env=env,
         check=False,
     )
     out: list[dict[str, Any]] = []
@@ -705,39 +622,10 @@ def collect_live_stage0(
     max_seed_pages: int = 3,
     max_well_known: int = 12,
     max_js_mirror: int = 30,
+    require_existing_proxy: bool = False,
 ) -> dict[str, Any]:
     """Run 0-LLM-token deterministic Stage-0 collection into `<shared>/` + SQLite + twin sidecars."""
-    from hackbot.gateway.http_pool import GatewayHttpPool
-
-    with GatewayHttpPool(
-        allow_local_fixture_scope=allow_local_fixture_scope,
-        upstream_transport=cfg.upstream_transport(),
-    ) as http_pool:
-        return _collect_live_stage0_impl(
-            store,
-            cfg,
-            target_id,
-            http_pool=http_pool,
-            allow_local_fixture_scope=allow_local_fixture_scope,
-            enable_network=enable_network,
-            max_seed_pages=max_seed_pages,
-            max_well_known=max_well_known,
-            max_js_mirror=max_js_mirror,
-        )
-
-
-def _collect_live_stage0_impl(
-    store: "HuntStore",
-    cfg: "HackbotConfig",
-    target_id: str,
-    *,
-    http_pool: Any,
-    allow_local_fixture_scope: bool = False,
-    enable_network: bool = True,
-    max_seed_pages: int = 3,
-    max_well_known: int = 12,
-    max_js_mirror: int = 30,
-) -> dict[str, Any]:
+    import httpx
     from hackbot.core.paths import SafePathError, safe_mkdir, safe_read_text, safe_write_text
 
     t = store.get_target(target_id)
@@ -800,6 +688,22 @@ def _collect_live_stage0_impl(
         )
         enable_network = False
 
+    ephemeral_proxy: EphemeralWebScopeProxy | None = None
+    proxy_http_client: httpx.Client | None = None
+    active_proxy_url = ""
+    active_ca_bundle: Path | None = None
+    active_proxy_env: dict[str, str] = {}
+    active_allow_local = bool(allow_local_fixture_scope)
+
+    def _fail_proxy_dead(proxy_url: str, reason: str) -> None:
+        store.append_event(
+            "web_proxy_dead",
+            {"target_id": target_id, "proxy_url": proxy_url, "reason": reason, "via": "stage0"},
+        )
+        raise RuntimeError(
+            f"web_proxy_dead: scope proxy {proxy_url or '(missing)'} for target {target_id} is not reachable ({reason})"
+        )
+
     def _safe_http_get(url: str) -> dict[str, Any] | None:
         if not checker.check_url(url).allowed:
             return None
@@ -807,479 +711,549 @@ def _collect_live_stage0_impl(
         if is_metadata_or_link_local_host(target_host):
             unknowns.append(f"blocked link-local/metadata host for {url}")
             return None
-        resolved_ips: list[str] | None = None
-        if not allow_local_fixture_scope:
+        if not active_allow_local:
             if transport_cfg.uses_remote_proxy_dns:
                 if is_literal_private_or_metadata_host(target_host):
                     unknowns.append(f"blocked literal private host for {url}")
                     return None
             else:
                 try:
-                    _, _, resolved_ips = http_pool.dns_cache.resolve_url(url, allow_local_fixture_scope=False)
+                    verify_resolved_host_public(url)
                 except Exception as exc:
                     unknowns.append(f"blocked non-public host for {url}: {exc}")
                     return None
+        if proxy_http_client is None:
+            unknowns.append(f"web_proxy_dead: refusing direct HTTP GET for {url}")
+            return None
         try:
-            headers = {"User-Agent": cfg.recon_user_agent, **req_headers}
-            return http_pool.request(
-                "GET",
-                url,
-                headers,
-                None,
-                timeout_s=min(cfg.http_timeout_seconds, 12.0),
-                resolved_ips=resolved_ips,
-                allow_local_fixture_scope=allow_local_fixture_scope,
-                upstream_transport=transport_cfg,
-            )
+            headers = {"User-Agent": cfg.recon_user_agent, "X-HB-Actor": "unauth", **req_headers}
+            resp = proxy_http_client.get(url, headers=headers)
+            return {
+                "status": int(resp.status_code),
+                "headers": dict(resp.headers.items()),
+                "content_type": str(resp.headers.get("content-type") or ""),
+                "body": resp.text,
+                "flow_id": str(resp.headers.get("x-hb-flow-id") or "").strip(),
+            }
         except Exception as exc:
             unknowns.append(f"http GET {url} failed: {exc}")
             return None
 
-    if enable_network:
-        # 1. Passive subdomain discovery ONLY on wildcard scopes (`*.example.com`, never exact-host or loopback)
-        public_wildcards = [d for d in wildcard_domains if not _is_loopback_host(d)]
-        public_domains = list(dict.fromkeys([*public_wildcards, *[h for h in seed_hosts if not _is_loopback_host(h)]]))
-        subfinder = _resolve_bin(cfg.subfinder_bin)
-        if subfinder and public_wildcards:
-            for dom in public_wildcards[:2]:
+    try:
+        if enable_network:
+            pstate = read_proxy_state(cfg, target_id)
+            if pstate is not None:
+                active_proxy_url = str(pstate.get("proxy_url") or "").strip()
+                if not active_proxy_url:
+                    _fail_proxy_dead("", "corrupt or empty proxy state")
                 try:
-                    for host in _run_passive_cmd([subfinder, "-silent", "-d", dom])[:100]:
-                        if checker.check_url(f"https://{host}").allowed and host not in discovered_hosts:
-                            discovered_hosts.append(host)
-                except Exception as exc:
-                    unknowns.append(f"subfinder failed on {dom}: {exc}")
-        elif public_wildcards and not subfinder:
-            unknowns.append("subfinder not available: passive subdomain discovery skipped")
-
-        gau = _resolve_bin(cfg.gau_bin)
-        if gau and public_domains:
-            for dom in public_domains[:2]:
-                try:
-                    for raw_u in _run_passive_cmd([gau, "--subs", "--threads", "2", dom])[:200]:
-                        if not checker.check_url(raw_u).allowed:
-                            continue
-                        pu = urlparse(raw_u)
-                        path = pu.path or "/"
-                        if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
-                            discovered_js_urls.append(raw_u)
-                        elif path not in discovered_routes and not path.endswith((".png", ".jpg", ".svg", ".css", ".woff2", ".ico")):
-                            discovered_routes.append(path)
-                except Exception as exc:
-                    unknowns.append(f"gau failed on {dom}: {exc}")
-
-        # 1b. Live host & Wappalyzer tech probing via `pd-httpx` (strictly pre-filtered by ScopeChecker + public-IP SSRF guard)
-        pd_httpx = _resolve_bin(cfg.pd_httpx_bin)
-        probe_candidates: list[str] = []
-        for u in seed_urls[:10]:
-            if u not in probe_candidates:
-                probe_candidates.append(u)
-        for h in discovered_hosts[:50]:
-            hu = f"https://{h}"
-            if hu not in probe_candidates and not any((urlparse(x).hostname or "").lower() == h for x in probe_candidates):
-                probe_candidates.append(hu)
-        safe_probe_urls: list[str] = []
-        for pu in probe_candidates:
-            if not checker.check_url(pu).allowed:
-                continue
-            pu_host = (urlparse(pu).hostname or "").strip().strip("[]")
-            if is_metadata_or_link_local_host(pu_host):
-                continue
-            if not allow_local_fixture_scope:
-                if transport_cfg.uses_remote_proxy_dns:
-                    if is_literal_private_or_metadata_host(pu_host):
-                        continue
-                else:
+                    validate_proxy_url(active_proxy_url)
+                except ValueError as exc:
+                    _fail_proxy_dead(active_proxy_url, str(exc))
+                alive, reason = probe_proxy_url_sync(active_proxy_url)
+                if not alive:
+                    _fail_proxy_dead(active_proxy_url, reason)
+                ca_raw = str(pstate.get("ca_bundle") or "").strip()
+                if ca_raw:
                     try:
-                        verify_resolved_host_public(pu)
-                    except Exception:
-                        continue
-            safe_probe_urls.append(pu)
-        if pd_httpx and safe_probe_urls:
-            is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
-            rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
-            try:
-                live_hosts = _probe_hosts_pd_httpx(
-                    pd_httpx,
-                    safe_probe_urls,
-                    req_headers=req_headers,
-                    rate_limit=rl,
+                        active_ca_bundle = validate_proxy_ca_bundle(cfg, ca_raw)
+                    except ValueError as exc:
+                        _fail_proxy_dead(active_proxy_url, str(exc))
+                if pstate.get("allow_local_fixture_scope"):
+                    active_allow_local = True
+            elif require_existing_proxy:
+                _fail_proxy_dead("", "missing proxy state")
+            else:
+                ephemeral_proxy = EphemeralWebScopeProxy(
+                    store,
+                    cfg,
+                    target_id,
                     allow_local_fixture_scope=allow_local_fixture_scope,
                     upstream_transport=transport_cfg,
                 )
-                tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
-                tech_stack = sorted(tech_set)[:40]
-                for row in live_hosts:
-                    lu = str(row.get("url") or "").rstrip("/")
-                    if lu and lu not in seed_urls and checker.check_url(lu).allowed and 200 <= int(row.get("status") or 0) < 400:
-                        seed_urls.append(lu)
-            except Exception as exc:
-                unknowns.append(f"pd-httpx live probe failed: {exc}")
+                try:
+                    info = ephemeral_proxy.start()
+                except Exception as exc:
+                    _fail_proxy_dead("", str(exc))
+                active_proxy_url = str(info.get("proxy_url") or ephemeral_proxy.url).strip()
+                active_ca_bundle = ephemeral_proxy.ca_bundle
+                alive, reason = probe_proxy_url_sync(active_proxy_url)
+                if not alive:
+                    _fail_proxy_dead(active_proxy_url, reason)
 
-        # 2. Curated .well-known & API schema probes (strictly scoped, respectful pacing on public hosts)
-        captured_pages: list[dict[str, Any]] = []
-        pages_dir = shared / "site-repo" / "pages"
-        api_dir = shared / "site-repo" / "api"
+            if active_ca_bundle is None or not active_ca_bundle.is_file():
+                fallback_ca = cfg.data_dir / "proxy-ca" / "ca-bundle.pem"
+                if fallback_ca.is_file():
+                    active_ca_bundle = fallback_ca
 
-        def _save_captured_page(
-            final_u: str,
-            status_code: int,
-            body_text: str,
-            content_type: str = "",
-            *,
-            structured_spec: bool = False,
-        ) -> None:
-            if not body_text or len(captured_pages) >= 25:
-                return
-            path_part = urlparse(final_u).path or "/"
-            if any(p["path"] == path_part for p in captured_pages):
-                return
-            slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", path_part.strip("/")) or "index"
-            ct_low = content_type.lower()
-            if "json" in ct_low or body_text.lstrip().startswith(("{", "[")):
-                ext = ".json"
-            elif path_part.lower().endswith(".xml") or "xml" in ct_low:
-                ext = ".xml"
-            elif path_part.lower().endswith(".txt") or "text/plain" in ct_low:
-                ext = ".txt"
-            else:
-                ext = ".html"
-            base_slug = slug[:80]
-            fname = base_slug if base_slug.lower().endswith(ext) else f"{base_slug}{ext}"
-            content_to_write = body_text if structured_spec else body_text[:131_072]
-            out_file = safe_write_text(shared, pages_dir / fname, content_to_write, encoding="utf-8", errors="replace")
-            captured_pages.append(
-                {
-                    "path": path_part,
-                    "url": final_u,
-                    "status": status_code,
-                    "bytes": len(body_text.encode("utf-8", errors="replace")),
-                    "file": str(out_file.relative_to(shared.resolve())),
-                }
+            verify_arg: ssl.SSLContext | bool = (
+                ssl.create_default_context(cafile=str(active_ca_bundle))
+                if (active_ca_bundle and active_ca_bundle.is_file())
+                else True
+            )
+            active_proxy_env = proxy_env_vars(
+                active_proxy_url,
+                active_ca_bundle if active_ca_bundle is not None else Path(""),
+                allow_local_fixture_scope=active_allow_local,
+            )
+            if active_ca_bundle is None or not active_ca_bundle.is_file():
+                for k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+                    active_proxy_env.pop(k, None)
+
+            proxy_http_client = httpx.Client(
+                proxy=active_proxy_url,
+                verify=verify_arg,
+                follow_redirects=False,
+                timeout=min(cfg.http_timeout_seconds, 12.0),
+                trust_env=False,
             )
 
-        robots_entrypages: list[str] = []
-        for base in seed_urls[:2]:
-            is_local = _is_loopback_host(urlparse(base).hostname or "")
-            for wk_path in _WELL_KNOWN_PATHS[:max_well_known]:
-                wk_url = base.rstrip("/") + wk_path
-                resp = _safe_http_get(wk_url)
-                if resp is None:
-                    continue
-                status = int(resp.get("status") or 0)
-                body = str(resp.get("body") or "")
-                if 200 <= status < 300 and body.strip():
-                    fid = _persist_http_obs(store, cfg, target_id, wk_url, "GET", req_headers, resp)
-                    well_known_hits.append({"url": wk_url, "status": status, "flow_id": fid, "bytes": len(body)})
-                    if wk_path not in discovered_routes:
-                        discovered_routes.append(wk_path)
-                    ct_hdr = str(resp.get("content_type") or "") or next(
-                        (str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"),
-                        "",
-                    )
-                    is_spec = False
-                    openapi_parsed = _parse_openapi_spec(body)
-                    oidc_parsed = None if openapi_parsed else _parse_oidc_discovery(body)
-                    jwks_parsed = None if (openapi_parsed or oidc_parsed) else _parse_jwks(body)
-                    sm_urls = [] if (openapi_parsed or oidc_parsed or jwks_parsed) else _parse_xml_sitemap(body)
+            # 1. Passive subdomain discovery ONLY on wildcard scopes (`*.example.com`, never exact-host or loopback)
+            public_wildcards = [d for d in wildcard_domains if not _is_loopback_host(d)]
+            public_domains = list(dict.fromkeys([*public_wildcards, *[h for h in seed_hosts if not _is_loopback_host(h)]]))
+            subfinder = _resolve_bin(cfg.subfinder_bin)
+            if subfinder and public_wildcards:
+                for dom in public_wildcards[:2]:
+                    try:
+                        for host in _run_passive_cmd([subfinder, "-silent", "-d", dom])[:100]:
+                            if checker.check_url(f"https://{host}").allowed and host not in discovered_hosts:
+                                discovered_hosts.append(host)
+                    except Exception as exc:
+                        unknowns.append(f"subfinder failed on {dom}: {exc}")
+            elif public_wildcards and not subfinder:
+                unknowns.append("subfinder not available: passive subdomain discovery skipped")
 
-                    if openapi_parsed is not None:
-                        is_spec = True
-                        parsed_openapi_specs.append(openapi_parsed)
-                        spec_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", wk_path.strip("/")) or "openapi"
-                        if not spec_slug.lower().endswith(".json"):
-                            spec_slug += ".json"
-                        safe_write_text(shared, api_dir / f"stage0-{spec_slug}", body, encoding="utf-8", errors="replace")
-                        safe_write_text(
-                            shared,
-                            api_dir / "openapi-stage0.json",
-                            json.dumps(
-                                {
-                                    "source_url": wk_url,
-                                    "routes": openapi_parsed["routes"],
-                                    "operations": openapi_parsed["operations"],
-                                },
-                                indent=2,
-                                ensure_ascii=True,
-                            )
-                            + "\n",
-                            encoding="utf-8",
+            gau = _resolve_bin(cfg.gau_bin)
+            if gau and public_domains:
+                for dom in public_domains[:2]:
+                    try:
+                        for raw_u in _run_passive_cmd([gau, "--subs", "--threads", "2", dom])[:200]:
+                            if not checker.check_url(raw_u).allowed:
+                                continue
+                            pu = urlparse(raw_u)
+                            path = pu.path or "/"
+                            if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
+                                discovered_js_urls.append(raw_u)
+                            elif path not in discovered_routes and not path.endswith((".png", ".jpg", ".svg", ".css", ".woff2", ".ico")):
+                                discovered_routes.append(path)
+                    except Exception as exc:
+                        unknowns.append(f"gau failed on {dom}: {exc}")
+
+            # 1b. Live host & Wappalyzer tech probing via `pd-httpx` (strictly routed through WebScopeProxy)
+            pd_httpx = _resolve_bin(cfg.pd_httpx_bin)
+            probe_candidates: list[str] = []
+            for u in seed_urls[:10]:
+                if u not in probe_candidates:
+                    probe_candidates.append(u)
+            for h in discovered_hosts[:50]:
+                hu = f"https://{h}"
+                if hu not in probe_candidates and not any((urlparse(x).hostname or "").lower() == h for x in probe_candidates):
+                    probe_candidates.append(hu)
+            safe_probe_urls: list[str] = []
+            for pu in probe_candidates:
+                if not checker.check_url(pu).allowed:
+                    continue
+                pu_host = (urlparse(pu).hostname or "").strip().strip("[]")
+                if is_metadata_or_link_local_host(pu_host):
+                    continue
+                if not active_allow_local:
+                    if transport_cfg.uses_remote_proxy_dns:
+                        if is_literal_private_or_metadata_host(pu_host):
+                            continue
+                    else:
+                        try:
+                            verify_resolved_host_public(pu)
+                        except Exception:
+                            continue
+                safe_probe_urls.append(pu)
+            if pd_httpx and safe_probe_urls:
+                is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
+                rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+                try:
+                    live_hosts = _probe_hosts_pd_httpx(
+                        pd_httpx,
+                        safe_probe_urls,
+                        req_headers=req_headers,
+                        rate_limit=rl,
+                        proxy_url=active_proxy_url,
+                        proxy_env=active_proxy_env,
+                        allow_local_fixture_scope=active_allow_local,
+                    )
+                    tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
+                    tech_stack = sorted(tech_set)[:40]
+                    for row in live_hosts:
+                        lu = str(row.get("url") or "").rstrip("/")
+                        if lu and lu not in seed_urls and checker.check_url(lu).allowed and 200 <= int(row.get("status") or 0) < 400:
+                            seed_urls.append(lu)
+                except Exception as exc:
+                    unknowns.append(f"pd-httpx live probe failed: {exc}")
+
+            # 2. Curated .well-known & API schema probes (strictly scoped through WebScopeProxy)
+            captured_pages: list[dict[str, Any]] = []
+            pages_dir = shared / "site-repo" / "pages"
+            api_dir = shared / "site-repo" / "api"
+
+            def _save_captured_page(
+                final_u: str,
+                status_code: int,
+                body_text: str,
+                content_type: str = "",
+                *,
+                structured_spec: bool = False,
+            ) -> None:
+                if not body_text or len(captured_pages) >= 25:
+                    return
+                path_part = urlparse(final_u).path or "/"
+                if any(p["path"] == path_part for p in captured_pages):
+                    return
+                slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", path_part.strip("/")) or "index"
+                ct_low = content_type.lower()
+                if "json" in ct_low or body_text.lstrip().startswith(("{", "[")):
+                    ext = ".json"
+                elif path_part.lower().endswith(".xml") or "xml" in ct_low:
+                    ext = ".xml"
+                elif path_part.lower().endswith(".txt") or "text/plain" in ct_low:
+                    ext = ".txt"
+                else:
+                    ext = ".html"
+                base_slug = slug[:80]
+                fname = base_slug if base_slug.lower().endswith(ext) else f"{base_slug}{ext}"
+                content_to_write = body_text if structured_spec else body_text[:131_072]
+                out_file = safe_write_text(shared, pages_dir / fname, content_to_write, encoding="utf-8", errors="replace")
+                captured_pages.append(
+                    {
+                        "path": path_part,
+                        "url": final_u,
+                        "status": status_code,
+                        "bytes": len(body_text.encode("utf-8", errors="replace")),
+                        "file": str(out_file.relative_to(shared.resolve())),
+                    }
+                )
+
+            robots_entrypages: list[str] = []
+            for base in seed_urls[:2]:
+                is_local = _is_loopback_host(urlparse(base).hostname or "")
+                for wk_path in _WELL_KNOWN_PATHS[:max_well_known]:
+                    wk_url = base.rstrip("/") + wk_path
+                    resp = _safe_http_get(wk_url)
+                    if resp is None:
+                        continue
+                    status = int(resp.get("status") or 0)
+                    body = str(resp.get("body") or "")
+                    if 200 <= status < 300 and body.strip():
+                        fid = str(resp.get("flow_id") or "").strip() or _persist_http_obs(store, cfg, target_id, wk_url, "GET", req_headers, resp)
+                        well_known_hits.append({"url": wk_url, "status": status, "flow_id": fid, "bytes": len(body)})
+                        if wk_path not in discovered_routes:
+                            discovered_routes.append(wk_path)
+                        ct_hdr = str(resp.get("content_type") or "") or next(
+                            (str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"),
+                            "",
                         )
-                        for rt in openapi_parsed["routes"]:
-                            if rt not in discovered_routes:
-                                discovered_routes.append(rt)
-                    elif oidc_parsed is not None:
-                        is_spec = True
-                        oidc_discovery = oidc_parsed
-                        safe_write_text(
-                            shared,
-                            api_dir / "oidc-discovery.json",
-                            json.dumps({"source_url": wk_url, **oidc_parsed}, indent=2, ensure_ascii=True) + "\n",
-                            encoding="utf-8",
-                        )
-                        for ep_url in oidc_parsed["endpoints"].values():
-                            if checker.check_url(ep_url).allowed:
-                                ep_path = canonical_path_shape(urlparse(ep_url).path or "/")
-                                if ep_path not in discovered_routes:
-                                    discovered_routes.append(ep_path)
-                    elif jwks_parsed is not None:
-                        is_spec = True
-                        jwks_metadata = {"count": jwks_parsed["count"], "keys": jwks_parsed["keys"]}
-                        safe_write_text(
-                            shared,
-                            api_dir / "jwks.json",
-                            json.dumps({"source_url": wk_url, **jwks_parsed}, indent=2, ensure_ascii=True) + "\n",
-                            encoding="utf-8",
-                        )
-                    elif sm_urls:
-                        is_spec = True
-                        scoped_sm = [u for u in sm_urls if checker.check_url(u).allowed]
-                        for su in scoped_sm:
-                            if su not in sitemap_urls:
-                                sitemap_urls.append(su)
-                            sp = canonical_path_shape(urlparse(su).path or "/")
-                            if sp not in discovered_routes:
-                                discovered_routes.append(sp)
-                            if su not in robots_entrypages and len(robots_entrypages) < 30:
-                                robots_entrypages.append(su)
-                        if scoped_sm:
+                        is_spec = False
+                        openapi_parsed = _parse_openapi_spec(body)
+                        oidc_parsed = None if openapi_parsed else _parse_oidc_discovery(body)
+                        jwks_parsed = None if (openapi_parsed or oidc_parsed) else _parse_jwks(body)
+                        sm_urls = [] if (openapi_parsed or oidc_parsed or jwks_parsed) else _parse_xml_sitemap(body)
+
+                        if openapi_parsed is not None:
+                            is_spec = True
+                            parsed_openapi_specs.append(openapi_parsed)
+                            spec_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", wk_path.strip("/")) or "openapi"
+                            if not spec_slug.lower().endswith(".json"):
+                                spec_slug += ".json"
+                            safe_write_text(shared, api_dir / f"stage0-{spec_slug}", body, encoding="utf-8", errors="replace")
                             safe_write_text(
                                 shared,
-                                api_dir / "sitemap-urls.json",
-                                json.dumps({"source_url": wk_url, "count": len(sitemap_urls), "urls": sitemap_urls}, indent=2, ensure_ascii=True) + "\n",
+                                api_dir / "openapi-stage0.json",
+                                json.dumps(
+                                    {
+                                        "source_url": wk_url,
+                                        "routes": openapi_parsed["routes"],
+                                        "operations": openapi_parsed["operations"],
+                                    },
+                                    indent=2,
+                                    ensure_ascii=True,
+                                )
+                                + "\n",
                                 encoding="utf-8",
                             )
+                            for rt in openapi_parsed["routes"]:
+                                if rt not in discovered_routes:
+                                    discovered_routes.append(rt)
+                        elif oidc_parsed is not None:
+                            is_spec = True
+                            oidc_discovery = oidc_parsed
+                            safe_write_text(
+                                shared,
+                                api_dir / "oidc-discovery.json",
+                                json.dumps({"source_url": wk_url, **oidc_parsed}, indent=2, ensure_ascii=True) + "\n",
+                                encoding="utf-8",
+                            )
+                            for ep_url in oidc_parsed["endpoints"].values():
+                                if checker.check_url(ep_url).allowed:
+                                    ep_path = canonical_path_shape(urlparse(ep_url).path or "/")
+                                    if ep_path not in discovered_routes:
+                                        discovered_routes.append(ep_path)
+                        elif jwks_parsed is not None:
+                            is_spec = True
+                            jwks_metadata = {"count": jwks_parsed["count"], "keys": jwks_parsed["keys"]}
+                            safe_write_text(
+                                shared,
+                                api_dir / "jwks.json",
+                                json.dumps({"source_url": wk_url, **jwks_parsed}, indent=2, ensure_ascii=True) + "\n",
+                                encoding="utf-8",
+                            )
+                        elif sm_urls:
+                            is_spec = True
+                            scoped_sm = [u for u in sm_urls if checker.check_url(u).allowed]
+                            for su in scoped_sm:
+                                if su not in sitemap_urls:
+                                    sitemap_urls.append(su)
+                                sp = canonical_path_shape(urlparse(su).path or "/")
+                                if sp not in discovered_routes:
+                                    discovered_routes.append(sp)
+                                if su not in robots_entrypages and len(robots_entrypages) < 30:
+                                    robots_entrypages.append(su)
+                            if scoped_sm:
+                                safe_write_text(
+                                    shared,
+                                    api_dir / "sitemap-urls.json",
+                                    json.dumps({"source_url": wk_url, "count": len(sitemap_urls), "urls": sitemap_urls}, indent=2, ensure_ascii=True) + "\n",
+                                    encoding="utf-8",
+                                )
 
-                    _save_captured_page(wk_url, status, body, ct_hdr, structured_spec=is_spec)
-                    if wk_path == "/robots.txt":
-                        for ep in _extract_entrypage_urls(base, robots_text=body):
-                            if checker.check_url(ep).allowed and ep not in robots_entrypages:
-                                robots_entrypages.append(ep)
-                    elif not is_spec and ("html" in str(resp.get("content_type") or "").lower() or "<form" in body.lower()):
-                        parsed_wk = html_forms.extract_forms_and_links(wk_url, body)
-                        if parsed_wk["forms"]:
-                            discovered_forms = html_forms.merge_forms(discovered_forms, parsed_wk["forms"])
-                        if parsed_wk.get("meta_csrf"):
-                            discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_wk["meta_csrf"])
-                        for lk in parsed_wk["links"]:
-                            if checker.check_url(lk).allowed and lk not in robots_entrypages:
-                                robots_entrypages.append(lk)
-                if not is_local:
-                    time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
+                        _save_captured_page(wk_url, status, body, ct_hdr, structured_spec=is_spec)
+                        if wk_path == "/robots.txt":
+                            for ep in _extract_entrypage_urls(base, robots_text=body):
+                                if checker.check_url(ep).allowed and ep not in robots_entrypages:
+                                    robots_entrypages.append(ep)
+                        elif not is_spec and ("html" in str(resp.get("content_type") or "").lower() or "<form" in body.lower()):
+                            parsed_wk = html_forms.extract_forms_and_links(wk_url, body)
+                            if parsed_wk["forms"]:
+                                discovered_forms = html_forms.merge_forms(discovered_forms, parsed_wk["forms"])
+                            if parsed_wk.get("meta_csrf"):
+                                discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_wk["meta_csrf"])
+                            for lk in parsed_wk["links"]:
+                                if checker.check_url(lk).allowed and lk not in robots_entrypages:
+                                    robots_entrypages.append(lk)
+                    if not is_local:
+                        time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
 
-        # 2b. Scoped shallow Katana crawl (depth 2, JS endpoint extraction, RPS-capped, 20s duration cap)
-        # Routed through WebScopeProxy (-proxy) AND constrained with explicit -fs/-cs/-cos flags so
-        # ScopeChecker + verify_resolved_host_public enforce scope, self-lockout, and SSRF BEFORE any request is sent.
-        katana = _resolve_bin(cfg.katana_bin)
-        if katana and seed_urls:
-            katana_bases: list[str] = []
-            for base in seed_urls[:2]:
-                if not checker.check_url(base).allowed:
-                    continue
-                if not allow_local_fixture_scope:
-                    try:
-                        verify_resolved_host_public(base)
-                    except Exception as exc:
-                        unknowns.append(f"blocked non-public host for katana {base}: {exc}")
+            # 2b. Scoped shallow Katana crawl (depth 2, JS endpoint extraction, RPS-capped, 20s duration cap)
+            # Routed through WebScopeProxy (-proxy) AND constrained with explicit -fs/-cs/-cos flags so
+            # ScopeChecker + verify_resolved_host_public enforce scope, self-lockout, and SSRF BEFORE any request is sent.
+            katana = _resolve_bin(cfg.katana_bin)
+            if katana and seed_urls:
+                k_env = {**os.environ, **active_proxy_env}
+                for base in seed_urls[:2]:
+                    if not checker.check_url(base).allowed:
                         continue
-                katana_bases.append(base)
-            if katana_bases:
-                try:
-                    with _stage0_katana_proxy(
-                        store,
-                        cfg,
-                        target_id,
-                        allow_local_fixture_scope=allow_local_fixture_scope,
-                    ) as (katana_proxy_url, katana_proxy_env):
-                        for base in katana_bases:
-                            is_local = _is_loopback_host(urlparse(base).hostname or "")
-                            eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
-                            k_argv = [
-                                katana,
-                                "-u",
-                                base,
-                                "-d",
-                                "2",
-                                "-jc",
-                                "-ct",
-                                "15s" if is_local else "20s",
-                                "-timeout",
-                                "1" if is_local else "8",  # katana exits only after one full -timeout of queue idleness; loopback answers in ms
-                                "-c",
-                                "4" if is_local else "2",
-                                "-rl",
-                                str(eff_rl),
-                                "-ef",
-                                "png,jpg,jpeg,gif,svg,css,ico,woff,woff2",
-                                "-proxy",
-                                katana_proxy_url,
-                                "-dr",
-                                *([] if is_local else ["-e", "private-ips"]),
-                                *_katana_scope_args(base, checker),
-                                "-silent",
-                            ]
-                            for hk, hv in req_headers.items():
-                                k_argv.extend(["-H", f"{hk}: {hv}"])
-                            try:
-                                k_lines = _run_passive_cmd(k_argv, timeout_s=30.0, env=katana_proxy_env)[:200]
-                                for raw_u in k_lines:
-                                    if not checker.check_url(raw_u).allowed:
-                                        continue
-                                    pu = urlparse(raw_u)
-                                    path = pu.path or "/"
-                                    if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
-                                        discovered_js_urls.append(raw_u)
-                                    elif path not in discovered_routes:
-                                        discovered_routes.append(path)
-                            except Exception as exc:
-                                unknowns.append(f"katana crawl failed on {base}: {exc}")
-                except Exception as exc:
-                    unknowns.append(f"katana proxy setup failed: {exc}")
+                    if not active_allow_local:
+                        try:
+                            verify_resolved_host_public(base)
+                        except Exception as exc:
+                            unknowns.append(f"blocked non-public host for katana {base}: {exc}")
+                            continue
+                    is_local = _is_loopback_host(urlparse(base).hostname or "")
+                    eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+                    k_argv = [
+                        katana,
+                        "-u",
+                        base,
+                        "-d",
+                        "2",
+                        "-jc",
+                        "-ct",
+                        "15s" if is_local else "20s",
+                        "-timeout",
+                        "1" if is_local else "8",  # katana exits only after one full -timeout of queue idleness; loopback answers in ms
+                        "-c",
+                        "4" if is_local else "2",
+                        "-rl",
+                        str(eff_rl),
+                        "-ef",
+                        "png,jpg,jpeg,gif,svg,css,ico,woff,woff2",
+                        "-proxy",
+                        active_proxy_url,
+                        "-dr",
+                        *([] if is_local else ["-e", "private-ips"]),
+                        *_katana_scope_args(base, checker),
+                        "-silent",
+                    ]
+                    for hk, hv in req_headers.items():
+                        k_argv.extend(["-H", f"{hk}: {hv}"])
+                    try:
+                        for raw_u in _run_passive_cmd(k_argv, timeout_s=30.0, env=k_env)[:200]:
+                            if not checker.check_url(raw_u).allowed:
+                                continue
+                            pu = urlparse(raw_u)
+                            path = pu.path or "/"
+                            if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
+                                discovered_js_urls.append(raw_u)
+                            elif path not in discovered_routes:
+                                discovered_routes.append(path)
+                    except Exception as exc:
+                        unknowns.append(f"katana crawl failed on {base}: {exc}")
 
-        # 3. Real Browser A SPA load (captures rendered DOM, HAR 1.2 flows, JS bundles, cookies)
-        broker = BrowserABroker(store, config=cfg)
-        for seed in seed_urls[:max_seed_pages]:
-            if not checker.check_url(seed).allowed:
-                continue
-            try:
-                res = broker.run_action(
-                    target_id,
-                    "unauth",
-                    "goto",
-                    {"url": seed},
-                    checker,
-                    workspace_dir=shared / "artifacts",
-                    required_headers=req_headers,
-                    allow_local_fixture_scope=allow_local_fixture_scope,
-                )
-                browser_pages.append({"url": seed, "ok": bool(res.get("ok")), "flows": len(res.get("flow_ids") or []), "real_browser": True})
-                dom_text = str(res.get("dom_text") or "")
-                for js_u in _extract_script_urls(seed, dom_text):
-                    if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
-                        discovered_js_urls.append(js_u)
-            except Exception as exc:
-                unknowns.append(f"Browser A open {seed} failed: {exc}")
-
-        # Also fetch raw landing HTML (following up to 3 same-origin 3xx redirects) AND up to 6
-        # same-origin entrypages discovered in robots.txt / landing links (e.g. `/app`, `/login`)
-        # so `<script src>` bundles behind sub-paths are always harvested.
-        def _fetch_html_following_redirects(start_url: str, max_hops: int = 3) -> tuple[str, dict[str, Any] | None]:
-            cur_u = start_url
-            for _ in range(max_hops + 1):
-                r = _safe_http_get(cur_u)
-                if r is None:
-                    return cur_u, None
-                st = int(r.get("status") or 0)
-                if st in (301, 302, 303, 307, 308):
-                    hdrs = r.get("headers") or {}
-                    loc = next((str(v) for k, v in hdrs.items() if str(k).lower() == "location"), "")
-                    if not loc:
-                        return cur_u, r
-                    nxt = urljoin(cur_u, loc.strip())
-                    if not checker.check_url(nxt).allowed:
-                        return cur_u, r
-                    cur_u = nxt
+            # 3. Real Browser A SPA load (captures rendered DOM, HAR 1.2 flows, JS bundles, cookies via WebScopeProxy)
+            broker = BrowserABroker(
+                store,
+                config=cfg,
+                proxy_url=active_proxy_url,
+                proxy_bypass=active_proxy_env.get("AGENT_BROWSER_PROXY_BYPASS"),
+                ca_bundle=active_ca_bundle,
+            )
+            for seed in seed_urls[:max_seed_pages]:
+                if not checker.check_url(seed).allowed:
                     continue
-                return cur_u, r
-            return cur_u, None
-
-        html_entrypages: list[str] = list(robots_entrypages)
-        for seed in seed_urls[:max_seed_pages]:
-            final_u, resp = _fetch_html_following_redirects(seed)
-            if resp and 200 <= int(resp.get("status") or 0) < 300:
-                body = str(resp.get("body") or "")
-                ct_hdr = next((str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"), "")
-                _save_captured_page(final_u, int(resp.get("status") or 200), body, ct_hdr)
-                parsed_html = html_forms.extract_forms_and_links(final_u, body)
-                if parsed_html["forms"]:
-                    discovered_forms = html_forms.merge_forms(discovered_forms, parsed_html["forms"])
-                if parsed_html.get("meta_csrf"):
-                    discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_html["meta_csrf"])
-                for js_u in [*_extract_script_urls(final_u, body), *parsed_html["scripts"]]:
-                    if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
-                        discovered_js_urls.append(js_u)
-                for ep in [*_extract_entrypage_urls(final_u, html_text=body), *parsed_html["links"]]:
-                    if checker.check_url(ep).allowed and ep not in html_entrypages:
-                        html_entrypages.append(ep)
-
-        for ep_url in html_entrypages[:12]:
-            final_u, resp = _fetch_html_following_redirects(ep_url)
-            if resp and 200 <= int(resp.get("status") or 0) < 300:
-                ep_path = urlparse(final_u).path or "/"
-                if ep_path not in discovered_routes:
-                    discovered_routes.append(ep_path)
-                body = str(resp.get("body") or "")
-                ct_hdr = next((str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"), "")
-                _save_captured_page(final_u, int(resp.get("status") or 200), body, ct_hdr)
-                parsed_ep = html_forms.extract_forms_and_links(final_u, body)
-                if parsed_ep["forms"]:
-                    discovered_forms = html_forms.merge_forms(discovered_forms, parsed_ep["forms"])
-                    for frm in parsed_ep["forms"]:
-                        ap = str(frm.get("action_path") or "")
-                        if ap and ap not in discovered_routes:
-                            discovered_routes.append(ap)
-                if parsed_ep.get("meta_csrf"):
-                    discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_ep["meta_csrf"])
-                for js_u in [*_extract_script_urls(final_u, body), *parsed_ep["scripts"]]:
-                    if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
-                        discovered_js_urls.append(js_u)
-
-        if captured_pages:
-            safe_write_text(
-                shared,
-                pages_dir / "index.json",
-                json.dumps({"pages": captured_pages, "count": len(captured_pages)}, indent=2, ensure_ascii=True),
-                encoding="utf-8",
-            )
-
-        # Pull any JS URLs captured in SQLite observations (e.g., HAR flows loaded dynamically by Chromium)
-        for obs in store.list_observations(target_id, limit=500):
-            fpath = Path(str(obs["flow_file_ref"]))
-            obs_url = ""
-            if fpath.is_file():
                 try:
-                    with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-                        obs_url = str(json.loads(gz.read()).get("url") or "")
-                except Exception:
-                    obs_url = ""
-            path_shape = str(obs["path_shape"] or "")
-            ct = str(obs["content_type"] or "")
-            if path_shape.startswith("/api/") and path_shape not in discovered_routes:
-                discovered_routes.append(path_shape)
-            if (path_shape.endswith((".js", ".mjs")) or "javascript" in ct) and obs_url:
-                if checker.check_url(obs_url).allowed and obs_url not in discovered_js_urls:
-                    discovered_js_urls.append(obs_url)
+                    res = broker.run_action(
+                        target_id,
+                        "unauth",
+                        "goto",
+                        {"url": seed},
+                        checker,
+                        workspace_dir=shared / "artifacts",
+                        required_headers=req_headers,
+                        allow_local_fixture_scope=active_allow_local,
+                        proxy_url=active_proxy_url,
+                        proxy_bypass=active_proxy_env.get("AGENT_BROWSER_PROXY_BYPASS"),
+                        ca_bundle=active_ca_bundle,
+                    )
+                    browser_pages.append({"url": seed, "ok": bool(res.get("ok")), "flows": len(res.get("flow_ids") or []), "real_browser": True})
+                    dom_text = str(res.get("dom_text") or "")
+                    for js_u in _extract_script_urls(seed, dom_text):
+                        if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
+                            discovered_js_urls.append(js_u)
+                except Exception as exc:
+                    unknowns.append(f"Browser A open {seed} failed: {exc}")
 
-        # 4. Scoped JS + .js.map mirror into `<shared>/js/`
-        for js_u in discovered_js_urls[:max_js_mirror]:
-            resp = _safe_http_get(js_u)
-            if not resp or not (200 <= int(resp.get("status") or 0) < 300):
-                continue
-            body = str(resp.get("body") or "")
-            fid = _persist_http_obs(store, cfg, target_id, js_u, "GET", req_headers, resp)
-            fname = js_intel._slug(js_u)
-            if not fname.endswith((".js", ".mjs")):
-                fname += ".js"
-            dest = safe_write_text(shared, js_dir / fname, body, encoding="utf-8", errors="replace")
-            entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
-            resolved_map = js_intel.resolve_sourcemap(
-                js_u,
-                body,
-                resp.get("headers") if isinstance(resp.get("headers"), dict) else {},
-                checker=checker,
-                verify_public=None if allow_local_fixture_scope else verify_resolved_host_public,
-            )
-            if resolved_map is not None:
-                if resolved_map["kind"] == "inline":
-                    safe_write_text(shared, js_dir / (fname + ".map"), resolved_map["map_body"], encoding="utf-8", errors="replace")
-                    entry["source_map"] = True
-                elif resolved_map["kind"] == "url":
-                    map_resp = _safe_http_get(resolved_map["url"])
-                    if map_resp and int(map_resp.get("status") or 0) == 200:
-                        map_body = str(map_resp.get("body") or "")
-                        if map_body.strip().startswith("{"):
-                            safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
-                            entry["source_map"] = True
-            mirrored_js.append(entry)
+            # Also fetch raw landing HTML (following up to 3 same-origin 3xx redirects) AND up to 6
+            # same-origin entrypages discovered in robots.txt / landing links (e.g. `/app`, `/login`)
+            # so `<script src>` bundles behind sub-paths are always harvested.
+            def _fetch_html_following_redirects(start_url: str, max_hops: int = 3) -> tuple[str, dict[str, Any] | None]:
+                cur_u = start_url
+                for _ in range(max_hops + 1):
+                    r = _safe_http_get(cur_u)
+                    if r is None:
+                        return cur_u, None
+                    st = int(r.get("status") or 0)
+                    if st in (301, 302, 303, 307, 308):
+                        hdrs = r.get("headers") or {}
+                        loc = next((str(v) for k, v in hdrs.items() if str(k).lower() == "location"), "")
+                        if not loc:
+                            return cur_u, r
+                        nxt = urljoin(cur_u, loc.strip())
+                        if not checker.check_url(nxt).allowed:
+                            return cur_u, r
+                        cur_u = nxt
+                        continue
+                    return cur_u, r
+                return cur_u, None
+
+            html_entrypages: list[str] = list(robots_entrypages)
+            for seed in seed_urls[:max_seed_pages]:
+                final_u, resp = _fetch_html_following_redirects(seed)
+                if resp and 200 <= int(resp.get("status") or 0) < 300:
+                    body = str(resp.get("body") or "")
+                    ct_hdr = next((str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"), "")
+                    _save_captured_page(final_u, int(resp.get("status") or 200), body, ct_hdr)
+                    parsed_html = html_forms.extract_forms_and_links(final_u, body)
+                    if parsed_html["forms"]:
+                        discovered_forms = html_forms.merge_forms(discovered_forms, parsed_html["forms"])
+                    if parsed_html.get("meta_csrf"):
+                        discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_html["meta_csrf"])
+                    for js_u in [*_extract_script_urls(final_u, body), *parsed_html["scripts"]]:
+                        if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
+                            discovered_js_urls.append(js_u)
+                    for ep in [*_extract_entrypage_urls(final_u, html_text=body), *parsed_html["links"]]:
+                        if checker.check_url(ep).allowed and ep not in html_entrypages:
+                            html_entrypages.append(ep)
+
+            for ep_url in html_entrypages[:12]:
+                final_u, resp = _fetch_html_following_redirects(ep_url)
+                if resp and 200 <= int(resp.get("status") or 0) < 300:
+                    ep_path = urlparse(final_u).path or "/"
+                    if ep_path not in discovered_routes:
+                        discovered_routes.append(ep_path)
+                    body = str(resp.get("body") or "")
+                    ct_hdr = next((str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"), "")
+                    _save_captured_page(final_u, int(resp.get("status") or 200), body, ct_hdr)
+                    parsed_ep = html_forms.extract_forms_and_links(final_u, body)
+                    if parsed_ep["forms"]:
+                        discovered_forms = html_forms.merge_forms(discovered_forms, parsed_ep["forms"])
+                        for frm in parsed_ep["forms"]:
+                            ap = str(frm.get("action_path") or "")
+                            if ap and ap not in discovered_routes:
+                                discovered_routes.append(ap)
+                    if parsed_ep.get("meta_csrf"):
+                        discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_ep["meta_csrf"])
+                    for js_u in [*_extract_script_urls(final_u, body), *parsed_ep["scripts"]]:
+                        if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
+                            discovered_js_urls.append(js_u)
+
+            if captured_pages:
+                safe_write_text(
+                    shared,
+                    pages_dir / "index.json",
+                    json.dumps({"pages": captured_pages, "count": len(captured_pages)}, indent=2, ensure_ascii=True),
+                    encoding="utf-8",
+                )
+
+            # Pull any JS URLs captured in SQLite observations (e.g., HAR flows loaded dynamically by Chromium)
+            for obs in store.list_observations(target_id, limit=500):
+                fpath = Path(str(obs["flow_file_ref"]))
+                obs_url = ""
+                if fpath.is_file():
+                    try:
+                        with gzip.open(fpath, "rt", encoding="utf-8") as gz:
+                            obs_url = str(json.loads(gz.read()).get("url") or "")
+                    except Exception:
+                        obs_url = ""
+                path_shape = str(obs["path_shape"] or "")
+                ct = str(obs["content_type"] or "")
+                if path_shape.startswith("/api/") and path_shape not in discovered_routes:
+                    discovered_routes.append(path_shape)
+                if (path_shape.endswith((".js", ".mjs")) or "javascript" in ct) and obs_url:
+                    if checker.check_url(obs_url).allowed and obs_url not in discovered_js_urls:
+                        discovered_js_urls.append(obs_url)
+
+            # 4. Scoped JS + .js.map mirror into `<shared>/js/`
+            for js_u in discovered_js_urls[:max_js_mirror]:
+                resp = _safe_http_get(js_u)
+                if not resp or not (200 <= int(resp.get("status") or 0) < 300):
+                    continue
+                body = str(resp.get("body") or "")
+                fid = str(resp.get("flow_id") or "").strip() or _persist_http_obs(store, cfg, target_id, js_u, "GET", req_headers, resp)
+                fname = js_intel._slug(js_u)
+                if not fname.endswith((".js", ".mjs")):
+                    fname += ".js"
+                dest = safe_write_text(shared, js_dir / fname, body, encoding="utf-8", errors="replace")
+                entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
+                resolved_map = js_intel.resolve_sourcemap(
+                    js_u,
+                    body,
+                    resp.get("headers") if isinstance(resp.get("headers"), dict) else {},
+                    checker=checker,
+                    verify_public=None if active_allow_local else verify_resolved_host_public,
+                )
+                if resolved_map is not None:
+                    if resolved_map["kind"] == "inline":
+                        safe_write_text(shared, js_dir / (fname + ".map"), resolved_map["map_body"], encoding="utf-8", errors="replace")
+                        entry["source_map"] = True
+                    elif resolved_map["kind"] == "url":
+                        map_resp = _safe_http_get(resolved_map["url"])
+                        if map_resp and int(map_resp.get("status") or 0) == 200:
+                            map_body = str(map_resp.get("body") or "")
+                            if map_body.strip().startswith("{"):
+                                safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
+                                entry["source_map"] = True
+                mirrored_js.append(entry)
+    finally:
+        if proxy_http_client is not None:
+            proxy_http_client.close()
+        if ephemeral_proxy is not None:
+            ephemeral_proxy.stop()
 
     # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
     sourcemaps_unpacked = 0

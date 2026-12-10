@@ -32,6 +32,7 @@ from hackbot.core.util import (
     sha256_text,
     utc_now_iso,
 )
+from hackbot.surfaces.web.ops import is_silent_noop
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.gateway.server import GatewayHandler
@@ -133,8 +134,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     if frozen > 0:
         return {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen}
 
-    # Auto-infer JSON Content-Type when caller passes a JSON object/array body without explicit Content-Type
-    if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+    # Auto-infer JSON Content-Type when caller passes a structured body or JSON string without explicit Content-Type
+    if isinstance(body, (dict, list)) or (isinstance(body, str) and body.lstrip().startswith(("{", "["))):
         if not any(k.lower() == "content-type" for k in extra_headers):
             extra_headers["Content-Type"] = "application/json"
 
@@ -172,33 +173,12 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "statuses": statuses,
     }
 
-    _NOOP_FALSE_KEYS = frozenset(
-        {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
-    )
-
-    def _is_negative_noop_2xx(rbody: str) -> bool:
-        s = (rbody or "").strip()
-        if not s or s in ("{}", "[]", "null", "false"):
-            return True
-        if s.startswith("{"):
-            try:
-                parsed = json.loads(s)
-            except ValueError:
-                return False
-            if isinstance(parsed, dict):
-                if not parsed:
-                    return True
-                if any(k in parsed and parsed[k] is False for k in _NOOP_FALSE_KEYS):
-                    return True
-        return False
-
     from hackbot.gateway.server import classify_rate_or_waf
 
     run_id = str(run["run_id"]) if run and run["run_id"] else None
     path_shape = canonical_path_shape(url)
     waf_freeze_recorded = False
     endpoint_429_recorded = False
-
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
     substantive_success = 0
@@ -235,7 +215,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
-            if not _is_negative_noop_2xx(rbody):
+            if not is_silent_noop(method, status, rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
             handler,
@@ -301,14 +281,28 @@ async def _shared_session_burst(
     method: str,
     url: str,
     headers: dict[str, str],
-    body: str | None,
+    body: Any,
     count: int,
     starts: list[float],
 ) -> list[Any]:
     """Fire *count* requests over ONE shared HTTP/2 curl_cffi session (Chrome TLS, DNS-pinned to the checked IPs)."""
     from hackbot.gateway import server as _srv
 
-    data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
+    req_headers = dict(headers)
+    if body is None:
+        data: bytes | None = None
+    elif isinstance(body, bytes):
+        data = body
+    elif isinstance(body, (dict, list)):
+        data = json.dumps(body).encode("utf-8")
+        if not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+    elif isinstance(body, str):
+        data = body.encode("utf-8")
+        if body.lstrip().startswith(("{", "[")) and not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+    else:
+        data = str(body).encode("utf-8")
     timeout_s = float(handler.config.http_timeout_seconds)
     upstream_fn = getattr(handler.config, "upstream_transport", None)
     transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
@@ -358,7 +352,7 @@ async def _shared_session_burst(
             resp = await session.request(
                 method,
                 url,
-                headers=headers,
+                headers=req_headers,
                 data=data,
                 allow_redirects=False,
                 verify=curl_kwargs["verify"],

@@ -62,7 +62,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from websockets.exceptions import PayloadTooBig, ProtocolError as WsProtocolError
 from websockets.frames import Frame as WsFrame, Opcode as WsOpcode
 
-from hackbot.core.models import Observation, is_anti_ai_eligible
+from hackbot.core.models import Fact, Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.transport import (
     UpstreamTransportConfig,
@@ -678,6 +678,109 @@ def proxy_control_token_path(cfg: "HackbotConfig", target_id: str) -> Path:
     return proxy_control_dir(cfg) / f"{tid}.proxy.ctl.token"
 
 
+def read_proxy_state(cfg: "HackbotConfig", target_id: str) -> dict[str, Any] | None:
+    """Read host-owned `<var_dir>/proxies/<target_id>.json` if present; returns a dict (empty on corrupt JSON) or None if absent."""
+    pjson = proxy_state_path(cfg, target_id)
+    if not pjson.is_file():
+        return None
+    data = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+    return data if isinstance(data, dict) else {}
+
+
+class EphemeralWebScopeProxy:
+    """Runs a `WebScopeProxy` on a dedicated daemon thread with its own asyncio event loop.
+
+    Used by standalone `collect_live_stage0` / `hb stage0` when no orchestrator-managed proxy exists.
+    """
+
+    def __init__(
+        self,
+        store: "HuntStore",
+        cfg: "HackbotConfig",
+        target_id: str,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        allow_local_fixture_scope: bool = False,
+        dns_resolver: Callable[..., list[Any]] | None = None,
+        upstream_transport: UpstreamTransportConfig | None = None,
+    ) -> None:
+        self._proxy = WebScopeProxy(
+            store,
+            cfg,
+            target_id,
+            host=host,
+            port=port,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            dns_resolver=dns_resolver,
+            upstream_transport=upstream_transport,
+        )
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self.info: dict[str, Any] = {}
+
+    @property
+    def url(self) -> str:
+        return self._proxy.url
+
+    @property
+    def ca_bundle(self) -> Path:
+        raw = str(self.info.get("ca_bundle") or "").strip()
+        return Path(raw) if raw else self._proxy.ca_bundle
+
+    def start(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        ready = threading.Event()
+        err_box: list[BaseException] = []
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            try:
+                self.info = loop.run_until_complete(self._proxy.start())
+            except BaseException as exc:
+                err_box.append(exc)
+                ready.set()
+                loop.close()
+                return
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(self._proxy.stop())
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        thread = threading.Thread(
+            target=_runner,
+            name=f"hb-stage0-proxy-{self._proxy.target_id}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        if not ready.wait(timeout=timeout_s):
+            self.stop()
+            raise RuntimeError(f"web_proxy_dead: timed out starting ephemeral scope proxy for {self._proxy.target_id}")
+        if err_box:
+            raise RuntimeError(
+                f"web_proxy_dead: ephemeral scope proxy failed to start for {self._proxy.target_id}: {err_box[0]}"
+            ) from err_box[0]
+        return self.info
+
+    def stop(self, *, timeout_s: float = 5.0) -> None:
+        loop = self._loop
+        thread = self._thread
+        self._loop = None
+        self._thread = None
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout_s)
+
+
 # --------------------------------------------------------------------------- WebScopeProxy
 class WebScopeProxy:
     """Async local HTTP/HTTPS MITM forward proxy enforcing scope, SSRF, RPS/WAF, headers, and immutable flows."""
@@ -696,9 +799,11 @@ class WebScopeProxy:
         notifier: Callable[[str, dict[str, Any]], Any] | None = None,
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
+        reauth_coordinator: Any = None,
     ) -> None:
         from hackbot.core.notify import dispatch_webhooks
         from hackbot.gateway.server import RateAndWafGuard
+        from hackbot.runtime.sessions import SessionReauthCoordinator
 
         self.store = store
         self.cfg = cfg
@@ -715,6 +820,7 @@ class WebScopeProxy:
             lambda title, detail: dispatch_webhooks(cfg, title, detail, store=store)
         )
         self.stream_idle_timeout_s = max(0.05, float(stream_idle_timeout_s))
+        self._reauth = reauth_coordinator if reauth_coordinator is not None else SessionReauthCoordinator(cfg)
 
         t = store.get_target(target_id)
         if t is None:
@@ -734,7 +840,7 @@ class WebScopeProxy:
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
         self.program_max_rps = float(self.program.get("max_rps") or cfg.max_rps_per_host)
-        self.guard = RateAndWafGuard(cfg)
+        self.guard = RateAndWafGuard(cfg, store=self.store)
         self._auth_fail_streak: dict[str, int] = {}
         self._session_seen_updated: dict[str, str] = {}
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
@@ -742,6 +848,7 @@ class WebScopeProxy:
         self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
         self._ctl_server: asyncio.AbstractServer | None = None
         self._ctl_token: str = ""
         self.control_socket_path: Path = proxy_control_socket_path(cfg, target_id)
@@ -883,6 +990,9 @@ class WebScopeProxy:
             self._ctl_server = None
         if self._server is not None:
             self._server.close()
+            for w in list(self._active_writers):
+                with contextlib.suppress(Exception):
+                    w.close()
             await self._server.wait_closed()
             self._server = None
         if self._client is not None:
@@ -1123,6 +1233,7 @@ class WebScopeProxy:
                 if self._session_seen_updated.get(actor) != updated_at:
                     self._auth_fail_streak[actor] = 0
                     self._session_seen_updated[actor] = updated_at
+                    self._reauth.clear_actor_state(self.target_id, actor)
                 stored_hdrs = dict(safe_json_loads(sess["headers_json"], {}) or {})
                 stored_cookies = dict(safe_json_loads(sess["cookies_json"], {}) or {})
                 existing_lower = {k.lower() for k in out}
@@ -1157,6 +1268,67 @@ class WebScopeProxy:
                 out.pop(existing, None)
             out[rk] = str(rv)
         return out, actor, None
+
+    def _rotate_actor_cookies(
+        self,
+        actor: str,
+        host: str,
+        status: int,
+        resp_headers: httpx.Headers,
+        *,
+        has_auth_override: bool,
+    ) -> None:
+        """Persist per-actor `Set-Cookie` sliding-session updates and `Max-Age=0` deletions into SQLite.
+
+        Strictly excludes `direct`, `unauth`, ephemeral `auth_*`, manual `auth_override` requests, and 5xx responses.
+        """
+        if has_auth_override or actor in ("direct", "unauth") or actor.startswith("auth_") or status >= 500:
+            return
+        set_cookies = resp_headers.get_list("set-cookie")
+        if not set_cookies:
+            return
+        sess_row = self.store.get_session(self.target_id, actor)
+        if sess_row is None:
+            return
+        existing_status = str(sess_row["status"] if "status" in sess_row.keys() else "valid")
+        if existing_status.lower() == "expired":
+            return
+        existing_cookies = dict(safe_json_loads(sess_row["cookies_json"], {}) or {})
+        existing_headers = dict(safe_json_loads(sess_row["headers_json"], {}) or {})
+        existing_jwt = str(sess_row["jwt_raw"]) if sess_row["jwt_raw"] else None
+        existing_expires_at = str(sess_row["expires_at"]) if sess_row["expires_at"] else None
+
+        from hackbot.runtime.sessions import apply_set_cookie_rotation
+
+        updated_cookies, updated_names, deleted_names = apply_set_cookie_rotation(
+            existing_cookies,
+            set_cookies,
+            request_host=host,
+        )
+        if not updated_names and not deleted_names:
+            return
+        self.store.save_session(
+            self.target_id,
+            actor,
+            cookies=updated_cookies,
+            headers=existing_headers,
+            jwt_raw=existing_jwt,
+            expires_at=existing_expires_at,
+            status=existing_status,
+            merge=False,
+        )
+        refreshed = self.store.get_session(self.target_id, actor)
+        if refreshed is not None:
+            self._session_seen_updated[actor] = str(refreshed["updated_at"] or "")
+        self.store.append_event(
+            "session_cookie_rotated",
+            {
+                "target_id": self.target_id,
+                "actor": actor,
+                "updated_cookie_names": updated_names,
+                "deleted_cookie_names": deleted_names,
+            },
+        )
 
     def _infer_direct_actor(self, hdrs: dict[str, str]) -> str:
         """Attribute direct requests carrying auth headers/cookies to a matching stored actor or stable `auth_<hash8>`."""
@@ -1550,7 +1722,9 @@ class WebScopeProxy:
                         flow_id = new_ulid("flow_")
                         sse_out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
                         resp_hdrs: dict[str, str] = {}
-                        for k, v in resp.headers.multi_items():
+                        for raw_k, raw_v in resp.headers.raw:
+                            k = raw_k.decode("iso-8859-1", errors="replace")
+                            v = raw_v.decode("iso-8859-1", errors="replace")
                             low = k.lower()
                             if low in _HOP_BY_HOP or low in ("content-length", "content-encoding"):
                                 continue
@@ -1590,6 +1764,7 @@ class WebScopeProxy:
                                 await writer.drain()
 
                         sse_body = b"".join(captured_chunks)[:_MAX_BODY_BYTES]
+                        self._rotate_actor_cookies(actor, host, status, resp.headers, has_auth_override=has_auth_override)
                         if actor.startswith("auth_") and 200 <= status < 300:
                             self._auto_register_inferred_actor(actor, fwd_headers)
                         self._persist_flow(
@@ -1664,7 +1839,7 @@ class WebScopeProxy:
         rate_waf = classify_rate_or_waf(status, resp_body.decode("utf-8", errors="replace"), resp_hdrs)
         if rate_waf == "waf_freeze":
             is_waf = True
-            self.guard.trigger_waf_freeze(host)
+            self.guard.trigger_waf_freeze(host, target_id=self.target_id, status=status, source="proxy")
             _record_proxy_waf_fact(status)
             self._record_waf_freeze(host, status, reason=f"HTTP {status} WAF block on {host} ({path_shape})")
         elif rate_waf == "endpoint_429":
@@ -1672,7 +1847,14 @@ class WebScopeProxy:
             ep_cooldown = 60.0
             if ra_raw.isdigit():
                 ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
-            ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape, cooldown_s=ep_cooldown)
+            ep_outcome, _until = self.guard.trigger_endpoint_429(
+                host,
+                path_shape,
+                cooldown_s=ep_cooldown,
+                target_id=self.target_id,
+                status=status,
+                source="proxy",
+            )
             if ep_outcome == "waf_freeze":
                 is_waf = True
                 _record_proxy_waf_fact(status)
@@ -1689,10 +1871,19 @@ class WebScopeProxy:
                     },
                 )
 
+        # Per-actor Set-Cookie sliding-session rotation (strictly excludes direct/unauth/auth_*/auth_override).
+        self._rotate_actor_cookies(actor, host, status, resp_headers_obj, has_auth_override=has_auth_override)
+
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
         # so multi-auth realms and manual JWT probes never brick a valid stored session.
         if not has_auth_override and actor not in ("direct", "unauth") and not actor.startswith("auth_"):
+            sess_row = self.store.get_session(self.target_id, actor)
+            sess_updated = str(sess_row["updated_at"] or "") if sess_row is not None else ""
+            if not hasattr(self, "_auth_fail_updated_at"):
+                self._auth_fail_updated_at: dict[str, str] = {}
+            if sess_updated and self._auth_fail_updated_at.get(actor) not in (None, sess_updated):
+                self._auth_fail_streak[actor] = 0
             loc = resp_headers_obj.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:
@@ -1703,30 +1894,33 @@ class WebScopeProxy:
                     (self.target_id, actor, path_shape),
                 ).fetchone()
                 if prior_ok is not None:
+                    self._auth_fail_updated_at[actor] = sess_updated
                     streak = self._auth_fail_streak.get(actor, 0) + 1
                     self._auth_fail_streak[actor] = streak
                     if streak >= 3:
-                        self.store.set_session_status(self.target_id, actor, "expired")
-                        self.store.open_lockout(
+                        from hackbot.runtime.sessions import handle_session_expired
+
+                        def _clear_proxy_streak(_tid: str, act: str) -> None:
+                            self._auth_fail_streak[act] = 0
+                            self._auth_fail_updated_at.pop(act, None)
+
+                        await asyncio.to_thread(
+                            handle_session_expired,
+                            self.store,
+                            self.cfg,
                             self.target_id,
-                            "session_expired",
-                            scope_key=actor,
-                            reason=f"actor {actor} hit {streak} consecutive auth failures (HTTP {status} on {path_shape})",
-                        )
-                        self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
-                        self._notify(
-                            "Hackbot Session Expired",
-                            {
-                                "target_id": self.target_id,
-                                "actor": actor,
-                                "status": status,
-                                "path": path_shape,
-                                "streak": streak,
-                                "source": "proxy",
-                            },
+                            actor,
+                            streak=streak,
+                            via="proxy",
+                            status=status,
+                            path_shape=path_shape,
+                            reauth_coordinator=self._reauth,
+                            clear_streak_cb=_clear_proxy_streak,
+                            notifier=self._notify,
                         )
             elif 200 <= status < 400:
                 self._auth_fail_streak[actor] = 0
+                self._auth_fail_updated_at.pop(actor, None)
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
@@ -1791,7 +1985,9 @@ class WebScopeProxy:
                 extra_out.append(("X-HB-Redirect-Out-Of-Scope", next_url))
 
         out_lines = [f"HTTP/1.1 {status} {reason_phrase}"]
-        for k, v in resp_headers_obj.multi_items():
+        for raw_k, raw_v in resp_headers_obj.raw:
+            k = raw_k.decode("iso-8859-1", errors="replace")
+            v = raw_v.decode("iso-8859-1", errors="replace")
             low = k.lower()
             if low in _HOP_BY_HOP or low == "content-length":
                 continue
@@ -1804,11 +2000,15 @@ class WebScopeProxy:
             safe_v = web_ops.sanitize_http_header_value(str(v), max_len=512)
             if safe_v:
                 out_lines.append(f"{k}: {safe_v}")
+        client_wants_close = any(
+            k.lower() in ("connection", "proxy-connection") and "close" in v.lower()
+            for k, v in headers
+        )
         out_lines.append(f"Content-Length: {len(resp_body)}")
-        out_lines.append("Connection: keep-alive")
+        out_lines.append("Connection: close" if client_wants_close else "Connection: keep-alive")
         writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + resp_body)
         await writer.drain()
-        return True
+        return not client_wants_close
 
     async def _forward_websocket(
         self,
@@ -2152,6 +2352,11 @@ class WebScopeProxy:
 
         is_tls = first_byte == b"\x16"
         if is_tls:
+            # If the target's approved scope only allows explicit `http://` for this host:port
+            # (never `https://`), abort before MITM TLS handshake so probing tools (e.g. `pd-httpx`)
+            # observe a clean TLS failure rather than a false-positive HTTP 403 over HTTPS.
+            if not self.checker.allows_scheme_host_port("https", host, port):
+                return
             # Upgrade client connection to TLS with our dynamically minted leaf cert for `host`
             ssl_ctx = self.ca.ssl_context_for_host(host)
             loop = asyncio.get_running_loop()
@@ -2199,6 +2404,7 @@ class WebScopeProxy:
                 break
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._active_writers.add(writer)
         try:
             while True:
                 req = await _read_http_request(reader)
@@ -2229,6 +2435,7 @@ class WebScopeProxy:
         except Exception as exc:
             log.warning("proxy_client_error target=%s error=%s", self.target_id, exc)
         finally:
+            self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()

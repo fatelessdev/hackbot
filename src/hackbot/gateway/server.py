@@ -28,7 +28,13 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.notify import dispatch_webhooks_async
-from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
+from hackbot.core.redact import (
+    CREDENTIAL_HEADERS,
+    redact_body_text,
+    redact_data,
+    redact_headers,
+    redact_url,
+)
 from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.http_pool import (
@@ -77,57 +83,23 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "js_extract"})
+_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "desync", "js_extract"})
 
 log = logging.getLogger("hackbot.gateway")
 
 _T = TypeVar("_T")
 
 
-def normalize_session_credentials(
-    cookies_raw: Any = None,
-    headers_raw: Any = None,
-    jwt_raw: str | None = None,
-) -> tuple[dict[str, str], dict[str, str], str | None]:
-    """Normalize actor session cookies/headers and auto-extract bearer JWT + `Cookie` header pairs."""
-    cookies: dict[str, str] = {}
-    if isinstance(cookies_raw, str) and cookies_raw.strip():
-        parsed = json.loads(cookies_raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("cookies must be a JSON object")
-        cookies = {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
-    elif isinstance(cookies_raw, dict):
-        cookies = {str(k).strip(): str(v).strip() for k, v in cookies_raw.items() if str(k).strip()}
-    elif cookies_raw is not None:
-        raise ValueError("cookies must be a mapping or JSON object string")
-
-    headers: dict[str, str] = {}
-    if isinstance(headers_raw, dict):
-        for hk, hv in headers_raw.items():
-            k = str(hk).strip()
-            v = str(hv).strip()
-            if not k:
-                continue
-            if k.lower() == "cookie":
-                for part in v.split(";"):
-                    ck, sep, cv = part.partition("=")
-                    ck = ck.strip()
-                    if sep and ck and ck not in cookies:
-                        cookies[ck] = cv.strip()
-                continue
-            headers[k] = v
-    elif headers_raw is not None:
-        raise ValueError("headers must be a mapping")
-
-    jwt_tok = str(jwt_raw).strip() if jwt_raw else None
-    if not jwt_tok:
-        for hk, hv in headers.items():
-            if hk.lower() == "authorization" and hv.lower().startswith("bearer "):
-                cand = hv[7:].strip()
-                if cand.count(".") >= 2:
-                    jwt_tok = cand
-                    break
-    return cookies, headers, jwt_tok
+from hackbot.runtime.sessions import (
+    SessionReauthCoordinator,
+    check_sessions as _svc_check_sessions,
+    delete_session as _svc_delete_session,
+    handle_session_expired as _svc_handle_session_expired,
+    import_session as _svc_import_session,
+    list_sessions as _svc_list_sessions,
+    normalize_session_credentials,
+    set_session as _svc_set_session,
+)
 
 
 _WAF_HOST_MARKERS = (
@@ -197,9 +169,18 @@ class _TokenBucket:
 class RateAndWafGuard:
     """Enforces raw-ISP <= 0.8 RPS/host, <= 2.5 RPS global, and 15-min WAF cooldowns."""
 
-    def __init__(self, config: HackbotConfig, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        config: HackbotConfig,
+        *,
+        clock: Callable[[], float] | None = None,
+        store: HuntStore | None = None,
+        wall_clock: Callable[[], float] | None = None,
+    ) -> None:
         self.config = config
         self.clock = clock or time.monotonic
+        self.store = store
+        self.wall_clock = wall_clock or (clock if clock is not None else time.time)
         eff_global = config.effective_global_rps()
         self._global = _TokenBucket(
             rate=eff_global,
@@ -214,10 +195,18 @@ class RateAndWafGuard:
         self._lock = threading.RLock()
 
     def frozen_remaining(self, host: str) -> float:
-        until = self._frozen_until.get(host.lower())
-        if until is None:
-            return 0.0
-        return max(0.0, round(until - self.clock(), 2))
+        h = host.lower()
+        local_rem = 0.0
+        until = self._frozen_until.get(h)
+        if until is not None:
+            local_rem = max(0.0, round(until - self.clock(), 2))
+        store_rem = 0.0
+        if self.store is not None:
+            now_epoch = self.wall_clock()
+            db_until = self.store.get_waf_freeze(h, now_epoch=now_epoch)
+            if db_until is not None:
+                store_rem = max(0.0, round(db_until - now_epoch, 2))
+        return max(local_rem, store_rem)
 
     def check_and_consume(self, host: str, program_max_rps: float, *, path_shape: str | None = None) -> tuple[bool, str, float]:
         with self._lock:
@@ -227,10 +216,11 @@ class RateAndWafGuard:
         now = self.clock()
         h = host.lower()
         frozen_at = self._frozen_until.get(h)
-        if frozen_at is not None and now < frozen_at:
-            return False, "waf_frozen", round(frozen_at - now, 2)
         if frozen_at is not None and now >= frozen_at:
             del self._frozen_until[h]
+        rem = self.frozen_remaining(h)
+        if rem > 0.0:
+            return False, "waf_frozen", rem
         if path_shape is not None:
             ep_key = (h, path_shape)
             ep_until = self._endpoint_cooldown.get(ep_key)
@@ -260,13 +250,41 @@ class RateAndWafGuard:
             return False, "global_rate_limit", round(wait_g, 2)
         return True, "ok", 0.0
 
-    def trigger_waf_freeze(self, host: str) -> float:
+    def trigger_waf_freeze(
+        self,
+        host: str,
+        *,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+    ) -> float:
         with self._lock:
+            h = host.lower()
             until = self.clock() + self.config.waf_freeze_seconds
-            self._frozen_until[host.lower()] = until
+            self._frozen_until[h] = until
+            if self.store is not None:
+                now_epoch = self.wall_clock()
+                until_epoch = now_epoch + self.config.waf_freeze_seconds
+                self.store.set_waf_freeze(
+                    h,
+                    until_epoch,
+                    target_id=target_id,
+                    status=status,
+                    source=source,
+                    started_at_epoch=now_epoch,
+                )
             return until
 
-    def trigger_endpoint_429(self, host: str, path_shape: str, *, cooldown_s: float = 60.0) -> tuple[str, float]:
+    def trigger_endpoint_429(
+        self,
+        host: str,
+        path_shape: str,
+        *,
+        cooldown_s: float = 60.0,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+    ) -> tuple[str, float]:
         """Apply a 60s single-endpoint cooldown; escalate to 15-min host WAF freeze if >=2 distinct endpoints hit 429 in 60s."""
         with self._lock:
             now = self.clock()
@@ -278,12 +296,16 @@ class RateAndWafGuard:
             self._recent_429_paths[h] = recent
             distinct_paths = {p for _, p in recent}
             if len(distinct_paths) >= 2:
-                return "waf_freeze", self.trigger_waf_freeze(h)
+                return "waf_freeze", self.trigger_waf_freeze(h, target_id=target_id, status=status, source=source)
             return "endpoint_429", until
 
     def frozen_hosts(self) -> dict[str, float]:
         now = self.clock()
-        return {h: round(t - now, 1) for h, t in self._frozen_until.items() if t > now}
+        out = {h: round(t - now, 1) for h, t in self._frozen_until.items() if t > now}
+        if self.store is not None:
+            for h, rem in self.store.list_active_waf_freezes(now_epoch=self.wall_clock()).items():
+                out[h] = max(out.get(h, 0.0), rem)
+        return out
 
     def unfreeze(self, host: str | None = None) -> list[str]:
         """Clear active WAF freeze(s) and endpoint 429 cooldowns for *host* (or all hosts if None)."""
@@ -295,12 +317,19 @@ class RateAndWafGuard:
                 self._recent_429_paths.pop(h, None)
                 for k in [k for k in self._endpoint_cooldown if k[0] == h]:
                     self._endpoint_cooldown.pop(k, None)
-                return [h] if (until is not None and until > now) else []
-            unfrozen = sorted(h for h, until in self._frozen_until.items() if until > now)
+                cleared_db = (
+                    self.store.clear_waf_freeze(h, now_epoch=self.wall_clock())
+                    if self.store is not None
+                    else []
+                )
+                return [h] if ((until is not None and until > now) or h in cleared_db) else []
+            unfrozen = {h for h, until in self._frozen_until.items() if until > now}
             self._frozen_until.clear()
             self._endpoint_cooldown.clear()
             self._recent_429_paths.clear()
-            return unfrozen
+            if self.store is not None:
+                unfrozen.update(self.store.clear_waf_freeze(None, now_epoch=self.wall_clock()))
+            return sorted(unfrozen)
 
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
@@ -373,12 +402,13 @@ class GatewayHandler(V7Ops):
             max_workers=network_workers, thread_name_prefix="hb-network"
         )
         self.sweeper = ParameterSweeper(store)
-        self.guard = RateAndWafGuard(self.config, clock=clock)
+        self.guard = RateAndWafGuard(self.config, clock=clock, store=self.store)
         self.http_transport = http_transport or self._default_http_transport
         # Injectable async burst transport (None -> hb race opens a real shared HTTP/2 CurlAsyncSession).
         self.async_http_transport = async_http_transport
-        # Per-host >= 15s cooldown so a race burst can't be hammered back-to-back (core-foundation.md §3.3).
+        # Per-host >= 15s cooldown so a race burst or desync probe can't be hammered back-to-back.
         self._race_cooldown: dict[str, float] = {}
+        self._desync_cooldown: dict[str, float] = {}
         self._notify_worker = concurrent.futures.ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="hb-notify"
         )
@@ -405,6 +435,7 @@ class GatewayHandler(V7Ops):
         self.heavy_compute = asyncio.Semaphore(1)
         # Consecutive 401/login-redirect tracker per (target_id, actor) for session_expired circuit breaker.
         self._auth_fail_streak: dict[tuple[str, str], int] = {}
+        self._reauth = SessionReauthCoordinator(self.config, clock=clock)
         # Track flows inspected via `hb obs get` so the Stop #1 coverage gate knows which alerts were already reviewed.
         self._inspected_flows: dict[str, set[str]] = {}
         # Lazy host-managed `interactsh-client` lifecycle manager (started on first `oob_new`).
@@ -622,6 +653,8 @@ class GatewayHandler(V7Ops):
                 return await self._op_static(run, payload)
             if op == "race":
                 return await self._op_race(run, payload)
+            if op == "desync":
+                return await self._op_desync(run, payload)
             if op == "build_start":
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
@@ -674,6 +707,8 @@ class GatewayHandler(V7Ops):
                 return self._op_session_import(run, payload)
             if op == "session_check":
                 return self._op_session_check(run, payload)
+            if op == "session_delete":
+                return self._op_session_delete(run, payload)
             if op in ("oob_new", "oob_poll", "oob_list"):
                 return self._op_oob(run, op, payload)
             if op in ("js_mirror", "js_decompile"):
@@ -697,6 +732,7 @@ class GatewayHandler(V7Ops):
             "frozen_hosts": self.guard.frozen_hosts(),
         }
         if run is not None:
+            out["context_tokens"] = int(run.get("context_tokens") or 0)
             budget = self._run_budget_info(run)
             if budget is not None:
                 out["budget"] = budget
@@ -841,6 +877,11 @@ class GatewayHandler(V7Ops):
         )
         session_tripped = False
         if sess and not has_auth_override and is_auth_fail:
+            sess_updated = str(sess["updated_at"] or "")
+            if not hasattr(self, "_auth_fail_updated_at"):
+                self._auth_fail_updated_at: dict[tuple[str, str], str] = {}
+            if sess_updated and self._auth_fail_updated_at.get(streak_key) not in (None, sess_updated):
+                self._auth_fail_streak.pop(streak_key, None)
             prior_ok = self.store.conn.execute(
                 "SELECT 1 FROM observations WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?) "
                 "AND path_shape = ? AND status BETWEEN 200 AND 299 "
@@ -848,20 +889,28 @@ class GatewayHandler(V7Ops):
                 (target_id, actor, req_path_shape),
             ).fetchone()
             if prior_ok is not None:
+                self._auth_fail_updated_at[streak_key] = sess_updated
                 streak = self._auth_fail_streak.get(streak_key, 0) + 1
                 self._auth_fail_streak[streak_key] = streak
                 if streak >= 3:
                     session_tripped = True
-                    self.store.set_session_status(target_id, actor, "expired")
-                    self.store.open_lockout(
+                    _svc_handle_session_expired(
+                        self.store,
+                        self.config,
                         target_id,
-                        "session_expired",
-                        scope_key=actor,
-                        reason=f"actor {actor} hit {streak} consecutive auth failures (HTTP {status} on {req_path_shape})",
+                        actor,
+                        streak=streak,
+                        via="gateway",
+                        status=status,
+                        path_shape=req_path_shape,
+                        reauth_coordinator=self._reauth,
+                        clear_streak_cb=self._clear_actor_streak,
+                        notifier=self.notifier,
                     )
-                    self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
         elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
+            if hasattr(self, "_auth_fail_updated_at"):
+                self._auth_fail_updated_at.pop(streak_key, None)
 
         sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in CREDENTIAL_HEADERS}
         web_ops = _surface_module("web", "ops")
@@ -937,7 +986,7 @@ class GatewayHandler(V7Ops):
         source: str = "http",
         run_id: str | None = None,
     ) -> None:
-        self.guard.trigger_waf_freeze(host)
+        self.guard.trigger_waf_freeze(host, target_id=target_id, status=status, source=source)
         now_iso = utc_now_iso()
         self.store.open_lockout(
             target_id,
@@ -979,6 +1028,8 @@ class GatewayHandler(V7Ops):
         owner = str(payload.get("actor_owner") or payload.get("from_actor") or "user_a")
         probe = str(payload.get("actor_probe") or payload.get("as_actor") or "user_b")
         req_body = payload.get("body")
+        _strip_hdrs = CREDENTIAL_HEADERS | frozenset({"host", "content-length", "transfer-encoding"})
+        req_headers_acc: dict[str, str] = {}
 
         # Resolve flow_id across ALL sweep modes (not only fk-graft) so `hb sweep <flow_id> --mode authz-matrix` works.
         flow_id = payload.get("flow_id")
@@ -997,38 +1048,55 @@ class GatewayHandler(V7Ops):
                 method = str(raw.get("method") or obs["method"] or method)
                 if req_body is None:
                     req_body = raw.get("request_body")
+                raw_req_hdrs = raw.get("request_headers")
+                if isinstance(raw_req_hdrs, dict):
+                    for hk, hv in raw_req_hdrs.items():
+                        if str(hk).lower() not in _strip_hdrs:
+                            req_headers_acc[str(hk)] = str(hv)
             if not url:
                 url = f"https://{obs['host']}{obs['path_shape']}"
                 method = str(obs["method"] or method)
+
+        payload_hdrs = payload.get("headers")
+        if isinstance(payload_hdrs, dict):
+            for hk, hv in payload_hdrs.items():
+                if str(hk).lower() not in _strip_hdrs:
+                    req_headers_acc[str(hk)] = str(hv)
+        req_headers: dict[str, str] | None = req_headers_acc or None
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         follow_redirs = mode not in ("cache-poison", "cache-deception")
 
         def caller(
-            a: str,
-            m: str,
-            u: str,
-            b: Any,
-            extra_headers: dict[str, str] | None = None,
+            actor: str,
+            method: str,
+            url: str,
+            body: Any,
+            headers: dict[str, str] | None = None,
         ) -> dict[str, Any]:
-            body = b if (b is None or isinstance(b, str)) else json.dumps(b)
+            body_str = body if (body is None or isinstance(body, str)) else json.dumps(body)
             merged_hdrs: dict[str, str] = {}
-            if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+            if isinstance(body_str, str) and body_str.lstrip().startswith(("{", "[")):
                 merged_hdrs["Content-Type"] = "application/json"
-            if extra_headers:
-                for hk, hv in extra_headers.items():
-                    if hk.lower() == "content-type":
+            if headers:
+                for hk, hv in headers.items():
+                    low = str(hk).lower()
+                    if low in CREDENTIAL_HEADERS and (mode != "workflow" or low != "cookie"):
+                        continue
+                    if low in ("host", "content-length", "transfer-encoding"):
+                        continue
+                    if low == "content-type":
                         merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
-                    merged_hdrs[hk] = hv
+                    merged_hdrs[str(hk)] = str(hv)
             hdrs_arg = merged_hdrs or None
             res = self._execute_scoped_http(
                 run,
                 tid,
-                a,
-                m,
-                u,
-                body,
+                actor,
+                method,
+                url,
+                body_str,
                 extra_headers=hdrs_arg,
                 follow_redirects=follow_redirs,
             )
@@ -1039,10 +1107,10 @@ class GatewayHandler(V7Ops):
                     res = self._execute_scoped_http(
                         run,
                         tid,
-                        a,
-                        m,
-                        u,
-                        body,
+                        actor,
+                        method,
+                        url,
+                        body_str,
                         extra_headers=hdrs_arg,
                         follow_redirects=follow_redirs,
                     )
@@ -1069,6 +1137,8 @@ class GatewayHandler(V7Ops):
                     method=method,
                     actor_owner=owner,
                     actor_probe=probe,
+                    body=req_body,
+                    headers=req_headers,
                     resume_checkpoint_id=resume_id,
                     checkpoint_out=ckpt_meta,
                 )
@@ -1083,7 +1153,7 @@ class GatewayHandler(V7Ops):
                 and (str(r["status"]) if "status" in r.keys() else "valid") != "expired"
             ]
             actors = tuple(payload.get("actors") or (stored_actors if stored_actors else ("user_a", "user_b", "admin")))
-            res = self.sweeper.diff_status_matrix(url, method, actors, caller)
+            res = self.sweeper.diff_status_matrix(url, method, actors, caller, body=req_body, headers=req_headers)
             rows = res.get("matrix") or {}
             if rows and all("error" in v for v in rows.values()):
                 first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
@@ -1114,6 +1184,7 @@ class GatewayHandler(V7Ops):
                     caller,
                     method=method,
                     body=req_body,
+                    headers=req_headers,
                     actors=actors,
                     resume_checkpoint_id=resume_id,
                 )
@@ -1134,8 +1205,10 @@ class GatewayHandler(V7Ops):
                     limit=int(payload.get("limit") or 15),
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 )
-            res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
-            if res.get("skipped") or not res.get("grafted_fields"):
+            res = self.sweeper.fk_graft(
+                tid, url, method, req_body, caller, from_actor=owner, as_actor=probe, headers=req_headers
+            )
+            if res.get("skipped") or (not res.get("grafted_fields") and not res.get("matched_owner_fields")):
                 return {
                     **res,
                     "ok": False,
@@ -1156,7 +1229,12 @@ class GatewayHandler(V7Ops):
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=eff_actor)}
         if mode == "error-precedence":
             eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
-            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=eff_actor)}
+            return {
+                "ok": True,
+                **self.sweeper.error_precedence(
+                    url, caller, method=method, body=req_body, headers=req_headers, actor=eff_actor
+                ),
+            }
         if mode == "workflow":
             wf_mod = _surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(
@@ -1638,17 +1716,44 @@ class GatewayHandler(V7Ops):
                 flow_payload = {}
         entities = safe_json_loads(obs_dict.get("entities_json"), {})
         obs_dict.pop("flow_file_ref", None)
-        from hackbot.core.redact import redact_body_text, redact_data
-
+        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
+        req_ct = header_get(flow_payload.get("request_headers") or {}, "content-type") if flow_payload else None
+        resp_ct = (
+            header_get(flow_payload.get("response_headers") or {}, "content-type")
+            if flow_payload
+            else obs_dict.get("content_type")
+        ) or obs_dict.get("content_type")
+        if redact_secrets:
+            if obs_dict.get("path_shape"):
+                obs_dict["path_shape"] = redact_url(str(obs_dict["path_shape"]), extra_secrets=extra_secrets)
+            entities = redact_data(entities, extra_secrets=extra_secrets)
+            if "entities_json" in obs_dict:
+                obs_dict["entities_json"] = json.dumps(entities, ensure_ascii=True)
         if redact_secrets and flow_payload:
-            flow_payload["request_headers"] = redact_data(flow_payload.get("request_headers") or {})
-            flow_payload["response_headers"] = redact_data(flow_payload.get("response_headers") or {})
+            if flow_payload.get("url"):
+                flow_payload["url"] = redact_url(str(flow_payload["url"]), extra_secrets=extra_secrets)
+            flow_payload["request_headers"] = redact_headers(
+                flow_payload.get("request_headers") or {}, extra_secrets=extra_secrets
+            )
+            flow_payload["response_headers"] = redact_headers(
+                flow_payload.get("response_headers") or {}, extra_secrets=extra_secrets
+            )
             if flow_payload.get("request_body") is not None:
-                flow_payload["request_body"] = (redact_body_text(raw_req_str) or "")[:max_chars]
-            flow_payload["response_body"] = (redact_body_text(raw_resp_str) or "")[:max_chars]
+                flow_payload["request_body"] = (
+                    redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or ""
+                )[:max_chars]
+            flow_payload["response_body"] = (
+                redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+            )[:max_chars]
+            if isinstance(flow_payload.get("race_burst"), dict):
+                flow_payload["race_burst"] = redact_data(flow_payload["race_burst"], extra_secrets=extra_secrets)
 
         if body_only:
-            out_body = (redact_body_text(raw_resp_str) or "") if redact_secrets else raw_resp_str
+            out_body = (
+                (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")
+                if redact_secrets
+                else raw_resp_str
+            )
             return {
                 "ok": True,
                 "flow_id": fid,
@@ -1666,15 +1771,24 @@ class GatewayHandler(V7Ops):
             if redact_secrets:
                 if sc_val:
                     sc_val = "[REDACTED]"
-                req_prev = (redact_body_text(raw_req_str) or "")[:300] if raw_req_str else None
-                resp_prev = " ".join((redact_body_text(raw_resp_str) or "")[:500].split())
+                req_prev = (
+                    (redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or "")[:300]
+                    if raw_req_str
+                    else None
+                )
+                resp_prev = " ".join(
+                    (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")[:500].split()
+                )
+            brief_url = flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}"
+            if redact_secrets:
+                brief_url = redact_url(str(brief_url), extra_secrets=extra_secrets)
             return {
                 "ok": True,
                 "flow_id": fid,
                 "ts": obs_dict.get("ts"),
                 "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
                 "method": flow_payload.get("method", obs_dict.get("method")),
-                "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+                "url": brief_url,
                 "status": flow_payload.get("status", obs_dict.get("status")),
                 "content_type": obs_dict.get("content_type"),
                 "body_len": actual_body_len,
@@ -1707,6 +1821,24 @@ class GatewayHandler(V7Ops):
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         redact_secrets = str(run["role"]) == "final_gate"
+        if action == "diff":
+            flow_ids = payload.get("flow_ids")
+            flow_a = str(payload.get("flow_a") or (flow_ids[0] if isinstance(flow_ids, list) and len(flow_ids) >= 1 else "") or "").strip()
+            flow_b = str(payload.get("flow_b") or (flow_ids[1] if isinstance(flow_ids, list) and len(flow_ids) >= 2 else "") or "").strip()
+            if not flow_a or not flow_b:
+                return {"ok": False, "error": "obs diff requires flow_a and flow_b"}
+            raw_headers = bool(payload.get("raw_headers"))
+            fa = self._read_obs_flow(tid, flow_a, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fa is None:
+                return {"ok": False, "error": f"flow {flow_a} not found"}
+            fb = self._read_obs_flow(tid, flow_b, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fb is None:
+                return {"ok": False, "error": f"flow {flow_b} not found"}
+            web_ops = _surface_module("web", "ops")
+            diff = web_ops.diff_flows(fa, fb)
+            if redact_secrets:
+                diff = redact_data(diff)
+            return {"ok": True, "flow_a": flow_a, "flow_b": flow_b, **diff}
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
@@ -1784,9 +1916,21 @@ class GatewayHandler(V7Ops):
         path_fn = _compile(path_flt) if path_flt else None
         body_fn = _compile(body_grep) if body_grep else None
 
+        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
+
+        def _redact_obs_row(row_dict: dict[str, Any]) -> dict[str, Any]:
+            clean = {k: v for k, v in row_dict.items() if k != "flow_file_ref"}
+            if redact_secrets:
+                if clean.get("path_shape"):
+                    clean["path_shape"] = redact_url(str(clean["path_shape"]), extra_secrets=extra_secrets)
+                if clean.get("entities_json"):
+                    ents = safe_json_loads(clean["entities_json"], {})
+                    clean["entities_json"] = json.dumps(redact_data(ents, extra_secrets=extra_secrets), ensure_ascii=True)
+            return clean
+
         has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
         if not has_any_filter:
-            rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=limit)]
+            rows = [_redact_obs_row(dict(r)) for r in self.store.list_observations(tid, limit=limit)]
             return {"ok": True, "observations": rows}
 
         matched: list[dict[str, Any]] = []
@@ -1827,10 +1971,21 @@ class GatewayHandler(V7Ops):
                             resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
                             req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
                             if redact_secrets:
+                                req_hdrs = raw.get("request_headers")
+                                resp_hdrs = raw.get("response_headers") or raw.get("headers")
+                                req_ct = header_get(req_hdrs, "content-type") if isinstance(req_hdrs, dict) else None
+                                resp_ct = (
+                                    (header_get(resp_hdrs, "content-type") if isinstance(resp_hdrs, dict) else None)
+                                    or d_full.get("content_type")
+                                )
                                 if req_s:
-                                    req_s = redact_body_text(req_s) or ""
+                                    req_s = (
+                                        redact_body_text(req_s, content_type=req_ct, extra_secrets=extra_secrets) or ""
+                                    )
                                 if resp_s:
-                                    resp_s = redact_body_text(resp_s) or ""
+                                    resp_s = (
+                                        redact_body_text(resp_s, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+                                    )
                             req_s = req_s[: self._OBS_MAX_BODY_CHARS]
                             resp_s = resp_s[: self._OBS_MAX_BODY_CHARS]
                             body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
@@ -1838,7 +1993,7 @@ class GatewayHandler(V7Ops):
                         body_text = ""
                 if not body_fn(body_text):
                     continue
-            d_clean = {k: v for k, v in d_full.items() if k != "flow_file_ref"}
+            d_clean = _redact_obs_row(d_full)
             if summary_mode:
                 skey = (
                     str(d_clean.get("method") or ""),
@@ -1977,105 +2132,32 @@ class GatewayHandler(V7Ops):
         rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), run_id=rid)
         return {"ok": True, "facts": [dict(r) for r in rows]}
 
+    def _clear_actor_streak(self, target_id: str, actor: str) -> None:
+        self._auth_fail_streak.pop((target_id, actor), None)
+        if hasattr(self, "_auth_fail_updated_at"):
+            self._auth_fail_updated_at.pop((target_id, actor), None)
+        self._reauth.clear_actor_state(target_id, actor)
+
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        tid = str(run["target_id"])
-        jp_mod = _surface_module("web", "jwt_proto")
-        rows = self.store.list_sessions(tid)
-        sessions = []
-        for r in rows:
-            auth = jp_mod.describe_session_auth(r)
-            ck = safe_json_loads(r["cookies_json"], {}) if "cookies_json" in r.keys() else {}
-            hd = safe_json_loads(r["headers_json"], {}) if "headers_json" in r.keys() else {}
-            sessions.append(
-                {
-                    "session_id": r["session_id"],
-                    "actor": r["actor_profile"],
-                    "actor_profile": r["actor_profile"],
-                    "status": r["status"] if "status" in r.keys() else "valid",
-                    "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
-                    "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-                    "has_jwt": auth.get("auth_kind") == "jwt",
-                    "expires_at": r["expires_at"],
-                    "updated_at": r["updated_at"],
-                    "auth": auth,
-                }
-            )
-        return {"ok": True, "target_id": tid, "sessions": sessions}
+        return _svc_list_sessions(self.store, str(run["target_id"]))
 
     def _op_session_set(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_set refused (run belongs to {tid}, not {target_hint})"}
-        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
-        try:
-            actor = validate_actor_profile(raw_actor)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        try:
-            cookies, headers, jwt_raw = normalize_session_credentials(
-                payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
-                payload.get("headers"),
-                payload.get("jwt_raw"),
-            )
-        except (ValueError, json.JSONDecodeError) as exc:
-            return {"ok": False, "error": f"invalid session credentials: {exc}"}
-        if not cookies and not headers and not jwt_raw:
-            return {"ok": False, "error": "session_set requires at least one cookie (--cookies-json), header (-H), or jwt_raw"}
-        self.store.save_session(
+        return _svc_set_session(
+            self.store,
             tid,
-            actor,
-            cookies=cookies,
-            headers=headers,
-            jwt_raw=jwt_raw,
+            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            cookies_raw=payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
+            headers_raw=payload.get("headers"),
+            jwt_raw=payload.get("jwt_raw"),
             expires_at=str(payload["expires_at"]) if payload.get("expires_at") else None,
-            status="valid",
+            merge=bool(payload.get("merge", False)),
+            run_id=str(run["run_id"]),
+            clear_streak_cb=self._clear_actor_streak,
         )
-        self._auth_fail_streak.pop((tid, actor), None)
-        t_row = self.store.get_target(tid)
-        if t_row is not None and t_row["shared_folder"]:
-            from hackbot.core.paths import SafePathError
-
-            try:
-                web_drv = _surface_module("web", "driver")
-                web_drv.compile_surface_dossier(self.store, tid, Path(str(t_row["shared_folder"])))
-            except SafePathError as exc:
-                return {"ok": False, "error": str(exc)}
-            except Exception:
-                pass
-        cookie_names = sorted(cookies.keys())
-        header_names = sorted(headers.keys())
-        jp_mod = _surface_module("web", "jwt_proto")
-        auth_meta = jp_mod.describe_session_auth(
-            {"jwt_raw": jwt_raw, "cookies_json": json.dumps(cookies), "headers_json": json.dumps(headers)}
-        )
-        has_jwt = auth_meta.get("auth_kind") == "jwt"
-        self.store.append_event(
-            "session_set",
-            {
-                "target_id": tid,
-                "run_id": run["run_id"],
-                "actor": actor,
-                "cookie_names": cookie_names,
-                "header_names": header_names,
-                "has_jwt": has_jwt,
-            },
-        )
-        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, has_jwt)
-        return {
-            "ok": True,
-            "target_id": tid,
-            "actor": actor,
-            "status": "valid",
-            "cookie_names": cookie_names,
-            "header_names": header_names,
-            "has_jwt": has_jwt,
-            **(
-                {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
-                if has_jwt
-                else {}
-            ),
-        }
 
     def _op_session_import(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Import actor session credentials directly from a captured flow_id (Set-Cookie / JSON bearer token / request auth)."""
@@ -2083,110 +2165,15 @@ class GatewayHandler(V7Ops):
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_import refused (run belongs to {tid}, not {target_hint})"}
-        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
-        try:
-            actor = validate_actor_profile(raw_actor)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        fid = str(payload.get("flow_id") or "").strip()
-        if not fid:
-            return {"ok": False, "error": "session_import requires `flow_id`"}
-        obs = self.store.get_observation(fid)
-        if not obs or str(obs["target_id"]) != tid:
-            return {"ok": False, "error": f"flow {fid!r} not found for this target"}
-        fpath = Path(str(obs["flow_file_ref"] or ""))
-        if not fpath.is_file():
-            return {"ok": False, "error": f"flow file for {fid!r} is missing"}
-        try:
-            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                raw = json.loads(gz.read())
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"failed reading flow {fid!r}: {exc}"}
-
-        cookies: dict[str, str] = {}
-        headers: dict[str, str] = {}
-        jwt_raw: str | None = None
-        extracted_from: list[str] = []
-
-        resp_hdrs = raw.get("response_headers") or raw.get("headers") or {}
-        req_hdrs = raw.get("request_headers") or {}
-        if isinstance(resp_hdrs, dict):
-            for hk, hv in resp_hdrs.items():
-                if str(hk).lower() != "set-cookie":
-                    continue
-                vals = hv if isinstance(hv, list) else [str(hv)]
-                for sc in vals:
-                    # Handle comma-joined or single Set-Cookie values carefully (Expires=..., GMT contains a comma).
-                    for part in re.split(r",\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)", str(sc)):
-                        pair = part.split(";", 1)[0].strip()
-                        ck, sep, cv = pair.partition("=")
-                        ck = ck.strip()
-                        if sep and ck and cv.strip():
-                            cookies[ck] = cv.strip()
-                if cookies:
-                    extracted_from.append("response.set-cookie")
-
-        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-        if isinstance(resp_body, str) and resp_body.lstrip().startswith("{"):
-            try:
-                parsed = json.loads(resp_body)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                candidates = [parsed]
-                for subk in ("data", "auth", "session", "result", "user"):
-                    if isinstance(parsed.get(subk), dict):
-                        candidates.append(parsed[subk])
-                for obj in candidates:
-                    for tk in ("access_token", "accessToken", "token", "jwt", "id_token", "idToken", "session_token"):
-                        tv = obj.get(tk)
-                        if isinstance(tv, str) and len(tv.strip()) >= 12:
-                            tok = tv.strip()
-                            headers["Authorization"] = f"Bearer {tok}"
-                            if tok.count(".") >= 2:
-                                jwt_raw = tok
-                            extracted_from.append(f"response.json.{tk}")
-                            break
-                    if "Authorization" in headers:
-                        break
-
-        if not cookies and not headers and isinstance(req_hdrs, dict):
-            for hk, hv in req_hdrs.items():
-                low = str(hk).lower()
-                if low == "cookie":
-                    for part in str(hv).split(";"):
-                        ck, sep, cv = part.partition("=")
-                        ck = ck.strip()
-                        if sep and ck and cv.strip():
-                            cookies[ck] = cv.strip()
-                    if cookies:
-                        extracted_from.append("request.cookie")
-                elif low == "authorization" and str(hv).strip():
-                    headers["Authorization"] = str(hv).strip()
-                    if str(hv).lower().startswith("bearer "):
-                        cand = str(hv)[7:].strip()
-                        if cand.count(".") >= 2:
-                            jwt_raw = cand
-                    extracted_from.append("request.authorization")
-
-        if not cookies and not headers and not jwt_raw:
-            return {
-                "ok": False,
-                "error": f"no Set-Cookie, JSON bearer token, or request auth found in {fid!r}",
-            }
-        res = self._op_session_set(
-            run,
-            {
-                "actor": actor,
-                "cookies": cookies,
-                "headers": headers,
-                "jwt_raw": jwt_raw,
-            },
+        return _svc_import_session(
+            self.store,
+            tid,
+            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            str(payload.get("flow_id") or ""),
+            merge=bool(payload.get("merge", False)),
+            run_id=str(run["run_id"]),
+            clear_streak_cb=self._clear_actor_streak,
         )
-        if res.get("ok"):
-            res["flow_id"] = fid
-            res["extracted_from"] = extracted_from
-        return res
 
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
@@ -2196,15 +2183,42 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": f"cross-target session_check refused (run belongs to {tid}, not {target_hint})"}
         if target_hint and not target_hint.startswith("tgt_") and not actor_raw:
             actor_raw = target_hint
-        res = self._op_session_list(run, payload)
-        actor_filter = actor_raw.lower()
-        if actor_filter:
-            res["sessions"] = [s for s in res["sessions"] if str(s["actor_profile"]).lower() == actor_filter]
-        return res
+        probe = bool(payload.get("probe", False))
+        if probe and self._is_live_network_disabled(run):
+            return {
+                "ok": False,
+                "error": f"op 'session_check --probe' requires live network access (disabled for offline {run['role']!r} run)",
+            }
+        return _svc_check_sessions(
+            self.store,
+            tid,
+            actor=actor_raw or None,
+            probe=probe,
+            probe_url=str(payload.get("url") or "").strip() or None,
+            cfg=self.config,
+            clear_streak_cb=self._clear_actor_streak,
+        )
+
+    def _op_session_delete(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        tid = str(run["target_id"])
+        target_hint = str(payload.get("target_id") or "").strip()
+        if target_hint.startswith("tgt_") and target_hint != tid:
+            return {"ok": False, "error": f"cross-target session_delete refused (run belongs to {tid}, not {target_hint})"}
+        return _svc_delete_session(
+            self.store,
+            tid,
+            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            run_id=str(run["run_id"]),
+            clear_streak_cb=self._clear_actor_streak,
+        )
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         race_mod = _surface_module("web", "race")
         return await race_mod.execute_race_burst(self, run, payload)
+
+    async def _op_desync(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        desync_mod = _surface_module("web", "desync")
+        return await desync_mod.execute_desync_probe(self, run, payload)
 
     def _op_oob(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         oob_mod = _surface_module("web", "oob")

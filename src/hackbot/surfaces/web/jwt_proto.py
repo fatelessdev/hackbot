@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime as dt
 import gzip
 import hashlib
 import hmac
 import io
 import json
 import re
+import time
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
@@ -217,20 +219,47 @@ def extract_jwt_from_session(sess: Any) -> str | None:
 
 
 def describe_session_auth(sess: Any) -> dict[str, Any]:
-    """Return safe, non-secret auth metadata for a `sessions` row (JWT header + claims, NEVER raw signature/secret)."""
+    """Return safe, non-secret auth metadata for a `sessions` row (JWT header + claims + exp status, NEVER raw signature/secret)."""
     tok = extract_jwt_from_session(sess)
     if not tok:
         return {"auth_kind": "opaque"}
     info = jwt_inspect(tok)
     if not info.get("ok"):
         return {"auth_kind": "opaque"}
-    return {
+    claims = info.get("claims") if isinstance(info.get("claims"), dict) else {}
+    flags = list(info.get("flags") or [])
+    out: dict[str, Any] = {
         "auth_kind": "jwt",
         "alg": info.get("alg"),
         "kid": info.get("kid"),
-        "claims": info.get("claims"),
-        "flags": info.get("flags"),
+        "claims": claims,
+        "flags": flags,
     }
+    raw_exp = claims.get("exp")
+    exp_ts: float | None = None
+    if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
+        exp_ts = float(raw_exp)
+    elif isinstance(raw_exp, str) and raw_exp.strip():
+        try:
+            exp_ts = float(raw_exp.strip())
+        except ValueError:
+            exp_ts = None
+    if exp_ts is not None:
+        expires_in_s = int(exp_ts - time.time())
+        is_expired = expires_in_s <= 0
+        if is_expired and "EXPIRED" not in flags:
+            flags.append("EXPIRED")
+        out["expired"] = is_expired
+        out["expires_in_s"] = expires_in_s
+        try:
+            out["expires_at"] = (
+                dt.datetime.fromtimestamp(exp_ts, tz=dt.timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        except (OverflowError, OSError, ValueError):
+            pass
+    return out
 
 
 def jwt_tamper(
