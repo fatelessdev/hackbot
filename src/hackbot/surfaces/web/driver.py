@@ -373,6 +373,22 @@ class WebSurfaceDriver:
             hit = store.get_oob_hit(hid)
             if hit is None or str(hit["target_id"]) != target_id:
                 raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+            source_status = str(hit["source_status"] if "source_status" in hit.keys() else "valid").strip().lower()
+            if source_status != "valid":
+                source_reason = str(hit["source_reason"] if "source_reason" in hit.keys() else "").strip()
+                reason_suffix = f" ({source_reason})" if source_reason else ""
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has invalid source_status={source_status!r}{reason_suffix}; "
+                    "cannot cite unverified or self-originated OOB callbacks as proof"
+                )
+            hit_ts = str(
+                (hit["interaction_at"] if "interaction_at" in hit.keys() and hit["interaction_at"] else hit["received_at"])
+                or ""
+            ).strip()
+            if not store.has_observation_at_or_before(target_id, hit_ts):
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
+                )
         for art in artifacts:
             p = Path(art)
             if not p.is_file():

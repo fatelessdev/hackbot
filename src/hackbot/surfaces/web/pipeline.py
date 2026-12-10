@@ -202,18 +202,19 @@ def _stage_final_gate_artifacts(
     target_id: str,
     cid: int,
     fg_notes: Path,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     """Copy declared prover artifacts (screenshots, videos, PoCs) into `notes/final_gate/artifacts-<cid>/`
-    and return `(staged_paths, proof_flows, control_flows)` from the latest proved verdict."""
+    and return `(staged_paths, proof_flows, control_flows, oob_hits)` from the latest proved verdict."""
     verdicts = store.list_verdicts_with_models(cid)
     latest_proved = next((v for v in reversed(verdicts) if str(v["verdict"]) == "proved"), None)
     if latest_proved is None:
-        return [], [], []
+        return [], [], [], []
     pa = safe_json_loads(latest_proved["proof_artifacts_json"], {})
     if not isinstance(pa, dict):
-        return [], [], []
+        return [], [], [], []
     proof_flows = [str(f) for f in (pa.get("proof_flows") or []) if str(f).strip()]
     control_flows = [str(f) for f in (pa.get("control_flows") or []) if str(f).strip()]
+    oob_hits = [str(h) for h in (pa.get("oob_hits") or []) if str(h).strip()]
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
     if raw_artifacts:
@@ -229,7 +230,7 @@ def _stage_final_gate_artifacts(
             if dst.resolve() != src.resolve():
                 shutil.copy2(src, dst)
             staged.append(str(dst))
-    return staged, proof_flows, control_flows
+    return staged, proof_flows, control_flows, oob_hits
 
 
 def _build_final_gate_evidence_pack(
@@ -240,6 +241,8 @@ def _build_final_gate_evidence_pack(
     proof_flows: list[str],
     control_flows: list[str],
     fg_notes: Path,
+    *,
+    oob_hits: list[str] | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Deterministically pre-assemble `<notes/final_gate>/evidence-<N>.json` so `final_gate`
     reads all cited flows, lint precheck, and potential duplicate overlap in ONE file read."""
@@ -534,6 +537,30 @@ def _build_final_gate_evidence_pack(
         except cvss.CvssError:
             pass
 
+    from hackbot.surfaces.web import oob as web_oob
+
+    def _load_oob_hit(hid: str) -> dict[str, Any]:
+        hit = store.get_oob_hit(hid)
+        if not hit or str(hit["target_id"]) != target_id:
+            return {"hit_id": hid, "error": "not_found"}
+        probe = store.get_oob_probe(str(hit["probe_id"]))
+        rec_ts = str(hit["received_at"])
+        inter_ts = str(hit["interaction_at"] if "interaction_at" in hit.keys() else "") or rec_ts
+        clean_raw = web_oob.redact_oob_raw_request(str(hit["raw_request"] or ""))
+        return {
+            "hit_id": str(hit["hit_id"]),
+            "probe_id": str(hit["probe_id"]),
+            "canary_host": str(probe["canary_host"]) if probe is not None else "",
+            "protocol": str(hit["protocol"]),
+            "remote_ip": str(hit["remote_ip"]),
+            "interaction_at": inter_ts,
+            "received_at": rec_ts,
+            "source_status": str(hit["source_status"] if "source_status" in hit.keys() else "valid"),
+            "source_reason": str(hit["source_reason"] if "source_reason" in hit.keys() else ""),
+            "raw_request": clean_raw[:4000],
+        }
+
+    oob_hit_ids = [str(h).strip() for h in (oob_hits or []) if str(h).strip()]
     pack = {
         "cand_id": cid,
         "title": str(cand["title"]),
@@ -545,6 +572,7 @@ def _build_final_gate_evidence_pack(
         **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],
         "control_flows": [_load_flow(fid) for fid in control_flows],
+        **({"oob_hits": [_load_oob_hit(hid) for hid in oob_hit_ids]} if oob_hit_ids else {}),
         **({"related_entity_flows": related_entity_flows} if related_entity_flows else {}),
         **({"value_lineage": value_lineage} if value_lineage else {}),
     }
@@ -580,15 +608,19 @@ def prepare_final_gate_candidate(
                 f"{cand['attacker_story']}\n",
                 encoding="utf-8",
             )
-    staged_artifacts, proof_flows, control_flows = _stage_final_gate_artifacts(store, cfg, target_id, cid, fg_notes)
-    pack_path, overlaps = _build_final_gate_evidence_pack(
-        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes
+    staged_artifacts, proof_flows, control_flows, oob_hits = _stage_final_gate_artifacts(
+        store, cfg, target_id, cid, fg_notes
     )
-    extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + lint + overlap check): `{pack_path}`."]
+    pack_path, overlaps = _build_final_gate_evidence_pack(
+        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes, oob_hits=oob_hits
+    )
+    extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + OOB hits + lint + overlap check): `{pack_path}`."]
     if proof_flows:
         extras.append(f"Proof flows: {', '.join(proof_flows)}.")
     if control_flows:
         extras.append(f"Control flows: {', '.join(control_flows)}.")
+    if oob_hits:
+        extras.append(f"OOB hits: {', '.join(oob_hits)}.")
     if overlaps:
         ov_str = ", ".join(f"cand #{o['cand_id']} ({o['title']})" for o in overlaps[:3])
         extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check `overlapping_candidates` in `{pack_path}` (do NOT call `hb candidate show` on sibling IDs; all overlap metadata is already in your pack) and use `--duplicate-of` / `--file hold` if not a distinct root cause.")

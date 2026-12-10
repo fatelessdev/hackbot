@@ -13,7 +13,7 @@ from typing import Any
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
-from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
+from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
 SCHEMA_VERSION = 8
@@ -304,7 +304,10 @@ CREATE TABLE IF NOT EXISTS oob_hits (
     protocol TEXT NOT NULL,
     remote_ip TEXT NOT NULL DEFAULT '',
     raw_request TEXT NOT NULL DEFAULT '',
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    interaction_at TEXT NOT NULL DEFAULT '',
+    source_status TEXT NOT NULL DEFAULT 'valid',
+    source_reason TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS workflows (
@@ -482,6 +485,11 @@ class HuntStore:
             ],
             "sessions": [
                 ("status", "TEXT NOT NULL DEFAULT 'valid'"),
+            ],
+            "oob_hits": [
+                ("interaction_at", "TEXT NOT NULL DEFAULT ''"),
+                ("source_status", "TEXT NOT NULL DEFAULT 'valid'"),
+                ("source_reason", "TEXT NOT NULL DEFAULT ''"),
             ],
         }
         for table, columns in added.items():
@@ -1263,14 +1271,55 @@ class HuntStore:
         remote_ip: str = "",
         raw_request: str = "",
         hit_id: str | None = None,
+        interaction_at: str | None = None,
+        source_status: str = "valid",
+        source_reason: str = "",
+        received_at: str | None = None,
     ) -> str:
         hid = hit_id or new_ulid("ooh_")
+        rec_ts = received_at if received_at is not None else utc_now_iso()
+        inter_ts = rec_ts if interaction_at is None else str(interaction_at)
         self.conn.execute(
-            "INSERT INTO oob_hits(hit_id, probe_id, target_id, protocol, remote_ip, raw_request, received_at) VALUES (?,?,?,?,?,?,?)",
-            (hid, probe_id, target_id, protocol, remote_ip, raw_request, utc_now_iso()),
+            """
+            INSERT INTO oob_hits(
+                hit_id, probe_id, target_id, protocol, remote_ip, raw_request,
+                received_at, interaction_at, source_status, source_reason
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                hid,
+                probe_id,
+                target_id,
+                protocol,
+                remote_ip,
+                raw_request,
+                rec_ts,
+                inter_ts,
+                str(source_status or "valid"),
+                str(source_reason or ""),
+            ),
         )
         self.conn.commit()
         return hid
+
+    def has_observation_at_or_before(self, target_id: str, ts_iso: str) -> bool:
+        """Return True if at least one gateway observation for *target_id* was recorded at or before *ts_iso*."""
+        if not ts_iso:
+            return False
+        try:
+            cutoff = parse_iso_ts(ts_iso)
+        except ValueError:
+            return False
+        for row in self._all("SELECT ts FROM observations WHERE target_id=?", (target_id,)):
+            raw = str(row["ts"] or "").strip()
+            if not raw:
+                continue
+            try:
+                if parse_iso_ts(raw) <= cutoff:
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def get_oob_hit(self, hit_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM oob_hits WHERE hit_id=?", (hit_id,))
