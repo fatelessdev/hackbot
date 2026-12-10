@@ -2147,6 +2147,11 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
     redacted_obj = redact_data({"set_cookie": "s=1", "join_code": "JOIN-1234", "safe": "ok"})
     assert redacted_obj == {"set_cookie": "[REDACTED]", "join_code": "[REDACTED]", "safe": "ok"}
 
+    # Cite proof flow on candidates before final_gate obs get (zero-trust assigned-candidate obs isolation)
+    pa_json = json.dumps({"proof_flows": ["flow_01T55BODY00000000000001"]})
+    store.add_verdict(cand_id=cid2, run=hunter_run, verdict="proved", reason="reauth", proof_artifacts_json=pa_json)
+    store.add_verdict(cand_id=cid1, run=hunter_run, verdict="proved", reason="join", proof_artifacts_json=pa_json)
+
     # Verifier obs get --brief redacts secrets while hunter keeps raw values
     fg_brief = gw.handle_rpc({"op": "obs", "action": "get", "token": fg_tok, "flow_id": "flow_01T55BODY00000000000001", "brief": True})
     assert fg_brief["ok"] is True
@@ -2158,9 +2163,6 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
     assert "rawsecretcookievalue123456" in (hunter_brief["set_cookie"] or "")
 
     # Evidence pack harvests object IDs from `body`-schema flows and redacts join_code
-    pa_json = json.dumps({"proof_flows": ["flow_01T55BODY00000000000001"]})
-    store.add_verdict(cand_id=cid2, run=hunter_run, verdict="proved", reason="reauth", proof_artifacts_json=pa_json)
-    store.add_verdict(cand_id=cid1, run=hunter_run, verdict="proved", reason="join", proof_artifacts_json=pa_json)
     rep_file = tmp_path / "rep2.md"
     rep_file.write_text("# Cand 2\n\nProof: flow_01T55BODY00000000000001\n", encoding="utf-8")
     ev_path, overlaps = web_pipe._build_final_gate_evidence_pack(
@@ -2305,7 +2307,12 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
     )
 
     cid1 = store.add_candidate(
-        target_id=tid, reporter=hunter_run, title="Cand 1", locations=["/api/signup"], shipped_version="live", attacker_story="body 1"
+        target_id=tid,
+        reporter=hunter_run,
+        title="Cand 1",
+        locations=["/api/signup"],
+        shipped_version="live",
+        attacker_story="body 1 (proofs: flow_01T56JSON00000000000001 flow_01T56HTML00000000000002)",
     )
     cid2 = store.add_candidate(
         target_id=tid, reporter=hunter_run, title="Cand 2", locations=["/login"], shipped_version="live", attacker_story="body 2"
@@ -2637,6 +2644,13 @@ def test_turn58_duplicate_json_key_redaction_chain_overlap_clean_hold_report_tab
             last_progress_at=now_iso,
             current_cand_id=cid2,
         )
+    )
+    store.add_verdict(
+        cand_id=cid2,
+        run=hunter_run,
+        verdict="proved",
+        reason="t58 cited dup json proof flow",
+        proof_artifacts_json=json.dumps({"proof_flows": ["flow_01T58DUP000000000000001"]}),
     )
     fg_obs = gw.handle_rpc({"op": "obs", "action": "get", "token": fg_tok, "flow_id": "flow_01T58DUP000000000000001"})
     assert fg_obs["ok"] is True

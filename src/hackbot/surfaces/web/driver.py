@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss, fs_safe
+from hackbot.core.config import normalize_web_variant, resolve_target_web_variant, web_variant_label
 from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
@@ -394,14 +395,15 @@ class WebSurfaceDriver:
             return False
         orch.launcher.prepare(target_id)
         orch.store.set_target_status(target_id, "scouting")
-        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).start_target(orch, target_id)
         orch.store.append_event("target_started", {"target_id": target_id, "surface_type": str(t["surface_type"])})
         return True
 
     def dispatch_target(self, orch: Any, target_id: str) -> None:
         from hackbot.variants import resolve_web_variant
 
-        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+        t = orch.store.get_target(target_id)
+        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).dispatch_target(orch, target_id)
 
     def resume_target(self, orch: Any, target_id: str) -> bool:
         t = orch.store.get_target(target_id)
@@ -510,6 +512,8 @@ class WebSurfaceDriver:
         base_text: str,
         work_path: Path | None,
         notes_path: Path,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web import pipeline as web_pipe
 
@@ -545,7 +549,7 @@ class WebSurfaceDriver:
                 pol, policy_file=policy_file if policy_ok else None
             )
 
-        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
+        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]), cap_token=cap_token)
         if role_opts.get("allow_live_web_tools") is False:
             # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
             sandbox["allowNetwork"] = False
@@ -833,6 +837,8 @@ class WebSurfaceDriver:
         freshness_tier: str | None = kwargs.get("freshness_tier")
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
         program_id: str | None = kwargs.get("program_id")
+        raw_variant: str | None = kwargs.get("variant")
+        explicit_variant = normalize_web_variant(raw_variant) if raw_variant is not None and str(raw_variant).strip() else None
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
         operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
@@ -1031,12 +1037,21 @@ class WebSurfaceDriver:
                 freshness_tier=target_freshness,
                 ev_score=target_ev,
                 ev_pinned=target_ev_pinned,
+                web_variant=explicit_variant,
                 updated_at=now,
             )
         )
+        resolved_variant = explicit_variant or resolve_target_web_variant(None, cfg)
         store.append_event(
             "operator",
-            {"title": "You added a web target", "target_id": tid, "program_id": pid, "platform": db_plat, "anti_ai_status": anti_ai},
+            {
+                "title": "You added a web target",
+                "target_id": tid,
+                "program_id": pid,
+                "platform": db_plat,
+                "anti_ai_status": anti_ai,
+                "web_variant": resolved_variant,
+            },
         )
         out: dict[str, Any] = {
             "ok": True,
@@ -1051,6 +1066,8 @@ class WebSurfaceDriver:
             "ev_pinned": bool(target_ev_pinned),
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
+            "web_variant": resolved_variant,
+            "web_variant_label": web_variant_label(resolved_variant),
         }
         warnings: list[str] = []
         if imported_meta is not None:
@@ -1164,6 +1181,8 @@ class WebSurfaceDriver:
         target_id: str,
         role: str,
         run_id: str | None = None,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
@@ -1177,7 +1196,7 @@ class WebSurfaceDriver:
         if live_web_role:
             from hackbot.variants import resolve_web_variant
 
-            opts = resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+            opts = resolve_web_variant(resolve_target_web_variant(t, cfg)).role_options(
                 cfg, store, run={"role": role, "target_id": target_id}, target=t
             ) or {}
             if opts.get("allow_live_web_tools") is False:
@@ -1188,6 +1207,7 @@ class WebSurfaceDriver:
         shared_dir = self._shared_dir(cfg, t, target_id)
         shared = str(shared_dir)
         proxy_invalid_reason = ""
+        raw_proxy_url = ""
         if live_web_role:
             from hackbot.surfaces.web.proxy import (
                 probe_proxy_url_sync,
@@ -1211,7 +1231,13 @@ class WebSurfaceDriver:
                     except ValueError as exc:
                         proxy_invalid_reason = str(exc)
                     else:
-                        out["proxyUrl"] = raw_url
+                        raw_proxy_url = raw_url
+                        if run_id and "://" in raw_url and "@" not in raw_url:
+                            scheme, rest = raw_url.split("://", 1)
+                            cred = f"{run_id}:{cap_token}" if cap_token else run_id
+                            out["proxyUrl"] = f"{scheme}://{cred}@{rest}"
+                        else:
+                            out["proxyUrl"] = raw_url
                         if validated_ca is not None:
                             out["proxyCaFile"] = str(validated_ca)
                         if pdata.get("allow_local_fixture_scope"):
@@ -1221,13 +1247,12 @@ class WebSurfaceDriver:
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
             # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress fallback).
-            proxy_url = str(out.get("proxyUrl") or "").strip()
-            if not proxy_url:
+            if not raw_proxy_url:
                 detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
                 raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
-            alive, reason = probe_proxy_url_sync(proxy_url)
+            alive, reason = probe_proxy_url_sync(raw_proxy_url)
             if not alive:
-                raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
+                raise RuntimeError(f"web_proxy_dead: scope proxy {raw_proxy_url} for target {target_id} is not reachable ({reason})")
         notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
@@ -1240,8 +1265,8 @@ class WebSurfaceDriver:
             out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         else:
-            # Verifier: isolated from mutable hunter shared folder.
-            out["readOnlyRoots"] = [shared]
+            # Verifier: zero-trust isolation — NO shared/ mount.
+            out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         return out
 

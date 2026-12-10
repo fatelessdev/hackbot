@@ -840,11 +840,12 @@ class WebScopeProxy:
         self._loaded_max_rps: float = self.program_max_rps
         self._loaded_anti_ai_status: str = str(self.program.get("anti_ai_status") or "unknown").strip().lower()
         self.guard = RateAndWafGuard(cfg, store=self.store)
-        self._auth_fail_streak: dict[str, int] = {}
-        self._session_seen_updated: dict[str, str] = {}
+        self._auth_fail_streak: dict[tuple[str, str], int] = {}
+        self._session_seen_updated: dict[tuple[str, str], str] = {}
+        self._auth_fail_updated_at: dict[tuple[str, str], str] = {}
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
         self._seen_signals: set[str] = set()
-        self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
+        self._path_baselines: dict[tuple[str, str, str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
         self._active_writers: set[asyncio.StreamWriter] = set()
@@ -1186,18 +1187,60 @@ class WebScopeProxy:
         ok, err, _ips = self._check_scope_and_resolve(url, host_only=host_only)
         return ok, err
 
+    def _resolve_run_id(
+        self,
+        incoming: list[tuple[str, str]],
+        *,
+        tunnel_run_id: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Extract and verify `X-HB-Run-Id` or `Proxy-Authorization: Basic <run_id[:cap_token]>` against SQLite."""
+        from hackbot.core.util import hash_cap_token
+
+        raw_run_id: str | None = None
+        raw_secret: str | None = None
+        for k, v in incoming:
+            low = k.lower()
+            if low == "proxy-authorization":
+                val = v.strip()
+                if val.lower().startswith("basic "):
+                    b64 = val[6:].strip()
+                    try:
+                        decoded = base64.b64decode(b64).decode("utf-8", errors="strict")
+                    except Exception:
+                        return None, "proxy_auth_invalid: malformed Proxy-Authorization"
+                    if ":" in decoded:
+                        u, pw = decoded.split(":", 1)
+                        raw_run_id = u.strip() or None
+                        raw_secret = pw.strip() or None
+                    else:
+                        raw_run_id = decoded.strip() or None
+            elif low == "x-hb-run-id" and not raw_run_id:
+                raw_run_id = v.strip() or None
+
+        if not raw_run_id:
+            return tunnel_run_id, None
+
+        row = self.store.get_run(raw_run_id)
+        if row is None or str(row["target_id"]) != self.target_id:
+            return None, f"proxy_auth_denied: unknown or cross-target run_id {raw_run_id!r}"
+        if raw_secret and row["cap_token_hash"] and hash_cap_token(raw_secret) != str(row["cap_token_hash"]):
+            return None, f"proxy_auth_denied: invalid proxy credential for run_id {raw_run_id!r}"
+        return raw_run_id, None
+
     def _merge_actor_and_required_headers(
         self,
         incoming: list[tuple[str, str]],
         *,
+        run_id: str | None = None,
         preserve_ws_headers: bool = False,
     ) -> tuple[dict[str, str], str, str | None]:
-        """Strip hop-by-hop + `X-HB-Actor`, merge stored actor session if requested, and enforce safe-harbor headers."""
+        """Strip hop-by-hop + `X-HB-Actor` + `X-HB-Run-Id`, merge stored actor session if requested, and enforce safe-harbor headers."""
         actor = "direct"
+        run_key = str(run_id or "")
         out: dict[str, str] = {}
         for k, v in incoming:
             low = k.lower()
-            if low == "host" or low == "content-length":
+            if low in ("host", "content-length", "x-hb-run-id"):
                 continue
             if low in _HOP_BY_HOP:
                 if preserve_ws_headers and low in ("connection", "upgrade"):
@@ -1240,9 +1283,10 @@ class WebScopeProxy:
                 if str(sess["status"] if "status" in sess.keys() else "valid") == "expired":
                     return out, actor, f"session_expired: actor {actor!r} session is expired"
                 updated_at = str(sess["updated_at"] if "updated_at" in sess.keys() else "")
-                if self._session_seen_updated.get(actor) != updated_at:
-                    self._auth_fail_streak[actor] = 0
-                    self._session_seen_updated[actor] = updated_at
+                streak_key = (run_key, actor)
+                if self._session_seen_updated.get(streak_key) != updated_at:
+                    self._auth_fail_streak[streak_key] = 0
+                    self._session_seen_updated[streak_key] = updated_at
                     self._reauth.clear_actor_state(self.target_id, actor)
                 stored_hdrs = dict(safe_json_loads(sess["headers_json"], {}) or {})
                 stored_cookies = dict(safe_json_loads(sess["cookies_json"], {}) or {})
@@ -1329,7 +1373,10 @@ class WebScopeProxy:
         )
         refreshed = self.store.get_session(self.target_id, actor)
         if refreshed is not None:
-            self._session_seen_updated[actor] = str(refreshed["updated_at"] or "")
+            refreshed_at = str(refreshed["updated_at"] or "")
+            for rk_key in [k for k in self._session_seen_updated if k[1] == actor]:
+                self._session_seen_updated[rk_key] = refreshed_at
+            self._session_seen_updated[("", actor)] = refreshed_at
         self.store.append_event(
             "session_cookie_rotated",
             {
@@ -1496,11 +1543,11 @@ class WebScopeProxy:
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
         if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
-            exact_key = ((pu.hostname or "").lower(), "GET", req_path)
+            exact_key = (str(run_id or ""), actor, (pu.hostname or "").lower(), "GET", req_path)
             cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
             base = self._path_baselines.get(exact_key)
             if base is None:
-                if len(self._path_baselines) < 256 and (cur_units or cur_links):
+                if len(self._path_baselines) < 512 and (cur_units or cur_links):
                     self._path_baselines[exact_key] = (
                         {tpl for tpl, _ in cur_units},
                         {tpl for tpl, _ in cur_links},
@@ -1514,6 +1561,7 @@ class WebScopeProxy:
             extra_entities["delta"] = delta
         flow_doc: dict[str, Any] = {
             "actor": actor,
+            "run_id": run_id,
             "via": "web_proxy",
             "url": url,
             "method": method,
@@ -1614,10 +1662,26 @@ class WebScopeProxy:
         headers: list[tuple[str, str]],
         body: bytes,
         *,
+        tunnel_run_id: str | None = None,
         pre_resolved_pin: tuple[str, int, list[str]] | None = None,
     ) -> bool:
         """Enforce all 5 invariants and forward one HTTP/HTTPS request. Returns True to keep connection alive."""
         self._maybe_reload_program_config()
+        run_id, auth_err = self._resolve_run_id(headers, tunnel_run_id=tunnel_run_id)
+        if auth_err:
+            writer.write(
+                _build_json_response(
+                    407,
+                    "Proxy Authentication Required",
+                    {"ok": False, "error": auth_err},
+                    extra_headers={"X-HB-Proxy-Error": str(auth_err)},
+                )
+            )
+            await writer.drain()
+            return False
+        if run_id is None:
+            run_id = self._resolve_request_run_id(headers)
+
         pu = urlparse(url)
         host = (pu.hostname or "").lower().rstrip(".")
         port = pu.port or (443 if pu.scheme == "https" else 80)
@@ -1687,7 +1751,7 @@ class WebScopeProxy:
                     return False
                 await asyncio.sleep(min(max(wait_s, 0.05), 1.5))
 
-        fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers)
+        fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers, run_id=run_id)
         stripped_unauth_auth = actor == "unauth" and any(
             k.lower() in ("cookie", "authorization") for k, _ in headers
         )
@@ -1788,7 +1852,7 @@ class WebScopeProxy:
                             resp_headers=resp_hdrs,
                             resp_body=sse_body,
                             auth_override=has_auth_override,
-                            run_id=self._resolve_request_run_id(headers),
+                            run_id=run_id,
                             flow_id=flow_id,
                         )
                         return False
@@ -1824,8 +1888,6 @@ class WebScopeProxy:
         if orig_ce and decoded_ok:
             resp_hdrs["X-HB-Upstream-Content-Encoding"] = orig_ce
 
-        req_run_id = self._resolve_request_run_id(headers)
-
         # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=2 distinct 429 paths in 60s)
         from hackbot.core.models import Fact
         from hackbot.gateway.server import classify_rate_or_waf
@@ -1842,7 +1904,7 @@ class WebScopeProxy:
                         f"host frozen for {self.cfg.waf_freeze_seconds}s"
                     ),
                     created_at=utc_now_iso(),
-                    run_id=req_run_id,
+                    run_id=run_id,
                 )
             )
 
@@ -1891,10 +1953,11 @@ class WebScopeProxy:
         if not has_auth_override and actor not in ("direct", "unauth") and not actor.startswith("auth_"):
             sess_row = self.store.get_session(self.target_id, actor)
             sess_updated = str(sess_row["updated_at"] or "") if sess_row is not None else ""
+            streak_key = (str(run_id or ""), actor)
             if not hasattr(self, "_auth_fail_updated_at"):
-                self._auth_fail_updated_at: dict[str, str] = {}
-            if sess_updated and self._auth_fail_updated_at.get(actor) not in (None, sess_updated):
-                self._auth_fail_streak[actor] = 0
+                self._auth_fail_updated_at = {}
+            if sess_updated and self._auth_fail_updated_at.get(streak_key) not in (None, sess_updated):
+                self._auth_fail_streak[streak_key] = 0
             loc = resp_headers_obj.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:
@@ -1905,15 +1968,18 @@ class WebScopeProxy:
                     (self.target_id, actor, path_shape),
                 ).fetchone()
                 if prior_ok is not None:
-                    self._auth_fail_updated_at[actor] = sess_updated
-                    streak = self._auth_fail_streak.get(actor, 0) + 1
-                    self._auth_fail_streak[actor] = streak
+                    self._auth_fail_updated_at[streak_key] = sess_updated
+                    streak = self._auth_fail_streak.get(streak_key, 0) + 1
+                    self._auth_fail_streak[streak_key] = streak
                     if streak >= 3:
                         from hackbot.runtime.sessions import handle_session_expired
 
                         def _clear_proxy_streak(_tid: str, act: str) -> None:
-                            self._auth_fail_streak[act] = 0
-                            self._auth_fail_updated_at.pop(act, None)
+                            for k in [key for key in self._auth_fail_streak if key[1] == act]:
+                                self._auth_fail_streak[k] = 0
+                            self._auth_fail_streak[streak_key] = 0
+                            for k in [key for key in self._auth_fail_updated_at if key[1] == act]:
+                                self._auth_fail_updated_at.pop(k, None)
 
                         await asyncio.to_thread(
                             handle_session_expired,
@@ -1930,8 +1996,8 @@ class WebScopeProxy:
                             notifier=self._notify,
                         )
             elif 200 <= status < 400:
-                self._auth_fail_streak[actor] = 0
-                self._auth_fail_updated_at.pop(actor, None)
+                self._auth_fail_streak[streak_key] = 0
+                self._auth_fail_updated_at.pop(streak_key, None)
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
@@ -1945,7 +2011,7 @@ class WebScopeProxy:
             resp_headers=resp_hdrs,
             resp_body=resp_body,
             auth_override=has_auth_override,
-            run_id=req_run_id,
+            run_id=run_id,
             unreliable=1 if is_waf else 0,
         )
 
@@ -2029,9 +2095,24 @@ class WebScopeProxy:
         headers: list[tuple[str, str]],
         *,
         is_tls_upstream: bool,
+        tunnel_run_id: str | None = None,
         pre_resolved_pin: tuple[str, int, list[str]] | None = None,
     ) -> None:
         """Enforce scope/SSRF/RPS/WAF/actor/safe-harbor guards, dial upstream, and relay RFC 6455 frames."""
+        run_id, auth_err = self._resolve_run_id(headers, tunnel_run_id=tunnel_run_id)
+        if auth_err:
+            writer.write(
+                _build_json_response(
+                    407,
+                    "Proxy Authentication Required",
+                    {"ok": False, "error": auth_err, "url": url},
+                    extra_headers={"X-HB-Proxy-Error": str(auth_err)},
+                )
+            )
+            await writer.drain()
+            return
+        if run_id is None:
+            run_id = self._resolve_request_run_id(headers)
         pu = urlparse(url)
         ws_scheme = "wss" if is_tls_upstream else "ws"
         host = (pu.hostname or "").lower()
@@ -2106,7 +2187,9 @@ class WebScopeProxy:
                     return
                 await asyncio.sleep(min(max(wait_s, 0.05), 1.5))
 
-        fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers, preserve_ws_headers=True)
+        fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(
+            headers, run_id=run_id, preserve_ws_headers=True
+        )
         has_auth_override = (
             actor not in ("direct", "unauth")
             and not actor.startswith("auth_")
@@ -2192,7 +2275,7 @@ class WebScopeProxy:
                     resp_headers=resp_hdrs,
                     resp_body=err_body,
                     auth_override=has_auth_override,
-                    run_id=self._resolve_request_run_id(headers),
+                    run_id=run_id,
                     flow_id=flow_id,
                 )
                 out_lines = [f"HTTP/1.1 {status} {reason or 'Error'}"]
@@ -2318,7 +2401,7 @@ class WebScopeProxy:
                 resp_headers=resp_hdrs,
                 resp_body=transcript_bytes,
                 auth_override=has_auth_override,
-                run_id=self._resolve_request_run_id(headers),
+                run_id=run_id,
                 flow_id=flow_id,
                 extra_flow_fields={"ws_frames": frames},
             )
@@ -2327,7 +2410,25 @@ class WebScopeProxy:
                 up_writer.close()
                 await up_writer.wait_closed()
 
-    async def _handle_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str) -> None:
+    async def _handle_connect(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        target: str,
+        connect_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        tunnel_run_id, auth_err = self._resolve_run_id(connect_headers or [])
+        if auth_err:
+            writer.write(
+                _build_json_response(
+                    407,
+                    "Proxy Authentication Required",
+                    {"ok": False, "error": auth_err},
+                    extra_headers={"X-HB-Proxy-Error": str(auth_err)},
+                )
+            )
+            await writer.drain()
+            return
         host, sep, port_str = target.rpartition(":")
         if not sep:
             host, port = target, 443
@@ -2405,7 +2506,13 @@ class WebScopeProxy:
             full_url = path_or_url if "://" in path_or_url else f"{scheme}://{authority}{path_or_url if path_or_url.startswith('/') else '/' + path_or_url}"
             if _is_websocket_upgrade(method, headers):
                 await self._forward_websocket(
-                    reader, writer, full_url, headers, is_tls_upstream=is_tls, pre_resolved_pin=connect_pin
+                    reader,
+                    writer,
+                    full_url,
+                    headers,
+                    is_tls_upstream=is_tls,
+                    tunnel_run_id=tunnel_run_id,
+                    pre_resolved_pin=connect_pin,
                 )
                 break
             keep = await self._forward_http(
@@ -2414,6 +2521,7 @@ class WebScopeProxy:
                 full_url,
                 headers,
                 body,
+                tunnel_run_id=tunnel_run_id,
                 pre_resolved_pin=connect_pin,
             )
             connect_pin = None
@@ -2429,7 +2537,7 @@ class WebScopeProxy:
                     break
                 method, target, _ver, headers, body = req
                 if method == "CONNECT":
-                    await self._handle_connect(reader, writer, target)
+                    await self._handle_connect(reader, writer, target, connect_headers=headers)
                     break
                 if "://" in target:
                     full_url = target

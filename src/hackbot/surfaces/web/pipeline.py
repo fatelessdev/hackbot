@@ -706,11 +706,11 @@ def prepare_final_gate_candidate(
             f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model family `{fg_fam}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
         )
     extra_str = (" " + " ".join(extras)) if extras else ""
-    label = final_gate_variant_label(cfg)
+    label = final_gate_variant_label(cfg, target=store.get_target(target_id))
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Start by reading `{pack_path}` and `{rep_file}` (plus `hb scope` and `hb candidate show {cid}`; use `hb obs jwt <flow_id>` for sealed-token JWT header/claims/signature verification on redacted flows; fetch additional flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md` or `shared/primitives.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
+        f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} <real|false_positive|uncertain> <severity> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= 5` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
         f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
         f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
@@ -719,11 +719,60 @@ def prepare_final_gate_candidate(
     )
 
 
-def final_gate_variant_label(cfg: "HackbotConfig") -> str:
-    """Return the prompt label (`solo`, `relay`, or ``) for the active web variant."""
-    from hackbot.variants import normalize_variant_name
+def run_borderline_oracle_check(
+    store: HuntStore,
+    cfg: "HackbotConfig",
+    target_id: str,
+    cand_id: int,
+    flow_id: str,
+    *,
+    run_id: str | None = None,
+    actor: str | None = None,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    idempotency: bool = False,
+    allow_local_fixture_scope: bool = False,
+) -> dict[str, Any]:
+    """Host-executed bounded deterministic replay for borderline candidates via `OracleVerifier`."""
+    from hackbot.surfaces.web.oracle import OracleVerifier
 
-    variant = normalize_variant_name(getattr(cfg, "web_variant", None))
+    verifier = OracleVerifier(
+        store,
+        cfg,
+        allow_local_fixture_scope=bool(allow_local_fixture_scope or cfg.allow_local_fixture_scope),
+    )
+    spec: dict[str, Any] = {"flow_id": flow_id, "idempotency": bool(idempotency)}
+    if actor:
+        spec["actor"] = actor
+    if headers:
+        spec["header_override"] = headers
+    if params:
+        spec["param_override"] = params
+    res = verifier.replay(
+        target_id,
+        spec,
+        run_id=run_id,
+        cand_id=cand_id,
+    )
+    store.append_event(
+        "borderline_oracle_check",
+        {
+            "target_id": target_id,
+            "cand_id": cand_id,
+            "parent_flow_id": flow_id,
+            "replay_flow_id": res.get("replay_flow_id"),
+            "ok": bool(res.get("ok")),
+            "refuted": bool(res.get("refuted")),
+        },
+    )
+    return res
+
+
+def final_gate_variant_label(cfg: "HackbotConfig", *, target: Any | None = None) -> str:
+    """Return the prompt label (`solo`, `relay`, or ``) for the target's active web variant."""
+    from hackbot.core.config import resolve_target_web_variant
+
+    variant = resolve_target_web_variant(target, cfg)
     if variant == "var-04-solo":
         return "solo"
     if variant == "var-08-relay":
@@ -1039,7 +1088,10 @@ def _ensure_restricted_policy_fact(store: HuntStore, target_id: str, prog: Any) 
 
 
 def start_web_target(orch: Any, target_id: str) -> None:
-    """Dispatch web target startup through the active in-repo variant (`cfg.web_variant`)."""
+    """Dispatch web target startup through the target's resolved in-repo variant."""
+    from hackbot.core.config import resolve_target_web_variant
+    from hackbot.variants import resolve_web_variant
+
     t = orch.store.get_target(target_id)
     p = orch.store.get_program(str(t["program_id"])) if t is not None else None
     anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
@@ -1057,9 +1109,7 @@ def start_web_target(orch: Any, target_id: str) -> None:
         orch.store.set_target_status(target_id, "paused")
         return
     _ensure_restricted_policy_fact(orch.store, target_id, p)
-    from hackbot.variants import resolve_web_variant
-
-    resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+    resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).start_target(orch, target_id)
 
 
 def on_web_run_turn_end(orch: Any, run: Any, assistant_output: str) -> None:
@@ -1079,11 +1129,12 @@ def variant_first_message(
     work_path: Path | None = None,
     notes_path: Path | None = None,
 ) -> str | None:
-    """Delegate opening prompt customization to the active in-repo web variant."""
+    """Delegate opening prompt customization to the target's resolved in-repo web variant."""
     del work_path, notes_path
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    return resolve_web_variant(getattr(cfg, "web_variant", None)).build_first_message(
+    return resolve_web_variant(resolve_target_web_variant(target, cfg)).build_first_message(
         cfg, store, run=run, target=target, base_text=base_text
     )
 
@@ -1095,26 +1146,31 @@ def variant_role_options(
     run: Any,
     target: Any,
 ) -> dict[str, Any]:
-    """Delegate per-role launcher options to the active in-repo web variant."""
+    """Delegate per-role launcher options to the target's resolved in-repo web variant."""
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    return resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+    return resolve_web_variant(resolve_target_web_variant(target, cfg)).role_options(
         cfg, store, run=run, target=target
     )
 
 
 def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
-    """Delegate per-hunt variant state reset to the active in-repo web variant."""
+    """Delegate per-hunt variant state reset to the target's resolved in-repo web variant."""
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    resolve_web_variant(getattr(cfg, "web_variant", None)).reset_state(cfg, store, target_id)
+    target = store.get_target(target_id)
+    resolve_web_variant(resolve_target_web_variant(target, cfg)).reset_state(cfg, store, target_id)
 
 
 def dispatch_web_target(orch: Any, target_id: str) -> None:
-    """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
+    """Dispatch web target progression through the target's resolved in-repo variant."""
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+    target = orch.store.get_target(target_id)
+    resolve_web_variant(resolve_target_web_variant(target, orch.cfg)).dispatch_target(orch, target_id)
 
 
 def _can_spawn_web_role(orch: Any, target_id: str, runs: list[Any], role: str) -> bool:

@@ -43,6 +43,7 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
         assert "hunt_epoch" in cols
         assert "ev_pinned" in cols
         assert "paused_from_status" in cols
+        assert "web_variant" in cols
 
         s0.upsert_program(make_program("prg_ep", handle="ep"))
         s0.upsert_target(make_target("tgt_ep", "prg_ep", status="scouting"))

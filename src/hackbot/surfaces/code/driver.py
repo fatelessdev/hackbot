@@ -208,8 +208,10 @@ class CodeSurfaceDriver:
         base_text: str,
         work_path: Path | None,
         notes_path: Path,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, Any]:
-        del target, work_path, notes_path
+        del target, work_path, notes_path, cap_token
         tid = str(run["target_id"])
         role = str(run["role"])
         sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
