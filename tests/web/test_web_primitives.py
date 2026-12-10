@@ -689,7 +689,8 @@ def test_js_extract_batches_jsluice_with_bounded_concurrency_and_filename_fallba
         tool_argv = _extract_tool_argv(argv)
         assert tool_argv[0] == tmp_cfg.jsluice_bin
         mode = tool_argv[1]
-        paths = tool_argv[2:]
+        assert tool_argv[2:4] == ["-c", str(js_intel._JSLUICE_INNER_CONCURRENCY)]
+        paths = tool_argv[4:]
         assert 1 <= len(paths) <= js_intel._JSLUICE_BATCH_SIZE
 
         in_flight += 1
@@ -718,6 +719,16 @@ def test_js_extract_batches_jsluice_with_bounded_concurrency_and_filename_fallba
     assert sorted(secret_chunk_sizes) == [20, 50, 50]
     assert 2 <= max_in_flight <= 4
     assert res["summary"]["secrets"] == 6  # 2 per chunk * 3 chunks
+    # Verify dead single-file _jsluice helper is deleted and secrets strip full host paths to basename.
+    assert not hasattr(js_intel, "_jsluice")
+    assert js_intel._secret_entry({"kind": "aws_key", "filename": "/home/host/work/js/chunk_049.js"}, "fallback.js") == {
+        "file": "chunk_049.js",
+        "kind": "aws_key",
+    }
+    assert js_intel._secret_entry({"kind": "generic_token"}, "chunk_000.js") == {
+        "file": "chunk_000.js",
+        "kind": "generic_token",
+    }
 
 
 def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
@@ -727,11 +738,15 @@ def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
     docs = list(yaml.safe_load_all(js_intel._SINK_INLINE_RULES_YAML))
     ids = [d["id"] for d in docs]
     assert len(ids) == len(set(ids))
+    assert len(docs) == 15
     assert len(docs) == len(js_intel._SINK_PATTERNS) * len(js_intel._AST_GREP_LANGUAGES)
     for label, pattern in js_intel._SINK_PATTERNS:
         js_doc = next(d for d in docs if d["id"] == label)
-        assert js_doc["language"] == "JavaScript"
-        assert js_doc["rule"]["pattern"] == pattern
+        ts_doc = next(d for d in docs if d["id"] == f"{label}__ts")
+        tsx_doc = next(d for d in docs if d["id"] == f"{label}__tsx")
+        assert js_doc["language"] == "JavaScript" and js_doc["rule"]["pattern"] == pattern
+        assert ts_doc["language"] == "TypeScript" and ts_doc["rule"]["pattern"] == pattern
+        assert tsx_doc["language"] == "Tsx" and tsx_doc["rule"]["pattern"] == pattern
         assert js_intel._SINK_RULE_ID_TO_LABEL[label] == label
         assert js_intel._SINK_RULE_ID_TO_LABEL[f"{label}__ts"] == label
         assert js_intel._SINK_RULE_ID_TO_LABEL[f"{label}__tsx"] == label
@@ -795,7 +810,10 @@ def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
 def test_js_extract_async_and_sync_dispatch_avoid_sync_worker_on_async_path(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from hackbot.gateway.ops import _NETWORK_SYNC_OPS
+
     assert "js_extract" in _ASYNC_OPS
+    assert "js_extract" not in _NETWORK_SYNC_OPS
     _prog, tid = seed_web_target(store)
     tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
     shared = Path(store.get_target(tid)["shared_folder"])
@@ -818,7 +836,7 @@ def test_js_extract_async_and_sync_dispatch_avoid_sync_worker_on_async_path(
 
     # Guard: _dispatch_sync must never be called for js_extract.
     def _fail_sync(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("js_extract must not route through _dispatch_sync / _sync_worker")
+        raise AssertionError("js_extract must not route through _dispatch_sync / _fast_worker / _network_worker")
 
     monkeypatch.setattr(gw, "_dispatch_sync", _fail_sync)
 

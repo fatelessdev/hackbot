@@ -39,6 +39,7 @@ _MAX_FILES = 400
 _MAX_MIRROR = 50
 _JSLUICE_BATCH_SIZE = 50
 _JSLUICE_CONCURRENCY = 4
+_JSLUICE_INNER_CONCURRENCY = 4
 # ast-grep structural sink patterns (DOM-XSS / code-exec / origin-trust sinks worth a human look).
 _SINK_PATTERNS: tuple[tuple[str, str], ...] = (
     ("dangerouslySetInnerHTML", "dangerouslySetInnerHTML"),
@@ -503,10 +504,10 @@ async def _jsluice_batch_async(
     base: Path,
     chunk: list[Path],
 ) -> list[dict[str, Any]]:
-    """Run `jsluice <mode>` over a bounded chunk of files in a single offline sandbox."""
+    """Run `jsluice <mode> -c 4` over a bounded chunk of files in a single offline sandbox."""
     if not chunk:
         return []
-    argv = [handler.config.jsluice_bin, mode, *(str(p) for p in chunk)]
+    argv = [handler.config.jsluice_bin, mode, "-c", str(_JSLUICE_INNER_CONCURRENCY), *(str(p) for p in chunk)]
     res = await _run_offline_async(handler, argv, ro_binds=[(str(base), str(base))])
     stdout = res.stdout.decode("utf-8", errors="replace")
     rows: list[dict[str, Any]] = []
@@ -557,6 +558,13 @@ async def _ast_grep_sinks_async(handler: "GatewayHandler", base: Path) -> list[d
         if label:
             counts[label] = counts.get(label, 0) + 1
     return [{"sink": label, "count": counts[label]} for label, _ in _SINK_PATTERNS if counts.get(label)]
+
+
+def _secret_entry(row: dict[str, Any], fallback_name: str) -> dict[str, str]:
+    """Build a secret record using basename only so full host paths never leak into output."""
+    raw_fn = row.get("filename")
+    fname = (Path(str(raw_fn)).name if raw_fn else "") or fallback_name
+    return {"file": fname, "kind": str(row.get("kind") or row.get("name") or "secret")}
 
 
 def _extract_graphql_ops_from_files(shared: Path, files: list[Path]) -> list[dict[str, str]]:
@@ -644,9 +652,7 @@ async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload:
             else:
                 fallback_name = chunk[0].name if chunk else base.name
                 for row in rows:
-                    raw_fn = row.get("filename")
-                    fname = Path(str(raw_fn)).name if raw_fn else fallback_name
-                    secrets.append({"file": fname, "kind": str(row.get("kind") or row.get("name") or "secret")})
+                    secrets.append(_secret_entry(row, fallback_name))
     else:
         unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
 

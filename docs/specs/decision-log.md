@@ -1394,6 +1394,18 @@
   - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
 
 ---
+
+## Turn 68 — Move `js_extract` to Async Ops, Batched `jsluice -c 4`, & Single-Pass 15-Rule `ast-grep` (PR #41)
+- **Primary Evidence:** `src/hackbot/surfaces/web/js_intel.py`, `src/hackbot/gateway/server.py`, `src/hackbot/gateway/ops.py`. `_extract()` previously ran synchronously inside `GatewayHandler._dispatch_sync` and spawned `2 * N` sequential single-file `jsluice` sandboxes plus 5 sequential `ast-grep run -p` directory scans (805 subprocess spawns at 400 files).
+- **Changes Applied (Zero Fallbacks, Empirical Audit Follow-Ups Included):**
+  1. **Batched Concurrent `jsluice -c 4` (`surfaces/web/js_intel.py`):** Deleted the dead single-file `_jsluice()` helper outright (`AGENTS.md §2`) and replaced it with `_jsluice_batch_async` passing `-c 4` (`_JSLUICE_INNER_CONCURRENCY = 4`) inside 50-file batches (`_JSLUICE_BATCH_SIZE = 50`) bound read-only on `base`, executed concurrently under `asyncio.Semaphore(4)`. Secret filenames are extracted via `_secret_entry()` using `Path(row['filename']).name` (with `chunk[0].name` fallback) so full host paths never leak into secrets output.
+  2. **Single-Pass 15-Rule `ast-grep` Scan (`surfaces/web/js_intel.py`):** Consolidated the 5 sequential `ast-grep run -p` scans into one `ast-grep scan --inline-rules <yaml> --json <base>` invocation with a 15-document multi-language YAML ruleset (`_SINK_PATTERNS` x `JavaScript`, `TypeScript`, `Tsx`) so `.ts`/`.tsx` files are never dropped, tallying matches in `_SINK_PATTERNS` order.
+  3. **Async Gateway Dispatch & Pool Cleanup (`gateway/server.py`, `gateway/ops.py`, `surfaces/web/js_intel.py`):** Added `"js_extract"` to `_ASYNC_OPS`, routed it to `async def _op_js_extract` -> `extract_async` (offloading file collection, GraphQL reads, twin sidecar merges, and `evidence-index.json` writes via `asyncio.to_thread`), removed `"js_extract"` from `_dispatch_sync` and `_NETWORK_SYNC_OPS`, and preserved sync `handle_rpc` via `run_coro_blocking`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_web_primitives.py` verifies `jsluice <mode> -c 4` 50-file batching with `Semaphore(4)`, `Path(row['filename']).name` basename stripping, 15-rule JS/TS/TSX inline YAML tallying, deleted `_jsluice()`, `"js_extract" in _ASYNC_OPS` and `"js_extract" not in _NETWORK_SYNC_OPS`, and `2 * ceil(400 / 50) + 1 = 17` spawns at 400 files; (2) `tests/gateway/test_gateway_web.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and sandbox-compatible test suites pass with zero failures.
+  - **FAIL:** Any surviving `_jsluice()` helper, missing `-c 4` flag, leaked full host path in secrets output, dropped `.ts`/`.tsx` sink rule, `js_extract` routing through `_dispatch_sync`/`_network_worker`, or any architecture/spec-parity violation.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

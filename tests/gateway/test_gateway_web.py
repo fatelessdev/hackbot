@@ -448,7 +448,7 @@ def test_gateway_executor_pool_sizing_and_routing(
     assert tmp_cfg.gateway_network_workers == 8
     assert _NETWORK_SYNC_OPS == frozenset({
         "sweep", "probe", "crawl",
-        "js_mirror", "js_decompile", "js_extract",
+        "js_mirror", "js_decompile",
         "oob_new", "oob_poll", "oob_list",
     })
 
