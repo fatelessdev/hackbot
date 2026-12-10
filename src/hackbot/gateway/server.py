@@ -26,7 +26,7 @@ from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
-from hackbot.core.store import HuntStore, validate_actor_profile
+from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.http_pool import (
     CURL_IMPERSONATE,
@@ -481,8 +481,14 @@ class GatewayHandler(V7Ops):
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
         sid = payload.get("session_id")
+        if sid is not None and sid != "":
+            if not isinstance(sid, str) or not is_valid_session_id(sid):
+                log.warning("invalid_session_id op=%s run=%s", op, run["run_id"])
+                return op, None, {"ok": False, "error": "invalid session_id"}
+        else:
+            sid = None
         title = payload.get("session_title")
-        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), str(sid) if sid else None, str(title) if title else None))
+        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), sid, str(title) if title else None))
         if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
             log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
