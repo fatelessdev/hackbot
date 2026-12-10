@@ -184,7 +184,7 @@ return function(zeron: any, hb: any, P: any): any
 			elseif btype == "table" then
 				local headers = if type(b.headers) == "table" then b.headers else {}
 				local rows = if type(b.rows) == "table" then b.rows else {}
-				local tnodes: { Node } = {}
+				local trows: { Node } = {}
 				if #headers > 0 then
 					local hcells: { Node } = {}
 					for _, h in ipairs(headers) do
@@ -199,10 +199,10 @@ return function(zeron: any, hb: any, P: any): any
 							wrap = true,
 						})
 					end
-					table.insert(tnodes, ui.row {
+					table.insert(trows, ui.row {
 						w_full = true,
 						gap = "$space.3",
-						px = "$space.3",
+						px = "$space.4",
 						py = "$space.2",
 						bg = "$zeron.secondary.bg",
 						table.unpack(hcells),
@@ -214,24 +214,17 @@ return function(zeron: any, hb: any, P: any): any
 						for _, cell in ipairs(r) do
 							table.insert(rcells, Text { tostring(cell), style = "caption", tone = "secondary", grow = 1, basis = 0, min_w = 0, wrap = true })
 						end
-						table.insert(tnodes, Settings.Rule())
-						table.insert(tnodes, ui.row {
+						table.insert(trows, ui.row {
 							w_full = true,
 							gap = "$space.3",
-							px = "$space.3",
+							px = "$space.4",
 							py = "$space.2",
 							table.unpack(rcells),
 						})
 					end
 				end
-				if #tnodes > 0 then
-					table.insert(out, ui.column {
-						w_full = true,
-						rounded = "$radius.md",
-						border = 1,
-						border_color = "$border.subtle",
-						table.unpack(tnodes),
-					})
+				if #trows > 0 then
+					table.insert(out, Settings.Group(trows))
 				end
 			end
 		end
@@ -354,12 +347,12 @@ return function(zeron: any, hb: any, P: any): any
 		local busy = ui.use_state(nil :: string?)
 		local asking = ui.use_state(false)
 		local filing = ui.use_state(false)
+		local confirming_retry = ui.use_state(false)
 		local tab = ui.use_state("report")
 		local open_ev = ui.use_state(nil :: string?)
 		local ev_cache = ui.use_state({} :: { [string]: any })
 		local ev_loading = ui.use_state(nil :: string?)
 		local ev_err = ui.use_state({} :: { [string]: string })
-
 		local function load()
 			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
 				if data then
@@ -915,19 +908,204 @@ return function(zeron: any, hb: any, P: any): any
 			if not r then
 				return ui.div {}
 			end
-			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
+			local is_terminal = r.operator == "submitted" or r.operator == "auto_submitted_neon" or r.operator == "dismissed"
+			local is_approved = r.operator == "approved"
+			local is_stopped = r.filing.state == "stopped"
+			local can_retry = not is_terminal and (is_stopped or r.operator == "captcha_paused")
+			local interrupted = is_stopped and string.find(r.filing.words or "", "Filing started and didn't finish", 1, true) ~= nil
 			local function said(): string
 				local now = d:get()
 				return if now and now.report then now.report.filing.words else ""
 			end
 			local done = ({
-				approved = if r.url then `Filed: {r.url}` else "You approved it. Nothing was submitted.",
+				approved = "Approved, not filed. Record the platform URL once submitted.",
+				submitted = if r.url and r.url ~= "" then `Filed: {r.url}` else "Filed.",
+				auto_submitted_neon = if r.url and r.url ~= "" then `Filed: {r.url}` else nil,
 				dismissed = "You said it's not a bug.",
 				held = "On hold.",
-			} :: { [string]: string })[r.operator]
-
-			local foot_children: { Node } = {
+			} :: { [string]: string? })[r.operator]
+			local function do_retry()
+				act({ "hq", "retry-filing", tostring(f.id) }, function()
+					confirming_retry:set(false)
+					zeron.toast("Queued to retry auto-submit")
+				end)
+			end
+			local retry_btn: Node? = if can_retry
+				then Button {
+					"Retry auto-submit",
+					id = "hackbot-hq-retry-filing",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("retry-filing"),
+					on_click = function()
+						if interrupted then
+							asking:set(false)
+							filing:set(false)
+							confirming_retry:set(not confirming_retry:peek())
+						else
+							do_retry()
+						end
+					end,
+				}
+				else nil
+			local hold_btn: Node? = if r.operator == "held"
+				then nil
+				else Button {
+					"Hold",
+					id = "hackbot-hq-hold",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("hold"),
+					on_click = function()
+						act({ "hq", "hold", tostring(f.id) }, function()
+							zeron.toast("On hold")
+						end)
+					end,
+				}
+			local notabug_btn = Button {
+				"Not a bug…",
+				id = "hackbot-hq-notabug",
+				tone = if not is_approved and r.split then "secondary" else "ghost",
+				size = "sm",
+				on_click = function()
+					filing:set(false)
+					confirming_retry:set(false)
+					asking:set(not asking:peek())
+				end,
+			}
+			local actions: Node? = nil
+			if not is_terminal then
+				if is_approved then
+					actions = ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						flex_wrap = true,
+						Button {
+							"I filed it…",
+							id = "hackbot-hq-filed",
+							tone = "primary",
+							size = "sm",
+							on_click = function()
+								asking:set(false)
+								confirming_retry:set(false)
+								filing:set(not filing:peek())
+							end,
+						},
+						Button {
+							"Copy report",
+							id = "hackbot-hq-copy",
+							tone = "secondary",
+							size = "sm",
+							on_click = function()
+								local text = `# {r.title}\n\n{r.markdown}\n`
+								local copied = pcall(ui.clipboard.write, text)
+								zeron.toast(if copied then "Report copied." else "The clipboard didn't take it")
+							end,
+						},
+						retry_btn,
+						hold_btn,
+						notabug_btn,
+					}
+				else
+					actions = ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						flex_wrap = true,
+						Button {
+							"Approve & copy",
+							id = "hackbot-hq-approve",
+							tone = if r.split then "secondary" else "primary",
+							size = "sm",
+							busy = is_busy("approve"),
+							on_click = function()
+								act({ "hq", "approve", tostring(f.id) }, function(data: any)
+									local copied = pcall(ui.clipboard.write, data.report)
+									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
+								end)
+							end,
+						},
+						retry_btn,
+						hold_btn,
+						notabug_btn,
+						Button {
+							"I filed it…",
+							id = "hackbot-hq-filed",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								asking:set(false)
+								confirming_retry:set(false)
+								filing:set(not filing:peek())
+							end,
+						},
+					}
+				end
+			end
+			return ui.column {
+				w_full = true,
+				shrink = 0,
+				gap = "$space.2",
+				px = "$space.4",
+				pb = "$space.3",
 				Settings.Rule(),
+				if done then P.caption(done) else nil,
+				if is_stopped
+					then ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						P.glyph("info-circle", P.STUCK),
+						ui.text { `Auto-submit stopped: {r.filing.words}`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = P.STUCK, wrap = true, grow = 1, min_w = 0 },
+					}
+					else ui.show(function(): boolean
+						return said() ~= ""
+					end, P.caption(said)),
+				ui.show(function(): boolean
+					return confirming_retry:get()
+				end, ui.column {
+					w_full = true,
+					gap = "$space.2",
+					px = "$space.3",
+					py = "$space.2",
+					rounded = "$radius.md",
+					bg = "$zeron.secondary.bg",
+					ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						P.glyph("danger-triangle", P.STUCK),
+						ui.text {
+							"Filing started and didn't finish. Check the platform first to make sure this report wasn't already submitted before retrying.",
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = P.STUCK,
+							wrap = true,
+							grow = 1,
+							min_w = 0,
+						},
+					},
+					ui.row {
+						gap = "$space.2",
+						Button {
+							"Retry anyway",
+							id = "hackbot-hq-retry-confirm",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy("retry-filing"),
+							on_click = do_retry,
+						},
+						Button {
+							"Cancel",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								confirming_retry:set(false)
+							end,
+						},
+					},
+				}),
 				P.Ask {
 					open = asking,
 					placeholder = `Why isn't it a bug? Agents on {f.target} will read this.`,
@@ -952,78 +1130,7 @@ return function(zeron: any, hb: any, P: any): any
 						end)
 					end,
 				},
-			}
-			if done then
-				table.insert(foot_children, P.caption(done))
-			end
-			table.insert(foot_children, ui.show(function(): boolean
-				return said() ~= ""
-			end, P.caption(said)))
-
-			if open then
-				local buttons: { Node } = {
-					Button {
-						"Approve & copy",
-						id = "hackbot-hq-approve",
-						tone = if r.split then "secondary" else "primary",
-						size = "sm",
-						busy = is_busy("approve"),
-						on_click = function()
-							act({ "hq", "approve", tostring(f.id) }, function(data: any)
-								local copied = pcall(ui.clipboard.write, data.report)
-								zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
-							end)
-						end,
-					},
-				}
-				if r.operator ~= "held" then
-					table.insert(buttons, Button {
-						"Hold",
-						id = "hackbot-hq-hold",
-						tone = "secondary",
-						size = "sm",
-						busy = is_busy("hold"),
-						on_click = function()
-							act({ "hq", "hold", tostring(f.id) }, function()
-								zeron.toast("On hold")
-							end)
-						end,
-					})
-				end
-				table.insert(buttons, Button {
-					"Not a bug…",
-					id = "hackbot-hq-notabug",
-					tone = if r.split then "secondary" else "ghost",
-					size = "sm",
-					on_click = function()
-						asking:set(not asking:peek())
-					end,
-				})
-				table.insert(buttons, Button {
-					"I filed it…",
-					id = "hackbot-hq-filed",
-					tone = "ghost",
-					size = "sm",
-					on_click = function()
-						filing:set(not filing:peek())
-					end,
-				})
-				table.insert(foot_children, ui.row {
-					w_full = true,
-					gap = "$space.2",
-					items = "center",
-					flex_wrap = true,
-					table.unpack(buttons),
-				})
-			end
-
-			return ui.column {
-				w_full = true,
-				shrink = 0,
-				gap = "$space.2",
-				px = "$space.4",
-				pb = "$space.3",
-				table.unpack(foot_children),
+				actions,
 			}
 		end
 
@@ -1034,7 +1141,7 @@ return function(zeron: any, hb: any, P: any): any
 				local f = d:get()
 				if f then
 					local r = f.report
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{if r.neon then r.neon.verdict else ""}` else ""}`
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.url or ""}|{if r.neon then r.neon.verdict else ""}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node
