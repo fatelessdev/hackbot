@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
@@ -351,6 +352,25 @@ class Orchestrator:
                 continue
             surface = str(t["surface_type"])
             if surface in WEB_SURFACES:
+                if not getattr(self.cfg, "allow_local_fixture_scope", False):
+                    prog = self.store.get_program(str(t["program_id"]))
+                    anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
+                    if not is_anti_ai_eligible(anti_ai):
+                        self.store.append_event(
+                            "anti_ai_denied",
+                            {
+                                "target_id": tid,
+                                "program_id": str(t["program_id"]),
+                                "anti_ai_status": anti_ai,
+                                "via": "orchestrator",
+                            },
+                        )
+                        self._pause(
+                            tid,
+                            f"anti_ai_denied: program anti_ai_status={anti_ai!r}; "
+                            f"run `hb hq verify-policy {tid} --status allowed|restricted`",
+                        )
+                        continue
                 if active >= self.max_parallel:
                     return
                 active += 1

@@ -137,7 +137,7 @@ def test_katana_scope_args_wildcards_exclusions_and_lockout() -> None:
         "include": ["*.example.com", "https://api.partner.test:8443/v1"],
         "exclude": ["admin.example.com", "https://app.example.com/internal/*"],
     }
-    checker = ScopeChecker(scope, compute_scope_hash(scope))
+    checker = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed")
     args = stage0._katana_scope_args("https://app.example.com", checker)
 
     assert args[:2] == ["-fs", "fqdn"]

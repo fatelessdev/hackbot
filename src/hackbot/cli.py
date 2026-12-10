@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, normalize_fact_kind
+from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
 
@@ -351,6 +351,15 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+            )
+        if what == "verify-policy":
+            return hq.verify_web_policy(
+                store,
+                cfg,
+                args.id,
+                status=args.status,
+                policy_text=args.policy_text,
+                policy_file=Path(args.policy_file) if args.policy_file else None,
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -1104,6 +1113,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
+    vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")
+    vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
+    vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
+    vp.add_argument("--policy-text", default=None, help="Inline program policy text")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")

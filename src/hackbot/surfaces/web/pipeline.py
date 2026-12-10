@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hackbot.core import cvss
+from hackbot.core.models import Fact, is_anti_ai_eligible
 from hackbot.core.paths import notes_path
 from hackbot.core.redact import redact_body_text, redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
-from hackbot.core.util import safe_json_loads, utc_now_iso
+from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -925,8 +926,48 @@ def _start_template1_web_target(orch: Any, target_id: str) -> None:
     orch.new_run(target_id, "cartographer")
 
 
+def _ensure_restricted_policy_fact(store: HuntStore, target_id: str, prog: Any) -> None:
+    """Attach a mandatory idempotent `policy` Fact to the Target Brief when `anti_ai_status == 'restricted'`."""
+    if prog is None or str(prog["anti_ai_status"]).strip().lower() != "restricted":
+        return
+    existing = store.search_facts("Anti-AI policy restricted", program_id=str(prog["program_id"]), limit=20)
+    if any(f["fact_kind"] == "policy" and str(f["target_id"] or "") == target_id for f in existing):
+        return
+    policy_excerpt = " ".join(str(prog["policy_text"] or "").split())[:240]
+    summary = "Anti-AI policy restricted: human review and AI-assistance disclosure required before submission."
+    if policy_excerpt:
+        summary = f"{summary} Policy: {policy_excerpt}"
+    store.insert_fact(
+        Fact(
+            fact_id=new_ulid("fact_"),
+            program_id=str(prog["program_id"]),
+            target_id=target_id,
+            fact_kind="policy",
+            summary=summary,
+            created_at=utc_now_iso(),
+        )
+    )
+
+
 def start_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target startup through the active in-repo variant (`cfg.web_variant`)."""
+    t = orch.store.get_target(target_id)
+    p = orch.store.get_program(str(t["program_id"])) if t is not None else None
+    anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
+    allow_local = bool(getattr(orch.cfg, "allow_local_fixture_scope", False))
+    if not is_anti_ai_eligible(anti_ai, allow_local_fixture=allow_local):
+        orch.store.append_event(
+            "anti_ai_denied",
+            {
+                "target_id": target_id,
+                "program_id": str(p["program_id"]) if p is not None else None,
+                "anti_ai_status": anti_ai,
+                "via": "pipeline",
+            },
+        )
+        orch.store.set_target_status(target_id, "paused")
+        return
+    _ensure_restricted_policy_fact(orch.store, target_id, p)
     from hackbot.variants import resolve_web_variant
 
     resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
