@@ -318,6 +318,7 @@ _EVENTS = {
     "relay_wave_started": ("working", "Started a relay wave"),
     "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
     "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
+    "anti_ai_policy_prohibited": ("danger-triangle", "Paused: program policy now prohibits AI"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -1446,6 +1447,8 @@ def add_web_target(
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
+    ev_score: float | None = None,
+    freshness_tier: str | None = None,
     program_id: str | None = None,
 ) -> dict[str, Any]:
     """Register a live web target (from catalog, scope import files, or manual scope)."""
@@ -1468,6 +1471,8 @@ def add_web_target(
         campaign_mode=campaign_mode,
         max_rps=max_rps,
         allow_self_lockout=allow_self_lockout,
+        ev_score=ev_score,
+        freshness_tier=freshness_tier,
         operator_ev=OPERATOR_EV,
         program_id=program_id,
     )

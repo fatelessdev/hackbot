@@ -313,6 +313,444 @@ def test_add_web_rps_self_lockout_policy_text_and_cloudflare_429(
     )
 
 
+def test_sync_diff_ledger_freshness_ev_and_search_filters(tmp_cfg: HackbotConfig) -> None:
+    from hackbot.cli import HbClient, build_parser, dispatch
+    from hackbot.surfaces.web.intake import load_catalog_ledger
+
+    t0 = 1_750_000_000.0
+    snap1 = {
+        "yeswehack": [
+            {
+                "id": "steady-pay",
+                "name": "Steady Pay",
+                "bounty": True,
+                "min_bounty": 200,
+                "max_bounty": 5000,
+                "reports_count": 50,
+                "policy": "AI tools are allowed when researcher verifies findings.",
+                "targets": {"in_scope": [{"target": "https://app.steady.test"}]},
+            },
+            {
+                "id": "expand-pay",
+                "name": "Expand Pay",
+                "bounty": True,
+                "min_bounty": 200,
+                "max_bounty": 5000,
+                "reports_count": 50,
+                "policy": "AI tools are allowed when researcher verifies findings.",
+                "targets": {"in_scope": [{"target": "https://app.expand.test"}]},
+            },
+        ],
+        "intigriti": [
+            {
+                "id": "euro-shop",
+                "name": "Euro Shop",
+                "max_bounty": {"value": 10000, "currency": "EUR"},
+                "min_bounty": {"value": 250, "currency": "EUR"},
+                "managed_program": True,
+                "policy": "Standard safe harbor.",
+                "targets": {"in_scope": [{"target": "*.euroshop.test"}]},
+            }
+        ],
+    }
+
+    # 1. Cold-start first sync: all existing programs are baseline `normal`, NOT `hot`
+    r1 = sync_catalog(tmp_cfg, fetcher=lambda plat, url: snap1.get(plat, []), platforms=("yeswehack", "intigriti"), now=t0)
+    assert r1["ok"] is True
+    assert set(r1["diff"]["cold_start_platforms"]) == {"yeswehack", "intigriti"}
+    assert r1["diff"]["new_programs"] == 0
+
+    s1 = search_catalog(tmp_cfg, now=t0)
+    by_handle1 = {p["handle"]: p for p in s1["programs"]}
+    assert all(p["freshness_tier"] == "normal" for p in s1["programs"])
+    assert by_handle1["euro-shop"]["max_bounty"] == 10000.0
+    assert by_handle1["euro-shop"]["min_bounty"] == 250.0
+    assert by_handle1["euro-shop"]["bounty_currency"] == "EUR"
+    assert by_handle1["euro-shop"]["managed"] is True
+    assert by_handle1["steady-pay"]["reports_count"] == 50
+    assert by_handle1["steady-pay"]["first_seen_at"] is not None
+    assert by_handle1["steady-pay"]["ev_score"] == by_handle1["expand-pay"]["ev_score"]
+    bd = by_handle1["steady-pay"]["ev_breakdown"]
+    assert set(bd.keys()) == {"payout", "freshness", "competition", "anti_ai", "total"}
+    assert bd["total"] == by_handle1["steady-pay"]["ev_score"]
+    assert round(bd["payout"] + bd["freshness"] + bd["competition"] + bd["anti_ai"], 2) == bd["total"]
+
+    ledger1 = load_catalog_ledger(tmp_cfg)
+    assert ledger1["entries"]["yeswehack:steady-pay"]["prev_max_bounty"] == 5000.0
+    assert ledger1["entries"]["yeswehack:steady-pay"]["prev_scope_hash"]
+
+    # 2. Second sync (+2h): new program appears + existing program expands in_scope + euro-shop raises bounty
+    t1 = t0 + 2 * 3600.0
+    snap2 = {
+        "yeswehack": [
+            snap1["yeswehack"][0],  # steady-pay unchanged
+            {
+                **snap1["yeswehack"][1],
+                "targets": {
+                    "in_scope": [
+                        {"target": "https://app.expand.test"},
+                        {"target": "https://api-v2.expand.test"},
+                    ]
+                },
+            },
+            {
+                "id": "brand-new",
+                "name": "Brand New",
+                "bounty": True,
+                "min_bounty": 200,
+                "max_bounty": 5000,
+                "reports_count": 50,
+                "policy": "AI tools are allowed when researcher verifies findings.",
+                "targets": {"in_scope": [{"target": "https://new.test"}]},
+            },
+        ],
+        "intigriti": [
+            {
+                **snap1["intigriti"][0],
+                "max_bounty": {"value": 25000, "currency": "EUR"},
+            }
+        ],
+    }
+    r2 = sync_catalog(tmp_cfg, fetcher=lambda plat, url: snap2.get(plat, []), platforms=("yeswehack", "intigriti"), now=t1)
+    assert r2["ok"] is True
+    assert r2["diff"]["new_programs"] == 1
+    assert r2["diff"]["scope_expansions"] == 1
+    assert r2["diff"]["bounty_changes"] == 1
+
+    s2 = search_catalog(tmp_cfg, platform="yeswehack", now=t1)
+    by_handle2 = {p["handle"]: p for p in s2["programs"]}
+    assert by_handle2["brand-new"]["freshness_tier"] == "hot"
+    assert by_handle2["expand-pay"]["freshness_tier"] == "hot"
+    assert by_handle2["steady-pay"]["freshness_tier"] == "normal"
+    # Hot programs strictly outrank unchanged peer with identical payout and competition
+    assert by_handle2["brand-new"]["ev_score"] > by_handle2["steady-pay"]["ev_score"]
+    assert by_handle2["expand-pay"]["ev_score"] > by_handle2["steady-pay"]["ev_score"]
+    assert s2["programs"][-1]["handle"] == "steady-pay"
+
+    # Bounty hike without scope expansion classifies as `fresh`
+    s2_int = search_catalog(tmp_cfg, platform="intigriti", now=t1)
+    assert s2_int["programs"][0]["freshness_tier"] == "fresh"
+    assert s2_int["programs"][0]["ev_score"] > by_handle1["euro-shop"]["ev_score"]
+
+    # 3. Filters: --freshness, --min-bounty, --min-ev (both API and CLI dispatch)
+    hot_only = search_catalog(tmp_cfg, freshness="hot", now=t1)
+    assert {p["handle"] for p in hot_only["programs"]} == {"brand-new", "expand-pay"}
+
+    high_bounty = search_catalog(tmp_cfg, min_bounty=15000, now=t1)
+    assert [p["handle"] for p in high_bounty["programs"]] == ["euro-shop"]
+
+    high_ev = search_catalog(tmp_cfg, min_ev=by_handle2["brand-new"]["ev_score"], now=t1)
+    assert "steady-pay" not in {p["handle"] for p in high_ev["programs"]}
+
+    parsed = build_parser().parse_args(
+        ["intake", "search", "--platform", "yeswehack", "--min-bounty", "1000", "--min-ev", "5.0", "--freshness", "hot"]
+    )
+    assert parsed.min_bounty == 1000.0 and parsed.min_ev == 5.0 and parsed.freshness == "hot"
+    cli_res = dispatch(parsed, HbClient(tmp_cfg.gateway_socket_path, cap_token=None), cfg=tmp_cfg)
+    assert cli_res["ok"] is True
+
+    # 4. Time decay: +5 days -> `fresh`; +65 days -> `stale`
+    s_5d = search_catalog(tmp_cfg, platform="yeswehack", now=t1 + 5 * 86400.0)
+    by_5d = {p["handle"]: p for p in s_5d["programs"]}
+    assert by_5d["brand-new"]["freshness_tier"] == "fresh"
+    assert by_5d["expand-pay"]["freshness_tier"] == "fresh"
+    assert by_5d["steady-pay"]["freshness_tier"] == "normal"
+
+    s_65d = search_catalog(tmp_cfg, platform="yeswehack", now=t1 + 65 * 86400.0)
+    assert all(p["freshness_tier"] == "stale" for p in s_65d["programs"])
+
+
+def test_rescore_queued_targets_pinning_active_guard_and_prohibited_flip(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.cli import HbClient, build_parser, dispatch
+    from hackbot.surfaces.web.intake import rescore_queued_targets
+
+    t0 = 1_750_100_000.0
+    snap1 = {
+        "yeswehack": [
+            {
+                "id": "alpha-app",
+                "name": "Alpha App",
+                "bounty": True,
+                "max_bounty": 1000,
+                "policy": "AI tools are allowed.",
+                "targets": {"in_scope": [{"target": "https://alpha.test"}]},
+            },
+            {
+                "id": "beta-app",
+                "name": "Beta App",
+                "bounty": True,
+                "max_bounty": 10000,
+                "policy": "AI tools are allowed.",
+                "targets": {"in_scope": [{"target": "https://beta.test"}]},
+            },
+            {
+                "id": "gamma-active",
+                "name": "Gamma Active",
+                "bounty": True,
+                "max_bounty": 1000,
+                "policy": "AI tools are allowed.",
+                "targets": {"in_scope": [{"target": "https://gamma.test"}]},
+            },
+            {
+                "id": "delta-pinned",
+                "name": "Delta Pinned",
+                "bounty": True,
+                "max_bounty": 1000,
+                "policy": "AI tools are allowed.",
+                "targets": {"in_scope": [{"target": "https://delta.test"}]},
+            },
+            {
+                "id": "omega-flip",
+                "name": "Omega Flip",
+                "bounty": True,
+                "max_bounty": 2000,
+                "policy": "AI tools are allowed.",
+                "targets": {"in_scope": [{"target": "https://omega.test"}]},
+            },
+        ]
+    }
+
+    sync_catalog(tmp_cfg, fetcher=lambda plat, url: snap1.get(plat, []), platforms=("yeswehack",), now=t0)
+
+    # Onboard targets: catalog targets get catalog-derived ev_score & freshness_tier (not hardcoded 5.0)
+    a = hq.add_web_target(store, tmp_cfg, from_catalog="alpha-app", platform="yeswehack")
+    b = hq.add_web_target(store, tmp_cfg, from_catalog="beta-app", platform="yeswehack")
+    g = hq.add_web_target(store, tmp_cfg, from_catalog="gamma-active", platform="yeswehack")
+    d = hq.add_web_target(store, tmp_cfg, from_catalog="delta-pinned", platform="yeswehack", ev_score=9.5)
+    o = hq.add_web_target(store, tmp_cfg, from_catalog="omega-flip", platform="yeswehack")
+    m = hq.add_web_target(store, tmp_cfg, platform="yeswehack", handle="manual-vip", urls=["https://vip.test"])
+
+    assert a["ev_pinned"] is False and b["ev_pinned"] is False
+    assert b["ev_score"] > a["ev_score"]
+    assert a["ev_score"] != hq.OPERATOR_EV and b["ev_score"] != hq.OPERATOR_EV
+    assert d["ev_pinned"] is True and d["ev_score"] == 9.5
+    assert m["ev_pinned"] is True and m["ev_score"] == hq.OPERATOR_EV
+
+    # Mark gamma-active as actively scouting
+    store.set_target_status(g["target"], "scouting")
+    gamma_before = float(store.get_target(g["target"])["ev_score"])
+
+    # Before sync 2, beta-app outranks alpha-app
+    queued_before = [str(r["target_id"]) for r in store.list_targets(status="queued")]
+    assert queued_before.index(b["target"]) < queued_before.index(a["target"])
+
+    # Sync 2 (+3h): alpha-app raises bounty to 50k and expands scope (becomes hot!),
+    # gamma-active & delta-pinned also expand scope, omega-flip flips policy to prohibited.
+    t1 = t0 + 3 * 3600.0
+    snap2 = {
+        "yeswehack": [
+            {
+                **snap1["yeswehack"][0],
+                "max_bounty": 50000,
+                "targets": {"in_scope": [{"target": "https://alpha.test"}, {"target": "https://api.alpha.test"}]},
+            },
+            snap1["yeswehack"][1],  # beta-app unchanged
+            {
+                **snap1["yeswehack"][2],
+                "max_bounty": 50000,
+                "targets": {"in_scope": [{"target": "https://gamma.test"}, {"target": "https://new.gamma.test"}]},
+            },
+            {
+                **snap1["yeswehack"][3],
+                "max_bounty": 50000,
+                "targets": {"in_scope": [{"target": "https://delta.test"}, {"target": "https://new.delta.test"}]},
+            },
+            {
+                **snap1["yeswehack"][4],
+                "max_bounty": 50000,
+                "policy": "Zero tolerance for AI-generated reports; do not use AI tools.",
+            },
+        ]
+    }
+    r2 = sync_catalog(tmp_cfg, fetcher=lambda plat, url: snap2.get(plat, []), platforms=("yeswehack",), now=t1)
+    assert r2["diff"]["anti_ai_prohibited_flips"] == 1
+
+    # Run rescore
+    rescored = rescore_queued_targets(store, tmp_cfg, now=t1)
+    assert rescored["ok"] is True
+    assert rescored["skipped_active"] == 1
+    assert rescored["skipped_pinned"] == 2  # delta-pinned + manual-vip
+    assert [f["target_id"] for f in rescored["flagged_prohibited"]] == [o["target"]]
+
+    # Verify alpha-app promoted above beta-app in HuntStore.list_targets() immediately
+    alpha_row = store.get_target(a["target"])
+    assert alpha_row["freshness_tier"] == "hot"
+    assert float(alpha_row["ev_score"]) > float(store.get_target(b["target"])["ev_score"])
+    queued_after = [str(r["target_id"]) for r in store.list_targets(status="queued")]
+    assert queued_after.index(a["target"]) < queued_after.index(b["target"])
+
+    # Active and pinned targets untouched
+    assert float(store.get_target(g["target"])["ev_score"]) == gamma_before
+    assert float(store.get_target(d["target"])["ev_score"]) == 9.5
+    assert float(store.get_target(m["target"])["ev_score"]) == hq.OPERATOR_EV
+
+    # Fail-closed Anti-AI flip: omega-flip paused, ev_score=0.0, anti_ai_status='prohibited'
+    omega_row = store.get_target(o["target"])
+    assert omega_row["status"] == "paused"
+    assert float(omega_row["ev_score"]) == 0.0
+    assert store.get_program(str(omega_row["program_id"]))["anti_ai_status"] == "prohibited"
+
+    # CLI `hb intake rescore` and `hb hq add-web --ev-score` parse & dispatch cleanly
+    p_rescore = build_parser().parse_args(["intake", "rescore"])
+    cli_rescore = dispatch(p_rescore, HbClient(tmp_cfg.gateway_socket_path, cap_token=None), cfg=tmp_cfg)
+    assert cli_rescore["ok"] is True
+
+    # Passing store to sync_catalog automatically rescores queued catalog targets
+    t2 = t1 + 3600.0
+    snap3 = {
+        "yeswehack": [
+            snap2["yeswehack"][0],
+            {
+                **snap2["yeswehack"][1],
+                "targets": {"in_scope": [{"target": "https://beta.test"}, {"target": "https://new-api.beta.test"}]},
+            },
+            snap2["yeswehack"][2],
+            snap2["yeswehack"][3],
+            snap2["yeswehack"][4],
+        ]
+    }
+    r3 = sync_catalog(tmp_cfg, fetcher=lambda plat, url: snap3.get(plat, []), platforms=("yeswehack",), now=t2, store=store)
+    assert r3["ok"] is True
+    assert r3["rescore"]["updated_count"] >= 1
+    assert store.get_target(b["target"])["freshness_tier"] == "hot"
+
+    p_add = build_parser().parse_args(
+        ["hq", "add-web", "--from-catalog", "alpha-app", "--ev-score", "8.75", "--freshness-tier", "hot"]
+    )
+    assert p_add.ev_score == 8.75 and p_add.freshness_tier == "hot"
+
+    # Explicit --freshness-tier override on catalog & manual targets pins ev_pinned=1 and rejects invalid tiers
+    tier_only = hq.add_web_target(
+        store,
+        tmp_cfg,
+        from_catalog="beta-app",
+        platform="yeswehack",
+        name="beta-tier-pinned",
+        freshness_tier="hot",
+    )
+    assert tier_only["ev_pinned"] is True
+    assert tier_only["freshness_tier"] == "hot"
+    assert tier_only["ev_score"] > b["ev_score"]
+
+    manual_override = hq.add_web_target(
+        store,
+        tmp_cfg,
+        platform="yeswehack",
+        handle="manual-hot",
+        urls=["https://hot.manual.test"],
+        ev_score=8.25,
+        freshness_tier="hot",
+    )
+    assert manual_override["ev_pinned"] is True
+    assert manual_override["ev_score"] == 8.25
+    assert manual_override["freshness_tier"] == "hot"
+
+    with pytest.raises(ValueError, match="invalid freshness_tier"):
+        hq.add_web_target(
+            store,
+            tmp_cfg,
+            platform="yeswehack",
+            handle="bad-tier",
+            urls=["https://bad.test"],
+            freshness_tier="blazing",
+        )
+
+    # Even an operator-pinned queued catalog target MUST pause & zero EV if sync flips its policy to prohibited
+    pinned_flip = hq.add_web_target(
+        store,
+        tmp_cfg,
+        from_catalog="beta-app",
+        platform="yeswehack",
+        name="beta-pinned-flip",
+        ev_score=9.9,
+        freshness_tier="hot",
+    )
+    assert pinned_flip["ev_pinned"] is True
+    # Point program handle to beta-app while flipping beta-app to prohibited on sync 4
+    t3 = t2 + 3600.0
+    snap4 = {
+        "yeswehack": [
+            {
+                **snap3["yeswehack"][0],
+            },
+            {
+                **snap3["yeswehack"][1],
+                "policy": "Zero tolerance for AI-generated reports; do not use AI tools.",
+            },
+            snap3["yeswehack"][2],
+            snap3["yeswehack"][3],
+            snap3["yeswehack"][4],
+        ]
+    }
+    # Link beta-pinned-flip's program handle to beta-app so rescore matches it
+    store.conn.execute(
+        "UPDATE programs SET handle = 'beta-app' WHERE program_id = ?",
+        (pinned_flip["program"],),
+    )
+    store.conn.commit()
+    r4 = sync_catalog(tmp_cfg, fetcher=lambda plat, url: snap4.get(plat, []), platforms=("yeswehack",), now=t3, store=store)
+    assert r4["ok"] is True
+    flagged_ids = {f["target_id"] for f in r4["rescore"]["flagged_prohibited"]}
+    assert {b["target"], pinned_flip["target"]}.issubset(flagged_ids)
+    pf_row = store.get_target(pinned_flip["target"])
+    assert pf_row["status"] == "paused"
+    assert float(pf_row["ev_score"]) == 0.0
+    assert store.get_program(str(pf_row["program_id"]))["anti_ai_status"] == "prohibited"
+
+
+def test_search_catalog_anti_ai_sort_order_and_prohibited_breakdown(tmp_cfg: HackbotConfig) -> None:
+    t0 = 1_750_200_000.0
+    sample = {
+        "yeswehack": [
+            {
+                "id": "z-prohibited-huge",
+                "name": "Prohibited Huge",
+                "bounty": True,
+                "max_bounty": 100000,
+                "policy": "Zero tolerance for AI-generated reports; do not use AI tools.",
+                "targets": {"in_scope": [{"target": "https://prohib.test"}]},
+            },
+            {
+                "id": "y-unknown-large",
+                "name": "Unknown Large",
+                "bounty": True,
+                "max_bounty": 50000,
+                "policy": "Standard safe harbor policy.",
+                "targets": {"in_scope": [{"target": "https://unknown.test"}]},
+            },
+            {
+                "id": "x-restricted-mid",
+                "name": "Restricted Mid",
+                "bounty": True,
+                "max_bounty": 2000,
+                "policy": "Researchers must disclose AI usage in submissions.",
+                "targets": {"in_scope": [{"target": "https://restricted.test"}]},
+            },
+            {
+                "id": "w-allowed-small",
+                "name": "Allowed Small",
+                "bounty": True,
+                "max_bounty": 500,
+                "policy": "AI tools are allowed when researcher verifies findings.",
+                "targets": {"in_scope": [{"target": "https://allowed.test"}]},
+            },
+        ]
+    }
+    sync_catalog(tmp_cfg, fetcher=lambda plat, url: sample.get(plat, []), platforms=("yeswehack",), now=t0)
+    res = search_catalog(tmp_cfg, platform="yeswehack", now=t0)
+    statuses = [p["anti_ai_status"] for p in res["programs"]]
+    assert statuses == ["allowed", "restricted", "unknown", "prohibited"]
+    prohib = res["programs"][-1]
+    assert prohib["ev_score"] == 0.0
+    assert prohib["ev_breakdown"] == {
+        "payout": 0.0,
+        "freshness": 0.0,
+        "competition": 0.0,
+        "anti_ai": 0.0,
+        "total": 0.0,
+    }
+
+
 def test_transparent_catalog_metadata_ranking_show_and_long_policy_refusal(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Any
 ) -> None:

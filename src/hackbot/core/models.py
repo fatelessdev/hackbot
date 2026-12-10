@@ -46,6 +46,7 @@ class Target:
     updated_at: str
     freshness_tier: str = "normal"
     ev_score: float = 0.0
+    ev_pinned: int = 0
     commit_shas_json: str = "{}"
     last_audited_shas_json: str = "{}"
     apk_path: str | None = None
