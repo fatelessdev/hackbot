@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.config import DEFAULT_DROID_HARNESS, infer_model_family
 from hackbot.core.paths import notes_path
 from hackbot.core.util import (
     parse_iso_ts,
@@ -85,18 +86,6 @@ def save_relay_state(shared: Path, state: dict[str, Any]) -> Path:
     return p
 
 
-def model_family(model_id: str) -> str:
-    low = model_id.strip().lower()
-    for needle, family in (
-        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"), ("haiku", "anthropic"),
-        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
-        ("gpt", "openai"), ("o1", "openai"), ("o3", "openai"), ("muse", "muse"), ("mimo", "xiaomi"),
-    ):
-        if needle in low:
-            return family
-    return low or "unknown"
-
-
 def resolve_wave_model(
     cfg: "HackbotConfig",
     wave: int,
@@ -114,21 +103,12 @@ def resolve_wave_model(
         return configured_w2
 
     prev_id = prev_model[1] if prev_model else cfg.web_deep[1]
-    prev_fam = model_family(prev_id)
-    if model_family(configured_w2[1]) != prev_fam:
+    prev_fam = infer_model_family(prev_id, fallback_to_id=True)
+    if infer_model_family(configured_w2[1], fallback_to_id=True) != prev_fam:
         return configured_w2
 
-    use_prod = os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
-    pool: list[tuple[str, str]] = [
-        ("acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash"),
-        (
-            "acp.daemon-droid",
-            "custom:claude-plan-opus-4-8" if use_prod else "custom:claude-plan-haiku-5-5",
-        ),
-        ("acp.daemon-droid", "custom:opencode-go-glm-5.3"),
-    ]
-    for cand in pool:
-        if model_family(cand[1]) != prev_fam:
+    for cand in cfg.relay_fallback_models:
+        if infer_model_family(cand[1], fallback_to_id=True) != prev_fam:
             return cand
     return configured_w2
 
@@ -372,7 +352,7 @@ def _launch_wave(
     prev_model: tuple[str, str] | None = None
     if state.get("waves"):
         last = state["waves"][-1]
-        prev_model = (str(last.get("harness") or "acp.daemon-droid"), str(last.get("model_id") or ""))
+        prev_model = (str(last.get("harness") or DEFAULT_DROID_HARNESS), str(last.get("model_id") or ""))
     wave_model = resolve_wave_model(orch.cfg, wave, prev_model=prev_model)
 
     if wave >= 2:

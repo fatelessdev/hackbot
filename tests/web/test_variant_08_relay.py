@@ -141,6 +141,29 @@ def test_relay_model_defaults_and_cross_family_guarantee(tmp_path: Path, monkeyp
     pw2 = resolve_wave_model(prod_cfg, 2, prev_model=pw1)
     assert pw2[1] == "custom:claude-plan-opus-4-8"
     assert prod_cfg.final_gate == ("agy", "gemini-4-neon-high")
+    assert prod_cfg.relay_fallback_models[1][1] == "custom:claude-plan-opus-4-8"
+
+    custom_pool_cfg = _cfg(
+        tmp_path,
+        relay_wave2_model=("acp.daemon-droid", "custom:claude-plan-opus-4-8"),
+        relay_fallback_models=(
+            ("acp.daemon-droid", "custom:claude-plan-haiku-5-5"),
+            ("acp.daemon-droid", "custom:opencode-go-glm-5.3"),
+        ),
+    )
+    assert resolve_wave_model(
+        custom_pool_cfg,
+        2,
+        prev_model=("acp.daemon-droid", "custom:claude-plan-sonnet-4"),
+    ) == ("acp.daemon-droid", "custom:opencode-go-glm-5.3")
+
+    monkeypatch.setenv("HACKBOT_RELAY_WAVE2", "acp.daemon-droid|custom:claude-plan-opus-4-8")
+    override_cfg = _cfg(tmp_path)
+    assert resolve_wave_model(
+        override_cfg,
+        2,
+        prev_model=("acp.daemon-droid", "custom:claude-plan-haiku-5-5"),
+    ) == ("acp.daemon-droid", "custom:claude-plan-opus-4-8")
 
 
 def test_unanchored_handoff_strips_ruled_out_preserves_ground_truth_and_resets_coverage(tmp_path: Path) -> None:
