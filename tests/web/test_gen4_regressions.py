@@ -816,7 +816,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
             verdict="proved",
             reason="Proved",
             proof_artifacts_json=json.dumps({"proof_flows": ["flow_proof_1"], "control_flows": ["flow_ctrl_1"]}),
-            severity="high",
+            severity="medium",
             cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
             cwe="CWE-639",
         )
@@ -843,7 +843,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
     assert cand2_row is not None and fg_run_row is not None
 
     msg = prepare_final_gate_candidate(store, tmp_cfg, tid, cand2_row, fg_run_row)
-    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json"
+    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t47_fg_gate" / f"evidence-{cid2}.json"
     assert ev_path.is_file()
     ev = json.loads(ev_path.read_text(encoding="utf-8"))
     assert len(ev["proof_flows"]) == 1
@@ -1230,7 +1230,7 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
         )
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(c1["cand_id"]), store.get_run("run_t48_fg"))
-    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{c1['cand_id']}.md"
+    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_fg" / f"report-{c1['cand_id']}.md"
     assert "## Steps to Reproduce" in fg_rep.read_text(encoding="utf-8")
 
     fg_v = gw.handle_rpc({
@@ -1341,7 +1341,7 @@ def test_turn48_cvss_score_mismatch_lint_and_evidence_pack_flow_overlap_cookie_r
         )
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid2), store.get_run("run_t48_pk_fg"))
-    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
+    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_pk_fg" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
     assert any(o["cand_id"] == cid1 and "flow_shared_1" in o.get("shared_flows", []) for o in ev["overlapping_candidates"])
     pf = ev["proof_flows"][0]
     assert "supersecretcookie123456" not in json.dumps(pf)
@@ -1678,7 +1678,7 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
         {"token": tok_ms, "op": "session_set", "actor": "user_a", "jwt_raw": "opaque_random_token_not_jwt_12345"}
     )
     assert s_opaque["ok"] is True and "recommended_skill" not in s_opaque
-    store.merge_twin_sidecar(str(store.get_program(str(store.get_target(tid_ms)["program_id"]))["handle"]), "routes", ["/api/csrf-token"])
+    store.merge_twin_sidecar(str(store.get_target(tid_ms)["program_id"]), "routes", ["/api/csrf-token"])
     assert web_ops.recommend_micro_skills(store, tid_ms) == []
 
     s_jwt = gw_ms.handle_rpc(
@@ -1826,7 +1826,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
     store.set_draft(cand_id=cid1, run_id="run_t52_main", title="Hunter Draft", markdown="# Hunter\nbody")
     store.set_draft(cand_id=cid1, run_id="run_t52_fg", title="Final Gate Draft", markdown="# Gate\nbody")
     assert store.get_draft(cid1)["title"] == "Final Gate Draft"
-    assert len(store.list_drafts(cid1)) == 2
+    assert store.conn.execute("SELECT COUNT(*) FROM drafts WHERE cand_id=?", (cid1,)).fetchone()[0] == 2
 
     # 6. dispatch_fresh_final_gate closes completed idle final_gate and spawns a brand-new run for cand 2
     store.set_candidate_status(cid2, "tiebreak")
@@ -2085,9 +2085,9 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
         + "\n",
         encoding="utf-8",
     )
-    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", transcript_path=outage_tp)
+    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", run_id="run_t55_hunter", transcript_path=outage_tp)
     assert cov_res["block"] is False and cov_res.get("skipped_provider_error") is True
-    assert not web_cov.state_path(tmp_cfg.var_dir, tid, role="web_deep").exists()
+    assert not web_cov.state_path(tmp_cfg.var_dir, tid, run_id="run_t55_hunter").exists()
     assert store.get_target(tid)["scout_ended_at"] is None
 
     # 4. turn_errors scopes strictly to assistant entries AFTER the last user message
@@ -2812,7 +2812,8 @@ def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_de
     from hackbot.surfaces.web import watchdog as web_wd
     from hackbot.surfaces.web.proxy import WebScopeProxy
 
-    tid, tok = _seed_target_and_run(store, tmp_cfg, "http://127.0.0.1/", run_id="run_t60")
+    # Host-only scope (any port): the echo server's ephemeral port is bound later in this test.
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "127.0.0.1", run_id="run_t60")
     gw = GatewayHandler(store, config=tmp_cfg)
 
     # 1. Live loopback WebScopeProxy X-HB-Note check when X-HB-Actor: unauth strips manual Cookie

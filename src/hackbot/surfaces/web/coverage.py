@@ -1,12 +1,15 @@
-"""Soft Web Surface Coverage Hook (`surfaces/web/coverage.py`, implementation.md §3.6).
+"""Budget-Aware Web Surface Coverage Hook (`surfaces/web/coverage.py`, implementation.md §3.6).
 
 Replaces git-file line coverage for `surface_type == "web"`:
 - Inventories discovered in-scope hosts, normalized API route groups (filtering static assets,
-  analytics, and healthchecks), GraphQL ops, JS bundles (`shared/js/`), and active auth roles.
-- On the Lead's first stop with untouched hosts/route groups/roles, returns a single soft advisory
-  (`block=True, advisory=True`).
-- On the second stop (or zero gaps), lets the run end (`block=False`) and records remaining gaps
-  into `targets.coverage_gaps_json` for Hackbot HQ.
+  analytics, healthchecks, and SPA HTML shells), per-group non-recon probe depth, GraphQL ops,
+  JS bundles (`shared/js/`), and active auth roles.
+- Uses run-scoped state (`web-coverage-{target_id}-{run_id}.json`) with progress-delta tracking
+  (`observations`, `inspected_flows`, `candidates`, `facts`) and remaining run budget.
+- Blocks exit while remaining budget exceeds `EXIT_BUDGET_FLOOR_MINUTES` (or is unlimited),
+  actionable gaps exist, and consecutive zero-progress stops are below `MAX_ZERO_PROGRESS_STOPS`.
+- Fails open without mutating stop state or `targets.scout_ended_at` when the gateway socket is
+  unreachable, on provider-error stops, or when `targets.status` is `paused`/`captcha_paused`/`done`.
 """
 
 from __future__ import annotations
@@ -37,13 +40,17 @@ _SPA_UI_SHELL_GROUP_RE = re.compile(
     r"^/(?:app|login|signin|sign-in|signup|sign-up|register|logout|signout|sign-out|home|index|about|privacy|terms|help|contact|faq|forgot-password|reset-password)$",
     re.I,
 )
-_CORE_ACTORS = ("unauth", "user_a", "user_b")
+_AUXILIARY_WEB_ROLES = frozenset({"cartographer", "web_broad"})
+_FAIL_OPEN_TARGET_STATUSES = frozenset({"paused", "captcha_paused", "done"})
+EXIT_BUDGET_FLOOR_MINUTES = 10.0
+MAX_ZERO_PROGRESS_STOPS = 1
+MIN_ROUTE_GROUP_PROBES = 2
 
 
-def state_path(var_dir: Path, target_id: str, *, role: str | None = None) -> Path:
-    if role:
-        safe_role = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(role).strip())
-        return Path(var_dir) / f"web-coverage-{target_id}-{safe_role}.json"
+def state_path(var_dir: Path, target_id: str, *, run_id: str | None = None) -> Path:
+    if run_id:
+        safe_run = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(run_id).strip())
+        return Path(var_dir) / f"web-coverage-{target_id}-{safe_run}.json"
     return Path(var_dir) / f"web-coverage-{target_id}.json"
 
 
@@ -195,22 +202,84 @@ def extract_open_todos(transcript_path: str | Path | None) -> list[dict[str, str
     return open_items
 
 
+def _resolve_active_run(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    role: str | None = None,
+    run_id: str | None = None,
+) -> Any | None:
+    """Resolve the active run: explicit `run_id` first, then `live_run`, then newest run (`runs[0]`)."""
+    if run_id:
+        run = store.get_run(run_id)
+        if run is not None:
+            return run
+    if role:
+        run = store.live_run(target_id, role)
+        if run is not None:
+            return run
+    runs = store.list_runs(target_id=target_id, role=role)
+    return runs[0] if runs else None
+
+
 def _remaining_hunt_minutes(
-    cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, role: str | None = None
+    cfg: "HackbotConfig",
+    store: "HuntStore",
+    target_id: str,
+    *,
+    role: str | None = None,
+    run_id: str | None = None,
 ) -> float | None:
     """Return remaining hunt budget in minutes if a live budget is active, else None."""
     from hackbot.core.util import compute_run_budget
 
-    run = store.live_run(target_id, role) if role else None
-    if run is None:
-        runs = store.list_runs(target_id=target_id)
-        if role:
-            runs = [r for r in runs if str(r["role"]) == role]
-        run = runs[-1] if runs else None
+    run = _resolve_active_run(store, target_id, role=role, run_id=run_id)
     if run is None or not run["started_at"]:
         return None
     budget = compute_run_budget(cfg, str(run["started_at"]))
     return float(budget["remaining_m"]) if budget is not None else None
+
+
+def _should_stamp_scout_ended(store: "HuntStore", target_id: str, role: str | None) -> bool:
+    """Auxiliary roles (`cartographer`, `web_broad`) must never stamp target-global `scout_ended_at`
+    while primary hunting (`web_deep`) is pending or still running."""
+    if not role or role not in _AUXILIARY_WEB_ROLES:
+        return True
+    deep_runs = store.list_runs(target_id=target_id, role="web_deep")
+    if not deep_runs:
+        return False
+    if any(str(r["status"] or "") == "running" or not r["ended_at"] for r in deep_runs):
+        return False
+    return any(str(r["status"] or "") == "done" for r in deep_runs)
+
+
+def _progress_snapshot(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    program_id: str | None,
+    inspected_flows_count: int,
+    candidates_count: int,
+) -> dict[str, int]:
+    obs_row = store.conn.execute(
+        "SELECT COUNT(*) FROM observations WHERE target_id = ?",
+        (target_id,),
+    ).fetchone()
+    obs_count = int(obs_row[0]) if obs_row else 0
+    facts_count = 0
+    if program_id:
+        fact_row = store.conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE program_id = ? AND (target_id IS NULL OR target_id = ?) "
+            "AND superseded_by IS NULL",
+            (program_id, target_id),
+        ).fetchone()
+        facts_count = int(fact_row[0]) if fact_row else 0
+    return {
+        "observations": obs_count,
+        "inspected_flows": int(inspected_flows_count),
+        "candidates": int(candidates_count),
+        "facts": facts_count,
+    }
 
 
 def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
@@ -219,7 +288,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
-    handle = str(p["handle"]) if p else target_id
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     scope = safe_json_loads(p["scope_json"], {}) if p else {}
     shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
 
@@ -232,17 +301,17 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             h = raw.split("/", 1)[0].split(":", 1)[0].lower()
         if h and "*" not in h:
             discovered_hosts.add(h)
-    for h in store.read_twin_sidecar(handle, "hosts"):
+    for h in store.read_twin_sidecar(program_id, "hosts"):
         h_clean = str(h).strip().lower()
         if h_clean and "*" not in h_clean:
             discovered_hosts.add(h_clean)
 
     discovered_groups: set[str] = set()
-    for r in store.read_twin_sidecar(handle, "routes"):
+    for r in store.read_twin_sidecar(program_id, "routes"):
         if _is_meaningful_route(r):
             discovered_groups.add(_route_group(r))
 
-    discovered_gql = sorted(set(store.read_twin_sidecar(handle, "graphql_ops")))
+    discovered_gql = sorted(set(store.read_twin_sidecar(program_id, "graphql_ops")))
 
     spa_catchall_hashes = {
         str(r["body_hash"])
@@ -273,17 +342,19 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     probed_hosts: set[str] = set()
     probed_groups: set[str] = set()
     probed_actors: set[str] = set()
+    route_group_hits: dict[str, int] = {}
     probed_actors_by_group: dict[str, set[str]] = {}
     observed_gql_tokens: set[str] = set()
     inspected_js_bundles: set[str] = set()
     for obs in store.conn.execute(
         """
-        SELECT DISTINCT host, actor_profile, path_shape, content_type, body_hash, entities_json, flow_file_ref
+        SELECT host, actor_profile, path_shape, content_type, body_hash, entities_json, flow_file_ref, COUNT(*) AS hit_count
         FROM observations
         WHERE target_id = ?
           AND unreliable = 0
           AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
           AND ((status BETWEEN 200 AND 399) OR status = 403)
+        GROUP BY host, actor_profile, path_shape, content_type, body_hash, entities_json, flow_file_ref
         """,
         (target_id,),
     ).fetchall():
@@ -292,6 +363,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         path = str(obs["path_shape"] or "")
         ct = str(obs["content_type"] or "").lower()
         bhash = str(obs["body_hash"] or "")
+        hit_count = int(obs["hit_count"] or 0)
         if host:
             discovered_hosts.add(host)
             if actor != "recon":
@@ -307,6 +379,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             discovered_groups.add(grp)
             if actor != "recon":
                 probed_groups.add(grp)
+                route_group_hits[grp] = route_group_hits.get(grp, 0) + hit_count
                 if actor:
                     probed_actors_by_group.setdefault(grp, set()).add(actor)
         if actor and actor != "recon":
@@ -325,14 +398,18 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
                     inspected_js_bundles.add(base_name)
 
     # Exclude SPA catch-all HTML shells and standard frontend nav/auth shell routes (`/app`, `/login`, `/signup`)
-    # from untouched API route groups so Stop #1 never wastes a turn chasing HTML shells.
+    # from untouched API route groups so coverage never wastes a turn chasing HTML shells.
     shell_groups = (spa_catchall_groups - non_html_groups) | {
         g for g in discovered_groups if _SPA_UI_SHELL_GROUP_RE.match(g) and g not in non_html_groups
     }
     discovered_groups -= shell_groups
     probed_groups -= shell_groups
     for sg in shell_groups:
+        route_group_hits.pop(sg, None)
         probed_actors_by_group.pop(sg, None)
+    shallow_groups = sorted(
+        g for g in probed_groups if route_group_hits.get(g, 0) < MIN_ROUTE_GROUP_PROBES
+    )
 
     if js_bundles_set:
         fact_rows = store.conn.execute(
@@ -389,6 +466,8 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         "discovered_route_groups": sorted(discovered_groups),
         "probed_route_groups": sorted(probed_groups),
         "untouched_route_groups": untouched_groups,
+        "shallow_route_groups": shallow_groups,
+        "route_group_hits": dict(sorted(route_group_hits.items())),
         "graphql_ops": discovered_gql,
         "observed_graphql_ops": observed_graphql_ops,
         "untouched_graphql_ops": untouched_graphql_ops,
@@ -496,10 +575,11 @@ def evaluate_web_coverage(
     target_id: str,
     *,
     role: str | None = None,
+    run_id: str | None = None,
     transcript_path: str | Path | None = None,
     socket_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Soft coverage gate: at most one advisory stop when gaps, unfiled findings, or open todos exist; second stop lets hunting finish."""
+    """Budget-aware, progress-gated coverage state machine for live web hunters."""
     if socket_path is not None and not is_gateway_socket_alive(socket_path):
         return {
             "ok": True,
@@ -520,21 +600,36 @@ def evaluate_web_coverage(
             "open_todos": [],
             "unreviewed_alerts": [],
         }
-    inv = inventory_web_surface(store, target_id)
-    sp = state_path(cfg.var_dir, target_id, role=role)
-    st = _load_state(sp)
-    stops = int(st.get("stops", 0)) + 1
-    st["stops"] = stops
-    _save_state(sp, st)
 
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    target_status = str(t["status"] or "").strip().lower()
+    if target_status in _FAIL_OPEN_TARGET_STATUSES:
+        return {
+            "ok": True,
+            "block": False,
+            "advisory": False,
+            "skipped_target_status": target_status,
+            "unread": [],
+            "open_todos": [],
+            "unreviewed_alerts": [],
+        }
+
+    active_run = _resolve_active_run(store, target_id, role=role, run_id=run_id)
+    effective_run_id = run_id or (str(active_run["run_id"]) if active_run is not None else None)
+    remaining_m = _remaining_hunt_minutes(cfg, store, target_id, role=role, run_id=effective_run_id)
+    budget_allows_more_work = (remaining_m is None) or (remaining_m > EXIT_BUDGET_FLOOR_MINUTES)
+
+    inv = inventory_web_surface(store, target_id)
     gaps_list = list(inv["unread"])
+    shallow_groups = list(inv.get("shallow_route_groups") or []) if budget_allows_more_work else []
     open_todos = extract_open_todos(transcript_path)
     cands = store.list_candidates(target_id)
     cands_count = len(cands)
     approved_cands = sum(1 for c in cands if str(c["status"]) == "reported")
     has_probing = bool(inv["probed_route_groups"] or inv["probed_hosts"])
-    t = store.get_target(target_id)
-    shared = Path(str(t["shared_folder"])) if (t is not None and t["shared_folder"]) else None
+    shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
     has_parked_prims = bool(
         shared is not None
         and (shared / "primitives.md").is_file()
@@ -543,7 +638,7 @@ def evaluate_web_coverage(
             for ln in (shared / "primitives.md").read_text(encoding="utf-8", errors="replace").splitlines()
         )
     )
-    if not has_parked_prims and t is not None:
+    if not has_parked_prims:
         prim_fact = store.conn.execute(
             "SELECT 1 FROM facts WHERE program_id = ? AND (target_id IS NULL OR target_id = ?) "
             "AND fact_kind = 'primitive' AND superseded_by IS NULL LIMIT 1",
@@ -559,19 +654,64 @@ def evaluate_web_coverage(
         store, target_id, seen_flow_ids=inspected, require_strong_delta=True, limit=5
     )
 
-    if not gaps_list and not unfiled_advisory and not unchained_prim_advisory and not open_todos and not unreviewed_alerts:
-        store.set_scout_ended(target_id, {"unread": [], "open_todos": [], "reasons": ""})
+    sp = state_path(cfg.var_dir, target_id, run_id=effective_run_id)
+    st = _load_state(sp)
+    stops = int(st.get("stops", 0)) + 1
+    snapshot = _progress_snapshot(
+        store,
+        target_id,
+        program_id=str(t["program_id"]),
+        inspected_flows_count=len(inspected),
+        candidates_count=cands_count,
+    )
+    prev_snapshot = st.get("last_snapshot")
+    if isinstance(prev_snapshot, dict):
+        progress_deltas = {
+            k: snapshot[k] - int(prev_snapshot.get(k, 0))
+            for k in ("observations", "inspected_flows", "candidates", "facts")
+        }
+        made_progress = any(delta > 0 for delta in progress_deltas.values())
+        zero_progress_stops = 0 if made_progress else int(st.get("zero_progress_stops", 0)) + 1
+    else:
+        progress_deltas = {k: 0 for k in ("observations", "inspected_flows", "candidates", "facts")}
+        made_progress = False
+        zero_progress_stops = 0
+
+    st["stops"] = stops
+    st["run_id"] = effective_run_id
+    st["zero_progress_stops"] = zero_progress_stops
+    st["last_snapshot"] = snapshot
+    st["last_deltas"] = progress_deltas
+    _save_state(sp, st)
+
+    has_actionable_gaps = bool(
+        gaps_list
+        or shallow_groups
+        or unfiled_advisory
+        or unchained_prim_advisory
+        or open_todos
+        or unreviewed_alerts
+    )
+
+    if not has_actionable_gaps:
+        if _should_stamp_scout_ended(store, target_id, role):
+            store.set_scout_ended(target_id, {"unread": [], "open_todos": [], "reasons": ""})
         return {
             "ok": True,
             "block": False,
             "advisory": False,
+            "stop_count": stops,
+            "zero_progress_stops": zero_progress_stops,
+            "remaining_minutes": remaining_m,
+            "exit_reason": "gaps_cleared",
             "unread": [],
+            "shallow_route_groups": [],
             "open_todos": [],
             "unreviewed_alerts": [],
             "inventory": inv,
         }
 
-    if stops == 1:
+    if budget_allows_more_work and zero_progress_stops < MAX_ZERO_PROGRESS_STOPS:
         parts: list[str] = []
         if unreviewed_alerts:
             previews: list[str] = []
@@ -591,13 +731,23 @@ def evaluate_web_coverage(
         if inv["untouched_hosts"]:
             parts.append(f"untouched hosts ({len(inv['untouched_hosts'])}): {', '.join(inv['untouched_hosts'][:10])}")
         if inv["untouched_route_groups"]:
-            parts.append(f"untouched API route groups ({len(inv['untouched_route_groups'])}): {', '.join(inv['untouched_route_groups'][:12])}")
+            parts.append(
+                f"untouched API route groups ({len(inv['untouched_route_groups'])}): "
+                f"{', '.join(inv['untouched_route_groups'][:12])}"
+            )
+        if shallow_groups:
+            parts.append(
+                f"lightly probed API route groups (<{MIN_ROUTE_GROUP_PROBES} hits, {len(shallow_groups)}): "
+                f"{', '.join(shallow_groups[:12])}"
+            )
         if inv["untouched_route_actors"]:
             parts.append(f"untested route/actor pairs ({len(inv['untouched_route_actors'])}): {', '.join(inv['untouched_route_actors'][:12])}")
         if inv["untouched_graphql_ops"]:
             parts.append(f"untested GraphQL ops ({len(inv['untouched_graphql_ops'])}): {', '.join(inv['untouched_graphql_ops'][:12])}")
         if inv["untouched_js_bundles"]:
             parts.append(f"uninspected JS bundles ({len(inv['untouched_js_bundles'])}): {', '.join(inv['untouched_js_bundles'][:12])}")
+        if inv["untouched_actors"]:
+            parts.append(f"untested actor profiles: {', '.join(inv['untouched_actors'])}")
         if unfiled_advisory:
             parts.append(
                 "0 candidates filed despite active probing — if you proved any vulnerability, "
@@ -610,45 +760,61 @@ def evaluate_web_coverage(
             )
         if open_todos:
             todo_preview = "; ".join(f"[{td['status']}] {td['content']}" for td in open_todos[:3])
-            rem_m = _remaining_hunt_minutes(cfg, store, target_id, role=role)
-            budget_note = f" (~{rem_m:.0f}m remaining in hunt budget)" if rem_m is not None and rem_m >= 2.0 else ""
+            budget_note = f" (~{remaining_m:.0f}m remaining in hunt budget)" if remaining_m is not None and remaining_m >= 2.0 else ""
             parts.append(
                 f"{len(open_todos)} open todo(s){budget_note}: {todo_preview} — "
                 "keep probing or explicitly complete/cancel open todos with the verified blocker"
             )
+        budget_hdr = f"stop #{stops}, ~{remaining_m:.0f}m remaining" if remaining_m is not None else f"stop #{stops}"
         reason = (
-            "Soft web coverage advisory (first stop): "
+            f"Web coverage gate ({budget_hdr}): "
             + "; ".join(parts)
-            + ". Probe the high-value untouched areas, inspect unreviewed flows, file any proved findings, or record proved gates via `hb fact add gate \"<gate>\" --flow <flow_id>` before stopping again."
+            + ". Probe the high-value untouched or lightly probed areas, inspect unreviewed flows, file any proved findings, or record proved gates via `hb fact add gate \"<gate>\" --flow <flow_id>` before stopping again."
         )
         return {
             "ok": True,
             "block": True,
             "advisory": True,
             "stop_count": stops,
+            "zero_progress_stops": zero_progress_stops,
+            "remaining_minutes": remaining_m,
+            "progress_deltas": progress_deltas,
             "reason": reason,
             "unread": gaps_list,
+            "shallow_route_groups": shallow_groups,
             "open_todos": open_todos,
             "unreviewed_alerts": unreviewed_alerts,
             "inventory": inv,
         }
 
-    # Second stop: allow ending and log remaining gaps + open todos for HQ visibility.
-    store.set_scout_ended(
-        target_id,
-        {
-            "unread": gaps_list,
-            "open_todos": open_todos,
-            "unreviewed_alerts": [a["flow_id"] for a in unreviewed_alerts],
-            "reasons": "Logged on second stop (soft web surface coverage)",
-        },
+    exit_reason = "budget_floor" if not budget_allows_more_work else "zero_progress_cap"
+    exit_note = (
+        f"Allowed exit at budget floor ({remaining_m:.1f}m <= {EXIT_BUDGET_FLOOR_MINUTES:.0f}m)"
+        if exit_reason == "budget_floor" and remaining_m is not None
+        else f"Allowed exit after {zero_progress_stops} consecutive zero-progress stop(s)"
     )
+    if _should_stamp_scout_ended(store, target_id, role):
+        store.set_scout_ended(
+            target_id,
+            {
+                "unread": gaps_list,
+                "shallow_route_groups": shallow_groups,
+                "open_todos": open_todos,
+                "unreviewed_alerts": [a["flow_id"] for a in unreviewed_alerts],
+                "reasons": exit_note,
+            },
+        )
     return {
         "ok": True,
         "block": False,
         "advisory": False,
         "stop_count": stops,
+        "zero_progress_stops": zero_progress_stops,
+        "remaining_minutes": remaining_m,
+        "progress_deltas": progress_deltas,
+        "exit_reason": exit_reason,
         "unread": gaps_list,
+        "shallow_route_groups": shallow_groups,
         "open_todos": open_todos,
         "unreviewed_alerts": unreviewed_alerts,
         "inventory": inv,

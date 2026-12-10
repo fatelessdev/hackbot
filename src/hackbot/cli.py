@@ -194,10 +194,6 @@ def obs_get(flow_id: str) -> dict[str, Any]:
     return _default_client().call("obs", action="get", flow_id=flow_id)
 
 
-def fact_brief() -> dict[str, Any]:
-    return _default_client().call("fact", action="brief")
-
-
 def fact_add(
     fact_kind: str,
     summary: str,
@@ -345,6 +341,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 handle=args.handle,
                 urls=list(args.url or []),
                 excludes=list(args.exclude or []),
+                import_files=list(args.import_file or []) or None,
+                import_format=args.import_format,
                 headers=_parse_headers(args.header) or None,
                 name=args.name or "",
                 policy_text=args.policy_text or "",
@@ -366,6 +364,85 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         raise HbError(str(exc.args[0]) if exc.args else str(exc)) from exc
     finally:
         store.close()
+
+
+def _host_scope_test(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
+    """Host-side dry-run URL scope tester against a registered target or local scope file(s)."""
+    if client.cap_token:
+        raise HbError("hb scope test is host-only: not available inside agent sandboxes")
+    target_id = getattr(args, "target", None)
+    scope_files = list(getattr(args, "scope_file", None) or [])
+    if bool(target_id) == bool(scope_files):
+        raise HbError("hb scope test requires exactly one of --target <target_id> or --scope-file <path>")
+
+    from hackbot.core.util import compute_scope_hash
+    from hackbot.surfaces.web.scope import ScopeChecker, validate_scope_entries
+    from hackbot.surfaces.web.scope_import import import_scope_files
+
+    out: dict[str, Any] = {"ok": True}
+    allow_local = bool(getattr(args, "allow_local_scope", False))
+
+    if target_id:
+        from hackbot.core.store import HuntStore
+
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            tgt = store.get_target(str(target_id))
+            if tgt is None:
+                raise HbError(f"target {target_id!r} not found")
+            prog = store.get_program(str(tgt["program_id"]))
+            if prog is None:
+                raise HbError(f"program {tgt['program_id']!r} not found for target {target_id!r}")
+            anti_ai_status = str(prog["anti_ai_status"] or "unknown")
+            checker = ScopeChecker(
+                str(prog["scope_json"]),
+                str(prog["approved_scope_hash"]),
+                anti_ai_status=anti_ai_status,
+                allow_local_fixture=allow_local,
+            )
+            out["target"] = str(target_id)
+            out["program"] = str(prog["program_id"])
+            out["anti_ai_status"] = anti_ai_status
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        finally:
+            store.close()
+    else:
+        try:
+            imported = import_scope_files(scope_files, fmt=str(getattr(args, "import_format", "auto") or "auto"))
+            in_scope = validate_scope_entries(imported.include, kind="include")
+            out_scope = validate_scope_entries(imported.exclude, kind="exclude")
+            scope_obj: dict[str, Any] = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
+            checker = ScopeChecker(
+                scope_obj,
+                compute_scope_hash(scope_obj),
+                anti_ai_status="allowed",
+                allow_local_fixture=allow_local,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        out["scope_files"] = [str(p) for p in scope_files]
+        out["format"] = imported.format
+        out["formats"] = list(imported.formats)
+        if imported.warnings:
+            out["warnings"] = list(imported.warnings)
+
+    results: list[dict[str, Any]] = []
+    for raw_url in args.urls:
+        dec = checker.check_url(str(raw_url))
+        results.append(
+            {
+                "url": str(raw_url),
+                "allowed": dec.allowed,
+                "reason": dec.reason,
+                "matched_rule": dec.matched_rule,
+            }
+        )
+    out["results"] = results
+    out["allowed_count"] = sum(1 for r in results if r["allowed"])
+    out["denied_count"] = sum(1 for r in results if not r["allowed"])
+    return out
 
 
 def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> dict[str, Any] | None:
@@ -392,26 +469,33 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         surface = str(t["surface_type"])
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
+            run_id = str(getattr(args, "run_id", None) or "").strip() or None
             sock_env = os.environ.get("HACKBOT_SOCKET")
-            sock_to_check: Path | None = (
+            sock_to_check: Path = (
                 Path(args.socket)
                 if getattr(args, "socket", None)
-                else (
-                    Path(sock_env)
-                    if sock_env
-                    else (cfg.gateway_socket_path if cfg.gateway_socket_path.exists() else None)
-                )
+                else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
             )
-            if sock_to_check is not None:
-                web_cov = load_surface_module("web", "coverage")
-                if not web_cov.is_gateway_socket_alive(sock_to_check):
-                    store.append_event(
-                        "web_coverage_gateway_down",
-                        {"target_id": args.target, "surface": surface, "role": role, "socket": str(sock_to_check)},
-                    )
-                    return None
+            web_cov = load_surface_module("web", "coverage")
+            if not web_cov.is_gateway_socket_alive(sock_to_check):
+                store.append_event(
+                    "web_coverage_gateway_down",
+                    {
+                        "target_id": args.target,
+                        "surface": surface,
+                        "role": role,
+                        "run_id": run_id,
+                        "socket": str(sock_to_check),
+                    },
+                )
+                return None
             result = driver_for(surface).coverage_check(
-                cfg, store, args.target, role=role, transcript_path=hook.get("transcript_path")
+                cfg,
+                store,
+                args.target,
+                role=role,
+                run_id=run_id,
+                transcript_path=hook.get("transcript_path"),
             )
             if result.get("block"):
                 store.append_event(
@@ -420,6 +504,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                         "target_id": args.target,
                         "surface": surface,
                         "role": role,
+                        "run_id": run_id,
                         "unread": len(result.get("unread") or []),
                         "open_todos": len(result.get("open_todos") or []),
                     },
@@ -434,6 +519,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                     "target_id": args.target,
                     "surface": surface,
                     "role": role,
+                    "run_id": run_id,
                     "unread": len(result.get("unread") or []),
                     "open_todos": len(result.get("open_todos") or []),
                 },
@@ -675,7 +761,7 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
         try:
             return store.compact_brief(
                 str(args.target),
-                run_id=getattr(args, "run_id", None),
+                run_id=getattr(args, "run_id", None) or getattr(args, "run", None),
                 transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
             )
         finally:
@@ -1121,6 +1207,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--handle", default=None)
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
+    adw.add_argument("--import-file", action="append", default=[], help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, or URL list (repeatable)")
+    adw.add_argument(
+        "--import-format",
+        default="auto",
+        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        help="Format of --import-file inputs (default: auto)",
+    )
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
@@ -1331,7 +1424,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
-    cb.add_argument("--run-id", default=None, help="Run id when invoked on host by PreCompact hook")
+    cb.add_argument(
+        "--run-id",
+        "--run",
+        dest="run_id",
+        default=None,
+        help="Run id for wave-scoped fact filtering and PreCompact hook steering",
+    )
 
     # intake & session
     itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
@@ -1451,14 +1550,27 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pr.add_argument("--severity", required=True, choices=("none", "low", "medium", "high", "critical"))
     pr.add_argument("--view", required=True)
 
-    _add("scope", help="The program's scope, policy and reporting bar")
+    sc = _add("scope", help="The program's scope, policy and reporting bar (host: `hb scope test ...`)")
+    sc_sub = sc.add_subparsers(dest="scope_sub", required=False)
+    sc_t = sc_sub.add_parser("test", help="Dry-run URLs against a registered target or local scope file (host only)")
+    sc_t.add_argument("urls", nargs="+", help="One or more URLs to test against scope rules")
+    sc_t.add_argument("--target", default=None, help="Registered target id (e.g. tgt_acme)")
+    sc_t.add_argument("--scope-file", action="append", default=[], help="Local scope file to evaluate against (repeatable)")
+    sc_t.add_argument(
+        "--import-format",
+        default="auto",
+        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        help="Format of --scope-file inputs (default: auto)",
+    )
+    sc_t.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/private fixture IPs during dry-run")
 
     bd = _add("build", help="Run a build or test command with memory admission: hb build -- <command>")
     bd.add_argument("command", nargs=argparse.REMAINDER)
 
     ch = _add("coverage-hook", help="Surface-aware coverage stop hook (host only; reads Droid's hook JSON on stdin)")
     ch.add_argument("--target", required=True)
-    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad) for per-role stop state")
+    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad)")
+    ch.add_argument("--run-id", dest="run_id", default=None, help="Active run ID for run-scoped stop state and budget lookup")
 
     # static (host-run, sandboxed, serialized)
     sa = _add("static", help="Run a host-sandboxed static analyzer over a workspace subpath")
@@ -1828,6 +1940,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "prior":
         return cl.call("prior", cand_id=args.cand_id, stance=args.stance, severity=args.severity, view=args.view)
     if cmd == "scope":
+        if getattr(args, "scope_sub", None) == "test":
+            return _host_scope_test(args, config, cl)
         return cl.call("scope")
     if cmd == "static":
         if args.sub == "semgrep":
@@ -1855,7 +1969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cl = HbClient(socket_path=args.socket)
-    if not cl.cap_token and args.cmd in AGENT_COMMANDS:
+    if not cl.cap_token and args.cmd in AGENT_COMMANDS and not (args.cmd == "scope" and getattr(args, "scope_sub", None) == "test"):
         # An agent on the host (agent 4 by default) has no HB_CAP_TOKEN: its token is in `.hb-token` above its work folder.
         from hackbot.gateway import airgap
 
