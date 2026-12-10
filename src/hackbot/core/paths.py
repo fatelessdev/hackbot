@@ -100,6 +100,50 @@ def notes_path(cfg: "HackbotConfig", target_id: str, role: str) -> Path:
     return cfg.work_dir / target_id / "notes" / role
 
 
+def droid_session_slug_dir(cfg: "HackbotConfig", target_id: str, role: str) -> Path | None:
+    """Return ``<droid_sessions_dir>/<cwd-slug>`` for the target/role notes dir when it exists."""
+    try:
+        npath = notes_path(cfg, target_id, role)
+        slug = str(npath).replace("/", "-")
+        cand = cfg.droid_sessions_dir / slug
+        return cand if cand.is_dir() else None
+    except Exception:
+        return None
+
+
+def find_droid_session_file(
+    sessions_root: Path,
+    filename: str,
+    *,
+    expected_slug_dir: Path | None = None,
+) -> Path | None:
+    """Resolve an exact filename under *sessions_root* without glob/rglob wildcard expansion.
+
+    Checks *expected_slug_dir* first when supplied, then walks *sessions_root* matching exact
+    basenames. Returns ``None`` if *filename* contains path separators or does not exist.
+    """
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None
+    if expected_slug_dir is not None:
+        try:
+            direct = expected_slug_dir / filename
+            if direct.is_file():
+                return direct
+        except OSError:
+            pass
+    try:
+        if not sessions_root.is_dir():
+            return None
+        for dirpath, _dirnames, filenames in os.walk(sessions_root):
+            if filename in filenames:
+                cand = Path(dirpath) / filename
+                if cand.is_file():
+                    return cand
+    except OSError:
+        return None
+    return None
+
+
 def run_token_file(cfg: "HackbotConfig", target_id: str, role: str, run_id: str | None = None) -> Path:
     """Host-agent `.hb-token` location; per-`run_id` isolation for concurrent final_gate runs (§3.7 #4)."""
     if run_id and role in ("final_gate",):

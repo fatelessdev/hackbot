@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
-from hackbot.core.paths import notes_path, work_path
-from hackbot.core.store import HuntStore
+from hackbot.core.paths import find_droid_session_file, notes_path, work_path
+from hackbot.core.store import HuntStore, is_valid_session_id
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
@@ -813,13 +813,16 @@ class Orchestrator:
     def _droid_session_context_tokens(self, run: Any, *, session_id: str | None = None) -> int:
         """Read latest context fill (`inputTokens + cacheReadTokens`) from Droid's session `.settings.json`."""
         sess_id = str(session_id or run["session_id"] or "").strip()
-        if not sess_id:
+        if not sess_id or not is_valid_session_id(sess_id):
             return 0
         try:
             slug_dir = self._droid_session_slug_dir(run)
-            direct = (slug_dir / f"{sess_id}.settings.json") if slug_dir is not None else None
-            candidates = [direct] if (direct is not None and direct.is_file()) else list(self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"))
-            for sf in candidates:
+            sf = find_droid_session_file(
+                self.cfg.droid_sessions_dir,
+                f"{sess_id}.settings.json",
+                expected_slug_dir=slug_dir,
+            )
+            if sf is not None:
                 data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
                 last = data.get("lastCallTokenUsage") or {}
                 if isinstance(last, dict):
