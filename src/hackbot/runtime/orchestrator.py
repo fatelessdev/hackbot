@@ -489,10 +489,9 @@ class Orchestrator:
         if proxy is not None:
             with contextlib.suppress(Exception):
                 await proxy.stop()
-        t = self.store.get_target(tid)
-        if t is not None and t["shared_folder"]:
-            with contextlib.suppress(OSError):
-                (Path(str(t["shared_folder"])) / "proxy.json").unlink(missing_ok=True)
+        proxy_mod = load_surface_module("web", "proxy")
+        with contextlib.suppress(OSError, ValueError):
+            proxy_mod.proxy_state_path(self.cfg, tid).unlink(missing_ok=True)
         self.store.append_event(
             "web_proxy_dead",
             {"target_id": tid, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},
@@ -529,9 +528,9 @@ class Orchestrator:
                 for r in self.store.list_runs(target_id=tid, status="running")
                 if str(r["role"]) in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
             ]
-            pjson = Path(str(t["shared_folder"])) / "proxy.json" if t["shared_folder"] else None
+            pjson = proxy_mod.proxy_state_path(self.cfg, tid)
             stale_url = "(missing)"
-            if pjson is not None and pjson.is_file():
+            if pjson.is_file() and not pjson.is_symlink():
                 try:
                     import json as _json
 
@@ -539,9 +538,9 @@ class Orchestrator:
                     if isinstance(pdata, dict) and pdata.get("proxy_url"):
                         stale_url = str(pdata["proxy_url"])
                 except Exception:
-                    stale_url = "(corrupt proxy.json)"
+                    stale_url = "(corrupt proxy state)"
             if live_net_runs:
-                ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy.json")
+                ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
                 if not ok:
                     await self._hard_fail_dead_proxy(tid, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}")
                 continue
