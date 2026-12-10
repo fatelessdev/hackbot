@@ -14,6 +14,7 @@ and records explicit entries in `unknowns[]`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 from urllib.parse import urlparse
 
+from hackbot.core.paths import SafePathError, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, sha256_text
 from hackbot.gateway import hostexec
 
@@ -183,21 +185,45 @@ def _sanitize_source_path(src: str) -> str:
     return "/".join(parts) or f"source-{sha256_text(src)[:12]}.js"
 
 
-def unpack_sourcemap(map_text: str, out_dir: Path) -> list[str]:
+def _ensure_safe_out_dir(out_dir: Path) -> Path:
+    """Ensure ``out_dir`` exists without traversing or creating through any symlink."""
+    if out_dir.is_symlink():
+        raise SafePathError(f"refusing to write through symlinked output directory: {out_dir}")
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise SafePathError(f"output path is not a directory: {out_dir}")
+        return out_dir
+    anc = out_dir.parent
+    while not anc.exists() and not anc.is_symlink() and anc != anc.parent:
+        anc = anc.parent
+    if anc.is_symlink():
+        raise SafePathError(f"refusing to create output directory under symlinked ancestor: {anc}")
+    return safe_mkdir(anc, out_dir)
+
+
+def _read_text_safe(path: Path, root: Path | None) -> str:
+    if root is not None:
+        return safe_read_text(root, path, encoding="utf-8", errors="replace")
+    if path.is_symlink():
+        raise SafePathError(f"refusing to read through symlink: {path}")
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def unpack_sourcemap(map_text: str, out_dir: Path, *, root: Path | None = None) -> list[str]:
     """Unpack a `.js.map` source map into original `.ts`/`.tsx`/`.vue`/`.svelte`/`.js` files (pure Python)."""
     data = json.loads(map_text)
     if not isinstance(data, dict):
         raise ValueError("source map is not a JSON object")
     sources = data.get("sources") or []
     contents = data.get("sourcesContent") or []
+    eff_root = root if root is not None else _ensure_safe_out_dir(out_dir)
     written: list[str] = []
     for i, src in enumerate(sources):
         if i >= len(contents) or contents[i] is None:
             continue
         dest = out_dir / _sanitize_source_path(str(src))
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(contents[i]), encoding="utf-8")
-        written.append(str(dest))
+        safe_path = safe_write_text(eff_root, dest, str(contents[i]), encoding="utf-8")
+        written.append(str(safe_path))
     return written
 
 
@@ -207,7 +233,7 @@ def reconstruct_graphql(js_text: str) -> list[dict[str, str]]:
     seen: set[tuple[str, str]] = set()
     for m in _GRAPHQL_RE.finditer(js_text or ""):
         op_type = m.group(1)
-        name = m.group(2) or "(anonymous)"
+        explicit_name = m.group(2)
         start = m.end() - 1
         depth = 0
         end = start
@@ -221,7 +247,13 @@ def reconstruct_graphql(js_text: str) -> list[dict[str, str]]:
                     end = j + 1
                     break
         snippet = " ".join(js_text[m.start() : end].split())[:400]
-        key = (op_type, name)
+        if explicit_name:
+            name = explicit_name
+            key = (op_type, name)
+        else:
+            snippet_hash = sha256_text(snippet)
+            name = f"anonymous_{snippet_hash[:8]}"
+            key = (op_type, snippet_hash)
         if key in seen:
             continue
         seen.add(key)
@@ -230,14 +262,19 @@ def reconstruct_graphql(js_text: str) -> list[dict[str, str]]:
 
 
 def collect_files(base: Path, suffixes: tuple[str, ...], *, max_files: int = _MAX_FILES) -> list[Path]:
-    if not base.exists():
+    if base.is_symlink() or not base.exists():
         return []
     if base.is_file():
         return [base] if base.suffix.lower() in suffixes else []
     out: list[Path] = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in suffixes and len(out) < max_files:
-            out.append(p)
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.is_symlink():
+                continue
+            if p.is_file() and p.suffix.lower() in suffixes and len(out) < max_files:
+                out.append(p)
     return out
 
 
@@ -277,13 +314,25 @@ def run_offline_tool(
     tool_argv: list[str],
     *,
     ro_binds: Iterable[tuple[str, str]] = (),
+    rw_binds: Iterable[tuple[str, str]] = (),
     timeout_s: float = 60.0,
     runner: OfflineRunner | None = None,
 ) -> tuple[str, str, int | None, bool]:
     """Execute an offline analyzer/decompiler through `hostexec.wrap_offline_argv` (`bwrap --unshare-all`, `share_net=False`)."""
-    wrapped, env = hostexec.wrap_offline_argv(cfg, tool_argv, ro_binds=list(ro_binds))
-    exec_fn = runner or _default_sync_runner
-    res = exec_fn(wrapped, env, timeout_s)
+    wrapped, env = hostexec.wrap_offline_argv(
+        cfg,
+        tool_argv,
+        ro_binds=list(ro_binds),
+        rw_binds=list(rw_binds),
+    )
+    if runner is not None:
+        res = runner(wrapped, env, timeout_s)
+    else:
+        bwrap_path = resolve_tool_bin(cfg.bwrap_bin)
+        if not bwrap_path:
+            raise RuntimeError(f"bwrap ({cfg.bwrap_bin}) unavailable; refusing unsandboxed offline execution")
+        wrapped[0] = bwrap_path
+        res = _default_sync_runner(wrapped, hostexec.host_launch_env(), timeout_s)
     stdout = res.stdout.decode("utf-8", errors="replace") if isinstance(res.stdout, bytes) else str(res.stdout or "")
     stderr = res.stderr.decode("utf-8", errors="replace") if isinstance(res.stderr, bytes) else str(res.stderr or "")
     return stdout, stderr, res.returncode, bool(res.timed_out)
@@ -312,7 +361,7 @@ def _extract_feature_flags_from_dict(obj: Any, source_label: str, out: dict[str,
                     out.setdefault(str(fk), {"value": fv, "source": source_label})
 
 
-def parse_framework_manifests(search_roots: Iterable[Path]) -> dict[str, Any]:
+def parse_framework_manifests(search_roots: Iterable[Path], *, root: Path | None = None) -> dict[str, Any]:
     """Pure-Python parser for Next.js, Nuxt, and SvelteKit route manifests over captured pages & mirrored JS.
 
     Strictly offline: reads only already-scoped files inside `<shared>/` and returns unverified route leads
@@ -340,10 +389,10 @@ def parse_framework_manifests(search_roots: Iterable[Path]) -> dict[str, Any]:
     files: list[Path] = []
     seen_paths: set[Path] = set()
     allowed = SPA_SOURCE_SUFFIXES + _MANIFEST_HTML_SUFFIXES
-    for root in search_roots:
-        if root is None or not root.exists():
+    for search_root in search_roots:
+        if search_root is None or not search_root.exists():
             continue
-        for f in collect_files(root, allowed, max_files=_MAX_FILES):
+        for f in collect_files(search_root, allowed, max_files=_MAX_FILES):
             rp = f.resolve()
             if rp not in seen_paths:
                 seen_paths.add(rp)
@@ -351,8 +400,8 @@ def parse_framework_manifests(search_roots: Iterable[Path]) -> dict[str, Any]:
 
     for f in files:
         try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text = _read_text_safe(f, root)
+        except (SafePathError, OSError):
             continue
         src_name = f.name
 
@@ -470,6 +519,7 @@ def scan_sinks_and_ui_static(
     *,
     rel_prefix: str = "",
     include_html: bool = False,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Pure-Python offline sink, `message` event listener, feature flag, route, and GraphQL scanner."""
     suffixes = SPA_SOURCE_SUFFIXES + (_MANIFEST_HTML_SUFFIXES if include_html else ())
@@ -489,8 +539,8 @@ def scan_sinks_and_ui_static(
 
     for sf in files:
         try:
-            text = sf.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text = _read_text_safe(sf, root)
+        except (SafePathError, OSError):
             continue
         rel = _rel_label(sf, base_dir, rel_prefix)
         lines = text.splitlines()
@@ -609,12 +659,14 @@ def decompile_offline_artifacts(
     base_dir: Path,
     out_dir: Path,
     *,
+    root: Path | None = None,
     runner: OfflineRunner | None = None,
     wakaru_timeout_s: float = DEFAULT_WAKARU_TIMEOUT_S,
     wasm_timeout_s: float = DEFAULT_WASM_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Unpack sourcemaps, unbundle with `wakaru`, and decompile `.wasm` via `hostexec.wrap_offline_argv`."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    eff_root = root if root is not None else _ensure_safe_out_dir(out_dir)
+    safe_mkdir(eff_root, out_dir)
     unknowns: list[str] = []
     sourcemaps: list[dict[str, Any]] = []
     sourcemaps_files_count = 0
@@ -623,31 +675,53 @@ def decompile_offline_artifacts(
         if "decompiled" in js.parts:
             continue
         for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
+            if cand.is_symlink():
+                unknowns.append(f"skipped symlinked source map {cand.name}")
+                break
             if cand.is_file():
                 try:
+                    map_text = _read_text_safe(cand, root)
+                except SafePathError:
+                    unknowns.append(f"skipped symlinked source map {cand.name}")
+                    break
+                try:
                     written = unpack_sourcemap(
-                        cand.read_text(encoding="utf-8", errors="replace"),
+                        map_text,
                         out_dir / (js.stem + "-src"),
+                        root=eff_root,
                     )
                     sourcemaps.append({"js": js.name, "sources_written": len(written)})
                     sourcemaps_files_count += len(written)
+                except SafePathError:
+                    raise
                 except (ValueError, json.JSONDecodeError, OSError) as exc:
                     unknowns.append(f"source map {cand.name} unparseable: {exc}")
                 break
 
     # Also unpack any standalone *.map files directly in base_dir if not paired with a .js above
     seen_maps = {s["js"] + ".map" for s in sourcemaps}
-    if base_dir.is_dir():
+    if base_dir.is_dir() and not base_dir.is_symlink():
         for sm in sorted(base_dir.glob("*.map")):
             if sm.name in seen_maps or sm.with_suffix("").name in {s["js"] for s in sourcemaps}:
                 continue
+            if sm.is_symlink():
+                unknowns.append(f"skipped symlinked source map {sm.name}")
+                continue
+            try:
+                map_text = _read_text_safe(sm, root)
+            except SafePathError:
+                unknowns.append(f"skipped symlinked source map {sm.name}")
+                continue
             try:
                 written = unpack_sourcemap(
-                    sm.read_text(encoding="utf-8", errors="replace"),
+                    map_text,
                     out_dir / (sm.stem + "-src"),
+                    root=eff_root,
                 )
                 sourcemaps.append({"js": sm.name, "sources_written": len(written)})
                 sourcemaps_files_count += len(written)
+            except SafePathError:
+                raise
             except (ValueError, json.JSONDecodeError, OSError) as exc:
                 unknowns.append(f"source map {sm.name} unparseable: {exc}")
 
@@ -657,17 +731,24 @@ def decompile_offline_artifacts(
     if wakaru_bin:
         if raw_js_files:
             try:
-                _out, _err, _rc, timed_out = run_offline_tool(
+                wakaru_out = safe_mkdir(eff_root, out_dir / "wakaru")
+                _out, _err, rc, timed_out = run_offline_tool(
                     cfg,
-                    [wakaru_bin, "unpacker", str(base_dir), "--output", str(out_dir / "wakaru")],
+                    [os.path.abspath(wakaru_bin), "unpacker", str(base_dir), "--output", str(wakaru_out)],
                     ro_binds=[(str(base_dir), str(base_dir))],
+                    rw_binds=[(str(wakaru_out), str(wakaru_out))],
                     timeout_s=wakaru_timeout_s,
                     runner=runner,
                 )
                 if timed_out:
                     unknowns.append(f"wakaru unbundle timed out after {int(wakaru_timeout_s)}s")
+                elif rc not in (None, 0):
+                    detail = (_err or _out or "").strip()[:200]
+                    unknowns.append(f"wakaru unbundle failed (rc={rc}): {detail}" if detail else f"wakaru unbundle failed (rc={rc})")
                 else:
                     unbundled = True
+            except SafePathError:
+                raise
             except Exception as exc:
                 unknowns.append(f"wakaru unbundle failed: {exc}")
     else:
@@ -682,7 +763,7 @@ def decompile_offline_artifacts(
                 try:
                     stdout, _err, _rc, timed_out = run_offline_tool(
                         cfg,
-                        [wasm_bin, str(w)],
+                        [os.path.abspath(wasm_bin), str(w)],
                         ro_binds=[(str(w), str(w))],
                         timeout_s=wasm_timeout_s,
                         runner=runner,
@@ -690,9 +771,10 @@ def decompile_offline_artifacts(
                     if timed_out:
                         unknowns.append(f"wasm-decompile timed out on {w.name} after {int(wasm_timeout_s)}s")
                         continue
-                    dest = out_dir / (w.stem + ".wasm.dcmp")
-                    dest.write_text(stdout, encoding="utf-8", errors="replace")
+                    dest = safe_write_text(eff_root, out_dir / (w.stem + ".wasm.dcmp"), stdout, encoding="utf-8", errors="replace")
                     wasm_decompiled.append(str(dest))
+                except SafePathError:
+                    raise
                 except Exception as exc:
                     unknowns.append(f"wasm-decompile failed on {w.name}: {exc}")
         else:
@@ -811,6 +893,7 @@ def analyze_offline_spa(
     pages_dir: Path | None = None,
     out_dir: Path | None = None,
     run_decompile: bool = False,
+    root: Path | None = None,
     runner: OfflineRunner | None = None,
 ) -> dict[str, Any]:
     """Unified offline SPA analyzer shared by `stage0.py` and `js_intel.py` (0 RPS, 0 LLM tokens)."""
@@ -822,13 +905,17 @@ def analyze_offline_spa(
         "wasm_files": [],
         "wasm_decompiled": [],
     }
-    if run_decompile and js_dir.exists():
+    if run_decompile and js_dir.exists() and not js_dir.is_symlink():
         target_out = out_dir or (js_dir / "decompiled")
-        decompile_res = decompile_offline_artifacts(cfg, js_dir, target_out, runner=runner)
+        decompile_res = decompile_offline_artifacts(cfg, js_dir, target_out, root=root, runner=runner)
         unknowns.extend(decompile_res["unknowns"])
     else:
         wasm_files = collect_files(js_dir, (".wasm",))
-        existing_dcmp = [str(p) for p in sorted(js_dir.rglob("*.wasm.dcmp")) if p.is_file()] if js_dir.is_dir() else []
+        existing_dcmp = (
+            [str(p) for p in collect_files(js_dir, (".dcmp",)) if p.name.endswith(".wasm.dcmp")]
+            if js_dir.is_dir() and not js_dir.is_symlink()
+            else []
+        )
         decompile_res["wasm_files"] = [str(w) for w in wasm_files]
         decompile_res["wasm_decompiled"] = existing_dcmp
         if wasm_files and not existing_dcmp and not resolve_tool_bin(cfg.wasm_decompile_bin):
@@ -892,15 +979,15 @@ def analyze_offline_spa(
         unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
 
     # 2. Pure-Python static scan (always extracts listeners, feature flags, GraphQL, and fallback sinks)
-    py_scan = scan_sinks_and_ui_static(js_dir, rel_prefix="", include_html=False)
+    py_scan = scan_sinks_and_ui_static(js_dir, rel_prefix="", include_html=False, root=root)
     for rt in py_scan["routes"]:
         _add_route(rt)
 
     # Also extract listeners/feature-flags from captured HTML pages if present
     event_listeners = list(py_scan["event_listeners"])
     feature_flags = dict(py_scan["feature_flags"])
-    if pages_dir is not None and pages_dir.is_dir():
-        page_scan = scan_sinks_and_ui_static(pages_dir, rel_prefix="pages", include_html=True)
+    if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink():
+        page_scan = scan_sinks_and_ui_static(pages_dir, rel_prefix="pages", include_html=True, root=root)
         event_listeners.extend(page_scan["event_listeners"])
         for fk, fv in page_scan["feature_flags"].items():
             feature_flags.setdefault(fk, fv)
@@ -956,9 +1043,9 @@ def analyze_offline_spa(
 
     # 4. Framework manifest parsing (Next.js, Nuxt, SvelteKit) over js_dir + pages_dir
     manifest_roots = [js_dir]
-    if pages_dir is not None and pages_dir.is_dir():
+    if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink():
         manifest_roots.append(pages_dir)
-    manifests = parse_framework_manifests(manifest_roots)
+    manifests = parse_framework_manifests(manifest_roots, root=root)
     for rt in manifests["routes"]:
         _add_route(rt)
     for fk, fv in manifests["feature_flags"].items():

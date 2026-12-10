@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss
-from hackbot.core.paths import notes_path, run_sandbox
+from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
 if TYPE_CHECKING:
@@ -60,12 +60,13 @@ def format_inline_policy(
 
 
 def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) -> Path:
-    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 250 lines) from SQLite scope, sessions,
+    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 200 lines) from SQLite scope, sessions,
     actor_objects, twin sidecars, workflows, and `evidence-index.json` (with explicit `unknowns[]`)."""
     t = store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     platform = str(p["platform"]) if p else "unknown"
     anti_ai = str(p["anti_ai_status"]) if (p and "anti_ai_status" in p.keys()) else "unknown"
@@ -74,14 +75,19 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     in_scope = [str(x) for x in (scope.get("include") or [])]
     out_scope = [str(x) for x in (scope.get("exclude") or [])]
-    hosts = store.read_twin_sidecar(handle, "hosts")
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
-    sessions = store.conn.execute(
-        "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
-        (target_id,),
-    ).fetchall()
+    hosts = store.read_twin_sidecar(program_id, "hosts")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
+    sessions = store.list_sessions(target_id)
+    auth_facts = [
+        str(row["summary"]).strip()
+        for row in store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND fact_kind='auth' AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 10",
+            (program_id,),
+        ).fetchall()
+        if str(row["summary"]).strip()
+    ]
     from hackbot.surfaces.web.jwt_proto import describe_session_auth
 
     def _fmt_session(s: Any) -> str:
@@ -97,15 +103,18 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         return f"- Session `{s['actor_profile']}`: status=`{st}`"
 
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
     secrets_count = 0
     wasm_decompiled: list[str] = []
     idx_path = shared / "evidence-index.json"
-    if idx_path.is_file():
-        idx = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+    if shared.is_dir():
+        try:
+            idx = safe_json_loads(safe_read_text(shared, idx_path, encoding="utf-8", errors="replace"), {})
+        except (SafePathError, OSError):
+            idx = {}
         if isinstance(idx, dict):
             tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
             for fw in idx.get("frameworks") or []:
@@ -139,25 +148,28 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if s and s not in unknowns:
             unknowns.append(s)
 
-    wf_line = ", ".join(f"`{w['workflow_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
+    wf_line = ", ".join(f"`{w['graph_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
     policy_text = str(p["policy_text"] or "").strip() if p else ""
     policy_block: list[str] = []
     if policy_text:
         shared.mkdir(parents=True, exist_ok=True)
-        policy_file = shared / "program-policy.md"
-        policy_file.write_text(policy_text + ("\n" if not policy_text.endswith("\n") else ""), encoding="utf-8")
+        policy_file = safe_write_text(
+            shared,
+            shared / "program-policy.md",
+            policy_text + ("\n" if not policy_text.endswith("\n") else ""),
+            encoding="utf-8",
+        )
         inline_policy = format_inline_policy(policy_text, policy_file=policy_file)
         policy_block = [
             "",
             "## Program Rules & Engagement Policy",
             *inline_policy.splitlines(),
         ]
-    pages_idx = safe_json_loads(
-        (shared / "site-repo" / "pages" / "index.json").read_text(encoding="utf-8", errors="replace")
-        if (shared / "site-repo" / "pages" / "index.json").is_file()
-        else "{}",
-        {},
-    )
+    try:
+        pages_idx_raw = safe_read_text(shared, shared / "site-repo" / "pages" / "index.json", encoding="utf-8", errors="replace") if shared.is_dir() else "{}"
+    except (SafePathError, OSError):
+        pages_idx_raw = "{}"
+    pages_idx = safe_json_loads(pages_idx_raw, {})
     captured_pages = pages_idx.get("pages") if isinstance(pages_idx, dict) and isinstance(pages_idx.get("pages"), list) else []
     pages_preview = (
         ", ".join(f"`{pg.get('path', '/')}` -> `{pg.get('file', '')}`" for pg in captured_pages[:10] if isinstance(pg, dict))
@@ -176,19 +188,17 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if rec_items
         else []
     )
-    lines: list[str] = [
+    dossier_max_lines = 200
+    header_lines: list[str] = [
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
         f"- **Generated:** {utc_now_iso()}",
         f"- **Platform:** `{platform}` | **Anti-AI Status:** `{anti_ai}` | **Max RPS/host:** `{p['max_rps'] if p else 0.8}`",
         f"- **Required Safe-Harbor Headers:** `{json.dumps(req_headers, sort_keys=True)}`",
-        "",
-        "## 1. Authorized Scope",
-        "### In-Scope Assets",
-        *([f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]),
-        "### Out-of-Scope Exclusions",
-        *([f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]),
-        *policy_block,
+    ]
+    in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
+    out_scope_lines = [f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]
+    sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
@@ -204,6 +214,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             if objs
             else []
         ),
+        *([f"- Auth Flow: {af}" for af in auth_facts[:8]] if auth_facts else []),
         "",
         "## 3. Discovered Hosts, Tech Stack, Routes, Forms, GraphQL, Sinks & Workflows",
         f"- **Hosts ({len(hosts)}):** {', '.join(f'`{h}`' for h in hosts[:20]) or '*(pending)*'}",
@@ -215,6 +226,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
         f"- **Offline Secrets & WASM:** `secrets_count={secrets_count}` | **WASM Decompiled ({len(wasm_decompiled)}):** {', '.join(f'`{w}`' for w in wasm_decompiled) or '*(none)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
+    ]
+    sec4_5_lines: list[str] = [
         "",
         "## 4. Explicit `unknowns[]` (Unverified / Gated Coverage)",
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
@@ -230,10 +243,51 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             else "- State-machine / workflow bypasses, bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`)."
         ),
     ]
+    # Reserve Sections 4 & 5 first so policy or large scope lists can never clip unknowns[] or Priority Seams.
+    sec1_headers = ["", "## 1. Authorized Scope", "### In-Scope Assets", "### Out-of-Scope Exclusions"]
+    fixed_len = len(header_lines) + len(sec1_headers) + len(sec2_3_lines) + len(sec4_5_lines)
+    # Trim scope lists only if needed to fit within dossier_max_lines
+    avail_for_scope_and_policy = max(2, dossier_max_lines - fixed_len)
+    if len(in_scope_lines) + len(out_scope_lines) > avail_for_scope_and_policy:
+        max_out = min(len(out_scope_lines), max(1, avail_for_scope_and_policy // 3))
+        max_in = max(1, avail_for_scope_and_policy - max_out)
+        if len(in_scope_lines) > max_in:
+            in_scope_lines = in_scope_lines[: max(1, max_in - 1)] + [
+                f"- *(+{len(in_scope) - max(1, max_in - 1)} more in-scope assets)*"
+            ]
+        if len(out_scope_lines) > max_out:
+            out_scope_lines = out_scope_lines[: max(1, max_out - 1)] + [
+                f"- *(+{len(out_scope) - max(1, max_out - 1)} more exclusions)*"
+            ]
+    rem_for_policy = max(0, dossier_max_lines - (fixed_len + len(in_scope_lines) + len(out_scope_lines)))
+    if policy_block and len(policy_block) > rem_for_policy:
+        if rem_for_policy >= 4:
+            policy_block = [
+                *policy_block[: rem_for_policy - 1],
+                f"- *(policy truncated to fit 200-line dossier ceiling — read full policy in `{shared / 'program-policy.md'}`)*",
+            ]
+        elif rem_for_policy >= 3:
+            policy_block = [
+                "",
+                "## Program Rules & Engagement Policy",
+                f"- *(read full policy in `{shared / 'program-policy.md'}`)*",
+            ]
+        else:
+            policy_block = []
+    lines: list[str] = [
+        *header_lines,
+        "",
+        "## 1. Authorized Scope",
+        "### In-Scope Assets",
+        *in_scope_lines,
+        "### Out-of-Scope Exclusions",
+        *out_scope_lines,
+        *policy_block,
+        *sec2_3_lines,
+        *sec4_5_lines,
+    ]
     shared.mkdir(parents=True, exist_ok=True)
-    dossier_path = shared / "surface-dossier.md"
-    dossier_path.write_text("\n".join(lines[:250]) + "\n", encoding="utf-8")
-    return dossier_path
+    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines) + "\n", encoding="utf-8")
 
 
 class WebSurfaceDriver:
@@ -245,14 +299,19 @@ class WebSurfaceDriver:
         if t is None:
             raise KeyError(f"target {target_id} not found")
         shared = Path(str(t["shared_folder"]))
+        shared.mkdir(parents=True, exist_ok=True)
         for sub in ("scratch", "js", "har", "artifacts"):
-            (shared / sub).mkdir(parents=True, exist_ok=True)
+            safe_mkdir(shared, shared / sub)
         prim = shared / "primitives.md"
+        if prim.is_symlink():
+            raise SafePathError(f"refusing to write through symlink: {prim}")
         if not prim.exists():
-            prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
+            safe_write_text(shared, prim, "# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
         for role in WEB_ROLES:
-            (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-        # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
+            role_notes = notes_path(cfg, target_id, role)
+            role_notes.mkdir(parents=True, exist_ok=True)
+            safe_mkdir(role_notes, role_notes / "scratch")
+        # Reset web coverage stop state (target-level + per-run) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
 
@@ -272,20 +331,27 @@ class WebSurfaceDriver:
                 if h and "*" not in h and h not in seed_hosts:
                     seed_hosts.append(h)
             if seed_hosts:
-                store.merge_twin_sidecar(str(p["handle"]), "hosts", seed_hosts)
+                store.merge_twin_sidecar(str(p["program_id"]), "hosts", seed_hosts)
 
         dossier = compile_surface_dossier(store, target_id, shared)
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
         out = run_sandbox(cfg, store, target_id, hunter=False)
         # Web proxy architecture: retire `--unshare-net` airgap for live web roles so agents can run native
         # curl/python3/httpx/websockets/agent-browser while bwrap still hides operator $HOME secrets and routes
-        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (`proxy.json`).
+        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (host-owned `<var_dir>/proxies/<target_id>.json`).
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
@@ -299,35 +365,60 @@ class WebSurfaceDriver:
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
         shared = str(t["shared_folder"])
-        pjson = Path(shared) / "proxy.json"
-        if live_web_role and pjson.is_file():
-            pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
-            if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                out["proxyUrl"] = str(pdata["proxy_url"])
-                if pdata.get("ca_bundle"):
-                    out["proxyCaFile"] = str(pdata["ca_bundle"])
-                if pdata.get("allow_local_fixture_scope"):
-                    out["proxyNoProxy"] = ""
+        proxy_invalid_reason = ""
+        if live_web_role:
+            from hackbot.surfaces.web.proxy import (
+                probe_proxy_url_sync,
+                proxy_state_path,
+                validate_proxy_ca_bundle,
+                validate_proxy_url,
+            )
+
+            pjson = proxy_state_path(cfg, target_id)
+            if pjson.is_symlink():
+                proxy_invalid_reason = f"proxy state file must not be a symlink: {pjson}"
+            elif pjson.is_file():
+                pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+                if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                    raw_url = str(pdata["proxy_url"]).strip()
+                    try:
+                        validate_proxy_url(raw_url)
+                        validated_ca: Path | None = None
+                        if pdata.get("ca_bundle"):
+                            validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
+                    except ValueError as exc:
+                        proxy_invalid_reason = str(exc)
+                    else:
+                        out["proxyUrl"] = raw_url
+                        if validated_ca is not None:
+                            out["proxyCaFile"] = str(validated_ca)
+                        if pdata.get("allow_local_fixture_scope"):
+                            out["proxyNoProxy"] = ""
+                else:
+                    proxy_invalid_reason = f"corrupt or empty proxy state file: {pjson}"
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
             # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress fallback).
             proxy_url = str(out.get("proxyUrl") or "").strip()
             if not proxy_url:
-                raise RuntimeError(f"web_proxy_dead: missing live proxy.json for target {target_id} (refusing direct egress)")
-            from hackbot.surfaces.web.proxy import probe_proxy_url_sync
-
+                detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
+                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
-        notes = str(notes_path(cfg, target_id, role))
+        notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
             out["writableRoots"] = [shared, notes]
         elif role == "chainer":
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
+        elif role == "final_gate":
+            # Stage 3 final_gate: strictly isolated per-run notes folder, zero access to hunter shared/.
+            out["readOnlyRoots"] = []
+            out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
+            # Verifier / Jury: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out
@@ -382,6 +473,22 @@ class WebSurfaceDriver:
             hit = store.get_oob_hit(hid)
             if hit is None or str(hit["target_id"]) != target_id:
                 raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+            source_status = str(hit["source_status"] if "source_status" in hit.keys() else "valid").strip().lower()
+            if source_status != "valid":
+                source_reason = str(hit["source_reason"] if "source_reason" in hit.keys() else "").strip()
+                reason_suffix = f" ({source_reason})" if source_reason else ""
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has invalid source_status={source_status!r}{reason_suffix}; "
+                    "cannot cite unverified or self-originated OOB callbacks as proof"
+                )
+            hit_ts = str(
+                (hit["interaction_at"] if "interaction_at" in hit.keys() and hit["interaction_at"] else hit["received_at"])
+                or ""
+            ).strip()
+            if not store.has_observation_at_or_before(target_id, hit_ts):
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
+                )
         for art in artifacts:
             p = Path(art)
             if not p.is_file():
@@ -427,11 +534,19 @@ class WebSurfaceDriver:
         target_id: str,
         *,
         role: str | None = None,
+        run_id: str | None = None,
         transcript_path: str | Path | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web.coverage import evaluate_web_coverage
 
-        return evaluate_web_coverage(cfg, store, target_id, role=role, transcript_path=transcript_path)
+        return evaluate_web_coverage(
+            cfg,
+            store,
+            target_id,
+            role=role,
+            run_id=run_id,
+            transcript_path=transcript_path,
+        )
 
     def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
         p = notes_path(cfg, target_id, role)

@@ -139,7 +139,41 @@ def _norm_repo_key(key: str) -> str:
     return "" if key in ("", ".") else Path(key).as_posix()
 
 
-def files_that_exist(target_root: str | Path, commit_shas: Mapping[str, str] | None = None) -> dict[str, int]:
+def load_delta_manifest(
+    shared_folder: str | Path,
+    *,
+    expected_commit_shas: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Load `delta-manifest.json` from `shared_folder` when present and matching `expected_commit_shas`.
+
+    Returns None (fail open to full coverage) when absent, malformed, or stale.
+    """
+    path = Path(shared_folder) / "delta-manifest.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
+        return None
+    if expected_commit_shas is not None:
+        expected = {_norm_repo_key(k): str(v).strip() for k, v in expected_commit_shas.items() if str(v).strip()}
+        raw_manifest_shas = data.get("commit_shas")
+        if not isinstance(raw_manifest_shas, dict):
+            return None
+        manifest_shas = {_norm_repo_key(k): str(v).strip() for k, v in raw_manifest_shas.items() if str(v).strip()}
+        if manifest_shas != expected:
+            return None
+    return data
+
+
+def files_that_exist(
+    target_root: str | Path,
+    commit_shas: Mapping[str, str] | None = None,
+    *,
+    delta_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, int]:
     """Every text file of the target, relative to `target_root`, with its line count.
 
     Each git repository under the target (the root itself, nested ones, repositories inside untracked folders)
@@ -148,9 +182,20 @@ def files_that_exist(target_root: str | Path, commit_shas: Mapping[str, str] | N
     entries are left out, and so is a filled submodule's content (master architecture §6.2: "submodules ... are
     left out"). Folders that are in no repository are walked for text files. A `.git` that git refuses (a broken
     `gitdir:` file) makes its folder a plain folder.
+
+    When `delta_manifest` is supplied (on reruns), each repository recorded with `mode == "unchanged"` contributes
+    zero files, each repository with `mode == "delta"` contributes only its listed changed/added text files, and
+    any repository marked `mode == "full"` (or absent from the manifest) falls back to full-repository enumeration.
     """
     root = Path(target_root)
     shas = {_norm_repo_key(k): v for k, v in (commit_shas or {}).items() if v}
+    manifest_repos: dict[str, Mapping[str, Any]] | None = None
+    full_repos: set[str] = set()
+    if isinstance(delta_manifest, Mapping) and isinstance(delta_manifest.get("repos"), Mapping):
+        manifest_repos = {_norm_repo_key(str(k)): v for k, v in delta_manifest["repos"].items() if isinstance(v, Mapping)}
+        raw_full = delta_manifest.get("full_coverage_repos")
+        if isinstance(raw_full, list):
+            full_repos = {_norm_repo_key(str(k)) for k in raw_full}
     found: dict[str, int] = {}
 
     def rel(p: Path) -> str:
@@ -166,8 +211,22 @@ def files_that_exist(target_root: str | Path, commit_shas: Mapping[str, str] | N
         if listing is None:
             return False
         counts, gitlinks = listing
-        for name, n in counts.items():
-            add(repo_rel, name, n)
+        if manifest_repos is None or repo_rel in full_repos or repo_rel not in manifest_repos:
+            for name, n in counts.items():
+                add(repo_rel, name, n)
+        else:
+            entry = manifest_repos[repo_rel]
+            mode = str(entry.get("mode") or "full")
+            if mode == "unchanged":
+                pass
+            elif mode == "delta":
+                allowed = {str(p) for p in (entry.get("changed_files") or [])}
+                for name, n in counts.items():
+                    if name in allowed:
+                        add(repo_rel, name, n)
+            else:
+                for name, n in counts.items():
+                    add(repo_rel, name, n)
         plain, ignored = _untracked_dirs(repo)
         for d in plain:
             if d not in gitlinks:
@@ -506,9 +565,9 @@ def block_reason(unread: list[str]) -> str:
 
 def unread_for_lead(target_root: str | Path, commit_shas: Mapping[str, str] | None, sessions_root: str | Path,
                     lead_session_id: str, *, modified_after: float | None = None,
-                    limit_lines: int = 400) -> list[str]:
+                    limit_lines: int = 400, delta_manifest: Mapping[str, Any] | None = None) -> list[str]:
     """files_that_exist + child_transcripts + read_ranges + unread_list, for `hb coverage-hook`."""
-    existing = files_that_exist(target_root, commit_shas)
+    existing = files_that_exist(target_root, commit_shas, delta_manifest=delta_manifest)
     read = read_ranges(child_transcripts(sessions_root, lead_session_id, modified_after=modified_after))
     return unread_list(existing, read, target_root, limit_lines)
 

@@ -174,6 +174,7 @@ def test_stage0_and_site_repo_full_spa_fixture_with_sandboxed_tools(tmp_path: Pa
         (js_dir / "Card.svelte").write_text("<script>export let bio;</script>\n{@html bio}\n", encoding="utf-8")
         (js_dir / "crypto.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
 
+        cfg.bwrap_bin = _dummy_bin(tmp_path, "bwrap")
         cfg.wakaru_bin = _dummy_bin(tmp_path, "wakaru")
         cfg.jsluice_bin = _dummy_bin(tmp_path, "jsluice")
         cfg.ast_grep_bin = _dummy_bin(tmp_path, "ast-grep")
@@ -183,10 +184,16 @@ def test_stage0_and_site_repo_full_spa_fixture_with_sandboxed_tools(tmp_path: Pa
         wrap_calls: list[tuple[list[str], list[tuple[str, str]]]] = []
         orig_wrap = hostexec.wrap_offline_argv
 
-        def spy_wrap(c: HackbotConfig, tool_argv: list[str], *, ro_binds: Any = ()) -> tuple[list[str], dict[str, str]]:
+        def spy_wrap(
+            c: HackbotConfig,
+            tool_argv: list[str],
+            *,
+            ro_binds: Any = (),
+            rw_binds: Any = (),
+        ) -> tuple[list[str], dict[str, str]]:
             binds = list(ro_binds)
             wrap_calls.append((list(tool_argv), binds))
-            return orig_wrap(c, tool_argv, ro_binds=binds)
+            return orig_wrap(c, tool_argv, ro_binds=binds, rw_binds=list(rw_binds))
 
         monkeypatch.setattr(hostexec, "wrap_offline_argv", spy_wrap)
 
@@ -352,7 +359,7 @@ def test_stage0_and_hb_js_extract_parity(tmp_path: Path) -> None:
     assert ext["ok"] is True
     idx_extract = json.loads((shared / "evidence-index.json").read_text(encoding="utf-8"))
 
-    assert idx_stage0["sink_categories"] == idx_extract["sinks"]
+    assert idx_stage0["sink_categories"] == ext["summary"]["sinks"] == idx_extract["sink_categories"]
     assert idx_stage0["manifest_routes"] == idx_extract["manifest_routes"]
     assert idx_stage0["secrets_count"] == idx_extract["secrets_count"]
     assert idx_stage0["wasm_decompiled"] == idx_extract["wasm_decompiled"]
@@ -375,6 +382,6 @@ def test_recommend_micro_skills_triggers_spa_xss_on_new_sinks_and_skill_budget(t
     ):
         tid = f"tgt_rec_{sink_tag.split('@')[0]}"
         cfg, store, shared = _seed_target(tmp_path / tid, "https://rec.example.test", tid=tid, pid=f"prg_{tid}")
-        store.merge_twin_sidecar(f"handle-{tid}", "sinks", [sink_tag])
+        store.merge_twin_sidecar(f"prg_{tid}", "sinks", [sink_tag])
         recs = web_ops.recommend_micro_skills(store, tid, shared=shared)
         assert any(r["skill"] == "bb-web-spa-xss" for r in recs), f"Expected bb-web-spa-xss for {sink_tag}, got {recs}"

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+from hackbot.core.paths import SafePathError, safe_read_text, safe_write_text
+
 
 class _FormAndLinkParser(HTMLParser):
     def __init__(self, base_url: str) -> None:
@@ -149,27 +151,34 @@ def merge_forms(existing: list[dict[str, Any]], new_forms: list[dict[str, Any]])
 
 def write_forms_artifact(shared_dir: Path, forms: list[dict[str, Any]]) -> Path:
     """Persist deduplicated forms into `<shared>/site-repo/api/forms.json`."""
+    shared_dir.mkdir(parents=True, exist_ok=True)
     dest = shared_dir / "site-repo" / "api" / "forms.json"
-    dest.parent.mkdir(parents=True, exist_ok=True)
     existing: list[dict[str, Any]] = []
-    if dest.is_file():
-        try:
-            loaded = json.loads(dest.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("forms"), list):
-                existing = loaded["forms"]
-        except ValueError:
-            existing = []
+    try:
+        loaded = json.loads(safe_read_text(shared_dir, dest, encoding="utf-8", errors="replace"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("forms"), list):
+            existing = loaded["forms"]
+    except (FileNotFoundError, ValueError):
+        existing = []
+    except SafePathError:
+        raise
+    except OSError:
+        existing = []
     merged = merge_forms(existing, forms)
-    dest.write_text(json.dumps({"count": len(merged), "forms": merged}, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-    return dest
+    return safe_write_text(
+        shared_dir,
+        dest,
+        json.dumps({"count": len(merged), "forms": merged}, indent=2, ensure_ascii=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def read_forms_artifact(shared_dir: Path) -> list[dict[str, Any]]:
     dest = shared_dir / "site-repo" / "api" / "forms.json"
-    if not dest.is_file():
+    if not shared_dir.is_dir():
         return []
     try:
-        loaded = json.loads(dest.read_text(encoding="utf-8", errors="replace"))
+        loaded = json.loads(safe_read_text(shared_dir, dest, encoding="utf-8", errors="replace"))
         if isinstance(loaded, dict) and isinstance(loaded.get("forms"), list):
             return [x for x in loaded["forms"] if isinstance(x, dict)]
     except (OSError, ValueError):
