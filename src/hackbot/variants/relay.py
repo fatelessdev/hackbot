@@ -78,14 +78,13 @@ def _ensure_relay_state(
 
 
 def reset_relay_state(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> None:
-    """Remove stale handoff/legacy state files on preparation and reset SQLite `relay_state` for the new epoch."""
+    """Remove stale wave handoff files on preparation and reset SQLite `relay_state` for the new epoch."""
     del cfg
     t = store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")
     shared = Path(str(t["shared_folder"]))
     shared.mkdir(parents=True, exist_ok=True)
-    (shared / "relay-state.json").unlink(missing_ok=True)
     for handoff in shared.glob("relay-handoff-w*.md"):
         handoff.unlink(missing_ok=True)
     store.upsert_relay_state(

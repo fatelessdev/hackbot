@@ -736,14 +736,14 @@ def test_template1_dispatch_rerun_launches_fresh_stage_runs_in_new_epoch(
 
 
 def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -> None:
-    """Opening an existing v8 SQLite database without `hunt_epoch` columns adds them with default `1`
-    and bumps `PRAGMA user_version` to 9."""
+    """Opening an existing v9 SQLite database without `hunt_epoch` columns adds them additively via
+    `_add_columns()` with default `1` while keeping `PRAGMA user_version` at 9."""
     import sqlite3
 
     from hackbot.core.store import SCHEMA_VERSION
 
     assert SCHEMA_VERSION == 9
-    db_path = tmp_path / "legacy_v8.sqlite"
+    db_path = tmp_path / "existing_v9_no_epoch.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
         """
@@ -777,7 +777,7 @@ def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -
         INSERT INTO programs VALUES ('p1','oss','h1',0,1,0.8,NULL,'{}','{}','abc','op','allowed','','active','2026-01-01T00:00:00Z');
         INSERT INTO targets VALUES ('t1','p1','bounty_ev','normal',0.0,'web','','{}','/tmp/s',NULL,'done',NULL,NULL,'2026-01-01T00:00:00Z');
         INSERT INTO runs VALUES ('r1','t1','web_deep','h','m','f',NULL,NULL,NULL,NULL,'on','tok',NULL,NULL,NULL,NULL,NULL,NULL,0,0,'done','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL);
-        PRAGMA user_version=8;
+        PRAGMA user_version=9;
         """
     )
     conn.close()

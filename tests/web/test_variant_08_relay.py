@@ -873,8 +873,8 @@ def test_wave2_skipped_when_budget_exhausted(tmp_path: Path) -> None:
 
 
 def test_relay_rerun_after_done_resets_state_ignores_prior_candidates_and_rotates_to_wave2(tmp_path: Path) -> None:
-    """Rerunning a `done` target after `web_broad` resets `relay-state.json`, runs Wave 1 with full budget,
-    ignores prior-hunt candidates for stall detection, and rotates cleanly to Wave 2."""
+    """Rerunning a `done` target after `web_broad` resets SQLite `relay_state` and stale wave handoffs,
+    runs Wave 1 with full budget, ignores prior-hunt candidates for stall detection, and rotates cleanly to Wave 2."""
     from hackbot.surfaces.registry import driver_for
 
     cfg = _cfg(tmp_path, max_hunt_minutes=90, relay_min_wave2_minutes=12.0, relay_stall_window_minutes=20.0)
@@ -914,8 +914,6 @@ def test_relay_rerun_after_done_resets_state_ignores_prior_candidates_and_rotate
             wrapup_trigger="stall_timer",
         )
         shared.mkdir(parents=True, exist_ok=True)
-        legacy_state_file = shared / "relay-state.json"
-        legacy_state_file.write_text('{"current_wave": 2}', encoding="utf-8")
         stale_handoff = shared / "relay-handoff-w2.md"
         stale_handoff.write_text("# Stale epoch 1 handoff\n", encoding="utf-8")
         store.set_target_status(tid, "done")
@@ -930,7 +928,7 @@ def test_relay_rerun_after_done_resets_state_ignores_prior_candidates_and_rotate
         # Preparation invokes reset_relay_state via WebSurfaceDriver.prepare()
         driver_for("web").prepare(cfg, store, tid)
         assert not stale_handoff.exists()
-        assert not legacy_state_file.exists()
+        assert not (shared / "relay-state.json").exists()
         reset_state = store.get_relay_state(tid)
         assert reset_state is not None
         assert int(reset_state["current_wave"]) == 0

@@ -1394,6 +1394,18 @@
   - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
 
 ---
+## Turn 68 — SQLite `hunt_epoch` Scoping & Per-Variant Reset Hooks (PR #68)
+- **Primary Evidence:** Rerunning a `done` web target via `hq.set_hunting()` reused unscoped `store.list_runs(target_id=...)` history and stale `relay_state` / `relay-handoff-w*.md` artifacts, causing `var-08-relay`, `var-04-solo`, and `template-1` to skip configured waves/stages or close immediately with zero live runs while mid-epoch crash-restart recovery still required preserving live state.
+- **Changes Applied (Zero Fallbacks):**
+  1. **Additive SQLite `hunt_epoch` (`core/models.py`, `core/store.py`):** Added `hunt_epoch INTEGER NOT NULL DEFAULT 1` to `targets` and `runs` in `SCHEMA_SQL` and `_add_columns()` (preserving `SCHEMA_VERSION = 9` to avoid schema-version collisions with sibling PRs), added `hunt_epoch: int = 1` to `Target` and `Run`, added atomic `store.begin_hunt_epoch(target_id)`, preserved `MAX(targets.hunt_epoch, excluded.hunt_epoch)` in `upsert_target()`, inherited `hunt_epoch` in `caller_run()`, and added `hunt_epoch: int | None = None` filtering to `list_runs()`.
+  2. **Rerun Increment & Run Stamping (`runtime/hq.py`, `runtime/runner.py`):** `hq.set_hunting()` calls `store.begin_hunt_epoch(target_id)` strictly on `done -> queued` reruns (leaving active/paused targets untouched for crash-restart resume); `Launcher.new_run()` stamps every new `Run` with its target's active `hunt_epoch`.
+  3. **Variant Reset Hooks & Epoch-Scoped Dispatch (`variants/__init__.py`, `variants/relay.py`, `variants/solo.py`, `surfaces/web/driver.py`, `surfaces/web/pipeline.py`):** Added `reset_state` to `WebVariantSpec` invoked from `WebSurfaceDriver.prepare()` via `reset_web_variant_state()`; `reset_relay_state()` resets SQLite `relay_state` and removes stale `relay-handoff-w*.md`; `reset_solo_state()` and `_reset_template1_state()` are clean no-ops (explicitly omitting retired `request_needs_repro_bounce`, `solo-bounces.json`, and `relay-state.json` per `AGENTS.md §2`). Scoped `dispatch_relay_target()`, `_previous_wave_model()`, `_latest_wave_run()`, `dispatch_solo_target()`, and `_dispatch_template1_web_target()` to the active `hunt_epoch`.
+  4. **Tests (`tests/web/test_variant_08_relay.py`, `tests/web/test_variant_04_solo.py`, `tests/web/test_pipeline_web.py`):** Added rerun, mid-epoch crash-resume, and additive v9 `_add_columns()` migration tests.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_variant_04_solo.py`, `tests/web/test_variant_08_relay.py`, and `tests/web/test_pipeline_web.py` pass with zero failures; (2) `git grep -n 'request_needs_repro_bounce\|solo-bounces\.json\|relay-state\.json' src/` returns `0` hits; (3) `scripts/build-hb-zipapp.sh` builds and self-verifies `hackbot.cli.entrypoint()`.
+  - **FAIL:** Any rerun reusing prior-epoch runs or stale `relay_state`/`relay-handoff-w*.md`, any crash-resume resetting an active epoch, any surviving `request_needs_repro_bounce`/`solo-bounces.json`/`relay-state.json` reference in `src/`, or any red boundary/spec/unit test.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

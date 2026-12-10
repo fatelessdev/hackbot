@@ -115,24 +115,22 @@ def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_
     assert store.get_target(tid)["status"] == "done"
 
 
-def test_var04_rerun_launches_epoch2_web_deep_and_clears_legacy_bounces(
+def test_var04_rerun_launches_epoch2_web_deep(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    """Rerunning a `done` solo target increments `hunt_epoch`, clears any legacy `solo-bounces.json`,
-    launches a fresh `web_deep` run in `hunt_epoch=2` after `web_broad`, and preserves epoch 1 history."""
+    """Rerunning a `done` solo target increments `hunt_epoch`, launches a fresh `web_deep` run
+    in `hunt_epoch=2` after `web_broad`, and preserves epoch 1 history."""
     from hackbot.runtime import hq
     from hackbot.runtime.runner import Launcher
     from hackbot.surfaces.registry import driver_for
 
     _pid, tid = seed_web_target(store)
-    shared = Path(str(store.get_target(tid)["shared_folder"]))
     launcher = Launcher(store, None, tmp_cfg)
 
-    # Epoch 1: completed web_deep + final_gate + legacy solo-bounces.json
+    # Epoch 1: completed web_deep + final_gate
     e1_deep, _ = launcher.new_run(tid, "web_deep", *tmp_cfg.web_deep)
     assert int(e1_deep["hunt_epoch"]) == 1
     e1_fg, _ = launcher.new_run(tid, "final_gate", *tmp_cfg.final_gate)
-    (shared / "solo-bounces.json").write_text('{"1": 1}', encoding="utf-8")
 
     store.update_run_status(str(e1_fg["run_id"]), "done", ended=True)
     store.update_run_status(str(e1_deep["run_id"]), "done", ended=True)
@@ -143,9 +141,8 @@ def test_var04_rerun_launches_epoch2_web_deep_and_clears_legacy_bounces(
     assert store.get_target(tid)["status"] == "queued"
     assert int(store.get_target(tid)["hunt_epoch"]) == 2
 
-    # Prepare clears stale legacy solo-bounces.json via reset_solo_state hook
+    # Prepare runs variant reset_solo_state hook cleanly
     driver_for("web").prepare(tmp_cfg, store, tid)
-    assert not (shared / "solo-bounces.json").exists()
 
     class FakeOrch:
         def __init__(self) -> None:

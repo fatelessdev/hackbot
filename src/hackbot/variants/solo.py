@@ -22,13 +22,8 @@ if TYPE_CHECKING:
 
 
 def reset_solo_state(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> None:
-    """Remove any stale legacy `<shared>/solo-bounces.json` on target preparation so each hunt epoch starts fresh."""
-    del cfg
-    t = store.get_target(target_id)
-    if t is None:
-        raise KeyError(f"target {target_id} not found")
-    shared = Path(str(t["shared_folder"]))
-    (shared / "solo-bounces.json").unlink(missing_ok=True)
+    """Variant 04 has no variant-local sidecar files; run history is isolated via SQLite `hunt_epoch`."""
+    del cfg, store, target_id
 
 
 def start_solo_target(orch: Any, target_id: str) -> None:
