@@ -155,6 +155,7 @@ FACT_KINDS: tuple[str, ...] = (
     "unknown",
     "primitive",
 )
+CLOSURE_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "patched")
 FACT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
@@ -163,6 +164,9 @@ def normalize_fact_kind(raw: str) -> str:
     kind = str(raw or "").strip().lower()
     if not FACT_KIND_RE.match(kind):
         raise ValueError(f"fact_kind must be a lowercase slug (^[a-z][a-z0-9_-]{{0,31}}$), got {raw!r}")
+    canonical = re.sub(r"[-_]+", "_", kind)
+    if canonical in CLOSURE_FACT_KINDS and kind not in CLOSURE_FACT_KINDS:
+        raise ValueError(f"use canonical closure fact_kind {canonical!r} instead of {raw!r}")
     return kind
 
 
