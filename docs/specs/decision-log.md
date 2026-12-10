@@ -1143,6 +1143,13 @@
 
 ---
 
+## Turn 68 — Single-Build Final Gate Launch Handoff (Off-Loop, Cached Decompression)
+
+- **Decision (PR #54):** `dispatch_fresh_final_gate(orch, target_id, tiebreaks)` only assigns `current_cand_id` (no evidence pack, no gzip reads); `Launcher._final_gate_candidate_prompt` builds the assigned-candidate prompt exactly once per launch on both host and sandbox paths via `asyncio.to_thread(prepare_final_gate_candidate, ...)`, and the evidence pack decompresses each flow once (per-call raw-flow cache). `prepare_final_gate_candidate` derives its variant label itself (`final_gate_variant_label(cfg)`); the unused `label` parameters on both functions and the runner's `hasattr` shim are deleted. Evidence entries whose SQLite row survives but whose gzip flow file is missing carry `flow_file_missing: true` instead of a silent empty body; `Route.describe()` covers `held`. JWT/Proto helpers in `jwt_proto.py` share the same cached decoding.
+- **External Check — PASS:** `tests/web/test_final_gate_single_build.py` (dispatch opens zero gzip files and never builds the pack; launch builds once on a worker thread per harness × variant with the right label; signature check that `label` is gone; `held` describe). **FAIL:** a second prepare per launch, evidence building on the event loop, or an empty-body evidence entry without `flow_file_missing`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

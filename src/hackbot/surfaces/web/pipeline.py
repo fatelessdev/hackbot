@@ -464,6 +464,8 @@ def _build_final_gate_evidence_pack(
             "request_body": clean_req[:16_384] if clean_req is not None else None,
             "response_headers": resp_hdrs,
             "response_body": clean_resp[:16_384],
+            # The SQLite row survived but its gzip flow file is gone/unreadable: say so instead of an empty-body pack.
+            **({"flow_file_missing": True} if raw is None else {}),
         }
 
     draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
@@ -647,8 +649,6 @@ def prepare_final_gate_candidate(
     target_id: str,
     cand: sqlite3.Row,
     fg_run: sqlite3.Row,
-    *,
-    label: str = "",
 ) -> str:
     """Assign a `tiebreak` candidate to `final_gate`, materialize `notes/final_gate/report-<N>.md`,
     pre-assemble `evidence-<N>.json`, and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
@@ -704,6 +704,7 @@ def prepare_final_gate_candidate(
             f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model family `{fg_fam}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
         )
     extra_str = (" " + " ".join(extras)) if extras else ""
+    label = final_gate_variant_label(cfg)
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
@@ -732,11 +733,8 @@ def dispatch_fresh_final_gate(
     orch: Any,
     target_id: str,
     tiebreaks: list[Any],
-    *,
-    label: str = "",
 ) -> None:
     """Enforce Fresh Judge Per Finding: close any drained `final_gate` session and spawn a fresh session per candidate."""
-    del label
     store: HuntStore = orch.store
     fg_live = store.live_run(target_id, "final_gate")
     if fg_live is not None and fg_live["current_cand_id"] is None:

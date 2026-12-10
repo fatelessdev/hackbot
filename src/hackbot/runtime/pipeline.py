@@ -68,6 +68,7 @@ class Route:
             "tiebreak": "it goes to agent 4",
             "closed": "closed",
             "reported": "reported",
+            "held": "held for the Operator's review",
             "unproved": "goes to the Operator marked UNPROVED",
         }[self.status]
 

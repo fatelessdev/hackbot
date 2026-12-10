@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import inspect
 import json
 import threading
 from collections import Counter
@@ -177,7 +178,7 @@ def test_dispatch_fresh_final_gate_and_launch_builds_once_off_event_loop(
     orig_prepare = web_pipe.prepare_final_gate_candidate
 
     def _spy_prepare(*args: Any, **kwargs: Any) -> str:
-        calls.append({"thread_id": threading.get_ident(), "label": kwargs.get("label", "")})
+        calls.append({"thread_id": threading.get_ident(), "label": web_pipe.final_gate_variant_label(args[1])})
         return orig_prepare(*args, **kwargs)
 
     monkeypatch.setattr(web_pipe, "prepare_final_gate_candidate", _spy_prepare)
@@ -192,7 +193,7 @@ def test_dispatch_fresh_final_gate_and_launch_builds_once_off_event_loop(
     monkeypatch.setattr(gzip, "open", _spy_gzip_open)
 
     # 1. Dispatch assigns current_cand_id without building evidence pack or opening any gzip archives
-    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid)], label=expected_label)
+    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid)])
     fg = store.live_run(tid, "final_gate")
     assert fg is not None
     assert int(fg["current_cand_id"]) == cid
@@ -407,3 +408,11 @@ def test_evidence_pack_caches_flows_pubkeys_verdicts_and_exits_lineage_early(
     direct_res = jwt_proto.inspect_flow_jwts(store, tid, proof_fids[0])
     assert direct_res["ok"] is True
     assert direct_res["jwt_count"] == 1
+
+
+def test_route_describe_covers_held_and_final_gate_label_comes_from_cfg(tmp_cfg: HackbotConfig) -> None:
+    from hackbot.runtime import pipeline as rt_pipe
+
+    assert rt_pipe.Route("held", "final_gate", needs_report=True).describe() == "held for the Operator's review"
+    assert "label" not in inspect.signature(web_pipe.dispatch_fresh_final_gate).parameters
+    assert "label" not in inspect.signature(web_pipe.prepare_final_gate_candidate).parameters
