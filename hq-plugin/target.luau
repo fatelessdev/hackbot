@@ -536,7 +536,7 @@ return function(zeron: any, hb: any, P: any): any
 					return ui.div {}
 				end
 				local s = x.scout
-				local is_web = x.surface == "web" or x.surface == "mobile"
+				local is_web = x.surface == "web"
 				local rows: { Node } = {}
 				if s.ended == nil then
 					table.insert(rows, Settings.Row {

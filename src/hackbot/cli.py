@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -464,7 +465,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         raise HbError("hb coverage-hook runs on the host, not in a sandbox")
     from hackbot.core.store import HuntStore
     from hackbot.core.util import parse_iso_ts, utc_now_iso
-    from hackbot.surfaces.registry import driver_for, load_surface_module
+    from hackbot.surfaces.registry import driver_for
 
     try:
         hook = json.loads(sys.stdin.read() or "{}")
@@ -487,7 +488,8 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                 if getattr(args, "socket", None)
                 else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
             )
-            web_cov = load_surface_module("web", "coverage")
+            from hackbot.surfaces.web import coverage as web_cov
+
             if not web_cov.is_gateway_socket_alive(sock_to_check):
                 store.append_event(
                     "web_coverage_gateway_down",
@@ -538,7 +540,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
             return None
         if not lead_sid:
             return None
-        coverage = load_surface_module("code", "coverage")
+        from hackbot.surfaces.code import coverage
         state_path = coverage.state_path(cfg.var_dir, args.target)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -590,8 +592,7 @@ def _build(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig) -> int:
     follows it, or returns its result once it has ended. Returns the command's exit code."""
     import base64
 
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     argv = list(args.command)
     if argv[:1] == ["--"]:
@@ -638,8 +639,7 @@ def _abs(path: str | None) -> str | None:
 
 def _cap_builds_slice(store: Any) -> None:
     """The safety net (spec §3.7): a command run without `hb build` still can't take the machine's last memory."""
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     net = buildrunner.slice_safety_net()
     try:
@@ -784,9 +784,7 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
 def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         raise HbError("hb intake runs on the host, not in an agent sandbox")
-    from hackbot.surfaces.registry import load_surface_module
-
-    intake = load_surface_module("web", "intake")
+    from hackbot.surfaces.web import intake
     if args.sub == "sync":
         return intake.sync_catalog(cfg)
     if args.sub == "search":
@@ -1536,7 +1534,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ca_l.add_argument("--status", default=None)
     ca_sub.add_parser("show").add_argument("cand_id", type=int)
 
-    # verdicts (prover/checker/tiebreaker or web_deep/verifier/jury/chainer/final_gate)
+    # verdicts (prover/checker/tiebreaker or web_deep/verifier/chainer/final_gate)
     vd = _add("verdict", help="Record your verdict on a candidate")
     vd.add_argument("cand_id", type=int)
     vd.add_argument("verdict_or_file", help="drop|proved|unproved, OR path to a verdict.md file")
@@ -1620,12 +1618,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb stage0 runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import stage0 as st0
 
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
         try:
-            st0 = load_surface_module("web", "stage0")
             return st0.collect_live_stage0(
                 store,
                 config,
@@ -1639,12 +1636,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb proxy runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import proxy as proxy_mod
 
         _configure_service_logging("proxy")
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
-        proxy_mod = load_surface_module("web", "proxy")
 
         async def _serve_proxy() -> dict[str, Any]:
             proxy = proxy_mod.WebScopeProxy(
@@ -1779,10 +1775,22 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         )
     if cmd == "proto":
         if args.sub == "decode":
+            data_val = str(args.data or "").strip()
+            if data_val and not data_val.startswith("flow_") and len(data_val) < 4096:
+                p = Path(data_val)
+                if p.is_file():
+                    raw_bytes = p.read_bytes()
+                    if args.grpc_web_text:
+                        try:
+                            data_val = raw_bytes.decode("ascii")
+                        except UnicodeDecodeError as exc:
+                            raise HbError(f"grpc-web-text file {p} is not valid ASCII: {exc}") from exc
+                    else:
+                        data_val = base64.b64encode(raw_bytes).decode("ascii")
             return cl.call(
                 "proto",
                 action="decode",
-                data=args.data,
+                data=data_val,
                 part=args.part,
                 grpc_web_text=bool(args.grpc_web_text),
             )

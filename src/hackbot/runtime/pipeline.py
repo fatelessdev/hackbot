@@ -14,7 +14,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from hackbot.core.models import severity_floor
 from hackbot.core.redact import redact_text
@@ -26,7 +26,7 @@ ROLE_NUMBER = {"prover": 2, "checker": 3, "tiebreaker": 4}
 DROP_RULES = ("bar", "drop-list", "scope", "policy", "fixed", "intended", "guard-holds", "duplicate")
 # The candidate status that means "this code role's turn".
 ROLE_STATUS = {"prover": "proving", "checker": "checking", "tiebreaker": "tiebreak"}
-WEB_TURN_END_ROLES = frozenset({"verifier", "jury", "final_gate"})
+WEB_TURN_END_ROLES = frozenset({"verifier", "final_gate"})
 WAITING_STATUS = {"prover": "queued", "checker": "checking", "tiebreaker": "tiebreak"}
 # Agents 3 and 4 record their own reading (`hb prior`) before they see the earlier agents' work.
 BLIND_ROLES = ("checker", "tiebreaker")
@@ -370,6 +370,34 @@ class Folders(Protocol):
     def remove(self, target_id: str) -> None: ...
 
 
+COMPLETION_ROLES = ("prover", "checker", "tiebreaker", "verifier", "final_gate")
+
+
+def complete_target(
+    store: HuntStore,
+    driver: Any,
+    cfg: Any,
+    target_id: str,
+    *,
+    meta: dict[str, Any] | None = None,
+    end_run: Callable[[sqlite3.Row], None] | None = None,
+) -> bool:
+    """Close drained verifier/agent runs, remove transient workcopies, set target status `done`, and emit one `target_done` event."""
+    t = store.get_target(target_id)
+    if t is None or str(t["status"]) == "done":
+        return False
+    for role in COMPLETION_ROLES:
+        for run in store.list_runs(target_id=target_id, role=role, status="running"):
+            if end_run is not None:
+                end_run(run)
+            store.update_run_status(str(run["run_id"]), "ended", ended=True)
+    if driver is not None:
+        driver.remove_workcopies(cfg, target_id)
+    store.set_target_status(target_id, "done")
+    store.append_event("target_done", {"target_id": target_id, **(meta or {})})
+    return True
+
+
 class Pipeline:
     def __init__(self, store: HuntStore, agents: Agents, folders: Folders, *, log: Callable[[str], None] | None = None) -> None:
         self.store = store
@@ -463,7 +491,7 @@ class Pipeline:
                 f"(Use hb obs get <flow_id> for raw captures; never inspect var/flows/ or /opt/hb-tools/bin/hb.)",
             )
             return True
-        if role in ("verifier", "jury"):
+        if role == "verifier":
             self.agents.send(
                 run,
                 f"You still hold candidate {n} with no verdict. Finish it now with one of:\n"
@@ -488,13 +516,8 @@ class Pipeline:
         return True
 
     def _finish(self, target_id: str) -> None:
-        for role in ("prover", "checker", "tiebreaker"):
-            for run in self.store.list_runs(target_id=target_id, role=role, status="running"):
-                self.agents.end(run)
-                self.store.update_run_status(run["run_id"], "ended", ended=True)
+        complete_target(self.store, None, None, target_id, end_run=self.agents.end)
         self.folders.remove(target_id)
-        self.store.set_target_status(target_id, "done")
-        self.store.append_event("target_done", {"target_id": target_id})
         self.log(f"{target_id}: done")
 
 
