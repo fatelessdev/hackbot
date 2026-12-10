@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hackbot.core.paths import notes_path, program_of, run_token_file, work_path
+from hackbot.core.paths import SafePathError, notes_path, program_of, run_token_file, safe_write_text, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for, load_surface_module
 from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
@@ -272,10 +272,15 @@ class Launcher:
                     web_drv = load_surface_module("web", "driver")
                     shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else (work / "shared")
                     policy_file = shared_dir / "program-policy.md"
-                    if shared_dir.is_dir() and not policy_file.is_file():
-                        policy_file.write_text(pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                    policy_ok = False
+                    if shared_dir.is_dir():
+                        try:
+                            safe_write_text(shared_dir, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                            policy_ok = True
+                        except SafePathError:
+                            policy_ok = False
                     text += "\n\n---\n## Program Rules & Engagement Policy\n" + web_drv.format_inline_policy(
-                        pol, policy_file=policy_file if policy_file.is_file() else None
+                        pol, policy_file=policy_file if policy_ok else None
                     )
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
