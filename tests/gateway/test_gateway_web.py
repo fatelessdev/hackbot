@@ -221,9 +221,9 @@ def test_scope_reads_exclusions_paths_and_disguised_paths(scope: dict[str, Any],
 
 @pytest.mark.parametrize("ip", ["100.64.0.1", "::ffff:10.0.0.1", "169.254.169.254", "192.0.2.1"])
 def test_no_non_public_address_is_ever_reached(ip: str) -> None:
-    from hackbot.surfaces.web.scope import _is_private_or_metadata_ip
+    from hackbot.core.net import is_private_or_metadata_ip
 
-    assert _is_private_or_metadata_ip(ip)
+    assert is_private_or_metadata_ip(ip)
 
 
 def test_curl_resolve_pin_orders_ipv4_first_and_keeps_every_checked_ip() -> None:
