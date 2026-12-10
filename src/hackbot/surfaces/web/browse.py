@@ -222,19 +222,51 @@ def parse_har_entries(har_data: dict[str, Any], scope_checker: ScopeChecker) -> 
             except Exception:
                 pass
         req_body = (req.get("postData") or {}).get("text") if isinstance(req.get("postData"), dict) else None
-        flows.append(
-            {
-                "url": url,
-                "method": str(req.get("method", "GET")).upper(),
-                "status": int(resp.get("status", 0)),
-                "content_type": str(content.get("mimeType") or resp_headers.get("content-type") or resp_headers.get("Content-Type") or ""),
-                "request_headers": req_headers,
-                "request_body": req_body,
-                "response_headers": resp_headers,
-                "response_body": body,
-                "elapsed_ms": int(round(float(entry.get("time") or 0))),
-            }
-        )
+        status = int(resp.get("status", 0))
+        ct = str(content.get("mimeType") or resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        raw_ws_msgs = entry.get("_webSocketMessages")
+        ws_messages: list[dict[str, Any]] = []
+        if isinstance(raw_ws_msgs, list) and raw_ws_msgs:
+            captured_bytes = 0
+            max_ws_bytes = 8 * 1024 * 1024
+            transcript_lines: list[str] = []
+            for msg in raw_ws_msgs:
+                if not isinstance(msg, dict):
+                    continue
+                data_str = str(msg.get("data") or "")
+                data_len = len(data_str.encode("utf-8", errors="replace"))
+                if captured_bytes + data_len > max_ws_bytes:
+                    break
+                captured_bytes += data_len
+                m_type = str(msg.get("type") or "")
+                ws_messages.append(
+                    {
+                        "type": m_type,
+                        "time": msg.get("time"),
+                        "opcode": msg.get("opcode"),
+                        "data": data_str,
+                    }
+                )
+                if data_str:
+                    transcript_lines.append(data_str)
+            if not body and transcript_lines:
+                body = "\n".join(transcript_lines)
+            if not ct and status == 101:
+                ct = "application/websocket"
+        flow_rec: dict[str, Any] = {
+            "url": url,
+            "method": str(req.get("method", "GET")).upper(),
+            "status": status,
+            "content_type": ct,
+            "request_headers": req_headers,
+            "request_body": req_body,
+            "response_headers": resp_headers,
+            "response_body": body,
+            "elapsed_ms": int(round(float(entry.get("time") or 0))),
+        }
+        if ws_messages:
+            flow_rec["ws_messages"] = ws_messages
+        flows.append(flow_rec)
     return flows
 
 
@@ -468,21 +500,18 @@ class AgentBrowserDriver:
 
         if act == "handoff":
             # Open a visible --headed window so the human completes login / CAPTCHA / 2FA / SSO.
-            # Hackbot NEVER attempts to solve or bypass CAPTCHAs or 2FA.
+            # Hackbot NEVER attempts to solve or bypass CAPTCHAs or 2FA, and never syncs stale pre-login cookies.
             url = str(args.get("url") or "")
             msg = str(args.get("message") or args.get("msg") or "Human login / CAPTCHA / 2FA required")
             cmd = ["open", url] if url else ["snapshot", "-i"]
             proc = self._run(session, allowed_domains, cmd, headed=True)
             ok, data, err = self._parse_json_or_text(proc)
-            # Pull whatever cookies are present once the headed call returns
-            c_proc = self._run(session, allowed_domains, ["cookies", "get"])
-            synced = parse_agent_browser_cookies(c_proc.stdout)
             return {
                 "ok": ok,
-                "status_label": "handoff_required",
+                "status_label": "handoff_waiting",
                 "handoff_message": msg,
                 "headed": True,
-                "synced_cookies": synced,
+                "url": url,
                 "dom_text": json.dumps(data, ensure_ascii=True) if data is not None else msg,
                 "error": err or None,
             }
@@ -722,10 +751,12 @@ class BrowserABroker:
         *,
         config: HackbotConfig | None = None,
         driver: BrowserDriverProtocol | None = None,
+        notifier: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.config = config or store.config
         self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
+        self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (lambda _title, _payload: None)
 
     def _persist_flow(self, target_id: str, actor: str, flow: dict[str, Any], scope_checker: ScopeChecker) -> str | None:
         f_url = str(flow.get("url") or "").strip()
@@ -813,8 +844,10 @@ class BrowserABroker:
             if fid:
                 flow_ids.append(fid)
 
+        is_handoff = action.strip().lower() == "handoff"
         # Sync live cookies (including HttpOnly cookies from `agent-browser cookies get --json`) into SQLite `sessions`.
-        synced_cookies = raw.get("synced_cookies")
+        # Never persist stale pre-login cookies during `handoff`; cookies are synced only in `complete_handoff`.
+        synced_cookies = None if is_handoff else raw.get("synced_cookies")
         if isinstance(synced_cookies, dict) and synced_cookies:
             merged_cookies = {**cookies, **{str(k): str(v) for k, v in synced_cookies.items()}}
             merged_headers = json.loads(sess["headers_json"]) if sess else {}
@@ -844,15 +877,49 @@ class BrowserABroker:
             "dom_excerpt": dom_text[:2000],
             "status": int(raw_flows[-1].get("status", 200)) if raw_flows else 200,
         }
+        if is_handoff and out["ok"]:
+            handoff_url = str(raw.get("url") or args.get("url") or "")
+            handoff_msg = str(raw.get("handoff_message") or args.get("message") or args.get("msg") or "Human login / CAPTCHA / 2FA required")
+            handoff = self.store.create_handoff(
+                browser="browser_a",
+                target_id=target_id,
+                actor_profile=actor,
+                url=handoff_url,
+                message=handoff_msg,
+            )
+            self.store.append_event(
+                "handoff_waiting",
+                {
+                    "handoff_id": handoff["handoff_id"],
+                    "browser": "browser_a",
+                    "target_id": target_id,
+                    "actor": actor,
+                    "url": handoff_url,
+                    "message": handoff_msg,
+                },
+            )
+            self.notifier(
+                "Hackbot needs human action in Browser A",
+                {
+                    "handoff_id": handoff["handoff_id"],
+                    "target_id": target_id,
+                    "actor": actor,
+                    "url": handoff_url,
+                    "message": handoff_msg,
+                },
+            )
+            out["status_label"] = "handoff_waiting"
+            out["handoff_id"] = handoff["handoff_id"]
+            out["handoff_message"] = handoff_msg
         if raw.get("error"):
             out["error"] = raw["error"]
         if raw.get("artifact_path"):
             out["artifact_path"] = raw["artifact_path"]
         if raw.get("init_script"):
             out["init_script"] = raw["init_script"]
-        if raw.get("status_label"):
+        if raw.get("status_label") and "status_label" not in out:
             out["status_label"] = raw["status_label"]
-        if raw.get("handoff_message"):
+        if raw.get("handoff_message") and "handoff_message" not in out:
             out["handoff_message"] = raw["handoff_message"]
         if synced_cookies:
             out["synced_cookie_names"] = sorted(str(k) for k in synced_cookies.keys())
@@ -863,6 +930,98 @@ class BrowserABroker:
             if extra_key in raw and raw[extra_key] is not None:
                 out[extra_key] = raw[extra_key]
         return out
+
+    def complete_handoff(
+        self,
+        handoff_id: str,
+        *,
+        allowed_domains: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Complete a waiting Browser A handoff: pull live HttpOnly cookies, persist to `sessions`, mark completed."""
+        hoff = self.store.get_handoff(handoff_id)
+        if hoff is None:
+            raise KeyError(f"handoff {handoff_id} not found")
+        if str(hoff["browser"]) != "browser_a":
+            raise ValueError(f"handoff {handoff_id} belongs to {hoff['browser']}, not browser_a")
+        if str(hoff["status"]) != "waiting_human":
+            raise ValueError(f"handoff {handoff_id} is already {hoff['status']}")
+
+        target_id = str(hoff["target_id"] or "")
+        actor = str(hoff["actor_profile"] or "user_a")
+        url = str(hoff["url"] or "")
+        domains = list(allowed_domains or [])
+        t = self.store.get_target(target_id) if target_id else None
+        if not domains and t is not None:
+            prog = self.store.get_program(str(t["program_id"]))
+            if prog is not None:
+                try:
+                    domains = allowed_domains_from_scope(json.loads(str(prog["scope_json"])))
+                except ValueError:
+                    domains = []
+        if not domains and url:
+            host = (urlparse(url).hostname or "").lower()
+            if host:
+                domains = [host]
+
+        sess = self.store.get_session(target_id, actor) if target_id else None
+        existing_cookies = json.loads(sess["cookies_json"]) if sess else {}
+        existing_headers = json.loads(sess["headers_json"]) if sess else {}
+        shared_artifacts = (
+            Path(str(t["shared_folder"])) / "artifacts"
+            if t is not None and t["shared_folder"] and Path(str(t["shared_folder"])).exists()
+            else self.config.var_dir / "logs"
+        )
+        raw = self.driver.execute_action(
+            actor,
+            "cookies",
+            {
+                "subaction": "get",
+                "url": url,
+                "_target_id": target_id or "default",
+                "_allowed_domains": domains,
+                "_artifacts_dir": str(shared_artifacts),
+            },
+            existing_cookies,
+            existing_headers,
+        )
+        if not raw.get("ok", True):
+            return {
+                "ok": False,
+                "handoff_id": handoff_id,
+                "error": str(raw.get("error") or "failed to read cookies from Browser A"),
+            }
+
+        synced_cookies = raw.get("synced_cookies") if isinstance(raw.get("synced_cookies"), dict) else {}
+        merged_cookies = {**existing_cookies, **{str(k): str(v) for k, v in synced_cookies.items()}}
+        if target_id:
+            self.store.save_session(
+                target_id,
+                actor,
+                cookies=merged_cookies,
+                headers=existing_headers,
+                jwt_raw=sess["jwt_raw"] if sess else None,
+                status="valid",
+            )
+        self.store.resolve_handoff(handoff_id, status="completed")
+        cookie_names = sorted(str(k) for k in synced_cookies.keys())
+        self.store.append_event(
+            "handoff_completed",
+            {
+                "handoff_id": handoff_id,
+                "browser": "browser_a",
+                "target_id": target_id or None,
+                "actor": actor,
+                "synced_cookie_names": cookie_names,
+            },
+        )
+        return {
+            "ok": True,
+            "handoff_id": handoff_id,
+            "status": "completed",
+            "target_id": target_id or None,
+            "actor": actor,
+            "synced_cookie_names": cookie_names,
+        }
 
 
 class OtpMailReader:
@@ -935,6 +1094,271 @@ class OtpMailReader:
                 pass
 
 
+PLATFORM_FORM_ADAPTERS: dict[str, dict[str, Any]] = {
+    "hackerone": {
+        "host_markers": ("hackerone.com",),
+        "fields": {
+            "title": [
+                'input[name="report[title]"]',
+                'input[data-testid="report-title"]',
+                "input#report_title",
+                'input[name="title"]',
+            ],
+            "description": [
+                'textarea[name="report[vulnerability_information]"]',
+                'textarea[data-testid="report-description"]',
+                "textarea#report_vulnerability_information",
+                'textarea[name="description"]',
+            ],
+            "cvss": [
+                'input[name="report[cvss_vector_string]"]',
+                'input[data-testid="cvss-vector"]',
+                'input[name*="cvss" i]',
+            ],
+        },
+        "submit_selectors": [
+            'button[data-testid="submit-report-button"]',
+            'button[type="submit"]',
+            'input[type="submit"]',
+        ],
+        "submitted_url_patterns": (r"https?://(?:www\.)?hackerone\.com/reports/\d+",),
+        "confirmation_markers": (
+            "report has been submitted",
+            "thank you for your report",
+            "report submitted",
+            "your report was submitted",
+        ),
+    },
+    "bugcrowd": {
+        "host_markers": ("bugcrowd.com",),
+        "fields": {
+            "title": [
+                'input[name="submission[title]"]',
+                "input#submission_title",
+                'input[data-testid="submission-title"]',
+                'input[name="title"]',
+            ],
+            "description": [
+                'textarea[name="submission[description]"]',
+                "textarea#submission_description",
+                'textarea[data-testid="submission-description"]',
+                'textarea[name="description"]',
+            ],
+            "cvss": [
+                'input[name="submission[cvss_vector]"]',
+                'input[data-testid="cvss-vector"]',
+                'input[name*="cvss" i]',
+            ],
+        },
+        "submit_selectors": [
+            'button[data-testid="submit-submission-button"]',
+            'button[type="submit"]',
+            'input[type="submit"]',
+        ],
+        "submitted_url_patterns": (
+            r"https?://(?:www\.)?bugcrowd\.com/submissions/(?!new(?:/|$|\?))[A-Za-z0-9_-]+",
+        ),
+        "confirmation_markers": (
+            "submission received",
+            "thank you for your submission",
+            "submission has been created",
+            "successfully submitted",
+        ),
+    },
+    "intigriti": {
+        "host_markers": ("intigriti.com",),
+        "fields": {
+            "title": [
+                'input[formcontrolname="title"]',
+                'input[data-testid="submission-title"]',
+                'input[name="title"]',
+            ],
+            "description": [
+                'textarea[formcontrolname="description"]',
+                'textarea[data-testid="submission-description"]',
+                'textarea[name="description"]',
+                '[contenteditable="true"][data-testid*="description"]',
+            ],
+            "cvss": [
+                'input[formcontrolname="cvssVector"]',
+                'input[data-testid="cvss-vector"]',
+                'input[name*="cvss" i]',
+            ],
+        },
+        "submit_selectors": [
+            'button[data-testid="submit-submission"]',
+            'button[type="submit"]',
+            'input[type="submit"]',
+        ],
+        "submitted_url_patterns": (
+            r"https?://app\.intigriti\.com/(?:researcher/)?submissions/(?!new(?:/|$|\?))[A-Za-z0-9_-]+",
+            r"https?://app\.intigriti\.com/programs/[^/]+/submissions/[A-Za-z0-9_-]+",
+        ),
+        "confirmation_markers": (
+            "submission received",
+            "report submitted",
+            "thank you for your submission",
+            "successfully submitted",
+        ),
+    },
+    "yeswehack": {
+        "host_markers": ("yeswehack.com",),
+        "fields": {
+            "title": [
+                'input[formcontrolname="title"]',
+                "input#report-title",
+                'input[data-testid="report-title"]',
+                'input[name="title"]',
+            ],
+            "description": [
+                'textarea[formcontrolname="description"]',
+                "textarea#report-description",
+                'textarea[data-testid="report-description"]',
+                'textarea[name="description"]',
+            ],
+            "cvss": [
+                'input[formcontrolname="cvssVector"]',
+                'input[data-testid="cvss-vector"]',
+                'input[name*="cvss" i]',
+            ],
+        },
+        "submit_selectors": [
+            'button[data-testid="submit-report"]',
+            'button[type="submit"]',
+            'input[type="submit"]',
+        ],
+        "submitted_url_patterns": (
+            r"https?://(?:www\.|api\.)?yeswehack\.com/reports/[A-Za-z0-9_-]+",
+            r"https?://(?:www\.)?yeswehack\.com/programs/[^/]+/reports/[A-Za-z0-9_-]+",
+        ),
+        "confirmation_markers": (
+            "report submitted",
+            "report has been submitted",
+            "thank you for your report",
+            "successfully submitted",
+        ),
+    },
+}
+
+
+def detect_platform_from_url(platform_url: str) -> str | None:
+    host = (urlparse(platform_url).hostname or "").strip().lower()
+    for name, adapter in PLATFORM_FORM_ADAPTERS.items():
+        if any(host == m or host.endswith("." + m) for m in adapter["host_markers"]):
+            return name
+    return None
+
+
+def build_platform_fill_script(
+    platform: str,
+    fields: dict[str, str],
+    *,
+    click_submit: bool,
+) -> str:
+    """Build framework-compatible DOM fill, read-back verification, and guarded Submit script for a bounty platform."""
+    adapter = PLATFORM_FORM_ADAPTERS[platform]
+    payload_fields = {
+        "title": str(fields.get("title") or ""),
+        "description": str(fields.get("description") or ""),
+        "cvss": str(fields.get("cvss") or ""),
+    }
+    required_fields = ["title", "description"]
+    return (
+        "(() => {\n"
+        f"  const platform = {json.dumps(platform)};\n"
+        f"  const fields = {json.dumps(payload_fields, ensure_ascii=True)};\n"
+        f"  const requiredFields = {json.dumps(required_fields)};\n"
+        f"  const selectors = {json.dumps(adapter['fields'], ensure_ascii=True)};\n"
+        f"  const submitSelectors = {json.dumps(adapter['submit_selectors'], ensure_ascii=True)};\n"
+        f"  const clickSubmit = {json.dumps(bool(click_submit))};\n"
+        "  const findEl = (list) => {\n"
+        "    for (const sel of (list || [])) {\n"
+        "      const el = document.querySelector(sel);\n"
+        "      if (el) return { el, selector: sel };\n"
+        "    }\n"
+        "    return null;\n"
+        "  };\n"
+        "  const setFieldValue = (el, val) => {\n"
+        "    if (el.isContentEditable) {\n"
+        "      el.focus();\n"
+        "      el.textContent = val;\n"
+        "    } else {\n"
+        "      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;\n"
+        "      const desc = Object.getOwnPropertyDescriptor(proto, 'value');\n"
+        "      if (desc && desc.set) desc.set.call(el, val);\n"
+        "      else el.value = val;\n"
+        "    }\n"
+        "    el.dispatchEvent(new Event('input', { bubbles: true }));\n"
+        "    el.dispatchEvent(new Event('change', { bubbles: true }));\n"
+        "  };\n"
+        "  const readFieldValue = (el) => (el.isContentEditable ? String(el.textContent || '') : String(el.value || ''));\n"
+        "  const verified = {};\n"
+        "  const missing = [];\n"
+        "  const mismatched = [];\n"
+        "  const optionalMissing = [];\n"
+        "  for (const name of ['title', 'description', 'cvss']) {\n"
+        "    const expected = fields[name] || '';\n"
+        "    const isReq = requiredFields.includes(name);\n"
+        "    if (!isReq && !expected) continue;\n"
+        "    const found = findEl(selectors[name]);\n"
+        "    if (!found) {\n"
+        "      if (isReq) missing.push(name);\n"
+        "      else optionalMissing.push(name);\n"
+        "      continue;\n"
+        "    }\n"
+        "    setFieldValue(found.el, expected);\n"
+        "    const actual = readFieldValue(found.el);\n"
+        "    if (actual === expected) verified[name] = actual;\n"
+        "    else mismatched.push({ field: name, expected_len: expected.length, actual_len: actual.length });\n"
+        "  }\n"
+        "  const staged = missing.length === 0 && mismatched.length === 0 && requiredFields.every((k) => Object.prototype.hasOwnProperty.call(verified, k));\n"
+        "  const submitFound = findEl(submitSelectors);\n"
+        "  const submitBtn = submitFound ? submitFound.el : null;\n"
+        "  let clickedSubmit = false;\n"
+        "  if (clickSubmit && staged && submitBtn && !submitBtn.disabled) {\n"
+        "    submitBtn.click();\n"
+        "    clickedSubmit = true;\n"
+        "  }\n"
+        "  return {\n"
+        "    platform,\n"
+        "    url: String(location.href || ''),\n"
+        "    staged,\n"
+        "    verified_fields: verified,\n"
+        "    missing_fields: missing,\n"
+        "    mismatched_fields: mismatched,\n"
+        "    optional_missing_fields: optionalMissing,\n"
+        "    submit_button_found: Boolean(submitBtn),\n"
+        "    clicked_submit: clickedSubmit,\n"
+        "    confirmation_text: String((document.body && document.body.innerText) || '').slice(0, 2000),\n"
+        "  };\n"
+        "})()"
+    )
+
+
+def _match_submission_confirmation(
+    platform: str,
+    platform_url: str,
+    candidate_url: str,
+    page_text: str,
+) -> tuple[bool, str | None, str]:
+    adapter = PLATFORM_FORM_ADAPTERS[platform]
+    norm_orig = platform_url.rstrip("/")
+    norm_cand = candidate_url.rstrip("/")
+    if norm_cand and norm_cand != norm_orig:
+        for pat in adapter["submitted_url_patterns"]:
+            if re.search(pat, candidate_url, re.I):
+                return True, candidate_url, f"confirmed_url:{candidate_url}"
+    for pat in adapter["submitted_url_patterns"]:
+        m = re.search(pat, page_text, re.I)
+        if m and m.group(0).rstrip("/") != norm_orig:
+            return True, m.group(0), f"confirmed_url:{m.group(0)}"
+    lower_text = page_text.lower()
+    for marker in adapter["confirmation_markers"]:
+        if marker in lower_text:
+            return True, candidate_url or platform_url, f"confirmed_marker:{marker}"
+    return False, None, "no confirmed report URL or platform confirmation banner"
+
+
 class OpencodeBrowseDriver:
     """Browser B driver wrapping `/home/fate1ess/.local/bin/browse` (`@opencode/browse`) on `chromium-dumbass` / `bounty-chrome`.
 
@@ -965,9 +1389,25 @@ class OpencodeBrowseDriver:
         if "bounty-chrome" not in str(user_data_dir).replace("\\", "/") and "chromium-dumbass" not in str(user_data_dir).replace("\\", "/"):
             raise PermissionError(f"Browser B refusing non-bounty Chrome profile path: {user_data_dir}")
 
+        platform = detect_platform_from_url(platform_url)
+        if platform is None:
+            return {
+                "submitted": False,
+                "staged": False,
+                "reason": f"unsupported bounty platform URL: {platform_url}",
+                "page_text": "",
+            }
+
         nav = self.cmd_runner([self.browse_bin, "navigate", platform_url], timeout=self.timeout_s)
         if nav.returncode != 0:
-            return {"submitted": False, "page_text": nav.stderr or nav.stdout, "error": f"browse navigate failed ({nav.returncode})"}
+            err = (nav.stderr or nav.stdout or "").strip()
+            return {
+                "submitted": False,
+                "staged": False,
+                "page_text": err,
+                "reason": f"browse navigate failed ({nav.returncode}): {err}" if err else f"browse navigate failed ({nav.returncode})",
+                "error": f"browse navigate failed ({nav.returncode})",
+            }
         tab_id: str | None = None
         try:
             nav_data = json.loads(nav.stdout)
@@ -981,18 +1421,137 @@ class OpencodeBrowseDriver:
         page_text = (snap.stdout or "") + "\n" + (snap.stderr or "")
         wall = detect_captcha_or_auth_wall(page_text)
         if wall:
-            return {"submitted": False, "wall_detected": wall, "page_text": page_text}
+            return {"submitted": False, "staged": False, "wall_detected": wall, "page_text": page_text}
 
-        # Fail closed: automated form submission is not implemented for OpencodeBrowseDriver.
-        out: dict[str, Any] = {
-            "submitted": False,
-            "submission_url": None,
-            "draft_url": platform_url,
-            "page_text": page_text,
+        fill_script = build_platform_fill_script(platform, fields, click_submit=click_submit)
+        exec_cmd = [self.browse_bin, "execute", "--code", fill_script] + (["--tab", tab_id] if tab_id else [])
+        ex = self.cmd_runner(exec_cmd, timeout=self.timeout_s)
+        ex_text = (ex.stdout or "").strip()
+        ex_err = (ex.stderr or "").strip()
+        wall_after = detect_captcha_or_auth_wall(ex_text + "\n" + ex_err)
+        if wall_after:
+            return {"submitted": False, "staged": False, "wall_detected": wall_after, "page_text": ex_text or ex_err}
+        if ex.returncode != 0:
+            return {
+                "submitted": False,
+                "staged": False,
+                "reason": f"browse execute failed ({ex.returncode}): {ex_err or ex_text or 'unknown error'}",
+                "page_text": page_text,
+            }
+        try:
+            parsed = json.loads(ex_text) if ex_text else {}
+        except ValueError:
+            return {
+                "submitted": False,
+                "staged": False,
+                "reason": f"browse execute returned non-JSON output on {platform}",
+                "page_text": ex_text or page_text,
+            }
+        if not isinstance(parsed, dict):
+            return {
+                "submitted": False,
+                "staged": False,
+                "reason": f"browse execute returned unexpected payload type on {platform}",
+                "page_text": ex_text or page_text,
+            }
+
+        missing = list(parsed.get("missing_fields") or [])
+        mismatched = list(parsed.get("mismatched_fields") or [])
+        verified_fields = parsed.get("verified_fields") if isinstance(parsed.get("verified_fields"), dict) else {}
+        staged = bool(parsed.get("staged")) and not missing and not mismatched
+        current_url = str(parsed.get("url") or platform_url)
+
+        if not staged:
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing required fields: {', '.join(str(x) for x in missing)}")
+            if mismatched:
+                bad_names = [str(m.get("field", m)) if isinstance(m, dict) else str(m) for m in mismatched]
+                parts.append(f"read-back mismatch on fields: {', '.join(bad_names)}")
+            if not parts:
+                parts.append("required fields failed read-back verification")
+            return {
+                "submitted": False,
+                "staged": False,
+                "draft_url": current_url,
+                "verified_fields": verified_fields,
+                "missing_fields": missing,
+                "mismatched_fields": mismatched,
+                "reason": f"{platform} form adapter failed: {'; '.join(parts)}",
+                "page_text": page_text,
+            }
+
+        if not click_submit:
+            return {
+                "submitted": False,
+                "staged": True,
+                "draft_url": current_url,
+                "verified_fields": verified_fields,
+                "page_text": page_text,
+            }
+
+        if not parsed.get("clicked_submit"):
+            reason = (
+                f"{platform} submit button not found or disabled"
+                if not parsed.get("submit_button_found")
+                else f"{platform} submit button was not clicked"
+            )
+            return {
+                "submitted": False,
+                "staged": True,
+                "draft_url": current_url,
+                "verified_fields": verified_fields,
+                "reason": reason,
+                "page_text": page_text,
+            }
+
+        # Post-submit verification: inspect post-click snapshot & URL; never trust click alone.
+        post_snap = self.cmd_runner(snap_cmd, timeout=self.timeout_s)
+        post_raw_out = (post_snap.stdout or "").strip()
+        post_text = (post_snap.stdout or "") + "\n" + (post_snap.stderr or "")
+        wall_post = detect_captcha_or_auth_wall(post_text)
+        if wall_post:
+            return {"submitted": False, "staged": True, "wall_detected": wall_post, "page_text": post_text}
+
+        post_url = current_url
+        combined_confirm_text = post_text + "\n" + str(parsed.get("confirmation_text") or "")
+        if post_raw_out:
+            try:
+                post_json = json.loads(post_raw_out)
+                if isinstance(post_json, dict):
+                    if post_json.get("url"):
+                        post_url = str(post_json["url"])
+                    for k in ("text", "content", "title", "message", "dom_text"):
+                        if post_json.get(k):
+                            combined_confirm_text += "\n" + str(post_json[k])
+            except ValueError:
+                pass
+
+        confirmed, confirmed_url, detail = _match_submission_confirmation(
+            platform,
+            platform_url,
+            post_url,
+            combined_confirm_text,
+        )
+        if not confirmed:
+            return {
+                "submitted": False,
+                "staged": True,
+                "draft_url": post_url,
+                "verified_fields": verified_fields,
+                "reason": f"{platform} post-submit verification failed: {detail}",
+                "page_text": post_text,
+            }
+
+        return {
+            "submitted": True,
+            "staged": True,
+            "submission_url": str(confirmed_url or post_url),
+            "draft_url": str(confirmed_url or post_url),
+            "verified_fields": verified_fields,
+            "confirmation": detail,
+            "page_text": post_text,
         }
-        if click_submit:
-            out["reason"] = "auto_submit_not_implemented"
-        return out
 
 
 class BountyChromeSubmitter:
@@ -1005,7 +1564,9 @@ class BountyChromeSubmitter:
         driver: BountyChromeDriverProtocol | None = None,
     ) -> None:
         self.config = config or get_config()
-        self.driver = driver
+        self.driver: BountyChromeDriverProtocol = (
+            driver if driver is not None else OpencodeBrowseDriver(browse_bin=self.config.browse_bin)
+        )
 
     def submit_or_stage(
         self,
@@ -1031,14 +1592,6 @@ class BountyChromeSubmitter:
         else:
             return {"status": "draft_saved_local", "submission_url": None, "reason": f"manual platform {platform}"}
 
-        if self.driver is None:
-            return {
-                "status": "draft_staged_pending_cdp",
-                "target_url": url,
-                "user_data_dir": str(chrome_dir),
-                "click_submit_requested": click_submit,
-            }
-
         res = self.driver.inspect_and_fill_report(
             chrome_dir,
             url,
@@ -1050,13 +1603,28 @@ class BountyChromeSubmitter:
             return {
                 "status": "captcha_paused",
                 "submission_url": None,
+                "target_url": url,
                 "reason": f"Anti-bot/CAPTCHA/auth wall detected ({wall}) — paused for human action",
             }
-        if click_submit and res.get("submitted"):
+        if click_submit:
+            if res.get("submitted"):
+                return {
+                    "status": "auto_submitted_neon",
+                    "submission_url": str(res.get("submission_url") or url),
+                    "reason": "Submitted via dedicated bounty-chrome after final gate cleared it",
+                }
             return {
-                "status": "auto_submitted_neon",
-                "submission_url": str(res.get("submission_url") or url),
-                "reason": "Submitted via dedicated bounty-chrome after final gate cleared it",
+                "status": "submit_failed",
+                "submission_url": None,
+                "draft_url": res.get("draft_url") or url,
+                "reason": str(res.get("reason") or res.get("error") or "submission could not be verified"),
+            }
+        if res.get("staged") is False:
+            return {
+                "status": "stage_failed",
+                "submission_url": None,
+                "draft_url": res.get("draft_url") or url,
+                "reason": str(res.get("reason") or res.get("error") or "draft staging failed"),
             }
         return {
             "status": "staged_draft",

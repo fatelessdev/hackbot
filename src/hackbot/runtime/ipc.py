@@ -573,6 +573,7 @@ class DaemonIpcClient:
         self._device_id: str | None = None
         self._ws: Any = None
         self._reader: asyncio.Task[None] | None = None
+        self._connect_lock: asyncio.Lock = asyncio.Lock()
         self._next_id: int = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._stream_first: set[int] = set()
@@ -582,46 +583,69 @@ class DaemonIpcClient:
         self._next_id += 1
         return self._next_id
 
+    def _fail_pending(self, exc: Exception) -> None:
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(exc)
+        self._pending.clear()
+        self._stream_first.clear()
+
     async def connect(self) -> str:
         try:
             import websockets  # type: ignore
         except ImportError as exc:
             raise IpcError(f"websockets package not installed: {exc}") from exc
 
-        token = self._token if self._token is not None else read_ipc_token(self.config)
-        headers = {"Authorization": f"Bearer {token}"}
-        last_err: Exception | None = None
-        for port in dict.fromkeys(self.ports):
-            url = f"ws://{self.host}:{port}"
-            try:
-                # websockets >=14 uses additional_headers; <=13 uses extra_headers
+        async with self._connect_lock:
+            if self._ws is not None and self._reader is not None and not self._reader.done():
+                return self.connected_url or ""
+
+            stale_reader = self._reader
+            stale_ws = self._ws
+            self._reader = None
+            self._ws = None
+            if stale_reader is not None:
+                if not stale_reader.done():
+                    stale_reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stale_reader
+            if stale_ws is not None:
+                with contextlib.suppress(Exception):
+                    await stale_ws.close()
+
+            token = self._token if self._token is not None else read_ipc_token(self.config)
+            headers = {"Authorization": f"Bearer {token}"}
+            last_err: Exception | None = None
+            for port in dict.fromkeys(self.ports):
+                url = f"ws://{self.host}:{port}"
                 try:
-                    ws = await websockets.connect(url, additional_headers=headers, open_timeout=5, max_size=self.max_size)
-                except TypeError:
-                    ws = await websockets.connect(url, extra_headers=headers, open_timeout=5, max_size=self.max_size)
-                self._ws = ws
-                self.connected_url = url
-                self._reader = asyncio.create_task(self._read_loop())
-                return url
-            except Exception as exc:
-                last_err = exc
-        raise IpcError(f"could not connect to daemon IPC on {self.host}:{self.ports}: {last_err}")
+                    # websockets >=14 uses additional_headers; <=13 uses extra_headers
+                    try:
+                        ws = await websockets.connect(url, additional_headers=headers, open_timeout=5, max_size=self.max_size)
+                    except TypeError:
+                        ws = await websockets.connect(url, extra_headers=headers, open_timeout=5, max_size=self.max_size)
+                    self._ws = ws
+                    self.connected_url = url
+                    self._reader = asyncio.create_task(self._read_loop(ws))
+                    return url
+                except Exception as exc:
+                    last_err = exc
+            raise IpcError(f"could not connect to daemon IPC on {self.host}:{self.ports}: {last_err}")
 
     async def close(self) -> None:
-        if self._reader is not None:
-            self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._reader
+        async with self._connect_lock:
+            reader = self._reader
+            ws = self._ws
             self._reader = None
-        if self._ws is not None:
-            with contextlib.suppress(Exception):
-                await self._ws.close()
             self._ws = None
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(IpcError("IPC client closed"))
-        self._pending.clear()
-        self._stream_first.clear()
+            if reader is not None:
+                reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await reader
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+            self._fail_pending(IpcError("IPC client closed"))
 
     async def __aenter__(self) -> "DaemonIpcClient":
         await self.connect()
@@ -636,10 +660,10 @@ class DaemonIpcClient:
             return IpcError(str(err.get("message", err)), err.get("code"), err.get("data"))
         return IpcError(str(err))
 
-    async def _read_loop(self) -> None:
-        assert self._ws is not None
+    async def _read_loop(self, ws: Any) -> None:
+        disconnect_exc: IpcError | None = None
         try:
-            async for raw in self._ws:
+            async for raw in ws:
                 try:
                     msg = json.loads(raw)
                 except ValueError:
@@ -685,46 +709,66 @@ class DaemonIpcClient:
                     with contextlib.suppress(asyncio.QueueEmpty):
                         self.events.get_nowait()
                 self.events.put_nowait(msg)
+            disconnect_exc = IpcError("IPC connection closed")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(IpcError(f"IPC connection lost: {exc}"))
-            self._pending.clear()
-            self._stream_first.clear()
+            disconnect_exc = IpcError(f"IPC connection lost: {exc}")
         finally:
-            self._ws = None  # the next request connects again
+            if self._ws is ws:
+                self._ws = None  # the next request connects again
+                self._reader = None
+                if disconnect_exc is not None:
+                    self._fail_pending(disconnect_exc)
 
     async def request(self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> Any:
         """Unary daemon-v2 RPC call: ``{id: u64, method, params}`` -> ``{id, ok | err}``."""
-        if self._ws is None:
+        if self._ws is None or (self._reader is not None and self._reader.done()):
             await self.connect()
+        ws = self._ws
+        if ws is None:
+            raise IpcError("IPC client is not connected")
         mid = self._alloc_id()
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
-        await self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
         try:
+            try:
+                await ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            except IpcError:
+                raise
+            except Exception as exc:
+                raise IpcError(f"IPC send failed: {exc}") from exc
             return await asyncio.wait_for(fut, timeout=timeout_s or self.request_timeout_s)
         finally:
             self._pending.pop(mid, None)
 
     async def snapshot(self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> Any:
         """Subscribe to a daemon-v2 ``Watch*`` stream, take the initial snapshot item, then cancel."""
-        if self._ws is None:
+        if self._ws is None or (self._reader is not None and self._reader.done()):
             await self.connect()
+        ws = self._ws
+        if ws is None:
+            raise IpcError("IPC client is not connected")
         mid = self._alloc_id()
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
         self._stream_first.add(mid)
-        await self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        sent = False
         try:
+            try:
+                await ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            except IpcError:
+                raise
+            except Exception as exc:
+                raise IpcError(f"IPC send failed: {exc}") from exc
+            sent = True
             return await asyncio.wait_for(fut, timeout=timeout_s or self.request_timeout_s)
         finally:
             self._pending.pop(mid, None)
             self._stream_first.discard(mid)
-            with contextlib.suppress(Exception):
-                await self._ws.send(json.dumps({"id": mid, "cancel": True}))
+            if sent:
+                with contextlib.suppress(Exception):
+                    await ws.send(json.dumps({"id": mid, "cancel": True}))
 
     # ------------------------------------------------------------------ typed helpers
     async def local_device_id(self) -> str:
@@ -923,21 +967,34 @@ class DaemonIpcClient:
         pending question is never implicitly answered.
 
         The synced chat config never holds ``hbCapToken``; pass *hb_cap_token*
-        to attach it to this run's ``RunRequest``."""
-        state: dict[str, Any] | None = None
-        with contextlib.suppress(IpcError, asyncio.TimeoutError):
-            state = await self.get_chat(chat_id)
-        if hold_for_turn_end or is_awaiting_input(state):
+        to attach it to this run's ``RunRequest``. Fails closed with ``IpcError``
+        if chat lookup fails or the chat lacks ``config`` or ``cwd``."""
+        if hold_for_turn_end:
             res = await self.request(
                 M_QUEUE_MESSAGE,
                 {"chatId": chat_id, "text": text, "holdForTurnEnd": True},
             )
             return {"method": M_QUEUE_MESSAGE, "result": res}
-        chat = (state or {}).get("chat") or {}
+        state = await self.get_chat(chat_id)
+        if is_awaiting_input(state):
+            res = await self.request(
+                M_QUEUE_MESSAGE,
+                {"chatId": chat_id, "text": text, "holdForTurnEnd": True},
+            )
+            return {"method": M_QUEUE_MESSAGE, "result": res}
+        chat = (state or {}).get("chat")
+        if not isinstance(chat, dict):
+            raise IpcError(f"chat {chat_id} missing chat metadata for QueueCommand")
+        config = chat.get("config")
+        cwd = chat.get("cwd")
+        if not isinstance(config, dict) or not config:
+            raise IpcError(f"chat {chat_id} missing non-empty config for QueueCommand")
+        if not isinstance(cwd, str) or not cwd.strip():
+            raise IpcError(f"chat {chat_id} missing non-empty cwd for QueueCommand")
         res = await self.request(
             M_QUEUE_COMMAND,
             build_run_command_params(
-                chat_id, text, config=with_run_cap_token(chat.get("config"), hb_cap_token), cwd=chat.get("cwd")
+                chat_id, text, config=with_run_cap_token(config, hb_cap_token), cwd=cwd
             ),
         )
         return {"method": M_QUEUE_COMMAND, "result": res}

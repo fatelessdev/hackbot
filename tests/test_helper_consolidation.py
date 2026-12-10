@@ -373,7 +373,25 @@ def test_opencode_browse_driver_fails_closed_and_filer_leaves_report_pending(
             return subprocess.CompletedProcess(argv, 0, '{"tab":"tab-1"}', "")
         if "snapshot" in argv:
             return subprocess.CompletedProcess(argv, 0, "Submit Vulnerability Report", "")
-        raise AssertionError(f"Unexpected execute call: {argv}")
+        if "execute" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "platform": "hackerone",
+                        "url": "https://hackerone.com/acme/reports/new",
+                        "staged": False,
+                        "verified_fields": {},
+                        "missing_fields": ["title"],
+                        "mismatched_fields": [],
+                        "submit_button_found": False,
+                        "clicked_submit": False,
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(f"Unexpected browse call: {argv}")
 
     drv = OpencodeBrowseDriver(browse_bin="/usr/bin/browse", cmd_runner=fake_browse)
     res = drv.inspect_and_fill_report(
@@ -383,7 +401,7 @@ def test_opencode_browse_driver_fails_closed_and_filer_leaves_report_pending(
         click_submit=True,
     )
     assert res["submitted"] is False
-    assert res["reason"] == "auto_submit_not_implemented"
+    assert "missing required fields" in str(res["reason"])
 
     # End-to-end through BountyChromeSubmitter + Filer._file: report stays pending, never auto_submitted_neon
     now = utc_now_iso()
@@ -438,7 +456,7 @@ def test_opencode_browse_driver_fails_closed_and_filer_leaves_report_pending(
     outcome = filer._file(store.get_report(rid), store.get_program("prg_fc"), None)
     assert outcome["operator_status"] == "pending"
     assert store.get_report(rid)["operator_status"] == "pending"
-    assert "auto_submit_not_implemented" in str(store.get_report(rid)["submit_note"])
+    assert "missing required fields" in str(store.get_report(rid)["submit_note"])
 
 
 def test_hunt_store_fails_fast_on_incompatible_user_version(tmp_path: Path, tmp_cfg: HackbotConfig) -> None:
