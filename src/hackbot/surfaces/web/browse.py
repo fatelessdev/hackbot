@@ -488,8 +488,9 @@ class AgentBrowserDriver:
             }
 
         if act == "unlock_flags":
-            script_path = artifacts_dir / "unlock-flags.js"
-            script_path.write_text(UNLOCK_FLAGS_INIT_JS, encoding="utf-8")
+            from hackbot.core.paths import safe_write_text
+
+            script_path = safe_write_text(artifacts_dir, artifacts_dir / "unlock-flags.js", UNLOCK_FLAGS_INIT_JS, encoding="utf-8")
             url = str(args.get("url") or "")
             # Restart or open with --init-script so the override runs before page scripts execute.
             self._bootstrapped_sessions.discard(session)
@@ -836,12 +837,14 @@ class BrowserABroker:
                 status="valid",
             )
 
+        from hackbot.core.paths import safe_write_text
+
         excerpt_name = f"dom_{flow_ids[-1] if flow_ids else new_ulid('dom_')}.txt"
         base = Path(workspace_dir) if workspace_dir else self.config.var_dir / "logs"
-        excerpt_path = base / ".hb" / excerpt_name if workspace_dir else base / excerpt_name
-        excerpt_path.parent.mkdir(parents=True, exist_ok=True)
+        base.mkdir(parents=True, exist_ok=True)
+        excerpt_rel = Path(".hb") / excerpt_name if workspace_dir else Path(excerpt_name)
         dom_text = str(raw.get("dom_text", ""))[:8192]
-        excerpt_path.write_text(dom_text, encoding="utf-8")
+        excerpt_path = safe_write_text(base, excerpt_rel, dom_text, encoding="utf-8")
 
         captcha_wall = detect_captcha_or_auth_wall(dom_text)
         out: dict[str, Any] = {
