@@ -85,6 +85,8 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
         cols = {str(r[1]) for r in s1.conn.execute("PRAGMA table_info(targets)")}
         assert "apk_path" in cols
         assert "last_audited_shas_json" in cols
+        assert "hunt_epoch" in cols
+        assert int(s1.get_target("tgt_leg")["hunt_epoch"]) == 1
         s1.archive_target("tgt_leg")
         assert s1.get_target("tgt_leg")["status"] == "archived"
     finally:
@@ -96,6 +98,55 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
         assert s2.get_target("tgt_leg")["status"] == "archived"
     finally:
         s2.close()
+
+    # Upgrading a pre-archived DB that already has `hunt_epoch=3` must preserve `hunt_epoch`.
+    db_epoch = tmp_path / "legacy_targets_epoch.db"
+    se0 = HuntStore(db_epoch, config=tmp_cfg)
+    se0.upsert_program(make_program("prg_ep", handle="ep"))
+    se0.upsert_target(make_target("tgt_ep", "prg_ep", status="queued"))
+    se0.begin_hunt_epoch("tgt_ep")
+    se0.begin_hunt_epoch("tgt_ep")
+    assert int(se0.get_target("tgt_ep")["hunt_epoch"]) == 3
+    se0.conn.execute("PRAGMA foreign_keys=OFF;")
+    se0.conn.executescript(
+        """
+        BEGIN IMMEDIATE;
+        CREATE TABLE targets__pre_arch (
+            target_id TEXT PRIMARY KEY,
+            program_id TEXT NOT NULL REFERENCES programs(program_id),
+            campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
+            freshness_tier TEXT NOT NULL DEFAULT 'normal',
+            ev_score REAL NOT NULL DEFAULT 0.0,
+            surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
+            source_path TEXT NOT NULL,
+            commit_shas_json TEXT NOT NULL DEFAULT '{}',
+            last_audited_shas_json TEXT NOT NULL DEFAULT '{}',
+            shared_folder TEXT NOT NULL,
+            apk_path TEXT,
+            status TEXT NOT NULL DEFAULT 'queued'
+                CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
+            scout_ended_at TEXT,
+            coverage_gaps_json TEXT,
+            hunt_epoch INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO targets__pre_arch SELECT * FROM targets;
+        DROP TABLE targets;
+        ALTER TABLE targets__pre_arch RENAME TO targets;
+        COMMIT;
+        """
+    )
+    se0.conn.execute("PRAGMA foreign_keys=ON;")
+    se0.close()
+
+    se1 = HuntStore(db_epoch, config=tmp_cfg)
+    try:
+        assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
+        se1.archive_target("tgt_ep")
+        assert se1.get_target("tgt_ep")["status"] == "archived"
+        assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
+    finally:
+        se1.close()
 
 
 def test_transactional_delete_target_clears_all_child_tables_including_dynamic_and_orphan_program(
@@ -252,7 +303,16 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
         ("wf_b1", "wf_g1", "step_skip", "wf_e1", '["user_a"]', f'["{flow_id}"]', "before", "after", now),
     )
 
-    # Seed dynamically added child tables referencing `targets` (e.g. `target_lockouts`, `sweep_checkpoints`).
+    # Seed real `sweep_checkpoints` row (PR #34) plus a dynamically added child table (`target_lockouts`).
+    store.save_sweep_checkpoint(
+        checkpoint_id="cp_1",
+        target_id=tid,
+        op_kind="sweep_id_swap",
+        params_hash="deadbeef",
+        cursor_index=2,
+        completed_json=json.dumps({"completed": ["item_0", "item_1"], "findings": []}),
+        stopped_reason="rate_limit",
+    )
     store.conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS target_lockouts (
@@ -260,15 +320,9 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
             target_id TEXT NOT NULL REFERENCES targets(target_id),
             reason TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS sweep_checkpoints (
-            checkpoint_id TEXT PRIMARY KEY,
-            target_id TEXT NOT NULL REFERENCES targets(target_id),
-            cursor TEXT NOT NULL
-        );
         """
     )
     store.conn.execute("INSERT INTO target_lockouts(lockout_id, target_id, reason) VALUES (?,?,?)", ("lk_1", tid, "rate_limit"))
-    store.conn.execute("INSERT INTO sweep_checkpoints(checkpoint_id, target_id, cursor) VALUES (?,?,?)", ("cp_1", tid, "page_2"))
     store.conn.commit()
 
     # Verify foreign_keys=ON is active and delete transactionally.
@@ -551,118 +605,122 @@ def test_cli_hq_lifecycle_subcommands(tmp_cfg: HackbotConfig) -> None:
     assert not work_dir.exists()
 
 
-@pytest.mark.asyncio
-async def test_live_proxy_hot_reload_and_failure_safe_sqlite_error(
+def test_live_proxy_hot_reload_and_failure_safe_sqlite_error(
     store: HuntStore,
     tmp_cfg: HackbotConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen_headers: list[dict[str, str]] = []
+    async def _run() -> None:
+        seen_headers: list[dict[str, str]] = []
 
-    async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                raw = await reader.readuntil(b"\r\n\r\n")
+                lines = raw.decode("iso-8859-1").split("\r\n")
+                hdrs: dict[str, str] = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                seen_headers.append(hdrs)
+                body = json.dumps({"ok": True}).encode("utf-8")
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+                writer.write(resp)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
+        up_port = int(upstream.sockets[0].getsockname()[1])
+        base_url = f"http://127.0.0.1:{up_port}"
+
+        added = hq.add_web_target(
+            store,
+            tmp_cfg,
+            handle="live-reload",
+            urls=[base_url],
+            headers={"X-Safe-Harbor": "v1"},
+            max_rps=0.8,
+            policy_text="AI-assisted testing is allowed.",
+        )
+        tid = added["target"]
+
+        proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
+        # Shorten TTL slightly so the test runs fast while exercising the real TTL check path.
+        proxy._config_reload_ttl = 0.05
+        await proxy.start()
+
         try:
-            raw = await reader.readuntil(b"\r\n\r\n")
-            lines = raw.decode("iso-8859-1").split("\r\n")
-            hdrs: dict[str, str] = {}
-            for line in lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    hdrs[k.strip().lower()] = v.strip()
-            seen_headers.append(hdrs)
-            body = json.dumps({"ok": True}).encode("utf-8")
-            resp = (
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json\r\n"
-                + f"Content-Length: {len(body)}\r\n".encode("ascii")
-                + b"Connection: close\r\n\r\n"
-                + body
-            )
-            writer.write(resp)
-            await writer.drain()
+            async with httpx.AsyncClient(proxy=proxy.url, trust_env=False) as client:
+                r1 = await client.get(f"{base_url}/secret")
+                assert r1.status_code == 200
+                assert seen_headers[-1].get("x-safe-harbor") == "v1"
+
+                # Live-update target: exclude /secret, update header to v2, bump max_rps to 1.5.
+                hq.update_target(
+                    store,
+                    tmp_cfg,
+                    tid,
+                    excludes=[f"{base_url}/secret"],
+                    headers={"X-Safe-Harbor": "v2"},
+                    max_rps=1.5,
+                )
+                await asyncio.sleep(0.08)
+
+                # Same running proxy now blocks /secret with 403 and injects v2 header on /ok!
+                r2 = await client.get(f"{base_url}/secret")
+                assert r2.status_code == 403
+                assert "scope_denied" in r2.text
+
+                r3 = await client.get(f"{base_url}/ok")
+                assert r3.status_code == 200
+                assert seen_headers[-1].get("x-safe-harbor") == "v2"
+                assert proxy.program_max_rps == pytest.approx(1.5)
+
+                # Failure-safe check: transient SQLite error retains last valid checker & headers (never fails open).
+                def _boom(_pid: str) -> Any:
+                    raise sqlite3.OperationalError("database is locked")
+
+                monkeypatch.setattr(store, "get_program", _boom)
+                await asyncio.sleep(0.08)
+
+                r4 = await client.get(f"{base_url}/secret")
+                assert r4.status_code == 403  # still blocked!
+                r5 = await client.get(f"{base_url}/ok")
+                assert r5.status_code == 200
+                assert seen_headers[-1].get("x-safe-harbor") == "v2"  # still injected!
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await proxy.stop()
+            upstream.close()
+            await upstream.wait_closed()
 
-    upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
-    up_port = int(upstream.sockets[0].getsockname()[1])
-    base_url = f"http://127.0.0.1:{up_port}"
-
-    added = hq.add_web_target(
-        store,
-        tmp_cfg,
-        handle="live-reload",
-        urls=[base_url],
-        headers={"X-Safe-Harbor": "v1"},
-        max_rps=0.8,
-        policy_text="AI-assisted testing is allowed.",
-    )
-    tid = added["target"]
-
-    proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
-    # Shorten TTL slightly so the test runs fast while exercising the real TTL check path.
-    proxy._config_reload_ttl = 0.05
-    await proxy.start()
-
-    try:
-        async with httpx.AsyncClient(proxy=proxy.url, trust_env=False) as client:
-            r1 = await client.get(f"{base_url}/secret")
-            assert r1.status_code == 200
-            assert seen_headers[-1].get("x-safe-harbor") == "v1"
-
-            # Live-update target: exclude /secret, update header to v2, bump max_rps to 1.5.
-            hq.update_target(
-                store,
-                tmp_cfg,
-                tid,
-                excludes=[f"{base_url}/secret"],
-                headers={"X-Safe-Harbor": "v2"},
-                max_rps=1.5,
-            )
-            await asyncio.sleep(0.08)
-
-            # Same running proxy now blocks /secret with 403 and injects v2 header on /ok!
-            r2 = await client.get(f"{base_url}/secret")
-            assert r2.status_code == 403
-            assert "scope_denied" in r2.text
-
-            r3 = await client.get(f"{base_url}/ok")
-            assert r3.status_code == 200
-            assert seen_headers[-1].get("x-safe-harbor") == "v2"
-            assert proxy.program_max_rps == pytest.approx(1.5)
-
-            # Failure-safe check: transient SQLite error retains last valid checker & headers (never fails open).
-            def _boom(_pid: str) -> Any:
-                raise sqlite3.OperationalError("database is locked")
-
-            monkeypatch.setattr(store, "get_program", _boom)
-            await asyncio.sleep(0.08)
-
-            r4 = await client.get(f"{base_url}/secret")
-            assert r4.status_code == 403  # still blocked!
-            r5 = await client.get(f"{base_url}/ok")
-            assert r5.status_code == 200
-            assert seen_headers[-1].get("x-safe-harbor") == "v2"  # still injected!
-    finally:
-        await proxy.stop()
-        upstream.close()
-        await upstream.wait_closed()
+    asyncio.run(_run())
 
 
-@pytest.mark.asyncio
-async def test_orchestrator_cleanup_stops_proxy_on_archived_target(
+def test_orchestrator_cleanup_stops_proxy_on_archived_target(
     store: HuntStore,
     tmp_cfg: HackbotConfig,
 ) -> None:
-    _pid, tid = seed_web_target(store)
-    proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
-    await proxy.start()
-    assert proxy.is_alive()
+    async def _run() -> None:
+        _pid, tid = seed_web_target(store)
+        proxy = WebScopeProxy(store, tmp_cfg, tid, port=0, allow_local_fixture_scope=True)
+        await proxy.start()
+        assert proxy.is_alive()
 
-    orch = Orchestrator(store=store, ipc=object(), config=tmp_cfg, target_ids=[tid])
-    orch._web_proxies[tid] = proxy
+        orch = Orchestrator(store=store, ipc=object(), config=tmp_cfg, target_ids=[tid])
+        orch._web_proxies[tid] = proxy
 
-    # Archiving target causes _cleanup_finished_web_proxies to stop and pop the proxy.
-    hq.archive_target(store, tmp_cfg, tid)
-    await orch._cleanup_finished_web_proxies()
-    assert tid not in orch._web_proxies
-    assert not proxy.is_alive()
+        # Archiving target causes _cleanup_finished_targets -> WebSurfaceDriver.cleanup_target to stop and pop the proxy.
+        hq.archive_target(store, tmp_cfg, tid)
+        await orch._cleanup_finished_targets()
+        assert tid not in orch._web_proxies
+        assert not proxy.is_alive()
+
+    asyncio.run(_run())
