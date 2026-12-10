@@ -34,10 +34,8 @@ from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
-_web_browse = load_surface_module("web", "browse")
 _web_scope = load_surface_module("web", "scope")
 _web_sweep = load_surface_module("web", "sweep")
-BountyChromeSubmitter = _web_browse.BountyChromeSubmitter
 ScopeChecker = _web_scope.ScopeChecker
 _is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
 validate_researcher_alias = _web_scope.validate_researcher_alias
@@ -456,7 +454,6 @@ class GatewayHandler(V7Ops):
         store: HuntStore,
         *,
         config: HackbotConfig | None = None,
-        submitter: BountyChromeSubmitter | None = None,
         http_transport: HttpTransportFn | None = None,
         async_http_transport: AsyncHttpTransportFn | None = None,
         notifier: NotifierFn | None = None,
@@ -470,7 +467,6 @@ class GatewayHandler(V7Ops):
         # A few at once: one slow target never holds up another agent's call. Each store write is one statement and its
         # commit (SQLite is serialized), and the rate guard takes its own lock.
         self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")
-        self.submitter = submitter or BountyChromeSubmitter(self.config)
         self.sweeper = ParameterSweeper(store)
         self.guard = RateAndWafGuard(self.config, clock=clock)
         self.http_transport = http_transport or self._default_http_transport

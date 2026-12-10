@@ -185,7 +185,7 @@ def test_agent_browser_driver_containment_headers_har_cookies_and_superpowers(
     ho = broker.run_action(
         tid, "user_a", "handoff", {"url": "https://api.example.com/login", "msg": "Please solve CAPTCHA"}, checker, allow_local_fixture_scope=True
     )
-    assert ho["ok"] is True and ho["status_label"] == "handoff_required"
+    assert ho["ok"] is True and ho["status_label"] == "handoff_waiting" and ho["handoff_id"].startswith("hoff_")
     assert any("--headed" in cmd for cmd in recorded)
 
 
@@ -329,3 +329,229 @@ def test_browser_b_yeswehack_captcha_pause_profile_guard_and_otp_fallback(tmp_cf
     )
     got = reader.fetch_latest_otp(recipient_filter="alice+u1@yeswehack.ninja")
     assert got["code"] == "482910" and "yeswehack.ninja" in (got["subject"] or "")
+
+
+def test_bounty_chrome_submitter_defaults_to_opencode_browse_driver_and_gateway_has_no_submitter(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.gateway.server import GatewayHandler
+
+    cfg = HackbotConfig(
+        data_dir=tmp_cfg.data_dir,
+        var_dir=tmp_cfg.var_dir,
+        work_dir=tmp_cfg.work_dir,
+        bounty_chrome_dir=tmp_cfg.bounty_chrome_dir,
+        browse_bin="/custom/bin/browse",
+    )
+    submitter = BountyChromeSubmitter(cfg)
+    assert isinstance(submitter.driver, OpencodeBrowseDriver)
+    assert submitter.driver.browse_bin == "/custom/bin/browse"
+
+    gw = GatewayHandler(store, config=cfg)
+    assert not hasattr(gw, "submitter")
+
+
+@pytest.mark.parametrize(
+    ("platform", "handle", "expected_new_url", "confirmed_url"),
+    [
+        ("hackerone", "acme", "https://hackerone.com/acme/reports/new", "https://hackerone.com/reports/991234"),
+        ("bugcrowd", "acme", "https://bugcrowd.com/engagements/acme/submissions/new", "https://bugcrowd.com/submissions/sub-7741"),
+        ("intigriti", "acme", "https://app.intigriti.com/programs/acme/submit", "https://app.intigriti.com/researcher/submissions/int-882"),
+        ("yeswehack", "acme", "https://yeswehack.com/programs/acme/report", "https://yeswehack.com/reports/YWH-4421"),
+    ],
+)
+def test_opencode_browse_driver_platform_adapters_fill_verify_and_confirm_submit(
+    tmp_cfg: HackbotConfig,
+    platform: str,
+    handle: str,
+    expected_new_url: str,
+    confirmed_url: str,
+) -> None:
+    calls: list[list[str]] = []
+    snap_count = [0]
+    fields = {
+        "title": "Cross-tenant IDOR in /api/invoices",
+        "description": "## Summary\nUser B reads User A invoice.",
+        "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+    }
+
+    def fake_browse(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "navigate" in argv:
+            return subprocess.CompletedProcess(argv, 0, '{"tab":"tab-1"}', "")
+        if "snapshot" in argv:
+            snap_count[0] += 1
+            if snap_count[0] == 1:
+                return subprocess.CompletedProcess(argv, 0, "New report form ready", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"url": confirmed_url, "text": "Report submitted"}), "")
+        if "execute" in argv:
+            code = argv[argv.index("--code") + 1]
+            # Verify real adapter script dispatches input/change events, reads back values, and checks selectors
+            assert "dispatchEvent(new Event('input'" in code
+            assert "dispatchEvent(new Event('change'" in code
+            assert "verified_fields" in code
+            assert fields["title"] in code and fields["cvss"] in code
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "platform": platform,
+                        "url": expected_new_url,
+                        "staged": True,
+                        "verified_fields": fields,
+                        "missing_fields": [],
+                        "mismatched_fields": [],
+                        "submit_button_found": True,
+                        "clicked_submit": True,
+                        "confirmation_text": "",
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(f"unexpected browse argv: {argv}")
+
+    drv = OpencodeBrowseDriver(browse_bin="/usr/local/bin/browse", cmd_runner=fake_browse)
+    submitter = BountyChromeSubmitter(tmp_cfg, driver=drv)
+    res = submitter.submit_or_stage(platform, handle, fields, click_submit=True)
+    assert res["status"] == "auto_submitted_neon"
+    assert res["submission_url"] == confirmed_url
+    assert snap_count[0] == 2
+
+
+def test_opencode_browse_driver_rejects_missing_fields_and_unconfirmed_submit(tmp_cfg: HackbotConfig) -> None:
+    # Case 1: missing required description field -> submitted=False with clear diagnostic reason
+    def missing_field_browse(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if "navigate" in argv:
+            return subprocess.CompletedProcess(argv, 0, '{"tab":"tab-2"}', "")
+        if "snapshot" in argv:
+            return subprocess.CompletedProcess(argv, 0, "Report form", "")
+        if "execute" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "platform": "hackerone",
+                        "url": "https://hackerone.com/acme/reports/new",
+                        "staged": False,
+                        "verified_fields": {"title": "Bug"},
+                        "missing_fields": ["description"],
+                        "mismatched_fields": [],
+                        "submit_button_found": True,
+                        "clicked_submit": False,
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    drv_missing = OpencodeBrowseDriver(browse_bin="/usr/local/bin/browse", cmd_runner=missing_field_browse)
+    sub_missing = BountyChromeSubmitter(tmp_cfg, driver=drv_missing).submit_or_stage(
+        "hackerone", "acme", {"title": "Bug", "description": "Details"}, click_submit=True
+    )
+    assert sub_missing["status"] == "submit_failed"
+    assert "missing required fields: description" in sub_missing["reason"]
+
+    # Case 2: fields verified and submit clicked, but URL never changed and no confirmation banner appeared
+    def unconfirmed_browse(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if "navigate" in argv:
+            return subprocess.CompletedProcess(argv, 0, '{"tab":"tab-3"}', "")
+        if "snapshot" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"url": "https://hackerone.com/acme/reports/new", "text": "Validation error: pick asset"}), ""
+            )
+        if "execute" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps(
+                    {
+                        "platform": "hackerone",
+                        "url": "https://hackerone.com/acme/reports/new",
+                        "staged": True,
+                        "verified_fields": {"title": "Bug", "description": "Details"},
+                        "missing_fields": [],
+                        "mismatched_fields": [],
+                        "submit_button_found": True,
+                        "clicked_submit": True,
+                        "confirmation_text": "Validation error: pick asset",
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    drv_unconf = OpencodeBrowseDriver(browse_bin="/usr/local/bin/browse", cmd_runner=unconfirmed_browse)
+    sub_unconf = BountyChromeSubmitter(tmp_cfg, driver=drv_unconf).submit_or_stage(
+        "hackerone", "acme", {"title": "Bug", "description": "Details"}, click_submit=True
+    )
+    assert sub_unconf["status"] == "submit_failed"
+    assert "post-submit verification failed" in sub_unconf["reason"]
+
+
+def test_browser_a_durable_handoff_waits_notifies_and_syncs_cookies_only_on_complete(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    _prog, tid = seed_web_target(store)
+    checker = _scope(["https://api.example.com"])
+    recorded: list[list[str]] = []
+    notifications: list[tuple[str, dict[str, Any]]] = []
+    logged_in = [False]
+
+    def fake_runner(argv: list[str], *, env: dict[str, str] | None = None, timeout: float = 45.0) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        if "cookies" in argv and "get" in argv:
+            cookie_val = "post_login_httponly_777" if logged_in[0] else "stale_pre_login_000"
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"success": True, "data": {"cookies": [{"name": "session_id", "value": cookie_val, "httpOnly": True}]}}),
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, '{"success":true,"data":{"opened":true}}', "")
+
+    drv = AgentBrowserDriver(binary="/opt/hb-tools/bin/agent-browser", executable_path="/usr/bin/chromium", cmd_runner=fake_runner)
+    broker = BrowserABroker(store, config=tmp_cfg, driver=drv, notifier=lambda t, d: notifications.append((t, d)))
+
+    # 1. Handoff opens --headed, records waiting_human row, notifies operator, and does NOT read or save pre-login cookies
+    ho = broker.run_action(
+        tid,
+        "user_a",
+        "handoff",
+        {"url": "https://api.example.com/login", "message": "Sign in as user_a and solve Turnstile"},
+        checker,
+        allow_local_fixture_scope=True,
+    )
+    assert ho["ok"] is True
+    assert ho["status_label"] == "handoff_waiting"
+    hid = ho["handoff_id"]
+    assert hid.startswith("hoff_")
+    assert any("--headed" in cmd for cmd in recorded)
+    assert not any("cookies" in cmd and "get" in cmd for cmd in recorded)
+    assert store.get_session(tid, "user_a") is None
+    assert len(notifications) == 1 and notifications[0][1]["handoff_id"] == hid
+
+    row = store.get_handoff(hid)
+    assert row is not None
+    assert row["status"] == "waiting_human"
+    assert row["browser"] == "browser_a"
+    assert row["actor_profile"] == "user_a"
+    assert row["resolved_at"] is None
+
+    # 2. Operator completes login in the headed window and triggers complete_handoff
+    logged_in[0] = True
+    done = broker.complete_handoff(hid)
+    assert done["ok"] is True
+    assert done["status"] == "completed"
+    assert done["synced_cookie_names"] == ["session_id"]
+
+    sess = store.get_session(tid, "user_a")
+    assert sess is not None
+    assert json.loads(sess["cookies_json"])["session_id"] == "post_login_httponly_777"
+
+    row_after = store.get_handoff(hid)
+    assert row_after is not None and row_after["status"] == "completed" and row_after["resolved_at"] is not None
+    events = [json.loads(ln) for ln in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e["kind"] == "handoff_waiting" and e["handoff_id"] == hid for e in events)
+    assert any(e["kind"] == "handoff_completed" and e["handoff_id"] == hid for e in events)
