@@ -312,6 +312,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
             return hq.retry(cfg)
+        if what == "retry-filing":
+            return hq.retry_filing(store, cfg, args.id)
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
@@ -326,6 +328,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.forget(store, args.id)
         if what in ("approve", "hold", "dismiss", "submitted"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
+        if what == "complete-handoff":
+            return hq.complete_handoff(store, cfg, str(args.id), url=getattr(args, "url", None))
         if what == "open":
             return hq.open_path(store, cfg, args.id)
         if what == "start":
@@ -1070,6 +1074,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
+    hq_sub.add_parser("retry-filing", help="Clear a stopped auto-submit and retry filing").add_argument("id", type=int)
     q = hq_sub.add_parser("note")
     q.add_argument("id")
     q.add_argument("text")
@@ -1079,6 +1084,9 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sb_hq = hq_sub.add_parser("submitted", help="You filed the report yourself")
     sb_hq.add_argument("id", type=int)
     sb_hq.add_argument("--url", required=True)
+    ch_hq = hq_sub.add_parser("complete-handoff", help="Confirm completion of a Browser A or Browser B human handoff")
+    ch_hq.add_argument("id", help="Handoff ID (e.g. hoff_...)")
+    ch_hq.add_argument("--url", default=None, help="Optional submitted report URL when completing a Browser B filing handoff")
     hq_sub.add_parser("limit").add_argument("n", type=int)
     hq_sub.add_parser("autosubmit", help="File what the final gate approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
     ad = hq_sub.add_parser("add")
