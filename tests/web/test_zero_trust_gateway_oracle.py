@@ -480,10 +480,10 @@ def test_verification_roles_no_shared_mount_no_shared_envelope_no_full_access(
     target = store.get_target(tid)
     shared = str(target["shared_folder"])
 
-    for role in ("verifier", "jury", "final_gate"):
+    for role in ("verifier", "final_gate"):
         sb = driver.role_sandbox(tmp_cfg, store, tid, role)
         assert shared not in sb["readOnlyRoots"]
-        if role in ("jury", "final_gate"):
+        if role == "final_gate":
             assert sb["allowNetwork"] is False
 
         if role in ("verifier", "final_gate"):

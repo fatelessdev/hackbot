@@ -61,13 +61,14 @@ class Target:
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
+    hunt_epoch: int = 1
 
 
 @dataclass(slots=True)
 class Run:
     run_id: str
     target_id: str
-    role: str  # scout_lead | scout_sub | prover | checker | tiebreaker | cartographer | web_broad | web_deep | verifier | jury | chainer | final_gate
+    role: str  # scout_lead | scout_sub | prover | checker | tiebreaker | cartographer | web_broad | web_deep | verifier | chainer | final_gate
     harness: str
     model_id: str
     model_family: str
@@ -96,6 +97,7 @@ class Run:
     watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
+    hunt_epoch: int = 1
     wave: int = 1
     wave_epoch: int = 1
 

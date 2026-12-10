@@ -30,11 +30,11 @@ from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
 SCHEMA_VERSION = 9
-POLICY_ONLY_FACT_ROLES: frozenset[str] = frozenset({"final_gate", "jury", "verifier"})
+POLICY_ONLY_FACT_ROLES: frozenset[str] = frozenset({"final_gate", "verifier"})
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
-    "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
+    "cartographer", "web_broad", "web_deep", "verifier", "chainer", "final_gate",
 )
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS targets (
         CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
+    hunt_epoch INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
 
@@ -123,7 +124,7 @@ CREATE TABLE IF NOT EXISTS runs (
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     role TEXT NOT NULL CHECK (role IN (
         'scout_lead','scout_sub','prover','checker','tiebreaker',
-        'cartographer','web_broad','web_deep','verifier','jury','chainer','final_gate'
+        'cartographer','web_broad','web_deep','verifier','chainer','final_gate'
     )),
     harness TEXT NOT NULL,
     model_id TEXT NOT NULL,
@@ -150,6 +151,7 @@ CREATE TABLE IF NOT EXISTS runs (
     nudged_cand_id INTEGER,
     watchdog_state_json TEXT,
     status TEXT NOT NULL DEFAULT 'running',
+    hunt_epoch INTEGER NOT NULL DEFAULT 1,
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
     ended_at TEXT,
@@ -302,7 +304,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
     cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     role TEXT NOT NULL CHECK (role IN (
-        'prover','checker','tiebreaker','web_deep','verifier','jury','chainer','final_gate'
+        'prover','checker','tiebreaker','web_deep','verifier','chainer','final_gate'
     )),
     verdict TEXT NOT NULL CHECK (verdict IN ('drop','proved','unproved')),
     reason TEXT NOT NULL,
@@ -465,6 +467,19 @@ CREATE TABLE IF NOT EXISTS handoffs (
     resolved_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS sweep_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    op_kind TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    cursor_index INTEGER NOT NULL DEFAULT 0,
+    completed_json TEXT NOT NULL DEFAULT '[]',
+    stopped_reason TEXT,
+    status TEXT NOT NULL DEFAULT 'incomplete' CHECK (status IN ('incomplete','complete')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
@@ -486,6 +501,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, 
 CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_sweep_checkpoints_target ON sweep_checkpoints(target_id, op_kind, updated_at);
 """
 
 
@@ -630,6 +646,7 @@ class HuntStore:
             "targets": [
                 ("apk_path", "TEXT"),
                 ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -645,6 +662,7 @@ class HuntStore:
                 ("unattended_at", "TEXT"),
                 ("nudged_cand_id", "INTEGER"),
                 ("watchdog_state_json", "TEXT"),
+                ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
                 ("wave", "INTEGER NOT NULL DEFAULT 1"),
                 ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
@@ -1050,11 +1068,11 @@ class HuntStore:
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
                 source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, scout_ended_at,
-                coverage_gaps_json, updated_at
+                coverage_gaps_json, hunt_epoch, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
                 :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
-                :coverage_gaps_json, :updated_at
+                :coverage_gaps_json, :hunt_epoch, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
@@ -1069,6 +1087,7 @@ class HuntStore:
                 status=excluded.status,
                 scout_ended_at=excluded.scout_ended_at,
                 coverage_gaps_json=excluded.coverage_gaps_json,
+                hunt_epoch=MAX(targets.hunt_epoch, excluded.hunt_epoch),
                 updated_at=excluded.updated_at
             """,
             asdict(t),
@@ -1123,6 +1142,19 @@ class HuntStore:
             )
         self.conn.commit()
 
+    def begin_hunt_epoch(self, target_id: str) -> int:
+        """Atomically increment `targets.hunt_epoch` for a rerun and return the new epoch."""
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE targets SET hunt_epoch=COALESCE(hunt_epoch, 1) + 1, updated_at=? WHERE target_id=?",
+                (now, target_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"target {target_id} not found")
+            row = self._one("SELECT hunt_epoch FROM targets WHERE target_id=?", (target_id,))
+        return int(row["hunt_epoch"]) if row is not None else 1
+
     def commit_shas(self, target_id: str) -> dict[str, str]:
         t = self.get_target(target_id)
         return dict(safe_json_loads(t["commit_shas_json"], {})) if t else {}
@@ -1168,14 +1200,14 @@ class HuntStore:
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
                 nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
                 unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
-                status, last_progress_at, started_at, ended_at, wave, wave_epoch
+                status, hunt_epoch, last_progress_at, started_at, ended_at, wave, wave_epoch
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
                 :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
                 :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
-                :status, :last_progress_at, :started_at, :ended_at, :wave, :wave_epoch
+                :status, :hunt_epoch, :last_progress_at, :started_at, :ended_at, :wave, :wave_epoch
             )
             """,
             asdict(r),
@@ -1374,11 +1406,16 @@ class HuntStore:
         return self._one("SELECT * FROM runs WHERE cap_token_hash=?", (token_hash,))
 
     def list_runs(
-        self, *, status: str | None = None, target_id: str | None = None, role: str | None = None
+        self,
+        *,
+        status: str | None = None,
+        target_id: str | None = None,
+        role: str | None = None,
+        hunt_epoch: int | None = None,
     ) -> list[sqlite3.Row]:
         sql = "SELECT * FROM runs WHERE 1=1"
         args: list[Any] = []
-        for col, val in (("status", status), ("target_id", target_id), ("role", role)):
+        for col, val in (("status", status), ("target_id", target_id), ("role", role), ("hunt_epoch", hunt_epoch)):
             if val is not None:
                 sql += f" AND {col}=?"
                 args.append(val)
@@ -1422,6 +1459,7 @@ class HuntStore:
             session_id=session_id,
             session_title=session_title or session_id,
             parent_run_id=token_run["run_id"],
+            hunt_epoch=int(token_run["hunt_epoch"]) if token_run["hunt_epoch"] is not None else 1,
             last_progress_at=now,
             started_at=now,
         )
@@ -3180,3 +3218,78 @@ class HuntStore:
     def merge_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
         return self.write_twin_sidecar(program_id, kind, self.read_twin_sidecar(program_id, kind) + list(lines))
+
+    # --------------------------------------------------------------- sweep checkpoints
+    def save_sweep_checkpoint(
+        self,
+        *,
+        target_id: str,
+        op_kind: str,
+        params_hash: str,
+        cursor_index: int,
+        completed_json: str,
+        stopped_reason: str | None = None,
+        status: str = "incomplete",
+        checkpoint_id: str | None = None,
+    ) -> str:
+        cid = checkpoint_id or new_ulid("chk_")
+        now = utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO sweep_checkpoints (
+                checkpoint_id, target_id, op_kind, params_hash,
+                cursor_index, completed_json, stopped_reason, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(checkpoint_id) DO UPDATE SET
+                cursor_index=excluded.cursor_index,
+                completed_json=excluded.completed_json,
+                stopped_reason=excluded.stopped_reason,
+                status=excluded.status,
+                updated_at=excluded.updated_at
+            """,
+            (
+                cid,
+                target_id,
+                op_kind,
+                params_hash,
+                int(cursor_index),
+                completed_json,
+                stopped_reason,
+                status,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return cid
+
+    def get_sweep_checkpoint(self, checkpoint_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM sweep_checkpoints WHERE checkpoint_id=?", (checkpoint_id,))
+
+    def complete_sweep_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        cursor_index: int,
+        completed_json: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE sweep_checkpoints
+               SET cursor_index=?, completed_json=?, stopped_reason=NULL, status='complete', updated_at=?
+             WHERE checkpoint_id=?
+            """,
+            (int(cursor_index), completed_json, utc_now_iso(), checkpoint_id),
+        )
+        self.conn.commit()
+
+    def list_sweep_checkpoints(self, target_id: str, *, op_kind: str | None = None) -> list[sqlite3.Row]:
+        if op_kind:
+            return self._all(
+                "SELECT * FROM sweep_checkpoints WHERE target_id=? AND op_kind=? ORDER BY updated_at DESC",
+                (target_id, op_kind),
+            )
+        return self._all(
+            "SELECT * FROM sweep_checkpoints WHERE target_id=? ORDER BY updated_at DESC",
+            (target_id,),
+        )
