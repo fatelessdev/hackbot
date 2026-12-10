@@ -895,7 +895,7 @@ class Orchestrator:
     def _droid_session_slug_dir(self, run: Any) -> Path | None:
         """Return `~/.factory/sessions/<cwd-slug>` for *run*'s notes directory when it exists on disk."""
         try:
-            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]))
+            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"]))
             slug = str(npath).replace("/", "-")
             cand = self.cfg.droid_sessions_dir / slug
             return cand if cand.is_dir() else None
@@ -945,24 +945,6 @@ class Orchestrator:
         if resolved:
             self.store.set_run_session(rid, session_id=resolved)
         return resolved
-
-    def _droid_session_context_tokens(self, run: Any, *, session_id: str | None = None) -> int:
-        """Read latest context fill (`inputTokens + cacheReadTokens`) from Droid's session `.settings.json`."""
-        sess_id = str(session_id or run["session_id"] or "").strip()
-        if not sess_id:
-            return 0
-        try:
-            slug_dir = self._droid_session_slug_dir(run)
-            direct = (slug_dir / f"{sess_id}.settings.json") if slug_dir is not None else None
-            candidates = [direct] if (direct is not None and direct.is_file()) else list(self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"))
-            for sf in candidates:
-                data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
-                last = data.get("lastCallTokenUsage") or {}
-                if isinstance(last, dict):
-                    return int(last.get("inputTokens") or 0) + int(last.get("cacheReadTokens") or 0)
-        except Exception:
-            pass
-        return 0
 
     async def _maybe_steer_web_hunter(self, run: Any, now: float) -> None:
         """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
@@ -1148,15 +1130,29 @@ class Orchestrator:
         await self._end(rid)
         if role in FRONTIER_LOCKED_ROLES:
             # §3.7 #5: Frontier no-downgrade lock — restart AT MOST ONCE on own model, then pause with alert!
-            restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
-            if restarts <= 1 and role != "tiebreaker":
+            if role == "final_gate" and cand is not None:
+                can_restart = self.store.count_frontier_restarts(tid, role, cand_id=int(cand)) < 1
+            else:
+                restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
+                can_restart = restarts <= 1 and role != "tiebreaker"
+            if can_restart:
                 new = self.new_run(tid, role, replacing=None)
                 if role == "final_gate" and cand is not None:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
                     if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
                         self.store.set_current_cand(str(new["run_id"]), int(cand_row["cand_id"]))
-                self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
+                ev_payload: dict[str, Any] = {
+                    "target_id": tid,
+                    "run_id": rid,
+                    "by": new["run_id"],
+                    "role": role,
+                    "model": new["model_id"],
+                    "why": why,
+                }
+                if cand is not None:
+                    ev_payload["cand_id"] = int(cand)
+                self.store.append_event("frontier_restarted", ev_payload)
                 await self.flush()
                 return
             self.store.append_event("run_ended_stuck", {"run_id": rid, "role": role, "why": why})
@@ -1172,9 +1168,3 @@ class Orchestrator:
         self.store.append_event("run_replaced", {"run_id": rid, "by": new["run_id"], "model": new["model_id"], "why": why})
         self.notifier("Hackbot replaced an agent", {"target_id": tid, "role": role, "why": why, "model": new["model_id"]})
         await self.flush()
-
-async def hq_sidebar(ipc: Any, chat_id: str) -> None:
-    from hackbot.runtime.ipc import assign_session_to_hackbot_hq, ensure_hackbot_hq_section
-
-    await ensure_hackbot_hq_section(ipc)
-    await assign_session_to_hackbot_hq(ipc, chat_id)

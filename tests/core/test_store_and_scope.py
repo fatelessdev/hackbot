@@ -63,7 +63,9 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
         summary="Superseded note about transfer ledger batch path",
         created_at=utc_now_iso(),
     )
-    store.supersede_fact(f_tgt.fact_id, f_new)
+    store.insert_fact(f_new)
+    store.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (f_new.fact_id, f_tgt.fact_id))
+    store.conn.commit()
     active_all = store.search_facts("*", program_id="prg_store")
     assert {r["fact_id"] for r in active_all} == {f_null.fact_id, f_new.fact_id}
 
@@ -87,7 +89,8 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
 
     checker = ScopeChecker(scope_obj, good_hash, anti_ai_status="allowed")
     assert checker.check_url("https://app.example.com/v1/orders").allowed
-    assert checker.check_url("https://example.com/root").allowed
+    # *.example.com is subdomain-only and must not match apex example.com
+    assert not checker.check_url("https://example.com/root").allowed
     assert not checker.check_url("https://billing.example.com/invoices").allowed
     assert not checker.check_url("https://app.example.com/logout").allowed
     assert not checker.check_url("http://169.254.169.254/latest/meta-data/").allowed
