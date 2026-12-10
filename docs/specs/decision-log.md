@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Unify Signal Capture Across Proxy/Browser/Gateway, Fix Surface Discovery Gaps & Ship On-Demand `hb routes` Contract Ledger (D2)
+- **Primary Evidence (Wire-Signal & Surface-Discovery Audit):**
+  1. `WebScopeProxy._persist_flow()` (`proxy.py`) and `BrowserABroker._persist_flow()` (`browse.py`) skipped `compute_auto_signals()`, truncated proxy `body_hash` to 16 chars (breaking `SAME_BODY_AS_OWNER` cross-matching with gateway), flattened multi-valued `Set-Cookie` headers via `resp.headers.items()`, and started HAR capture without `--content text`.
+  2. `stage0.py` truncated captured files at 131,072 bytes (clipping large OpenAPI specs) and ignored OpenAPI/Swagger, OIDC discovery, JWKS, and XML sitemap content; `schema.py` mixed `{id}` regexes with `canonical_path_shape()` and stopped at `limit=1000`; `html_forms.py` dropped unclosed `<form>` elements on `close()` and callers discarded `meta_csrf`; `crawl.py` seeded literal `:num`/`:uuid` placeholders and exhausted its 25-page budget on paginated query links.
+- **Changes Applied (Zero Fallbacks, Full-Stack Parity):**
+  1. **Unified Observation Persistence (`surfaces/web/ops.py`, `proxy.py`, `browse.py`, `stage0.py`, `gateway/server.py`, `pipeline.py`):** Added shared `persist_observation()` computing full 64-char SHA-256 `body_hash`, running all 7 `compute_auto_signals()` merged with `extract_high_signal_markers()`, emitting merged signals in `X-HB-Signals`/`X-HB-New-Signal`, preserving multi-valued `Set-Cookie` headers via `multi_items()`, inspecting every `Set-Cookie` value in `COOKIE_MISSING_FLAGS`, and passing `--content text` to `agent-browser network har start`.
+  2. **Stage-0 Specs, Unified Schema, Forms & Crawler (`stage0.py`, `schema.py`, `html_forms.py`, `crawl.py`):** Added OpenAPI/Swagger, OIDC, JWKS, and XML sitemap parsers in `stage0.py` with `<shared>/site-repo/api/` persistence and 131 KB truncation exemption for structured specs; unified `schema.py` on `canonical_path_shape()` with unlimited observation scan; flushed unclosed `<form>` elements on `close()` and persisted `meta_csrf` into `forms.json`; filtered canonical placeholders from `crawl.py` seeds and deduplicated paginated query variants by `(canonical_path, sorted_query_keys)`.
+  3. **On-Demand `hb routes [filter]` Ledger (`surfaces/web/routes_ledger.py`, `gateway/ops.py`, `gateway/server.py`, `cli.py`, `skills/bb-web-hunt/SKILL.md`):** Implemented read-only `compile_routes_ledger()` merging Stage-0 specs, forms, sidecars, and SQLite observations with flat-oracle `(actor, status, body_hash)` repetition collapse and untoggled parameter flags; registered `routes` in `_COMMON` (outside `LIVE_NETWORK_OPS` for offline roles) with dynamic `load_surface_module("web", "routes_ledger")` dispatch and `hb routes [filter]` CLI.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_signal_capture_and_routes_ledger.py` verifies all 7 auto-signals on proxy/browser/gateway, multi-valued `Set-Cookie` detection, 64-char `SAME_BODY_AS_OWNER` cross-matching, HAR `--content text`, >131 KB OpenAPI + OIDC + JWKS + sitemap parsing, unified `:id`/`:num`/`:uuid` schema >1,000 observations, unclosed `<form>` + `meta_csrf`, crawler placeholder/pagination guards, and `hb routes [filter]` (including offline roles); (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full pytest suite pass with zero regressions.
+  - **FAIL:** Any red test, any AST boundary violation, any skill budget violation, or any 16-char hash / flat header regression.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

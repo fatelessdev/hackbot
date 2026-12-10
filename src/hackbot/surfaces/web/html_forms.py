@@ -47,6 +47,10 @@ class _FormAndLinkParser(HTMLParser):
                 if full not in self.scripts:
                     self.scripts.append(full)
         elif t == "form":
+            if self._cur_form is not None:
+                self.forms.append(self._cur_form)
+                self._cur_form = None
+                self._cur_select = None
             raw_action = amap.get("action", "").strip()
             action_url = urljoin(self.base_url, raw_action) if raw_action else self.base_url
             ap = urlparse(action_url)
@@ -111,6 +115,13 @@ class _FormAndLinkParser(HTMLParser):
         if self._in_title and len(self.title) < 200:
             self.title += data
 
+    def close(self) -> None:
+        if self._cur_form is not None:
+            self.forms.append(self._cur_form)
+            self._cur_form = None
+            self._cur_select = None
+        super().close()
+
 
 def extract_forms_and_links(base_url: str, html_text: str) -> dict[str, Any]:
     """Parse HTML to extract forms, inputs, hidden/CSRF fields, same-origin links, scripts, and title."""
@@ -147,20 +158,54 @@ def merge_forms(existing: list[dict[str, Any]], new_forms: list[dict[str, Any]])
     return out
 
 
-def write_forms_artifact(shared_dir: Path, forms: list[dict[str, Any]]) -> Path:
-    """Persist deduplicated forms into `<shared>/site-repo/api/forms.json`."""
+def merge_meta_csrf(
+    existing: list[dict[str, str]],
+    new_entries: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Deduplicate `<meta name="*csrf*">` entries by `(name, content)` while preserving discovery order."""
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in [*existing, *new_entries]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if not name and not content:
+            continue
+        key = (name, content)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": name, "content": content})
+    return out
+
+
+def write_forms_artifact(
+    shared_dir: Path,
+    forms: list[dict[str, Any]],
+    *,
+    meta_csrf: list[dict[str, str]] | None = None,
+) -> Path:
+    """Persist deduplicated forms and `meta_csrf` tokens into `<shared>/site-repo/api/forms.json`."""
     dest = shared_dir / "site-repo" / "api" / "forms.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     existing: list[dict[str, Any]] = []
+    existing_csrf: list[dict[str, str]] = []
     if dest.is_file():
         try:
             loaded = json.loads(dest.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("forms"), list):
-                existing = loaded["forms"]
+            if isinstance(loaded, dict):
+                if isinstance(loaded.get("forms"), list):
+                    existing = loaded["forms"]
+                if isinstance(loaded.get("meta_csrf"), list):
+                    existing_csrf = [x for x in loaded["meta_csrf"] if isinstance(x, dict)]
         except ValueError:
             existing = []
+            existing_csrf = []
     merged = merge_forms(existing, forms)
-    dest.write_text(json.dumps({"count": len(merged), "forms": merged}, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    merged_csrf = merge_meta_csrf(existing_csrf, meta_csrf or [])
+    payload: dict[str, Any] = {"count": len(merged), "forms": merged, "meta_csrf": merged_csrf}
+    dest.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
     return dest
 
 
@@ -172,6 +217,23 @@ def read_forms_artifact(shared_dir: Path) -> list[dict[str, Any]]:
         loaded = json.loads(dest.read_text(encoding="utf-8", errors="replace"))
         if isinstance(loaded, dict) and isinstance(loaded.get("forms"), list):
             return [x for x in loaded["forms"] if isinstance(x, dict)]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def read_meta_csrf_artifact(shared_dir: Path) -> list[dict[str, str]]:
+    dest = shared_dir / "site-repo" / "api" / "forms.json"
+    if not dest.is_file():
+        return []
+    try:
+        loaded = json.loads(dest.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("meta_csrf"), list):
+            return [
+                {"name": str(x.get("name") or ""), "content": str(x.get("content") or "")}
+                for x in loaded["meta_csrf"]
+                if isinstance(x, dict)
+            ]
     except (OSError, ValueError):
         pass
     return []

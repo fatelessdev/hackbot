@@ -35,7 +35,7 @@ HUNTER_ROLES = frozenset({"scout_lead", "scout_sub", "cartographer", "web_broad"
 _COMMON = frozenset({
     "status", "scope", "fact", "fact_add", "fact_list", "obs", "obs_get", "obs_list",
     "evidence_index", "compact_brief", "session_list", "session_check",
-    "oob_list",
+    "oob_list", "routes",
 })
 _WEB_HUNTER_OPS = _COMMON | {
     "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",

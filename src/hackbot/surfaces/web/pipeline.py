@@ -372,11 +372,17 @@ def _build_final_gate_evidence_pack(
                         parts.append(f"{name}=[REDACTED]")
                 out[k] = "; ".join(parts) if parts else "[REDACTED]"
             elif kl == "set-cookie":
-                segs = sv.split(";")
-                first_name, eq, _val = segs[0].strip().partition("=")
-                attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
-                red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
-                out[k] = f"{red}; {attrs}" if attrs else red
+                def _redact_one_sc(raw_sc: str) -> str:
+                    segs = raw_sc.split(";")
+                    first_name, eq, _val = segs[0].strip().partition("=")
+                    attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
+                    red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
+                    return f"{red}; {attrs}" if attrs else red
+
+                if isinstance(v, list):
+                    out[k] = [_redact_one_sc(str(item)) for item in v]
+                else:
+                    out[k] = _redact_one_sc(sv)
             elif kl in ("authorization", "proxy-authorization"):
                 parts = sv.strip().split(None, 1)
                 out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"

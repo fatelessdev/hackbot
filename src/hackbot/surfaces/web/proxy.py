@@ -778,40 +778,17 @@ class WebScopeProxy:
         req_headers: dict[str, str],
         req_body: bytes,
         status: int,
-        resp_headers: dict[str, str],
+        resp_headers: dict[str, Any],
         resp_body: bytes,
         auth_override: bool = False,
     ) -> tuple[str, list[str], dict[str, list[str]] | None]:
-        flow_id = new_ulid("flow_")
-        self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
-        body_text = resp_body.decode("utf-8", errors="replace")
-        req_text = req_body.decode("utf-8", errors="replace") if req_body else None
-        ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
-        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
-            gz.write(
-                json.dumps(
-                    {
-                        "actor": actor,
-                        "via": "web_proxy",
-                        "url": url,
-                        "method": method,
-                        "status": status,
-                        "content_type": ct,
-                        "request_headers": req_headers,
-                        "request_body": req_text,
-                        "response_headers": resp_headers,
-                        "response_body": body_text,
-                    },
-                    ensure_ascii=True,
-                )
-            )
-        pu = urlparse(url)
         from hackbot.surfaces.web import ops as web_ops
 
+        body_text = resp_body.decode("utf-8", errors="replace")
+        req_text = req_body.decode("utf-8", errors="replace") if req_body else None
+        ct = web_ops._hdr_lookup(resp_headers, "content-type") or ""
+        pu = urlparse(url)
         is_binary = web_ops.is_binary_response(ct, resp_body)
-        auto_ids = [] if is_binary else web_ops.extract_auto_ids(status, body_text, ct)
-        markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
         if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
@@ -826,30 +803,44 @@ class WebScopeProxy:
                     )
             else:
                 delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links, mutate_baseline=True)
-        entities_obj: dict[str, Any] = {"auto_ids": auto_ids}
+        extra_entities: dict[str, Any] = {}
         if auth_override:
-            entities_obj["auth_override"] = True
-        if markers:
-            entities_obj["signals"] = markers
+            extra_entities["auth_override"] = True
         if delta:
-            entities_obj["delta"] = delta
-        obs = Observation(
-            flow_id=flow_id,
-            ts=utc_now_iso(),
+            extra_entities["delta"] = delta
+        persisted = web_ops.persist_observation(
+            self.store,
+            self.cfg.flows_dir,
             target_id=self.target_id,
-            actor_profile=actor,
-            host=(pu.hostname or "").lower(),
+            actor=actor,
             method=method,
-            path_shape=canonical_path_shape(pu.path or "/"),
+            url=url,
+            req_headers=req_headers,
+            req_body=req_text,
             status=status,
+            resp_headers=resp_headers,
+            resp_body=body_text,
             content_type=ct,
-            body_hash=sha256_text(body_text)[:16],
-            body_len=len(resp_body),
-            entities_json=json.dumps(entities_obj, ensure_ascii=True),
-            flow_file_ref=str(fpath),
-            scope_status="in_scope",
+            raw_resp_bytes=resp_body,
+            flow_payload={
+                "actor": actor,
+                "via": "web_proxy",
+                "url": url,
+                "method": method,
+                "status": status,
+                "content_type": ct,
+                "request_headers": req_headers,
+                "request_body": req_text,
+                "response_headers": resp_headers,
+                "response_body": body_text,
+            },
+            extra_entities=extra_entities,
+            stitch_workflow=True,
         )
-        self.store.insert_observation(obs)
+        flow_id = str(persisted["flow_id"])
+        auto_ids = persisted["auto_ids"]
+        signals = list(persisted["signals"])
+        obs = persisted["observation"]
         # Passively harvest resource IDs returned in named authenticated 2xx JSON responses into `actor_objects`
         # (excluding `unauth`, unattributed `direct`, manual `auth_override`, and ephemeral `auth_*` sessions) so `hb obj list` and `fk-graft` stay clean.
         if (
@@ -898,23 +889,7 @@ class WebScopeProxy:
                         added_here += 1
             except Exception:
                 pass
-        # Passively stitch ID-chained multi-step workflows from native proxy traffic (Add-On A).
-        if method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
-            try:
-                from hackbot.surfaces.web import workflow as wf_mod
-
-                wf_mod.record_step_and_stitch(
-                    self.store,
-                    target_id=self.target_id,
-                    actor=actor,
-                    method=method,
-                    status=status,
-                    url=url,
-                    request_body=req_text,
-                )
-            except Exception:
-                pass
-        return flow_id, markers, delta
+        return flow_id, signals, delta
 
     async def _forward_http(
         self,
@@ -1020,12 +995,22 @@ class WebScopeProxy:
 
         orig_ce = resp.headers.get("content-encoding", "").strip()
         resp_body, decoded_ok = _ensure_decoded_body(resp.content[:_MAX_BODY_BYTES], orig_ce)
-        resp_hdrs: dict[str, str] = {}
-        for k, v in resp.headers.items():
+        resp_hdrs: dict[str, str | list[str]] = {}
+        hdr_keys_by_low: dict[str, str] = {}
+        for k, v in resp.headers.multi_items():
             low = k.lower()
             if decoded_ok and low in ("content-encoding", "transfer-encoding"):
                 continue
-            resp_hdrs[k] = v
+            existing_key = hdr_keys_by_low.get(low)
+            if existing_key is None:
+                hdr_keys_by_low[low] = k
+                resp_hdrs[k] = v
+            else:
+                cur = resp_hdrs[existing_key]
+                if isinstance(cur, list):
+                    cur.append(v)
+                else:
+                    resp_hdrs[existing_key] = [cur, v]
         if orig_ce and decoded_ok:
             resp_hdrs["X-HB-Upstream-Content-Encoding"] = orig_ce
         status = int(resp.status_code)
@@ -1104,7 +1089,7 @@ class WebScopeProxy:
             if delta_hdr:
                 extra_out.append(("X-HB-Delta", delta_hdr))
         if status in (401, 403, 405, 422):
-            body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))[:16]
+            body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))
             now_m = time.monotonic()
             adv_key = (host, method, path_shape, status, body_hash)
             dq = self._repeat_err_window.setdefault(adv_key, collections.deque())

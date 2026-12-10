@@ -661,6 +661,8 @@ class GatewayHandler(V7Ops):
                 return self._op_probe(run, payload)
             if op == "crawl":
                 return self._op_crawl(run, payload)
+            if op == "routes":
+                return self._op_routes(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
             if op == "obs_get":
@@ -702,6 +704,16 @@ class GatewayHandler(V7Ops):
             log.error("gateway_error op=%s run=%s: %s", op, run["run_id"], exc)
             self.store.append_event("gateway_error", {"op": op, "run_id": run["run_id"], "error": str(exc)})
             return {"ok": False, "error": str(exc)}
+
+    def _op_routes(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        ledger = load_surface_module("web", "routes_ledger")
+        return ledger.compile_routes_ledger(
+            self.store,
+            str(run["target_id"]),
+            filter_str=payload.get("filter"),
+            offset=int(payload.get("offset") or 0),
+            limit=int(payload.get("limit") or 100),
+        )
 
     def _op_status(self, payload: dict[str, Any], *, run: dict[str, Any] | None = None) -> dict[str, Any]:
         """Host counters plus the authenticated caller's own hunt budget. Unauthenticated socket callers
@@ -862,81 +874,43 @@ class GatewayHandler(V7Ops):
         elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
 
-        flow_id = new_ulid("flow_")
-        self.config.flows_dir.mkdir(parents=True, exist_ok=True)
-        flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
-        with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-            gz.write(
-                json.dumps(
-                    {
-                        "url": url,
-                        "method": method.upper(),
-                        "actor": actor,
-                        "request_body": body,
-                        "request_headers": {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS},
-                        **resp,
-                        "elapsed_ms": elapsed_ms,
-                        "final_url": cur_url,
-                        "redirect_chain": chain,
-                    },
-                    ensure_ascii=True,
-                )
-            )
-
-        body_hash = sha256_text(resp_body)
         web_ops = load_surface_module("web", "ops")
-        auto_ids = web_ops.extract_auto_ids(status, resp_body, resp.get("content_type"))
-        signals = web_ops.compute_auto_signals(
+        extra_ent: dict[str, Any] = {"elapsed_ms": elapsed_ms}
+        if has_auth_override:
+            extra_ent["auth_override"] = True
+        persisted = web_ops.persist_observation(
             self.store,
+            self.config.flows_dir,
             target_id=target_id,
             actor=actor,
             method=method.upper(),
             url=cur_url,
             req_headers=headers,
+            req_body=body,
             status=status,
             resp_headers=resp_headers,
             resp_body=resp_body,
-            body_hash=body_hash,
-        )
-        body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
-
-        ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
-        if has_auth_override:
-            ent_payload["auth_override"] = True
-        if signals:
-            ent_payload["signals"] = signals
-        obs = Observation(
-            flow_id=flow_id,
-            ts=utc_now_iso(),
-            target_id=target_id,
-            actor_profile=actor,
-            host=hop_host,  # where the response came from, after any redirects
-            method=method.upper(),
-            path_shape=canonical_path_shape(cur_url),
-            status=status,
             content_type=resp.get("content_type"),
-            body_hash=body_hash,
-            body_len=len(resp_body.encode("utf-8")),
-            flow_file_ref=str(flow_path),
-            entities_json=safe_json_dumps(ent_payload),
-            scope_status="in_scope",
+            flow_payload={
+                "url": url,
+                "method": method.upper(),
+                "actor": actor,
+                "request_body": body,
+                "request_headers": {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS},
+                **resp,
+                "elapsed_ms": elapsed_ms,
+                "final_url": cur_url,
+                "redirect_chain": chain,
+            },
+            extra_entities=extra_ent,
+            host=hop_host,
             unreliable=1 if is_waf else 0,
+            stitch_workflow=True,
         )
-        self.store.insert_observation(obs)
-        # Add-On A (T4.3): passive 0-token multi-step workflow stitching on 2xx state-changing requests.
-        try:
-            wf_mod = load_surface_module("web", "workflow")
-            wf_mod.record_step_and_stitch(
-                self.store,
-                target_id=target_id,
-                actor=actor,
-                method=method.upper(),
-                status=status,
-                url=cur_url,
-                request_body=body,
-            )
-        except Exception:
-            pass
+        flow_id = str(persisted["flow_id"])
+        auto_ids = persisted["auto_ids"]
+        signals = list(persisted["signals"])
+        body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
         receipt = web_ops.build_compact_receipt(
             flow_id=flow_id,
             status=status,

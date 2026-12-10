@@ -30,12 +30,12 @@ OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
-    "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
+    "req", "probe", "crawl", "routes", "report", "cvss", "sweep", "obs", "obj",
     "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "oob",
+    "req", "probe", "crawl", "routes", "report", "sweep", "obs", "obj", "race", "oob",
     "js", "jwt", "proto", "evidence-index", "session",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
@@ -1273,6 +1273,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ei.add_argument("--offset", type=int, default=0)
     ei.add_argument("--limit", type=int, default=25)
 
+    # routes
+    rt_p = _add("routes", help="On-demand searchable route & parameter contract ledger (merges specs, forms, sidecars, observations)")
+    rt_p.add_argument("filter", nargs="?", default=None, help="Optional case-insensitive regex or substring filter")
+    rt_p.add_argument("--filter", dest="filter_opt", default=None, help="Optional case-insensitive regex or substring filter")
+    rt_p.add_argument("--offset", type=int, default=0)
+    rt_p.add_argument("--limit", type=int, default=100)
+
     # compact-brief
     cb = _add("compact-brief", help="Compact post-compaction target summary (also Droid PreCompact hook)")
     cb.add_argument("--target", default=None, help="Target id when invoked on host by PreCompact hook")
@@ -1626,6 +1633,9 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "evidence-index":
         col = args.collection_opt or args.collection or "all"
         return cl.call("evidence_index", collection=col, filter=args.filter, offset=args.offset, limit=args.limit)
+    if cmd == "routes":
+        flt = getattr(args, "filter_opt", None) or getattr(args, "filter", None)
+        return cl.call("routes", filter=flt, offset=args.offset, limit=args.limit)
     if cmd == "fact":
         if args.sub == "brief":
             return cl.call("fact", action="brief")
