@@ -1,0 +1,40 @@
+id: cspt-fetch-template
+language: javascript
+severity: warning
+message: "Potential Client-Side Path Traversal (CSPT) via dynamic template literal in fetch()"
+rule:
+  pattern: fetch(`$$$PREFIX${$VAR}$$$SUFFIX`, $$$ARGS)
+---
+id: cspt-fetch-concat
+language: javascript
+severity: warning
+message: "Potential Client-Side Path Traversal (CSPT) via concatenated URL in fetch()"
+rule:
+  pattern: fetch($A + $B, $$$ARGS)
+---
+id: cspt-axios-template
+language: javascript
+severity: warning
+message: "Potential Client-Side Path Traversal (CSPT) via dynamic template literal in axios call"
+rule:
+  any:
+    - pattern: axios.$METHOD(`$$$PREFIX${$VAR}$$$SUFFIX`, $$$ARGS)
+    - pattern: axios(`$$$PREFIX${$VAR}$$$SUFFIX`, $$$ARGS)
+---
+id: cspt-axios-concat
+language: javascript
+severity: warning
+message: "Potential Client-Side Path Traversal (CSPT) via concatenated URL in axios call"
+rule:
+  any:
+    - pattern: axios.$METHOD($A + $B, $$$ARGS)
+    - pattern: axios($A + $B, $$$ARGS)
+---
+id: cspt-xhr-open
+language: javascript
+severity: warning
+message: "Potential Client-Side Path Traversal (CSPT) via dynamic URL in XMLHttpRequest.open()"
+rule:
+  any:
+    - pattern: $XHR.open($METHOD, `$$$PREFIX${$VAR}$$$SUFFIX`, $$$ARGS)
+    - pattern: $XHR.open($METHOD, $A + $B, $$$ARGS)
