@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -146,11 +147,125 @@ def test_the_operators_buttons(store: HuntStore, tmp_cfg: HackbotConfig) -> None
         filer.operator_action(rid, "submitted")
     with pytest.raises(ValueError, match="unknown action"):
         filer.operator_action(rid, "maybe")
-    assert filer.operator_action(rid, "submitted", url="https://h1/r/2")["operator_status"] == "approved"
+    assert filer.operator_action(rid, "approve")["operator_status"] == "approved"
+    assert store.get_report(rid)["submission_url"] is None
+    assert filer.operator_action(rid, "submitted", url="https://h1/r/2")["operator_status"] == "submitted"
     assert store.get_report(rid)["submission_url"] == "https://h1/r/2"
+    with pytest.raises(ValueError, match="already filed"):
+        filer.operator_action(rid, "dismiss")
     store.set_operator_status(rid, "auto_submitted_neon")
     with pytest.raises(ValueError, match="already filed"):
         filer.operator_action(rid, "dismiss")
+
+
+def test_retry_filing_clears_stop_note_and_requeues_for_next_tick(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, minutes=0)
+    sub_cdp = FakeSubmitter("draft_staged_pending_cdp")
+    filer_fail = gate.Filer(store, tmp_cfg, submitter=sub_cdp)  # type: ignore[arg-type]
+    filer_fail.file_due()
+    rep = store.get_report(rid)
+    assert rep["submit_note"] and not filer_fail.due(rep)
+
+    res = filer_fail.retry_filing(rid)
+    assert res["operator_status"] == "pending" and res["report_id"] == rid
+    rep = store.get_report(rid)
+    assert rep["operator_status"] == "pending" and rep["submit_note"] == ""
+    assert filer_fail.due(rep) is True
+
+    events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    retry_events = [e for e in events if e.get("kind") == "filing_retry_requested"]
+    assert len(retry_events) == 1 and retry_events[0]["report_id"] == rid
+
+    sub_ok = FakeSubmitter("auto_submitted_neon")
+    filer_ok = gate.Filer(store, tmp_cfg, submitter=sub_ok)  # type: ignore[arg-type]
+    done = filer_ok.file_due()
+    assert [d["operator_status"] for d in done] == ["auto_submitted_neon"]
+    assert len(sub_ok.calls) == 1
+
+
+def test_retry_filing_recovers_captcha_paused_and_rejects_filed_or_held_by_agent4(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    rid = _report(store, minutes=0)
+    filer = gate.Filer(store, tmp_cfg, submitter=FakeSubmitter("captcha_paused"))  # type: ignore[arg-type]
+    filer.file_due()
+    assert store.get_report(rid)["operator_status"] == "captcha_paused"
+
+    filer.retry_filing(rid)
+    rep = store.get_report(rid)
+    assert rep["operator_status"] == "pending" and rep["submit_note"] == "" and filer.due(rep) is True
+
+    filer.operator_action(rid, "submitted", url="https://h1/r/99")
+    with pytest.raises(ValueError, match="already filed"):
+        filer.retry_filing(rid)
+
+    store.set_operator_status(rid, "pending")
+    store.set_final_look(rid, verdict="HOLD", note="agent 4 held", polished_title=None, polished_markdown=None)
+    with pytest.raises(ValueError, match="not cleared"):
+        filer.retry_filing(rid)
+
+
+def test_legacy_reports_migration_splits_submitted_and_counts_bootstrap_vdps(tmp_path: Path, tmp_cfg: HackbotConfig) -> None:
+    db_path = tmp_path / "legacy_reports.sqlite"
+    store = HuntStore(db_path, config=tmp_cfg)
+    store.upsert_program(make_program("prg_mig", platform="hackerone", handle="mig-sec"))
+    store.upsert_target(make_target("tgt_mig", "prg_mig", campaign_mode="signal_bootstrap", status="verifying"))
+    for run_id, role in (("run_s", "scout_lead"), ("run_p", "prover"), ("run_c", "checker"), ("run_t", "tiebreaker")):
+        seed_run(store, run_id=run_id, target_id="tgt_mig", role=role)
+    scout = store.get_run("run_s")
+    c_filed = store.add_candidate(target_id="tgt_mig", reporter=scout, title="Filed bug", locations=["a.rs:1"], shipped_version="v1", attacker_story="s")
+    c_unfiled = store.add_candidate(target_id="tgt_mig", reporter=scout, title="Unfiled bug", locations=["b.rs:1"], shipped_version="v1", attacker_story="s")
+    c_pending = store.add_candidate(target_id="tgt_mig", reporter=scout, title="Pending bug", locations=["c.rs:1"], shipped_version="v1", attacker_story="s")
+    store.close()
+
+    # Recreate reports table with the legacy 6-value CHECK constraint (missing 'submitted')
+    raw = sqlite3.connect(str(db_path))
+    raw.executescript(
+        f"""
+        PRAGMA foreign_keys=OFF;
+        DROP TABLE reports;
+        CREATE TABLE reports (
+            report_id TEXT PRIMARY KEY,
+            cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
+            written_by TEXT NOT NULL CHECK (written_by IN ('checker','tiebreaker','web_deep','verifier','chainer','final_gate')),
+            self_proved INTEGER NOT NULL DEFAULT 0 CHECK (self_proved IN (0,1)),
+            title TEXT NOT NULL,
+            markdown TEXT NOT NULL,
+            neon_verdict TEXT CHECK (neon_verdict IN ('SUBMIT_APPROVED','HOLD','REJECT')),
+            neon_note TEXT,
+            polished_title TEXT,
+            polished_markdown TEXT,
+            auto_submit_after TEXT,
+            operator_status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (operator_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
+            submission_url TEXT,
+            submit_note TEXT,
+            operator_note TEXT,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO reports(report_id, cand_id, written_by, self_proved, title, markdown, operator_status, submission_url, created_at)
+        VALUES
+            ('rep_filed', {c_filed}, 'tiebreaker', 0, 'Filed', 'md', 'approved', 'https://hackerone.com/reports/42', '2026-01-01T00:00:00Z'),
+            ('rep_unfiled', {c_unfiled}, 'tiebreaker', 0, 'Unfiled', 'md', 'approved', NULL, '2026-01-01T00:00:00Z'),
+            ('rep_pending', {c_pending}, 'tiebreaker', 0, 'Pending', 'md', 'pending', NULL, '2026-01-01T00:00:00Z');
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    migrated = HuntStore(db_path, config=tmp_cfg)
+    try:
+        assert migrated.get_report("rep_filed")["operator_status"] == "submitted"
+        assert migrated.get_report("rep_filed")["submission_url"] == "https://hackerone.com/reports/42"
+        assert migrated.get_report("rep_unfiled")["operator_status"] == "approved"
+        assert migrated.get_report("rep_unfiled")["submission_url"] is None
+        assert migrated.get_report("rep_pending")["operator_status"] == "pending"
+        # Bootstrap VDP count includes only submitted + auto_submitted_neon, not unfiled approved.
+        assert migrated.count_triaged_bootstrap_vdps() == 1
+        migrated.set_operator_status("rep_unfiled", "submitted", submission_url="https://hackerone.com/reports/43")
+        assert migrated.count_triaged_bootstrap_vdps() == 2
+    finally:
+        migrated.close()
 
 
 # ---------------------------------------------------------------- CLI

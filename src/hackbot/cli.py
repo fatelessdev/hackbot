@@ -312,6 +312,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
             return hq.retry(cfg)
+        if what == "retry-filing":
+            return hq.retry_filing(store, cfg, args.id)
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
@@ -1136,6 +1138,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
+    hq_sub.add_parser("retry-filing", help="Clear a stopped auto-submit and retry filing").add_argument("id", type=int)
     q = hq_sub.add_parser("note")
     q.add_argument("id")
     q.add_argument("text")
