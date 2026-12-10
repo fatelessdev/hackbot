@@ -13,6 +13,7 @@ and records explicit entries in `unknowns[]`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -20,7 +21,7 @@ import shutil
 import subprocess
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 from urllib.parse import urlparse
 
 from hackbot.core.paths import SafePathError, safe_mkdir, safe_read_text, safe_write_text
@@ -64,8 +65,13 @@ DEFAULT_WASM_TIMEOUT_S = 30.0
 DEFAULT_JSLUICE_TIMEOUT_S = 30.0
 DEFAULT_AST_GREP_TIMEOUT_S = 45.0
 
-# Sync runner signature: (argv, env, timeout_s) -> hostexec.ProcResult
+JSLUICE_BATCH_SIZE = 50
+JSLUICE_CONCURRENCY = 4
+JSLUICE_INNER_CONCURRENCY = 4
+
+# Sync/async runner signatures: (argv, env, timeout_s) -> hostexec.ProcResult
 OfflineRunner = Callable[[list[str], dict[str, str], float], hostexec.ProcResult]
+AsyncOfflineRunner = Callable[[list[str], dict[str, str], float], Awaitable[hostexec.ProcResult]]
 
 _GRAPHQL_RE = re.compile(
     r"\b(query|mutation|subscription)\b[ \t]*([A-Za-z_]\w*)?[ \t]*(\([^)]*\))?[ \t]*\{",
@@ -371,6 +377,36 @@ def run_offline_tool(
     stdout = res.stdout.decode("utf-8", errors="replace") if isinstance(res.stdout, bytes) else str(res.stdout or "")
     stderr = res.stderr.decode("utf-8", errors="replace") if isinstance(res.stderr, bytes) else str(res.stderr or "")
     return stdout, stderr, res.returncode, bool(res.timed_out)
+
+
+async def run_offline_tool_async(
+    cfg: "HackbotConfig",
+    tool_argv: list[str],
+    *,
+    ro_binds: Iterable[tuple[str, str]] = (),
+    rw_binds: Iterable[tuple[str, str]] = (),
+    timeout_s: float = 60.0,
+    runner: AsyncOfflineRunner,
+) -> tuple[str, str, int | None, bool]:
+    """Async counterpart of `run_offline_tool`: wraps argv in `hostexec.wrap_offline_argv` on the active event loop."""
+    wrapped, env = hostexec.wrap_offline_argv(
+        cfg,
+        tool_argv,
+        ro_binds=list(ro_binds),
+        rw_binds=list(rw_binds),
+    )
+    res = await runner(wrapped, env, timeout_s)
+    stdout = res.stdout.decode("utf-8", errors="replace") if isinstance(res.stdout, bytes) else str(res.stdout or "")
+    stderr = res.stderr.decode("utf-8", errors="replace") if isinstance(res.stderr, bytes) else str(res.stderr or "")
+    return stdout, stderr, res.returncode, bool(res.timed_out)
+
+
+def secret_entry(row: dict[str, Any], fallback_name: str) -> dict[str, str]:
+    """Build a secret record using basename only so full host paths never leak into output."""
+    raw_fn = row.get("filename") or row.get("file")
+    fname = (Path(str(raw_fn)).name if raw_fn else "") or fallback_name
+    kind = str(row.get("kind") or row.get("name") or "secret")[:80]
+    return {"file": fname, "kind": kind}
 
 
 # --------------------------------------------------------------------------- framework manifests
@@ -967,6 +1003,21 @@ def decompile_offline_artifacts(
     }
 
 
+def _parse_jsluice_rows(stdout: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
 def _run_jsluice_mode(
     cfg: "HackbotConfig",
     jsluice_bin: str,
@@ -983,54 +1034,63 @@ def _run_jsluice_mode(
         timeout_s=timeout_s,
         runner=runner,
     )
-    rows: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows, timed_out
+    return _parse_jsluice_rows(stdout), timed_out
 
 
-def _run_ast_grep_scan(
+async def _run_jsluice_batch_async(
     cfg: "HackbotConfig",
-    ast_grep_bin: str,
-    target_dir: Path,
+    jsluice_bin: str,
+    mode: str,
+    base: Path,
+    chunk: list[Path],
     *,
-    runner: OfflineRunner | None = None,
-    timeout_s: float = DEFAULT_AST_GREP_TIMEOUT_S,
-) -> tuple[list[dict[str, Any]], str | None]:
-    """Run bundled YAML rules in a single `ast-grep scan --config <sgconfig.yml> --json <target>` pass."""
-    stdout, stderr, _rc, timed_out = run_offline_tool(
+    runner: AsyncOfflineRunner,
+    timeout_s: float = DEFAULT_JSLUICE_TIMEOUT_S,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Run `jsluice <mode> -c 4` over a bounded chunk of files in a single offline sandbox."""
+    if not chunk:
+        return [], False
+    argv = [jsluice_bin, mode, "-c", str(JSLUICE_INNER_CONCURRENCY), *(str(p) for p in chunk)]
+    stdout, _err, _rc, timed_out = await run_offline_tool_async(
         cfg,
-        [ast_grep_bin, "scan", "--config", str(AST_GREP_CONFIG_PATH), "--json", str(target_dir)],
-        ro_binds=[
-            (str(AST_GREP_RULES_DIR), str(AST_GREP_RULES_DIR)),
-            (str(target_dir), str(target_dir)),
-        ],
+        argv,
+        ro_binds=[(str(base), str(base))],
         timeout_s=timeout_s,
         runner=runner,
     )
+    return _parse_jsluice_rows(stdout), timed_out
+
+
+def _parse_ast_grep_output(
+    stdout: str,
+    stderr: str,
+    rc: int | None,
+    timed_out: bool,
+    target_dir: Path,
+    timeout_s: float,
+) -> tuple[list[dict[str, Any]], str | None]:
     if timed_out:
         return [], f"ast-grep scan timed out after {int(timeout_s)}s: fell back to pure-Python patterns"
+    if rc not in (None, 0):
+        detail = (stderr or stdout or "").strip()[:160]
+        msg = f"ast-grep scan failed (rc={rc}): {detail}" if detail else f"ast-grep scan failed (rc={rc})"
+        return [], f"{msg}; fell back to pure-Python patterns"
     raw = stdout.strip()
     if not raw:
         return [], None
     matches: list[Any] = []
     if raw.startswith("["):
-        parsed = safe_json_loads(raw, [])
-        if isinstance(parsed, list):
-            matches = parsed
+        parsed = safe_json_loads(raw, None)
+        if not isinstance(parsed, list):
+            return [], "ast-grep scan returned invalid JSON: fell back to pure-Python patterns"
+        matches = parsed
     else:
         for ln in raw.splitlines():
             obj = safe_json_loads(ln.strip(), None)
             if isinstance(obj, dict):
                 matches.append(obj)
+        if not matches:
+            return [], "ast-grep scan returned non-JSON output: fell back to pure-Python patterns"
     if not matches and stderr and "error" in stderr.lower():
         return [], f"ast-grep scan error: {stderr.strip()[:160]}"
 
@@ -1047,7 +1107,11 @@ def _run_ast_grep_scan(
         # ast-grep lines are 0-indexed in JSON output
         line_raw = start.get("line")
         lineno = int(line_raw) + 1 if isinstance(line_raw, int) else 1
-        snippet = str(m.get("text") or m.get("lines") or "").strip().splitlines()[0][:140] if (m.get("text") or m.get("lines")) else rule_id
+        snippet = (
+            str(m.get("text") or m.get("lines") or "").strip().splitlines()[0][:140]
+            if (m.get("text") or m.get("lines"))
+            else rule_id
+        )
         hits.append(
             {
                 "sink": sink_cat,
@@ -1061,129 +1125,126 @@ def _run_ast_grep_scan(
     return hits, None
 
 
-# --------------------------------------------------------------------------- unified entry point
-def analyze_offline_spa(
+def _run_ast_grep_scan(
     cfg: "HackbotConfig",
-    js_dir: Path,
+    ast_grep_bin: str,
+    target_dir: Path,
     *,
-    pages_dir: Path | None = None,
-    out_dir: Path | None = None,
-    run_decompile: bool = False,
-    root: Path | None = None,
     runner: OfflineRunner | None = None,
-) -> dict[str, Any]:
-    """Unified offline SPA analyzer shared by `stage0.py` and `js_intel.py` (0 RPS, 0 LLM tokens)."""
-    unknowns: list[str] = []
-    decompile_res: dict[str, Any] = {
-        "sourcemaps_unpacked": [],
-        "sourcemaps_files_count": 0,
-        "unbundled": False,
-        "wasm_files": [],
-        "wasm_decompiled": [],
-    }
-    if run_decompile and js_dir.exists() and not js_dir.is_symlink():
-        target_out = out_dir or (js_dir / "decompiled")
-        decompile_res = decompile_offline_artifacts(cfg, js_dir, target_out, root=root, runner=runner)
-        unknowns.extend(decompile_res["unknowns"])
+    timeout_s: float = DEFAULT_AST_GREP_TIMEOUT_S,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Run bundled YAML rules in a single `ast-grep scan --config <sgconfig.yml> --json <target>` pass."""
+    stdout, stderr, rc, timed_out = run_offline_tool(
+        cfg,
+        [ast_grep_bin, "scan", "--config", str(AST_GREP_CONFIG_PATH), "--json", str(target_dir)],
+        ro_binds=[
+            (str(AST_GREP_RULES_DIR), str(AST_GREP_RULES_DIR)),
+            (str(target_dir), str(target_dir)),
+        ],
+        timeout_s=timeout_s,
+        runner=runner,
+    )
+    return _parse_ast_grep_output(stdout, stderr, rc, timed_out, target_dir, timeout_s)
+
+
+async def _run_ast_grep_scan_async(
+    cfg: "HackbotConfig",
+    ast_grep_bin: str,
+    target_dir: Path,
+    *,
+    runner: AsyncOfflineRunner,
+    timeout_s: float = DEFAULT_AST_GREP_TIMEOUT_S,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Async single-pass `ast-grep scan --config <sgconfig.yml> --json <target>`."""
+    stdout, stderr, rc, timed_out = await run_offline_tool_async(
+        cfg,
+        [ast_grep_bin, "scan", "--config", str(AST_GREP_CONFIG_PATH), "--json", str(target_dir)],
+        ro_binds=[
+            (str(AST_GREP_RULES_DIR), str(AST_GREP_RULES_DIR)),
+            (str(target_dir), str(target_dir)),
+        ],
+        timeout_s=timeout_s,
+        runner=runner,
+    )
+    return _parse_ast_grep_output(stdout, stderr, rc, timed_out, target_dir, timeout_s)
+
+
+def _ingest_jsluice_rows(
+    mode: str,
+    rows: list[dict[str, Any]],
+    fallback_name: str,
+    *,
+    urls: list[str],
+    urls_seen: set[str],
+    routes: list[str],
+    routes_seen: set[str],
+    secrets: list[dict[str, str]],
+    secrets_seen: set[tuple[str, str]],
+) -> None:
+    if mode == "urls":
+        for row in rows:
+            u = str(row.get("url") or "").strip()
+            if not u:
+                continue
+            u_short = u[:300]
+            if u_short not in urls_seen:
+                urls_seen.add(u_short)
+                urls.append(u_short)
+            parsed = urlparse(u)
+            cand_route = ""
+            if parsed.path and (
+                parsed.path.startswith("/api")
+                or "/v1" in parsed.path
+                or "/v2" in parsed.path
+                or "graphql" in parsed.path.lower()
+            ):
+                cand_route = parsed.path
+            elif u.startswith("/"):
+                cand_route = u
+            cleaned = cand_route.split("?", 1)[0][:200].strip()
+            if cleaned and cleaned not in routes_seen:
+                routes_seen.add(cleaned)
+                routes.append(cleaned)
     else:
-        wasm_files = collect_files(js_dir, (".wasm",), allowed_root=root)
-        existing_dcmp = (
-            [str(p) for p in collect_files(js_dir, (".dcmp",), allowed_root=root) if p.name.endswith(".wasm.dcmp")]
-            if js_dir.is_dir() and not js_dir.is_symlink()
-            else []
-        )
-        decompile_res["wasm_files"] = [str(w) for w in wasm_files]
-        decompile_res["wasm_decompiled"] = existing_dcmp
-        if wasm_files and not existing_dcmp and not resolve_tool_bin(cfg.wasm_decompile_bin):
-            unknowns.append(f"{len(wasm_files)} .wasm module(s) found but wasm-decompile not installed")
+        for row in rows:
+            entry = secret_entry(row, fallback_name)
+            skey = (entry["file"], entry["kind"])
+            if skey not in secrets_seen:
+                secrets_seen.add(skey)
+                # Never store raw secret values in artifacts
+                secrets.append(entry)
 
-    files = collect_files(js_dir, SPA_SOURCE_SUFFIXES, max_files=_MAX_FILES, allowed_root=root)
-    urls: list[str] = []
-    urls_seen: set[str] = set()
-    routes: list[str] = []
-    routes_seen: set[str] = set()
-    secrets: list[dict[str, str]] = []
-    secrets_seen: set[tuple[str, str]] = set()
 
+def _finalize_spa_analysis(
+    *,
+    files_scanned: int,
+    urls: list[str],
+    routes: list[str],
+    routes_seen: set[str],
+    secrets: list[dict[str, str]],
+    py_scan: dict[str, Any],
+    page_scan: dict[str, Any] | None,
+    ast_grep_hits: list[dict[str, Any]],
+    ast_grep_used: bool,
+    manifests: dict[str, Any],
+    decompile_res: dict[str, Any],
+    unknowns: list[str],
+) -> dict[str, Any]:
     def _add_route(rt: str) -> None:
         cleaned = rt.split("?", 1)[0][:200].strip()
         if cleaned and cleaned not in routes_seen:
             routes_seen.add(cleaned)
             routes.append(cleaned)
 
-    # 1. jsluice urls + jsluice secrets (sandboxed via wrap_offline_argv)
-    jsluice_bin = resolve_tool_bin(cfg.jsluice_bin)
-    if jsluice_bin:
-        if files:
-            for mode in ("urls", "secrets"):
-                try:
-                    rows, timed_out = _run_jsluice_mode(cfg, jsluice_bin, mode, js_dir, runner=runner)
-                    if timed_out:
-                        unknowns.append(f"jsluice {mode} timed out after {int(DEFAULT_JSLUICE_TIMEOUT_S)}s")
-                        continue
-                    if mode == "urls":
-                        for row in rows:
-                            u = str(row.get("url") or "").strip()
-                            if not u:
-                                continue
-                            u_short = u[:300]
-                            if u_short not in urls_seen:
-                                urls_seen.add(u_short)
-                                urls.append(u_short)
-                            parsed = urlparse(u)
-                            if parsed.path and (
-                                parsed.path.startswith("/api")
-                                or "/v1" in parsed.path
-                                or "/v2" in parsed.path
-                                or "graphql" in parsed.path.lower()
-                            ):
-                                _add_route(parsed.path)
-                            elif u.startswith("/"):
-                                _add_route(u)
-                    else:
-                        for row in rows:
-                            fname = Path(str(row.get("filename") or row.get("file") or js_dir.name)).name
-                            kind = str(row.get("kind") or row.get("name") or "secret")[:80]
-                            skey = (fname, kind)
-                            if skey not in secrets_seen:
-                                secrets_seen.add(skey)
-                                # Never store raw secret values in artifacts
-                                secrets.append({"file": fname, "kind": kind})
-                except Exception as exc:
-                    unknowns.append(f"jsluice {mode} failed: {exc}")
-    else:
-        unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
-
-    # 2. Pure-Python static scan (always extracts listeners, feature flags, GraphQL, and fallback sinks)
-    py_scan = scan_sinks_and_ui_static(js_dir, rel_prefix="", include_html=False, root=root)
     for rt in py_scan["routes"]:
         _add_route(rt)
 
-    # Also extract listeners/feature-flags from captured HTML pages if present
     event_listeners = list(py_scan["event_listeners"])
     feature_flags = dict(py_scan["feature_flags"])
-    if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink():
-        page_scan = scan_sinks_and_ui_static(pages_dir, rel_prefix="pages", include_html=True, root=root)
+    if page_scan is not None:
         event_listeners.extend(page_scan["event_listeners"])
         for fk, fv in page_scan["feature_flags"].items():
             feature_flags.setdefault(fk, fv)
-
-    # 3. Single-pass ast-grep scan via bundled YAML rules (with graceful pure-Python fallback)
-    ast_grep_hits: list[dict[str, Any]] = []
-    ast_grep_used = False
-    ast_grep_bin = resolve_tool_bin(cfg.ast_grep_bin)
-    if ast_grep_bin:
-        if files:
-            try:
-                ast_grep_hits, ag_err = _run_ast_grep_scan(cfg, ast_grep_bin, js_dir, runner=runner)
-                if ag_err:
-                    unknowns.append(ag_err)
-                else:
-                    ast_grep_used = True
-            except Exception as exc:
-                unknowns.append(f"ast-grep scan failed: {exc}; fell back to pure-Python patterns")
-    else:
-        unknowns.append("ast-grep not installed: fell back to pure-Python SPA sink scan")
 
     # Combine hits: prefer ast-grep hits when available, and merge pure-Python hits (especially
     # for .vue/.svelte templates or when ast-grep is absent) deduplicated by (sink, file, line),
@@ -1210,7 +1271,6 @@ def analyze_offline_spa(
         merged_file_cat_counts[(fpath, sink_cat)] += 1
         merged_sink_hits.append(h)
 
-    # Summarize sinks by category and by `sink@filename` tags (for Stage-0 / twin sidecars)
     by_sink: dict[str, list[dict[str, Any]]] = defaultdict(list)
     sink_tags: list[str] = []
     sink_tags_seen: set[str] = set()
@@ -1226,24 +1286,18 @@ def analyze_offline_spa(
         for cat, items in sorted(by_sink.items())
     ]
 
-    # 4. Framework manifest parsing (Next.js, Nuxt, SvelteKit) over js_dir + pages_dir
-    manifest_roots = [js_dir]
-    if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink():
-        manifest_roots.append(pages_dir)
-    manifests = parse_framework_manifests(manifest_roots, root=root)
     for rt in manifests["routes"]:
         _add_route(rt)
     for fk, fv in manifests["feature_flags"].items():
         feature_flags.setdefault(fk, fv)
 
-    # Deduplicate unknowns preserving order
     dedup_unknowns: list[str] = []
     for u in unknowns:
         if u not in dedup_unknowns:
             dedup_unknowns.append(u)
 
     return {
-        "files_scanned": len(files),
+        "files_scanned": files_scanned,
         "urls": urls,
         "routes": routes,
         "manifest_routes": manifests["routes"],
@@ -1264,3 +1318,235 @@ def analyze_offline_spa(
         "wasm_decompiled": decompile_res["wasm_decompiled"],
         "unknowns": dedup_unknowns,
     }
+
+
+def _collect_wasm_state(cfg: "HackbotConfig", js_dir: Path, *, root: Path | None) -> tuple[dict[str, Any], list[str]]:
+    unknowns: list[str] = []
+    wasm_files = collect_files(js_dir, (".wasm",), allowed_root=root)
+    existing_dcmp = (
+        [str(p) for p in collect_files(js_dir, (".dcmp",), allowed_root=root) if p.name.endswith(".wasm.dcmp")]
+        if js_dir.is_dir() and not js_dir.is_symlink()
+        else []
+    )
+    if wasm_files and not existing_dcmp and not resolve_tool_bin(cfg.wasm_decompile_bin):
+        unknowns.append(f"{len(wasm_files)} .wasm module(s) found but wasm-decompile not installed")
+    return (
+        {
+            "sourcemaps_unpacked": [],
+            "sourcemaps_files_count": 0,
+            "unbundled": False,
+            "wasm_files": [str(w) for w in wasm_files],
+            "wasm_decompiled": existing_dcmp,
+        },
+        unknowns,
+    )
+
+
+# --------------------------------------------------------------------------- unified entry points
+def analyze_offline_spa(
+    cfg: "HackbotConfig",
+    js_dir: Path,
+    *,
+    pages_dir: Path | None = None,
+    out_dir: Path | None = None,
+    run_decompile: bool = False,
+    root: Path | None = None,
+    runner: OfflineRunner | None = None,
+) -> dict[str, Any]:
+    """Unified offline SPA analyzer shared by `stage0.py` and sync callers (0 RPS, 0 LLM tokens)."""
+    unknowns: list[str] = []
+    if run_decompile and js_dir.exists() and not js_dir.is_symlink():
+        target_out = out_dir or (js_dir / "decompiled")
+        decompile_res = decompile_offline_artifacts(cfg, js_dir, target_out, root=root, runner=runner)
+        unknowns.extend(decompile_res["unknowns"])
+    else:
+        decompile_res, wasm_unknowns = _collect_wasm_state(cfg, js_dir, root=root)
+        unknowns.extend(wasm_unknowns)
+
+    files = collect_files(js_dir, SPA_SOURCE_SUFFIXES, max_files=_MAX_FILES, allowed_root=root)
+    urls: list[str] = []
+    urls_seen: set[str] = set()
+    routes: list[str] = []
+    routes_seen: set[str] = set()
+    secrets: list[dict[str, str]] = []
+    secrets_seen: set[tuple[str, str]] = set()
+
+    # 1. jsluice urls + jsluice secrets (sandboxed via wrap_offline_argv)
+    jsluice_bin = resolve_tool_bin(cfg.jsluice_bin)
+    if jsluice_bin:
+        if files:
+            for mode in ("urls", "secrets"):
+                try:
+                    rows, timed_out = _run_jsluice_mode(cfg, jsluice_bin, mode, js_dir, runner=runner)
+                    if timed_out:
+                        unknowns.append(f"jsluice {mode} timed out after {int(DEFAULT_JSLUICE_TIMEOUT_S)}s")
+                        continue
+                    _ingest_jsluice_rows(
+                        mode,
+                        rows,
+                        js_dir.name,
+                        urls=urls,
+                        urls_seen=urls_seen,
+                        routes=routes,
+                        routes_seen=routes_seen,
+                        secrets=secrets,
+                        secrets_seen=secrets_seen,
+                    )
+                except Exception as exc:
+                    unknowns.append(f"jsluice {mode} failed: {exc}")
+    else:
+        unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
+
+    # 2. Pure-Python static scan (always extracts listeners, feature flags, GraphQL, and fallback sinks)
+    py_scan = scan_sinks_and_ui_static(js_dir, rel_prefix="", include_html=False, root=root)
+    page_scan = (
+        scan_sinks_and_ui_static(pages_dir, rel_prefix="pages", include_html=True, root=root)
+        if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink()
+        else None
+    )
+
+    # 3. Single-pass ast-grep scan via bundled YAML rules (with graceful pure-Python fallback)
+    ast_grep_hits: list[dict[str, Any]] = []
+    ast_grep_used = False
+    ast_grep_bin = resolve_tool_bin(cfg.ast_grep_bin)
+    if ast_grep_bin:
+        if files:
+            try:
+                ast_grep_hits, ag_err = _run_ast_grep_scan(cfg, ast_grep_bin, js_dir, runner=runner)
+                if ag_err:
+                    unknowns.append(ag_err)
+                else:
+                    ast_grep_used = True
+            except Exception as exc:
+                unknowns.append(f"ast-grep scan failed: {exc}; fell back to pure-Python patterns")
+    else:
+        unknowns.append("ast-grep not installed: fell back to pure-Python SPA sink scan")
+
+    # 4. Framework manifest parsing (Next.js, Nuxt, SvelteKit) over js_dir + pages_dir
+    manifest_roots = [js_dir]
+    if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink():
+        manifest_roots.append(pages_dir)
+    manifests = parse_framework_manifests(manifest_roots, root=root)
+
+    return _finalize_spa_analysis(
+        files_scanned=len(files),
+        urls=urls,
+        routes=routes,
+        routes_seen=routes_seen,
+        secrets=secrets,
+        py_scan=py_scan,
+        page_scan=page_scan,
+        ast_grep_hits=ast_grep_hits,
+        ast_grep_used=ast_grep_used,
+        manifests=manifests,
+        decompile_res=decompile_res,
+        unknowns=unknowns,
+    )
+
+
+async def analyze_offline_spa_async(
+    cfg: "HackbotConfig",
+    js_dir: Path,
+    *,
+    pages_dir: Path | None = None,
+    root: Path | None = None,
+    runner: AsyncOfflineRunner,
+) -> dict[str, Any]:
+    """Async unified offline SPA analyzer for `js_intel.extract_async` (batched `jsluice -c 4` + single-pass `ast-grep`)."""
+    unknowns: list[str] = []
+    decompile_res, wasm_unknowns = await asyncio.to_thread(_collect_wasm_state, cfg, js_dir, root=root)
+    unknowns.extend(wasm_unknowns)
+
+    files = await asyncio.to_thread(collect_files, js_dir, SPA_SOURCE_SUFFIXES, max_files=_MAX_FILES, allowed_root=root)
+    urls: list[str] = []
+    urls_seen: set[str] = set()
+    routes: list[str] = []
+    routes_seen: set[str] = set()
+    secrets: list[dict[str, str]] = []
+    secrets_seen: set[tuple[str, str]] = set()
+
+    # 1. Batched concurrent `jsluice <mode> -c 4` under Semaphore(JSLUICE_CONCURRENCY)
+    jsluice_bin = resolve_tool_bin(cfg.jsluice_bin)
+    if jsluice_bin:
+        if files:
+            chunks = [files[i : i + JSLUICE_BATCH_SIZE] for i in range(0, len(files), JSLUICE_BATCH_SIZE)]
+            sem = asyncio.Semaphore(JSLUICE_CONCURRENCY)
+
+            async def _run_batch(mode: str, chunk: list[Path]) -> tuple[str, list[Path], list[dict[str, Any]], bool, str | None]:
+                async with sem:
+                    try:
+                        rows, timed_out = await _run_jsluice_batch_async(cfg, jsluice_bin, mode, js_dir, chunk, runner=runner)
+                        return mode, chunk, rows, timed_out, None
+                    except Exception as exc:
+                        return mode, chunk, [], False, f"jsluice {mode} failed: {exc}"
+
+            batch_tasks = [_run_batch("urls", chunk) for chunk in chunks] + [_run_batch("secrets", chunk) for chunk in chunks]
+            for mode, chunk, rows, timed_out, err in await asyncio.gather(*batch_tasks):
+                if err:
+                    unknowns.append(err)
+                    continue
+                if timed_out:
+                    unknowns.append(f"jsluice {mode} timed out after {int(DEFAULT_JSLUICE_TIMEOUT_S)}s")
+                    continue
+                fallback_name = chunk[0].name if chunk else js_dir.name
+                _ingest_jsluice_rows(
+                    mode,
+                    rows,
+                    fallback_name,
+                    urls=urls,
+                    urls_seen=urls_seen,
+                    routes=routes,
+                    routes_seen=routes_seen,
+                    secrets=secrets,
+                    secrets_seen=secrets_seen,
+                )
+    else:
+        unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
+
+    # 2. Single-pass ast-grep scan via bundled YAML rules (with graceful pure-Python fallback)
+    ast_grep_hits: list[dict[str, Any]] = []
+    ast_grep_used = False
+    ast_grep_bin = resolve_tool_bin(cfg.ast_grep_bin)
+    if ast_grep_bin:
+        if files:
+            try:
+                ast_grep_hits, ag_err = await _run_ast_grep_scan_async(cfg, ast_grep_bin, js_dir, runner=runner)
+                if ag_err:
+                    unknowns.append(ag_err)
+                else:
+                    ast_grep_used = True
+            except Exception as exc:
+                unknowns.append(f"ast-grep scan failed: {exc}; fell back to pure-Python patterns")
+    else:
+        unknowns.append("ast-grep not installed: fell back to pure-Python SPA sink scan")
+
+    # 3. Pure-Python static scan & framework manifests (offloaded to worker thread)
+    def _static_scans() -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+        ps = scan_sinks_and_ui_static(js_dir, rel_prefix="", include_html=False, root=root)
+        pgs = (
+            scan_sinks_and_ui_static(pages_dir, rel_prefix="pages", include_html=True, root=root)
+            if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink()
+            else None
+        )
+        m_roots = [js_dir]
+        if pages_dir is not None and pages_dir.is_dir() and not pages_dir.is_symlink():
+            m_roots.append(pages_dir)
+        mf = parse_framework_manifests(m_roots, root=root)
+        return ps, pgs, mf
+
+    py_scan, page_scan, manifests = await asyncio.to_thread(_static_scans)
+
+    return _finalize_spa_analysis(
+        files_scanned=len(files),
+        urls=urls,
+        routes=routes,
+        routes_seen=routes_seen,
+        secrets=secrets,
+        py_scan=py_scan,
+        page_scan=page_scan,
+        ast_grep_hits=ast_grep_hits,
+        ast_grep_used=ast_grep_used,
+        manifests=manifests,
+        decompile_res=decompile_res,
+        unknowns=unknowns,
+    )

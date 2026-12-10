@@ -4,14 +4,18 @@ the well-known soft404 filter. All offline / loopback-fake; no live sockets, no 
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import json
+import math
 import resource
+import time
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
+import yaml
 
 from hackbot import cli as hb_cli
 from hackbot.core.config import HackbotConfig
@@ -19,7 +23,7 @@ from hackbot.core.models import ActorObject, Observation
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, utc_now_iso
 from hackbot.gateway import hostexec
-from hackbot.gateway.server import GatewayHandler
+from hackbot.gateway.server import _ASYNC_OPS, GatewayHandler
 from hackbot.surfaces.web import js_intel, jwt_proto
 from tests.seed import seed_run, seed_web_target
 
@@ -653,6 +657,256 @@ def test_js_decompile_unpacks_maps_and_extract_builds_evidence_index(store: Hunt
     assert any("ast-grep" in u for u in ext["unknowns"])
     idx = json.loads((shared / "evidence-index.json").read_text())
     assert "query GetMe" in idx["graphql_ops"] and "/api/v2/users" in idx["routes"]
+
+
+def _extract_tool_argv(wrapped: list[str]) -> list[str]:
+    """Return the inner tool argv after `bwrap ... --`."""
+    idx = wrapped.index("--")
+    return wrapped[idx + 1 :]
+
+
+def test_js_extract_batches_jsluice_with_bounded_concurrency_and_filename_fallback(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    shared = Path(store.get_target(tid)["shared_folder"])
+    jsdir = shared / "js"
+    jsdir.mkdir(parents=True, exist_ok=True)
+    for i in range(120):
+        (jsdir / f"chunk_{i:03d}.js").write_text(f'fetch("/api/v1/item/{i}");\n', encoding="utf-8")
+
+    tmp_cfg.jsluice_bin = _dummy_tool(tmp_path, "jsluice")
+    tmp_cfg.ast_grep_bin = "/nonexistent/ast-grep"
+
+    url_chunk_sizes: list[int] = []
+    secret_chunk_sizes: list[int] = []
+    in_flight = 0
+    max_in_flight = 0
+
+    async def runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
+        nonlocal in_flight, max_in_flight
+        # Verify base directory is mounted read-only rather than per-file binds.
+        assert "--ro-bind-try" in argv and str(jsdir) in argv
+        tool_argv = _extract_tool_argv(argv)
+        assert tool_argv[0] == tmp_cfg.jsluice_bin
+        mode = tool_argv[1]
+        assert tool_argv[2:4] == ["-c", str(js_intel._JSLUICE_INNER_CONCURRENCY)]
+        paths = tool_argv[4:]
+        assert 1 <= len(paths) <= js_intel._JSLUICE_BATCH_SIZE
+
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            if mode == "urls":
+                url_chunk_sizes.append(len(paths))
+                lines = [json.dumps({"url": f"/api/v1/batch/{len(url_chunk_sizes)}"})]
+                return hostexec.ProcResult(0, ("\n".join(lines) + "\n").encode(), b"")
+            assert mode == "secrets"
+            secret_chunk_sizes.append(len(paths))
+            lines = [
+                json.dumps({"kind": "aws_key", "filename": paths[-1]}),
+                json.dumps({"kind": "generic_token"}),  # no filename -> fallback to chunk[0].name
+            ]
+            return hostexec.ProcResult(0, ("\n".join(lines) + "\n").encode(), b"")
+        finally:
+            in_flight -= 1
+
+    gw = _mkgw(store, tmp_cfg, runner=runner)
+    res = asyncio.run(gw.handle_rpc_async({"token": tok, "op": "js_extract", "path": None}))
+    assert res["ok"] is True
+    assert res["summary"]["files_scanned"] == 120
+    assert sorted(url_chunk_sizes) == [20, 50, 50]
+    assert sorted(secret_chunk_sizes) == [20, 50, 50]
+    assert 2 <= max_in_flight <= 4
+    assert res["summary"]["secrets"] == 6  # 2 per chunk * 3 chunks
+    # Verify dead single-file _jsluice helper is deleted and secrets strip full host paths to basename.
+    assert not hasattr(js_intel, "_jsluice")
+    assert js_intel._secret_entry({"kind": "aws_key", "filename": "/home/host/work/js/chunk_049.js"}, "fallback.js") == {
+        "file": "chunk_049.js",
+        "kind": "aws_key",
+    }
+    assert js_intel._secret_entry({"kind": "generic_token"}, "chunk_000.js") == {
+        "file": "chunk_000.js",
+        "kind": "generic_token",
+    }
+
+
+def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    from hackbot.surfaces.web import spa_analyzer
+
+    # Legacy inline-rule shims are replaced outright by the bundled ast-grep rule pack (`AGENTS.md §2`).
+    assert not hasattr(js_intel, "_SINK_INLINE_RULES_YAML")
+    assert not hasattr(js_intel, "_SINK_PATTERNS")
+    assert spa_analyzer.AST_GREP_CONFIG_PATH.is_file()
+    rule_docs: list[dict[str, Any]] = []
+    for rf in sorted((spa_analyzer.AST_GREP_RULES_DIR / "rules").glob("*.yml")):
+        for doc in yaml.safe_load_all(rf.read_text(encoding="utf-8")):
+            if isinstance(doc, dict) and doc.get("id"):
+                rule_docs.append(doc)
+    ids = [str(d["id"]) for d in rule_docs]
+    assert len(ids) == len(set(ids))
+    assert len(rule_docs) >= 15
+
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    shared = Path(store.get_target(tid)["shared_folder"])
+    jsdir = shared / "js"
+    jsdir.mkdir(parents=True, exist_ok=True)
+    (jsdir / "a.js").write_text("eval(x); el.innerHTML = y;", encoding="utf-8")
+    (jsdir / "b.tsx").write_text("const d = { dangerouslySetInnerHTML: { __html: x } };", encoding="utf-8")
+
+    tmp_cfg.jsluice_bin = "/nonexistent/jsluice"
+    tmp_cfg.ast_grep_bin = _dummy_tool(tmp_path, "ast-grep")
+
+    ast_calls: list[list[str]] = []
+
+    async def ok_runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
+        tool_argv = _extract_tool_argv(argv)
+        ast_calls.append(tool_argv)
+        payload = [
+            {"ruleId": "postmessage-wildcard-send", "file": str(jsdir / "b.tsx"), "range": {"start": {"line": 0}}},
+            {"ruleId": "dom-xss-eval", "file": str(jsdir / "a.js"), "range": {"start": {"line": 0}}},
+            {"ruleId": "dom-xss-eval", "file": str(jsdir / "b.tsx"), "range": {"start": {"line": 0}}},
+            {"ruleId": "dom-xss-dangerously-set-inner-html", "file": str(jsdir / "b.tsx"), "range": {"start": {"line": 0}}},
+        ]
+        return hostexec.ProcResult(0, json.dumps(payload).encode(), b"")
+
+    gw = _mkgw(store, tmp_cfg, runner=ok_runner)
+    res = asyncio.run(gw.handle_rpc_async({"token": tok, "op": "js_extract"}))
+    assert res["ok"] is True
+    assert len(ast_calls) == 1
+    assert ast_calls[0] == [
+        tmp_cfg.ast_grep_bin,
+        "scan",
+        "--config",
+        str(spa_analyzer.AST_GREP_CONFIG_PATH),
+        "--json",
+        str(jsdir),
+    ]
+    by_sink = {s["sink"]: s["count"] for s in res["summary"]["sinks"]}
+    assert by_sink["dangerouslySetInnerHTML"] == 1
+    assert by_sink["eval"] == 2
+    assert by_sink["postmessage_send"] == 1
+    assert by_sink["innerHTML_assign"] == 1
+
+    # Non-zero exit code -> records unknown and falls back cleanly to pure-Python static sink scan
+    async def nonzero_runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
+        return hostexec.ProcResult(2, b'[{"ruleId": "dom-xss-eval"}]', b"parse error")
+
+    gw_err = _mkgw(store, tmp_cfg, runner=nonzero_runner)
+    res_err = asyncio.run(gw_err.handle_rpc_async({"token": tok, "op": "js_extract"}))
+    assert res_err["ok"] is True
+    assert any("ast-grep scan failed (rc=2)" in u for u in res_err["unknowns"])
+    err_sinks = {s["sink"] for s in res_err["summary"]["sinks"]}
+    assert {"eval", "innerHTML_assign", "dangerouslySetInnerHTML"}.issubset(err_sinks)
+
+    # Non-JSON stdout -> records unknown and falls back cleanly to pure-Python static sink scan
+    async def bad_json_runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
+        return hostexec.ProcResult(0, b"not valid json at all", b"")
+
+    gw_bad = _mkgw(store, tmp_cfg, runner=bad_json_runner)
+    res_bad = asyncio.run(gw_bad.handle_rpc_async({"token": tok, "op": "js_extract"}))
+    assert res_bad["ok"] is True
+    assert any("non-JSON" in u for u in res_bad["unknowns"])
+    bad_sinks = {s["sink"] for s in res_bad["summary"]["sinks"]}
+    assert {"eval", "innerHTML_assign", "dangerouslySetInnerHTML"}.issubset(bad_sinks)
+
+
+def test_js_extract_async_and_sync_dispatch_avoid_sync_worker_on_async_path(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hackbot.gateway.ops import _NETWORK_SYNC_OPS
+
+    assert "js_extract" in _ASYNC_OPS
+    assert "js_extract" not in _NETWORK_SYNC_OPS
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    shared = Path(store.get_target(tid)["shared_folder"])
+    jsdir = shared / "js"
+    jsdir.mkdir(parents=True, exist_ok=True)
+    (jsdir / "main.js").write_text('const q = `query Ping { ping }`; fetch("/api/v1/ping");', encoding="utf-8")
+
+    tmp_cfg.jsluice_bin = _dummy_tool(tmp_path, "jsluice")
+    tmp_cfg.ast_grep_bin = _dummy_tool(tmp_path, "ast-grep")
+
+    async def runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
+        tool_argv = _extract_tool_argv(argv)
+        if tool_argv[0] == tmp_cfg.jsluice_bin and tool_argv[1] == "urls":
+            return hostexec.ProcResult(0, b'{"url":"/api/v1/ping"}\n', b"")
+        if tool_argv[0] == tmp_cfg.ast_grep_bin:
+            return hostexec.ProcResult(0, b'[{"ruleId":"dom-xss-eval"}]', b"")
+        return hostexec.ProcResult(0, b"", b"")
+
+    gw = _mkgw(store, tmp_cfg, runner=runner)
+
+    # Guard: _dispatch_sync must never be called for js_extract.
+    def _fail_sync(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("js_extract must not route through _dispatch_sync / _fast_worker / _network_worker")
+
+    monkeypatch.setattr(gw, "_dispatch_sync", _fail_sync)
+
+    res_async = asyncio.run(gw.handle_rpc_async({"token": tok, "op": "js_extract"}))
+    res_sync = gw.handle_rpc({"token": tok, "op": "js_extract"})
+
+    assert res_async["ok"] is True and res_sync["ok"] is True
+    assert res_async["summary"] == res_sync["summary"]
+    assert res_async["summary"]["routes"] == 1
+    assert res_async["summary"]["sinks"] == [{"sink": "eval", "count": 1}]
+    assert res_async["summary"]["graphql_ops"] == 1
+
+
+def test_js_extract_400_file_benchmark_spawn_count_and_latency(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    shared = Path(store.get_target(tid)["shared_folder"])
+    jsdir = shared / "js"
+    jsdir.mkdir(parents=True, exist_ok=True)
+    n_files = 400
+    for i in range(n_files):
+        (jsdir / f"bundle_{i:03d}.js").write_text(f'fetch("/api/v2/r/{i}");\n', encoding="utf-8")
+
+    tmp_cfg.jsluice_bin = _dummy_tool(tmp_path, "jsluice")
+    tmp_cfg.ast_grep_bin = _dummy_tool(tmp_path, "ast-grep")
+
+    spawns = {"jsluice_urls": 0, "jsluice_secrets": 0, "ast_grep": 0}
+
+    async def runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
+        tool_argv = _extract_tool_argv(argv)
+        await asyncio.sleep(0.005)
+        if tool_argv[0] == tmp_cfg.jsluice_bin:
+            mode = tool_argv[1]
+            if mode == "urls":
+                spawns["jsluice_urls"] += 1
+                return hostexec.ProcResult(0, f'{{"url":"/api/v2/b/{spawns["jsluice_urls"]}"}}\n'.encode(), b"")
+            spawns["jsluice_secrets"] += 1
+            return hostexec.ProcResult(0, b"", b"")
+        if tool_argv[0] == tmp_cfg.ast_grep_bin:
+            spawns["ast_grep"] += 1
+            return hostexec.ProcResult(0, b'[{"ruleId":"dom-xss-inner-html"}]', b"")
+        raise AssertionError(f"unexpected tool argv: {tool_argv}")
+
+    gw = _mkgw(store, tmp_cfg, runner=runner)
+    t0 = time.perf_counter()
+    res = asyncio.run(gw.handle_rpc_async({"token": tok, "op": "js_extract"}))
+    elapsed_s = time.perf_counter() - t0
+
+    expected_chunks = math.ceil(n_files / js_intel._JSLUICE_BATCH_SIZE)
+    assert res["ok"] is True
+    assert res["summary"]["files_scanned"] == n_files
+    assert spawns["jsluice_urls"] == expected_chunks == 8
+    assert spawns["jsluice_secrets"] == expected_chunks == 8
+    assert spawns["ast_grep"] == 1
+    assert sum(spawns.values()) == 2 * expected_chunks + 1 == 17
+    assert res["summary"]["routes"] == 8 + n_files
+    assert res["summary"]["sinks"] == [{"sink": "innerHTML_assign", "count": 1}]
+    # With 16 jsluice batches at concurrency 4 + 1 ast-grep call (~25ms simulated sleep), wall-clock stays tiny.
+    assert elapsed_s < 2.0, f"400-file js_extract took too long: {elapsed_s:.3f}s"
 
 
 # --------------------------------------------------------------------------- RAM ceiling

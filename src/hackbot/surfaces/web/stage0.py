@@ -29,16 +29,18 @@ import shutil
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
-from hackbot.core.models import Observation, is_anti_ai_eligible
-from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.net import verify_resolved_host_public
+from hackbot.core.util import canonical_path_shape, safe_json_loads, utc_now_iso
 from hackbot.gateway import hostexec
 from hackbot.surfaces.web import html_forms, js_intel, spa_analyzer
+from hackbot.surfaces.web import ops as web_ops
 from hackbot.surfaces.web.browse import BrowserABroker
 from hackbot.surfaces.web.driver import compile_surface_dossier
 from hackbot.surfaces.web.evidence_index import merge_evidence_index
@@ -162,47 +164,166 @@ def _persist_http_obs(
     *,
     actor: str = "unauth",
 ) -> str:
-    flow_id = new_ulid("flow_")
-    cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-    fpath = cfg.flows_dir / f"{flow_id}.json.gz"
     body = str(resp.get("body") or "")
     ct = str(resp.get("content_type") or "")
     status = int(resp.get("status") or 0)
-    with gzip.open(fpath, "wt", encoding="utf-8") as gz:
-        gz.write(
-            json.dumps(
-                {
-                    "actor": actor,
-                    "url": url,
-                    "method": method,
-                    "status": status,
-                    "content_type": ct,
-                    "request_headers": req_headers,
-                    "response_headers": resp.get("headers") or {},
-                    "response_body": body,
-                },
-                ensure_ascii=True,
-            )
-        )
-    p = urlparse(url)
-    obs = Observation(
-        flow_id=flow_id,
-        ts=utc_now_iso(),
+    persisted = web_ops.persist_observation(
+        store,
+        cfg.flows_dir,
         target_id=target_id,
-        actor_profile=actor,
-        host=p.hostname or "",
+        actor=actor,
         method=method,
-        path_shape=p.path or "/",
+        url=url,
+        req_headers=req_headers,
+        req_body=None,
         status=status,
+        resp_headers=resp.get("headers") or {},
+        resp_body=body,
         content_type=ct,
-        body_hash=sha256_text(body)[:16],
-        body_len=len(body.encode("utf-8")),
-        entities_json="{}",
-        flow_file_ref=str(fpath),
-        scope_status="in_scope",
+        stitch_workflow=False,
     )
-    store.insert_observation(obs)
-    return flow_id
+    return str(persisted["flow_id"])
+
+
+_HTTP_METHODS_LOWER = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+
+
+def _parse_openapi_spec(body: str) -> dict[str, Any] | None:
+    """Parse OpenAPI 3.x / Swagger 2.0 JSON into canonical routes and parameter contracts."""
+    stripped = (body or "").lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        doc = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if not ("openapi" in doc or "swagger" in doc) or not isinstance(doc.get("paths"), dict):
+        return None
+
+    base_path = str(doc.get("basePath") or "").rstrip("/")
+    routes: list[str] = []
+    operations: list[dict[str, Any]] = []
+    for raw_path, path_item in doc["paths"].items():
+        if not isinstance(path_item, dict):
+            continue
+        full_path = f"{base_path}{raw_path}" if base_path and not str(raw_path).startswith(base_path) else str(raw_path)
+        if not full_path.startswith("/"):
+            full_path = "/" + full_path
+        canon = canonical_path_shape(full_path)
+        if canon not in routes:
+            routes.append(canon)
+        path_params = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
+        for m_key, op_def in path_item.items():
+            ml = str(m_key).lower()
+            if ml not in _HTTP_METHODS_LOWER or not isinstance(op_def, dict):
+                continue
+            q_params: list[str] = []
+            b_params: list[str] = []
+            all_params = [*path_params, *(op_def.get("parameters") if isinstance(op_def.get("parameters"), list) else [])]
+            for param in all_params:
+                if not isinstance(param, dict) or not param.get("name"):
+                    continue
+                pname = str(param["name"])
+                loc = str(param.get("in") or "").lower()
+                if loc == "query" and pname not in q_params:
+                    q_params.append(pname)
+                elif loc in ("formdata", "body") and pname not in b_params:
+                    b_params.append(pname)
+            rb = op_def.get("requestBody")
+            if isinstance(rb, dict) and isinstance(rb.get("content"), dict):
+                for media in rb["content"].values():
+                    sch = media.get("schema") if isinstance(media, dict) else None
+                    if isinstance(sch, dict) and isinstance(sch.get("properties"), dict):
+                        for pk in sch["properties"].keys():
+                            pks = str(pk)
+                            if pks not in b_params:
+                                b_params.append(pks)
+            operations.append(
+                {
+                    "method": ml.upper(),
+                    "path": full_path,
+                    "path_shape": canon,
+                    "query_params": sorted(q_params),
+                    "body_params": sorted(b_params),
+                }
+            )
+    return {"spec": doc, "routes": routes, "operations": operations}
+
+
+def _parse_oidc_discovery(body: str) -> dict[str, Any] | None:
+    """Parse `.well-known/openid-configuration` JSON into issuer + endpoint URLs."""
+    stripped = (body or "").lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        doc = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or not doc.get("issuer"):
+        return None
+    endpoints: dict[str, str] = {}
+    for k, v in doc.items():
+        if isinstance(v, str) and v.startswith(("http://", "https://")) and (k.endswith("_endpoint") or k == "jwks_uri"):
+            endpoints[str(k)] = v
+    if not endpoints:
+        return None
+    return {
+        "issuer": str(doc["issuer"]),
+        "endpoints": endpoints,
+        "grant_types_supported": list(doc.get("grant_types_supported") or [])[:20],
+        "response_types_supported": list(doc.get("response_types_supported") or [])[:20],
+        "scopes_supported": list(doc.get("scopes_supported") or [])[:30],
+    }
+
+
+def _parse_jwks(body: str) -> dict[str, Any] | None:
+    """Parse JWKS JSON (`{"keys": [...]}`) into key metadata."""
+    stripped = (body or "").lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        doc = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("keys"), list):
+        return None
+    keys: list[dict[str, Any]] = []
+    for k in doc["keys"]:
+        if isinstance(k, dict) and k.get("kty"):
+            keys.append(
+                {
+                    "kid": k.get("kid"),
+                    "kty": k.get("kty"),
+                    "alg": k.get("alg"),
+                    "use": k.get("use"),
+                }
+            )
+    if not keys:
+        return None
+    return {"count": len(keys), "keys": keys, "raw": doc}
+
+
+def _parse_xml_sitemap(body: str) -> list[str]:
+    """Parse standard XML `<urlset>` / `<sitemapindex>` and return `<loc>` URLs."""
+    stripped = (body or "").lstrip()
+    if not stripped.startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(stripped)
+    except ET.ParseError:
+        return []
+    tag_low = root.tag.lower()
+    if not (tag_low.endswith("urlset") or tag_low.endswith("sitemapindex")):
+        return []
+    urls: list[str] = []
+    for elem in root.iter():
+        if elem.tag.lower().endswith("loc") and elem.text:
+            u = elem.text.strip()
+            if u.startswith(("http://", "https://")) and u not in urls:
+                urls.append(u)
+    return urls
 
 
 def _run_passive_cmd(
@@ -638,6 +759,11 @@ def _collect_live_stage0_impl(
     discovered_routes: list[str] = []
     discovered_js_urls: list[str] = []
     discovered_forms: list[dict[str, Any]] = []
+    discovered_meta_csrf: list[dict[str, str]] = []
+    parsed_openapi_specs: list[dict[str, Any]] = []
+    oidc_discovery: dict[str, Any] | None = None
+    jwks_metadata: dict[str, Any] | None = None
+    sitemap_urls: list[str] = []
     live_hosts: list[dict[str, Any]] = []
     tech_stack: list[str] = []
     unknowns: list[str] = []
@@ -763,8 +889,16 @@ def _collect_live_stage0_impl(
         # 2. Curated .well-known & API schema probes (strictly scoped, respectful pacing on public hosts)
         captured_pages: list[dict[str, Any]] = []
         pages_dir = shared / "site-repo" / "pages"
+        api_dir = shared / "site-repo" / "api"
 
-        def _save_captured_page(final_u: str, status_code: int, body_text: str, content_type: str = "") -> None:
+        def _save_captured_page(
+            final_u: str,
+            status_code: int,
+            body_text: str,
+            content_type: str = "",
+            *,
+            structured_spec: bool = False,
+        ) -> None:
             if not body_text or len(captured_pages) >= 25:
                 return
             path_part = urlparse(final_u).path or "/"
@@ -774,13 +908,16 @@ def _collect_live_stage0_impl(
             ct_low = content_type.lower()
             if "json" in ct_low or body_text.lstrip().startswith(("{", "[")):
                 ext = ".json"
+            elif path_part.lower().endswith(".xml") or "xml" in ct_low:
+                ext = ".xml"
             elif path_part.lower().endswith(".txt") or "text/plain" in ct_low:
                 ext = ".txt"
             else:
                 ext = ".html"
             base_slug = slug[:80]
             fname = base_slug if base_slug.lower().endswith(ext) else f"{base_slug}{ext}"
-            out_file = safe_write_text(shared, pages_dir / fname, body_text[:131_072], encoding="utf-8", errors="replace")
+            content_to_write = body_text if structured_spec else body_text[:131_072]
+            out_file = safe_write_text(shared, pages_dir / fname, content_to_write, encoding="utf-8", errors="replace")
             captured_pages.append(
                 {
                     "path": path_part,
@@ -810,15 +947,90 @@ def _collect_live_stage0_impl(
                         (str(v) for k, v in (resp.get("headers") or {}).items() if str(k).lower() == "content-type"),
                         "",
                     )
-                    _save_captured_page(wk_url, status, body, ct_hdr)
+                    is_spec = False
+                    openapi_parsed = _parse_openapi_spec(body)
+                    oidc_parsed = None if openapi_parsed else _parse_oidc_discovery(body)
+                    jwks_parsed = None if (openapi_parsed or oidc_parsed) else _parse_jwks(body)
+                    sm_urls = [] if (openapi_parsed or oidc_parsed or jwks_parsed) else _parse_xml_sitemap(body)
+
+                    if openapi_parsed is not None:
+                        is_spec = True
+                        parsed_openapi_specs.append(openapi_parsed)
+                        spec_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", wk_path.strip("/")) or "openapi"
+                        if not spec_slug.lower().endswith(".json"):
+                            spec_slug += ".json"
+                        safe_write_text(shared, api_dir / f"stage0-{spec_slug}", body, encoding="utf-8", errors="replace")
+                        safe_write_text(
+                            shared,
+                            api_dir / "openapi-stage0.json",
+                            json.dumps(
+                                {
+                                    "source_url": wk_url,
+                                    "routes": openapi_parsed["routes"],
+                                    "operations": openapi_parsed["operations"],
+                                },
+                                indent=2,
+                                ensure_ascii=True,
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        for rt in openapi_parsed["routes"]:
+                            if rt not in discovered_routes:
+                                discovered_routes.append(rt)
+                    elif oidc_parsed is not None:
+                        is_spec = True
+                        oidc_discovery = oidc_parsed
+                        safe_write_text(
+                            shared,
+                            api_dir / "oidc-discovery.json",
+                            json.dumps({"source_url": wk_url, **oidc_parsed}, indent=2, ensure_ascii=True) + "\n",
+                            encoding="utf-8",
+                        )
+                        for ep_url in oidc_parsed["endpoints"].values():
+                            if checker.check_url(ep_url).allowed:
+                                ep_path = canonical_path_shape(urlparse(ep_url).path or "/")
+                                if ep_path not in discovered_routes:
+                                    discovered_routes.append(ep_path)
+                    elif jwks_parsed is not None:
+                        is_spec = True
+                        jwks_metadata = {"count": jwks_parsed["count"], "keys": jwks_parsed["keys"]}
+                        safe_write_text(
+                            shared,
+                            api_dir / "jwks.json",
+                            json.dumps({"source_url": wk_url, **jwks_parsed}, indent=2, ensure_ascii=True) + "\n",
+                            encoding="utf-8",
+                        )
+                    elif sm_urls:
+                        is_spec = True
+                        scoped_sm = [u for u in sm_urls if checker.check_url(u).allowed]
+                        for su in scoped_sm:
+                            if su not in sitemap_urls:
+                                sitemap_urls.append(su)
+                            sp = canonical_path_shape(urlparse(su).path or "/")
+                            if sp not in discovered_routes:
+                                discovered_routes.append(sp)
+                            if su not in robots_entrypages and len(robots_entrypages) < 30:
+                                robots_entrypages.append(su)
+                        if scoped_sm:
+                            safe_write_text(
+                                shared,
+                                api_dir / "sitemap-urls.json",
+                                json.dumps({"source_url": wk_url, "count": len(sitemap_urls), "urls": sitemap_urls}, indent=2, ensure_ascii=True) + "\n",
+                                encoding="utf-8",
+                            )
+
+                    _save_captured_page(wk_url, status, body, ct_hdr, structured_spec=is_spec)
                     if wk_path == "/robots.txt":
                         for ep in _extract_entrypage_urls(base, robots_text=body):
                             if checker.check_url(ep).allowed and ep not in robots_entrypages:
                                 robots_entrypages.append(ep)
-                    elif "html" in str(resp.get("content_type") or "").lower() or "<form" in body.lower():
+                    elif not is_spec and ("html" in str(resp.get("content_type") or "").lower() or "<form" in body.lower()):
                         parsed_wk = html_forms.extract_forms_and_links(wk_url, body)
                         if parsed_wk["forms"]:
                             discovered_forms = html_forms.merge_forms(discovered_forms, parsed_wk["forms"])
+                        if parsed_wk.get("meta_csrf"):
+                            discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_wk["meta_csrf"])
                         for lk in parsed_wk["links"]:
                             if checker.check_url(lk).allowed and lk not in robots_entrypages:
                                 robots_entrypages.append(lk)
@@ -951,6 +1163,8 @@ def _collect_live_stage0_impl(
                 parsed_html = html_forms.extract_forms_and_links(final_u, body)
                 if parsed_html["forms"]:
                     discovered_forms = html_forms.merge_forms(discovered_forms, parsed_html["forms"])
+                if parsed_html.get("meta_csrf"):
+                    discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_html["meta_csrf"])
                 for js_u in [*_extract_script_urls(final_u, body), *parsed_html["scripts"]]:
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
                         discovered_js_urls.append(js_u)
@@ -974,6 +1188,8 @@ def _collect_live_stage0_impl(
                         ap = str(frm.get("action_path") or "")
                         if ap and ap not in discovered_routes:
                             discovered_routes.append(ap)
+                if parsed_ep.get("meta_csrf"):
+                    discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed_ep["meta_csrf"])
                 for js_u in [*_extract_script_urls(final_u, body), *parsed_ep["scripts"]]:
                     if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:
                         discovered_js_urls.append(js_u)
@@ -1064,9 +1280,10 @@ def _collect_live_stage0_impl(
         if u not in unknowns:
             unknowns.append(u)
 
-    # Persist extracted HTML forms into `<shared>/site-repo/api/forms.json`
-    forms_path = html_forms.write_forms_artifact(shared, discovered_forms)
+    # Persist extracted HTML forms and meta_csrf into `<shared>/site-repo/api/forms.json`
+    forms_path = html_forms.write_forms_artifact(shared, discovered_forms, meta_csrf=discovered_meta_csrf)
     merged_forms = html_forms.read_forms_artifact(shared)
+    merged_meta_csrf = html_forms.read_meta_csrf_artifact(shared)
 
     # Merge into twin sidecars + write evidence-index.json + compile surface-dossier.md
     program_id = str(p["program_id"])
@@ -1094,6 +1311,11 @@ def _collect_live_stage0_impl(
             "manifest_routes": manifest_routes[:100],
             "forms_count": len(merged_forms),
             "forms_path": str(forms_path),
+            "meta_csrf": merged_meta_csrf,
+            "openapi_specs_count": len(parsed_openapi_specs),
+            **({"oidc_discovery": oidc_discovery} if oidc_discovery else {}),
+            **({"jwks": jwks_metadata} if jwks_metadata else {}),
+            **({"sitemap_urls_count": len(sitemap_urls)} if sitemap_urls else {}),
             "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
             "sinks": sinks[:100],
             "sink_tags": sinks[:100],
@@ -1143,6 +1365,11 @@ def _collect_live_stage0_impl(
         "manifest_routes": len(manifest_routes),
         "forms": len(merged_forms),
         "forms_path": str(forms_path),
+        "meta_csrf": merged_meta_csrf,
+        "openapi_specs": len(parsed_openapi_specs),
+        **({"oidc_discovery": oidc_discovery} if oidc_discovery else {}),
+        **({"jwks": jwks_metadata} if jwks_metadata else {}),
+        "sitemap_urls": len(sitemap_urls),
         "well_known_hits": len(well_known_hits),
         "browser_pages": browser_pages,
         "mirrored_js": len(mirrored_js),

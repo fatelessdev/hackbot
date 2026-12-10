@@ -10,6 +10,7 @@ External binaries degrade gracefully: a missing tool is recorded in `unknowns[]`
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import gzip
@@ -33,12 +34,17 @@ from hackbot.surfaces.web.spa_analyzer import (
 from hackbot.surfaces.web.sweep import receipt_body
 
 if TYPE_CHECKING:  # pragma: no cover
+    from hackbot.gateway.hostexec import ProcResult
     from hackbot.gateway.server import GatewayHandler
     from hackbot.surfaces.web.scope import ScopeChecker
 
 _JS_SUFFIXES = SPA_SOURCE_SUFFIXES
 _MAX_FILES = 400
 _MAX_MIRROR = 50
+_JSLUICE_BATCH_SIZE = spa_analyzer.JSLUICE_BATCH_SIZE
+_JSLUICE_CONCURRENCY = spa_analyzer.JSLUICE_CONCURRENCY
+_JSLUICE_INNER_CONCURRENCY = spa_analyzer.JSLUICE_INNER_CONCURRENCY
+_secret_entry = spa_analyzer.secret_entry
 _SOURCEMAP_LINE_RE = re.compile(r"^[ \t]*//[#@][ \t]*sourceMappingURL=([^\s'\"`]+)", re.M)
 _SOURCEMAP_BLOCK_RE = re.compile(r"/\*[#@][ \t]*sourceMappingURL=([^\s*]+)\s*\*/")
 _MAX_INLINE_SOURCEMAP_BYTES = 8 * 1024 * 1024
@@ -146,6 +152,13 @@ def _handler_offline_runner(handler: "GatewayHandler") -> spa_analyzer.OfflineRu
 
     def _run(wrapped: list[str], env: dict[str, str], timeout_s: float) -> Any:
         return run_coro_blocking(handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s))
+
+    return _run
+
+
+def _handler_offline_runner_async(handler: "GatewayHandler") -> spa_analyzer.AsyncOfflineRunner:
+    async def _run(wrapped: list[str], env: dict[str, str], timeout_s: float) -> "ProcResult":
+        return await handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s)
 
     return _run
 
@@ -304,22 +317,43 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
     }
 
 
-def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+def _persist_extract_outputs(
+    handler: "GatewayHandler",
+    program_id: str,
+    api_paths: list[str],
+    graphql_ops: list[dict[str, str]],
+    sinks: list[dict[str, Any]],
+    shared: Path,
+    idx_path: Path,
+    index_updates: dict[str, Any],
+) -> None:
+    prog = handler.store.get_program(program_id)
+    if prog is not None:
+        resolved_program_id = str(prog["program_id"])
+        if api_paths:
+            handler.store.merge_twin_sidecar(resolved_program_id, "routes", sorted(api_paths))
+        if graphql_ops:
+            handler.store.merge_twin_sidecar(resolved_program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in graphql_ops])
+        if sinks:
+            handler.store.merge_twin_sidecar(resolved_program_id, "sinks", [f"{s['sink']}:{s['count']}" for s in sinks])
+    merge_evidence_index(idx_path, index_updates, root=shared)
+
+
+async def extract_async(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     t = handler.store.get_target(target_id)
     try:
-        base, shared, jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=False)
+        base, shared, _jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=False)
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": f"path rejected: {exc}"}
+    assert t is not None
 
-    analysis = spa_analyzer.analyze_offline_spa(
+    analysis = await spa_analyzer.analyze_offline_spa_async(
         handler.config,
         base,
         pages_dir=shared / "site-repo" / "pages",
-        out_dir=jsdir / "decompiled",
-        run_decompile=False,
         root=shared,
-        runner=_handler_offline_runner(handler),
+        runner=_handler_offline_runner_async(handler),
     )
 
     api_paths = list(analysis["routes"])
@@ -328,39 +362,36 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
     secrets = list(analysis["secrets"])
     unknowns = list(analysis["unknowns"])
 
-    prog = handler.store.get_program(str(t["program_id"]))
-    if prog is not None:
-        program_id = str(prog["program_id"])
-        if api_paths:
-            handler.store.merge_twin_sidecar(program_id, "routes", sorted(api_paths))
-        if graphql_ops:
-            handler.store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in graphql_ops])
-        if sinks:
-            handler.store.merge_twin_sidecar(program_id, "sinks", [f"{s['sink']}:{s['count']}" for s in sinks])
-
     idx_path = shared / "evidence-index.json"
+    index_updates = {
+        "target_id": target_id,
+        "files_scanned": analysis["files_scanned"],
+        "routes": sorted(api_paths)[:100],
+        "manifest_routes": analysis["manifest_routes"][:100],
+        "frameworks": analysis["frameworks"],
+        "urls_count": len(analysis["urls"]),
+        "graphql_ops": [f"{o['type']} {o['name']}" for o in graphql_ops][:100],
+        "sinks": sinks,
+        "sink_tags": analysis["sink_tags"][:100],
+        "sink_categories": sinks[:50],
+        "secrets_count": len(secrets),
+        "secrets": secrets[:50],
+        "wasm_files": analysis["wasm_files"][:50],
+        "wasm_decompiled": analysis["wasm_decompiled"][:50],
+        "event_listeners_count": len(analysis["event_listeners"]),
+        "unknowns": unknowns,
+    }
     try:
-        merge_evidence_index(
+        await asyncio.to_thread(
+            _persist_extract_outputs,
+            handler,
+            str(t["program_id"]),
+            api_paths,
+            graphql_ops,
+            sinks,
+            shared,
             idx_path,
-            {
-                "target_id": target_id,
-                "files_scanned": analysis["files_scanned"],
-                "routes": sorted(api_paths)[:100],
-                "manifest_routes": analysis["manifest_routes"][:100],
-                "frameworks": analysis["frameworks"],
-                "urls_count": len(analysis["urls"]),
-                "graphql_ops": [f"{o['type']} {o['name']}" for o in graphql_ops][:100],
-                "sinks": sinks,
-                "sink_tags": analysis["sink_tags"][:100],
-                "sink_categories": sinks[:50],
-                "secrets_count": len(secrets),
-                "secrets": secrets[:50],
-                "wasm_files": analysis["wasm_files"][:50],
-                "wasm_decompiled": analysis["wasm_decompiled"][:50],
-                "event_listeners_count": len(analysis["event_listeners"]),
-                "unknowns": unknowns,
-            },
-            root=shared,
+            index_updates,
         )
     except SafePathError as exc:
         return {"ok": False, "error": str(exc)}
@@ -381,3 +412,9 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
         "evidence_index": str(idx_path),
         "unknowns": unknowns,
     }
+
+
+def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    from hackbot.gateway.server import run_coro_blocking
+
+    return run_coro_blocking(extract_async(handler, run, payload))

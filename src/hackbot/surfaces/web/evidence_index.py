@@ -38,6 +38,7 @@ _OBJ_LIST_FIELDS: tuple[str, ...] = (
     "well_known_hits",
     "browser_pages",
     "mirrored_js",
+    "meta_csrf",
 )
 
 _SCALAR_FIELDS: tuple[str, ...] = (
@@ -46,11 +47,18 @@ _SCALAR_FIELDS: tuple[str, ...] = (
     "network_enabled",
     "forms_count",
     "forms_path",
+    "openapi_specs_count",
+    "sitemap_urls_count",
     "sourcemaps_unpacked",
     "files_scanned",
     "urls_count",
     "secrets_count",
     "event_listeners_count",
+)
+
+_OPTIONAL_DICT_FIELDS: tuple[str, ...] = (
+    "oidc_discovery",
+    "jwks",
 )
 
 _LIST_CAPS: dict[str, int] = {
@@ -71,6 +79,7 @@ _LIST_CAPS: dict[str, int] = {
     "well_known_hits": 100,
     "browser_pages": 100,
     "mirrored_js": 200,
+    "meta_csrf": 50,
     "jsluice_urls": 200,
     "unknowns": 100,
 }
@@ -91,6 +100,9 @@ def empty_evidence_index() -> dict[str, Any]:
         "manifest_routes": [],
         "forms_count": 0,
         "forms_path": None,
+        "meta_csrf": [],
+        "openapi_specs_count": 0,
+        "sitemap_urls_count": 0,
         "graphql_ops": [],
         "whitebox_leads": [],
         "sinks": [],
@@ -204,6 +216,11 @@ def _merge_dicts(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
         cur = existing.get(key) if isinstance(existing.get(key), list) else []
         inc = patch.get(key) if isinstance(patch.get(key), list) else []
         merged[key] = _dedupe_obj_list(cur, inc, cap=_LIST_CAPS[key])
+
+    for key in _OPTIONAL_DICT_FIELDS:
+        val = patch.get(key) if isinstance(patch.get(key), dict) and patch.get(key) else existing.get(key)
+        if isinstance(val, dict) and val:
+            merged[key] = val
 
     merged["generated_at"] = utc_now_iso()
     return merged
