@@ -352,6 +352,9 @@ def test_proxy_3_strike_expiry_auto_pauses_and_ignores_unauth_and_auth_override(
 
         assert store.get_session(tid, "user_a")["status"] == "expired"
         assert store.get_target(tid)["status"] == "paused"
+        assert [r["scope_key"] for r in store.list_open_lockouts(tid, kind="session_expired")] == ["user_a"]
+        assert len(store.list_open_lockouts(tid, kind="paused")) == 1
+        assert "user_a session expired" in store.latest_pause_reason(tid)
 
         snap = hq.snapshot(store, tmp_cfg)
         waiting_kinds = {(w["kind"], w["target"]) for w in snap["waiting"]}
@@ -374,10 +377,9 @@ def test_hq_stdin_credential_refresh_never_leaks_secrets_and_resumes_target(
         secret_bearer = "super_secret_bearer_val_888"
         srv.valid_token = secret_bearer
 
-        # Simulate expired session + paused target.
+        # Simulate expired session + paused target via SQLite target_lockouts.
         store.save_session(tid, "user_a", cookies={"session_id": "old_cookie", "csrf": "keep_csrf"}, status="expired")
-        store.set_target_status(tid, "paused")
-        hq.record_target_pause(tmp_cfg, tid, "user_a session expired after 3 auth failures")
+        store.pause_target(tid, "user_a session expired after 3 auth failures", scope_key="user_a")
 
         # Verify target_detail exposes sessions & paused reason with ZERO raw secret values.
         detail_before = hq.target_detail(store, tid, tmp_cfg)

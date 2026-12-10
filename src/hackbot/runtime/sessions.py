@@ -974,10 +974,13 @@ def handle_session_expired(
     *,
     streak: int = 3,
     via: str = "proxy",
+    status: int | None = None,
+    path_shape: str = "",
     reauth_coordinator: SessionReauthCoordinator | None = None,
     clear_streak_cb: Callable[[str, str], None] | None = None,
+    notifier: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> str:
-    """Runtime expiry handler: run opt-in reauth hook if configured, else mark actor expired and auto-pause ONLY when all configured authenticated actors are expired."""
+    """Runtime expiry handler: run opt-in reauth hook if configured, else mark actor expired, open a `session_expired` lockout, and auto-pause ONLY when all configured authenticated actors are expired."""
     norm_actor = str(actor or "").strip().lower()
     if norm_actor in ("direct", "unauth") or norm_actor.startswith("auth_"):
         return ""
@@ -993,8 +996,17 @@ def handle_session_expired(
         if reauth_res.get("ok"):
             return f"{norm_actor} session refreshed via reauth hook"
 
-    reason = f"{norm_actor} session expired after {streak} auth failures"
+    if status is not None and path_shape:
+        reason = f"{norm_actor} session expired after {streak} auth failures (HTTP {status} on {path_shape})"
+    else:
+        reason = f"{norm_actor} session expired after {streak} auth failures"
     store.set_session_status(target_id, norm_actor, "expired")
+    store.open_lockout(
+        target_id,
+        "session_expired",
+        scope_key=norm_actor,
+        reason=reason,
+    )
 
     # Only auto-pause when ALL configured authenticated actors for this target are expired.
     # Never pause while a healthy secondary actor can still test.
@@ -1023,24 +1035,39 @@ def handle_session_expired(
             "healthy_actors": healthy_remaining,
         },
     )
+    if notifier is not None:
+        try:
+            notifier(
+                "Hackbot Session Expired",
+                {
+                    "target_id": target_id,
+                    "actor": norm_actor,
+                    "status": status,
+                    "path": path_shape,
+                    "streak": streak,
+                    "source": via,
+                    "paused": should_pause,
+                },
+            )
+        except Exception as exc:
+            log.warning("session_expired_notify_failed target=%s actor=%s error=%s", target_id, norm_actor, exc)
 
     if should_pause:
         t = store.get_target(target_id)
-        if t is not None and str(t["status"]) not in ("paused", "done"):
-            store.set_target_status(target_id, "paused")
-            store.append_event(
-                "target_paused",
-                {
-                    "target_id": target_id,
-                    "why": reason,
-                    "actor": norm_actor,
-                    "reason_kind": "session_expired",
-                    "via": via,
-                },
-            )
-        from hackbot.runtime import hq
-
-        hq.record_target_pause(cfg, target_id, reason)
+        if t is not None and str(t["status"]) != "done":
+            was_paused = str(t["status"]) == "paused"
+            store.pause_target(target_id, reason, scope_key=norm_actor)
+            if not was_paused:
+                store.append_event(
+                    "target_paused",
+                    {
+                        "target_id": target_id,
+                        "why": reason,
+                        "actor": norm_actor,
+                        "reason_kind": "session_expired",
+                        "via": via,
+                    },
+                )
         log.warning("session_expired_auto_pause target=%s actor=%s streak=%d via=%s", target_id, norm_actor, streak, via)
     else:
         log.warning(

@@ -586,7 +586,8 @@ def evaluate_web_hunter_steer(
         return None
     run_start_iso = _iso_from_ts(run_start_ts)
     now_iso = _iso_from_ts(now)
-    elapsed_s = now - run_start_ts
+    locked_s = store.total_locked_seconds(tid, run_start_ts, now)
+    elapsed_s = max(0.0, (now - run_start_ts) - locked_s)
     from hackbot.core.util import resolve_hunt_budget_minutes
 
     resolved_budget = resolve_hunt_budget_minutes(cfg)
@@ -981,9 +982,11 @@ def evaluate_web_hunter_steer(
     # ------------------------------------------------------------------ 3. Stalled progress / unfiled-findings checkpoint
     last_cp_ts = float(state.get("last_checkpoint_ts") or run_start_ts)
     last_cp_obs = int(state.get("last_checkpoint_obs") or 0)
+    cp_locked_s = store.total_locked_seconds(tid, last_cp_ts, now)
+    cp_active_s = max(0.0, (now - last_cp_ts) - cp_locked_s)
     if (
         elapsed_s >= CHECKPOINT_MIN_ELAPSED_SECONDS
-        and (now - last_cp_ts) >= CHECKPOINT_MIN_ELAPSED_SECONDS
+        and cp_active_s >= CHECKPOINT_MIN_ELAPSED_SECONDS
         and (total_obs - last_cp_obs) >= CHECKPOINT_MIN_OBS
     ):
         cp_since_ts = max(run_start_ts, now - CHECKPOINT_MIN_ELAPSED_SECONDS)

@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -78,6 +79,7 @@ def record_web_verdict(
     report: tuple[str, str] | None = None,
     filing: tuple[str, str | None] | None = None,
     auto_submit_minutes: int = 10,
+    notifier: Callable[[str, dict[str, Any]], Any] | None = None,
     **fields: object,
 ) -> tuple[str, pipeline.Route]:
     """Record a web role's verdict (Template 1 routing: Plane B `web_deep` / `chainer` skips
@@ -184,7 +186,7 @@ def record_web_verdict(
                 self_proved=bool(route.self_proved),
                 auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
             )
-            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
+            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""), notifier=notifier)
     same_family_gate = False
     if role == "final_gate":
         fg_fam = str(run["model_family"] or "").strip().lower()
@@ -424,11 +426,17 @@ def _build_final_gate_evidence_pack(
                         parts.append(f"{name}=[REDACTED]")
                 out[k] = "; ".join(parts) if parts else "[REDACTED]"
             elif kl == "set-cookie":
-                segs = sv.split(";")
-                first_name, eq, _val = segs[0].strip().partition("=")
-                attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
-                red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
-                out[k] = f"{red}; {attrs}" if attrs else red
+                def _redact_one_sc(raw_sc: str) -> str:
+                    segs = raw_sc.split(";")
+                    first_name, eq, _val = segs[0].strip().partition("=")
+                    attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
+                    red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
+                    return f"{red}; {attrs}" if attrs else red
+
+                if isinstance(v, list):
+                    out[k] = [_redact_one_sc(str(item)) for item in v]
+                else:
+                    out[k] = _redact_one_sc(sv)
             elif kl in ("authorization", "proxy-authorization"):
                 parts = sv.strip().split(None, 1)
                 out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"

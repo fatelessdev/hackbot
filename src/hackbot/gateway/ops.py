@@ -56,7 +56,7 @@ LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race",
 # `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
 _NETWORK_SYNC_OPS: frozenset[str] = frozenset({
     "sweep", "probe", "crawl",
-    "js_mirror", "js_decompile", "js_extract",
+    "js_mirror", "js_decompile",
     "oob_new", "oob_poll", "oob_list",
 })
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
@@ -730,6 +730,7 @@ class V7Ops:
                     report=report,
                     filing=filing,
                     auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                    notifier=self.notifier,
                     **fields,
                 )
             except pipeline.VerdictRefused as exc:
@@ -861,6 +862,7 @@ class V7Ops:
                 report=report,
                 filing=filing,
                 auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                notifier=self.notifier,
                 **fields,
             )
         except pipeline.VerdictRefused as exc:

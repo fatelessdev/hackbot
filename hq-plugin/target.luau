@@ -20,6 +20,13 @@ local status = require("@ds/status")
 -- An agent this quiet is worth a look (Hackbot nudges, then replaces it, on its own).
 local QUIET = 600
 local WORKING = { proving = true, checking = true, tiebreak = true } :: { [string]: boolean }
+local SEV_ORDER = { "critical", "high", "medium", "low" }
+local SEV_RANK = { critical = 0, high = 1, medium = 2, low = 3 } :: { [string]: number }
+local SORT_MODES = {
+	{ key = "stage", label = "Stage" },
+	{ key = "severity", label = "Severity" },
+	{ key = "age", label = "Newest" },
+}
 
 return function(zeron: any, hb: any, P: any): any
 	-- A verdict as a chip: "Agent 2: proved", coloured only when it proved.
@@ -43,6 +50,11 @@ return function(zeron: any, hb: any, P: any): any
 		local err = ui.use_state(nil :: string?)
 		local tab = ui.use_state("candidates")
 		local only = ui.use_state(nil :: string?)
+		local sev_filter = ui.use_state(nil :: string?)
+		local query = ui.use_state("")
+		local sort_by = ui.use_state("stage")
+		local selected = ui.use_state({} :: { [number]: boolean })
+		local bulk_dismissing = ui.use_state(false)
 		local note = ui.use_state("")
 		local busy = ui.use_state(false)
 		local exporting = ui.use_state(false)
@@ -118,77 +130,397 @@ return function(zeron: any, hb: any, P: any): any
 			return props.row() or {}
 		end
 
+		local function toggle_select(cid: number)
+			local cur = selected:peek()
+			local next_sel: { [number]: boolean } = {}
+			for k, v in cur do
+				next_sel[k] = v
+			end
+			if next_sel[cid] then
+				next_sel[cid] = nil
+			else
+				next_sel[cid] = true
+			end
+			selected:set(next_sel)
+		end
+		local function clear_selection()
+			selected:set({})
+			bulk_dismissing:set(false)
+		end
+		local function selected_ids(): { number }
+			local out: { number } = {}
+			for cid, on in selected:get() do
+				if on then
+					table.insert(out, cid)
+				end
+			end
+			table.sort(out)
+			return out
+		end
+		local function run_bulk(action: string, reason: string?)
+			local ids = selected_ids()
+			if #ids == 0 or busy:peek() then
+				return
+			end
+			local args: { string } = { "hq", "bulk", action }
+			if reason and string.match(reason, "%S") then
+				table.insert(args, "--reason")
+				table.insert(args, reason)
+			end
+			for _, cid in ids do
+				table.insert(args, tostring(cid))
+			end
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					local n = if type(data.updated) == "table" then #data.updated else #ids
+					clear_selection()
+					zeron.toast(`Updated {P.count(n, "candidate")}`)
+					load()
+					props.changed()
+				else
+					zeron.toast(why or "That didn't work")
+				end
+			end)
+		end
+		local function export_selected()
+			local ids = selected_ids()
+			if #ids == 0 or busy:peek() then
+				return
+			end
+			local args: { string } = { "hq", "export", "--format", "markdown" }
+			for _, cid in ids do
+				table.insert(args, "--cand-id")
+				table.insert(args, tostring(cid))
+			end
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data and type(data.content) == "string" then
+					local copied = pcall(ui.clipboard.write, data.content)
+					zeron.toast(if copied then `Copied {P.count(#ids, "redacted report")}` else "Exported, but clipboard write failed")
+				else
+					zeron.toast(why or "Export failed")
+				end
+			end)
+		end
+
 		local function candidate(c0: any, _i: number, now: any): Node
-			return ui.column {
+			local cid = tonumber(c0.id) or 0
+			local function is_checked(): boolean
+				return selected:get()[cid] == true
+			end
+			return ui.row {
 				w_full = true,
-				gap = "$space.2",
+				gap = "$space.3",
 				px = "$space.4",
 				py = "$space.3",
-				cursor = "pointer",
+				items = "start",
 				hover = { bg = "$hover" },
-				on_click = function()
-					props.finding(c0.id)
-				end,
-				ui.row {
-					w_full = true,
-					gap = "$space.3",
-					items = "start",
-					ui.column {
-						grow = 1,
-						basis = 0,
-						min_w = 0,
-						gap = "$zeron.space.hair",
-						P.name_text(c0.title),
-						Text { P.join { table.concat(c0.where, ", "), `by {c0.by}` }, literal = true, style = "caption", tone = "tertiary", wrap = true },
-					},
+				ui.div {
+					id = `hackbot-hq-select-{cid}`,
+					role = "checkbox",
+					label = `Select candidate {cid}`,
+					focusable = true,
+					shrink = 0,
+					w = 18,
+					h = 18,
+					mt = 2,
+					rounded = "$radius.sm",
+					border = 1,
+					items = "center",
+					justify = "center",
+					cursor = "pointer",
+					border_color = function(): string
+						return if is_checked() then P.YOU else "$text.disabled"
+					end,
+					bg = function(): string
+						return if is_checked() then P.YOU else "#00000000"
+					end,
+					on_click = function()
+						toggle_select(cid)
+					end,
+					ui.show(is_checked, P.glyph("check", "$text.primary", 12)),
+				},
+				ui.column {
+					grow = 1,
+					basis = 0,
+					min_w = 0,
+					gap = "$space.2",
+					cursor = "pointer",
+					on_click = function()
+						props.finding(c0.id)
+					end,
 					ui.row {
-						shrink = 0,
-						gap = "$zeron.space.tight",
-						items = "center",
-						ui.show(function(): boolean
-							return WORKING[now:get().status] == true
-						end, P.ring(12)),
-						ui.text {
-							function(): string
-								return now:get().stage
-							end,
-							text_size = "$font.size.sm",
-							line_height = "$font.line.md",
-							color = function(): string
-								local st = now:get().status
-								return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
-							end,
+						w_full = true,
+						gap = "$space.3",
+						items = "start",
+						ui.column {
+							grow = 1,
+							basis = 0,
+							min_w = 0,
+							gap = "$zeron.space.hair",
+							ui.row {
+								w_full = true,
+								gap = "$space.2",
+								items = "center",
+								flex_wrap = true,
+								ui.presence(function(): string
+									return tostring(now:get().severity or "")
+								end, function(sev: string): Node
+									if sev == "" then
+										return ui.div {}
+									end
+									return Badge { P.SEVERITY[sev] or sev, tone = P.severity_tone(sev) :: any }
+								end),
+								P.name_text(c0.title),
+							},
+							Text { P.join { table.concat(c0.where, ", "), `by {c0.by}`, P.ago(c0.age) }, literal = true, style = "caption", tone = "tertiary", wrap = true },
+						},
+						ui.row {
+							shrink = 0,
+							gap = "$zeron.space.tight",
+							items = "center",
+							ui.show(function(): boolean
+								return WORKING[now:get().status] == true
+							end, P.ring(12)),
+							ui.text {
+								function(): string
+									return now:get().stage
+								end,
+								text_size = "$font.size.sm",
+								line_height = "$font.line.md",
+								color = function(): string
+									local st = now:get().status
+									return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
+								end,
+							},
 						},
 					},
+					ui.presence(function(): string
+						local key: { string } = {}
+						for _, v in now:get().verdicts do
+							table.insert(key, `{v.who}:{v.verdict}:{v.rule}`)
+						end
+						return table.concat(key, "|")
+					end, function(key: string): Node
+						if key == "" then
+							return ui.div {}
+						end
+						local out: { Node } = {}
+						for _, v in now:peek().verdicts do
+							table.insert(out, chip(v))
+						end
+						return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
+					end, { w_full = true }),
 				},
-				ui.presence(function(): string
-					local key: { string } = {}
-					for _, v in now:get().verdicts do
-						table.insert(key, `{v.who}:{v.verdict}:{v.rule}`)
-					end
-					return table.concat(key, "|")
-				end, function(key: string): Node
-					if key == "" then
-						return ui.div {}
-					end
-					local out: { Node } = {}
-					for _, v in now:peek().verdicts do
-						table.insert(out, chip(v))
-					end
-					return ui.row { w_full = true, gap = "$zeron.space.tight", flex_wrap = true, table.unpack(out) }
-				end, { w_full = true }),
 			}
 		end
 
 		local candidates = ui.computed(function(): { any }
 			local out: { any } = {}
+			local st_f = only:get()
+			local sev_f = sev_filter:get()
+			local q = string.lower(query:get() or "")
 			for _, c in (d:get() or { candidates = {} }).candidates do
-				if only:get() == nil or c.status == only:get() then
+				local ok = true
+				if st_f ~= nil and c.status ~= st_f then
+					ok = false
+				end
+				if ok and sev_f ~= nil and (c.severity or "") ~= sev_f then
+					ok = false
+				end
+				if ok and q ~= "" then
+					local hay = string.lower(`{c.title or ""} {table.concat(c.where or {}, " ")} {c.by or ""}`)
+					if string.find(hay, q, 1, true) == nil then
+						ok = false
+					end
+				end
+				if ok then
 					table.insert(out, c)
 				end
 			end
+			local mode = sort_by:get()
+			if mode == "severity" then
+				table.sort(out, function(a: any, b: any): boolean
+					local ra = SEV_RANK[a.severity or ""] or 9
+					local rb = SEV_RANK[b.severity or ""] or 9
+					if ra ~= rb then
+						return ra < rb
+					end
+					return (tonumber(a.id) or 0) > (tonumber(b.id) or 0)
+				end)
+			elseif mode == "age" then
+				table.sort(out, function(a: any, b: any): boolean
+					local aa = tonumber(a.age) or 999999999
+					local ab = tonumber(b.age) or 999999999
+					if aa ~= ab then
+						return aa < ab
+					end
+					return (tonumber(a.id) or 0) > (tonumber(b.id) or 0)
+				end)
+			end
 			return out
 		end)
+
+		local function filter_bar(): Node
+			local sev_links: { Node } = {
+				P.link {
+					id = "hackbot-hq-sev-all",
+					label = "All severities",
+					on_click = function()
+						sev_filter:set(nil)
+					end,
+					ui.text {
+						"All severities",
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = function(): string
+							return if sev_filter:get() == nil then "$text.primary" else "$text.tertiary"
+						end,
+					},
+				},
+			}
+			for _, sev in SEV_ORDER do
+				table.insert(sev_links, P.link {
+					id = `hackbot-hq-sev-{sev}`,
+					label = P.SEVERITY[sev] or sev,
+					on_click = function()
+						sev_filter:set(if sev_filter:peek() == sev then nil else sev)
+					end,
+					ui.text {
+						P.SEVERITY[sev] or sev,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = function(): string
+							return if sev_filter:get() == sev then "$text.primary" else "$text.tertiary"
+						end,
+					},
+				})
+			end
+			local sort_btns: { Node } = {}
+			for _, m in SORT_MODES do
+				table.insert(sort_btns, P.link {
+					id = `hackbot-hq-sort-{m.key}`,
+					label = `Sort by {m.label}`,
+					on_click = function()
+						sort_by:set(m.key)
+					end,
+					ui.text {
+						m.label,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = function(): string
+							return if sort_by:get() == m.key then "$text.primary" else "$text.tertiary"
+						end,
+					},
+				})
+			end
+			return ui.column {
+				w_full = true,
+				gap = "$space.2",
+				ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					TextField { id = "hackbot-hq-search", value = query, placeholder = "Search title, location, or reporter…", grow = 1, w_full = true },
+				},
+				ui.row {
+					w_full = true,
+					gap = "$space.3",
+					items = "center",
+					flex_wrap = true,
+					ui.row { grow = 1, min_w = 0, gap = "$space.3", flex_wrap = true, table.unpack(sev_links) },
+					ui.row { shrink = 0, gap = "$space.2", items = "center", Text { "Sort:", style = "caption", tone = "tertiary" }, table.unpack(sort_btns) },
+				},
+			}
+		end
+
+		local function bulk_bar(): Node
+			return ui.show(function(): boolean
+				return #selected_ids() > 0
+			end, ui.column {
+				w_full = true,
+				gap = "$space.2",
+				px = "$space.3",
+				py = "$space.2",
+				rounded = "$radius.md",
+				bg = "$zeron.secondary.bg",
+				ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					Text {
+						function(): string
+							return P.count(#selected_ids(), "selected")
+						end,
+						style = "caption",
+						tone = "primary",
+						grow = 1,
+					},
+					Button {
+						"Select all",
+						tone = "ghost",
+						size = "sm",
+						on_click = function()
+							local all: { [number]: boolean } = {}
+							for _, c in candidates:peek() do
+								local cid = tonumber(c.id)
+								if cid then
+									all[cid] = true
+								end
+							end
+							selected:set(all)
+						end,
+					},
+					Button {
+						"Clear",
+						tone = "ghost",
+						size = "sm",
+						on_click = clear_selection,
+					},
+					Button {
+						"Hold",
+						id = "hackbot-hq-bulk-hold",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							run_bulk("hold", nil)
+						end,
+					},
+					Button {
+						"Dismiss…",
+						id = "hackbot-hq-bulk-dismiss",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							bulk_dismissing:set(not bulk_dismissing:peek())
+						end,
+					},
+					Button {
+						"Export",
+						id = "hackbot-hq-bulk-export",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = export_selected,
+					},
+				},
+				P.Ask {
+					open = bulk_dismissing,
+					placeholder = `Why aren't these bugs? Agents on {props.id} will read this.`,
+					send = "Dismiss selected",
+					busy = is_busy,
+					on_send = function(text: string)
+						run_bulk("dismiss", text)
+					end,
+				},
+			})
+		end
 
 		-- The legend, which is the filter: every status there is any of.
 		local function legend(): Node
@@ -809,13 +1141,16 @@ return function(zeron: any, hb: any, P: any): any
 					end
 					return ui.column {
 						w_full = true,
+						gap = "$space.3",
+						filter_bar(),
+						bulk_bar(),
 						Settings.Each(candidates, candidate, { key = function(c: any): any
 							return c.id
 						end }),
 						ui.show(function(): boolean
 							return #candidates:get() == 0
 						end, Settings.Group { Settings.Row { label = function(): string
-							return if only:get() then "None like that" else "No candidates yet"
+							return if only:get() or sev_filter:get() or (query:get() or "") ~= "" then "None like that" else "No candidates yet"
 						end, description = "The scout lists what looks wrong as it reads." } }),
 					}
 				end, { w_full = true }),

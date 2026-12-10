@@ -21,10 +21,10 @@ from typing import Any
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import is_anti_ai_eligible
+from hackbot.core.notify import dispatch_webhooks_async
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
-from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
 from hackbot.runtime.runner import Launcher
@@ -186,7 +186,7 @@ class Orchestrator:
         target_ids: list[str] | None = None,
         max_parallel: int = 1,
         follow_hq: bool = False,
-        notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        notifier: Callable[[str, dict[str, Any]], Any] | None = None,
         filer: gate.Filer | None = None,
     ) -> None:
         self.store = store
@@ -197,7 +197,7 @@ class Orchestrator:
         self.hunting = True
         self.auto_submit = False
         self.max_parallel = max_parallel
-        self.notifier = notifier or (lambda t, d: send_discord_webhook(self.cfg.discord_webhook_url, t, d))
+        self.notifier = notifier or (lambda t, d: dispatch_webhooks_async(self.cfg, t, d, store=self.store))
         self.filer = filer or gate.Filer(
             store,
             self.cfg,
@@ -225,8 +225,12 @@ class Orchestrator:
         self._recovered = False
         self._web_proxies: dict[str, Any] = {}
         self._proxy_wrapup_deadlines: dict[str, float] = {}
-        self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
+
+    @property
+    def paused_why(self) -> dict[str, str]:
+        """Current pause reasons backed directly by SQLite `target_lockouts` (single source of truth)."""
+        return self.store.paused_reasons()
 
     def _hydrate_sync_state(self) -> None:
         for run in self.store.list_runs(status="running"):
@@ -268,13 +272,7 @@ class Orchestrator:
             self._recover_starts()
             self._recovered = True
         self._follow()
-        disk_paused = hq.read_heartbeat(self.cfg).get("paused")
-        if isinstance(disk_paused, dict):
-            for tid, reason in disk_paused.items():
-                if reason and not self.paused_why.get(str(tid)):
-                    self.paused_why[str(tid)] = str(reason)
-        paused = {str(t["target_id"]): self.paused_why.get(str(t["target_id"]), "") for t in self.store.list_targets(status="paused")}
-        hq.write_heartbeat(self.cfg, paused=paused)
+        hq.write_heartbeat(self.cfg)
         # §3.7 #9: skip `list_sessions()` when paused with 0 active runs.
         active_runs = self.store.list_runs(status="running")
         if not self.hunting and not active_runs:
@@ -303,7 +301,7 @@ class Orchestrator:
         now = hq.read_settings(self.cfg)
         if now["retry"] != self._retry:
             self._retry = now["retry"]
-            self.resume()
+            self.resume(target_id=now.get("retry_target"))
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
 
@@ -499,15 +497,22 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
-    def resume(self) -> None:
-        """HQ's "Try again": paused targets go on where they stopped via their SurfaceDriver."""
-        for t in self.store.list_targets(status="paused"):
+    def resume(self, target_id: str | None = None) -> None:
+        """HQ's "Try again": dispatch paused target(s) through `SurfaceDriver.resume_target()`."""
+        clean_tid = (target_id or "").strip() or None
+        if clean_tid is not None:
+            t = self.store.get_target(clean_tid)
+            if t is None or str(t["status"]) != "paused":
+                return
+            targets = [t]
+        else:
+            targets = self.store.list_targets(status="paused")
+        for t in targets:
             tid = str(t["target_id"])
             surface = str(t["surface_type"])
             if not has_driver(surface):
                 continue
-            if driver_for(surface).resume_target(self, tid):
-                hq.clear_target_pause(self.cfg, tid)
+            driver_for(surface).resume_target(self, tid)
 
     async def _check_runtime_health(self) -> None:
         """Verify surface runtime health (e.g., live scope proxy) for every active target."""
@@ -528,8 +533,7 @@ class Orchestrator:
     def _pause(self, target_id: str, why: str) -> None:
         """Never switch models quietly after a failure (a quota, a provider error): stop the target and say so."""
         log.error("target_paused target=%s why=%s", target_id, why)
-        self.store.set_target_status(target_id, "paused")
-        self.paused_why[target_id] = why
+        self.store.pause_target(target_id, why)
         self.store.append_event("target_paused", {"target_id": target_id, "why": why})
         self.notifier("Hackbot paused a target", {"target_id": target_id, "why": why})
 

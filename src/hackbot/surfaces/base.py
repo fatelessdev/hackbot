@@ -166,3 +166,7 @@ class SurfaceDriver(Protocol):
     def remove_workcopies(self, cfg: "HackbotConfig", target_id: str) -> None:
         """Clean up transient per-candidate working directories when target finishes."""
         ...
+
+    def proxy_control_paths(self, cfg: "HackbotConfig", target_id: str) -> tuple[Path, Path] | None:
+        """Return host-only `(control_socket_path, control_token_path)` if this surface runs a scope proxy, else None."""
+        ...

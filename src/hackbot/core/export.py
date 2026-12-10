@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,7 @@ def load_export_records(
     *,
     target_id: str | None = None,
     cand_id: int | None = None,
+    cand_ids: Sequence[int] | None = None,
     operator_status: str | None = None,
     neon_verdict: str | None = None,
     min_severity: str | None = None,
@@ -75,13 +77,21 @@ def load_export_records(
     norm_min_sev = _normalize_filter_severity(min_severity)
     norm_status = str(operator_status).strip().lower() if operator_status else None
     norm_verdict = str(neon_verdict).strip().upper() if neon_verdict else None
+    allowed_cids: set[int] | None = None
+    if cand_ids is not None:
+        allowed_cids = {int(c) for c in cand_ids}
+    if cand_id is not None:
+        if allowed_cids is None:
+            allowed_cids = {int(cand_id)}
+        else:
+            allowed_cids.add(int(cand_id))
 
     rows = store.list_reports(target_id=target_id, operator_status=norm_status)
     records: list[dict[str, Any]] = []
 
     for rep in rows:
         cid = int(rep["cand_id"])
-        if cand_id is not None and cid != int(cand_id):
+        if allowed_cids is not None and cid not in allowed_cids:
             continue
         rep_verdict = str(rep["neon_verdict"] or "").upper()
         if norm_verdict is not None and rep_verdict != norm_verdict:
@@ -551,6 +561,7 @@ def export_reports(
     output: str | Path | None = None,
     target_id: str | None = None,
     cand_id: int | None = None,
+    cand_ids: Sequence[int] | None = None,
     operator_status: str | None = None,
     neon_verdict: str | None = None,
     min_severity: str | None = None,
@@ -569,6 +580,7 @@ def export_reports(
         store,
         target_id=target_id,
         cand_id=cand_id,
+        cand_ids=cand_ids,
         operator_status=operator_status,
         neon_verdict=neon_verdict,
         min_severity=min_severity,
