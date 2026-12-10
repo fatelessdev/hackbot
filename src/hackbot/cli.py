@@ -1191,17 +1191,17 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
 
     # sweep
-    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, or workflow sweep")
+    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, cache, or workflow sweep")
     sw.add_argument(
         "target",
         nargs="?",
         default="",
-        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
+        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence, cache-poison, cache-deception; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
     )
     sw.add_argument(
         "--mode",
         default="id_swap",
-        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow"),
+        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow", "cache-poison", "cache-deception"),
     )
     sw.add_argument("-X", "--method", default="GET")
     sw.add_argument("--actor-owner", "--actor", dest="actor_owner", default="user_a")
