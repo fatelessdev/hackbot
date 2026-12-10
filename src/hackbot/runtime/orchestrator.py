@@ -21,9 +21,9 @@ from typing import Any
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import is_anti_ai_eligible
-from hackbot.core.paths import notes_path, work_path
+from hackbot.core.paths import notes_path, safe_write_text, work_path
 from hackbot.core.store import HuntStore
-from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
@@ -244,10 +244,11 @@ class Orchestrator:
                     int(run["unattended_count"] or 0),
                     _ts(str(run["unattended_at"])) if run["unattended_at"] else 0.0,
                 )
-            if run["watchdog_state_json"]:
-                parsed = safe_json_loads(str(run["watchdog_state_json"]), {})
-                if isinstance(parsed, dict):
-                    self._web_watchdog_state[rid] = parsed
+            raw_wd = run["watchdog_state_json"] if "watchdog_state_json" in run.keys() else None
+            if raw_wd:
+                parsed_wd = safe_json_loads(str(raw_wd), {})
+                if isinstance(parsed_wd, dict) and parsed_wd:
+                    self._web_watchdog_state[rid] = parsed_wd
 
     # ------------------------------------------------------------ loop
     async def run_forever(self, interval_s: float = 10.0) -> None:
@@ -963,7 +964,7 @@ class Orchestrator:
         try:
             watchdog = load_surface_module("web", "watchdog")
             state = self._web_watchdog_state.setdefault(rid, {})
-            before_json = json.dumps(state, sort_keys=True, default=str)
+            before_json = safe_json_dumps(state)
 
             # Always resolve & persist Droid's async session_id (`harnessSessionId` / `.settings.json`) for live telemetry.
             await self._ensure_run_session_id(run)
@@ -972,7 +973,7 @@ class Orchestrator:
             gone = watchdog.is_target_gone_410(self.store, tid, now=now)
             if gone is not None and not state.get("gone_410_paused"):
                 state["gone_410_paused"] = True
-                self.store.update_run_sync(rid, watchdog_state_json=json.dumps(state, sort_keys=True, default=str))
+                self.store.set_run_watchdog_state(rid, state)
                 paths_str = ", ".join(gone["distinct_paths"][:4])
                 self._pause(tid, f"target_gone_410: {gone['consecutive_410']} consecutive HTTP 410 Gone across {paths_str}")
                 self.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
@@ -987,20 +988,46 @@ class Orchestrator:
                 return
 
             decision = watchdog.evaluate_web_hunter_steer(self.store, self.cfg, run, now=now, state=state)
-            after_json = json.dumps(state, sort_keys=True, default=str)
-            if after_json != before_json:
-                self.store.update_run_sync(rid, watchdog_state_json=after_json)
-            if decision is None:
+            if decision is not None:
+                trigger, prompt = decision
+                self.store.set_run_watchdog_state(rid, state)
+                await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
+                self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
+                self.store.append_event(
+                    "hunter_steered",
+                    {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
+                )
+                log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
                 return
-            trigger, prompt = decision
 
-            await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
-            self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
-            self.store.append_event(
-                "hunter_steered",
-                {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
-            )
-            log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
+            handoff_note = watchdog.should_escalate_unrecovered_fixation(self.store, run, now=now, state=state)
+            if safe_json_dumps(state) != before_json:
+                self.store.set_run_watchdog_state(rid, state)
+            if handoff_note is not None:
+                state["escalated"] = True
+                self.store.set_run_watchdog_state(rid, state)
+                t_row = self.store.get_target(tid)
+                if t_row is not None and t_row["shared_folder"]:
+                    with contextlib.suppress(OSError):
+                        sf = Path(str(t_row["shared_folder"]))
+                        sf.mkdir(parents=True, exist_ok=True)
+                        safe_write_text(sf, "watchdog-handoff.md", handoff_note + "\n")
+                self.store.append_event(
+                    "watchdog_escalated",
+                    {
+                        "run_id": rid,
+                        "target_id": tid,
+                        "role": role,
+                        "steer_count": int(state.get("steer_count") or 0),
+                        "consecutive_unrecovered_steers": int(state.get("consecutive_unrecovered_steers") or 0),
+                    },
+                )
+                log.warning("watchdog_escalated target=%s run=%s role=%s — rotating session", tid, rid, role)
+                await self.replace(
+                    run,
+                    f"exhausted {int(state.get('consecutive_unrecovered_steers') or 0)} unrecovered fixation steers; ruled-out handoff written to watchdog-handoff.md",
+                )
+                return
         except Exception as exc:
             log.warning("hunter_steer_failed run=%s error=%s", rid, exc)
 

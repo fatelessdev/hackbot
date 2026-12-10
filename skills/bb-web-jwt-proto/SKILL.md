@@ -9,8 +9,8 @@ enabled: true
 # `bb-web-jwt-proto` — Offline JWT/JOSE, Protobuf & WASM Micro-Skill
 
 1. **JWT / JOSE Offline Analysis (`0 RPS` via `Execute`):**
-   - Inspect stored or raw token header & claims: `hb jwt inspect --actor user_a` (or `hb jwt inspect <token>`).
-   - Craft targeted tampered tokens: `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'` (or `--mode hs256|kid|jku|claim`; run `hb oob new` first or pass `--jku-url` for `--mode jku`).
+   - Inspect stored (Bearer or cookie-borne) or raw token header & claims: `hb jwt inspect --actor user_a` (or `hb jwt inspect <token>`).
+   - Craft targeted tampered tokens: `hb jwt tamper --actor user_a --mode alg_none --claims-json '{"role":"admin"}'` (or `--mode hs256|kid|jku|x5u|jwk|claim`; `--pubkey-file` accepts PEM or JWKS JSON; run `hb oob new` or pass `--jku-url` for `jku`/`x5u`).
    - Replay tampered token via auto-proxied `curl -si -H "Authorization: Bearer <tampered>" <url>` with a strict negative control (invalid/unprivileged token returns `401`/`403`, tampered attack returns `200` + secret/canary).
 2. **gRPC-Web / Protobuf Codec (`0 RPS` via `Execute`):**
    - Decode raw/gRPC-Web/gRPC-Web-Text frames without `.proto` files: `hb proto decode <flow_id|data> [--part auto|request|response] [--grpc-web-text]`.
