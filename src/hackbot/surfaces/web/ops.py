@@ -1040,13 +1040,13 @@ def recommend_micro_skills(
     if t is None:
         return []
     p = store.get_program(str(t["program_id"]))
-    handle = str(p["handle"]) if p else target_id
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     if shared is None and t["shared_folder"]:
         shared = Path(str(t["shared_folder"]))
 
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
 
     if forms is None and shared is not None:
         from hackbot.surfaces.web import html_forms
@@ -1405,11 +1405,11 @@ def _page_single_collection(
 
     if collection in ("routes", "graphql_ops", "feature_flags", "sinks") and ctx.program is not None:
         sidecar_key = "flags" if collection == "feature_flags" else collection
-        handle = str(ctx.program["handle"])
+        program_id = str(ctx.program["program_id"])
         if matcher is None and count_only:
-            return store.count_twin_sidecar(handle, sidecar_key, twin_key=ctx.twin_key), []
+            return store.count_twin_sidecar(program_id, sidecar_key, twin_key=ctx.twin_key), []
         return store.page_twin_sidecar(
-            handle,
+            program_id,
             sidecar_key,
             offset=offset,
             limit=limit,

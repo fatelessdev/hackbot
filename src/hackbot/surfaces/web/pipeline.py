@@ -831,6 +831,7 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
 
@@ -840,9 +841,9 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     parked = _read_parked_primitives(shared)
     guard_holds = [e for e in real_failed if e.get("drop_rule") == "guard-holds"]
 
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     objs = store.list_actor_objects(target_id)
     workflows = store.list_workflows(target_id)
 

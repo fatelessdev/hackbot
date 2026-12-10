@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS oob_hits (
 - `var/catalog/{yeswehack,intigriti,hackerone,bugcrowd}_data.json` + `catalog_meta.json` (`arkadiyt/bounty-targets-data` cache).
 - `var/browser-a/<actor>/` (isolated Chromium user-data-dirs for Browser A).
 - `var/flows/<flow_id>.json.gz` (decrypted request/response captures from `curl_cffi` and Browser A CDP).
-- `var/twins/<program>/{hosts,routes,graphql_ops,flags,sinks}.txt` (+ `mobile/` in Phase 2).
+- `var/twins/<program_id>/{hosts,routes,graphql_ops,flags,sinks}.txt` (+ `mobile/` in Phase 2).
 - `var/logs/events.jsonl` and `var/candidates/<cand_id>/`.
 
 ---
@@ -143,7 +143,7 @@ Host Stage 0 (`stage0.py`) drives Droid's bundled `agent-browser` binary (staged
 
 | Action | Behavior & Gateway Guarantees |
 |---|---|
-| `goto <url>` | Checks `ScopeChecker` + DNS public IP before navigation. Launches with `--allowed-domains` (blocks out-of-scope sub-requests, disables WebRTC `RTCPeerConnection`, wraps Dedicated/Shared Workers fail-closed), origin-scoped `--headers <json>` (`required_headers_json`, zero MITM certs, authentic Chromium TLS), `network route --abort` on heavy third-party analytics/fonts/media, and `network har start --content text` (unredacted JSON/GraphQL/HTML/JS bodies into `observations` + `flows/*.json.gz`). Auto-extracts live `POST /graphql` ops into `var/twins/<program>/graphql_ops.txt`, mirrors in-scope `.js` URLs into `shared/js/`, and syncs `cookies get --json` (incl. `HttpOnly`) + `Authorization` headers into SQLite `sessions`. Returns `{ok, url, status, flow_ids, snapshot_excerpt}`. |
+| `goto <url>` | Checks `ScopeChecker` + DNS public IP before navigation. Launches with `--allowed-domains` (blocks out-of-scope sub-requests, disables WebRTC `RTCPeerConnection`, wraps Dedicated/Shared Workers fail-closed), origin-scoped `--headers <json>` (`required_headers_json`, zero MITM certs, authentic Chromium TLS), `network route --abort` on heavy third-party analytics/fonts/media, and `network har start --content text` (unredacted JSON/GraphQL/HTML/JS bodies into `observations` + `flows/*.json.gz`). Auto-extracts live `POST /graphql` ops into `var/twins/<program_id>/graphql_ops.txt`, mirrors in-scope `.js` URLs into `shared/js/`, and syncs `cookies get --json` (incl. `HttpOnly`) + `Authorization` headers into SQLite `sessions`. Returns `{ok, url, status, flow_ids, snapshot_excerpt}`. |
 | `snapshot` | Runs `agent-browser snapshot -i` returning ultra-compact accessibility-tree `@eN` refs (~200–400 tokens) without dumping megabytes of raw HTML. |
 | `click / fill / type / press / select / upload / wait_for / batch` | Drives DOM interactions cleanly via `agent-browser` (incl. single-call `batch`), returning newly captured `flow_ids` from HAR and any triggered JS `dialogs` or `console` errors. |
 | `eval` / `execute` / `react` / `webmcp` | Runs JS in page context (`eval --stdin`), inspects React fiber component tree/props/hooks (`react tree` / `react inspect` under `--enable react-devtools`), and inventories `webmcp list` tools. |
@@ -201,7 +201,7 @@ hb stage0 --target <tid>
 - **File-Based Submission (`hb candidate add <file.md>` & `hb verdict <N> <file.md>`):** Agents can write a clean Markdown file with YAML frontmatter (using native `Create` — zero `/bin/sh` quoting or 20-flag escaping!) and pass it straight to `hb candidate add <file.md>` or `hb verdict <N> <file.md>` (CLI flags + `--story-file` + `--json-stdin` also supported for compatibility). Supports URL/endpoint `--at` locations, `hb candidate amend <id>` while `status == 'queued'`, and non-blocking same-run endpoint overlap advisories.
 - **Compact Response Cards + Disk-Backed Bodies (`hb obs get` / `WebScopeProxy`):** Persist full flows (`flows/*.json.gz`) and return compact `<= 1.5 KB` receipts (`flow_id`, `status`, **`elapsed_ms`** — enables 4-request surgical blind time-based SQLi/cmd-injection detection without `sqlmap`!, `content_type`, `size_bytes`, security-relevant headers, 500-char `preview`, `body_file` path on disk in read-only scratch, and `signals[]`) so 50 KB HTML/JSON replies never bloat context or trigger premature compaction. Full body is always readable via `Read`/`Grep` on `body_file`.
 - **REA-Adopted Context & Honesty Contracts (Native, Without `rea-agents` Dependency):**
-  - **Summary-First Retained Index (`hb js extract` / `hb obs list`):** Large inventories (hundreds of JS modules, routes, or GraphQL ops) stay retained on disk (`evidence-index.json` / `var/twins/<program>/`); tool replies return a `<= 25`-line summary + pagination/filter keys (`--filter`, `--offset`, `--limit`) so bulk lists never blow context.
+  - **Summary-First Retained Index (`hb js extract` / `hb obs list`):** Large inventories (hundreds of JS modules, routes, or GraphQL ops) stay retained on disk (`evidence-index.json` / `var/twins/<program_id>/`); tool replies return a `<= 25`-line summary + pagination/filter keys (`--filter`, `--offset`, `--limit`) so bulk lists never blow context.
   - **Explicit `unknowns[]`:** `hb js decompile` / `extract` and `surface-dossier.md` explicitly record unrecovered/obfuscated chunks, unauthenticated/CAPTCHA-gated areas, or truncated views in `unknowns[]` so agents never mistake partial coverage for "endpoint absent / app is safe."
   - **Structural AST Diffing (`surfaces/web/js_intel.py`):** Compares normalized AST route/mutation/flag sets across deploys (ignoring minified local variable renames & chunk hash churn) — powering Add-On B (`hot-drop-diff-watcher.md`).
 - **Gateway Auto-Signals & Passive Object Indexer (`surfaces/web/ops.py`):**
@@ -224,7 +224,7 @@ Once the Web Hunter Workstream finishes **and** Pass A (`verifier`) settles ever
    - Section 1: Proved findings (title, endpoint, root cause, `flow_id`s, severity).
    - Section 2: Real failed/unproved candidates (`primitive_summary IS NOT NULL` only — `bar`, `drop-list`, `policy`, `guard-holds` inline-guard patterns, `duplicate`, `unproved`).
    - Section 3: `VERIFIED(flow_id)` parked primitives from `shared/*.md`.
-   - Section 4: `var/twins/<program>/` route/GraphQL/flag/sink summary + `actor_objects` summary.
+   - Section 4: `var/twins/<program_id>/` route/GraphQL/flag/sink summary + `actor_objects` summary.
 2. Launches **one fresh Opus 4.8 `chainer` session** inside `bwrap` with `bb-web-chain` (`prompts-web.md` §5).
 3. Any new chained/variant candidate proved by Opus 4.8 goes straight to **Stage 3 (`final_gate` = Neon)** tagged `origin_tag = "opus_chainer"`.
 4. **Optional Neon 1-Turn Ideation:** If Opus Pass B yields `0` new proved chains AND the ledger has `>= 3` real primitives, host sends `settled-ledger.md` to a single read-only Neon turn (`prompts-web.md` §6), which returns `0–3` JSON chain hypotheses; if non-empty, Opus 4.8 runs one bounded proof pass in `bwrap`, and any proved chain routes to Neon Final Gate tagged `origin_tag = "neon_ideated_opus_proved"`.
