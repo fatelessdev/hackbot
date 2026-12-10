@@ -59,6 +59,7 @@ from hackbot.core.models import Observation
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
+from hackbot.surfaces.web.dns_pin import create_pinned_async_transport, pinned_dns_context
 from hackbot.surfaces.web.scope import ScopeChecker
 
 if TYPE_CHECKING:
@@ -476,7 +477,7 @@ class WebScopeProxy:
         host: str = "127.0.0.1",
         port: int = 0,
         allow_local_fixture_scope: bool = False,
-        dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        dns_resolver: Callable[..., list[Any]] | None = None,
         upstream_verify_tls: bool = True,
     ) -> None:
         from hackbot.gateway.server import RateAndWafGuard
@@ -543,7 +544,12 @@ class WebScopeProxy:
         import shutil
 
         self._client = httpx.AsyncClient(
-            verify=self.upstream_verify_tls,
+            transport=create_pinned_async_transport(
+                verify=self.upstream_verify_tls,
+                trust_env=False,
+                allow_local_fixture_scope=self.allow_local_fixture_scope,
+                dns_resolver=self.dns_resolver,
+            ),
             follow_redirects=False,
             timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
             cookies=_NoOpCookieJar(),
@@ -587,18 +593,23 @@ class WebScopeProxy:
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
-    def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
+    def _check_scope_and_resolve(self, url: str) -> tuple[bool, str, list[str]]:
         dec = self.checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
-            return False, f"scope_denied: {dec.reason}"
+            return False, f"scope_denied: {dec.reason}", []
         if not self.allow_local_fixture_scope:
             try:
-                _verify_host_public(url, resolver=self.dns_resolver)
+                ips = _verify_host_public(url, resolver=self.dns_resolver)
             except Exception as exc:
                 self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
-                return False, f"ssrf_denied: {exc}"
-        return True, "ok"
+                return False, f"ssrf_denied: {exc}", []
+            return True, "ok", ips
+        return True, "ok", []
+
+    def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
+        ok, err, _ips = self._check_scope_and_resolve(url)
+        return ok, err
 
     def _merge_actor_and_required_headers(
         self,
@@ -923,9 +934,27 @@ class WebScopeProxy:
         url: str,
         headers: list[tuple[str, str]],
         body: bytes,
+        *,
+        pre_resolved_pin: tuple[str, int, list[str]] | None = None,
     ) -> bool:
         """Enforce all 5 invariants and forward one HTTP/HTTPS request. Returns True to keep connection alive."""
-        ok, err = self._check_scope_and_ssrf(url)
+        pu = urlparse(url)
+        host = (pu.hostname or "").lower().rstrip(".")
+        port = pu.port or (443 if pu.scheme == "https" else 80)
+        if (
+            pre_resolved_pin is not None
+            and pre_resolved_pin[0] == host
+            and pre_resolved_pin[1] == port
+            and pre_resolved_pin[2]
+        ):
+            dec = self.checker.check_url(url)
+            if not dec.allowed:
+                self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
+                ok, err, pinned_ips = False, f"scope_denied: {dec.reason}", []
+            else:
+                ok, err, pinned_ips = True, "ok", list(pre_resolved_pin[2])
+        else:
+            ok, err, pinned_ips = self._check_scope_and_resolve(url)
         if not ok:
             writer.write(
                 _build_json_response(
@@ -938,8 +967,6 @@ class WebScopeProxy:
             await writer.drain()
             return False
 
-        pu = urlparse(url)
-        host = (pu.hostname or "").lower()
         path_shape = canonical_path_shape(pu.path or "/")
         frozen = self.guard.frozen_remaining(host)
         if frozen > 0:
@@ -1004,13 +1031,15 @@ class WebScopeProxy:
             return False
 
         assert self._client is not None
+        pin_map = {(host, port): pinned_ips} if pinned_ips else None
         try:
-            resp = await self._client.request(
-                method,
-                url,
-                headers=fwd_headers,
-                content=body if body else None,
-            )
+            with pinned_dns_context(pin_map):
+                resp = await self._client.request(
+                    method,
+                    url,
+                    headers=fwd_headers,
+                    content=body if body else None,
+                )
         except Exception as exc:
             err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             log.warning("upstream_error target=%s method=%s url=%s error=%s", self.target_id, method, url, err_detail)
@@ -1149,8 +1178,9 @@ class WebScopeProxy:
         else:
             host = host.strip("[]")
             port = int(port_str) if port_str.isdigit() else 443
-        probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
-        ok, err = self._check_scope_and_ssrf(probe_url)
+        host_fmt = f"[{host}]" if ":" in host else host
+        probe_url = f"https://{host_fmt}:{port}/" if port != 443 else f"https://{host_fmt}/"
+        ok, err, connect_ips = self._check_scope_and_resolve(probe_url)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
             await writer.drain()
@@ -1190,14 +1220,25 @@ class WebScopeProxy:
 
         # Serve HTTP/1.1 requests inside the decrypted TLS tunnel
         scheme = "https"
-        authority = f"{host}:{port}" if port != 443 else host
+        authority = f"{host_fmt}:{port}" if port != 443 else host_fmt
+        connect_pin: tuple[str, int, list[str]] | None = (
+            (host.lower().rstrip("."), port, connect_ips) if connect_ips else None
+        )
         while True:
             req = await _read_http_request(reader)
             if req is None:
                 break
             method, path_or_url, _ver, headers, body = req
             full_url = path_or_url if "://" in path_or_url else f"{scheme}://{authority}{path_or_url if path_or_url.startswith('/') else '/' + path_or_url}"
-            keep = await self._forward_http(writer, method, full_url, headers, body)
+            keep = await self._forward_http(
+                writer,
+                method,
+                full_url,
+                headers,
+                body,
+                pre_resolved_pin=connect_pin,
+            )
+            connect_pin = None
             if not keep:
                 break
 

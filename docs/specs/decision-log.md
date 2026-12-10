@@ -946,6 +946,18 @@
 
 ---
 
+## Turn 68 — Pin Validated DNS IPs in `WebScopeProxy`, `httpx` Fallbacks & `pd-httpx` Stage-0 Probes (CWE-918)
+- **Root Cause:** `WebScopeProxy._check_scope_and_ssrf` validated DNS via `_verify_host_public` and discarded the resolved IPs before `httpx.AsyncClient.request` performed a second unpinned lookup; the same unpinned pattern occurred in the `httpx` fallback paths of `gateway/server.py:async_http_request`, `surfaces/web/race.py:_shared_session_burst`, and `surfaces/web/stage0.py:_probe_hosts_pd_httpx`.
+- **Changes Applied:**
+  1. **Hardened `_verify_host_public` (`surfaces/web/browse.py`):** Reuses `_is_private_or_metadata_ip` (rejecting multicast, CGNAT, and IPv4-mapped private addresses) and returns the deduplicated validated IP list (IPv4 first).
+  2. **Shared DNS-Pinning `httpcore` Backend (`surfaces/web/dns_pin.py`):** `PinnedDNSNetworkBackend`, `PinnedDNSAsyncHTTPTransport`, `create_pinned_async_transport`, `attach_pinned_dns_backend`, and `pinned_dns_context` resolve DNS once, reject mixed public+private answers before dialing, and dial the validated IP directly while preserving original `Host` header, IPv6 bracket formatting, and TLS SNI (`server_hostname`).
+  3. **Wired Across All `httpx` Paths & Stage-0 `pd-httpx`:** Enabled in `WebScopeProxy` (single lookup per request/CONNECT), `gateway/server.py` (`async_http_request` fallback), `surfaces/web/race.py` (`_shared_session_burst` fallback), and `surfaces/web/stage0.py` (`-deny` private CIDRs when `allow_local_fixture_scope=False` + `-http-proxy` when a live `WebScopeProxy` is active).
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_web_proxy.py` DNS rebinding regression test confirms zero loopback canary hits and exactly 1 DNS lookup; (2) HTTPS SNI + cert verification + `Host` header preservation, multicast/IPv4-mapped/mixed-IP rejection, `gateway`/`race` `httpx` fallback pinning, and `stage0` `pd-httpx` `-deny`/`-http-proxy` tests pass; (3) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/gateway/`, `tests/core/`, `tests/code/`, `tests/runtime/`, and sandbox-compatible `tests/web/` suites pass with zero failures.
+  - **FAIL:** Any DNS rebinding hit to loopback, >1 DNS lookup per pinned request, broken TLS SNI/cert verification, or architecture boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -60,6 +60,49 @@ _WELL_KNOWN_PATHS: tuple[str, ...] = (
     "/.well-known/apple-app-site-association",
 )
 _PASSIVE_TIMEOUT_S = 25.0
+_PD_HTTPX_DENY_CIDRS = ",".join(
+    (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+        "::ffff:10.0.0.0/104",
+        "::ffff:100.64.0.0/106",
+        "::ffff:127.0.0.0/104",
+        "::ffff:169.254.0.0/112",
+        "::ffff:172.16.0.0/108",
+        "::ffff:192.168.0.0/112",
+    )
+)
+
+
+def _active_proxy_url(shared_folder: Path) -> str | None:
+    """Return the live WebScopeProxy URL from `<shared>/proxy.json` if its process is still alive."""
+    from hackbot.surfaces.web.proxy import proxy_state_path
+
+    state_file = proxy_state_path(shared_folder)
+    if not state_file.is_file():
+        return None
+    try:
+        info = json.loads(state_file.read_text(encoding="utf-8"))
+        proxy_url = str(info.get("proxy_url") or "").strip()
+        pid = int(info.get("pid") or 0)
+        if not proxy_url or pid <= 0:
+            return None
+        os.kill(pid, 0)
+        return proxy_url
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def _resolve_bin(configured: str) -> str | None:
@@ -230,6 +273,8 @@ def _probe_hosts_pd_httpx(
     req_headers: dict[str, str],
     rate_limit: int,
     timeout_s: float = 25.0,
+    allow_local_fixture_scope: bool = False,
+    proxy_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
     to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
@@ -252,6 +297,10 @@ def _probe_hosts_pd_httpx(
         "-timeout",
         "8",
     ]
+    if not allow_local_fixture_scope:
+        argv.extend(["-deny", _PD_HTTPX_DENY_CIDRS])
+    if proxy_url:
+        argv.extend(["-http-proxy", proxy_url])
     for hk, hv in req_headers.items():
         argv.extend(["-H", f"{hk}: {hv}"])
     proc = subprocess.run(
@@ -425,7 +474,14 @@ def collect_live_stage0(
             is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
             rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
             try:
-                live_hosts = _probe_hosts_pd_httpx(pd_httpx, safe_probe_urls, req_headers=req_headers, rate_limit=rl)
+                live_hosts = _probe_hosts_pd_httpx(
+                    pd_httpx,
+                    safe_probe_urls,
+                    req_headers=req_headers,
+                    rate_limit=rl,
+                    allow_local_fixture_scope=allow_local_fixture_scope,
+                    proxy_url=_active_proxy_url(shared),
+                )
                 tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
                 tech_stack = sorted(tech_set)[:40]
                 for row in live_hosts:

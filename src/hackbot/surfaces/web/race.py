@@ -284,12 +284,32 @@ async def _shared_session_burst(
             return await asyncio.gather(*[_one(i) for i in range(count)], return_exceptions=True)
 
     import httpx
+    from hackbot.surfaces.web.dns_pin import create_pinned_async_transport, pinned_dns_context
 
-    async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+    parsed = urlparse(url)
+    host = str(parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ips = await _srv.resolve_for_pin(host, port)
+    if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
+        raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+
+    transport_obj = create_pinned_async_transport(
+        verify=True,
+        trust_env=False,
+        allow_local_fixture_scope=handler.allow_local_fixture_scope,
+        async_resolver=_srv.resolve_for_pin,
+    )
+    async with httpx.AsyncClient(
+        transport=transport_obj,
+        follow_redirects=False,
+        timeout=timeout_s,
+        trust_env=False,
+    ) as client:
 
         async def _one(_i: int) -> dict[str, Any]:
             starts.append(time.perf_counter())
-            resp = await client.request(method, url, headers=headers, content=data)
+            with pinned_dns_context({(host, port): ips}):
+                resp = await client.request(method, url, headers=headers, content=data)
             hdrs = _srv._headers_to_dict(resp.headers)
             return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
 

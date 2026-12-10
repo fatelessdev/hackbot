@@ -35,11 +35,13 @@ from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
 _web_browse = load_surface_module("web", "browse")
+_web_dns_pin = load_surface_module("web", "dns_pin")
 _web_scope = load_surface_module("web", "scope")
 _web_sweep = load_surface_module("web", "sweep")
 BountyChromeSubmitter = _web_browse.BountyChromeSubmitter
 ScopeChecker = _web_scope.ScopeChecker
 _is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
+_attach_pinned_dns_backend = _web_dns_pin.attach_pinned_dns_backend
 validate_researcher_alias = _web_scope.validate_researcher_alias
 ParameterSweeper = _web_sweep.ParameterSweeper
 from hackbot.core.util import (
@@ -381,6 +383,11 @@ async def async_http_request(
         transport = "curl_cffi"
     else:
         async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+            _attach_pinned_dns_backend(
+                client,
+                allow_local_fixture_scope=allow_local_fixture_scope,
+                async_resolver=resolve_for_pin,
+            )
             resp = await client.request(method, url, headers=headers, content=data)
         transport = "httpx"
     hdrs = _headers_to_dict(resp.headers)

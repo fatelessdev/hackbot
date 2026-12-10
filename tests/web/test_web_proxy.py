@@ -742,3 +742,326 @@ def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path
     finally:
         store.close()
         srv.shutdown()
+
+
+def test_proxy_dns_rebinding_pinned_single_lookup(tmp_path: Path, monkeypatch: Any) -> None:
+    """Regression test for DNS rebinding SSRF (CWE-918): a stateful resolver returning a public IP on
+    lookup 1 and 127.0.0.1 on lookup 2 MUST NOT reach the loopback canary server and MUST only
+    perform one DNS lookup."""
+    import socket
+
+    canary_hits: list[str] = []
+
+    class CanaryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            canary_hits.append(self.path)
+            body = b"HB_REBIND_CANARY"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    canary_srv = ThreadingHTTPServer(("127.0.0.1", 0), CanaryHandler)
+    canary_port = canary_srv.server_address[1]
+    threading.Thread(target=canary_srv.serve_forever, daemon=True).start()
+
+    orig_getaddrinfo = socket.getaddrinfo
+    lookups = 0
+
+    def rebinding_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal lookups
+        if str(host).lower().rstrip(".") == "rebind.allowed.example":
+            lookups += 1
+            ip = "93.184.216.34" if lookups == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, int(port or 80)))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_getaddrinfo)
+
+    cfg = _make_cfg(tmp_path)
+    cfg.http_timeout_seconds = 1.0
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="rebind-lab",
+            urls=[f"http://rebind.allowed.example:{canary_port}"],
+        )["target"]
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=False)
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, trust_env=False, timeout=5.0) as client:
+                resp = client.get(f"http://rebind.allowed.example:{canary_port}/canary")
+            assert not canary_hits, f"DNS rebinding reached loopback canary: {canary_hits}"
+            assert "HB_REBIND_CANARY" not in resp.text
+            assert lookups == 1, f"Expected exactly 1 DNS lookup, got {lookups}"
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        canary_srv.shutdown()
+
+
+def test_verify_host_public_and_proxy_reject_multicast_mapped_and_mixed_ips(tmp_path: Path) -> None:
+    """_verify_host_public returns validated IPs and rejects multicast, IPv4-mapped private, and mixed answers."""
+    import socket
+    import pytest
+    from hackbot.surfaces.web.browse import _verify_host_public
+
+    def _mk_resolver(ips: list[str]) -> Any:
+        def _res(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+            out = []
+            for ip in ips:
+                fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+                addr = (ip, int(port or 80), 0, 0) if fam == socket.AF_INET6 else (ip, int(port or 80))
+                out.append((fam, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", addr))
+            return out
+        return _res
+
+    assert _verify_host_public("https://ok.example/path", resolver=_mk_resolver(["93.184.216.34"])) == ["93.184.216.34"]
+    for bad in (
+        ["224.0.0.1"],
+        ["ff02::1"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:10.0.0.1"],
+        ["100.64.0.1"],
+        ["93.184.216.34", "127.0.0.1"],
+        ["93.184.216.34", "::ffff:192.168.1.1"],
+    ):
+        with pytest.raises(OSError, match="non-public IP"):
+            _verify_host_public("https://bad.example/path", resolver=_mk_resolver(bad))
+
+    # Proxy must reject mixed public + private answer with 403 ssrf_denied before dialing
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="mixed-ip", urls=["http://mixed.allowed.example:8080"])["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=False,
+            dns_resolver=_mk_resolver(["93.184.216.34", "127.0.0.1"]),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, trust_env=False, timeout=5.0) as client:
+                r = client.get("http://mixed.allowed.example:8080/secret")
+            assert r.status_code == 403
+            assert "ssrf_denied" in r.text
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+
+
+def test_proxy_pinned_https_preserves_sni_cert_verify_and_host_header(tmp_path: Path) -> None:
+    """Dialing a pinned IP over HTTPS MUST preserve TLS SNI, certificate verification, and Host header."""
+    import socket
+
+    seen_hosts: list[str] = []
+
+    class SniHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            seen_hosts.append(str(self.headers.get("Host") or ""))
+            payload = json.dumps({"ok": True, "host": self.headers.get("Host")}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    https_srv = ThreadingHTTPServer(("127.0.0.1", 0), SniHandler)
+    https_port = https_srv.server_address[1]
+    up_ca = ProxyCA(tmp_path / "sni-upstream-ca")
+    # Mint upstream cert ONLY for hostname `sni.pinned.example` (not 127.0.0.1)
+    https_srv.socket = up_ca.ssl_context_for_host("sni.pinned.example").wrap_socket(https_srv.socket, server_side=True)
+    threading.Thread(target=https_srv.serve_forever, daemon=True).start()
+
+    def _resolve_to_loopback(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        if str(host).lower().rstrip(".") == "sni.pinned.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port or 443)))]
+        return socket.getaddrinfo(host, port, *args, **kwargs)
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="sni-lab",
+            urls=[f"https://sni.pinned.example:{https_port}"],
+        )["target"]
+        upstream_ssl = ssl.create_default_context(cafile=str(up_ca.cert_path))
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            dns_resolver=_resolve_to_loopback,
+            upstream_verify_tls=upstream_ssl,  # type: ignore[arg-type]
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+            with httpx.Client(proxy=proxy.url, verify=tls_ctx, trust_env=False, timeout=5.0) as client:
+                r = client.get(f"https://sni.pinned.example:{https_port}/tls-sni")
+            assert r.status_code == 200, r.text
+            assert r.json()["host"] == f"sni.pinned.example:{https_port}"
+            assert seen_hosts == [f"sni.pinned.example:{https_port}"]
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        https_srv.shutdown()
+        up_ca.cleanup()
+
+
+def test_httpx_fallbacks_pin_dns_in_gateway_and_race(tmp_path: Path, monkeypatch: Any) -> None:
+    """When CurlAsyncSession is unavailable, gateway.async_http_request and race._shared_session_burst
+    MUST validate and pin DNS via the shared PinnedDNSNetworkBackend."""
+    import pytest
+    from hackbot.gateway import server as gateway
+    from hackbot.surfaces.web import race as race_mod
+
+    seen_hosts: list[str] = []
+
+    class LoopHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            seen_hosts.append(str(self.headers.get("Host") or ""))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), LoopHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    monkeypatch.setattr(gateway, "CurlAsyncSession", None)
+    try:
+        # 1. Production mode blocks private/multicast/mixed IPs before dialing
+        for bad_ips in (["127.0.0.1"], ["224.0.0.1"], ["93.184.216.34", "::ffff:10.0.0.1"]):
+            async def _bad(_h: str, _p: int, _ips: list[str] = bad_ips) -> list[str]:
+                return list(_ips)
+
+            monkeypatch.setattr(gateway, "resolve_for_pin", _bad)
+            with pytest.raises(PermissionError):
+                asyncio.run(gateway.async_http_request("GET", f"http://pinned.local.test:{port}/x", {}, None))
+
+        # 2. Local fixture mode pins to 127.0.0.1 with 1 DNS lookup and preserves Host header
+        lookups = 0
+
+        async def _local(_h: str, _p: int) -> list[str]:
+            nonlocal lookups
+            lookups += 1
+            return ["127.0.0.1"]
+
+        monkeypatch.setattr(gateway, "resolve_for_pin", _local)
+        res = asyncio.run(
+            gateway.async_http_request(
+                "GET",
+                f"http://pinned.local.test:{port}/ok",
+                {},
+                None,
+                allow_local_fixture_scope=True,
+            )
+        )
+        assert res["transport"] == "httpx"
+        assert res["status"] == 200
+        assert lookups == 1
+        assert seen_hosts[-1] == f"pinned.local.test:{port}"
+
+        # 3. race._shared_session_burst httpx fallback: blocks private IPs when allow_local_fixture_scope=False
+        cfg = _make_cfg(tmp_path)
+        dummy_handler_prod = type("H", (), {"config": cfg, "allow_local_fixture_scope": False})()
+        with pytest.raises(PermissionError):
+            asyncio.run(
+                race_mod._shared_session_burst(
+                    dummy_handler_prod,
+                    "GET",
+                    f"http://pinned.local.test:{port}/race",
+                    {},
+                    None,
+                    3,
+                    [],
+                )
+            )
+
+        # 4. race._shared_session_burst httpx fallback: pins across burst with single DNS lookup when fixture scope enabled
+        lookups = 0
+        dummy_handler_local = type("H", (), {"config": cfg, "allow_local_fixture_scope": True})()
+        burst_res = asyncio.run(
+            race_mod._shared_session_burst(
+                dummy_handler_local,
+                "GET",
+                f"http://pinned.local.test:{port}/race",
+                {},
+                None,
+                3,
+                [],
+            )
+        )
+        assert len(burst_res) == 3
+        assert all(isinstance(item, dict) and item["status"] == 200 for item in burst_res)
+        assert lookups == 1
+    finally:
+        srv.shutdown()
+
+
+def test_stage0_pd_httpx_guards_private_cidrs_and_uses_live_proxy(monkeypatch: Any) -> None:
+    """_probe_hosts_pd_httpx MUST pass private-CIDR -deny in production and -http-proxy when proxy is active."""
+    from hackbot.surfaces.web import stage0
+
+    captured_argvs: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> Any:
+        captured_argvs.append(list(argv))
+        return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(stage0.subprocess, "run", _fake_run)
+
+    stage0._probe_hosts_pd_httpx(
+        "/opt/hb-tools/bin/pd-httpx",
+        ["https://app.example.com"],
+        req_headers={"X-Test": "1"},
+        rate_limit=2,
+        allow_local_fixture_scope=False,
+        proxy_url="http://127.0.0.1:45678",
+    )
+    assert len(captured_argvs) == 1
+    argv_prod = captured_argvs[0]
+    assert "-deny" in argv_prod
+    deny_val = argv_prod[argv_prod.index("-deny") + 1]
+    for cidr in ("127.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "::1/128", "::ffff:127.0.0.0/104"):
+        assert cidr in deny_val
+    assert "-http-proxy" in argv_prod
+    assert argv_prod[argv_prod.index("-http-proxy") + 1] == "http://127.0.0.1:45678"
+
+    stage0._probe_hosts_pd_httpx(
+        "/opt/hb-tools/bin/pd-httpx",
+        ["http://127.0.0.1:8080"],
+        req_headers={},
+        rate_limit=15,
+        allow_local_fixture_scope=True,
+        proxy_url=None,
+    )
+    assert len(captured_argvs) == 2
+    argv_local = captured_argvs[1]
+    assert "-deny" not in argv_local
+    assert "-http-proxy" not in argv_local
+

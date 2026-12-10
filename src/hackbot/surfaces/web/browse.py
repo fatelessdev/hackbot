@@ -36,23 +36,37 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
-from hackbot.surfaces.web.scope import ScopeChecker
+from hackbot.surfaces.web.scope import ScopeChecker, _is_private_or_metadata_ip
 
 
-def _verify_host_public(url: str, *, resolver: Any = None) -> None:
-    """Reject URLs whose resolved IPs include private, loopback, link-local, or reserved addresses."""
-    host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+def _verify_host_public(url: str, *, resolver: Any = None) -> list[str]:
+    """Reject URLs whose resolved IPs include private, loopback, link-local, multicast, or reserved addresses.
+
+    Returns the deduplicated list of validated IP strings (IPv4 first, then IPv6).
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise OSError("missing hostname")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     getaddr = resolver or socket.getaddrinfo
-    infos = getaddr(host, urlparse(url).port or 443, type=socket.SOCK_STREAM)
+    infos = getaddr(host, port, type=socket.SOCK_STREAM)
     if not infos:
         raise OSError(f"DNS returned no addresses for {host}")
+    validated: list[str] = []
     for info in infos:
-        ip_str = str(info[4][0])
-        ip = ipaddress.ip_address(ip_str)
-        if not ip.is_global:
+        ip_str = str(info[4][0]).strip().strip("[]").split("%", 1)[0]
+        try:
+            ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise OSError(f"invalid IP {ip_str!r} for host {host}") from exc
+        if _is_private_or_metadata_ip(ip_str):
             raise OSError(f"non-public IP {ip_str} for host {host}")
+        if ip_str not in validated:
+            validated.append(ip_str)
+    if not validated:
+        raise OSError(f"DNS returned no addresses for {host}")
+    return [ip for ip in validated if ":" not in ip] + [ip for ip in validated if ":" in ip]
 
 _CAPTCHA_MARKERS = (
     "g-recaptcha",
