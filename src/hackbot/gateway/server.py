@@ -987,10 +987,6 @@ class GatewayHandler(V7Ops):
         owner = str(payload.get("actor_owner") or payload.get("from_actor") or "user_a")
         probe = str(payload.get("actor_probe") or payload.get("as_actor") or "user_b")
         req_body = payload.get("body")
-        if req_body is None and payload.get("body_file"):
-            bpath = Path(str(payload["body_file"]))
-            if bpath.is_file():
-                req_body = bpath.read_text(encoding="utf-8", errors="replace")
         _strip_hdrs = CREDENTIAL_HEADERS | frozenset({"host", "content-length", "transfer-encoding"})
         req_headers_acc: dict[str, str] = {}
 
@@ -2195,7 +2191,12 @@ class GatewayHandler(V7Ops):
         if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "inspect":
             return {"ok": False, "error": f"jwt {action!r} is read-only for the {run['role']} role; only jwt inspect is allowed"}
         jp_mod = load_surface_module("web", "jwt_proto")
-        return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
+        return jp_mod.handle_jwt_op(
+            payload,
+            store=self.store,
+            run=run,
+            allowed_roots=self._allowed_workspace_roots(run),
+        )
 
     def _op_proto(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "decode").strip().lower()
