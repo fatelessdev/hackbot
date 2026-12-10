@@ -801,6 +801,27 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		w_full = true,
 		h_full = true,
 		ui.presence(function(): string
+			if data:get() ~= nil and err:get() ~= nil then
+				return err:get() or ""
+			end
+			return ""
+		end, function(why: string): Node
+			if why == "" then
+				return ui.div {}
+			end
+			return ui.div {
+				w_full = true,
+				px = "$space.4",
+				pt = "$space.3",
+				Banner {
+					tone = "warning",
+					title = "Showing last reading — refresh failed",
+					body = why,
+					action = { label = "Try again", on_click = load },
+				},
+			}
+		end, { w_full = true }),
+		ui.presence(function(): string
 			local v = view:get()
 			if data:get() == nil then
 				return if err:get() then "failed" else "loading"
