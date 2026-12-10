@@ -339,12 +339,13 @@ def test_obs_batch_filters_session_import_probe_sweep_fact_and_evidence_index(
     assert "ruled_out" in FACT_KINDS and "gate" in FACT_KINDS and "sqli" in FACT_KINDS and "ssrf" in FACT_KINDS
     obs_rows = store.list_observations(tid, limit=1)
     assert obs_rows, "expected captured observation for ruled_out proof_flow_id"
+    fid = str(obs_rows[0]["flow_id"])
     fa = gw.handle_rpc(
-        {"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "POST /admin checks role server-side", "proof_flow_id": str(obs_rows[0]["flow_id"])}
+        {"token": tok, "op": "fact", "action": "add", "fact_kind": "ruled_out", "summary": "POST /admin checks role server-side", "proof_flow_id": fid}
     )
     assert fa["ok"] is True
     brief = store.compact_brief(tid)
-    assert "RULED_OUT: POST /admin checks role server-side" in brief
+    assert f"RULED_OUT: [{fid} " in brief and "POST /admin checks role server-side" in brief
     assert "auth_inferred1" not in brief and "+1 inferred auth_*" in brief
 
     # 7. evidence_index uses `feature_flags` (rejects old `flags`) and counts >500 flows without silent cap
