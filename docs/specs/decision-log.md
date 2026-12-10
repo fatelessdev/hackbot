@@ -946,6 +946,18 @@
 
 ---
 
+## Pre-Launch Commit Gate & Delta Coverage Scoping (Code / Web3 Surfaces)
+- **Context:** Rerunning a finished `code` or `web3` target unconditionally overwrote `targets.commit_shas_json`, deleted coverage state, and launched 3 full-repo LLM sessions even when zero commits changed, while `runner.earlier_run` cited the newly overwritten HEAD commits and Stop 1 coverage forced `scout_lead` to re-read unchanged files.
+- **Changes Applied (Zero Fallbacks, Architecture-Boundary Preserving):**
+  1. **Last Audited Commit Persistence (`src/hackbot/core/models.py`, `src/hackbot/core/store.py`):** Added `targets.last_audited_shas_json` (with `_add_columns` migration), snapshotting `commit_shas_json` on `set_scout_ended`, preserving prior audited SHAs in `begin_scout` when `scout_ended_at` is set, and exposing `HuntStore.last_audited_shas()`.
+  2. **Safe Read-Only Commit Diff & Pre-Launch Gate (`src/hackbot/surfaces/code/workcopy.py`, `src/hackbot/surfaces/code/driver.py`, `src/hackbot/runtime/orchestrator.py`):** Added `workcopy.diff_commits()` using safe git flags (`_SAFE_ARGS` + `_git_env()`) and hardened `workcopy.head_shas()`. `CodeSurfaceDriver.prepare()` compares HEAD SHAs against `last_audited_shas` on reruns, returning `{"skipped": True, "reason": "unchanged", ...}` without mutating store or coverage state when identical, or writing `shared/delta-manifest.json` when changed (failing open per-repo on new or unreachable/force-pushed commits). `Orchestrator.start_targets()` skips spawning roles on skipped targets, restores `status='done'`, and logs `target_skipped_unchanged`.
+  3. **Accurate Prior Metadata & Delta Coverage Scoping (`src/hackbot/runtime/runner.py`, `src/hackbot/runtime/prompts.py`, `src/hackbot/surfaces/code/coverage.py`, `src/hackbot/cli.py`):** Updated `runner.earlier_run()` and `prompts.first_message()` to emit prior audited commit SHAs and `delta_manifest_path`. Extended `coverage.files_that_exist()` with `delta_manifest` filtering and wired `hb coverage-hook` to load `delta-manifest.json` (failing open if absent, malformed, or stale).
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/code/test_commit_gate_delta_coverage.py` proves zero runs + preserved coverage state + `target_skipped_unchanged` on unchanged `code`/`web3` reruns, delta-scoped Stop 1 coverage + prior SHA prompt metadata on changed reruns, and per-repo full-coverage fail-open on force-pushed/new repos; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the Hackbot pytest suite pass; (3) `docs/specs/prompts.md` and v7 code skills remain untouched.
+  - **FAIL:** Any LLM session spawned on unchanged commits, any architecture boundary violation, any error on unreachable prior SHAs, or any edit to frozen prompts/skills.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -320,8 +320,19 @@ class Orchestrator:
                 continue
             if active >= self.max_parallel:
                 return
+            prep = self.launcher.prepare(tid)
+            if isinstance(prep, dict) and prep.get("skipped"):
+                self.store.set_target_status(tid, "done")
+                self.store.append_event(
+                    "target_skipped_unchanged",
+                    {
+                        "target_id": tid,
+                        "commit_shas": prep.get("commit_shas", {}),
+                        "reason": prep.get("reason", "unchanged"),
+                    },
+                )
+                continue
             active += 1
-            self.launcher.prepare(tid)
             for role in ("scout_lead", "prover", "checker"):
                 self.new_run(tid, role)
             self.store.set_target_status(tid, "scouting")

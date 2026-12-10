@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,15 +23,43 @@ class CodeSurfaceDriver:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
-        shas = workcopy.head_shas(str(t["source_path"]))
+        source_path = str(t["source_path"])
+        shared = Path(str(t["shared_folder"]))
+        manifest_path = shared / workcopy.DELTA_MANIFEST_NAME
+        shas = workcopy.head_shas(source_path)
+        is_rerun = bool(t["scout_ended_at"])
+        prior_shas: dict[str, str] = {}
+        delta: dict[str, Any] | None = None
+
+        if is_rerun:
+            raw_prior = store.last_audited_shas(target_id)
+            prior_shas = {workcopy._norm_repo(k): str(v).strip() for k, v in raw_prior.items() if str(v).strip()}
+            if prior_shas and shas == prior_shas:
+                return {
+                    "skipped": True,
+                    "reason": "unchanged",
+                    "commit_shas": shas,
+                    "prior_commit_shas": prior_shas,
+                }
+            delta = workcopy.diff_commits(source_path, prior_shas, shas)
+
         store.begin_scout(target_id, shas)
         coverage.state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
-        Path(str(t["shared_folder"])).mkdir(parents=True, exist_ok=True)
-        (Path(str(t["shared_folder"])) / "scratch").mkdir(exist_ok=True)
+        shared.mkdir(parents=True, exist_ok=True)
+        (shared / "scratch").mkdir(exist_ok=True)
+        if delta is not None:
+            manifest_path.write_text(json.dumps(delta, indent=2) + "\n", encoding="utf-8")
+        else:
+            manifest_path.unlink(missing_ok=True)
         for role in CODE_AGENT_ROLES:
             work_path(cfg, target_id, role).mkdir(parents=True, exist_ok=True)
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-        return {"commit_shas": shas}
+        result: dict[str, Any] = {"skipped": False, "commit_shas": shas}
+        if delta is not None:
+            result["prior_commit_shas"] = prior_shas
+            result["delta_manifest_path"] = str(manifest_path)
+            result["delta"] = delta
+        return result
 
     def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
         return cache.role_sandbox(cfg, store, target_id, role)
