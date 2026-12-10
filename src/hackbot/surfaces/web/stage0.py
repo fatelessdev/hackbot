@@ -297,6 +297,7 @@ def collect_live_stage0(
     max_js_mirror: int = 30,
 ) -> dict[str, Any]:
     """Run 0-LLM-token deterministic Stage-0 collection into `<shared>/` + SQLite + twin sidecars."""
+    from hackbot.core.paths import SafePathError, safe_mkdir, safe_read_text, safe_write_text
     from hackbot.gateway.server import default_http_transport
 
     t = store.get_target(target_id)
@@ -311,10 +312,11 @@ def collect_live_stage0(
     checker = ScopeChecker(scope, str(p["approved_scope_hash"]), allow_local_fixture=allow_local_fixture_scope)
     req_headers = dict(safe_json_loads(p["required_headers_json"], {}) or {})
     shared = Path(str(t["shared_folder"]))
-    js_dir = shared / "js"
-    decompiled_dir = js_dir / "decompiled"
-    for d in (shared, js_dir, decompiled_dir, shared / "har", shared / "artifacts", shared / "scratch"):
-        d.mkdir(parents=True, exist_ok=True)
+    shared.mkdir(parents=True, exist_ok=True)
+    js_dir = safe_mkdir(shared, shared / "js")
+    decompiled_dir = safe_mkdir(shared, js_dir / "decompiled")
+    for d in (shared / "har", shared / "artifacts", shared / "scratch"):
+        safe_mkdir(shared, d)
 
     seed_urls, seed_hosts, wildcard_domains = _seed_entries(scope)
     discovered_hosts: list[str] = list(seed_hosts)
@@ -453,18 +455,16 @@ def collect_live_stage0(
                 ext = ".txt"
             else:
                 ext = ".html"
-            pages_dir.mkdir(parents=True, exist_ok=True)
             base_slug = slug[:80]
             fname = base_slug if base_slug.lower().endswith(ext) else f"{base_slug}{ext}"
-            out_file = pages_dir / fname
-            out_file.write_text(body_text[:131_072], encoding="utf-8", errors="replace")
+            out_file = safe_write_text(shared, pages_dir / fname, body_text[:131_072], encoding="utf-8", errors="replace")
             captured_pages.append(
                 {
                     "path": path_part,
                     "url": final_u,
                     "status": status_code,
                     "bytes": len(body_text.encode("utf-8", errors="replace")),
-                    "file": str(out_file.relative_to(shared)),
+                    "file": str(out_file.relative_to(shared.resolve())),
                 }
             )
 
@@ -629,8 +629,9 @@ def collect_live_stage0(
                         discovered_js_urls.append(js_u)
 
         if captured_pages:
-            pages_dir.mkdir(parents=True, exist_ok=True)
-            (pages_dir / "index.json").write_text(
+            safe_write_text(
+                shared,
+                pages_dir / "index.json",
                 json.dumps({"pages": captured_pages, "count": len(captured_pages)}, indent=2, ensure_ascii=True),
                 encoding="utf-8",
             )
@@ -663,23 +664,31 @@ def collect_live_stage0(
             fname = js_intel._slug(js_u)
             if not fname.endswith((".js", ".mjs")):
                 fname += ".js"
-            dest = js_dir / fname
-            dest.write_text(body, encoding="utf-8", errors="replace")
+            dest = safe_write_text(shared, js_dir / fname, body, encoding="utf-8", errors="replace")
             entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
             map_resp = _safe_http_get(js_u + ".map")
             if map_resp and int(map_resp.get("status") or 0) == 200:
                 map_body = str(map_resp.get("body") or "")
                 if map_body.strip().startswith("{"):
-                    (js_dir / (fname + ".map")).write_text(map_body, encoding="utf-8", errors="replace")
+                    safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
                     entry["source_map"] = True
             mirrored_js.append(entry)
 
     # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
     sourcemaps_unpacked = 0
     for sm in sorted(js_dir.glob("*.map")):
+        if sm.is_symlink() or not sm.is_file():
+            continue
         try:
-            written = js_intel.unpack_sourcemap(sm.read_text(encoding="utf-8", errors="replace"), decompiled_dir / (sm.stem + "-src"))
+            sm_text = safe_read_text(shared, sm, encoding="utf-8", errors="replace")
+        except SafePathError:
+            unknowns.append(f"skipped symlinked source map {sm.name}")
+            continue
+        try:
+            written = js_intel.unpack_sourcemap(sm_text, decompiled_dir / (sm.stem + "-src"), root=shared)
             sourcemaps_unpacked += len(written)
+        except SafePathError:
+            raise
         except Exception as exc:
             unknowns.append(f"source map {sm.name} unpack failed: {exc}")
 
@@ -697,7 +706,11 @@ def collect_live_stage0(
         except Exception as exc:
             unknowns.append(f"wakaru unbundle failed: {exc}")
 
-    all_js = sorted(f for f in js_dir.rglob("*") if f.is_file() and f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue"))
+    all_js = sorted(
+        f
+        for f in js_dir.rglob("*")
+        if not f.is_symlink() and f.is_file() and f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue")
+    )
     jsluice = _resolve_bin(cfg.jsluice_bin)
     jsluice_urls: list[str] = []
     if jsluice and all_js:
@@ -720,7 +733,10 @@ def collect_live_stage0(
     seen_gql: set[tuple[str, str]] = set()
     sinks: list[str] = []
     for jf in all_js[:200]:
-        txt = jf.read_text(encoding="utf-8", errors="replace")
+        try:
+            txt = safe_read_text(shared, jf, encoding="utf-8", errors="replace")
+        except (SafePathError, OSError):
+            continue
         for op in js_intel.reconstruct_graphql(txt):
             key = (op["type"], op["name"])
             if key not in seen_gql:
@@ -776,7 +792,7 @@ def collect_live_stage0(
         "jsluice_urls": jsluice_urls[:100],
         "unknowns": unknowns[:40],
     }
-    idx_path.write_text(json.dumps(idx_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+    safe_write_text(shared, idx_path, json.dumps(idx_payload, indent=2, ensure_ascii=True), encoding="utf-8")
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
     store.append_event(
