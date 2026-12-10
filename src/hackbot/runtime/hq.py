@@ -265,6 +265,7 @@ _EVENTS = {
     "relay_wave_started": ("working", "Started a relay wave"),
     "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
     "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
+    "anti_ai_policy_prohibited": ("danger-triangle", "Paused: program policy now prohibits AI"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -888,6 +889,7 @@ def add_web_target(
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
     ev_score: float | None = None,
+    freshness_tier: str | None = None,
     program_id: str | None = None,
 ) -> dict[str, Any]:
     """Register a live web target (from catalog, scope import files, or manual scope)."""
@@ -976,9 +978,25 @@ def add_web_target(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
         )
 
-    if ev_score is not None:
-        target_ev = round(max(0.0, min(10.0, float(ev_score))), 2)
-        target_freshness = str(entry.get("freshness_tier") or "normal") if entry is not None else "normal"
+    explicit_tier: str | None = None
+    if freshness_tier is not None:
+        explicit_tier = str(freshness_tier).strip().lower()
+        if explicit_tier not in intake.FRESHNESS_TIERS:
+            raise ValueError(
+                f"invalid freshness_tier {freshness_tier!r}; expected one of {', '.join(intake.FRESHNESS_TIERS)}"
+            )
+
+    if ev_score is not None or explicit_tier is not None:
+        if explicit_tier is not None:
+            target_freshness = explicit_tier
+        else:
+            target_freshness = str(entry.get("freshness_tier") or "normal") if entry is not None else "normal"
+        if ev_score is not None:
+            target_ev = round(max(0.0, min(10.0, float(ev_score))), 2)
+        elif entry is not None:
+            target_ev = intake.compute_ev_score(entry, freshness_tier=target_freshness)
+        else:
+            target_ev = OPERATOR_EV
         target_ev_pinned = 1
     elif entry is not None:
         target_freshness = str(entry.get("freshness_tier") or "normal")

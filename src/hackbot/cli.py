@@ -350,6 +350,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
                 ev_score=args.ev_score,
+                freshness_tier=args.freshness_tier,
                 program_id=args.program,
             )
         if what == "verify-policy":
@@ -1244,6 +1245,12 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
     adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
+    adw.add_argument(
+        "--freshness-tier",
+        default=None,
+        choices=("hot", "fresh", "normal", "stale"),
+        help="Explicit freshness tier override (hot|fresh|normal|stale); pins target against catalog rescoring",
+    )
 
     vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
     vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")

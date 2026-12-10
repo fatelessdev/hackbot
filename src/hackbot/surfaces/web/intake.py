@@ -361,11 +361,17 @@ def compute_freshness_tier(ledger_rec: dict[str, Any] | None, *, now: float | No
     return "normal"
 
 
-def compute_ev_score(entry: dict[str, Any], *, freshness_tier: str | None = None) -> float:
-    """Compute deterministic EV score in ``[0.0, 10.0]`` from payout, freshness, competition, and Anti-AI eligibility."""
+def compute_ev_breakdown(entry: dict[str, Any], *, freshness_tier: str | None = None) -> dict[str, float]:
+    """Compute deterministic EV breakdown and total in ``[0.0, 10.0]``."""
     anti_ai = str(entry.get("anti_ai_status") or "unknown").strip().lower()
     if anti_ai == "prohibited":
-        return 0.0
+        return {
+            "payout": 0.0,
+            "freshness": 0.0,
+            "competition": 0.0,
+            "anti_ai": 0.0,
+            "total": 0.0,
+        }
 
     max_bounty = float(entry.get("max_bounty") or 0.0)
     min_bounty = float(entry.get("min_bounty") or 0.0)
@@ -386,7 +392,18 @@ def compute_ev_score(entry: dict[str, Any], *, freshness_tier: str | None = None
 
     anti_ai_score = _ANTI_AI_EV_WEIGHTS.get(anti_ai, _ANTI_AI_EV_WEIGHTS["unknown"])
     total = payout_score + freshness_score + competition_score + anti_ai_score
-    return round(max(0.0, min(10.0, total)), 2)
+    return {
+        "payout": round(payout_score, 2),
+        "freshness": round(freshness_score, 2),
+        "competition": round(competition_score, 2),
+        "anti_ai": round(anti_ai_score, 2),
+        "total": round(max(0.0, min(10.0, total)), 2),
+    }
+
+
+def compute_ev_score(entry: dict[str, Any], *, freshness_tier: str | None = None) -> float:
+    """Compute deterministic EV score in ``[0.0, 10.0]`` from payout, freshness, competition, and Anti-AI eligibility."""
+    return compute_ev_breakdown(entry, freshness_tier=freshness_tier)["total"]
 
 
 def _apply_ledger_scoring(
@@ -396,10 +413,11 @@ def _apply_ledger_scoring(
     now: float | None = None,
 ) -> dict[str, Any]:
     tier = compute_freshness_tier(ledger_rec, now=now) if ledger_rec is not None else str(entry.get("freshness_tier") or "normal")
-    ev = compute_ev_score(entry, freshness_tier=tier)
+    breakdown = compute_ev_breakdown(entry, freshness_tier=tier)
     out = dict(entry)
     out["freshness_tier"] = tier
-    out["ev_score"] = ev
+    out["ev_score"] = breakdown["total"]
+    out["ev_breakdown"] = breakdown
     if ledger_rec is not None:
         out["first_seen_at"] = ledger_rec.get("first_seen_at")
         out["last_scope_change_at"] = ledger_rec.get("last_scope_change_at")
@@ -667,7 +685,13 @@ def search_catalog(
                 "bounty_currency": str(r.get("bounty_currency") or ""),
                 "freshness_tier": str(r.get("freshness_tier") or "normal"),
                 "ev_score": float(r.get("ev_score") or 0.0),
+                "ev_breakdown": r.get("ev_breakdown") or compute_ev_breakdown(r),
                 "competition_proxy": float(r.get("competition_proxy") if r.get("competition_proxy") is not None else 0.45),
+                "reports_count": r.get("reports_count"),
+                "managed": bool(r.get("managed", False)),
+                "first_seen_at": r.get("first_seen_at"),
+                "last_scope_change_at": r.get("last_scope_change_at"),
+                "last_bounty_change_at": r.get("last_bounty_change_at"),
                 "anti_ai_status": r["anti_ai_status"],
                 "anti_ai_hits": list(r.get("anti_ai_hits") or [])[:3],
                 "url": str(r.get("url") or ""),
@@ -711,19 +735,22 @@ def rescore_queued_targets(
             if status in ("scouting", "verifying", "chaining"):
                 skipped_active += 1
             continue
-        if int(t["ev_pinned"] or 0) == 1:
-            skipped_pinned += 1
-            continue
-
+        is_pinned = int(t["ev_pinned"] or 0) == 1
         prog = store.get_program(str(t["program_id"]))
         if prog is None:
-            skipped_unmatched += 1
+            if is_pinned:
+                skipped_pinned += 1
+            else:
+                skipped_unmatched += 1
             continue
         plat = str(prog["platform"] or "").strip().lower()
         handle = str(prog["handle"] or "").strip().lower()
         entry = by_plat_handle.get((plat, handle)) or by_handle.get(handle)
         if entry is None:
-            skipped_unmatched += 1
+            if is_pinned:
+                skipped_pinned += 1
+            else:
+                skipped_unmatched += 1
             continue
 
         tid = str(t["target_id"])
@@ -731,8 +758,14 @@ def rescore_queued_targets(
         old_tier = str(t["freshness_tier"] or "normal")
         new_ai = str(entry.get("anti_ai_status") or "unknown")
         if new_ai == "prohibited":
-            # Fail-closed: never promote a program whose policy flipped to prohibited; pause & flag for operator review.
-            store.update_target_ev(tid, ev_score=0.0, freshness_tier=str(entry.get("freshness_tier") or "normal"), only_queued_unpinned=True)
+            # Fail-closed: never promote a queued program whose policy flipped to prohibited (even if EV-pinned);
+            # pause & flag for operator review.
+            store.update_target_ev(
+                tid,
+                ev_score=0.0,
+                freshness_tier=str(entry.get("freshness_tier") or "normal"),
+                only_queued_unpinned=False,
+            )
             store.update_program_anti_ai(str(prog["program_id"]), "prohibited", policy_text=str(entry.get("policy_text") or ""))
             store.set_target_status(tid, "paused")
             store.append_event(
@@ -753,6 +786,10 @@ def rescore_queued_targets(
                     "anti_ai_hits": list(entry.get("anti_ai_hits") or []),
                 }
             )
+            continue
+
+        if is_pinned:
+            skipped_pinned += 1
             continue
 
         new_tier = str(entry.get("freshness_tier") or "normal")
