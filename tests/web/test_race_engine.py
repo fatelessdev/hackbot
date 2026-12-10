@@ -32,13 +32,16 @@ from tests.conftest import make_program, make_target
 from tests.seed import seed_run, seed_web_target
 
 
-def _seed_wildcard_web_target(store: HuntStore, target_id: str = "tgt_wc") -> tuple[str, str]:
+def _seed_wildcard_web_target(
+    store: HuntStore, target_id: str = "tgt_wc", *, anti_ai_status: str = "allowed"
+) -> tuple[str, str]:
     prog = make_program(
         f"prg_{target_id}",
         platform="bugcrowd",
         handle="acme-wc",
         scope_obj={"include": ["*.example.com"], "exclude": [], "blocked_paths": []},
         max_rps=0.8,
+        anti_ai_status=anti_ai_status,
     )
     store.upsert_program(prog)
     shared = store.config.work_dir / target_id / "shared"
