@@ -601,3 +601,80 @@ def test_cli_race_flags_sync_req_plan_file_and_stdin(tmp_path: Path, monkeypatch
     args4 = parser.parse_args(["race", "--json-stdin"])
     hb_cli.dispatch(args4, cl, cfg)  # type: ignore[arg-type]
     assert len(calls[-1][1]["requests"]) == 2
+
+
+def test_shared_pinned_asyncio_connection_enforces_ssrf_and_tls_alpn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared `dns_pin.open_pinned_asyncio_connection` rejects private IPs by default and negotiates TLS+ALPN+TCP_NODELAY."""
+    from hackbot.surfaces.web import dns_pin
+
+    # 1. Fail-closed SSRF rejection when allow_local_fixture_scope=False
+    with pytest.raises(PermissionError):
+        asyncio.run(
+            dns_pin.open_pinned_asyncio_connection(
+                "race-lab.local",
+                443,
+                use_tls=True,
+                pinned_ips=["127.0.0.1"],
+                allow_local_fixture_scope=False,
+            )
+        )
+
+    # 2. Loopback TLS ALPN + SNI + TCP_NODELAY under allow_local_fixture_scope=True
+    cert_pem, key_pem = _generate_self_signed_cert(tmp_path, "race-lab.local")
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert_pem))
+    server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ssl.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+    server_ssl.set_alpn_protocols(["h2", "http/1.1"])
+
+    async def _run() -> tuple[str, str | None, int]:
+        async def _echo_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        srv = await asyncio.start_server(_echo_handler, "127.0.0.1", 0, ssl=server_ssl)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            _reader, writer, connected_ip = await dns_pin.open_pinned_asyncio_connection(
+                "race-lab.local",
+                port,
+                use_tls=True,
+                alpn_protocols=["h2", "http/1.1"],
+                timeout=5.0,
+                tcp_nodelay=True,
+                pinned_ips=["127.0.0.1"],
+                allow_local_fixture_scope=True,
+            )
+            try:
+                ssl_obj = writer.get_extra_info("ssl_object")
+                alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
+                sock = writer.get_extra_info("socket")
+                nodelay = int(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+                return connected_ip, alpn, nodelay
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    connected_ip, alpn, nodelay = asyncio.run(_run())
+    assert connected_ip == "127.0.0.1"
+    assert alpn == "h2"
+    assert nodelay != 0
+
+
+def test_h2_packaging_and_install_script_parity() -> None:
+    """Verify h2>=4.1 is wired across pyproject.toml and deploy/arch/install-arch.sh (both venvs + canonical zipapp)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    install_text = (repo_root / "deploy" / "arch" / "install-arch.sh").read_text(encoding="utf-8")
+
+    assert '"h2>=4.1"' in pyproject_text
+    assert 'semgrep slither-analyzer solc-select "h2>=4.1"' in install_text
+    assert 'pyjwt cryptography blackboxprotobuf "h2>=4.1"' in install_text
+    assert '"${REPO_ROOT}/scripts/build-hb-zipapp.sh" "${HB_TOOLS}/bin/hb"' in install_text
+    assert "python -m zipapp" not in install_text
+

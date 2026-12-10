@@ -18,8 +18,6 @@ import asyncio
 from dataclasses import dataclass, field
 import gzip
 import json
-import socket
-import ssl
 import time
 import zlib
 from pathlib import Path
@@ -29,13 +27,17 @@ from urllib.parse import urlparse
 from curl_cffi import CurlOpt
 
 from hackbot.core.models import Observation
-from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.util import (
     canonical_path_shape,
     new_ulid,
     safe_json_dumps,
     sha256_text,
     utc_now_iso,
+)
+from hackbot.surfaces.web.dns_pin import (
+    build_tls_client_context,
+    open_pinned_asyncio_connection,
+    resolve_and_validate_ips,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -216,36 +218,17 @@ def _resolve_single_spec(
     )
 
 
-def _order_ips_ipv4_first(ips: list[str]) -> list[str]:
-    deduped = list(dict.fromkeys(str(ip).strip() for ip in ips if str(ip).strip()))
-    return [ip for ip in deduped if ":" not in ip] + [ip for ip in deduped if ":" in ip]
-
-
 async def _resolve_and_pin_ips(handler: "GatewayHandler", host: str, port: int) -> list[str]:
     from hackbot.gateway import server as _srv
 
-    ips = await _srv.resolve_for_pin(host, port)
     # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
     # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
-    if not ips or (not handler.allow_local_fixture_scope and any(is_private_or_metadata_ip(ip) for ip in ips)):
-        raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-    return _order_ips_ipv4_first(ips)
-
-
-def _build_ssl_context(alpn_protocols: list[str]) -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    if alpn_protocols:
-        ctx.set_alpn_protocols(alpn_protocols)
-    return ctx
-
-
-def _set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
-    sock = writer.get_extra_info("socket")
-    if sock is not None:
-        try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
+    return await resolve_and_validate_ips(
+        host,
+        port,
+        allow_local_fixture_scope=handler.allow_local_fixture_scope,
+        async_resolver=_srv.resolve_for_pin,
+    )
 
 
 def _decode_body_bytes(raw: bytes, headers: dict[str, str]) -> str:
@@ -536,24 +519,16 @@ async def _h2_single_packet_burst(
     timeout_s = float(handler.config.http_timeout_seconds)
     ordered_ips = await _resolve_and_pin_ips(handler, primary.host, primary.port)
     alpn_offer = ["h2", "http/1.1"] if allow_h1_fallback else ["h2"]
-    ssl_ctx = _build_ssl_context(alpn_offer)
-
-    reader: asyncio.StreamReader | None = None
-    writer: asyncio.StreamWriter | None = None
-    last_exc: Exception | None = None
-    for ip in ordered_ips:
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, primary.port, ssl=ssl_ctx, server_hostname=primary.host),
-                timeout=timeout_s,
-            )
-            break
-        except Exception as exc:
-            last_exc = exc
-    if reader is None or writer is None:
-        raise RuntimeError(f"failed to connect to pinned address for {primary.host}:{primary.port}: {last_exc}")
-
-    _set_tcp_nodelay(writer)
+    reader, writer, _connected_ip = await open_pinned_asyncio_connection(
+        primary.host,
+        primary.port,
+        use_tls=True,
+        alpn_protocols=alpn_offer,
+        timeout=timeout_s,
+        tcp_nodelay=True,
+        pinned_ips=ordered_ips,
+        allow_local_fixture_scope=handler.allow_local_fixture_scope,
+    )
     ssl_obj = writer.get_extra_info("ssl_object")
     alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
     if alpn != "h2":
@@ -906,7 +881,7 @@ async def _h1_last_byte_burst(
 ) -> _BurstOutcome:
     """Open one DNS-pinned socket per request, hold the final byte at a barrier, and flush together."""
     timeout_s = float(handler.config.http_timeout_seconds)
-    ssl_ctx = _build_ssl_context(["http/1.1"])
+    ssl_ctx = build_tls_client_context(alpn_protocols=["http/1.1"])
 
     # Pin each unique (host, port) once before opening any sockets.
     pin_cache: dict[tuple[str, int], list[str]] = {}
@@ -923,27 +898,16 @@ async def _h1_last_byte_burst(
         ips = pin_cache[(spec.host, spec.port)]
         raw_req = _build_h1_request_bytes(spec)
         prefix, last_byte = raw_req[:-1], raw_req[-1:]
-        reader: asyncio.StreamReader | None = None
-        writer: asyncio.StreamWriter | None = None
-        last_exc: Exception | None = None
-        for ip in ips:
-            try:
-                if spec.scheme == "https":
-                    reader, writer = await asyncio.wait_for(
-                        asyncio.open_connection(ip, spec.port, ssl=ssl_ctx, server_hostname=spec.host),
-                        timeout=timeout_s,
-                    )
-                else:
-                    reader, writer = await asyncio.wait_for(
-                        asyncio.open_connection(ip, spec.port),
-                        timeout=timeout_s,
-                    )
-                break
-            except Exception as exc:
-                last_exc = exc
-        if reader is None or writer is None:
-            raise RuntimeError(f"failed to connect to {spec.host}:{spec.port}: {last_exc}")
-        _set_tcp_nodelay(writer)
+        reader, writer, _connected_ip = await open_pinned_asyncio_connection(
+            spec.host,
+            spec.port,
+            use_tls=spec.scheme == "https",
+            ssl_context=ssl_ctx if spec.scheme == "https" else None,
+            timeout=timeout_s,
+            tcp_nodelay=True,
+            pinned_ips=ips,
+            allow_local_fixture_scope=handler.allow_local_fixture_scope,
+        )
         ssl_obj = writer.get_extra_info("ssl_object")
         if ssl_obj is not None and alpn_observed is None:
             alpn_observed = ssl_obj.selected_alpn_protocol() or "http/1.1"
@@ -1005,46 +969,10 @@ async def _h1_last_byte_burst(
 
 async def _shared_session_burst(
     handler: "GatewayHandler",
-    specs_or_method: list[_RaceRequestSpec] | str,
-    url: str | None = None,
-    headers: dict[str, str] | None = None,
-    body: str | None = None,
-    count: int | None = None,
-    starts_out: list[float] | None = None,
-) -> _BurstOutcome | list[Any]:
-    """Fire requests over ONE shared HTTP/2 curl_cffi session via asyncio.gather (Chrome TLS, DNS-pinned to the checked IPs).
-
-    Supports both ``(handler, specs) -> _BurstOutcome`` and the legacy 7-argument signature
-    ``(handler, method, url, headers, body, count, starts) -> list[Any]``.
-    """
+    specs: list[_RaceRequestSpec],
+) -> _BurstOutcome:
+    """Fire requests over ONE shared HTTP/2 curl_cffi session via asyncio.gather (Chrome TLS, DNS-pinned to the checked IPs)."""
     from hackbot.gateway import server as _srv
-
-    legacy_call = isinstance(specs_or_method, str)
-    if legacy_call:
-        assert url is not None and count is not None
-        parsed = urlparse(url)
-        scheme = (parsed.scheme or "https").lower()
-        host = parsed.hostname or ""
-        port = parsed.port or (443 if scheme == "https" else 80)
-        path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        hdrs_copy = dict(headers or {})
-        specs = [
-            _RaceRequestSpec(
-                url=url,
-                method=specs_or_method,
-                actor="default",
-                extra_headers=hdrs_copy,
-                body=body,
-                headers=hdrs_copy,
-                scheme=scheme,
-                host=host,
-                port=port,
-                path_and_query=path_and_query,
-            )
-            for _ in range(int(count))
-        ]
-    else:
-        specs = specs_or_method
 
     timeout_s = float(handler.config.http_timeout_seconds)
     starts: list[float] = []
@@ -1092,10 +1020,6 @@ async def _shared_session_burst(
             }
 
         raw = list(await asyncio.gather(*[_one(s) for s in specs], return_exceptions=True))
-        if legacy_call:
-            if starts_out is not None:
-                starts_out.extend(starts)
-            return raw
         gate_write_us = int(round((max(starts) - min(starts)) * 1_000_000)) if len(starts) >= 2 else 0
         return _BurstOutcome(
             responses=raw,
