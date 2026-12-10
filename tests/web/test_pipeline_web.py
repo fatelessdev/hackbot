@@ -95,7 +95,7 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
             {
                 "proof_flows": ["flow_fabricated_999"],
                 "control_flows": ["flow_ctrl_1"],
-                "severity": "high",
+                "severity": "medium",
                 "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
                 "cwe": "CWE-639",
             },
@@ -108,7 +108,7 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
             store,
             run_deep,
             cand,
-            {"control_flows": ["flow_ctrl_1"], "severity": "high", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
+            {"control_flows": ["flow_ctrl_1"], "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
         )
 
     # 3. Missing negative control AND no_control_reason is rejected!
@@ -118,7 +118,7 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
             store,
             run_deep,
             cand,
-            {"proof_flows": ["flow_proof_1"], "severity": "high", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
+            {"proof_flows": ["flow_proof_1"], "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
         )
 
     # 4. Valid gateway-backed proof passes and serializes proof_artifacts_json!
@@ -202,7 +202,7 @@ def test_web_pipeline_routing_settled_ledger_filtering_lazy_dispatch_and_neon_id
         c_deep,
         "proved",
         "Verified cross-tenant canary read-back",
-        severity="high",
+        severity="medium",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
         cwe="CWE-639",
         proof_artifacts_json=json.dumps({"proof_flows": ["flow_1"], "control_flows": ["flow_2"]}),
@@ -340,7 +340,7 @@ def test_web_deep_draft_report_handoff_and_final_gate_approval(store: HuntStore,
     assert store.get_draft(cid) is not None
 
     prompt_msg = prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), fg_run)
-    rep_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{cid}.md"
+    rep_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / str(fg_run["run_id"]) / f"report-{cid}.md"
     assert rep_path.is_file()
     assert str(rep_path) in prompt_msg
 
@@ -558,7 +558,9 @@ def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(
         env = json.loads(env_raw)
         assert "work_path" not in env, f"{role}/{harness} advertised unmounted work_path: {env}"
         assert "target_path" not in env, f"{role}/{harness} advertised empty target_path: {env}"
-        assert env["notes_folder"] == str(notes_path(tmp_cfg, tid, role))
+        assert env["notes_folder"] == str(notes_path(tmp_cfg, tid, role, run_id=str(env["run_id"])))
+        if role == "final_gate":
+            assert "shared_folder" not in env
         assert not work_path(tmp_cfg, tid, role).exists(), f"Should not create unused target/ dir for web {role}"
 
 
