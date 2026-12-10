@@ -43,6 +43,17 @@ FIXATION_MIN_REPEAT = 20
 FIXATION_AGNOSTIC_MIN_REPEAT = 50
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 FIXATION_STATUSES = (400, 401, 403, 405, 415, 422)
+FIXATION_STEER_TRIGGERS: frozenset[str] = frozenset({
+    "static_gate_fixation",
+    "gate_status_fixation",
+    "redirect_loop_fixation",
+    "server_error_fixation",
+    "graphql_error_fixation",
+    "blind_403_spray",
+    "blind_404_spray",
+    "spa_soft_404_spray",
+    "stalled_progress_checkpoint",
+})
 
 SPRAY_WINDOW_SECONDS = 180.0
 SPRAY_MIN_404S = 60
@@ -306,7 +317,7 @@ def _format_steer_prompt(
     *,
     headline: str,
     elapsed_min: float,
-    budget_min: int,
+    budget_min: int | None,
     total_obs: int,
     cands_total: int,
     facts_total: int,
@@ -314,9 +325,10 @@ def _format_steer_prompt(
     untouched: list[str],
     sample_flow_id: str | None = None,
 ) -> str:
+    budget_str = f"{budget_min}m" if budget_min is not None else "unlimited"
     lines = [
         f"[Progress & Pivot Advisory] {headline}",
-        f"Status: elapsed={elapsed_min:.1f}m/{budget_min}m | observations={total_obs} | candidates_filed={cands_total} | facts_logged={facts_total}.",
+        f"Status: elapsed={elapsed_min:.1f}m/{budget_str} | observations={total_obs} | candidates_filed={cands_total} | facts_logged={facts_total}.",
     ]
     if ok_eps:
         lines.append("Under-explored 2xx endpoints already observed: " + ", ".join(ok_eps) + ".")
@@ -356,6 +368,8 @@ def _record_fixation_steer_state(
         steered_gates[dedup_key] = now
     state["last_steer_ts"] = now
     state["steer_count"] = int(state.get("steer_count") or 0) + 1
+    if trigger in FIXATION_STEER_TRIGGERS:
+        state.setdefault("fixation_steer_timestamps", []).append(now)
     state["consecutive_unrecovered_steers"] = int(state.get("consecutive_unrecovered_steers") or 0) + 1
     state["last_checkpoint_obs"] = total_obs
     state["last_checkpoint_ts"] = now
@@ -575,7 +589,8 @@ def evaluate_web_hunter_steer(
     elapsed_s = now - run_start_ts
     from hackbot.core.util import resolve_hunt_budget_minutes
 
-    budget_min = max(1, int(round(resolve_hunt_budget_minutes(cfg) or 240)))
+    resolved_budget = resolve_hunt_budget_minutes(cfg)
+    budget_min: int | None = max(1, int(round(resolved_budget))) if resolved_budget is not None else None
 
     run_sql, run_args = _obs_run_filter(rid)
     total_obs_row = store.conn.execute(
@@ -608,34 +623,35 @@ def evaluate_web_hunter_steer(
 
     # ------------------------------------------------------------------ 0. Independent low-budget lane (once per run)
     # Evaluated BEFORE fixation steer caps and cooldowns so budget warnings are never starved.
-    remaining_s = (budget_min * 60.0) - elapsed_s
-    if (
-        budget_min >= 30
-        and 0.0 < remaining_s <= LOW_BUDGET_REMAINING_SECONDS
-        and cands_total == 0
-        and total_obs >= 20
-        and not state.get("low_budget_steered")
-    ):
-        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-        untouched = inventory_web_surface(store, tid).get("unread") or []
-        sample_flow = _latest_flow_id(store, tid, since_iso=run_start_iso, until_iso=now_iso, run_id=rid)
-        prompt = _format_steer_prompt(
-            headline=(
-                f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
-                f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
-                f"and file any proved finding immediately."
-            ),
-            elapsed_min=elapsed_s / 60.0,
-            budget_min=budget_min,
-            total_obs=total_obs,
-            cands_total=cands_total,
-            facts_total=facts_total,
-            ok_eps=ok_eps,
-            untouched=list(untouched),
-            sample_flow_id=sample_flow,
-        )
-        state["low_budget_steered"] = True
-        return "low_budget_checkpoint", prompt
+    if budget_min is not None:
+        remaining_s = (budget_min * 60.0) - elapsed_s
+        if (
+            budget_min >= 30
+            and 0.0 < remaining_s <= LOW_BUDGET_REMAINING_SECONDS
+            and cands_total == 0
+            and total_obs >= 20
+            and not state.get("low_budget_steered")
+        ):
+            ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
+            untouched = inventory_web_surface(store, tid).get("unread") or []
+            sample_flow = _latest_flow_id(store, tid, since_iso=run_start_iso, until_iso=now_iso, run_id=rid)
+            prompt = _format_steer_prompt(
+                headline=(
+                    f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
+                    f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
+                    f"and file any proved finding immediately."
+                ),
+                elapsed_min=elapsed_s / 60.0,
+                budget_min=budget_min,
+                total_obs=total_obs,
+                cands_total=cands_total,
+                facts_total=facts_total,
+                ok_eps=ok_eps,
+                untouched=list(untouched),
+                sample_flow_id=sample_flow,
+            )
+            state["low_budget_steered"] = True
+            return "low_budget_checkpoint", prompt
 
     # ------------------------------------------------------------------ Fixation lane guards
     steer_count = int(state.get("steer_count") or 0)

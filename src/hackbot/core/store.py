@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -12,17 +13,26 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import CLOSURE_FACT_KINDS, ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
+from hackbot.core.models import (
+    CLOSURE_FACT_KINDS,
+    WAVE_ISOLATED_FACT_KINDS,
+    ActorObject,
+    Fact,
+    Observation,
+    Program,
+    Run,
+    SessionRecord,
+    Target,
+)
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
-VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
@@ -131,11 +141,30 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    wave INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS relay_state (
+    target_id TEXT PRIMARY KEY REFERENCES targets(target_id),
+    started_at TEXT NOT NULL,
+    current_wave INTEGER NOT NULL DEFAULT 0,
+    wave_state TEXT NOT NULL DEFAULT 'idle'
+        CHECK (wave_state IN ('idle','running','draining','archived','paused','done')),
+    active_run_id TEXT REFERENCES runs(run_id),
+    wave_started_at TEXT,
+    wave_budget_m REAL NOT NULL DEFAULT 0.0,
+    wrapup_sent_for_run TEXT,
+    wrapup_sent_at TEXT,
+    wrapup_trigger TEXT,
+    draining_run_id TEXT,
+    draining_reason TEXT,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor_profile TEXT NOT NULL CHECK (
         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -147,7 +176,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'valid',
     updated_at TEXT NOT NULL,
-    UNIQUE (target_id, actor_profile)
+    UNIQUE (program_id, actor_profile)
 );
 
 CREATE TABLE IF NOT EXISTS observations (
@@ -171,6 +200,7 @@ CREATE TABLE IF NOT EXISTS observations (
 
 CREATE TABLE IF NOT EXISTS actor_objects (
     obj_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor TEXT NOT NULL,
     entity_type TEXT NOT NULL,
@@ -192,7 +222,8 @@ CREATE TABLE IF NOT EXISTS facts (
     proof_flow_id TEXT REFERENCES observations(flow_id),
     superseded_by TEXT REFERENCES facts(fact_id),
     created_at TEXT NOT NULL,
-    run_id TEXT REFERENCES runs(run_id)
+    run_id TEXT REFERENCES runs(run_id),
+    wave INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -498,13 +529,16 @@ class HuntStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
-        self._add_columns()
-        self._upgrade_sessions_constraint()
+        self._upgrade_sessions_program_scope()
+        self._upgrade_actor_objects_program_scope()
         self._upgrade_candidates_status_constraint()
         self._upgrade_reports_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
+        self._add_columns()  # after every table rebuild
         self._ensure_migration_indexes()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_program_actor ON sessions(program_id, actor_profile)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_objects_program_actor ON actor_objects(program_id, actor)")
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -533,12 +567,14 @@ class HuntStore:
                 ("unattended_at", "TEXT"),
                 ("nudged_cand_id", "INTEGER"),
                 ("watchdog_state_json", "TEXT"),
+                ("wave", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "observations": [
                 ("run_id", "TEXT REFERENCES runs(run_id)"),
             ],
             "facts": [
                 ("run_id", "TEXT REFERENCES runs(run_id)"),
+                ("wave", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -569,10 +605,13 @@ class HuntStore:
         ddl = str(row[0] or "")
         if "fact_kind IN (" not in ddl:
             return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(facts)")}
+        run_id_expr = "run_id" if "run_id" in cols else "NULL"
+        wave_expr = "wave" if "wave" in cols else "1"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             self.conn.executescript(
-                """
+                f"""
                 BEGIN IMMEDIATE;
                 DROP TRIGGER IF EXISTS facts_ai;
                 DROP TRIGGER IF EXISTS facts_ad;
@@ -587,9 +626,16 @@ class HuntStore:
                     proof_flow_id TEXT REFERENCES observations(flow_id),
                     superseded_by TEXT REFERENCES facts(fact_id),
                     created_at TEXT NOT NULL,
-                    run_id TEXT REFERENCES runs(run_id)
+                    run_id TEXT REFERENCES runs(run_id),
+                    wave INTEGER NOT NULL DEFAULT 1
                 );
-                INSERT INTO facts__v8_kinds SELECT * FROM facts;
+                INSERT INTO facts__v8_kinds(
+                    fact_id, program_id, target_id, commit_sha, fact_kind, summary,
+                    proof_flow_id, superseded_by, created_at, run_id, wave
+                )
+                SELECT fact_id, program_id, target_id, commit_sha, fact_kind, summary,
+                       proof_flow_id, superseded_by, created_at, {run_id_expr}, {wave_expr}
+                FROM facts;
                 DROP TABLE facts;
                 ALTER TABLE facts__v8_kinds RENAME TO facts;
                 INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
@@ -751,21 +797,30 @@ class HuntStore:
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
 
-    def _upgrade_sessions_constraint(self) -> None:
-        """Rebuild legacy `sessions` tables that still carry the 3-actor `IN ('user_a','user_b','admin')` CHECK."""
+    def _upgrade_sessions_program_scope(self) -> None:
+        """Rebuild legacy `sessions` tables (3-actor CHECK or target-scoped UNIQUE) into program-scoped schema."""
         row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
         if row is None:
             return
         ddl = str(row[0] or "")
-        if "actor_profile IN ('user_a','user_b','admin')" not in ddl and "actor_profile IN ('user_a', 'user_b', 'admin')" not in ddl:
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)")}
+        has_legacy_check = (
+            "actor_profile IN ('user_a','user_b','admin')" in ddl
+            or "actor_profile IN ('user_a', 'user_b', 'admin')" in ddl
+        )
+        has_program_unique = "UNIQUE (program_id, actor_profile)" in ddl or "UNIQUE(program_id, actor_profile)" in ddl
+        if "program_id" in cols and has_program_unique and not has_legacy_check:
             return
+        # runs before `_add_columns()`, so a pre-`status` table takes the column's declared default
+        status_expr = "s.status" if "status" in cols else "'valid'"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             self.conn.executescript(
                 """
                 BEGIN IMMEDIATE;
-                CREATE TABLE sessions__v8_actors (
+                CREATE TABLE sessions__v9_program (
                     session_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
                     target_id TEXT NOT NULL REFERENCES targets(target_id),
                     actor_profile TEXT NOT NULL CHECK (
                         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -777,15 +832,80 @@ class HuntStore:
                     expires_at TEXT,
                     status TEXT NOT NULL DEFAULT 'valid',
                     updated_at TEXT NOT NULL,
-                    UNIQUE (target_id, actor_profile)
+                    UNIQUE (program_id, actor_profile)
                 );
-                INSERT INTO sessions__v8_actors(
-                    session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                INSERT INTO sessions__v9_program(
+                    session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
+                    jwt_raw, expires_at, status, updated_at
                 )
-                SELECT session_id, target_id, lower(trim(actor_profile)), cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
-                FROM sessions;
+                SELECT session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
+                       jwt_raw, expires_at, status, updated_at
+                FROM (
+                    SELECT s.session_id,
+                           t.program_id AS program_id,
+                           s.target_id,
+                           lower(trim(s.actor_profile)) AS actor_profile,
+                           s.cookies_json,
+                           s.headers_json,
+                           s.jwt_raw,
+                           s.expires_at,
+                           __STATUS_EXPR__ AS status,
+                           s.updated_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY t.program_id, lower(trim(s.actor_profile))
+                               ORDER BY s.updated_at DESC, s.session_id DESC
+                           ) AS rn
+                    FROM sessions s
+                    JOIN targets t ON t.target_id = s.target_id
+                )
+                WHERE rn = 1;
                 DROP TABLE sessions;
-                ALTER TABLE sessions__v8_actors RENAME TO sessions;
+                ALTER TABLE sessions__v9_program RENAME TO sessions;
+                COMMIT;
+                """.replace("__STATUS_EXPR__", status_expr)
+            )
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_actor_objects_program_scope(self) -> None:
+        """Rebuild legacy target-only `actor_objects` tables to include `program_id` backfilled from `targets`."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='actor_objects'").fetchone()
+        if row is None:
+            return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(actor_objects)")}
+        if "program_id" in cols:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE actor_objects__v9_program (
+                    obj_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
+                    target_id TEXT NOT NULL REFERENCES targets(target_id),
+                    actor TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    field_name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    parent_org_id TEXT,
+                    read_verify_flow_id TEXT REFERENCES observations(flow_id),
+                    canary_token TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO actor_objects__v9_program(
+                    obj_id, program_id, target_id, actor, entity_type, field_name, value,
+                    parent_org_id, read_verify_flow_id, canary_token, created_at
+                )
+                SELECT a.obj_id, t.program_id, a.target_id, a.actor, a.entity_type, a.field_name, a.value,
+                       a.parent_org_id, a.read_verify_flow_id, a.canary_token, a.created_at
+                FROM actor_objects a
+                JOIN targets t ON t.target_id = a.target_id;
+                DROP TABLE actor_objects;
+                ALTER TABLE actor_objects__v9_program RENAME TO actor_objects;
                 COMMIT;
                 """
             )
@@ -965,19 +1085,110 @@ class HuntStore:
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
                 nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
                 unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
-                status, last_progress_at, started_at, ended_at
+                status, last_progress_at, started_at, ended_at, wave
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
                 :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
                 :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
-                :status, :last_progress_at, :started_at, :ended_at
+                :status, :last_progress_at, :started_at, :ended_at, :wave
             )
             """,
             asdict(r),
         )
         self.conn.commit()
+
+    def get_relay_state(self, target_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM relay_state WHERE target_id=?", (target_id,))
+
+    def upsert_relay_state(
+        self,
+        target_id: str,
+        *,
+        started_at: str | None = None,
+        current_wave: int | None = None,
+        wave_state: str | None = None,
+        active_run_id: str | None = ...,  # type: ignore[assignment]
+        wave_started_at: str | None = ...,  # type: ignore[assignment]
+        wave_budget_m: float | None = None,
+        wrapup_sent_for_run: str | None = ...,  # type: ignore[assignment]
+        wrapup_sent_at: str | None = ...,  # type: ignore[assignment]
+        wrapup_trigger: str | None = ...,  # type: ignore[assignment]
+        draining_run_id: str | None = ...,  # type: ignore[assignment]
+        draining_reason: str | None = ...,  # type: ignore[assignment]
+    ) -> sqlite3.Row:
+        existing = self.get_relay_state(target_id)
+        now = utc_now_iso()
+        cur = dict(existing) if existing is not None else {
+            "target_id": target_id,
+            "started_at": started_at or now,
+            "current_wave": 0,
+            "wave_state": "idle",
+            "active_run_id": None,
+            "wave_started_at": None,
+            "wave_budget_m": 0.0,
+            "wrapup_sent_for_run": None,
+            "wrapup_sent_at": None,
+            "wrapup_trigger": None,
+            "draining_run_id": None,
+            "draining_reason": None,
+            "updated_at": now,
+        }
+        if started_at is not None:
+            cur["started_at"] = started_at
+        if current_wave is not None:
+            cur["current_wave"] = int(current_wave)
+        if wave_state is not None:
+            cur["wave_state"] = str(wave_state)
+        if active_run_id is not ...:
+            cur["active_run_id"] = active_run_id
+        if wave_started_at is not ...:
+            cur["wave_started_at"] = wave_started_at
+        if wave_budget_m is not None:
+            cur["wave_budget_m"] = float(wave_budget_m)
+        if wrapup_sent_for_run is not ...:
+            cur["wrapup_sent_for_run"] = wrapup_sent_for_run
+        if wrapup_sent_at is not ...:
+            cur["wrapup_sent_at"] = wrapup_sent_at
+        if wrapup_trigger is not ...:
+            cur["wrapup_trigger"] = wrapup_trigger
+        if draining_run_id is not ...:
+            cur["draining_run_id"] = draining_run_id
+        if draining_reason is not ...:
+            cur["draining_reason"] = draining_reason
+        cur["updated_at"] = now
+        self.conn.execute(
+            """
+            INSERT INTO relay_state(
+                target_id, started_at, current_wave, wave_state, active_run_id,
+                wave_started_at, wave_budget_m, wrapup_sent_for_run, wrapup_sent_at,
+                wrapup_trigger, draining_run_id, draining_reason, updated_at
+            ) VALUES (
+                :target_id, :started_at, :current_wave, :wave_state, :active_run_id,
+                :wave_started_at, :wave_budget_m, :wrapup_sent_for_run, :wrapup_sent_at,
+                :wrapup_trigger, :draining_run_id, :draining_reason, :updated_at
+            )
+            ON CONFLICT(target_id) DO UPDATE SET
+                started_at=excluded.started_at,
+                current_wave=excluded.current_wave,
+                wave_state=excluded.wave_state,
+                active_run_id=excluded.active_run_id,
+                wave_started_at=excluded.wave_started_at,
+                wave_budget_m=excluded.wave_budget_m,
+                wrapup_sent_for_run=excluded.wrapup_sent_for_run,
+                wrapup_sent_at=excluded.wrapup_sent_at,
+                wrapup_trigger=excluded.wrapup_trigger,
+                draining_run_id=excluded.draining_run_id,
+                draining_reason=excluded.draining_reason,
+                updated_at=excluded.updated_at
+            """,
+            cur,
+        )
+        self.conn.commit()
+        row = self.get_relay_state(target_id)
+        assert row is not None
+        return row
 
     def update_run_sync(
         self,
@@ -1269,9 +1480,6 @@ class HuntStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def next_queued(self, target_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
-
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
             "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','held','unproved')",
@@ -1366,15 +1574,6 @@ class HuntStore:
     def get_draft(self, cand_id: int) -> sqlite3.Row | None:
         return self._one(
             "SELECT * FROM drafts WHERE cand_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (int(cand_id),),
-        )
-
-    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
-        return self._all(
-            """
-            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
-            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
-            """,
             (int(cand_id),),
         )
 
@@ -1603,7 +1802,35 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55, run_id: str | None = None, transcript_path: str = "") -> str:
+    def _resolve_caller_wave(self, *, run_id: str | None = None, caller_wave: int | None = None) -> int | None:
+        if caller_wave is not None:
+            return int(caller_wave)
+        if run_id:
+            row = self.get_run(str(run_id))
+            if row is not None:
+                return int(row["wave"] or 1)
+        return None
+
+    @staticmethod
+    def _wave_fact_filter_sql(caller_wave: int | None, *, alias: str = "") -> tuple[str, list[Any]]:
+        if caller_wave is None or int(caller_wave) < 2:
+            return "", []
+        prefix = f"{alias}." if alias else ""
+        placeholders = ",".join("?" for _ in WAVE_ISOLATED_FACT_KINDS)
+        return (
+            f" AND NOT ({prefix}fact_kind IN ({placeholders}) AND COALESCE({prefix}wave, 1) < ?)",
+            [*WAVE_ISOLATED_FACT_KINDS, int(caller_wave)],
+        )
+
+    def compact_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 55,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+        transcript_path: str = "",
+    ) -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
@@ -1635,7 +1862,7 @@ class HuntStore:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
                     )
-        sess = self._all("SELECT actor_profile, status, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
+        sess = self.list_sessions(target_id)
         if sess:
             named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]
             inferred_n = len(sess) - len(named)
@@ -1734,20 +1961,22 @@ class HuntStore:
                 + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
             )
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
         facts = self._all(
-            """
+            f"""
             SELECT f.fact_kind, f.summary, f.proof_flow_id,
                    o.status AS obs_status, o.method AS obs_method,
                    o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
             FROM facts f
             LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
-            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{wave_clause}
             ORDER BY CASE f.fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
                                       WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
                      f.created_at DESC
             LIMIT 18
             """,
-            (t["program_id"], target_id),
+            (t["program_id"], target_id, *wave_args),
         )
         ruled_out_tags: set[str] = set()
         ruled_out_flows: set[str] = set()
@@ -1771,6 +2000,8 @@ class HuntStore:
         if steer_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
             for ar in steer_runs:
+                if str(ar["role"] or "") == "final_gate":
+                    continue
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
@@ -1850,17 +2081,26 @@ class HuntStore:
         return "\n".join(lines[:max_lines])
 
     # ------------------------------------------------- sessions & actor_objects
+    def _program_id_for_target(self, target_id: str) -> str | None:
+        row = self._one("SELECT program_id FROM targets WHERE target_id=?", (target_id,))
+        return str(row["program_id"]) if row is not None else None
+
     def upsert_session(self, s: SessionRecord) -> None:
         data = asdict(s)
         data["actor_profile"] = validate_actor_profile(str(data["actor_profile"]))
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO sessions(
-                session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                session_id, program_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
             ) VALUES (
-                :session_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
+                :session_id, :program_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
             )
-            ON CONFLICT(target_id, actor_profile) DO UPDATE SET
+            ON CONFLICT(program_id, actor_profile) DO UPDATE SET
+                target_id=excluded.target_id,
                 cookies_json=excluded.cookies_json,
                 headers_json=excluded.headers_json,
                 jwt_raw=excluded.jwt_raw,
@@ -1884,9 +2124,13 @@ class HuntStore:
         status: str = "valid",
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            raise KeyError(f"target {target_id} not found")
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
+                program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
                 cookies_json=safe_json_dumps(cookies or {}),
@@ -1899,24 +2143,36 @@ class HuntStore:
         )
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return None
         norm = (actor_profile or "").strip().lower()
-        return self._one("SELECT * FROM sessions WHERE target_id=? AND lower(actor_profile)=?", (target_id, norm))
+        return self._one("SELECT * FROM sessions WHERE program_id=? AND lower(actor_profile)=?", (pid, norm))
 
     def list_sessions(self, target_id: str | None = None) -> list[sqlite3.Row]:
         if target_id:
-            return self._all("SELECT * FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
-        return self._all("SELECT * FROM sessions ORDER BY target_id, actor_profile")
+            pid = self._program_id_for_target(target_id)
+            if not pid:
+                return []
+            return self._all("SELECT * FROM sessions WHERE program_id=? ORDER BY actor_profile", (pid,))
+        return self._all("SELECT * FROM sessions ORDER BY program_id, actor_profile")
 
     def set_session_status(self, target_id: str, actor_profile: str, status: str) -> None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return
         norm = (actor_profile or "").strip().lower()
         self.conn.execute(
-            "UPDATE sessions SET status=?, updated_at=? WHERE target_id=? AND lower(actor_profile)=?",
-            (status, utc_now_iso(), target_id, norm),
+            "UPDATE sessions SET status=?, updated_at=? WHERE program_id=? AND lower(actor_profile)=?",
+            (status, utc_now_iso(), pid, norm),
         )
         self.conn.commit()
 
     def count_target_sessions(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
     def insert_observation(self, obs: Observation) -> None:
@@ -2025,36 +2281,52 @@ class HuntStore:
         )
 
     def insert_actor_object(self, obj: ActorObject) -> None:
+        data = asdict(obj)
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO actor_objects(
-                obj_id, target_id, actor, entity_type, field_name, value,
+                obj_id, program_id, target_id, actor, entity_type, field_name, value,
                 parent_org_id, read_verify_flow_id, canary_token, created_at
             ) VALUES (
-                :obj_id, :target_id, :actor, :entity_type, :field_name, :value,
+                :obj_id, :program_id, :target_id, :actor, :entity_type, :field_name, :value,
                 :parent_org_id, :read_verify_flow_id, :canary_token, :created_at
             )
             """,
-            asdict(obj),
+            data,
         )
         self.conn.commit()
 
     def list_actor_objects(self, target_id: str, *, actor: str | None = None) -> list[sqlite3.Row]:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return []
         if actor is not None:
             return self._all(
-                "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
+                "SELECT * FROM actor_objects WHERE program_id=? AND actor=? ORDER BY created_at ASC", (pid, actor)
             )
-        return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
+        return self._all("SELECT * FROM actor_objects WHERE program_id=? ORDER BY created_at ASC", (pid,))
 
-    def count_actor_objects(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+    def count_actor_objects(self, target_id: str, *, program_id: str | None = None) -> int:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
-    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+    def page_actor_object_summaries(
+        self, target_id: str, *, offset: int = 0, limit: int = 25, program_id: str | None = None
+    ) -> list[sqlite3.Row]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return []
         return self._all(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
-            (target_id, int(limit), int(offset)),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (pid, int(limit), int(offset)),
         )
 
     def filter_actor_object_summaries(
@@ -2066,11 +2338,15 @@ class HuntStore:
         offset: int = 0,
         limit: int = 25,
         count_only: bool = False,
+        program_id: str | None = None,
     ) -> tuple[int, list[str]]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0, []
         return self._filter_projected_rows(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
-            (target_id,),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC",
+            (pid,),
             formatter,
             matcher,
             offset=offset,
@@ -2084,26 +2360,31 @@ class HuntStore:
             """
             INSERT INTO facts(
                 fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                proof_flow_id, superseded_by, created_at, run_id
+                proof_flow_id, superseded_by, created_at, run_id, wave
             ) VALUES (
                 :fact_id, :program_id, :target_id, :commit_sha, :fact_kind, :summary,
-                :proof_flow_id, :superseded_by, :created_at, :run_id
+                :proof_flow_id, :superseded_by, :created_at, :run_id, :wave
             )
             """,
             asdict(fact),
         )
         self.conn.commit()
 
-    def supersede_fact(self, old_fact_id: str, new_fact: Fact) -> None:
-        self.insert_fact(new_fact)
-        self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
-        self.conn.commit()
-
-    def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
+    def search_facts(
+        self,
+        query: str,
+        *,
+        program_id: str | None = None,
+        limit: int = 20,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> list[sqlite3.Row]:
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
         q = (query or "").strip()
         if not q or q == "*":
-            sql = "SELECT * FROM facts WHERE superseded_by IS NULL"
-            args: list[Any] = []
+            wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave)
+            sql = f"SELECT * FROM facts WHERE superseded_by IS NULL{wave_clause}"
+            args: list[Any] = list(wave_args)
             if program_id is not None:
                 sql += " AND program_id=?"
                 args.append(program_id)
@@ -2122,12 +2403,13 @@ class HuntStore:
                 tokens.append(tok)
         fts_q = " ".join(tokens)
 
-        sql = """
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
+        sql = f"""
             SELECT f.* FROM facts_fts fts
             JOIN facts f ON f.fact_id = fts.fact_id
-            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL
+            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL{wave_clause}
         """
-        args = [fts_q]
+        args = [fts_q, *wave_args]
         if program_id is not None:
             sql += " AND f.program_id=?"
             args.append(program_id)
@@ -2158,7 +2440,14 @@ class HuntStore:
                 proof_prefix = f"[{proof_flow_id}] "
         return f"{kind.upper()}: {proof_prefix}{summary[:summary_limit]}"
 
-    def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
+    def compile_target_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 50,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> list[str]:
         """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
         if not t:
@@ -2173,20 +2462,22 @@ class HuntStore:
         shas = safe_json_loads(t["commit_shas_json"], {})
         if shas:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
         rows = self._all(
-            """
+            f"""
             SELECT f.fact_kind, f.summary, f.proof_flow_id,
                    o.status AS obs_status, o.method AS obs_method,
                    o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
             FROM facts f
             LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
-            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL{wave_clause}
             ORDER BY CASE f.fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
                                       WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
                      f.created_at DESC
             LIMIT 30
             """,
-            (t["program_id"], target_id),
+            (t["program_id"], target_id, *wave_args),
         )
         for r in rows:
             if len(lines) >= max_lines - 4:
@@ -2196,8 +2487,9 @@ class HuntStore:
             cut = len(OPERATOR_NOTE) + OPERATOR_NOTE_MAX if summary.startswith(OPERATOR_NOTE) else 180
             lines.append(self._format_fact_brief_line(r, summary_limit=cut))
         if p:
-            key = self.twin_key(str(p["handle"]))
-            counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
+            program_id = str(p["program_id"])
+            key = self.twin_key(program_id)
+            counts = [f"{k}={len(self.read_twin_sidecar(program_id, k))}" for k in TWIN_KINDS]
             lines.append(f"TWIN ({key}): {', '.join(counts)} (query via hb evidence-index / hb fact)")
         by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM candidates WHERE target_id=? GROUP BY status", (target_id,))}
         if by_status:
@@ -2309,44 +2601,72 @@ class HuntStore:
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 
+    def count_frontier_restarts(self, target_id: str, role: str, cand_id: int | None = None) -> int:
+        """Count prior `frontier_restarted` events matching `(target_id, role)` and optional `cand_id`."""
+        path = self.config.events_log_path
+        if not path.is_file():
+            return 0
+        count = 0
+        want_cand = int(cand_id) if cand_id is not None else None
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            ev = safe_json_loads(line, None)
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("kind") != "frontier_restarted":
+                continue
+            if str(ev.get("target_id") or "") != target_id or str(ev.get("role") or "") != role:
+                continue
+            if want_cand is not None:
+                raw_cid = ev.get("cand_id")
+                if raw_cid is None:
+                    continue
+                try:
+                    if int(raw_cid) != want_cand:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            count += 1
+        return count
+
     def candidate_dir(self, cand_id: int) -> Path:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
     @staticmethod
-    def normalize_twin_key(raw_key: str) -> str:
-        return re.sub(r"[^A-Za-z0-9._-]", "_", raw_key).lstrip(".") or "_"
+    def twin_key(program_id: str) -> str:
+        """Path-safe per-program twin folder derived strictly from `program_id` (no `shared_code_family` sharing).
+
+        The readable sanitized prefix is lossy (`a/b` and `a_b` both become `a_b`), so a sha256[:8] of the raw
+        `program_id` keeps distinct programs in distinct folders."""
+        raw = str(program_id)
+        readable = re.sub(r"[^A-Za-z0-9._-]", "_", raw).lstrip(".")[:64] or "_"
+        return f"{readable}-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
 
     def twin_key_for_program(self, program: sqlite3.Row | dict[str, Any]) -> str:
-        """Compute the sanitized twin directory key from an already-loaded `programs` row without querying SQLite."""
-        key = str(program["shared_code_family"]) if program["shared_code_family"] else str(program["handle"])
-        return self.normalize_twin_key(key)
+        return self.twin_key(str(program["program_id"]))
 
-    def twin_key(self, program_handle: str) -> str:
-        """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
-        row = self._one("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,))
-        key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
-        return self.normalize_twin_key(key)
-
-    def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+    def write_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:
             raise ValueError(f"invalid twin kind: {kind!r}")
-        pdir = self.config.twins_dir / self.twin_key(program_handle)
+        pdir = self.config.twins_dir / self.twin_key(program_id)
         pdir.mkdir(parents=True, exist_ok=True)
         out = pdir / f"{kind}.txt"
         cleaned = sorted({line.strip() for line in lines if line.strip()})
         out.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
         return out
 
-    def read_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> list[str]:
-        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+    def read_twin_sidecar(self, program_id: str, kind: str, *, twin_key: str | None = None) -> list[str]:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_id)
         out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
 
-    def count_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> int:
-        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+    def count_twin_sidecar(self, program_id: str, kind: str, *, twin_key: str | None = None) -> int:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_id)
         out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return 0
@@ -2355,7 +2675,7 @@ class HuntStore:
 
     def page_twin_sidecar(
         self,
-        program_handle: str,
+        program_id: str,
         kind: str,
         *,
         offset: int = 0,
@@ -2364,7 +2684,7 @@ class HuntStore:
         matcher: Callable[[str], bool] | None = None,
         count_only: bool = False,
     ) -> tuple[int, list[str]]:
-        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        tkey = twin_key if twin_key is not None else self.twin_key(program_id)
         out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return 0, []
@@ -2383,6 +2703,6 @@ class HuntStore:
                 total += 1
         return total, page
 
-    def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+    def merge_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
-        return self.write_twin_sidecar(program_handle, kind, self.read_twin_sidecar(program_handle, kind) + list(lines))
+        return self.write_twin_sidecar(program_id, kind, self.read_twin_sidecar(program_id, kind) + list(lines))

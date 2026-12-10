@@ -81,6 +81,7 @@ def materialize_site_repo(
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
     shared.mkdir(parents=True, exist_ok=True)
@@ -193,8 +194,8 @@ def materialize_site_repo(
                 seen_gql.add(k)
                 gql_ops.append(op)
 
-    routes = sorted(set(store.read_twin_sidecar(handle, "routes")))
-    hosts = sorted(set(store.read_twin_sidecar(handle, "hosts")))
+    routes = sorted(set(store.read_twin_sidecar(program_id, "routes")))
+    hosts = sorted(set(store.read_twin_sidecar(program_id, "hosts")))
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
     for obs in store.list_observations(target_id, limit=500):
         ep = f"{obs['method']} {obs['path_shape']}"
@@ -259,7 +260,7 @@ def materialize_site_repo(
     if ssr_fallback:
         unknowns.append("Minimal or zero frontend JS bundles recovered; switching to SSR/API-first mode (`shared/site-repo/api/`).")
 
-    sessions = store.conn.execute("SELECT actor_profile FROM sessions WHERE target_id=?", (target_id,)).fetchall()
+    sessions = store.list_sessions(target_id)
     roles = sorted({str(r["actor_profile"]) for r in sessions})
 
     counts = {

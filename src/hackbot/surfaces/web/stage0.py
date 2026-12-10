@@ -810,7 +810,7 @@ def collect_live_stage0(
                                 "-ct",
                                 "15s" if is_local else "20s",
                                 "-timeout",
-                                "8",
+                                "1" if is_local else "8",  # katana exits only after one full -timeout of queue idleness; loopback answers in ms
                                 "-c",
                                 "4" if is_local else "2",
                                 "-rl",
@@ -1073,14 +1073,15 @@ def collect_live_stage0(
     merged_forms = html_forms.read_forms_artifact(shared)
 
     # Merge into twin sidecars + write evidence-index.json + compile surface-dossier.md
+    program_id = str(p["program_id"])
     if discovered_hosts:
-        store.merge_twin_sidecar(handle, "hosts", discovered_hosts)
+        store.merge_twin_sidecar(program_id, "hosts", discovered_hosts)
     if discovered_routes:
-        store.merge_twin_sidecar(handle, "routes", discovered_routes)
+        store.merge_twin_sidecar(program_id, "routes", discovered_routes)
     if gql_ops:
-        store.merge_twin_sidecar(handle, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
+        store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
     if sinks:
-        store.merge_twin_sidecar(handle, "sinks", sinks)
+        store.merge_twin_sidecar(program_id, "sinks", sinks)
 
     idx_path = shared / "evidence-index.json"
     idx_payload = {

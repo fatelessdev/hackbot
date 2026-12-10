@@ -770,20 +770,57 @@ def start_loop() -> dict[str, Any]:
     return {"ok": True}
 
 
-def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> dict[str, Any]:
+def _mint_surface_target_id(store: HuntStore, slug: str, surface: str) -> str:
+    """Mint a unique surface-qualified target_id (e.g. `tgt_acme_code`, `tgt_acme_web`)."""
+    base = f"tgt_{slug}_{surface}"
+    if store.get_target(base) is None:
+        return base
+    idx = 2
+    while store.get_target(f"{base}_{idx}") is not None:
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def add_target(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    repo: Path,
+    name: str,
+    *,
+    program_id: str | None = None,
+) -> dict[str, Any]:
     """A local source folder (one repository or several) as a target, not hunted until the person starts it."""
     repo = repo.expanduser().resolve()
     name = "-".join(name.split()) or repo.name
     if not repo.is_dir():
         raise ValueError(f"{repo} isn't a folder")
-    tid, pid = f"tgt_{name}", f"prg_{name}"
-    if store.get_target(tid):
-        raise ValueError(f"{name} is already a target")
-    scope = {"include": [], "exclude": [], "blocked_paths": []}
     now = utc_now_iso()
     web3 = (repo / "foundry.toml").is_file()
-    store.upsert_program(Program(program_id=pid, platform="oss", handle=name, scope_json=json.dumps(scope, sort_keys=True), approved_scope_hash=compute_scope_hash(scope), approved_by="operator", updated_at=now))
-    store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", source_path=str(repo),
+    surface = "web3" if web3 else "code"
+    linked_pid = (program_id or "").strip()
+    if linked_pid:
+        existing_prog = store.get_program(linked_pid)
+        if existing_prog is None:
+            raise ValueError(f"program {linked_pid!r} not found")
+        pid = str(existing_prog["program_id"])
+        tid = _mint_surface_target_id(store, name, surface)
+    else:
+        tid, pid = f"tgt_{name}", f"prg_{name}"
+        if store.get_target(tid):
+            raise ValueError(f"{name} is already a target")
+        scope = {"include": [], "exclude": [], "blocked_paths": []}
+        store.upsert_program(
+            Program(
+                program_id=pid,
+                platform="oss",
+                handle=name,
+                scope_json=json.dumps(scope, sort_keys=True),
+                approved_scope_hash=compute_scope_hash(scope),
+                approved_by="operator",
+                updated_at=now,
+            )
+        )
+    store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type=surface, source_path=str(repo),
                                shared_folder=str(cfg.work_dir / tid / "shared"), ev_score=OPERATOR_EV, updated_at=now))
     from hackbot.surfaces.registry import load_surface_module
     submodules = load_surface_module("code", "submodules")
@@ -791,8 +828,8 @@ def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> d
 
     # Work folders are copies of this folder, so its submodules are filled here, once.
     filled = submodules.init_submodules(repo)
-    _mark(store, "You added a target", target_id=tid, submodules=filled)
-    out: dict[str, Any] = {"ok": True, "target": tid, "submodules": filled}
+    _mark(store, "You added a target", target_id=tid, program_id=pid, submodules=filled)
+    out: dict[str, Any] = {"ok": True, "target": tid, "program": pid, "submodules": filled}
     if not workcopy.repos(repo):
         out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
     return out
@@ -807,23 +844,49 @@ def add_web_target(
     handle: str | None = None,
     urls: list[str] | None = None,
     excludes: list[str] | None = None,
+    import_files: list[str | Path] | None = None,
+    import_format: str = "auto",
     headers: dict[str, str] | None = None,
     name: str = "",
     policy_text: str = "",
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
+    program_id: str | None = None,
 ) -> dict[str, Any]:
-    """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
+    """Register a live web target (from catalog, scope import files, or manual scope)."""
     from hackbot.surfaces.registry import load_surface_module
 
     intake = load_surface_module("web", "intake")
+    scope_mod = load_surface_module("web", "scope")
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
     operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
     out_scope = list(dict.fromkeys(operator_excludes))
     operator_policy = (policy_text or "").strip()
     stale_warning: str | None = None
     classifications: list[tuple[str, list[str]]] = []
+    imported_meta: dict[str, Any] | None = None
+
+    if import_files:
+        scope_import = load_surface_module("web", "scope_import")
+        imported = scope_import.import_scope_files(import_files, fmt=import_format)
+        in_scope = list(dict.fromkeys([*in_scope, *imported.include]))
+        out_scope = list(dict.fromkeys([*out_scope, *imported.exclude]))
+        imported_meta = {
+            "files": [str(p) for p in import_files],
+            "format": imported.format,
+            "formats": list(imported.formats),
+            "include_count": len(imported.include),
+            "exclude_count": len(imported.exclude),
+            "warnings": list(imported.warnings),
+        }
+
+    linked_pid = (program_id or "").strip()
+    existing_prog = None
+    if linked_pid:
+        existing_prog = store.get_program(linked_pid)
+        if existing_prog is None:
+            raise ValueError(f"program {linked_pid!r} not found")
 
     if from_catalog:
         stale, age_h = intake.catalog_staleness(cfg)
@@ -836,7 +899,7 @@ def add_web_target(
         handle = str(entry["handle"])
         in_scope = in_scope or list(entry.get("in_scope") or [])
         catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
-        out_scope = list(dict.fromkeys([*catalog_out_scope, *operator_excludes]))
+        out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
         catalog_policy = str(entry.get("policy_text") or "")
         policy_text = policy_text or catalog_policy
         classifications.append(
@@ -848,44 +911,94 @@ def add_web_target(
     if operator_policy:
         classifications.append(intake.classify_anti_ai(operator_policy))
 
-    clean_handle = "-".join((name or handle or "").split()).strip()
+    existing_scope: dict[str, Any] = safe_json_loads(existing_prog["scope_json"], {}) if existing_prog is not None else {}
+    existing_in_scope = [str(u).strip() for u in (existing_scope.get("include") or []) if str(u).strip()]
+    existing_out_scope = [str(e).strip() for e in (existing_scope.get("exclude") or []) if str(e).strip()]
+    merged_in_scope = list(dict.fromkeys([*existing_in_scope, *in_scope])) if existing_prog is not None else in_scope
+    merged_out_scope = list(dict.fromkeys([*existing_out_scope, *out_scope])) if existing_prog is not None else out_scope
+
+    clean_handle = "-".join((name or handle or (str(existing_prog["handle"]) if existing_prog is not None else "")).split()).strip()
     if not clean_handle:
         raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
-    if not in_scope:
-        raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
+    if not merged_in_scope:
+        raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
 
+    merged_in_scope = scope_mod.validate_scope_entries(merged_in_scope, kind="include")
+    merged_out_scope = scope_mod.validate_scope_entries(merged_out_scope, kind="exclude")
+
+    effective_policy = policy_text or (str(existing_prog["policy_text"] or "") if existing_prog is not None else "")
+    if existing_prog is not None:
+        existing_status = str(existing_prog["anti_ai_status"] or "unknown").strip().lower()
+        classifications.append((existing_status, []))
+        existing_policy = str(existing_prog["policy_text"] or "").strip()
+        if existing_policy:
+            classifications.append(intake.classify_anti_ai(existing_policy))
     anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
     if anti_ai == "prohibited":
         raise ValueError(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
         )
 
-    tid = f"tgt_{clean_handle}"
-    pid = f"prg_{clean_handle}"
-    if store.get_target(tid):
-        raise ValueError(f"{clean_handle} is already a target")
-    scope: dict[str, Any] = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
-    if allow_self_lockout:
-        scope["allow_self_lockout_paths"] = True
-    clean_rps = max(0.05, min(10.0, float(max_rps)))
     now = utc_now_iso()
     db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
     db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
-    store.upsert_program(
-        Program(
-            program_id=pid,
-            platform=db_plat,  # type: ignore[arg-type]
-            handle=clean_handle,
-            max_rps=clean_rps,
-            scope_json=json.dumps(scope, sort_keys=True),
-            approved_scope_hash=compute_scope_hash(scope),
-            approved_by="operator",
-            required_headers_json=json.dumps(headers or {}, sort_keys=True),
-            anti_ai_status=anti_ai,
-            policy_text=policy_text,
-            updated_at=now,
+    clean_rps = max(0.05, min(10.0, float(max_rps)))
+
+    if existing_prog is not None:
+        pid = str(existing_prog["program_id"])
+        tid = _mint_surface_target_id(store, clean_handle, "web")
+        scope: dict[str, Any] = dict(existing_scope)
+        scope["include"] = merged_in_scope
+        scope["exclude"] = merged_out_scope
+        scope.setdefault("blocked_paths", [])
+        if allow_self_lockout:
+            scope["allow_self_lockout_paths"] = True
+        merged_headers = dict(safe_json_loads(existing_prog["required_headers_json"], {}) or {})
+        merged_headers.update(headers or {})
+        prog_plat = str(existing_prog["platform"]) if (platform == "yeswehack" and not from_catalog and str(existing_prog["platform"]) != "oss") else db_plat
+        store.upsert_program(
+            Program(
+                program_id=pid,
+                platform=prog_plat,  # type: ignore[arg-type]
+                handle=str(existing_prog["handle"]),
+                signal_gated=int(existing_prog["signal_gated"]),
+                auto_signup_allowed=int(existing_prog["auto_signup_allowed"]),
+                max_rps=clean_rps,
+                shared_code_family=existing_prog["shared_code_family"],
+                scope_json=json.dumps(scope, sort_keys=True),
+                approved_scope_hash=compute_scope_hash(scope),
+                approved_by=str(existing_prog["approved_by"] or "operator"),
+                required_headers_json=json.dumps(merged_headers, sort_keys=True),
+                anti_ai_status=anti_ai,
+                policy_text=effective_policy,
+                status=str(existing_prog["status"] or "active"),
+                updated_at=now,
+            )
         )
-    )
+        db_plat = prog_plat
+    else:
+        tid = f"tgt_{clean_handle}"
+        pid = f"prg_{clean_handle}"
+        if store.get_target(tid):
+            raise ValueError(f"{clean_handle} is already a target")
+        scope = {"include": merged_in_scope, "exclude": merged_out_scope, "blocked_paths": []}
+        if allow_self_lockout:
+            scope["allow_self_lockout_paths"] = True
+        store.upsert_program(
+            Program(
+                program_id=pid,
+                platform=db_plat,  # type: ignore[arg-type]
+                handle=clean_handle,
+                max_rps=clean_rps,
+                scope_json=json.dumps(scope, sort_keys=True),
+                approved_scope_hash=compute_scope_hash(scope),
+                approved_by="operator",
+                required_headers_json=json.dumps(headers or {}, sort_keys=True),
+                anti_ai_status=anti_ai,
+                policy_text=effective_policy,
+                updated_at=now,
+            )
+        )
     store.upsert_target(
         Target(
             target_id=tid,
@@ -898,16 +1011,20 @@ def add_web_target(
             updated_at=now,
         )
     )
-    _mark(store, "You added a web target", target_id=tid, platform=db_plat, anti_ai_status=anti_ai)
+    _mark(store, "You added a web target", target_id=tid, program_id=pid, platform=db_plat, anti_ai_status=anti_ai)
     out: dict[str, Any] = {
         "ok": True,
         "target": tid,
         "program": pid,
         "platform": db_plat,
         "anti_ai_status": anti_ai,
-        "in_scope_count": len(in_scope),
+        "in_scope_count": len(merged_in_scope),
+        "out_of_scope_count": len(merged_out_scope),
     }
     warnings: list[str] = []
+    if imported_meta is not None:
+        out["imported"] = imported_meta
+        warnings.extend(imported_meta["warnings"])
     if stale_warning:
         warnings.append(stale_warning)
     if anti_ai in ("unknown", "restricted"):

@@ -37,7 +37,7 @@ def test_missing_target_fails_closed_on_network(store: HuntStore, tmp_cfg: Hackb
 
 def test_a_programs_live_hosts_point_nowhere_but_localhost_stays(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _program(store, {"include": ["https://app.example.com/login", "*.api.example.com", "10.0.0.0/8"], "exclude": ["admin.example.com:8443"]}, "code")
-    twins = tmp_cfg.twins_dir / store.twin_key("sb")
+    twins = tmp_cfg.twins_dir / store.twin_key("prg_sb")
     twins.mkdir(parents=True)
     (twins / "hosts.txt").write_text("cdn.example.com\n", encoding="utf-8")
     sb = run_sandbox(tmp_cfg, store, "tgt_sb", hunter=True)

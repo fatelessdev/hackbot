@@ -1228,12 +1228,15 @@ def harvest_target_param_names(
 
     # 1. Observed entity field names in SQLite actor_objects
     try:
-        rows = store.conn.execute(
-            "SELECT DISTINCT field_name FROM actor_objects WHERE target_id=? ORDER BY created_at DESC LIMIT 80",
-            (target_id,),
-        ).fetchall()
+        rows = list(reversed(store.list_actor_objects(target_id)))
+        seen_fields: set[str] = set()
         for r in rows:
-            raw_candidates.append(str(r["field_name"] or "").strip())
+            fn = str(r["field_name"] or "").strip()
+            if fn and fn not in seen_fields:
+                seen_fields.add(fn)
+                raw_candidates.append(fn)
+                if len(seen_fields) >= 80:
+                    break
     except Exception:
         pass
 
