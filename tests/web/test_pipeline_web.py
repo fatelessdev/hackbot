@@ -149,9 +149,9 @@ def test_soft_web_coverage_hook_filters_static_blocks_once_then_logs_gaps(store:
     drv = driver_for("web")
     drv.prepare(tmp_cfg, store, tid)
 
-    store.merge_twin_sidecar(str(prog["handle"]), "hosts", ["api.example.com", "admin.example.com"])
+    store.merge_twin_sidecar(str(prog["program_id"]), "hosts", ["api.example.com", "admin.example.com"])
     store.merge_twin_sidecar(
-        str(prog["handle"]),
+        str(prog["program_id"]),
         "routes",
         ["/api/v1/orders/123", "/api/v1/billing/invoices", "/static/app.css", "/assets/logo.png", "/healthz"],
     )

@@ -1167,6 +1167,20 @@
 
 ---
 
+## Turn 68 — Isolate Twin Sidecars Strictly by `program_id` & Retire `shared_code_family` Sharing (Supersedes ADR-0010)
+- **Primary Evidence (Cross-Program Tenant Isolation Audit):**
+  1. `HuntStore.twin_key()` (`core/store.py`) keyed `var/twins/` directories by `programs.shared_code_family` (falling back to `programs.handle`), causing programs sharing a `shared_code_family` — or sharing a `handle` on different platforms — to share unredacted `hosts.txt`, `routes.txt`, `graphql_ops.txt`, `flags.txt`, and `sinks.txt` sidecars.
+  2. Those shared sidecars flowed directly into `compile_target_brief`, `compile_surface_dossier`, `crawl` queues/OpenAPI inference, `inventory_web_surface`, `recommend_micro_skills`, `evidence_index`, `render_settled_ledger`, `materialize_site_repo`, and `run_sandbox` (`var/hosts/<program_id>.hosts`), leaking confidential target assets across tenants.
+- **Changes Applied (Supersedes ADR-0010 Twin Sharing, Zero Fallbacks):**
+  1. **Core Store (`core/store.py`):** Replaced `HuntStore.twin_key(program_id)` and `twin_key_for_program(program)` to derive a path-safe folder strictly from `program_id` with zero `shared_code_family` SQL lookups or legacy fallback reads; updated `write_twin_sidecar`, `read_twin_sidecar`, `count_twin_sidecar`, `page_twin_sidecar`, `merge_twin_sidecar`, and `compile_target_brief` to key strictly by `program_id`. Preserved `programs.shared_code_family` strictly as descriptive metadata, `TWIN_KINDS`, and `SCHEMA_VERSION = 8`.
+  2. **All Writers & Readers (`surfaces/web/{driver,stage0,js_intel,crawl,coverage,ops,pipeline,site_repo}.py`, `core/paths.py`, `variants/common.py`):** Updated every twin sidecar writer and reader to pass `program_id` instead of `handle`.
+  3. **Spec Parity & Isolation Tests (`docs/specs/{implementation,architecture,glossary}.md`, `docs/specs/addons/hot-drop-diff-watcher.md`, `tests/core/test_twin_isolation.py`):** Updated living specs to `var/twins/<program_id>/` and added end-to-end cross-program isolation tests covering two programs with identical `shared_code_family` and `handle` across all 5 `TWIN_KINDS` and all 9 consumers.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/core/test_twin_isolation.py` proves Program B reads `0` Program A entries across `compile_target_brief`, `compile_surface_dossier`, `crawl`, `inventory_web_surface`, `recommend_micro_skills`, `evidence_index`, `render_settled_ledger`, `materialize_site_repo`, and `run_sandbox` when both programs share identical `shared_code_family` and `handle`; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and all core/code/gateway/runtime/web suites pass; (3) `git grep` confirms `0` remaining `shared_code_family` twin-key lookups or `program_handle` twin sidecar calls.
+  - **FAIL:** Any red test, any cross-program twin entry visible in Program B artifacts or requests, any fallback read to `shared_code_family`/`handle`, or any AST boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
