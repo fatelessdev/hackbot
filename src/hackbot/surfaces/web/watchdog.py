@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from hackbot.core.util import parse_iso_ts
 from hackbot.surfaces.web.coverage import inventory_web_surface
+from hackbot.surfaces.web.discovery import query_spa_catchall_hashes
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -56,21 +57,7 @@ def _parse_ts(raw: Any) -> float:
 
 def _underexplored_2xx_endpoints(store: "HuntStore", target_id: str, *, until_iso: str, limit: int = 8) -> list[str]:
     # Exclude SPA catch-all HTML routes (same text/html body_hash returned across >= 3 distinct path_shapes).
-    catchall_hashes = {
-        str(r["body_hash"])
-        for r in store.conn.execute(
-            """
-            SELECT body_hash
-            FROM observations
-            WHERE target_id = ? AND ts <= ? AND status BETWEEN 200 AND 299
-              AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
-              AND body_hash IS NOT NULL AND body_hash != ''
-            GROUP BY body_hash
-            HAVING COUNT(DISTINCT path_shape) >= 3
-            """,
-            (target_id, until_iso),
-        ).fetchall()
-    }
+    catchall_hashes = query_spa_catchall_hashes(store, target_id, until_iso=until_iso)
     rows = store.conn.execute(
         """
         SELECT method, path_shape, body_hash, COUNT(*) AS c

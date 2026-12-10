@@ -1854,7 +1854,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
             return store.get_run(rid)
 
     orch = _FakeOrch()
-    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid2)], label="solo")
+    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid2)])
     assert store.get_run("run_t52_fg")["status"] == "done"
     assert len(spawned) == 1 and store.get_run(spawned[0])["current_cand_id"] == cid2
 
