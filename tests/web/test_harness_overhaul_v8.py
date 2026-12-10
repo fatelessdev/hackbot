@@ -506,9 +506,9 @@ def test_stage0_skips_subfinder_on_exact_host_and_runs_katana_on_loopback(tmp_pa
     invoked_bins: list[str] = []
     orig_passive = stage0._run_passive_cmd
 
-    def _spy_passive(argv: list[str], *, timeout_s: float = stage0._PASSIVE_TIMEOUT_S) -> list[str]:
+    def _spy_passive(argv: list[str], *, timeout_s: float = stage0._PASSIVE_TIMEOUT_S, env: dict[str, str] | None = None) -> list[str]:
         invoked_bins.append(Path(argv[0]).name)
-        return orig_passive(argv, timeout_s=timeout_s)
+        return orig_passive(argv, timeout_s=timeout_s, env=env)
 
     orig_attr = stage0._run_passive_cmd
     stage0._run_passive_cmd = _spy_passive  # type: ignore[assignment]

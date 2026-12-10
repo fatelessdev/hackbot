@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gzip
-import inspect
 import json
 import os
 import re
@@ -41,7 +40,14 @@ from hackbot.gateway import hostexec
 from hackbot.surfaces.web import html_forms, js_intel
 from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
 from hackbot.surfaces.web.driver import compile_surface_dossier
-from hackbot.surfaces.web.proxy import WebScopeProxy, probe_proxy_url_sync, proxy_env_vars, proxy_state_path
+from hackbot.surfaces.web.proxy import (
+    WebScopeProxy,
+    probe_proxy_url_sync,
+    proxy_env_vars,
+    proxy_state_path,
+    validate_proxy_ca_bundle,
+    validate_proxy_url,
+)
 from hackbot.surfaces.web.scope import ScopeChecker
 
 if TYPE_CHECKING:
@@ -284,16 +290,25 @@ def _stage0_katana_proxy(
     store: "HuntStore",
     cfg: "HackbotConfig",
     target_id: str,
-    shared: Path,
     *,
     allow_local_fixture_scope: bool,
 ) -> Iterator[tuple[str, dict[str, str]]]:
-    """Ensure a live `WebScopeProxy` is available for Stage-0 `katana` requests, reusing an active one if present."""
-    state_file = proxy_state_path(shared)
-    if state_file.is_file():
+    """Ensure a live `WebScopeProxy` is available for Stage-0 `katana` requests, reusing an active one if present.
+
+    Reused state comes from the host-owned `<var_dir>/proxies/<target_id>.json` (Stitch PR #10) and is accepted
+    only if `validate_proxy_url` (loopback http) and `validate_proxy_ca_bundle` (host CA dir) both pass."""
+    state_file = proxy_state_path(cfg, target_id)
+    if state_file.is_file() and not state_file.is_symlink():
         state = safe_json_loads(state_file.read_text(encoding="utf-8", errors="replace"), {})
         existing_url = str((state or {}).get("proxy_url") or "").strip()
         existing_ca = str((state or {}).get("ca_bundle") or "").strip()
+        try:
+            if existing_url:
+                validate_proxy_url(existing_url)
+            if existing_ca:
+                existing_ca = str(validate_proxy_ca_bundle(cfg, existing_ca))
+        except ValueError:
+            existing_url = ""
         if existing_url:
             ok, _reason = probe_proxy_url_sync(existing_url, timeout_s=1.0)
             if ok:
@@ -759,10 +774,8 @@ def collect_live_stage0(
                         store,
                         cfg,
                         target_id,
-                        shared,
                         allow_local_fixture_scope=allow_local_fixture_scope,
                     ) as (katana_proxy_url, katana_proxy_env):
-                        passive_accepts_env = "env" in inspect.signature(_run_passive_cmd).parameters
                         for base in katana_bases:
                             is_local = _is_loopback_host(urlparse(base).hostname or "")
                             eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
@@ -785,16 +798,15 @@ def collect_live_stage0(
                                 "png,jpg,jpeg,gif,svg,css,ico,woff,woff2",
                                 "-proxy",
                                 katana_proxy_url,
+                                "-dr",
+                                *([] if is_local else ["-e", "private-ips"]),
                                 *_katana_scope_args(base, checker),
                                 "-silent",
                             ]
                             for hk, hv in req_headers.items():
                                 k_argv.extend(["-H", f"{hk}: {hv}"])
                             try:
-                                if passive_accepts_env:
-                                    k_lines = _run_passive_cmd(k_argv, timeout_s=30.0, env=katana_proxy_env)[:200]
-                                else:
-                                    k_lines = _run_passive_cmd(k_argv, timeout_s=30.0)[:200]
+                                k_lines = _run_passive_cmd(k_argv, timeout_s=30.0, env=katana_proxy_env)[:200]
                                 for raw_u in k_lines:
                                     if not checker.check_url(raw_u).allowed:
                                         continue

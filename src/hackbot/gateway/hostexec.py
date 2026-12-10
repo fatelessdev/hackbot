@@ -437,6 +437,10 @@ def wrap_offline_argv(
     env = _offline_sandbox_env()
     argv = bwrap_base_argv(cfg, share_net=False)
     argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]
+    exe = Path(tool_argv[0]) if tool_argv else None
+    if exe is not None and exe.is_absolute() and not exe.is_relative_to(cfg.hb_tools_root) and not exe.is_relative_to("/usr"):
+        # Custom HACKBOT_*_BIN outside /opt/hb-tools (e.g. ~/.local/bin/wakaru) is hidden by the $HOME mask otherwise.
+        argv += ["--ro-bind-try", str(exe), str(exe)]
     for src, dst in ro_binds:
         argv += ["--ro-bind-try", src, dst]
     for src, dst in rw_binds:

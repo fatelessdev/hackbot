@@ -123,6 +123,15 @@ def test_wrap_offline_argv_supports_rw_binds_after_ro_binds(tmp_path: Path) -> N
     assert rw_idx > ro_idx
 
 
+def test_wrap_offline_argv_binds_custom_tool_outside_hb_tools(tmp_path: Path) -> None:
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    custom = str(tmp_path / "home" / ".local" / "bin" / "wakaru")
+    argv, _env = hostexec.wrap_offline_argv(cfg, [custom, "unpacker", "x"])
+    assert any(argv[i : i + 3] == ["--ro-bind-try", custom, custom] for i in range(len(argv) - 2))
+    sys_argv, _ = hostexec.wrap_offline_argv(cfg, ["/usr/bin/wasm-decompile", "x"])
+    assert "/usr/bin/wasm-decompile" not in sys_argv[: sys_argv.index("--")]
+
+
 def test_katana_scope_args_wildcards_exclusions_and_lockout() -> None:
     scope = {
         "include": ["*.example.com", "https://api.partner.test:8443/v1"],
@@ -416,6 +425,8 @@ print({json.dumps(out_url + "/api/leak")})
         assert "-fs" in argv and argv[argv.index("-fs") + 1] == "fqdn"
         assert "-cs" in argv
         assert "-cos" in argv
+        assert "-dr" in argv
+        assert "private-ips" not in argv  # loopback fixture: excluding private IPs would drop the target itself
 
         # WebScopeProxy enforced scope, exclusions, and self-lockout BEFORE any upstream request
         assert seen["statuses"]["in_scope"] == 200
