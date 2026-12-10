@@ -76,6 +76,7 @@ class SessionRecord:
     target_id: str
     actor_profile: str  # validated named principal slug (e.g. user_a, user_b, user_c, staff, admin)
     updated_at: str
+    program_id: str = ""  # resolved from target_id if omitted
     cookies_json: str = "{}"
     headers_json: str = "{}"
     jwt_raw: str | None = None
@@ -111,6 +112,7 @@ class ActorObject:
     field_name: str
     value: str
     created_at: str
+    program_id: str = ""  # resolved from target_id if omitted
     parent_org_id: str | None = None
     read_verify_flow_id: str | None = None
     canary_token: str | None = None

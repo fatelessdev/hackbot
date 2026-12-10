@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.models import Fact
 from hackbot.core.paths import notes_path, work_path
-from hackbot.surfaces.code import cache, coverage, seeds, submodules, workcopy
+from hackbot.core.util import new_ulid, utc_now_iso
+from hackbot.surfaces.code import cache, coverage, route_extract, seeds, submodules, workcopy
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -22,7 +24,8 @@ class CodeSurfaceDriver:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
-        shas = workcopy.head_shas(str(t["source_path"]))
+        source_path = Path(str(t["source_path"]))
+        shas = workcopy.head_shas(str(source_path))
         store.begin_scout(target_id, shas)
         coverage.state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
         Path(str(t["shared_folder"])).mkdir(parents=True, exist_ok=True)
@@ -30,7 +33,69 @@ class CodeSurfaceDriver:
         for role in CODE_AGENT_ROLES:
             work_path(cfg, target_id, role).mkdir(parents=True, exist_ok=True)
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-        return {"commit_shas": shas}
+
+        extracted = route_extract.extract_static_surface(source_path)
+        pid = str(t["program_id"])
+        prog = store.get_program(pid)
+        if prog is not None:
+            handle = str(prog["handle"])
+            if extracted["routes"]:
+                store.merge_twin_sidecar(handle, "routes", extracted["routes"])
+            if extracted["hosts"]:
+                store.merge_twin_sidecar(handle, "hosts", extracted["hosts"])
+            if extracted["graphql_ops"]:
+                store.merge_twin_sidecar(handle, "graphql_ops", extracted["graphql_ops"])
+
+            existing_summaries = {
+                (str(r["fact_kind"]), str(r["summary"]))
+                for r in store.conn.execute(
+                    "SELECT fact_kind, summary FROM facts WHERE program_id=? AND superseded_by IS NULL",
+                    (pid,),
+                ).fetchall()
+            }
+            now = utc_now_iso()
+            for hint in extracted["auth_hints"]:
+                if ("auth", hint) not in existing_summaries:
+                    store.insert_fact(
+                        Fact(
+                            fact_id=new_ulid("fact_"),
+                            program_id=pid,
+                            target_id=target_id,
+                            fact_kind="auth",
+                            summary=hint,
+                            created_at=now,
+                        )
+                    )
+                    existing_summaries.add(("auth", hint))
+            if extracted["routes"] or extracted["graphql_ops"]:
+                sample_routes = ", ".join(extracted["routes"][:12])
+                parts: list[str] = []
+                if extracted["routes"]:
+                    parts.append(f"{len(extracted['routes'])} static HTTP routes (e.g. {sample_routes})")
+                if extracted["graphql_ops"]:
+                    parts.append(f"{len(extracted['graphql_ops'])} GraphQL ops ({', '.join(extracted['graphql_ops'][:8])})")
+                ep_summary = f"Static code surface exported from {target_id}: " + "; ".join(parts)
+                if ("endpoint", ep_summary) not in existing_summaries:
+                    store.insert_fact(
+                        Fact(
+                            fact_id=new_ulid("fact_"),
+                            program_id=pid,
+                            target_id=target_id,
+                            fact_kind="endpoint",
+                            summary=ep_summary,
+                            created_at=now,
+                        )
+                    )
+
+        return {
+            "commit_shas": shas,
+            "static_surface": {
+                "routes": len(extracted["routes"]),
+                "hosts": len(extracted["hosts"]),
+                "graphql_ops": len(extracted["graphql_ops"]),
+                "auth_hints": len(extracted["auth_hints"]),
+            },
+        }
 
     def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
         return cache.role_sandbox(cfg, store, target_id, role)

@@ -331,7 +331,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "start":
             return hq.start_loop()
         if what == "add":
-            return hq.add_target(store, cfg, Path(args.repo), args.name or "")
+            return hq.add_target(store, cfg, Path(args.repo), args.name or "", program_id=args.program)
         if what == "add-web":
             return hq.add_web_target(
                 store,
@@ -347,6 +347,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                program_id=args.program,
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -1084,10 +1085,12 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
+    ad.add_argument("--program", default=None, help="Existing program_id to attach this target to (e.g. prg_acme)")
     adw = hq_sub.add_parser("add-web", help="Add a live web target (manual or from catalog)")
     adw.add_argument("--from-catalog", default=None, help="Program handle from synced bounty-targets-data catalog")
     adw.add_argument("--platform", default="yeswehack", choices=("yeswehack", "intigriti", "hackerone", "bugcrowd", "other"))
     adw.add_argument("--handle", default=None)
+    adw.add_argument("--program", default=None, help="Existing program_id to attach this web target to (e.g. prg_acme)")
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")

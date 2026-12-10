@@ -220,7 +220,7 @@ def materialize_site_repo(
     if ssr_fallback:
         unknowns.append("Minimal or zero frontend JS bundles recovered; switching to SSR/API-first mode (`shared/site-repo/api/`).")
 
-    sessions = store.conn.execute("SELECT actor_profile FROM sessions WHERE target_id=?", (target_id,)).fetchall()
+    sessions = store.list_sessions(target_id)
     roles = sorted({str(r["actor_profile"]) for r in sessions})
 
     counts = {

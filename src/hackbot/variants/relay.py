@@ -253,27 +253,17 @@ def compile_unanchored_handoff(
             f"- `{r['method']} https://{h}{ps}` -> `{r['status']}` (hits={r['hits']}, sample `{r['sample_flow']}`)"
         )
 
-    sess_rows = store.conn.execute(
-        """
-        SELECT actor_profile, status, updated_at
-        FROM sessions
-        WHERE target_id = ? AND LOWER(actor_profile) NOT LIKE 'auth_%'
-        ORDER BY actor_profile
-        """,
-        (target_id,),
-    ).fetchall()
+    sess_rows = [
+        r
+        for r in store.list_sessions(target_id)
+        if not str(r["actor_profile"]).lower().startswith("auth_")
+    ]
     sessions_lines = [f"- `{r['actor_profile']}` (status={r['status']})" for r in sess_rows]
 
-    obj_rows = store.conn.execute(
-        """
-        SELECT actor, entity_type, field_name, value
-        FROM actor_objects
-        WHERE target_id = ?
-        ORDER BY actor, entity_type, value
-        LIMIT 40
-        """,
-        (target_id,),
-    ).fetchall()
+    obj_rows = sorted(
+        store.list_actor_objects(target_id),
+        key=lambda r: (str(r["actor"]), str(r["entity_type"]), str(r["value"])),
+    )[:40]
     obj_lines = [
         f"- `{r['actor']}` · `{r['entity_type']}`.`{r['field_name']}` = `{r['value']}`"
         for r in obj_rows

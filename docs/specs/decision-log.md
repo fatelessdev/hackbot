@@ -946,6 +946,18 @@
 
 ---
 
+## Turn 68 — Program-Scoped Auth State & Deterministic Static Route Handoffs
+- **Problem Solved:** Target onboarding (`hb hq add`, `hb hq add-web`) always minted isolated `prg_<name>` records, `CodeSurfaceDriver.prepare` exported zero static routes or auth hints to twin sidecars/facts, and `sessions` / `actor_objects` were strictly `target_id`-scoped, preventing sibling code/web targets in the same program from sharing discovered endpoints, authenticated sessions, or seeded actor objects.
+- **Changes Applied (Zero Cross-Surface Imports, Zero Fallbacks, Strict Tenant Isolation):**
+  1. **Multi-Surface Program Linking (`cli.py`, `runtime/hq.py`):** Added `--program <program_id>` to `hb hq add` and `hb hq add-web`. When set, validates the program exists and mints a unique surface-qualified `target_id` (`tgt_<slug>_<surface>`) under that `program_id` without creating duplicate `prg_*` rows.
+  2. **Zero-LLM Deterministic Static Extractor (`surfaces/code/route_extract.py`, `surfaces/code/driver.py`):** Extracts HTTP routes (Python/JS/TS/Go/Java/Ruby/Rust/Next.js/OpenAPI), GraphQL operations, hostnames, and auth middleware hints locally with zero LLM calls, merges them into `var/twins/<handle>/{routes,hosts,graphql_ops}.txt`, and records deduplicated program-scoped `auth` and `endpoint` facts.
+  3. **Program-Scoped `sessions` & `actor_objects` (`core/models.py`, `core/store.py`, Schema v9):** Migrated `sessions` (`UNIQUE (program_id, actor_profile)`) and `actor_objects` (`program_id NOT NULL REFERENCES programs(program_id)`) in-place while keeping `target_id` as origin metadata. Replaced target-only queries in `store.py`, `surfaces/web/driver.py`, `surfaces/web/proxy.py`, `gateway/server.py`, `variants/relay.py`, `surfaces/web/site_repo.py`, `surfaces/web/ops.py`, `surfaces/web/coverage.py`, and `surfaces/web/sweep.py` with strict `program_id`-scoped resolution (never keyed by `shared_code_family`).
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/core/test_program_scoped_handoffs.py` verifies CLI/HQ `--program` linking, `CodeSurfaceDriver.prepare` static route/host/GraphQL/auth extraction into twin sidecars & facts, `WebSurfaceDriver.compile_surface_dossier` rendering of code-extracted routes/auth facts/shared sessions, sibling-target session & actor-object reuse across `store`, `WebScopeProxy`, and `gateway/server.py`, strict cross-program isolation (including distinct programs with matching `shared_code_family`), and in-place SQLite migration; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with zero violations.
+  - **FAIL:** Any cross-surface import, any cross-program credential leak, any target-only fallback lookup, or any red test.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
