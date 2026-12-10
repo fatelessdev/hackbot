@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - depends on the host install
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
-from hackbot.core.redact import redact_body_text, redact_data
+from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
@@ -69,7 +69,6 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
 _ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
 CURL_IMPERSONATE = "chrome"
 
@@ -843,7 +842,7 @@ class GatewayHandler(V7Ops):
                 break
             chain.append({"url": cur_url, "status": status, "location": next_url})
             if next_host.lower() != hop_host.lower():
-                headers = {k: v for k, v in headers.items() if k.lower() not in _CREDENTIAL_HEADERS}
+                headers = {k: v for k, v in headers.items() if k.lower() not in CREDENTIAL_HEADERS}
             if status == 303 or (status in (301, 302) and cur_method == "POST"):
                 cur_method, cur_body = "GET", None
             cur_url, hop_host = next_url, next_host
@@ -898,6 +897,7 @@ class GatewayHandler(V7Ops):
         flow_id = new_ulid("flow_")
         self.config.flows_dir.mkdir(parents=True, exist_ok=True)
         flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
+        sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in CREDENTIAL_HEADERS}
         with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
             gz.write(
                 json.dumps(
@@ -906,7 +906,7 @@ class GatewayHandler(V7Ops):
                         "method": method.upper(),
                         "actor": actor,
                         "request_body": body,
-                        "request_headers": {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS},
+                        "request_headers": sanitized_req_headers,
                         **resp,
                         "elapsed_ms": elapsed_ms,
                         "final_url": cur_url,
@@ -967,6 +967,10 @@ class GatewayHandler(V7Ops):
                 status=status,
                 url=cur_url,
                 request_body=body,
+                flow_id=flow_id,
+                path_shape=obs.path_shape,
+                request_headers=sanitized_req_headers,
+                auto_ids=auto_ids,
             )
         except Exception:
             pass

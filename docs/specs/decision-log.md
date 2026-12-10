@@ -1116,6 +1116,14 @@
 
 ---
 
+## Turn 68 — Workflow Stitch Push-Down: Partial Mutation Index, Warm Step Cache & Credential-Free Steps
+
+- **Decision (PR #46):** `workflow.stitch_from_observations` pushes the 2xx-mutation filter into SQL and caches per-flow step metadata (`url`, `path_shape`, `request_body`, `request_headers`, `produced_ids`; never response bodies) per `(store, target, actor)` so warm stitching does zero gzip reads and never decompresses GET flows. `observations.method` is canonical uppercase at the single `insert_observation` choke point, so the query filters `method IN ('POST','PUT','PATCH','DELETE')` without `UPPER()`, served by partial index `idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts) WHERE <mutation> AND 2xx`. The index is ascending on purpose: rowid is the implicit trailing key, so a reverse scan yields `ORDER BY ts DESC, rowid DESC` (insertion order for same-second `ts` ties, which a 3-step walk hits routinely) with no temp B-tree. The audit's "drop rowid" suggestion was rejected after it broke ordering under 1-second `ts` precision.
+- **Credentials:** one `CREDENTIAL_HEADERS` set lives in `core/redact.py` (used by `gateway/server.py` and `workflow._cache_put`); `_cache_put` strips `Authorization`/`Cookie`/`Proxy-Authorization` from every cached entry, so actor credentials merged by `WebScopeProxy` never reach the step cache or `workflows.steps_json`.
+- **External Check — PASS:** `tests/web/test_workflow_breaker.py::test_workflow_step_cache_strips_credentials_and_mutation_window_uses_partial_index` (cache entry keeps only `X-Trace`; `EXPLAIN QUERY PLAN` names `idx_obs_mutation_2xx` with no `TEMP B-TREE`) plus the live-proxy 3-step stitch test. **FAIL:** a temp B-tree on the mutation window, mis-ordered same-second steps, or any credential header in `steps_json`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
