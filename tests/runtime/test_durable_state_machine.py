@@ -16,7 +16,7 @@ from hackbot.runtime import pipeline as rt_pipeline
 from hackbot.runtime.orchestrator import MAX_SEND_TRIES, NUDGE_SILENT_WEB, Orchestrator
 from hackbot.surfaces.registry import driver_for
 from hackbot.surfaces.web.pipeline import _dispatch_template1_web_target
-from hackbot.variants.relay import dispatch_relay_target, save_relay_state
+from hackbot.variants.relay import dispatch_relay_target
 from tests.conftest import make_program, make_target
 from tests.runtime.test_orchestrator import FakeDaemon
 from tests.seed import seed_run
@@ -421,17 +421,13 @@ def test_req7_and_req8_held_is_final_and_template1_and_relay_pause_on_error_cap(
         rid = f"run_rel_err_{i}"
         seed_run(store, run_id=rid, target_id=tid2, role="web_deep")
         store.update_run_status(rid, "errored", ended=True)
-    save_relay_state(
-        shared_rel,
-        {
-            "started_at": utc_now_iso(),
-            "current_wave": 2,
-            "waves": [
-                {"wave": 1, "run_id": "run_rel_err_0", "ended_at": utc_now_iso()},
-                {"wave": 2, "run_id": "run_rel_err_1", "ended_at": utc_now_iso()},
-            ],
-        },
+    store.upsert_relay_state(
+        tid2,
+        started_at=utc_now_iso(),
+        current_wave=2,
+        wave_state="running",
+        active_run_id="run_rel_err_1",
     )
     dispatch_relay_target(orch, tid2)
     assert store.get_target(tid2)["status"] == "paused"
-    assert "errored without finishing" in orch.paused_why.get(tid2, "")
+    assert "errored" in orch.paused_why.get(tid2, "")

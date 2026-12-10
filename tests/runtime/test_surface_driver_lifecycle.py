@@ -270,11 +270,15 @@ def test_unified_completion_across_solo_relay_and_template1(
         store.update_run_status("run_web_deep_1", "done", ended=True)
         reporter = store.get_run("run_web_deep_1")
         if variant == "var-08-relay":
-            from hackbot.variants.relay import save_relay_state
-
-            t_row = store.get_target(tid)
-            shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else (tmp_cfg.work_dir / tid / "shared")
-            save_relay_state(shared, {"current_wave": 2, "started_at": utc_now_iso()})
+            now = utc_now_iso()
+            store.upsert_relay_state(
+                tid,
+                current_wave=2,
+                wave_state="running",
+                started_at=now,
+                wave_started_at=now,
+                active_run_id="run_web_deep_1",
+            )
     assert reporter is not None
 
     # Seed a finalized candidate so there is no pending verification work left.

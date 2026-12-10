@@ -187,7 +187,7 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     if not settings["auto_submit"]:
         return out("yours", "You file this one.")
     if settings["paused"]:
-        return out("paused", "Paused: it won't file itself.")
+        return out("paused", "HQ paused: it won't file itself.")
     due = rep["auto_submit_after"]
     left = max(0, int((parse_iso_ts(str(due)) - parse_iso_ts(utc_now_iso())).total_seconds())) if due else 0
     when = f"in {left // 60 + 1}m" if left else "next"
@@ -247,7 +247,7 @@ def _candidate_row(store: HuntStore, c: Any) -> dict[str, Any]:
 _EVENTS = {
     "target_started": ("working", "Started"),
     "target_done": ("check", "Finished"),
-    "target_paused": ("danger-triangle", "Paused"),
+    "target_paused": ("danger-triangle", "Stopped"),
     "target_resumed": ("working", "Going on"),
     "scout_ended": ("check", "The scout finished reading"),
     "candidate": ("pen-new-square", "New candidate"),
@@ -352,7 +352,7 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "surface": str(t["surface_type"]),
         "status": t["status"],
         "hunting": tid in settings["hunting"],
-        "paused": (str(paused.get(tid) or "") or "Paused") if t["status"] == "paused" else "",
+        "paused": (str(paused.get(tid) or "") or "Stopped") if t["status"] == "paused" else "",
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
@@ -413,7 +413,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         )
     paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
-        waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Paused"), "age": _age(t["updated_at"])})
+        waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Stopped"), "age": _age(t["updated_at"])})
     rank = {"captcha": 0, "handoff": 0, "report": 0, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
@@ -432,10 +432,11 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     }
 
 
-def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
+def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = None) -> dict[str, Any]:
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    settings = read_settings(cfg or store.config)
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
     order = {"tiebreak": 0, "checking": 1, "proving": 2, "queued": 3, "held": 4, "reported": 5, "unproved": 6, "closed": 7}
     cands = sorted((_candidate_row(store, c) for c in store.list_candidates(target_id)), key=lambda c: (order.get(str(c["status"]), 9), -int(c["id"])))
@@ -450,6 +451,8 @@ def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
         "id": target_id,
         "surface": str(t["surface_type"]),
         "status": t["status"],
+        "hunting": target_id in settings["hunting"],
+        "hq_paused": settings["paused"],
         "scout": {
             "ended": _age(t["scout_ended_at"]),
             "unread": (gaps.get("unread") or []) if isinstance(gaps, dict) else [],
@@ -571,8 +574,13 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
         _mark(store, "You forced a full re-audit", target_id=target_id)
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.set_target_status(target_id, "queued")
-    now = [x for x in read_settings(cfg)["hunting"] if x != target_id]
-    return {"ok": True, "settings": write_settings(cfg, hunting=[*now, target_id] if on else now)}
+    settings = read_settings(cfg)
+    now = [x for x in settings["hunting"] if x != target_id]
+    resumed = bool(on and settings["paused"])
+    changes: dict[str, Any] = {"hunting": [*now, target_id] if on else now}
+    if on:
+        changes["paused"] = False
+    return {"ok": True, "resumed": resumed, "settings": write_settings(cfg, **changes)}
 
 
 def verify_web_policy(
@@ -781,11 +789,25 @@ def start_loop() -> dict[str, Any]:
     return {"ok": True}
 
 
-def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> dict[str, Any]:
+def add_target(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    repo: Path,
+    name: str,
+    *,
+    program_id: str | None = None,
+) -> dict[str, Any]:
     """A local source folder (one repository or several) as a target, not hunted until the person starts it."""
     from hackbot.surfaces.registry import driver_for
 
-    return driver_for("code").register_target(store, cfg, repo=repo, name=name, operator_ev=OPERATOR_EV)
+    return driver_for("code").register_target(
+        store,
+        cfg,
+        repo=repo,
+        name=name,
+        operator_ev=OPERATOR_EV,
+        program_id=program_id,
+    )
 
 
 def add_web_target(
@@ -805,6 +827,7 @@ def add_web_target(
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
+    program_id: str | None = None,
 ) -> dict[str, Any]:
     """Register a live web target (from catalog, scope import files, or manual scope)."""
     from hackbot.surfaces.registry import driver_for
@@ -826,4 +849,5 @@ def add_web_target(
         max_rps=max_rps,
         allow_self_lockout=allow_self_lockout,
         operator_ev=OPERATOR_EV,
+        program_id=program_id,
     )

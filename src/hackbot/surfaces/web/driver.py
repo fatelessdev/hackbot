@@ -87,10 +87,15 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     routes = store.read_twin_sidecar(program_id, "routes")
     gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
     sinks = store.read_twin_sidecar(program_id, "sinks")
-    sessions = store.conn.execute(
-        "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
-        (target_id,),
-    ).fetchall()
+    sessions = store.list_sessions(target_id)
+    auth_facts = [
+        str(row["summary"]).strip()
+        for row in store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND fact_kind='auth' AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 10",
+            (program_id,),
+        ).fetchall()
+        if str(row["summary"]).strip()
+    ]
     from hackbot.surfaces.web.jwt_proto import describe_session_auth
 
     def _fmt_session(s: Any) -> str:
@@ -106,7 +111,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         return f"- Session `{s['actor_profile']}`: status=`{st}`"
 
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
@@ -143,7 +148,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if s and s not in unknowns:
             unknowns.append(s)
 
-    wf_line = ", ".join(f"`{w['workflow_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
+    wf_line = ", ".join(f"`{w['graph_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
     policy_text = str(p["policy_text"] or "").strip() if p else ""
     policy_block: list[str] = []
     if policy_text:
@@ -211,6 +216,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             if objs
             else []
         ),
+        *([f"- Auth Flow: {af}" for af in auth_facts[:8]] if auth_facts else []),
         "",
         "## 3. Discovered Hosts, Tech Stack, Routes, Forms, GraphQL, Sinks & Workflows",
         f"- **Hosts ({len(hosts)}):** {', '.join(f'`{h}`' for h in hosts[:20]) or '*(pending)*'}",
@@ -267,7 +273,7 @@ class WebSurfaceDriver:
             role_notes = notes_path(cfg, target_id, role)
             role_notes.mkdir(parents=True, exist_ok=True)
             safe_mkdir(role_notes, role_notes / "scratch")
-        # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
+        # Reset web coverage stop state (target-level + per-run) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
 
@@ -639,6 +645,7 @@ class WebSurfaceDriver:
 
     def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
         """Register a live web target (from catalog, scope import files, or manual scope)."""
+        from hackbot.surfaces.base import mint_surface_target_id
         from hackbot.surfaces.web import intake, scope as scope_mod
 
         from_catalog: str | None = kwargs.get("from_catalog")
@@ -655,6 +662,7 @@ class WebSurfaceDriver:
         max_rps: float = float(kwargs.get("max_rps", 0.8))
         allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
+        program_id: str | None = kwargs.get("program_id")
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
         operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
@@ -679,6 +687,13 @@ class WebSurfaceDriver:
                 "warnings": list(imported.warnings),
             }
 
+        linked_pid = (program_id or "").strip()
+        existing_prog = None
+        if linked_pid:
+            existing_prog = store.get_program(linked_pid)
+            if existing_prog is None:
+                raise ValueError(f"program {linked_pid!r} not found")
+
         if from_catalog:
             stale, age_h = intake.catalog_staleness(cfg)
             if stale:
@@ -702,47 +717,94 @@ class WebSurfaceDriver:
         if operator_policy:
             classifications.append(intake.classify_anti_ai(operator_policy))
 
-        clean_handle = "-".join((name or handle or "").split()).strip()
+        existing_scope: dict[str, Any] = safe_json_loads(existing_prog["scope_json"], {}) if existing_prog is not None else {}
+        existing_in_scope = [str(u).strip() for u in (existing_scope.get("include") or []) if str(u).strip()]
+        existing_out_scope = [str(e).strip() for e in (existing_scope.get("exclude") or []) if str(e).strip()]
+        merged_in_scope = list(dict.fromkeys([*existing_in_scope, *in_scope])) if existing_prog is not None else in_scope
+        merged_out_scope = list(dict.fromkeys([*existing_out_scope, *out_scope])) if existing_prog is not None else out_scope
+
+        clean_handle = "-".join((name or handle or (str(existing_prog["handle"]) if existing_prog is not None else "")).split()).strip()
         if not clean_handle:
             raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
-        if not in_scope:
+        if not merged_in_scope:
             raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
 
-        in_scope = scope_mod.validate_scope_entries(in_scope, kind="include")
-        out_scope = scope_mod.validate_scope_entries(out_scope, kind="exclude")
+        merged_in_scope = scope_mod.validate_scope_entries(merged_in_scope, kind="include")
+        merged_out_scope = scope_mod.validate_scope_entries(merged_out_scope, kind="exclude")
 
+        effective_policy = policy_text or (str(existing_prog["policy_text"] or "") if existing_prog is not None else "")
+        if existing_prog is not None:
+            existing_status = str(existing_prog["anti_ai_status"] or "unknown").strip().lower()
+            classifications.append((existing_status, []))
+            existing_policy = str(existing_prog["policy_text"] or "").strip()
+            if existing_policy:
+                classifications.append(intake.classify_anti_ai(existing_policy))
         anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
         if anti_ai == "prohibited":
             raise ValueError(
                 f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
             )
 
-        tid = f"tgt_{clean_handle}"
-        pid = f"prg_{clean_handle}"
-        if store.get_target(tid):
-            raise ValueError(f"{clean_handle} is already a target")
-        scope: dict[str, Any] = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
-        if allow_self_lockout:
-            scope["allow_self_lockout_paths"] = True
-        clean_rps = max(0.05, min(10.0, float(max_rps)))
         now = utc_now_iso()
         db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
         db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
-        store.upsert_program(
-            Program(
-                program_id=pid,
-                platform=db_plat,  # type: ignore[arg-type]
-                handle=clean_handle,
-                max_rps=clean_rps,
-                scope_json=json.dumps(scope, sort_keys=True),
-                approved_scope_hash=compute_scope_hash(scope),
-                approved_by="operator",
-                required_headers_json=json.dumps(headers or {}, sort_keys=True),
-                anti_ai_status=anti_ai,
-                policy_text=policy_text,
-                updated_at=now,
+        clean_rps = max(0.05, min(10.0, float(max_rps)))
+
+        if existing_prog is not None:
+            pid = str(existing_prog["program_id"])
+            tid = mint_surface_target_id(store, clean_handle, "web")
+            scope: dict[str, Any] = dict(existing_scope)
+            scope["include"] = merged_in_scope
+            scope["exclude"] = merged_out_scope
+            scope.setdefault("blocked_paths", [])
+            if allow_self_lockout:
+                scope["allow_self_lockout_paths"] = True
+            merged_headers = dict(safe_json_loads(existing_prog["required_headers_json"], {}) or {})
+            merged_headers.update(headers or {})
+            prog_plat = str(existing_prog["platform"]) if (platform == "yeswehack" and not from_catalog and str(existing_prog["platform"]) != "oss") else db_plat
+            store.upsert_program(
+                Program(
+                    program_id=pid,
+                    platform=prog_plat,  # type: ignore[arg-type]
+                    handle=str(existing_prog["handle"]),
+                    signal_gated=int(existing_prog["signal_gated"]),
+                    auto_signup_allowed=int(existing_prog["auto_signup_allowed"]),
+                    max_rps=clean_rps,
+                    shared_code_family=existing_prog["shared_code_family"],
+                    scope_json=json.dumps(scope, sort_keys=True),
+                    approved_scope_hash=compute_scope_hash(scope),
+                    approved_by=str(existing_prog["approved_by"] or "operator"),
+                    required_headers_json=json.dumps(merged_headers, sort_keys=True),
+                    anti_ai_status=anti_ai,
+                    policy_text=effective_policy,
+                    status=str(existing_prog["status"] or "active"),
+                    updated_at=now,
+                )
             )
-        )
+            db_plat = prog_plat
+        else:
+            tid = f"tgt_{clean_handle}"
+            pid = f"prg_{clean_handle}"
+            if store.get_target(tid):
+                raise ValueError(f"{clean_handle} is already a target")
+            scope = {"include": merged_in_scope, "exclude": merged_out_scope, "blocked_paths": []}
+            if allow_self_lockout:
+                scope["allow_self_lockout_paths"] = True
+            store.upsert_program(
+                Program(
+                    program_id=pid,
+                    platform=db_plat,  # type: ignore[arg-type]
+                    handle=clean_handle,
+                    max_rps=clean_rps,
+                    scope_json=json.dumps(scope, sort_keys=True),
+                    approved_scope_hash=compute_scope_hash(scope),
+                    approved_by="operator",
+                    required_headers_json=json.dumps(headers or {}, sort_keys=True),
+                    anti_ai_status=anti_ai,
+                    policy_text=effective_policy,
+                    updated_at=now,
+                )
+            )
         store.upsert_target(
             Target(
                 target_id=tid,
@@ -757,7 +819,7 @@ class WebSurfaceDriver:
         )
         store.append_event(
             "operator",
-            {"title": "You added a web target", "target_id": tid, "platform": db_plat, "anti_ai_status": anti_ai},
+            {"title": "You added a web target", "target_id": tid, "program_id": pid, "platform": db_plat, "anti_ai_status": anti_ai},
         )
         out: dict[str, Any] = {
             "ok": True,
@@ -765,8 +827,8 @@ class WebSurfaceDriver:
             "program": pid,
             "platform": db_plat,
             "anti_ai_status": anti_ai,
-            "in_scope_count": len(in_scope),
-            "out_of_scope_count": len(out_scope),
+            "in_scope_count": len(merged_in_scope),
+            "out_of_scope_count": len(merged_out_scope),
         }
         warnings: list[str] = []
         if imported_meta is not None:
@@ -991,11 +1053,19 @@ class WebSurfaceDriver:
         target_id: str,
         *,
         role: str | None = None,
+        run_id: str | None = None,
         transcript_path: str | Path | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web.coverage import evaluate_web_coverage
 
-        return evaluate_web_coverage(cfg, store, target_id, role=role, transcript_path=transcript_path)
+        return evaluate_web_coverage(
+            cfg,
+            store,
+            target_id,
+            role=role,
+            run_id=run_id,
+            transcript_path=transcript_path,
+        )
 
     def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
         p = notes_path(cfg, target_id, role)

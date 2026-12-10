@@ -62,7 +62,7 @@ def test_stage0_follows_robots_entrypages_and_discovers_subpath_js(tmp_path: Pat
     try:
         cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
         cfg.ensure_dirs()
-        store = HuntStore(cfg.db_path)
+        store = HuntStore(cfg.db_path, config=cfg)
         now = utc_now_iso()
         base = f"http://127.0.0.1:{port}"
         scope_obj = {"include": [base + "/"], "exclude": []}

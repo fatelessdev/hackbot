@@ -17,7 +17,7 @@ from typing import Any
 from hackbot.core.paths import notes_path, run_token_file, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for
-from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
+from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family
 from hackbot.runtime.ipc import (
     DEFAULT_SANDBOX_LEVEL,
     assign_session_to_hackbot_hq,
@@ -51,21 +51,8 @@ def precompact_hook_command(cfg: HackbotConfig, target_id: str, run_id: str | No
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
     if run_id:
-        cmd.extend(["--run-id", run_id])
+        cmd.extend(["--run-id", str(run_id)])
     return shlex.join(cmd)
-
-
-def infer_model_family(model_id: str) -> str:
-    """Recorded on the run for the eval (`runs.model_family`); no rule depends on it."""
-    low = model_id.strip().lower()
-    for needle, family in (
-        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"),
-        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
-        ("muse", "muse"), ("mimo", "xiaomi"),
-    ):
-        if needle in low:
-            return family
-    return "unknown"
 
 
 def on_host(harness: str) -> bool:
@@ -79,7 +66,13 @@ def hb_command() -> str:
     return str(beside) if beside.is_file() else shutil.which("hb") or "hb"
 
 
-def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | None = None) -> str:
+def coverage_hook_command(
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    role: str | None = None,
+    run_id: str | None = None,
+) -> str:
     """Daemon runs the hook in its own environment, which has none of Hackbot's settings: name the store and folders
     this orchestrator uses, or the hook would open the default store and never find the target."""
     dirs = {
@@ -91,6 +84,8 @@ def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | Non
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id]
     if role:
         cmd.extend(["--role", role])
+    if run_id:
+        cmd.extend(["--run-id", run_id])
     return shlex.join(cmd)
 
 
@@ -153,7 +148,7 @@ class Launcher:
             raise KeyError(f"target {target_id} not found")
         return driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
 
-    def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
+    def new_run(self, target_id: str, role: str, harness: str, model: str, *, wave: int = 1) -> tuple[Any, str]:
         token, token_hash = generate_cap_token()
         now = utc_now_iso()
         run = Run(
@@ -167,6 +162,7 @@ class Launcher:
             last_progress_at=now,
             started_at=now,
             cap_token_hash=token_hash,
+            wave=max(1, int(wave)),
         )
         self.store.insert_run(run)
         return self.store.get_run(run.run_id), token
@@ -176,7 +172,7 @@ class Launcher:
         t = self.store.get_target(str(run["target_id"]))
         role, tid = str(run["role"]), str(run["target_id"])
         drv = driver_for(str(t["surface_type"]))
-        brief = self.store.compile_target_brief(tid)
+        brief = self.store.compile_target_brief(tid, run_id=str(run["run_id"]))
         shared = Path(str(t["shared_folder"])) if t["shared_folder"] else (self.cfg.work_dir / tid / "shared")
         title = f"[Hackbot] {TITLES[role]} {tid}"
         reasoning = self.cfg.reasoning_for(role)
@@ -261,7 +257,10 @@ class Launcher:
                     self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
             stop_spec = spec.get("stop_hook")
             hb_stop_hook = (
-                {"command": coverage_hook_command(self.cfg, tid, role=stop_spec.get("role")), "timeout": int(stop_spec["timeout"])}
+                {
+                    "command": coverage_hook_command(self.cfg, tid, role=stop_spec.get("role"), run_id=str(run["run_id"])),
+                    "timeout": int(stop_spec["timeout"]),
+                }
                 if isinstance(stop_spec, dict)
                 else None
             )

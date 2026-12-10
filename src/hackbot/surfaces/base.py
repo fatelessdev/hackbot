@@ -10,6 +10,17 @@ if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
 
+def mint_surface_target_id(store: "HuntStore", slug: str, surface: str) -> str:
+    """Mint a unique surface-qualified target_id (e.g. `tgt_acme_code`, `tgt_acme_web`)."""
+    base = f"tgt_{slug}_{surface}"
+    if store.get_target(base) is None:
+        return base
+    idx = 2
+    while store.get_target(f"{base}_{idx}") is not None:
+        idx += 1
+    return f"{base}_{idx}"
+
+
 @runtime_checkable
 class SurfaceDriver(Protocol):
     """Contract implemented by `surfaces/code/`, `surfaces/web/`, and Phase-2 `surfaces/mobile/`."""
