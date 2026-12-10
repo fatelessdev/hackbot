@@ -283,6 +283,19 @@ def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: Hu
     assert '"hq", "export"' in target_luau
 
 
+def test_hq_plugin_renders_stale_poll_error_banner_and_reads_stdout_json() -> None:
+    plugin_path = Path(__file__).resolve().parents[2] / "hq-plugin" / "init.luau"
+    src = plugin_path.read_text(encoding="utf-8")
+
+    # Root view renders a Banner when both data and err are non-nil (stale reading on background poll failure)
+    assert "data:get() ~= nil and err:get() ~= nil" in src
+    assert "Showing last reading" in src
+
+    # hb() decodes machine-readable JSON error payloads from stdout (zero stderr JSON fallback shims)
+    assert 'pcall(ui.json.decode, res.stdout or "")' in src
+    assert "decode_err" not in src
+
+
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     from tests.seed import seed_run, seed_web_target
 
