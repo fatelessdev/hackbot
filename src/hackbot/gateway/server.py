@@ -28,7 +28,15 @@ except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, ProjectionContext, normalize_fact_kind
+from hackbot.core.models import (
+    CLOSURE_FACT_KINDS,
+    FACT_KINDS,
+    ActorObject,
+    Fact,
+    Observation,
+    ProjectionContext,
+    normalize_fact_kind,
+)
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, ROLE_PROJECTIONS, V7Ops
@@ -1897,13 +1905,52 @@ class GatewayHandler(V7Ops):
             except ValueError as exc:
                 return {"ok": False, "error": f"{exc} (recommended: {', '.join(FACT_KINDS)})"}
             flow = str(payload.get("proof_flow_id") or "").strip() or None
-            if kind == "ruled_out" and str(t["surface_type"]) in ("web", "mobile") and not flow:
+            is_closure = kind in CLOSURE_FACT_KINDS
+            if is_closure and str(t["surface_type"]) in ("web", "mobile") and not flow:
                 return {
                     "ok": False,
-                    "error": "ruled_out facts on web targets require --flow <flow_id> citing the observed HTTP flow that proved the dead end",
+                    "error": f"{kind} facts on {t['surface_type']} targets require --flow <flow_id> citing the observed HTTP flow that proved the closure",
                 }
-            if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (flow,)).fetchone():
-                return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
+            if flow:
+                obs = self.store.conn.execute(
+                    "SELECT target_id, method, path_shape, status, unreliable, scope_status FROM observations WHERE flow_id=?",
+                    (flow,),
+                ).fetchone()
+                if obs is None:
+                    return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
+                if str(obs["target_id"]) != tid:
+                    return {
+                        "ok": False,
+                        "error": f"flow {flow!r} belongs to target {obs['target_id']!r}, not active target {tid!r}",
+                    }
+                if is_closure:
+                    obs_method = str(obs["method"] or "").upper()
+                    obs_status = int(obs["status"] or 0)
+                    obs_unreliable = int(obs["unreliable"] or 0)
+                    obs_scope = str(obs["scope_status"] or "")
+                    if obs_scope != "in_scope":
+                        return {
+                            "ok": False,
+                            "error": f"cannot record {kind} fact from out-of-scope flow {flow!r} (scope_status={obs_scope!r})",
+                        }
+                    if obs_unreliable == 1:
+                        return {
+                            "ok": False,
+                            "error": f"cannot record {kind} fact from unreliable/WAF-blocked flow {flow!r} ({obs_method} {obs['path_shape']} -> {obs_status})",
+                        }
+                    if obs_method in ("OPTIONS", "HEAD"):
+                        return {
+                            "ok": False,
+                            "error": f"cannot record {kind} fact from {obs_method} preflight/metadata flow {flow!r} ({obs['path_shape']})",
+                        }
+                    if obs_status in (0, 422, 429) or obs_status >= 500:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"cannot record {kind} fact from HTTP {obs_status} flow {flow!r} "
+                                f"({obs_method} {obs['path_shape']}): status {obs_status} does not prove a closure"
+                            ),
+                        }
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(
                 "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? LIMIT 1",
@@ -1926,8 +1973,8 @@ class GatewayHandler(V7Ops):
             out_fact: dict[str, Any] = {"ok": True, "fact_id": fact.fact_id}
             # Automatic host oracle control check on `ruled_out` web closures when a live WebScopeProxy is available.
             if kind == "ruled_out" and str(t["surface_type"]) in ("web", "mobile") and flow:
-                shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
-                if shared is not None and (shared / "proxy.json").is_file():
+                proxy_mod = load_surface_module("web", "proxy")
+                if proxy_mod.proxy_state_path(self.config, tid).is_file():
                     oracle_mod = load_surface_module("web", "oracle")
                     obs = self.store.get_observation(flow)
                     parent_actor = str(obs["actor_profile"]) if obs is not None else "direct"

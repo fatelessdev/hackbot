@@ -113,6 +113,7 @@ _WEB_JURY_OPS = (
     _BASE_READ_OPS
     | _FACT_READ_OPS
     | _OBS_READ_OPS
+    | _SESSION_READ_OPS
     | {
         "evidence_index",
         "candidate", "candidate_list", "candidate_show", "verdict",
@@ -123,6 +124,7 @@ _WEB_FINAL_GATE_OPS = (
     _BASE_READ_OPS
     | _FACT_READ_OPS
     | _OBS_READ_OPS
+    | _SESSION_READ_OPS
     | {
         "evidence_index", "oob_list", "oob_poll",
         "candidate", "candidate_list", "candidate_show", "prior", "verdict",

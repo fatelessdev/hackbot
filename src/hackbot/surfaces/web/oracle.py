@@ -19,7 +19,7 @@ import httpx
 from hackbot.core.redact import redact_body_text
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, sha256_text, utc_now_iso
-from hackbot.surfaces.web.proxy import proxy_state_path
+from hackbot.surfaces.web.proxy import proxy_state_path, validate_proxy_ca_bundle, validate_proxy_url
 from hackbot.surfaces.web.scope import ScopeChecker
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ def _load_parent_flow(store: "HuntStore", target_id: str, flow_id: str) -> tuple
 
 
 def _resolve_proxy_config(
-    store: "HuntStore",
+    cfg: "HackbotConfig",
     target_id: str,
     *,
     proxy_url: str | None = None,
@@ -54,25 +54,26 @@ def _resolve_proxy_config(
     if proxy_url:
         verify: str | bool = ca_bundle if (ca_bundle and Path(ca_bundle).is_file()) else False
         return proxy_url, verify
-    t = store.get_target(target_id)
-    if t is None or not t["shared_folder"]:
-        raise RuntimeError(f"oracle_proxy_unavailable: target {target_id} has no shared_folder")
-    shared_dir = Path(str(t["shared_folder"]))
-    pfile = proxy_state_path(shared_dir)
-    if not shared_dir.is_dir():
-        raise RuntimeError(f"oracle_proxy_unavailable: no live proxy.json for target {target_id}")
-    from hackbot.core.paths import SafePathError, safe_read_text
-
+    pfile = proxy_state_path(cfg, target_id)
+    if pfile.is_symlink() or not pfile.is_file():
+        raise RuntimeError(f"oracle_proxy_unavailable: no live proxy state for target {target_id}")
     try:
-        raw_proxy_json = safe_read_text(shared_dir, pfile, encoding="utf-8", errors="replace")
-    except (SafePathError, OSError) as exc:
-        raise RuntimeError(f"oracle_proxy_unavailable: no live proxy.json for target {target_id}") from exc
+        raw_proxy_json = pfile.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"oracle_proxy_unavailable: no live proxy state for target {target_id}") from exc
     pdata = safe_json_loads(raw_proxy_json, {})
     if not isinstance(pdata, dict) or not pdata.get("proxy_url"):
-        raise RuntimeError(f"oracle_proxy_unavailable: invalid proxy.json for target {target_id}")
-    ca = str(pdata.get("ca_bundle") or pdata.get("ca_cert") or "").strip()
-    verify = ca if (ca and Path(ca).is_file()) else False
-    return str(pdata["proxy_url"]), verify
+        raise RuntimeError(f"oracle_proxy_unavailable: invalid proxy state for target {target_id}")
+    raw_url = str(pdata["proxy_url"]).strip()
+    try:
+        validate_proxy_url(raw_url)
+        validated_ca: Path | None = None
+        if pdata.get("ca_bundle"):
+            validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
+    except ValueError as exc:
+        raise RuntimeError(f"oracle_proxy_unavailable: invalid proxy state for target {target_id} ({exc})") from exc
+    verify = str(validated_ca) if validated_ca is not None else False
+    return raw_url, verify
 
 
 def _apply_param_override(
@@ -290,7 +291,7 @@ class OracleVerifier:
 
         try:
             proxy_url, verify = _resolve_proxy_config(
-                self.store, target_id, proxy_url=self.proxy_url, ca_bundle=self.ca_bundle
+                self.cfg, target_id, proxy_url=self.proxy_url, ca_bundle=self.ca_bundle
             )
         except RuntimeError as exc:
             return {"ok": False, "error": str(exc)}

@@ -697,17 +697,7 @@ def test_oracle_verifier_live_proxy_cap_out_of_scope_and_refuted_ruled_out(
 
         async def _run_oracle_e2e() -> None:
             proxy = WebScopeProxy(store, tmp_cfg, "tgt_orc", port=0, allow_local_fixture_scope=True)
-            info = await proxy.start()
-            (shared / "proxy.json").write_text(
-                json.dumps(
-                    {
-                        "proxy_url": f"http://127.0.0.1:{proxy.port}",
-                        "ca_bundle": info["ca_bundle"],
-                        "allow_local_fixture_scope": True,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            await proxy.start()
             try:
                 def _sync_oracle_checks() -> None:
                     gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
