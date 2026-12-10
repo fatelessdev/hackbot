@@ -1315,6 +1315,7 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** (1) `tests/runtime/test_hq.py` verifies `hq.snapshot` emits persistent `warning` for local folders without git or commits and clears it to `None` after a commit, emits `warning` for web targets with `anti_ai_status` in `("unknown", "restricted")` and `None` for `"allowed"`, refuses `prohibited` catalog imports, and keeps `hb intake sync`/`hb intake search` host-only; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the full `pytest` suite pass with `0` regressions; (3) `hq-plugin/init.luau` has zero surviving `add_form` references.
   - **FAIL:** Any red test, any static surface import in `runtime/hq.py`, any bypassed `prohibited` check, or any surviving `add_form` fallback in `hq-plugin/init.luau`.
+- **Merge follow-ups (PR #48):** the plugin's `on_added` shows every entry of the `warnings` list a catalog add returns (stale catalog, AI policy, import notes) plus a local folder's single `warning`; it previously read only `warning`, so catalog-add notices never appeared. `search_catalog` rows carry `url` and up to 3 `anti_ai_hits`, and the picker shows them under restricted/unknown programs ("No AI rule found in the policy" for unknown without hits). Kept #32's "Stopped" vocabulary and #65's `program` field in `add_target`. Check: `tests/runtime/test_hq.py::test_catalog_picker_rows_carry_policy_evidence_and_adds_show_every_warning` (fails on the PR's files). Not verified here: a live render of the installed plugin.
 
 ---
 
