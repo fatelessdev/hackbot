@@ -21,7 +21,7 @@ from hackbot.runtime import pipeline
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
 
-WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "jury", "chainer", "final_gate"})
+WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate"})
 _VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
 _CVSS_IN_TEXT_RE = re.compile(r"CVSS:3\.1/[A-Za-z0-9:/]+")
 
@@ -81,7 +81,7 @@ def record_web_verdict(
     **fields: object,
 ) -> tuple[str, pipeline.Route]:
     """Record a web role's verdict (Template 1 routing: Plane B `web_deep` / `chainer` skips
-    self-verification -> `tiebreak` (`final_gate`); `verifier` / `jury` proves -> `tiebreak`
+    self-verification -> `tiebreak` (`final_gate`); `verifier` proves -> `tiebreak`
     or drops -> `closed`; `final_gate` finalizes `reported`/`unproved`/`closed`)."""
     role = str(run["role"])
     if role not in WEB_VERDICT_ROLES:
@@ -103,7 +103,7 @@ def record_web_verdict(
             f"candidate {cand_id} is already finalized ({cur_status}); {role} cannot reopen or re-verdict it"
         )
 
-    if role in ("verifier", "jury", "final_gate"):
+    if role in ("verifier", "final_gate"):
         held = run["current_cand_id"]
         if held is None or int(held) != int(cand_id):
             raise pipeline.VerdictRefused(
@@ -117,7 +117,7 @@ def record_web_verdict(
             route = pipeline.Route("closed", role)
         else:
             route = pipeline.Route("unproved", role)
-    elif role in ("verifier", "jury"):
+    elif role == "verifier":
         if verdict == "proved":
             route = pipeline.Route("tiebreak")  # Fresh Neon final_gate
         elif verdict == "drop":

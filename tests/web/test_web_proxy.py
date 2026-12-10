@@ -10,7 +10,7 @@ running through `WebScopeProxy` against real loopback HTTP & HTTPS upstream serv
    `169.254.169.254` / RFC1918 SSRF are blocked fail-closed with HTTP 403.
 6. WAF signature response triggers `waf_freeze` and short-circuits subsequent requests with HTTP 429 + Retry-After.
 7. `WebSurfaceDriver.role_sandbox()` enables `allowNetwork=True` + `proxyUrl`/`proxyCaFile` for live web roles
-   while keeping `final_gate`/`jury` offline.
+   while keeping `final_gate` offline.
 """
 
 from __future__ import annotations

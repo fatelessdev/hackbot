@@ -1408,6 +1408,10 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** (1) Zero `load_surface_module`, `WEB_SURFACES`, or `SOURCE_SURFACES` matches anywhere in `src/`; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/runtime/test_surface_driver_lifecycle.py`, and full offline pytest suites pass; (3) frozen `docs/specs/prompts.md` and v7 code skills remain untouched.
   - **FAIL:** Any red test, any `load_surface_module` / surface-tuple leak in `src/hackbot/runtime/`, any event-loop heartbeat gap `>= 50 ms` during 1,200-flow dispatch, or any edit to frozen zones.
+- **PR #74 Empirical Audit Follow-Ups (Zero Fallbacks, Registry-Derived `hq.SURFACES` & Dead `jury` Role Removal):**
+  1. Added `surface_labels` to `SurfaceDriver` (`surfaces/base.py`, `code/driver.py`, `web/driver.py`), derived `hq.SURFACES` directly from `surfaces.registry.all_drivers()` (removing unbuilt `'mobile'` from `hq.SURFACES` and `hq-plugin/target.luau`), and enforced `set(hq.SURFACES) == set(all_drivers())` and `"mobile" not in hq.SURFACES` in `tests/test_architecture_boundaries.py`.
+  2. Deleted dead unbuilt `'jury'` role stubs across `core/config.py`, `core/models.py`, `core/store.py`, `gateway/ops.py`, `gateway/server.py`, `runtime/{hq,orchestrator,pipeline,prompts,runner}.py`, `surfaces/web/{driver,oob,pipeline}.py`, `cli.py`, and `hq-plugin/init.luau` (keeping `docs/specs/tasks.md` `T6.3a-c` and `P2.2` intact as planned backlog).
+  3. **External Check — PASS:** `git grep -in jury src/ hq-plugin/` returns 0 hits; `tests/test_architecture_boundaries.py` asserts `set(hq.SURFACES) == set(all_drivers())` and `"jury" not in hq.ROLES`; all offline pytest suites pass after merging `latest`. **FAIL:** any surviving `jury` stub in `src/` or `hq-plugin/`, any `hq.SURFACES` drift from `all_drivers()`, or any red test.
 
 ---
 ## External Check (Pass / Fail Criterion)

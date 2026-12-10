@@ -1507,7 +1507,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ca_l.add_argument("--status", default=None)
     ca_sub.add_parser("show").add_argument("cand_id", type=int)
 
-    # verdicts (prover/checker/tiebreaker or web_deep/verifier/jury/chainer/final_gate)
+    # verdicts (prover/checker/tiebreaker or web_deep/verifier/chainer/final_gate)
     vd = _add("verdict", help="Record your verdict on a candidate")
     vd.add_argument("cand_id", type=int)
     vd.add_argument("verdict_or_file", help="drop|proved|unproved, OR path to a verdict.md file")

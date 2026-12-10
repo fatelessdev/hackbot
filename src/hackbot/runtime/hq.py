@@ -19,6 +19,7 @@ from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.surfaces.registry import all_drivers
 
 NOTE = OPERATOR_NOTE
 ROLES = {
@@ -32,7 +33,6 @@ ROLES = {
     "web_broad": "Web Broad",
     "web_deep": "Web Deep",
     "verifier": "Verifier",
-    "jury": "Jury",
     "chainer": "Chainer",
     "final_gate": "Final Gate",
 }
@@ -45,7 +45,6 @@ DOING = {
     "web_broad": "auditing JS & endpoints",
     "web_deep": "hunting deep logic bugs",
     "verifier": "verifying evidence",
-    "jury": "triaging evidence",
     "chainer": "chaining primitives",
     "final_gate": "final filing review",
 }
@@ -58,7 +57,10 @@ RULES = {  # why a candidate was dropped (`hb verdict drop --rule`)
     "policy": "against the program's rules", "fixed": "already fixed", "intended": "works as intended",
     "guard-holds": "a check stops it", "duplicate": "a duplicate",
 }
-SURFACES = {"code": "source code", "web3": "smart contracts", "web": "live web", "mobile": "mobile app"}
+SURFACES: dict[str, str] = {
+    surface: driver.surface_labels.get(surface, surface)
+    for surface, driver in all_drivers().items()
+}
 MAX_PARALLEL = 8
 OPERATOR_EV = 5.0  # the person picked it: ranked with the best of what intake finds
 KINDS = {  # the common weaknesses, in words
@@ -603,7 +605,7 @@ def verify_web_policy(
     policy_text: str | None = None,
     policy_file: Path | None = None,
 ) -> dict[str, Any]:
-    """Record operator-verified Anti-AI status (and optional policy text) for a registered web/mobile target."""
+    """Record operator-verified Anti-AI status (and optional policy text) for a registered web target."""
     t = store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")

@@ -76,8 +76,9 @@ def test_surfaces_never_cross_import_each_other() -> None:
 
 
 def test_surface_registry_registers_code_web3_and_web_drivers() -> None:
+    from hackbot.runtime import hq
     from hackbot.surfaces import registry
-    from hackbot.surfaces.registry import driver_for, has_driver
+    from hackbot.surfaces.registry import all_drivers, driver_for, has_driver
 
     assert not hasattr(registry, "load_surface_module")
     assert has_driver("code")
@@ -87,6 +88,9 @@ def test_surface_registry_registers_code_web3_and_web_drivers() -> None:
     assert driver_for("code").surface_types == ("code", "web3")
     assert driver_for("web3").surface_types == ("code", "web3")
     assert driver_for("web").surface_types == ("web",)
+    assert set(hq.SURFACES) == set(all_drivers())
+    assert "mobile" not in hq.SURFACES
+    assert "jury" not in hq.ROLES
 
 
 def test_runtime_has_no_dynamic_surface_loader_or_surface_tuple_branching() -> None:

@@ -30,6 +30,7 @@ CODE_AGENT_ROLES = ("prover", "checker", "tiebreaker")
 
 class CodeSurfaceDriver:
     surface_types: tuple[str, ...] = ("code", "web3")
+    surface_labels: dict[str, str] = {"code": "source code", "web3": "smart contracts"}
     uses_workcopy: bool = True
     non_candidate_roles: frozenset[str] = frozenset()
 

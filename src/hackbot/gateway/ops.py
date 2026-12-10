@@ -50,7 +50,7 @@ _WEB_HUNTER_OPS = _COMMON | {
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
-# `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
+# `final_gate`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
 # Synchronous gateway RPC ops that perform rate-limited network requests or heavy I/O and must run on
 # `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
@@ -72,7 +72,6 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -86,7 +85,6 @@ ROLE_NAME = {
     "tiebreaker": "agent 4",
     "web_deep": "web_deep",
     "verifier": "verifier",
-    "jury": "jury",
     "chainer": "chainer",
     "final_gate": "final_gate",
 }

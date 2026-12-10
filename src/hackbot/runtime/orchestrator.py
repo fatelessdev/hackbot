@@ -309,7 +309,7 @@ class Orchestrator:
         cid = int(cand_id)
         if role == "prover":
             self.store.set_candidate_status(cid, "queued")
-        elif role in ("verifier", "jury"):
+        elif role == "verifier":
             cand = self.store.get_candidate(cid)
             if cand is not None and str(cand["status"]) == "checking":
                 self.store.set_candidate_status(cid, "queued")

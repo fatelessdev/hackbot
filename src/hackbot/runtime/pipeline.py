@@ -26,7 +26,7 @@ ROLE_NUMBER = {"prover": 2, "checker": 3, "tiebreaker": 4}
 DROP_RULES = ("bar", "drop-list", "scope", "policy", "fixed", "intended", "guard-holds", "duplicate")
 # The candidate status that means "this code role's turn".
 ROLE_STATUS = {"prover": "proving", "checker": "checking", "tiebreaker": "tiebreak"}
-WEB_TURN_END_ROLES = frozenset({"verifier", "jury", "final_gate"})
+WEB_TURN_END_ROLES = frozenset({"verifier", "final_gate"})
 WAITING_STATUS = {"prover": "queued", "checker": "checking", "tiebreaker": "tiebreak"}
 # Agents 3 and 4 record their own reading (`hb prior`) before they see the earlier agents' work.
 BLIND_ROLES = ("checker", "tiebreaker")
@@ -370,7 +370,7 @@ class Folders(Protocol):
     def remove(self, target_id: str) -> None: ...
 
 
-COMPLETION_ROLES = ("prover", "checker", "tiebreaker", "verifier", "jury", "final_gate")
+COMPLETION_ROLES = ("prover", "checker", "tiebreaker", "verifier", "final_gate")
 
 
 def complete_target(
@@ -491,7 +491,7 @@ class Pipeline:
                 f"(Use hb obs get <flow_id> for raw captures; never inspect var/flows/ or /opt/hb-tools/bin/hb.)",
             )
             return True
-        if role in ("verifier", "jury"):
+        if role == "verifier":
             self.agents.send(
                 run,
                 f"You still hold candidate {n} with no verdict. Finish it now with one of:\n"

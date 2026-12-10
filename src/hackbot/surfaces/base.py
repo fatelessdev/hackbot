@@ -26,6 +26,7 @@ class SurfaceDriver(Protocol):
     """Contract implemented by `surfaces/code/`, `surfaces/web/`, and Phase-2 `surfaces/mobile/`."""
 
     surface_types: tuple[str, ...]
+    surface_labels: dict[str, str]
     uses_workcopy: bool
     non_candidate_roles: frozenset[str]
 

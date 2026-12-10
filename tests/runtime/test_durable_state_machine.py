@@ -118,7 +118,7 @@ def test_req1_resume_restores_paused_web_target_status_nudges_and_restores_proxy
     assert tid2 in orch._web_proxies
 
 
-# ------------------------------------------------------------------ Req 2: verifier/jury checking requeue + startup orphan sweep
+# ------------------------------------------------------------------ Req 2: verifier checking requeue + startup orphan sweep
 def test_req2_verifier_checking_requeued_on_recover_replace_dead_proxy_and_orphan_sweep(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
@@ -173,14 +173,14 @@ def test_req2_verifier_checking_requeued_on_recover_replace_dead_proxy_and_orpha
     asyncio.run(orch.replace(store.get_run("run_ver_rot"), "stuck"))
     assert store.get_candidate(c1)["status"] == "queued"
 
-    # 3. _hard_fail_dead_proxy(): jury/verifier holding checking candidate reverts it to queued
+    # 3. _hard_fail_dead_proxy(): verifier holding checking candidate reverts it to queued
     store.set_target_status(tid, "scouting")
-    seed_run(store, run_id="run_jury_proxy", target_id=tid, role="jury")
-    store.set_run_session("run_jury_proxy", chat_id="chat_v3")
+    seed_run(store, run_id="run_ver_proxy", target_id=tid, role="verifier")
+    store.set_run_session("run_ver_proxy", chat_id="chat_v3")
     daemon.chats["chat_v3"] = {"messages": [], "commands": []}
     daemon.sessions["chat_v3"] = {"status": "running"}
     store.set_candidate_status(c1, "checking")
-    store.set_current_cand("run_jury_proxy", c1)
+    store.set_current_cand("run_ver_proxy", c1)
     asyncio.run(driver_for("web")._hard_fail_dead_proxy(orch, tid, "http://127.0.0.1:18080", "died"))
     assert store.get_candidate(c1)["status"] == "queued"
 

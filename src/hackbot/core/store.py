@@ -32,7 +32,7 @@ SCHEMA_VERSION = 9
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
-    "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
+    "cartographer", "web_broad", "web_deep", "verifier", "chainer", "final_gate",
 )
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS runs (
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     role TEXT NOT NULL CHECK (role IN (
         'scout_lead','scout_sub','prover','checker','tiebreaker',
-        'cartographer','web_broad','web_deep','verifier','jury','chainer','final_gate'
+        'cartographer','web_broad','web_deep','verifier','chainer','final_gate'
     )),
     harness TEXT NOT NULL,
     model_id TEXT NOT NULL,
@@ -289,7 +289,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
     cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     role TEXT NOT NULL CHECK (role IN (
-        'prover','checker','tiebreaker','web_deep','verifier','jury','chainer','final_gate'
+        'prover','checker','tiebreaker','web_deep','verifier','chainer','final_gate'
     )),
     verdict TEXT NOT NULL CHECK (verdict IN ('drop','proved','unproved')),
     reason TEXT NOT NULL,

@@ -669,10 +669,10 @@ def test_concurrent_rate_limited_sweeps_and_crawls_keep_metadata_under_10ms(
     assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
 
 
-def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
+def test_obs_list_redacts_secrets_for_final_gate_and_avoids_redos(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    """`final_gate` and `jury` must only search redacted bodies in `obs_list`, and pattern matching must be linear-time."""
+    """`final_gate` must only search redacted bodies in `obs_list`, and pattern matching must be linear-time."""
     import gzip
     import time
     from hackbot.core.models import Observation
@@ -680,7 +680,6 @@ def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
 
     _prog, tid = seed_web_target(store)
     tok_fg = seed_run(store, run_id="run_obs_fg", target_id=tid, role="final_gate")
-    tok_jury = seed_run(store, run_id="run_obs_jury", target_id=tid, role="jury")
     tok_hunter = seed_run(store, run_id="run_obs_hunter", target_id=tid, role="web_deep")
 
     jwt_canary = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX3NlY3JldCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
@@ -750,9 +749,9 @@ def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
 
-    # 1. final_gate and jury cannot match redacted password, token, or JWT values via obs_list body_grep,
+    # 1. final_gate cannot match redacted password, token, or JWT values via obs_list body_grep,
     #    while non-sensitive fields in both request and response remain searchable.
-    for role_tok in (tok_fg, tok_jury):
+    for role_tok in (tok_fg,):
         for secret_needle in ("HB_REDACTED_CANARY_X", "REQ_PASS_CANARY_991", "TOK_SECRET_CANARY_777", "SflKxwRJSMeKKF2"):
             res = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": secret_needle})
             assert res["ok"] is True

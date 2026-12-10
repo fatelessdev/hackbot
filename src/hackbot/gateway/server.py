@@ -564,7 +564,7 @@ class GatewayHandler(V7Ops):
         t = self.store.get_target(str(run["target_id"]))
         if t is None or str(t["surface_type"]) not in ("web", "mobile"):
             return False
-        if str(run["role"]) in ("final_gate", "jury"):
+        if str(run["role"]) == "final_gate":
             return True
         web_pipe = _surface_module("web", "pipeline")
         if hasattr(web_pipe, "variant_role_options"):
@@ -1627,7 +1627,7 @@ class GatewayHandler(V7Ops):
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
-        redact_secrets = str(run["role"]) in ("final_gate", "jury")
+        redact_secrets = str(run["role"]) == "final_gate"
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
@@ -2147,14 +2147,14 @@ class GatewayHandler(V7Ops):
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "inspect").strip().lower()
-        if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "inspect":
+        if str(run["role"]) in ("verifier", "final_gate") and action != "inspect":
             return {"ok": False, "error": f"jwt {action!r} is read-only for the {run['role']} role; only jwt inspect is allowed"}
         jp_mod = _surface_module("web", "jwt_proto")
         return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
 
     def _op_proto(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "decode").strip().lower()
-        if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "decode":
+        if str(run["role"]) in ("verifier", "final_gate") and action != "decode":
             return {"ok": False, "error": f"proto {action!r} is read-only for the {run['role']} role; only proto decode is allowed"}
         jp_mod = _surface_module("web", "jwt_proto")
         return jp_mod.handle_proto_op(self.store, run, payload)
@@ -2163,7 +2163,7 @@ class GatewayHandler(V7Ops):
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         if action == "add":
-            if str(run["role"]) in ("verifier", "jury", "final_gate"):
+            if str(run["role"]) in ("verifier", "final_gate"):
                 return {"ok": False, "error": f"obj add is read-only for the {run['role']} role; use obj list"}
             email = payload.get("signup_email")
             if email:

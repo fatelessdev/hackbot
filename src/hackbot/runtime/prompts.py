@@ -34,7 +34,6 @@ WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
     "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime"),
     "verifier": ("bb-web-verify",),
-    "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),
     "final_gate": ("bb-web-verify",),
 }

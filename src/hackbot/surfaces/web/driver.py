@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 
-WEB_ROLES = ("cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate")
+WEB_ROLES = ("cartographer", "web_broad", "web_deep", "verifier", "chainer", "final_gate")
 WEB_PROMPT_ROLES = frozenset({"", "cartographer", "web_broad", "web_deep", "verifier", "chainer", "ideation", "final_gate", "report"})
 WEB_NON_CANDIDATE_ROLES = frozenset({"cartographer", "web_broad", "web_deep", "chainer"})
 WEB_COVERAGE_HOOK_TIMEOUT_S = 30
@@ -291,6 +291,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
 class WebSurfaceDriver:
     surface_types: tuple[str, ...] = ("web",)
+    surface_labels: dict[str, str] = {"web": "live web"}
     uses_workcopy: bool = False
     non_candidate_roles: frozenset[str] = WEB_NON_CANDIDATE_ROLES
 
@@ -1014,7 +1015,7 @@ class WebSurfaceDriver:
             out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury: isolated from mutable hunter shared folder.
+            # Verifier: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out

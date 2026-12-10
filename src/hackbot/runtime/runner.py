@@ -38,7 +38,6 @@ TITLES = {
     "web_broad": "Plane A (web_broad)",
     "web_deep": "Plane B (web_deep)",
     "verifier": "Pass A (verifier)",
-    "jury": "Tier-1 Jury",
     "chainer": "Pass B (chainer)",
     "final_gate": "Stage 3 (final_gate)",
 }

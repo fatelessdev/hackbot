@@ -541,7 +541,7 @@ def test_proto_readonly_roles_reject_encode_and_allow_decode(store: HuntStore, t
     _prog, tid = seed_web_target(store)
     gw = _mkgw(store, tmp_cfg)
 
-    for role in ("verifier", "jury", "final_gate"):
+    for role in ("verifier", "final_gate"):
         tok = seed_run(store, run_id=f"run_{role}", target_id=tid, role=role)
         enc = gw.handle_rpc(
             {
