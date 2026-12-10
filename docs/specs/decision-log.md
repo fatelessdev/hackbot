@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Stdlib Core Export Engine, Host-Only CLI/HQ Export Actions, Decoupled HQ Copy/Approve & Unified Secret Redaction
+- **Primary Evidence (Reporting Parity & Redaction Audit):**
+  1. `src/hackbot/cli.py:L1154-L1159` and `src/hackbot/runtime/hq.py` lacked SARIF 2.1.0, JSONL, HTML, or batch Markdown export; `hq-plugin/finding.luau:L300-L312` coupled report copying to `Approve & copy` (mutating `operator_status`); `_host_status()` omitted `severity`, `cvss_vector`, and `cwe` on report summaries.
+  2. `src/hackbot/core/redact.py:L11-L44` missed PEM private key blocks, `github_pat_`, Stripe `sk_live_`, Slack `xoxb-`/`xoxp-`, Google `AIza`, and `scheme://user:pass@host` URL credentials flagged by `surfaces/web/ops.py`.
+- **Changes Applied (Stdlib-Only, Zero Fallbacks, Boundary-Clean):**
+  1. **Unified Secret Redaction (`src/hackbot/core/redact.py`):** Expanded `_SECRET_PATTERNS` to scrub PEM private keys (full blocks and bare headers), `github_pat_`, `sk_live_`, `xoxb-`/`xoxp-`, `AIza`, and URL credentials idempotently.
+  2. **Surface-Agnostic Export Engine (`src/hackbot/core/export.py`):** Built stdlib-only (`json`, `html`, `re`, `pathlib`) export engine loading `reports`/`candidates`/`verdicts`/`targets`/`programs` from `HuntStore`, filtering by `--target`, `--cand-id`, `--status`, `--verdict`, and `--min-severity`, scrubbing all exported fields and Markdown bodies through `redact_text()`/`redact_data()` at export time, escaping all untrusted content in HTML via `html.escape`, and rendering SARIF 2.1.0, JSONL, self-contained HTML, and Markdown directories (`README.md` + per-finding `.md`).
+  3. **Host-Only CLI, HQ Actions & `_host_status()` (`src/hackbot/cli.py`, `src/hackbot/runtime/hq.py`, `src/hackbot/runtime/gate.py`, `hq-plugin/finding.luau`, `hq-plugin/target.luau`):** Added host-only `hb report export` and `hb hq export` (both rejected when `client.cap_token` is present); enriched `_host_status()` reports with `severity`, `cvss_vector`, and `cwe`; replaced `Approve & copy` in `hq-plugin/finding.luau` cleanly with read-only `Copy report`, `Export…`, and `Approve`, and added target-level `Export reports` in `hq-plugin/target.luau`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/core/test_redact_and_export.py` and `tests/runtime/test_hq.py` prove all new secret patterns, export-time scrubbing of historical DB rows, SARIF 2.1.0 schema structure, JSONL/HTML/Markdown determinism, XSS-safe HTML escaping, filter combinations, `HB_CAP_TOKEN` host-only rejection on `hb report export` and `hb hq export`, read-only HQ export leaving `operator_status` unchanged, and `_host_status()` enrichment; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with zero violations; (3) headless Chrome visual verification confirms clean self-contained HTML rendering.
+  - **FAIL:** Any leaked secret in exported output, any unescaped `<script>` in HTML export, any mutation of `operator_status` on read-only copy/export, any worker `HB_CAP_TOKEN` access to export commands, or any boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

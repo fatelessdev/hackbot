@@ -43,6 +43,7 @@ return function(zeron: any, hb: any, P: any): any
 		local only = ui.use_state(nil :: string?)
 		local note = ui.use_state("")
 		local busy = ui.use_state(false)
+		local exporting = ui.use_state(false)
 		local over = ui.use_state(nil :: any)
 		local function load()
 			hb({ "hq", "target", props.id }, function(data: any, why: string?)
@@ -71,6 +72,21 @@ return function(zeron: any, hb: any, P: any): any
 					props.changed()
 				else
 					zeron.toast(why or "That didn't work")
+				end
+			end)
+		end
+		local function export_target(fmt: string, label: string)
+			if busy:peek() then
+				return
+			end
+			busy:set(true)
+			hb({ "hq", "export", "--target", props.id, "--format", fmt, "--save" }, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					exporting:set(false)
+					zeron.toast(`Exported {P.count(data.count or 0, "report")} ({label}) to {data.output}`)
+				else
+					zeron.toast(why or "Export failed")
 				end
 			end)
 		end
@@ -350,6 +366,16 @@ return function(zeron: any, hb: any, P: any): any
 							return P.join { r.about or "", if r.paused and r.paused ~= "" then r.paused elseif r.status == "done" then "finished" else r.status or "" }
 						end),
 					},
+					Button {
+						"Export reports",
+						id = "hackbot-hq-target-export",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							exporting:set(not exporting:peek())
+						end,
+					},
 					ui.switch(function(): string
 						return if row().hunting then "on" else "off"
 					end, {
@@ -375,6 +401,55 @@ return function(zeron: any, hb: any, P: any): any
 						},
 					}),
 				},
+				ui.show(function(): boolean
+					return exporting:get()
+				end, ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					P.caption("Export target reports as"),
+					Button {
+						"SARIF",
+						id = "hackbot-hq-target-export-sarif",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("sarif", "SARIF")
+						end,
+					},
+					Button {
+						"JSONL",
+						id = "hackbot-hq-target-export-jsonl",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("jsonl", "JSONL")
+						end,
+					},
+					Button {
+						"HTML",
+						id = "hackbot-hq-target-export-html",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("html", "HTML")
+						end,
+					},
+					Button {
+						"Markdown",
+						id = "hackbot-hq-target-export-markdown",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy,
+						on_click = function()
+							export_target("markdown", "Markdown")
+						end,
+					},
+				}),
 				ui.column {
 					w_full = true,
 					gap = "$space.2",

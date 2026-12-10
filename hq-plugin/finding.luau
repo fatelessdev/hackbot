@@ -106,6 +106,7 @@ return function(zeron: any, hb: any, P: any): any
 		local busy = ui.use_state(nil :: string?)
 		local asking = ui.use_state(false)
 		local filing = ui.use_state(false)
+		local exporting = ui.use_state(false)
 		local function load()
 			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
 				if data then
@@ -287,44 +288,137 @@ return function(zeron: any, hb: any, P: any): any
 						end)
 					end,
 				},
+				ui.show(function(): boolean
+					return exporting:get()
+				end, ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					P.caption("Export as"),
+					Button {
+						"SARIF",
+						id = "hackbot-hq-export-sarif",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "sarif", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved SARIF to {data.output}`)
+							end)
+						end,
+					},
+					Button {
+						"JSONL",
+						id = "hackbot-hq-export-jsonl",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "jsonl", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved JSONL to {data.output}`)
+							end)
+						end,
+					},
+					Button {
+						"HTML",
+						id = "hackbot-hq-export-html",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "html", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved HTML to {data.output}`)
+							end)
+						end,
+					},
+					Button {
+						"Markdown",
+						id = "hackbot-hq-export-markdown",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("export"),
+						on_click = function()
+							act({ "hq", "export", "--cand-id", tostring(f.id), "--format", "markdown", "--save" }, function(data: any)
+								exporting:set(false)
+								zeron.toast(`Saved Markdown to {data.output}`)
+							end)
+						end,
+					},
+				}),
 				if done then P.caption(done) else nil,
 				ui.show(function(): boolean
 					return said() ~= ""
 				end, P.caption(said)),
-				if open
-					then ui.row {
-						w_full = true,
-						gap = "$space.2",
-						items = "center",
-						flex_wrap = true,
-						Button {
-							"Approve & copy",
+				ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					Button {
+						"Copy report",
+						id = "hackbot-hq-copy",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("copy"),
+						on_click = function()
+							if busy:peek() then
+								return
+							end
+							busy:set("copy")
+							hb({ "hq", "export", "--cand-id", tostring(f.id), "--format", "markdown" }, function(data: any, why: string?)
+								busy:set(nil)
+								if data and type(data.content) == "string" then
+									local copied = pcall(ui.clipboard.write, data.content)
+									zeron.toast(if copied then "Report copied." else "Couldn't write to the clipboard")
+								else
+									zeron.toast(why or "Couldn't export report")
+								end
+							end)
+						end,
+					},
+					Button {
+						"Export…",
+						id = "hackbot-hq-export",
+						tone = "secondary",
+						size = "sm",
+						on_click = function()
+							exporting:set(not exporting:peek())
+						end,
+					},
+					if open
+						then Button {
+							"Approve",
 							id = "hackbot-hq-approve",
 							tone = if r.split then "secondary" else "primary",
 							size = "sm",
 							busy = is_busy("approve"),
 							on_click = function()
-								act({ "hq", "approve", tostring(f.id) }, function(data: any)
-									local copied = pcall(ui.clipboard.write, data.report)
-									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
+								act({ "hq", "approve", tostring(f.id) }, function()
+									zeron.toast("Approved. Nothing was submitted.")
 								end)
 							end,
-						},
-						if r.operator == "held"
-							then nil
-							else Button {
-								"Hold",
-								id = "hackbot-hq-hold",
-								tone = "secondary",
-								size = "sm",
-								busy = is_busy("hold"),
-								on_click = function()
-									act({ "hq", "hold", tostring(f.id) }, function()
-										zeron.toast("On hold")
-									end)
-								end,
-							},
-						Button {
+						}
+						else nil,
+					if open and r.operator ~= "held"
+						then Button {
+							"Hold",
+							id = "hackbot-hq-hold",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy("hold"),
+							on_click = function()
+								act({ "hq", "hold", tostring(f.id) }, function()
+									zeron.toast("On hold")
+								end)
+							end,
+						}
+						else nil,
+					if open
+						then Button {
 							"Not a bug…",
 							id = "hackbot-hq-notabug",
 							tone = if r.split then "secondary" else "ghost",
@@ -332,8 +426,10 @@ return function(zeron: any, hb: any, P: any): any
 							on_click = function()
 								asking:set(not asking:peek())
 							end,
-						},
-						Button {
+						}
+						else nil,
+					if open
+						then Button {
 							"I filed it…",
 							id = "hackbot-hq-filed",
 							tone = "ghost",
@@ -341,9 +437,9 @@ return function(zeron: any, hb: any, P: any): any
 							on_click = function()
 								filing:set(not filing:peek())
 							end,
-						},
-					}
-					else nil,
+						}
+						else nil,
+				},
 			}
 		end
 
