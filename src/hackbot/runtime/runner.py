@@ -79,7 +79,13 @@ def hb_command() -> str:
     return str(beside) if beside.is_file() else shutil.which("hb") or "hb"
 
 
-def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | None = None) -> str:
+def coverage_hook_command(
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    role: str | None = None,
+    run_id: str | None = None,
+) -> str:
     """Daemon runs the hook in its own environment, which has none of Hackbot's settings: name the store and folders
     this orchestrator uses, or the hook would open the default store and never find the target."""
     dirs = {
@@ -91,6 +97,8 @@ def coverage_hook_command(cfg: HackbotConfig, target_id: str, *, role: str | Non
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "coverage-hook", "--target", target_id]
     if role:
         cmd.extend(["--role", role])
+    if run_id:
+        cmd.extend(["--run-id", run_id])
     return shlex.join(cmd)
 
 
@@ -326,7 +334,10 @@ class Launcher:
                 hb_cap_token=token,
                 hb_sandbox=dict(sandbox),
                 hb_stop_hook=(
-                    {"command": coverage_hook_command(self.cfg, tid, role=role), "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S}
+                    {
+                        "command": coverage_hook_command(self.cfg, tid, role=role, run_id=str(run["run_id"])),
+                        "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S,
+                    }
                     if attach_web_stop_hook
                     else None
                 ),

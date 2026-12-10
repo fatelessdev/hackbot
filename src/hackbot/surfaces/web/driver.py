@@ -253,7 +253,7 @@ class WebSurfaceDriver:
             role_notes = notes_path(cfg, target_id, role)
             role_notes.mkdir(parents=True, exist_ok=True)
             safe_mkdir(role_notes, role_notes / "scratch")
-        # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
+        # Reset web coverage stop state (target-level + per-run) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
 
@@ -476,11 +476,19 @@ class WebSurfaceDriver:
         target_id: str,
         *,
         role: str | None = None,
+        run_id: str | None = None,
         transcript_path: str | Path | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web.coverage import evaluate_web_coverage
 
-        return evaluate_web_coverage(cfg, store, target_id, role=role, transcript_path=transcript_path)
+        return evaluate_web_coverage(
+            cfg,
+            store,
+            target_id,
+            role=role,
+            run_id=run_id,
+            transcript_path=transcript_path,
+        )
 
     def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
         p = notes_path(cfg, target_id, role)

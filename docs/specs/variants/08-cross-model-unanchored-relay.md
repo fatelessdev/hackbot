@@ -27,7 +27,7 @@ Variant 08 attacks all three directly with **zero Workstream coordination chatte
    - Compiled deterministically from SQLite + `<shared>/primitives.md` before Wave 2 starts:
      - **Included (verified ground truth ONLY):** observed in-scope hosts & normalized endpoints (with sample status & `flow_id`), registered named actor sessions (excluding ephemeral `auth_*`), harvested `actor_objects`, already-filed candidates (`cand_id`, title, status, locations, proof `flow_id`s so Wave 2 never duplicates), verified `VERIFIED(flow_...)` lines from `primitives.md`, and exact remaining wall-clock budget.
      - **Mechanically excluded (zero cognitive contamination):** **0 `facts` of kind `ruled_out` or `gate`**, **0 Wave 1 transcripts/prose/speculation**. Wave 1's loose scratch files in `notes/web_deep/` (preserving `report-*.md`, `verdict-*.md`, and `.tmp/`) are archived into `.wave1-archive/` so Wave 2 starts with a clean desk.
-   - Resets `coverage.state_path(cfg.var_dir, target_id, role="web_deep")` so Wave 2 gets its own fresh Stop #1 safety net.
+   - Uses run-scoped `coverage.state_path(cfg.var_dir, target_id, run_id=<run_id>)` so Wave 2 automatically starts with a fresh independent stop state without inheriting Wave 1's stop history.
 4. **Wave 2 — Fresh Unanchored Cross-Model Hunter (`web_deep`, Model B != Model A):**
    - Launched via `orch.new_run(target_id, "web_deep", model_override=wave2_model)` with a **different model family** than Wave 1:
      - Testing mode (`HACKBOT_PROD_MODELS=0`): Wave 1 = `custom:opencode-go-deepseek-v4.1-flash`, Wave 2 = `custom:claude-plan-haiku-5-5` (overrideable via `HACKBOT_RELAY_WAVE1` / `HACKBOT_RELAY_WAVE2`).

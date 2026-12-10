@@ -235,9 +235,9 @@ def test_unanchored_handoff_strips_ruled_out_preserves_ground_truth_and_resets_c
         (ndir / "report-1.md").write_text("# Real Report 1\n", encoding="utf-8")
         (ndir / "verdict-1.md").write_text("---\ndecision: proved\n---\n", encoding="utf-8")
 
-        cov_state = coverage.state_path(cfg.var_dir, tid, role="web_deep")
-        cov_state.parent.mkdir(parents=True, exist_ok=True)
-        cov_state.write_text(json.dumps({"stops": 2}), encoding="utf-8")
+        cov_state_w1 = coverage.state_path(cfg.var_dir, tid, run_id=str(w1["run_id"]))
+        cov_state_w1.parent.mkdir(parents=True, exist_ok=True)
+        cov_state_w1.write_text(json.dumps({"stops": 2, "zero_progress_stops": 1}), encoding="utf-8")
 
         state = load_relay_state(shared)
         state["current_wave"] = 1
@@ -266,7 +266,10 @@ def test_unanchored_handoff_strips_ruled_out_preserves_ground_truth_and_resets_c
         assert (ndir / ".wave1-archive" / "wave1_scratch.md").is_file()
         assert (ndir / "report-1.md").is_file()
         assert (ndir / "verdict-1.md").is_file()
-        assert not cov_state.exists()
+        assert cov_state_w1.is_file()
+        cov_state_w2 = coverage.state_path(cfg.var_dir, tid, run_id=str(w2["run_id"]))
+        assert cov_state_w2 != cov_state_w1
+        assert not cov_state_w2.exists()
 
         prompt = build_relay_first_message(cfg, store, run=w2, target=store.get_target(tid), base_text="BASE")
         assert prompt is not None
