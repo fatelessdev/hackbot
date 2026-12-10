@@ -213,8 +213,12 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "race_burst",
         {"target_id": target_id, "url": url, "count": count, "spread_ms": spread_ms, "success": len(success)},
     )
-    return {
-        "ok": True,
+    err_or_5xx = sum(
+        1 for r in results if ("error" in r) or (int(r.get("status") or 0) >= 500)
+    )
+    all_unavailable = count > 0 and err_or_5xx == count
+    out: dict[str, Any] = {
+        "ok": not all_unavailable,
         "url": url,
         "method": method,
         "count": count,
@@ -226,6 +230,12 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "signals": signals,
         "results": results,
     }
+    if all_unavailable:
+        out["error"] = (
+            f"race_target_unavailable: all {count} burst requests returned 5xx or transport errors "
+            f"(statuses={statuses}); target may be restarting or rate-shedding"
+        )
+    return out
 
 
 async def _shared_session_burst(

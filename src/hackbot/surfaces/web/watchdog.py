@@ -324,14 +324,29 @@ def evaluate_web_hunter_steer(
         loop_since_iso = str(tail_row[0]) if tail_row else fix_since_iso
         if _has_recent_candidates_or_facts(store, tid, program_id, since_iso=loop_since_iso, until_iso=now_iso):
             continue
-        if _new_2xx_endpoints_between(store, tid, since_iso=loop_since_iso, until_iso=now_iso) >= 2:
+        new_2xx = _new_2xx_endpoints_between(store, tid, since_iso=loop_since_iso, until_iso=now_iso)
+        if new_2xx >= 2:
+            continue
+        ep_2xx = int(
+            store.conn.execute(
+                "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ? "
+                "AND host = ? AND method = ? AND path_shape = ? AND status BETWEEN 200 AND 299",
+                (tid, loop_since_iso, now_iso, row["host"], row["method"], row["path_shape"]),
+            ).fetchone()[0]
+        )
+        if ep_2xx > 0:
             continue
         ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
         untouched = inventory_web_surface(store, tid).get("unread") or []
+        tail_clause = (
+            "with no new findings, facts, or 2xx endpoints."
+            if new_2xx == 0
+            else f"with no new findings or facts ({new_2xx} new 2xx endpoint)."
+        )
         prompt = _format_steer_prompt(
             headline=(
                 f"{row['method']} {row['path_shape']} returned identical HTTP {int(row['status'])} "
-                f"({int(row['c'])}x in the last 10m) with no new findings, facts, or 2xx surface."
+                f"({int(row['c'])}x in the last 10m) {tail_clause}"
             ),
             elapsed_min=elapsed_s / 60.0,
             budget_min=budget_min,
@@ -393,14 +408,29 @@ def evaluate_web_hunter_steer(
         loop_since_iso = str(tail_row[0]) if tail_row else fix_since_iso
         if _has_recent_candidates_or_facts(store, tid, program_id, since_iso=loop_since_iso, until_iso=now_iso):
             continue
-        if _new_2xx_endpoints_between(store, tid, since_iso=loop_since_iso, until_iso=now_iso) >= 2:
+        new_2xx = _new_2xx_endpoints_between(store, tid, since_iso=loop_since_iso, until_iso=now_iso)
+        if new_2xx >= 2:
+            continue
+        ep_2xx = int(
+            store.conn.execute(
+                "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ? "
+                "AND host = ? AND method = ? AND path_shape = ? AND status BETWEEN 200 AND 299",
+                (tid, loop_since_iso, now_iso, row["host"], row["method"], row["path_shape"]),
+            ).fetchone()[0]
+        )
+        if ep_2xx > 0:
             continue
         ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
         untouched = inventory_web_surface(store, tid).get("unread") or []
+        tail_clause = (
+            "with no new findings, facts, or 2xx endpoints."
+            if new_2xx == 0
+            else f"with no new findings or facts ({new_2xx} new 2xx endpoint)."
+        )
         prompt = _format_steer_prompt(
             headline=(
                 f"{row['method']} {row['path_shape']} returned HTTP 401/403/405/422 "
-                f"({int(row['c'])}x in the last 10m) with no new findings, facts, or 2xx surface."
+                f"({int(row['c'])}x in the last 10m) {tail_clause}"
             ),
             elapsed_min=elapsed_s / 60.0,
             budget_min=budget_min,
@@ -515,15 +545,23 @@ def evaluate_web_hunter_steer(
         and (now - last_cp_ts) >= CHECKPOINT_MIN_ELAPSED_SECONDS
         and (total_obs - last_cp_obs) >= CHECKPOINT_MIN_OBS
     ):
-        cp_since_iso = _iso_from_ts(max(run_start_ts, now - CHECKPOINT_MIN_ELAPSED_SECONDS))
+        cp_since_ts = max(run_start_ts, now - CHECKPOINT_MIN_ELAPSED_SECONDS)
+        cp_since_iso = _iso_from_ts(cp_since_ts)
         if not _has_recent_candidates_or_facts(store, tid, program_id, since_iso=cp_since_iso, until_iso=now_iso):
             new_2xx = _new_2xx_endpoints_between(store, tid, since_iso=cp_since_iso, until_iso=now_iso)
             if new_2xx < 2:
+                win_obs = int(
+                    store.conn.execute(
+                        "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ?",
+                        (tid, cp_since_iso, now_iso),
+                    ).fetchone()[0]
+                )
+                win_min = max(1, int(round((now - cp_since_ts) / 60.0)))
                 ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
                 untouched = inventory_web_surface(store, tid).get("unread") or []
                 prompt = _format_steer_prompt(
                     headline=(
-                        f"{total_obs - last_cp_obs} requests over the last {(now - last_cp_ts) / 60.0:.0f}m "
+                        f"{win_obs} requests in the last {win_min}m "
                         f"with 0 new candidates or facts recorded."
                     ),
                     elapsed_min=elapsed_s / 60.0,

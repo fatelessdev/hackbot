@@ -1452,24 +1452,89 @@ class HuntStore:
                 + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
             )
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
-        if shared_dir is not None:
-            prim_file = shared_dir / "primitives.md"
-            if prim_file.is_file():
-                for raw in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    ln = raw.strip()
-                    if ln and "VERIFIED(" in ln and len(lines) < max_lines - 1:
-                        lines.append("PRIMITIVE: " + ln.lstrip("-* ").strip()[:140])
         facts = self._all(
             """
             SELECT fact_kind, summary FROM facts
             WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
-            ORDER BY CASE fact_kind WHEN 'ruled_out' THEN 0 WHEN 'gate' THEN 1 WHEN 'primitive' THEN 2
-                                    WHEN 'policy' THEN 3 WHEN 'waf' THEN 4 ELSE 5 END,
+            ORDER BY CASE fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
+                                    WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
                      created_at DESC
             LIMIT 18
             """,
             (t["program_id"], target_id),
         )
+        ruled_out_blob = "\n".join(
+            str(f["summary"] or "").upper() for f in facts if str(f["fact_kind"]) == "ruled_out"
+        )
+        # Preserve recent operator steering messages from active session transcript(s) across compaction.
+        steer_msgs: list[str] = []
+        sess_root = getattr(self.config, "droid_sessions_dir", None)
+        if active_runs and sess_root is not None and Path(sess_root).is_dir():
+            seen_steers: set[str] = set()
+            for ar in active_runs:
+                sid = str(ar["session_id"] or "").strip()
+                if not sid:
+                    continue
+                for jpath in Path(sess_root).rglob(f"*{sid}*.jsonl"):
+                    try:
+                        raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                    except OSError:
+                        continue
+                    for raw_ln in raw_lines[3:]:
+                        obj = safe_json_loads(raw_ln, None)
+                        if not isinstance(obj, dict):
+                            continue
+                        msg = obj.get("message")
+                        if not isinstance(msg, dict) or msg.get("role") != "user":
+                            continue
+                        content = msg.get("content")
+                        if isinstance(content, list):
+                            if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
+                                continue
+                            text = " ".join(
+                                str(c.get("text") or "").strip()
+                                for c in content
+                                if isinstance(c, dict) and c.get("type") == "text"
+                            ).strip()
+                        elif isinstance(content, str):
+                            text = content.strip()
+                        else:
+                            continue
+                        if not text:
+                            continue
+                        if text.startswith((
+                            "<system-reminder>",
+                            "[Progress & Pivot Advisory]",
+                            "Soft web coverage advisory",
+                            "Conversation history has been compacted",
+                            "Final Gate requested ONE targeted proof clarification",
+                        )):
+                            continue
+                        compact_t = " ".join(text.split())[:180]
+                        if compact_t and compact_t not in seen_steers:
+                            seen_steers.add(compact_t)
+                            steer_msgs.append(compact_t)
+                    break
+        for sm in steer_msgs[-3:]:
+            if len(lines) < max_lines - 1:
+                lines.append("OPERATOR_STEER: " + sm)
+        if shared_dir is not None:
+            prim_file = shared_dir / "primitives.md"
+            if prim_file.is_file():
+                _invalid_markers = ("INVALIDATED", "SUPERSEDED", "DECOY", "RETRACTED", "FALSE_POSITIVE")
+                for raw in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = raw.strip()
+                    if not ln or "VERIFIED(" not in ln:
+                        continue
+                    up = ln.upper()
+                    if "~~" in ln or any(mk in up for mk in _invalid_markers):
+                        continue
+                    # Drop primitives whose uppercase tag (e.g. PLAINTEXT_REF_EXPORT) was later ruled_out in SQLite.
+                    tag_m = re.search(r"\b([A-Z][A-Z0-9_]{4,})\b", ln)
+                    if tag_m and tag_m.group(1) not in ("VERIFIED", "FLOW_ID") and tag_m.group(1) in ruled_out_blob:
+                        continue
+                    if len(lines) < max_lines - 1:
+                        lines.append("PRIMITIVE: " + ln.lstrip("-* ").strip()[:140])
         for f in facts:
             if len(lines) >= max_lines - 1:
                 break

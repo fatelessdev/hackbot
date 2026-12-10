@@ -51,16 +51,88 @@ _SUBMISSION_KNOWN_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_YAML_FREETEXT_SCALAR_KEYS: frozenset[str] = frozenset(
+    {
+        "reason", "story", "title", "hold_reason", "primitive_summary",
+        "no_control_reason", "cvss", "cwe", "origin_tag", "version",
+    }
+)
+
+_BINARY_CT_PREFIXES = ("image/", "audio/", "video/", "font/")
+_BINARY_CT_SUBSTRINGS = (
+    "octet-stream", "wasm", "application/pdf", "application/zip",
+    "application/gzip", "application/x-gzip", "protobuf", "woff",
+    "truetype", "opentype", "font-sfnt", "msdownload", "vnd.ms-",
+)
+
+
+def is_binary_response(content_type: str | None, raw_body: bytes | None) -> bool:
+    """True when an HTTP response is binary (fonts, WASM, images, PDFs, archives, or NUL/control bytes)."""
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct:
+        if any(ct.startswith(p) for p in _BINARY_CT_PREFIXES):
+            return True
+        if any(s in ct for s in _BINARY_CT_SUBSTRINGS):
+            return True
+    if not raw_body:
+        return False
+    sample = raw_body[:4096]
+    if b"\x00" in sample:
+        return True
+    ctl = sum(1 for b in sample if (b < 0x20 and b not in (9, 10, 13)) or b == 0x7F)
+    return (ctl / len(sample)) > 0.10
+
+
+def sanitize_http_header_value(value: str, *, max_len: int = 300) -> str:
+    """Sanitize a header value to strict RFC 9110 printable ASCII (`0x20..0x7e`, zero CTL/NUL/CR/LF)."""
+    cleaned = "".join(ch if 0x20 <= ord(ch) <= 0x7E else " " for ch in (value or ""))
+    return " ".join(cleaned.split())[:max_len]
+
+
+def _repair_unquoted_yaml_colons(yaml_text: str) -> str:
+    """Auto-quote single-line free-text YAML scalar values containing an unquoted `: ` (e.g. `reason: foo: bar`)."""
+    out_lines: list[str] = []
+    for line in yaml_text.splitlines():
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):\s+(.+)$", line)
+        if m and m.group(1) in _YAML_FREETEXT_SCALAR_KEYS:
+            key, val = m.group(1), m.group(2).strip()
+            if val and val[0] not in ('"', "'", "[", "{", "|", ">") and (": " in val or val.endswith(":")):
+                out_lines.append(f"{key}: {json.dumps(val, ensure_ascii=False)}")
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def _safe_load_submission_yaml(yaml_text: str, *, source_name: str) -> Any:
+    """Load YAML frontmatter/header with one-pass auto-repair for unquoted colons and actionable error text."""
+    try:
+        return yaml.safe_load(yaml_text)
+    except yaml.YAMLError as first_exc:
+        repaired = _repair_unquoted_yaml_colons(yaml_text)
+        if repaired != yaml_text:
+            try:
+                return yaml.safe_load(repaired)
+            except yaml.YAMLError:
+                pass
+        mark = getattr(first_exc, "problem_mark", None)
+        loc = f" (line {mark.line + 1}, col {mark.column + 1})" if mark is not None else ""
+        problem = str(getattr(first_exc, "problem", None) or first_exc).strip()
+        raise ValueError(
+            f"YAML parse error in {source_name!r}{loc}: {problem}. "
+            'Quote scalar values containing ": " in YAML (e.g. reason: "step 1: ...").'
+        ) from None
+
 
 def parse_markdown_submission(file_path: str | Path) -> dict[str, Any]:
     """Parse a Markdown/YAML submission file with fenced frontmatter (`---\\n...\\n---\\n<body>`)
     OR bare top-of-file `key: value` YAML lines (separated by a blank line or entire YAML document)."""
-    raw = Path(file_path).read_text(encoding="utf-8")
+    path = Path(file_path)
+    raw = path.read_text(encoding="utf-8")
     meta: dict[str, Any] = {}
     body = raw
     m = re.match(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", raw, re.S)
     if m:
-        loaded = yaml.safe_load(m.group(1)) or {}
+        loaded = _safe_load_submission_yaml(m.group(1), source_name=path.name) or {}
         if isinstance(loaded, dict):
             meta = dict(loaded)
         body = m.group(2).strip()
@@ -76,17 +148,24 @@ def parse_markdown_submission(file_path: str | Path) -> dict[str, Any]:
             candidates = [(stripped, ""), (head, rest)]
         else:
             candidates = [(stripped, "")]
+        last_yaml_err: ValueError | None = None
         for yaml_chunk, trailing_body in candidates:
             if ":" not in yaml_chunk:
                 continue
             try:
-                loaded = yaml.safe_load(yaml_chunk)
-            except yaml.YAMLError:
+                loaded = _safe_load_submission_yaml(yaml_chunk, source_name=path.name)
+            except ValueError as exc:
+                last_yaml_err = exc
                 continue
             if isinstance(loaded, dict) and any(str(k) in _SUBMISSION_KNOWN_KEYS for k in loaded):
                 meta = dict(loaded)
                 body = trailing_body.strip()
+                last_yaml_err = None
                 break
+        if not meta and last_yaml_err is not None and any(
+            re.search(rf"^{k}\s*:", stripped, re.M) for k in ("verdict", "decision", "title", "reason")
+        ):
+            raise last_yaml_err
     if body:
         meta.setdefault("story", body)
         meta.setdefault("body", body)

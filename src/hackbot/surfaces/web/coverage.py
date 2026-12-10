@@ -32,6 +32,10 @@ _NOISE_PATH_RE = re.compile(
     r"(?:^|/)(?:healthz?|readyz?|livez?|metrics|favicon\.ico|robots\.txt|sitemap\.xml|cdn-cgi|__webpack_hmr|sockjs-node)(?:/|$)",
     re.I,
 )
+_SPA_UI_SHELL_GROUP_RE = re.compile(
+    r"^/(?:app|login|signin|sign-in|signup|sign-up|register|logout|signout|sign-out|home|index|about|privacy|terms|help|contact|faq|forgot-password|reset-password)$",
+    re.I,
+)
 _CORE_ACTORS = ("unauth", "user_a", "user_b")
 
 
@@ -163,27 +167,62 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
 
     discovered_gql = sorted(set(store.read_twin_sidecar(handle, "graphql_ops")))
 
+    spa_catchall_hashes = {
+        str(r["body_hash"])
+        for r in store.conn.execute(
+            """
+            SELECT body_hash FROM observations
+            WHERE target_id = ? AND status BETWEEN 200 AND 299
+              AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
+              AND body_hash IS NOT NULL AND body_hash != ''
+              AND path_shape != '/'
+            GROUP BY body_hash
+            HAVING COUNT(DISTINCT path_shape) >= 2
+            """,
+            (target_id,),
+        ).fetchall()
+    }
+    html_only_groups: set[str] = set()
+    non_html_groups: set[str] = set()
+    spa_catchall_groups: set[str] = set()
+
     probed_hosts: set[str] = set()
     probed_groups: set[str] = set()
     probed_actors: set[str] = set()
     for obs in store.conn.execute(
-        "SELECT DISTINCT host, actor_profile, path_shape FROM observations WHERE target_id=?",
+        "SELECT DISTINCT host, actor_profile, path_shape, content_type, body_hash FROM observations WHERE target_id=?",
         (target_id,),
     ).fetchall():
         host = str(obs["host"] or "").lower()
         actor = str(obs["actor_profile"] or "").lower()
         path = str(obs["path_shape"] or "")
+        ct = str(obs["content_type"] or "").lower()
+        bhash = str(obs["body_hash"] or "")
         if host:
             discovered_hosts.add(host)
             if actor != "recon":
                 probed_hosts.add(host)
         if _is_meaningful_route(path):
             grp = _route_group(path)
+            if bhash and bhash in spa_catchall_hashes and "text/html" in ct:
+                spa_catchall_groups.add(grp)
+            elif "text/html" in ct:
+                html_only_groups.add(grp)
+            elif ct:
+                non_html_groups.add(grp)
             discovered_groups.add(grp)
             if actor != "recon":
                 probed_groups.add(grp)
         if actor and actor != "recon":
             probed_actors.add(actor)
+
+    # Exclude SPA catch-all HTML shells and standard frontend nav/auth shell routes (`/app`, `/login`, `/signup`)
+    # from untouched API route groups so Stop #1 never wastes a turn chasing HTML shells.
+    shell_groups = (spa_catchall_groups - non_html_groups) | {
+        g for g in discovered_groups if _SPA_UI_SHELL_GROUP_RE.match(g) and g not in non_html_groups
+    }
+    discovered_groups -= shell_groups
+    probed_groups -= shell_groups
 
     configured_actors: set[str] = set()
     for row in store.conn.execute(

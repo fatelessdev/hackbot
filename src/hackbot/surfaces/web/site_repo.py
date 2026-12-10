@@ -9,10 +9,10 @@ Materializes a clean browsable local virtual codebase INSIDE `<shared>/site-repo
   - `site-repo/evidence-index.json` (summary-first retained index)
 
 Used conditionally by Template 0 / unified Solo (`var-04-solo`): when genuinely large or
-complex client code exists (`should_run_offline_decompile(meta) == True`: sourcemaps, WASM,
+complex client code exists (`should_run_offline_decompile(meta) == True`: WASM,
 GraphQL ops, or `>= 50 KB` of JS), an offline 0-RPS `web_broad` audit writes a strictly factual,
 unranked surface map in `<shared>/attack-targets.md`; on SSR/API-only or small-script targets
-(`< 50 KB`), offline `web_broad` is skipped at 0 tokens / 0 seconds while `<shared>/site-repo/`
+(`< 50 KB`, even if sourcemaps are present), offline `web_broad` is skipped at 0 tokens / 0 seconds while `<shared>/site-repo/`
 (including captured `pages/`) remains directly readable to `web_deep`.
 """
 
@@ -52,15 +52,13 @@ def site_repo_path(cfg: "HackbotConfig", target_id: str, *, shared: Path | None 
 def should_run_offline_decompile(meta: dict[str, Any] | None) -> bool:
     """True ONLY when genuinely large/complex client code justifies a separate 0-RPS offline `web_broad` session.
 
-    Skips pure SSR/API targets AND apps with small client scripts (`< 50 KB`, 0 sourcemaps, 0 WASM,
-    0 GraphQL ops) so `web_deep` starts immediately with `<shared>/site-repo/` (including `pages/`)
-    and avoids offline speculation/anchoring bias.
+    Skips pure SSR/API targets AND apps with small client scripts (`< 50 KB` even if sourcemaps are present,
+    with 0 WASM and 0 GraphQL ops) so `web_deep` starts immediately with `<shared>/site-repo/` (including `pages/`)
+    and avoids paying a multi-minute offline delay on tiny bundles.
     """
     if not isinstance(meta, dict) or bool(meta.get("ssr_fallback", True)):
         return False
     counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
-    if int(counts.get("sourcemap_files") or 0) > 0:
-        return True
     if int(counts.get("wasm_files") or 0) > 0:
         return True
     if int(counts.get("graphql_ops") or 0) > 0:

@@ -173,8 +173,27 @@ def record_web_verdict(
                 auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
             )
             filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
-    store.append_event("verdict", {"cand_id": int(cand_id), "role": role, "verdict": verdict, "next": route.status})
-    return f"candidate {cand_id}: {verdict} recorded -> {route.status}{filed}", route
+    same_family_gate = False
+    if role == "final_gate":
+        fg_fam = str(run["model_family"] or "").strip().lower()
+        rep_run = store.get_run(str(cand["reporter_run_id"])) if cand["reporter_run_id"] else None
+        rep_fam = str(rep_run["model_family"] or "").strip().lower() if rep_run is not None else ""
+        if fg_fam and rep_fam and fg_fam == rep_fam:
+            same_family_gate = True
+
+    store.append_event(
+        "verdict",
+        {
+            "cand_id": int(cand_id),
+            "role": role,
+            "verdict": verdict,
+            "next": route.status,
+            **({"filing": filing[0]} if role == "final_gate" and filing is not None else {}),
+            **({"same_family_gate": True} if same_family_gate else {}),
+        },
+    )
+    filing_tag = f" ({filing[0].upper()})" if role == "final_gate" and filing is not None else ""
+    return f"candidate {cand_id}: {verdict}{filing_tag} recorded -> {route.status}{filed}", route
 
 
 def _stage_final_gate_artifacts(
@@ -310,11 +329,28 @@ def _build_final_gate_evidence_pack(
             "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
         )
         if shared_locs or shared_flows or shared_objs or chain_relation:
+            other_verdicts = store.list_verdicts(ocid)
+            latest_ov = other_verdicts[-1] if other_verdicts else None
+            story_prev = " ".join(str(other["attacker_story"] or "").split())[:240]
             overlaps.append(
                 {
                     "cand_id": ocid,
                     "title": str(other["title"]),
                     "status": str(other["status"]),
+                    "locations": sorted(olocs)[:6],
+                    **({"story_preview": story_prev} if story_prev else {}),
+                    **(
+                        {
+                            "latest_verdict": {
+                                "verdict": str(latest_ov["verdict"]),
+                                "severity": str(latest_ov["severity"] or ""),
+                                "cvss": str(latest_ov["cvss_vector"] or ""),
+                                "cwe": str(latest_ov["cwe"] or ""),
+                            }
+                        }
+                        if latest_ov is not None
+                        else {}
+                    ),
                     **({"chain_relation": chain_relation} if chain_relation else {}),
                     **({"shared_locations": shared_locs} if shared_locs else {}),
                     **({"shared_flows": shared_flows} if shared_flows else {}),
@@ -555,9 +591,20 @@ def prepare_final_gate_candidate(
         extras.append(f"Control flows: {', '.join(control_flows)}.")
     if overlaps:
         ov_str = ", ".join(f"cand #{o['cand_id']} ({o['title']})" for o in overlaps[:3])
-        extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check whether this is a distinct root cause or should use `--duplicate-of` / `--file hold`.")
+        extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check `overlapping_candidates` in `{pack_path}` (do NOT call `hb candidate show` on sibling IDs; all overlap metadata is already in your pack) and use `--duplicate-of` / `--file hold` if not a distinct root cause.")
     if staged_artifacts:
         extras.append(f"Staged proof artifacts (readable in your notes folder): {', '.join(staged_artifacts)}.")
+    fg_fam = str(fg_run["model_family"] or "").strip().lower() if "model_family" in fg_run.keys() else ""
+    rep_run = store.get_run(str(cand["reporter_run_id"])) if cand["reporter_run_id"] else None
+    rep_fam = str(rep_run["model_family"] or "").strip().lower() if (rep_run is not None and "model_family" in rep_run.keys()) else ""
+    if fg_fam and rep_fam and fg_fam == rep_fam:
+        store.append_event(
+            "final_gate_same_family",
+            {"target_id": target_id, "cand_id": cid, "fg_run_id": str(fg_run["run_id"]), "model_family": fg_fam},
+        )
+        extras.append(
+            f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model family `{fg_fam}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
+        )
     extra_str = (" " + " ".join(extras)) if extras else ""
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
@@ -611,6 +658,9 @@ def close_idle_final_gate_if_drained(
     if fg_live is None:
         return True
     if fg_live["current_cand_id"] is not None:
+        return False
+    is_idle = True if not getattr(orch, "idle", None) else bool(orch.idle(fg_live))
+    if not is_idle:
         return False
     rid = str(fg_live["run_id"])
     store.update_run_status(rid, "done", ended=True)

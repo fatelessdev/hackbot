@@ -809,11 +809,12 @@ class WebScopeProxy:
         pu = urlparse(url)
         from hackbot.surfaces.web import ops as web_ops
 
-        auto_ids = web_ops.extract_auto_ids(status, body_text, ct)
-        markers = web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else []
+        is_binary = web_ops.is_binary_response(ct, resp_body)
+        auto_ids = [] if is_binary else web_ops.extract_auto_ids(status, body_text, ct)
+        markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
-        if method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
+        if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
             exact_key = ((pu.hostname or "").lower(), "GET", req_path)
             cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
             base = self._path_baselines.get(exact_key)
@@ -1092,12 +1093,14 @@ class WebScopeProxy:
                 self._seen_signals.update(new_markers)
                 extra_out.append(("X-HB-New-Signal", ", ".join(new_markers[:3])))
         if delta:
+            from hackbot.surfaces.web import ops as web_ops
+
             d_parts: list[str] = []
             if delta.get("new_links"):
                 d_parts.append("links=" + ",".join(delta["new_links"][:4]))
             if delta.get("new_lines"):
                 d_parts.append("lines=" + " | ".join(delta["new_lines"][:3]))
-            delta_hdr = " ; ".join(d_parts).encode("ascii", errors="ignore").decode("ascii").replace("\r", " ").replace("\n", " ")[:300]
+            delta_hdr = web_ops.sanitize_http_header_value(" ; ".join(d_parts), max_len=300)
             if delta_hdr:
                 extra_out.append(("X-HB-Delta", delta_hdr))
         if status in (401, 403, 405, 422):
@@ -1127,8 +1130,12 @@ class WebScopeProxy:
             if decoded_ok and low == "content-encoding":
                 continue
             out_lines.append(f"{k}: {v}")
+        from hackbot.surfaces.web import ops as web_ops
+
         for k, v in extra_out:
-            out_lines.append(f"{k}: {v}")
+            safe_v = web_ops.sanitize_http_header_value(str(v), max_len=512)
+            if safe_v:
+                out_lines.append(f"{k}: {safe_v}")
         out_lines.append(f"Content-Length: {len(resp_body)}")
         out_lines.append("Connection: keep-alive")
         writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + resp_body)

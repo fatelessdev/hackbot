@@ -499,16 +499,31 @@ class V7Ops:
     def _op_scope(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         t = self._target(run)
         p = self.store.get_program(str(t["program_id"]))
-        policy = [dict(r) for r in self.store.search_facts("*", program_id=str(t["program_id"]), limit=200) if r["fact_kind"] == "policy"]
-        return {
+        policy_facts = [
+            f["summary"]
+            for f in self.store.search_facts("*", program_id=str(t["program_id"]), limit=200)
+            if f["fact_kind"] == "policy"
+        ]
+        policy_text = str(p["policy_text"] or "").strip() if p else ""
+        policy_out = list(policy_facts)
+        if not policy_out and policy_text:
+            policy_out = [ln.strip() for ln in policy_text.splitlines() if ln.strip() and not ln.strip().startswith("#")][:10]
+        shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+        policy_file = str(shared / "program-policy.md") if (shared and (shared / "program-policy.md").is_file()) else None
+        out: dict[str, Any] = {
             "ok": True,
             "program": p["handle"] if p else None,
             "platform": p["platform"] if p else None,
             "scope": safe_json_loads(p["scope_json"], {}) if p else {},
-            "policy": [f["summary"] for f in policy],
+            "policy": policy_out,
             "reporting_bar": severity_floor(str(t["campaign_mode"])),
             "surface": t["surface_type"],
         }
+        if policy_text:
+            out["policy_text"] = policy_text
+        if policy_file:
+            out["policy_file"] = policy_file
+        return out
 
     # -------------------------------------------------------------------- prior
     def _op_prior(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -593,7 +608,10 @@ class V7Ops:
             if not vpath.is_file():
                 return {"ok": False, "error": f"verdict file not found: {raw_vfile}"}
             web_ops = load_surface_module("web", "ops")
-            parsed = web_ops.parse_markdown_submission(vpath)
+            try:
+                parsed = web_ops.parse_markdown_submission(vpath)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             # Support `body` as `reason` when markdown prose provides the verdict rationale
             if parsed.get("story") and not parsed.get("reason"):
                 parsed["reason"] = parsed["story"]
