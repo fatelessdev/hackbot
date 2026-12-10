@@ -76,11 +76,45 @@ def test_surfaces_never_cross_import_each_other() -> None:
 
 
 def test_surface_registry_registers_code_web3_and_web_drivers() -> None:
-    from hackbot.surfaces.registry import driver_for
+    from hackbot.runtime import hq
+    from hackbot.surfaces import registry
+    from hackbot.surfaces.registry import all_drivers, driver_for, has_driver
 
+    assert not hasattr(registry, "load_surface_module")
+    assert has_driver("code")
+    assert has_driver("web3")
+    assert has_driver("web")
+    assert not has_driver("mobile")
     assert driver_for("code").surface_types == ("code", "web3")
     assert driver_for("web3").surface_types == ("code", "web3")
     assert driver_for("web").surface_types == ("web",)
+    assert set(hq.SURFACES) == set(all_drivers())
+    assert "mobile" not in hq.SURFACES
+    assert "jury" not in hq.ROLES
+
+
+def test_runtime_has_no_dynamic_surface_loader_or_surface_tuple_branching() -> None:
+    banned_names = {"load_surface_module", "WEB_SURFACES", "SOURCE_SURFACES"}
+    banned_tuples = {("web", "mobile"), ("mobile", "web"), ("code", "web3"), ("web3", "code")}
+    violations: list[str] = []
+    for py in (SRC_ROOT / "runtime").rglob("*.py"):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        rel = py.relative_to(SRC_ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in banned_names:
+                violations.append(f"{rel}:{node.lineno} references {node.id}")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in banned_names:
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.Tuple) and len(node.elts) == 2:
+                vals = tuple(
+                    e.value for e in node.elts
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                )
+                if vals in banned_tuples:
+                    violations.append(f"{rel}:{node.lineno} hardcodes surface tuple {vals!r}")
+    assert not violations, "\n".join(violations)
 
 
 def test_variant_registry_registers_unified_web_variants() -> None:
