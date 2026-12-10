@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core.paths import notes_path
+from hackbot.core.paths import notes_path, safe_write_text
 from hackbot.core.util import (
     parse_iso_ts,
     resolve_hunt_budget_minutes,
@@ -329,8 +329,7 @@ def compile_unanchored_handoff(
     ]
     if len(lines) > 220:
         lines = lines[:219] + ["- *(truncated; query `hb obs list` / `hb evidence-index` for more)*"]
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out_path
+    return safe_write_text(shared, out_path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def run_deterministic_step0(
