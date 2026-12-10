@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -176,24 +177,107 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
     """Move loose Wave N scratch files out of `notes/web_deep/` into `.wave{N}-archive/` while
     preserving `report-*.md`, `verdict-*.md`, and `.tmp/` so pending `final_gate` reads never break."""
     notes_dir = notes_path(cfg, target_id, "web_deep")
-    if not notes_dir.is_dir():
+    try:
+        notes_st = os.lstat(notes_dir)
+    except OSError:
         return []
-    archive_dir = notes_dir / f".wave{prev_wave}-archive"
+    if stat.S_ISLNK(notes_st.st_mode) or not stat.S_ISDIR(notes_st.st_mode):
+        return []
+
+    try:
+        notes_real = notes_dir.resolve(strict=True)
+        work_real = cfg.work_dir.resolve()
+    except OSError:
+        return []
+    if not notes_real.is_relative_to(work_real):
+        return []
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        notes_fd = os.open(notes_real, dir_flags)
+    except OSError:
+        return []
+
+    archive_name = f".wave{prev_wave}-archive"
+    archive_dir = notes_real / archive_name
+    archive_fd: int | None = None
+    archive_real: Path | None = None
     moved: list[str] = []
-    for entry in sorted(notes_dir.iterdir()):
-        name = entry.name
-        if name.startswith(".") or _PRESERVE_NOTE_RE.match(name):
-            continue
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        dest = archive_dir / name
-        if dest.exists():
-            if dest.is_dir():
-                shutil.rmtree(dest)
-            else:
-                dest.unlink()
-        shutil.move(str(entry), str(dest))
-        moved.append(name)
-    return moved
+
+    try:
+        for entry in sorted(notes_real.iterdir()):
+            name = entry.name
+            if name.startswith(".") or _PRESERVE_NOTE_RE.match(name):
+                continue
+
+            if archive_fd is None or archive_real is None:
+                try:
+                    arch_st = os.lstat(archive_name, dir_fd=notes_fd)
+                except FileNotFoundError:
+                    arch_st = None
+                except OSError:
+                    return moved
+
+                if arch_st is not None and (stat.S_ISLNK(arch_st.st_mode) or not stat.S_ISDIR(arch_st.st_mode)):
+                    try:
+                        os.unlink(archive_name, dir_fd=notes_fd)
+                    except OSError:
+                        return moved
+
+                try:
+                    os.mkdir(archive_name, dir_fd=notes_fd)
+                except FileExistsError:
+                    pass
+                except OSError:
+                    return moved
+
+                try:
+                    archive_fd = os.open(archive_name, dir_flags, dir_fd=notes_fd)
+                    archive_real = archive_dir.resolve(strict=True)
+                except OSError:
+                    return moved
+
+                if (
+                    archive_real == notes_real
+                    or archive_real.parent != notes_real
+                    or not archive_real.is_relative_to(notes_real)
+                ):
+                    return moved
+
+            dest = archive_real / name
+            try:
+                if dest.parent.resolve(strict=True) != archive_real:
+                    continue
+            except OSError:
+                continue
+
+            try:
+                dest_st = os.lstat(name, dir_fd=archive_fd)
+            except FileNotFoundError:
+                dest_st = None
+            except OSError:
+                continue
+
+            if dest_st is not None:
+                if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISDIR(dest_st.st_mode):
+                    try:
+                        os.unlink(name, dir_fd=archive_fd)
+                    except OSError:
+                        continue
+                else:
+                    # fd-anchored, symlink-safe recursive delete of a real directory already lstat'ed via archive_fd
+                    shutil.rmtree(name, dir_fd=archive_fd)
+
+            if not dest.resolve(strict=False).is_relative_to(archive_real):
+                continue
+
+            os.rename(name, name, src_dir_fd=notes_fd, dst_dir_fd=archive_fd)
+            moved.append(name)
+        return moved
+    finally:
+        if archive_fd is not None:
+            os.close(archive_fd)
+        os.close(notes_fd)
 
 
 def reset_coverage_for_next_wave(cfg: "HackbotConfig", target_id: str) -> None:
