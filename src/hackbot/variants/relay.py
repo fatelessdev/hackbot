@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -262,26 +263,156 @@ def archive_wave_notes(
     while preserving `report-*.md`, `verdict-*.md`, and dotfiles (`.tmp/`) so pending `final_gate`
     reads never break and Wave N+1 sees zero prior scratch files in its working directory."""
     notes_dir = notes_path(cfg, target_id, "web_deep")
-    if not notes_dir.is_dir():
+    try:
+        notes_st = os.lstat(notes_dir)
+    except OSError:
         return []
+    if stat.S_ISLNK(notes_st.st_mode) or not stat.S_ISDIR(notes_st.st_mode):
+        return []
+
+    try:
+        notes_real = notes_dir.resolve(strict=True)
+        work_real = cfg.work_dir.resolve()
+    except OSError:
+        return []
+    if not notes_real.is_relative_to(work_real):
+        return []
+
+    shared_explicit = shared is not None
     if shared is None:
         shared = notes_dir.parent.parent / "shared"
-    archive_dir = wave_archive_dir(shared, prev_wave)
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        notes_fd = os.open(notes_real, dir_flags)
+    except OSError:
+        return []
+
+    def _open_or_replace_child_dir(parent_fd: int, child_name: str) -> int | None:
+        try:
+            child_st = os.lstat(child_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            child_st = None
+        except OSError:
+            return None
+
+        if child_st is not None and (stat.S_ISLNK(child_st.st_mode) or not stat.S_ISDIR(child_st.st_mode)):
+            try:
+                os.unlink(child_name, dir_fd=parent_fd)
+            except OSError:
+                return None
+
+        try:
+            os.mkdir(child_name, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+
+        try:
+            return os.open(child_name, dir_flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+
+    shared_fd: int | None = None
+    archives_root_fd: int | None = None
+    archive_fd: int | None = None
+    archive_real: Path | None = None
     moved: list[str] = []
-    for entry in sorted(notes_dir.iterdir()):
-        name = entry.name
-        if name.startswith(".") or _PRESERVE_NOTE_RE.match(name):
-            continue
-        safe_mkdir(shared, archive_dir)
-        dest = archive_dir / name
-        if dest.is_symlink() or dest.exists():
-            if dest.is_dir() and not dest.is_symlink():
-                shutil.rmtree(dest)
-            else:
-                dest.unlink()
-        shutil.move(str(entry), str(dest))
-        moved.append(name)
-    return moved
+
+    try:
+        for entry in sorted(notes_real.iterdir()):
+            name = entry.name
+            if name.startswith(".") or _PRESERVE_NOTE_RE.match(name):
+                continue
+
+            if archive_fd is None or archive_real is None:
+                try:
+                    shared_st = os.lstat(shared)
+                except FileNotFoundError:
+                    try:
+                        shared.mkdir(parents=True, exist_ok=True)
+                        shared_st = os.lstat(shared)
+                    except OSError:
+                        return moved
+                except OSError:
+                    return moved
+
+                if stat.S_ISLNK(shared_st.st_mode) or not stat.S_ISDIR(shared_st.st_mode):
+                    return moved
+
+                try:
+                    shared_real = shared.resolve(strict=True)
+                except OSError:
+                    return moved
+                if not shared_explicit and not shared_real.is_relative_to(work_real):
+                    return moved
+
+                try:
+                    shared_fd = os.open(shared_real, dir_flags)
+                except OSError:
+                    return moved
+
+                archives_root_fd = _open_or_replace_child_dir(shared_fd, "wave-archives")
+                if archives_root_fd is None:
+                    return moved
+
+                wave_dir_name = f"wave-{int(prev_wave)}"
+                archive_fd = _open_or_replace_child_dir(archives_root_fd, wave_dir_name)
+                if archive_fd is None:
+                    return moved
+
+                archive_dir = wave_archive_dir(shared_real, prev_wave)
+                try:
+                    archive_real = archive_dir.resolve(strict=True)
+                except OSError:
+                    return moved
+
+                if (
+                    archive_real == shared_real
+                    or archive_real.parent != shared_real / "wave-archives"
+                    or not archive_real.is_relative_to(shared_real)
+                ):
+                    return moved
+
+            dest = archive_real / name
+            try:
+                if dest.parent.resolve(strict=True) != archive_real:
+                    continue
+            except OSError:
+                continue
+
+            try:
+                dest_st = os.lstat(name, dir_fd=archive_fd)
+            except FileNotFoundError:
+                dest_st = None
+            except OSError:
+                continue
+
+            if dest_st is not None:
+                if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISDIR(dest_st.st_mode):
+                    try:
+                        os.unlink(name, dir_fd=archive_fd)
+                    except OSError:
+                        continue
+                else:
+                    # fd-anchored, symlink-safe recursive delete of a real directory already lstat'ed via archive_fd
+                    shutil.rmtree(name, dir_fd=archive_fd)
+
+            if not dest.resolve(strict=False).is_relative_to(archive_real):
+                continue
+
+            os.rename(name, name, src_dir_fd=notes_fd, dst_dir_fd=archive_fd)
+            moved.append(name)
+        return moved
+    finally:
+        if archive_fd is not None:
+            os.close(archive_fd)
+        if archives_root_fd is not None:
+            os.close(archives_root_fd)
+        if shared_fd is not None:
+            os.close(shared_fd)
+        os.close(notes_fd)
 
 
 def sanitize_and_archive_primitives(shared: Path, prev_wave: int) -> list[str]:
@@ -987,12 +1118,21 @@ def dispatch_relay_target(
 
     runs = store.list_runs(target_id=target_id)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
+    waves_exhausted = current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m)
+    if analyst_live is None and deep_live is None and not has_done_deep and waves_exhausted:
+        why = f"all {current_wave} relay web_deep wave(s) errored without finishing; pausing target"
+        if hasattr(orch, "_pause"):
+            orch._pause(target_id, why)
+        else:
+            store.set_target_status(target_id, "paused")
+            store.append_event("target_paused", {"target_id": target_id, "why": why})
+        return
     producers_done = (
         analyst_live is None
         and deep_live is None
         and wave_state not in ("draining", "archived", "paused")
         and has_done_deep
-        and (current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m))
+        and waves_exhausted
     )
     if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
         if str(t["status"]) != "done":
