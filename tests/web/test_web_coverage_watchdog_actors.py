@@ -124,7 +124,7 @@ def test_item_a_launcher_wires_web_stop_hook_and_respects_variant_opt_out(
         ds = daemon.chats[cid]["droid_session"]
         assert "hbStopHook" in ds, f"{role} missing hbStopHook"
         cmd = ds["hbStopHook"]["command"]
-        assert "coverage-hook" in cmd and f"--target {tid}" in cmd and f"--role {role}" in cmd
+        assert "coverage-hook" in cmd and f"--target {tid}" in cmd and f"--role {role}" in cmd and f"--run-id {run['run_id']}" in cmd
 
     # 2. Non-hunter web roles never get hbStopHook
     for role in ("cartographer", "verifier", "chainer", "final_gate"):
@@ -153,8 +153,8 @@ def test_item_a_cli_coverage_hook_dispatches_web_surface_blocks_once_and_allows_
     prog = store.get_program(pid)
     driver_for("web").prepare(tmp_cfg, store, tid)
 
-    store.merge_twin_sidecar(str(prog["handle"]), "hosts", ["api.example.com", "admin.example.com"])
-    store.merge_twin_sidecar(str(prog["handle"]), "routes", ["/api/v1/orders/1", "/api/v1/billing/invoices"])
+    store.merge_twin_sidecar(str(prog["program_id"]), "hosts", ["api.example.com", "admin.example.com"])
+    store.merge_twin_sidecar(str(prog["program_id"]), "routes", ["/api/v1/orders/1", "/api/v1/billing/invoices"])
     store.save_session(tid, "user_a", cookies={"s": "a"}, headers={})
     store.save_session(tid, "user_b", cookies={"s": "b"}, headers={})
     _insert_obs(store, tid, flow_id="flow_a1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/orders/:num", actor="user_a")
@@ -163,27 +163,30 @@ def test_item_a_cli_coverage_hook_dispatches_web_surface_blocks_once_and_allows_
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(tmp_cfg.work_dir))
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
+    from hackbot.surfaces.web import coverage as web_cov
 
-    def _run_hook(role: str) -> str:
+    monkeypatch.setattr(web_cov, "is_gateway_socket_alive", lambda _p: True)
+
+    def _run_hook(role: str, run_id: str) -> str:
         monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "sess-web-1"})))
-        rc = cli.main(["coverage-hook", "--target", tid, "--role", role])
+        rc = cli.main(["coverage-hook", "--target", tid, "--role", role, "--run-id", run_id])
         assert rc == 0
         return capsys.readouterr().out.strip()
 
     # 1st stop for web_deep: blocks once with Droid Stop-hook JSON naming untouched surface + 0 candidates
-    out1 = _run_hook("web_deep")
+    out1 = _run_hook("web_deep", "run_deep_1")
     assert out1, "Expected block JSON on 1st web_deep stop"
     dec1 = json.loads(out1)
     assert dec1["decision"] == "block"
     assert "admin.example.com" in dec1["reason"]
     assert "0 candidates" in dec1["reason"].lower()
 
-    # Role isolation: web_broad stopping for the 1st time still gets its own 1st-stop advisory
-    out_broad_1 = _run_hook("web_broad")
+    # Run isolation: web_broad stopping for the 1st time gets its own run-scoped 1st-stop advisory
+    out_broad_1 = _run_hook("web_broad", "run_broad_1")
     assert json.loads(out_broad_1)["decision"] == "block"
 
-    # 2nd stop for web_deep: allows clean stop (empty stdout) and records coverage_gaps_json
-    out2 = _run_hook("web_deep")
+    # 2nd stop for web_deep with zero progress: allows clean stop (empty stdout) and records coverage_gaps_json
+    out2 = _run_hook("web_deep", "run_deep_1")
     assert out2 == ""
     gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
     assert "host:admin.example.com" in gaps["unread"]
@@ -797,16 +800,19 @@ def test_item_a_coverage_hook_blocks_once_when_todo_in_progress_even_with_zero_u
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(tmp_cfg.work_dir))
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
+    from hackbot.surfaces.web import coverage as web_cov
+
+    monkeypatch.setattr(web_cov, "is_gateway_socket_alive", lambda _p: True)
 
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(transcript)})))
-    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep", "--run-id", "run_todo_deep"]) == 0
     out1 = json.loads(capsys.readouterr().out.strip())
     assert out1["decision"] == "block"
     assert "Trade-officer role escalation blocker" in out1["reason"]
 
-    # Second stop allows ending and persists open_todos into coverage_gaps_json
+    # Second stop with zero progress allows ending and persists open_todos into coverage_gaps_json
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": "s1", "transcript_path": str(transcript)})))
-    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep"]) == 0
+    assert cli.main(["coverage-hook", "--target", tid, "--role", "web_deep", "--run-id", "run_todo_deep"]) == 0
     assert capsys.readouterr().out.strip() == ""
     gaps = json.loads(store.get_target(tid)["coverage_gaps_json"])
     assert len(gaps["open_todos"]) == 1
@@ -847,18 +853,14 @@ def test_watchdog_helper_edge_cases_exception_safety_gate_keys_and_403_spray(
     assert "last_checkpoint_ts" not in state1
     assert state1.get("steered_gates", {}) == {}
 
-    # 2. static_gate_fixation records gate_key & base_gate_key, NOT ep_gate_key, yet dedups against ep_gate_key
+    # 2. static_gate_fixation records canonical (host, path_shape, response_class) dedup key and deduplicates against it
     res1 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state1)
     assert res1 is not None and res1[0] == "static_gate_fixation"
-    expected_base = "app.example.com|POST|/api/locked|403"
-    expected_gate = f"{expected_base}|locked_hash"
-    expected_ep = "app.example.com|POST|/api/locked|4xx"
-    assert expected_gate in state1["steered_gates"]
-    assert expected_base in state1["steered_gates"]
-    assert expected_ep not in state1["steered_gates"]
+    expected_canonical = "app.example.com|/api/locked|4xx_gate"
+    assert expected_canonical in state1["steered_gates"]
 
-    # If ep_gate_key was recorded (e.g. by gate_status_fixation), static_gate_fixation must dedup against it
-    state_ep: dict[str, Any] = {"steered_gates": {expected_ep: now1 - 60.0}}
+    # If the canonical key was recorded (e.g. by gate_status_fixation), static_gate_fixation must dedup against it
+    state_ep: dict[str, Any] = {"steered_gates": {expected_canonical: now1 - 60.0}}
     assert watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state_ep) is None
 
     # 3. blind_403_spray triggers and deduplicates within GATE_DEDUP_SECONDS
@@ -880,7 +882,7 @@ def test_watchdog_helper_edge_cases_exception_safety_gate_keys_and_403_spray(
     now2 = parse_iso_ts(_iso_offset(base, 120)).timestamp()
     res2 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r2, now=now2, state=state2)
     assert res2 is not None and res2[0] == "blind_403_spray"
-    assert "app.example.com|*|403_spray" in state2["steered_gates"]
+    assert "app.example.com|*|blind_403_spray" in state2["steered_gates"]
     # Past global cooldown (10m) but within GATE_DEDUP_SECONDS (30m): still deduped
     for i in range(45, 90):
         _insert_obs(
