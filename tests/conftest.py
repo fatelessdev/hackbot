@@ -23,6 +23,10 @@ def _cfg_in(root: Path) -> HackbotConfig:
         droid_sessions_dir=root / "droid-sessions",
         ipc_token_path=root / "ipc-token",
         discord_webhook_url="",
+        slack_webhook_url="",
+        generic_webhook_url="",
+        generic_webhook_secret="",
+        notify_min_severity="low",
     )
 
 
