@@ -36,7 +36,7 @@ _HB_TOKEN_RE = re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _GH_TOKEN_RE = re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 _STRIPE_KEY_RE = re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")
-_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")
 _SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
 _OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
 _CSRF_INPUT_1_RE = re.compile(
@@ -50,6 +50,21 @@ _JSON_KV_RE = re.compile(r'(?i)"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]{4,})"')
 _LOCAL_HOME_UNIX_RE = re.compile(r"/home/(?!operator(?:/|$|[^A-Za-z0-9_.-]))[A-Za-z0-9_.-]+")
 _LOCAL_HOME_WIN_RE = re.compile(r"(?i)C:\\Users\\(?!operator(?:\\|$|[^A-Za-z0-9_.-]))[A-Za-z0-9_.-]+")
 _INTERNAL_PATH_RE = re.compile(r"(?:/opt/hb-tools|/var/flows|/tmp/hb-)[^\s\"'`<>]*")
+
+CREDENTIAL_HEADERS: frozenset[str] = frozenset({"authorization", "cookie", "proxy-authorization"})
+
+AUTH_SCHEME_SECRET_RE = _AUTH_SCHEME_RE
+AUTH_RAW_SECRET_RE = _AUTH_RAW_RE
+COOKIE_HEADER_RE = _COOKIE_HEADER_RE
+API_KEY_HEADER_RE = _CUSTOM_AUTH_HEADER_RE
+JWT_RE = _JWT_RE
+HB_TOKEN_RE = _HB_TOKEN_RE
+AWS_ACCESS_KEY_RE = _AWS_KEY_RE
+GITHUB_TOKEN_RE = _GH_TOKEN_RE
+STRIPE_LIVE_KEY_RE = _STRIPE_KEY_RE
+OPENAI_API_KEY_RE = _OPENAI_KEY_RE
+GOOGLE_API_KEY_RE = _GOOGLE_API_KEY_RE
+PRIVATE_KEY_HEADER_RE = _PEM_HEADER_RE
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_PEM_BLOCK_RE, "[REDACTED_PRIVATE_KEY]"),

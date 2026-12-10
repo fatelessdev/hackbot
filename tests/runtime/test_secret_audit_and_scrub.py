@@ -18,6 +18,7 @@ from hackbot.core.redact import (
     redact_url,
     scan_secret_leaks,
 )
+from hackbot.core.report_lint import lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import utc_now_iso
 from hackbot.gateway.server import GatewayHandler
@@ -127,13 +128,16 @@ def test_store_active_session_secrets_and_no_duplicate_lint_patterns(store: Hunt
     assert "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.sig_delta_9999" in secrets
     assert "abc" not in secrets  # < 6 chars ignored
 
-    # No duplicate secret patterns remain in surfaces/web/ops.py
-    lint_kinds = {k for k, _p in web_ops._LINT_PATTERNS}
-    assert not (lint_kinds & {"local_path", "raw_jwt", "raw_bearer", "raw_cookie", "private_key"})
-    # lint_report_text still catches secrets via scan_secret_leaks() with masked matches
-    lres = web_ops.lint_report_text("Cookie: session=super_live_session_cookie_99887766\n")
+    # No legacy lint definitions remain in surfaces/web/ops.py (linting lives in core/report_lint.py)
+    assert not hasattr(web_ops, "_LINT_PATTERNS")
+    assert not hasattr(web_ops, "lint_report_text")
+    # core/report_lint.py catches active session secrets with masked matches
+    lres = lint_report_text(
+        "Leaked token: cookie_secret_alpha_12345\n",
+        extra_secrets=secrets,
+    )
     assert lres["clean"] is False
-    assert "super_live_session_cookie_99887766" not in json.dumps(lres)
+    assert "cookie_secret_alpha_12345" not in json.dumps(lres)
 
 
 def test_hq_finding_detail_secret_audit_blocks_approval_and_scrub_recovers(
@@ -187,9 +191,10 @@ def test_hq_finding_detail_secret_audit_blocks_approval_and_scrub_recovers(
     assert sess_tok not in sa_json
     assert "MIIEowIBAAKCAQEA7V8secretmaterial" not in sa_json
 
-    # 2. hq.decide(..., "approve") rejects uncleaned reports
-    with pytest.raises(ValueError, match="Secret check blocked approval"):
-        hq.decide(store, tmp_cfg, cand_id, "approve")
+    # 2. hq.decide(..., "approve") rejects uncleaned reports fail-closed
+    blocked = hq.decide(store, tmp_cfg, cand_id, "approve")
+    assert blocked["ok"] is False
+    assert "report" not in blocked
     assert store.get_report(rid)["operator_status"] == "pending"
 
     # 3. `hb hq scrub <cand_id>` cleans report + draft in SQLite and passes secret check
@@ -221,7 +226,9 @@ def test_filer_and_bounty_chrome_submitter_fail_closed_on_secret_leaks(
 ) -> None:
     rid = _report(store, minutes=0, platform="hackerone", filing=("approve", None))
     store.conn.execute("UPDATE reports SET auto_submit_after=? WHERE report_id=?", (utc_now_iso(-5), rid))
-    dirty_md = "Cookie: session=super_live_session_cookie_99887766\n"
+    sess_tok = "opaque_session_secret_filer_998877"
+    store.save_session(TID, "user_a", cookies={"sid": sess_tok})
+    dirty_md = f"X-Session-Token: {sess_tok}\n"
     store.update_report_text(
         rid,
         title="Leaky report",

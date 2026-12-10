@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss
-from hackbot.core.paths import notes_path, run_sandbox
+from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
 if TYPE_CHECKING:
@@ -102,8 +102,11 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     unknowns: list[str] = []
     tech_stack: list[str] = []
     idx_path = shared / "evidence-index.json"
-    if idx_path.is_file():
-        idx = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+    if shared.is_dir():
+        try:
+            idx = safe_json_loads(safe_read_text(shared, idx_path, encoding="utf-8", errors="replace"), {})
+        except (SafePathError, OSError):
+            idx = {}
         if isinstance(idx, dict):
             tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
             for u in idx.get("unknowns") or []:
@@ -136,20 +139,23 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     policy_block: list[str] = []
     if policy_text:
         shared.mkdir(parents=True, exist_ok=True)
-        policy_file = shared / "program-policy.md"
-        policy_file.write_text(policy_text + ("\n" if not policy_text.endswith("\n") else ""), encoding="utf-8")
+        policy_file = safe_write_text(
+            shared,
+            shared / "program-policy.md",
+            policy_text + ("\n" if not policy_text.endswith("\n") else ""),
+            encoding="utf-8",
+        )
         inline_policy = format_inline_policy(policy_text, policy_file=policy_file)
         policy_block = [
             "",
             "## Program Rules & Engagement Policy",
             *inline_policy.splitlines(),
         ]
-    pages_idx = safe_json_loads(
-        (shared / "site-repo" / "pages" / "index.json").read_text(encoding="utf-8", errors="replace")
-        if (shared / "site-repo" / "pages" / "index.json").is_file()
-        else "{}",
-        {},
-    )
+    try:
+        pages_idx_raw = safe_read_text(shared, shared / "site-repo" / "pages" / "index.json", encoding="utf-8", errors="replace") if shared.is_dir() else "{}"
+    except (SafePathError, OSError):
+        pages_idx_raw = "{}"
+    pages_idx = safe_json_loads(pages_idx_raw, {})
     captured_pages = pages_idx.get("pages") if isinstance(pages_idx, dict) and isinstance(pages_idx.get("pages"), list) else []
     pages_preview = (
         ", ".join(f"`{pg.get('path', '/')}` -> `{pg.get('file', '')}`" for pg in captured_pages[:10] if isinstance(pg, dict))
@@ -222,9 +228,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         ),
     ]
     shared.mkdir(parents=True, exist_ok=True)
-    dossier_path = shared / "surface-dossier.md"
-    dossier_path.write_text("\n".join(lines[:250]) + "\n", encoding="utf-8")
-    return dossier_path
+    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines[:250]) + "\n", encoding="utf-8")
 
 
 class WebSurfaceDriver:
@@ -236,13 +240,18 @@ class WebSurfaceDriver:
         if t is None:
             raise KeyError(f"target {target_id} not found")
         shared = Path(str(t["shared_folder"]))
+        shared.mkdir(parents=True, exist_ok=True)
         for sub in ("scratch", "js", "har", "artifacts"):
-            (shared / sub).mkdir(parents=True, exist_ok=True)
+            safe_mkdir(shared, shared / sub)
         prim = shared / "primitives.md"
+        if prim.is_symlink():
+            raise SafePathError(f"refusing to write through symlink: {prim}")
         if not prim.exists():
-            prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
+            safe_write_text(shared, prim, "# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
         for role in WEB_ROLES:
-            (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
+            role_notes = notes_path(cfg, target_id, role)
+            role_notes.mkdir(parents=True, exist_ok=True)
+            safe_mkdir(role_notes, role_notes / "scratch")
         # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
@@ -276,7 +285,7 @@ class WebSurfaceDriver:
         out = run_sandbox(cfg, store, target_id, hunter=False)
         # Web proxy architecture: retire `--unshare-net` airgap for live web roles so agents can run native
         # curl/python3/httpx/websockets/agent-browser while bwrap still hides operator $HOME secrets and routes
-        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (`proxy.json`).
+        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (host-owned `<var_dir>/proxies/<target_id>.json`).
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
@@ -290,23 +299,44 @@ class WebSurfaceDriver:
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
         shared = str(t["shared_folder"])
-        pjson = Path(shared) / "proxy.json"
-        if live_web_role and pjson.is_file():
-            pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
-            if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                out["proxyUrl"] = str(pdata["proxy_url"])
-                if pdata.get("ca_bundle"):
-                    out["proxyCaFile"] = str(pdata["ca_bundle"])
-                if pdata.get("allow_local_fixture_scope"):
-                    out["proxyNoProxy"] = ""
+        proxy_invalid_reason = ""
+        if live_web_role:
+            from hackbot.surfaces.web.proxy import (
+                probe_proxy_url_sync,
+                proxy_state_path,
+                validate_proxy_ca_bundle,
+                validate_proxy_url,
+            )
+
+            pjson = proxy_state_path(cfg, target_id)
+            if pjson.is_symlink():
+                proxy_invalid_reason = f"proxy state file must not be a symlink: {pjson}"
+            elif pjson.is_file():
+                pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+                if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                    raw_url = str(pdata["proxy_url"]).strip()
+                    try:
+                        validate_proxy_url(raw_url)
+                        validated_ca: Path | None = None
+                        if pdata.get("ca_bundle"):
+                            validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
+                    except ValueError as exc:
+                        proxy_invalid_reason = str(exc)
+                    else:
+                        out["proxyUrl"] = raw_url
+                        if validated_ca is not None:
+                            out["proxyCaFile"] = str(validated_ca)
+                        if pdata.get("allow_local_fixture_scope"):
+                            out["proxyNoProxy"] = ""
+                else:
+                    proxy_invalid_reason = f"corrupt or empty proxy state file: {pjson}"
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
             # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress fallback).
             proxy_url = str(out.get("proxyUrl") or "").strip()
             if not proxy_url:
-                raise RuntimeError(f"web_proxy_dead: missing live proxy.json for target {target_id} (refusing direct egress)")
-            from hackbot.surfaces.web.proxy import probe_proxy_url_sync
-
+                detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
+                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
@@ -373,6 +403,22 @@ class WebSurfaceDriver:
             hit = store.get_oob_hit(hid)
             if hit is None or str(hit["target_id"]) != target_id:
                 raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+            source_status = str(hit["source_status"] if "source_status" in hit.keys() else "valid").strip().lower()
+            if source_status != "valid":
+                source_reason = str(hit["source_reason"] if "source_reason" in hit.keys() else "").strip()
+                reason_suffix = f" ({source_reason})" if source_reason else ""
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has invalid source_status={source_status!r}{reason_suffix}; "
+                    "cannot cite unverified or self-originated OOB callbacks as proof"
+                )
+            hit_ts = str(
+                (hit["interaction_at"] if "interaction_at" in hit.keys() and hit["interaction_at"] else hit["received_at"])
+                or ""
+            ).strip()
+            if not store.has_observation_at_or_before(target_id, hit_ts):
+                raise ValueError(
+                    f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
+                )
         for art in artifacts:
             p = Path(art)
             if not p.is_file():
