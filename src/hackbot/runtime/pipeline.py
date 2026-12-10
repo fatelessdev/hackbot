@@ -18,7 +18,7 @@ from typing import Protocol
 
 from hackbot.core.models import severity_floor
 from hackbot.core.redact import redact_text
-from hackbot.core.store import FINAL_STATUSES, HuntStore
+from hackbot.core.store import HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
 ROLE_NUMBER = {"prover": 2, "checker": 3, "tiebreaker": 4}
@@ -471,7 +471,3 @@ class Pipeline:
         self.store.set_target_status(target_id, "done")
         self.store.append_event("target_done", {"target_id": target_id})
         self.log(f"{target_id}: done")
-
-
-def is_final(status: str) -> bool:
-    return status in FINAL_STATUSES

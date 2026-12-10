@@ -1825,7 +1825,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
     store.set_draft(cand_id=cid1, run_id="run_t52_main", title="Hunter Draft", markdown="# Hunter\nbody")
     store.set_draft(cand_id=cid1, run_id="run_t52_fg", title="Final Gate Draft", markdown="# Gate\nbody")
     assert store.get_draft(cid1)["title"] == "Final Gate Draft"
-    assert len(store.list_drafts(cid1)) == 2
+    assert store.conn.execute("SELECT COUNT(*) FROM drafts WHERE cand_id=?", (cid1,)).fetchone()[0] == 2
 
     # 6. dispatch_fresh_final_gate closes completed idle final_gate and spawns a brand-new run for cand 2
     store.set_candidate_status(cid2, "tiebreak")

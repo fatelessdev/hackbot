@@ -22,8 +22,6 @@ ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
-VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
-FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
 
@@ -1037,9 +1035,6 @@ class HuntStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def next_queued(self, target_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
-
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
             "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','held','unproved')",
@@ -1134,15 +1129,6 @@ class HuntStore:
     def get_draft(self, cand_id: int) -> sqlite3.Row | None:
         return self._one(
             "SELECT * FROM drafts WHERE cand_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (int(cand_id),),
-        )
-
-    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
-        return self._all(
-            """
-            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
-            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
-            """,
             (int(cand_id),),
         )
 
@@ -1679,11 +1665,6 @@ class HuntStore:
             """,
             asdict(fact),
         )
-        self.conn.commit()
-
-    def supersede_fact(self, old_fact_id: str, new_fact: Fact) -> None:
-        self.insert_fact(new_fact)
-        self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
         self.conn.commit()
 
     def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:

@@ -54,7 +54,6 @@ PLATFORM_ALIAS_DOMAINS: dict[str, str] = {
 class ScopeDecision:
     allowed: bool
     reason: str
-    matched_rule: str | None = None
 
 
 def _host_matches(host: str, pattern: str) -> bool:
@@ -169,20 +168,20 @@ class ScopeChecker:
 
         for pat in HARDCODED_BLOCKED_HOSTS:
             if _host_matches(host, pat):
-                return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
+                return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}")
 
         path = _normal_path(parsed.path)
         for ex in self.exclude:
             if _entry_matches(host, path, ex):
-                return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
+                return ScopeDecision(False, f"explicit program exclusion matched: {ex}")
 
         for bp in self.blocked_paths:
             norm_bp = _normal_path(bp).rstrip("/") or "/"
             if fnmatch.fnmatchcase(path, norm_bp) or fnmatch.fnmatchcase(path, bp.lower()):
-                return ScopeDecision(False, f"blocked sensitive/self-lockout path pattern: {bp}", bp)
+                return ScopeDecision(False, f"blocked sensitive/self-lockout path pattern: {bp}")
 
         for inc in self.include:
             if _entry_matches(host, path, inc):
-                return ScopeDecision(True, "in_scope", inc)
+                return ScopeDecision(True, "in_scope")
 
         return ScopeDecision(False, f"host {host!r} is outside approved scope")

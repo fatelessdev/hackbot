@@ -194,10 +194,6 @@ def obs_get(flow_id: str) -> dict[str, Any]:
     return _default_client().call("obs", action="get", flow_id=flow_id)
 
 
-def fact_brief() -> dict[str, Any]:
-    return _default_client().call("fact", action="brief")
-
-
 def fact_add(
     fact_kind: str,
     summary: str,

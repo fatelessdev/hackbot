@@ -66,7 +66,6 @@ ROLE_OPS: dict[str, frozenset[str]] = {
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
 YES_NO = {"yes": True, "no": False}
-CANDIDATE_READ = ("list", "show")
 BUILD_BEAT_S = 60.0
 OUTPUT_TAIL = 6000  # of each proof's saved output, shown to the agents that check it
 ROLE_NAME = {
