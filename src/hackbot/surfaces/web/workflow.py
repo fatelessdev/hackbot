@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import gzip
 import json
 from pathlib import Path
@@ -24,7 +25,7 @@ from hackbot.core.models import Fact
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, utc_now_iso
 from hackbot.surfaces.web.ops import _is_empty_200_noop
-from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS
+from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, _normal_path
 from hackbot.surfaces.web.sweep import receipt_body
 
 CallerFn = Callable[[str, str, str, Any], dict[str, Any]]
@@ -33,12 +34,12 @@ _TRIVIAL_ID_VALUES = frozenset({"0", "1", "true", "false", "null", "none", "ok",
 
 
 def _is_self_lockout_url(url: str) -> bool:
-    path = (urlparse(url).path or "/").lower()
-    for pat in DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS:
-        prefix = pat.rstrip("*").lower()
-        if path.startswith(prefix):
-            return True
-    return False
+    raw_path = urlparse(url).path if "://" in url else url.split("?", 1)[0].split("#", 1)[0]
+    path = _normal_path(raw_path)
+    return any(
+        fnmatch.fnmatchcase(path, _normal_path(pat).rstrip("/") or "/")
+        for pat in DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS
+    )
 
 
 def _load_flow_raw(flow_file_ref: str | None) -> dict[str, Any]:

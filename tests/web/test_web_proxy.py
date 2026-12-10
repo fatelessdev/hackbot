@@ -742,3 +742,75 @@ def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path
     finally:
         store.close()
         srv.shutdown()
+
+
+def test_proxy_blocks_dot_segment_and_encoded_scope_bypasses(tmp_path: Path) -> None:
+    """Raw HTTP wire test: WebScopeProxy MUST reject dot-segment and percent-encoded
+    exclusions and self-lockout paths with HTTP 403 `scope_denied` and zero upstream hits."""
+    import http.client
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="proxy-canonical-lab",
+            platform="yeswehack",
+            urls=[up["http_url"]],
+            excludes=[f"{up['http_url']}/admin"],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_verify_tls=False,
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            proxy_host, proxy_port = "127.0.0.1", proxy.port
+            target_host_port = up["http_url"].removeprefix("http://")
+
+            def _send_raw(raw_path: str) -> tuple[int, str]:
+                conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=5.0)
+                try:
+                    conn.request("GET", f"{up['http_url']}{raw_path}", headers={"Host": target_host_port})
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, body
+                finally:
+                    conn.close()
+
+            bypass_paths = [
+                "/./admin",
+                "/public/../admin",
+                "/%2e/admin",
+                "/public/%2e%2e/admin",
+                "/%2e/logout",
+                "/public/%2e%2e/logout",
+                "/%252e/logout",
+                "/public/../logout",
+            ]
+            for raw_path in bypass_paths:
+                status, resp = _send_raw(raw_path)
+                assert status == 403, f"expected 403 for {raw_path}, got {status}: {resp!r}"
+                assert "scope_denied" in resp, f"expected scope_denied for {raw_path}, got {resp!r}"
+
+            assert len(up["in_hits"]) == 0, f"upstream should receive zero requests for blocked paths: {up['in_hits']}"
+
+            # Valid in-scope path still succeeds
+            ok_status, _ = _send_raw("/public/ok")
+            assert ok_status == 200
+            assert len(up["in_hits"]) == 1
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()
+

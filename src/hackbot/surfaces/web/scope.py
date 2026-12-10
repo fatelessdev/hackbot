@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import posixpath
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -67,10 +68,25 @@ def _host_matches(host: str, pattern: str) -> bool:
 
 
 def _normal_path(raw: str) -> str:
-    """Lower case, decoded, one slash at a time: /LOGOUT, //logout and /%6Cogout are all /logout."""
-    p = unquote(raw or "/").lower()
+    """Canonicalize URL paths: bounded percent-decoding, slash/backslash normalization, and dot-segment resolution."""
+    p = raw or "/"
+    for _ in range(3):
+        decoded = unquote(p)
+        if decoded == p:
+            break
+        p = decoded
+    p = p.lower().replace("\\", "/")
     p = re.sub(r"/{2,}", "/", p)
-    return p if p.startswith("/") else "/" + p
+    had_trailing_slash = p.endswith("/") or p.endswith("/.") or p.endswith("/..") or p in (".", "..")
+    if not p.startswith("/"):
+        p = "/" + p
+    p = posixpath.normpath(p)
+    p = re.sub(r"/{2,}", "/", p)
+    if not p.startswith("/"):
+        p = "/" + p
+    if had_trailing_slash and p != "/" and not p.endswith("/"):
+        p += "/"
+    return p
 
 
 def _entry_matches(host: str, path: str, entry: str) -> bool:
@@ -78,17 +94,22 @@ def _entry_matches(host: str, path: str, entry: str) -> bool:
     e = entry.strip()
     if "://" in e:
         p = urlparse(e)
-        e_host, e_path = (p.hostname or "").lower(), _normal_path(p.path) if p.path not in ("", "/") else ""
+        e_host = (p.hostname or "").lower()
+        norm_e = _normal_path(p.path) if p.path else "/"
+        e_path = "" if norm_e == "/" else norm_e
     else:
         e_host, _, rest = e.partition("/")
-        e_path = _normal_path(rest) if rest else ""
+        norm_e = _normal_path(rest) if rest else "/"
+        e_path = "" if norm_e == "/" else norm_e
     if not e_host or not _host_matches(host, e_host.lower()):
         return False
     if not e_path:
         return True
+    norm_path = _normal_path(path)
     if any(c in e_path for c in "*?["):
-        return fnmatch.fnmatchcase(path, e_path)
-    return path == e_path.rstrip("/") or path.startswith(e_path.rstrip("/") + "/")
+        return fnmatch.fnmatchcase(norm_path, e_path)
+    e_base = e_path.rstrip("/")
+    return norm_path == e_base or norm_path.startswith(e_base + "/")
 
 
 def _is_private_or_metadata_ip(host: str) -> bool:
@@ -172,13 +193,18 @@ class ScopeChecker:
                 return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
 
         path = _normal_path(parsed.path)
+        path_no_trailing = path.rstrip("/") or "/"
         for ex in self.exclude:
             if _entry_matches(host, path, ex):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
         for bp in self.blocked_paths:
             norm_bp = _normal_path(bp).rstrip("/") or "/"
-            if fnmatch.fnmatchcase(path, norm_bp) or fnmatch.fnmatchcase(path, bp.lower()):
+            if (
+                fnmatch.fnmatchcase(path, norm_bp)
+                or fnmatch.fnmatchcase(path_no_trailing, norm_bp)
+                or fnmatch.fnmatchcase(path, bp.lower())
+            ):
                 return ScopeDecision(False, f"blocked sensitive/self-lockout path pattern: {bp}", bp)
 
         for inc in self.include:
