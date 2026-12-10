@@ -268,6 +268,37 @@ def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: Hack
     assert '"Held for operator review"' in running_luau
 
 
+def test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+    import re
+
+    from tests.seed import seed_web_target
+
+    src = Path(__file__).resolve().parents[2] / "src" / "hackbot"
+    emitted = set()
+    for f in (src / "runtime" / "orchestrator.py", src / "variants" / "relay.py", src / "cli.py"):
+        emitted |= set(re.findall(r'append_event\(\s*"([a-z0-9_]+)"', f.read_text(encoding="utf-8")))
+    web_events = {
+        "web_proxy_dead", "target_gone_410", "hunter_steered", "safety_refusal", "transient_retry", "frontier_restarted",
+        "run_ended_stuck", "outbox_error", "orchestrator_error", "relay_wave_started", "relay_wrapup_nudge", "web_coverage_gateway_down",
+    }
+    assert web_events <= emitted, sorted(web_events - emitted)
+    assert web_events <= set(hq._EVENTS)
+
+    _prog, tid = seed_web_target(store)
+    tmp_cfg.events_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_cfg.events_log_path.open("a", encoding="utf-8") as fh:
+        for kind in sorted(web_events):
+            fh.write(json.dumps({"ts": "2026-12-10T10:00:00Z", "kind": kind, "target_id": tid}) + "\n")
+    acts = hq.activity(store, tmp_cfg, limit=50)
+    assert {a["title"] for a in acts} == {hq._EVENTS[k][1] for k in web_events}
+
+    (row,) = [t for t in hq.snapshot(store, tmp_cfg)["targets"] if t["id"] == tid]
+    assert row["surface"] == "web"
+    assert hq._final_reviewer(store.get_target(tid)) == "Final Gate"
+    assert hq._final_reviewer(None) == "Agent 4"
+
+
 def test_hq_waiting_surfaces_browser_a_and_b_handoffs_and_completes_them(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     import json
     import subprocess
