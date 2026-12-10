@@ -99,15 +99,18 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
     finally:
         s2.close()
 
-    # Upgrading a pre-archived DB that already has `hunt_epoch=3` and `paused_from_status='scouting'` must preserve both.
+    # Upgrading a pre-archived DB that already has `hunt_epoch=3`, `ev_pinned=1`, and `paused_from_status='scouting'` must preserve all three.
     db_epoch = tmp_path / "legacy_targets_epoch.db"
     se0 = HuntStore(db_epoch, config=tmp_cfg)
     se0.upsert_program(make_program("prg_ep", handle="ep"))
     se0.upsert_target(make_target("tgt_ep", "prg_ep", status="scouting"))
+    se0.conn.execute("UPDATE targets SET ev_pinned=1 WHERE target_id='tgt_ep'")
+    se0.conn.commit()
     se0.begin_hunt_epoch("tgt_ep")
     se0.begin_hunt_epoch("tgt_ep")
     se0.pause_target("tgt_ep", "testing_pause")
     assert int(se0.get_target("tgt_ep")["hunt_epoch"]) == 3
+    assert int(se0.get_target("tgt_ep")["ev_pinned"]) == 1
     assert se0.get_target("tgt_ep")["paused_from_status"] == "scouting"
     se0.conn.execute("PRAGMA foreign_keys=OFF;")
     se0.conn.executescript(
@@ -119,6 +122,7 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
             campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
             freshness_tier TEXT NOT NULL DEFAULT 'normal',
             ev_score REAL NOT NULL DEFAULT 0.0,
+            ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
             surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
             source_path TEXT NOT NULL,
             commit_shas_json TEXT NOT NULL DEFAULT '{}',
@@ -145,10 +149,12 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
     se1 = HuntStore(db_epoch, config=tmp_cfg)
     try:
         assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
+        assert int(se1.get_target("tgt_ep")["ev_pinned"]) == 1
         assert se1.get_target("tgt_ep")["paused_from_status"] == "scouting"
         se1.archive_target("tgt_ep")
         assert se1.get_target("tgt_ep")["status"] == "archived"
         assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
+        assert int(se1.get_target("tgt_ep")["ev_pinned"]) == 1
     finally:
         se1.close()
 

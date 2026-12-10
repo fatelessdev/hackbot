@@ -5,11 +5,13 @@
 
 local Text = require("@ds/text")
 local Badge = require("@ds/badge").Badge
+local Banner = require("@ds/banner").Banner
 local Button = require("@ds/button")
 local IconButton = require("@ds/icon_button").IconButton
 local Breadcrumbs = require("@ds/layout").Breadcrumbs
 local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
+local Switch = require("@ds/switch")
 local Tabs = require("@ds/tabs")
 local TextArea = require("@ds/text_area")
 local TextField = require("@ds/text_field")
@@ -65,6 +67,11 @@ return function(zeron: any, hb: any, P: any): any
 		local policy_text = ui.use_state("")
 		local settings_synced = ui.use_state(false)
 		local confirm_delete = ui.use_state(false)
+		local expanded_actor = ui.use_state(nil :: string?)
+		local cookies_in = ui.use_state("")
+		local header_in = ui.use_state("")
+		local merge_in = ui.use_state(true)
+		local auto_opened_sessions = false
 
 		local function format_headers(hdrs: any): string
 			if type(hdrs) ~= "table" then
@@ -89,13 +96,22 @@ return function(zeron: any, hb: any, P: any): any
 			policy_text:set(tostring(data.policy_text or ""))
 			settings_synced:set(true)
 		end
-
 		local function load()
 			hb({ "hq", "target", props.id }, function(data: any, why: string?)
 				if data then
 					d:set(data)
 					if not settings_synced:peek() then
 						sync_settings_from(data)
+					end
+					if not auto_opened_sessions and type(data.sessions) == "table" then
+						for _, s in data.sessions do
+							if s.status == "expired" or s.jwt_expired == true then
+								auto_opened_sessions = true
+								tab:set("sessions")
+								expanded_actor:set(s.actor)
+								break
+							end
+						end
 					end
 				end
 				err:set(why)
@@ -105,7 +121,7 @@ return function(zeron: any, hb: any, P: any): any
 			ui.after(0, load)
 			zeron.every(10, load)
 		end)
-		local function act(args: { string }, said: (string | ((data: any) -> string?))?)
+		local function act(args: { string }, said: (string | ((data: any) -> string?))?, opts: { stdin: string?, timeout: number? }?, after: ((data: any) -> ())?)
 			if busy:peek() then
 				return
 			end
@@ -113,6 +129,9 @@ return function(zeron: any, hb: any, P: any): any
 			hb(args, function(data: any, why: string?)
 				busy:set(false)
 				if data then
+					if after then
+						after(data)
+					end
 					local msg: string? = if type(said) == "function" then (said :: (any) -> string?)(data) else (said :: string?)
 					if msg then
 						zeron.toast(msg)
@@ -122,7 +141,7 @@ return function(zeron: any, hb: any, P: any): any
 				else
 					zeron.toast(why or "That didn't work")
 				end
-			end)
+			end, opts)
 		end
 		local function export_target(fmt: string, label: string)
 			if busy:peek() then
@@ -673,7 +692,249 @@ return function(zeron: any, hb: any, P: any): any
 				return (d:get() or {})[field] or {}
 			end)
 		end
-		local notes, learned = listed("notes"), listed("learned")
+		local notes, learned, sessions = listed("notes"), listed("learned"), listed("sessions")
+		local function is_session_expired(s: any): boolean
+			return s.status == "expired" or s.jwt_expired == true
+		end
+		local function session_summary(s: any): string
+			local parts: { string } = {}
+			if type(s.cookie_names) == "table" and #s.cookie_names > 0 then
+				table.insert(parts, `Cookies: {table.concat(s.cookie_names, ", ")}`)
+			end
+			if type(s.header_names) == "table" and #s.header_names > 0 then
+				table.insert(parts, `Headers: {table.concat(s.header_names, ", ")}`)
+			end
+			local auth = if type(s.auth) == "table" then s.auth else {}
+			if auth.auth_kind == "jwt" then
+				local alg = if auth.alg and auth.alg ~= "" then `JWT {auth.alg}` else "JWT"
+				table.insert(parts, alg)
+				if type(s.expires_in_s) == "number" then
+					if s.expires_in_s <= 0 then
+						table.insert(parts, `expired {P.ago(-s.expires_in_s)} ago`)
+					else
+						table.insert(parts, `expires in {P.ago(s.expires_in_s)}`)
+					end
+				end
+			else
+				table.insert(parts, "Opaque token")
+				if s.age ~= nil then
+					table.insert(parts, `updated {P.ago(s.age)} ago`)
+				end
+			end
+			return P.join(parts)
+		end
+		local function session_row(s0: any, _i: number, now: any): Node
+			local actor = tostring(s0.actor or s0.actor_profile or "")
+			local function toggle_expand()
+				if expanded_actor:peek() == actor then
+					expanded_actor:set(nil)
+				else
+					cookies_in:set("")
+					header_in:set("")
+					merge_in:set(true)
+					expanded_actor:set(actor)
+				end
+			end
+			return ui.column {
+				w_full = true,
+				Settings.Row {
+					label = actor,
+					description = function(): string
+						return session_summary(now:get())
+					end,
+					on_click = toggle_expand,
+					badge = ui.presence(function(): string
+						return if is_session_expired(now:get()) then "expired" else "valid"
+					end, function(st: string): Node
+						return Badge {
+							if st == "expired" then "Expired" else "Valid",
+							tone = if st == "expired" then "warning" else "info",
+						}
+					end),
+					control = ui.row {
+						gap = "$space.2",
+						items = "center",
+						shrink = 0,
+						Button {
+							"Check",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "session-check", props.id, actor, "--probe" }, nil, nil, function(res: any)
+									local list = res.sessions or {}
+									local item = list[1]
+									local pr = item and item.probe
+									if pr and pr.ok then
+										zeron.toast(`{actor} valid (HTTP {pr.status or "ok"})`)
+									elseif pr and pr.status then
+										zeron.toast(`{actor} failed probe (HTTP {pr.status})`)
+									elseif pr and pr.error then
+										zeron.toast(`{actor}: {pr.error}`)
+									else
+										zeron.toast(`Checked {actor}`)
+									end
+								end)
+							end,
+						},
+						IconButton {
+							icon = "close",
+							label = `Delete {actor}`,
+							size = "sm",
+							on_click = function()
+								if expanded_actor:peek() == actor then
+									expanded_actor:set(nil)
+								end
+								act({ "hq", "session-delete", props.id, actor }, `Deleted {actor}`)
+							end,
+						},
+					},
+				},
+				ui.show(function(): boolean
+					return expanded_actor:get() == actor
+				end, ui.column {
+					w_full = true,
+					px = "$space.4",
+					pb = "$space.4",
+					pt = "$space.2",
+					gap = "$space.3",
+					TextField {
+						value = cookies_in,
+						label = "Cookies JSON (merged with existing)",
+						placeholder = '{"session_id": "..."}',
+						w_full = true,
+					},
+					TextField {
+						value = header_in,
+						label = "Header (Key: Value)",
+						placeholder = "Authorization: Bearer ...",
+						w_full = true,
+					},
+					ui.row {
+						w_full = true,
+						items = "center",
+						justify = "between",
+						gap = "$space.3",
+						ui.row {
+							gap = "$space.2",
+							items = "center",
+							Switch {
+								value = merge_in,
+								label = "Merge with existing credentials",
+								on_change = function(on: boolean)
+									merge_in:set(on)
+								end,
+							},
+							Text { "Merge with existing credentials", style = "caption", tone = "secondary" },
+						},
+						ui.row {
+							gap = "$space.2",
+							items = "center",
+							Button {
+								"Cancel",
+								tone = "secondary",
+								size = "sm",
+								on_click = function()
+									cookies_in:set("")
+									header_in:set("")
+									expanded_actor:set(nil)
+								end,
+							},
+							Button {
+								"Save and verify",
+								tone = "primary",
+								size = "sm",
+								busy = is_busy,
+								on_click = function()
+									local ck = cookies_in:peek()
+									local hd = header_in:peek()
+									if not string.match(ck, "%S") and not string.match(hd, "%S") then
+										zeron.toast("Enter cookies JSON or a header first")
+										return
+									end
+									-- Pass inline credentials over stdin so secrets never appear in process argv.
+									local stdin_json = ui.json.encode({
+										cookies_json = if string.match(ck, "%S") then ck else nil,
+										header = if string.match(hd, "%S") then hd else nil,
+										merge = merge_in:peek(),
+									})
+									act(
+										{ "hq", "session-set", props.id, actor, "--stdin", "--probe" },
+										nil,
+										{ stdin = stdin_json },
+										function(res: any)
+											cookies_in:set("")
+											header_in:set("")
+											expanded_actor:set(nil)
+											local pr = res.probe
+											if pr and pr.ok then
+												zeron.toast(`Saved & verified {actor} (HTTP {pr.status or "ok"})`)
+											elseif pr and pr.status then
+												zeron.toast(`Saved {actor}, probe returned HTTP {pr.status}`)
+											else
+												zeron.toast(`Saved {actor} credentials`)
+											end
+										end
+									)
+								end,
+							},
+						},
+					},
+				}),
+			}
+		end
+		local function sessions_tab(): Node
+			return ui.column {
+				w_full = true,
+				Settings.Each(sessions, session_row, { key = function(s: any): any
+					return s.actor or s.actor_profile
+				end }),
+				ui.show(function(): boolean
+					return #sessions:get() == 0
+				end, Settings.Group { Settings.Row { label = "No sessions yet", description = "Register actor cookies or bearer tokens with hb session set or hb session import." } }),
+			}
+		end
+		local function expiry_banner(): Node
+			return ui.presence(function(): string
+				local x = d:get()
+				local r = row()
+				local is_paused = (x and x.status == "paused") or r.status == "paused"
+				local why = (x and x.paused and x.paused ~= "" and x.paused) or (r.paused and r.paused ~= "" and r.paused) or ""
+				local exp_actors: { string } = {}
+				for _, s in sessions:get() do
+					if is_session_expired(s) then
+						table.insert(exp_actors, tostring(s.actor or s.actor_profile or ""))
+					end
+				end
+				if #exp_actors == 0 and not (is_paused and string.find(string.lower(why), "session", 1, true) ~= nil) then
+					return ""
+				end
+				return `{if is_paused then "1" else "0"}|{table.concat(exp_actors, ",")}|{why}`
+			end, function(key: string): Node
+				if key == "" then
+					return ui.div {}
+				end
+				local paused_flag, actors_str, why = string.match(key, "^(%d)|([^|]*)|(.*)$")
+				local is_paused = paused_flag == "1"
+				local title = if why and why ~= ""
+					then `Hunt paused: {why}`
+					elseif is_paused then `Hunt paused: {actors_str} session expired`
+					else `{actors_str} session expired`
+				return Banner {
+					tone = "warning",
+					title = title,
+					body = "Refresh credentials below to resume.",
+					action = if is_paused
+						then {
+							label = "Resume",
+							on_click = function()
+								act({ "hq", "hunt", props.id }, "Resumed")
+							end,
+						}
+						else nil,
+				}
+			end, { w_full = true })
+		end
 		local function learned_tab(): Node
 			local by = { key = function(f: any): any
 				return f.id
@@ -980,6 +1241,9 @@ return function(zeron: any, hb: any, P: any): any
 						if st == "archived" then
 							return "archived"
 						end
+						if st == "paused" then
+							return "paused"
+						end
 						local hunting = if x and x.hunting ~= nil then x.hunting else r.hunting
 						return if hunting then "on" else "off"
 					end, {
@@ -991,6 +1255,16 @@ return function(zeron: any, hb: any, P: any): any
 							busy = is_busy,
 							on_click = function()
 								act({ "hq", "unarchive", props.id }, "Target restored")
+							end,
+						},
+						paused = Button {
+							"Resume",
+							id = "hackbot-hq-target-resume",
+							tone = "primary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "hunt", props.id }, "Resumed")
 							end,
 						},
 						on = Button {
@@ -1017,6 +1291,7 @@ return function(zeron: any, hb: any, P: any): any
 						},
 					}),
 				},
+				expiry_banner(),
 				ui.show(function(): boolean
 					return exporting:get()
 				end, ui.row {
@@ -1102,6 +1377,9 @@ return function(zeron: any, hb: any, P: any): any
 						{ value = "learned", label = "Learned", count = function(): number
 							return #notes:get() + #learned:get()
 						end },
+						{ value = "sessions", label = "Sessions", count = function(): number
+							return #sessions:get()
+						end },
 						{ value = "settings", label = "Settings" },
 					},
 					rule = true,
@@ -1113,6 +1391,8 @@ return function(zeron: any, hb: any, P: any): any
 						return ui.column { w_full = true, py = "$space.7", items = "center", label = "Candidates", status.Spinner { size = 16 } }
 					elseif kind == "failed" then
 						return EmptyState { icon = "danger-triangle", title = "Can't read this target", body = err:peek() or "", size = "sm", action = { label = "Try again", on_click = load } }
+					elseif kind == "sessions" then
+						return sessions_tab()
 					elseif kind == "settings" then
 						return settings_tab()
 					elseif kind == "learned" then

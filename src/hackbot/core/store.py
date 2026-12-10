@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS targets (
     campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
     freshness_tier TEXT NOT NULL DEFAULT 'normal',
     ev_score REAL NOT NULL DEFAULT 0.0,
+    ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
     source_path TEXT NOT NULL,
     commit_shas_json TEXT NOT NULL DEFAULT '{}',
@@ -142,6 +144,7 @@ CREATE TABLE IF NOT EXISTS runs (
     queued_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
     retry_after_at TEXT,
     silent_nudge_at TEXT,
     silent_nudge_cand_id INTEGER,
@@ -335,6 +338,15 @@ CREATE TABLE IF NOT EXISTS drafts (
     markdown TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (cand_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS waf_freezes (
+    host TEXT PRIMARY KEY,
+    frozen_until_epoch REAL NOT NULL,
+    target_id TEXT,
+    status INTEGER,
+    source TEXT NOT NULL DEFAULT 'http',
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS reports (
@@ -630,6 +642,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("ev_pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1))"),
                 ("paused_from_status", "TEXT"),
                 ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
@@ -641,6 +654,7 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("context_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_after_at", "TEXT"),
                 ("silent_nudge_at", "TEXT"),
                 ("silent_nudge_cand_id", "INTEGER"),
@@ -752,6 +766,7 @@ class HuntStore:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(targets)")}
         freshness_expr = "freshness_tier" if "freshness_tier" in cols else "'normal'"
         ev_score_expr = "ev_score" if "ev_score" in cols else "0.0"
+        ev_pinned_expr = "ev_pinned" if "ev_pinned" in cols else "0"
         commit_shas_expr = "commit_shas_json" if "commit_shas_json" in cols else "'{}'"
         last_audited_expr = "last_audited_shas_json" if "last_audited_shas_json" in cols else "'{}'"
         apk_path_expr = "apk_path" if "apk_path" in cols else "NULL"
@@ -770,6 +785,7 @@ class HuntStore:
                     campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
                     freshness_tier TEXT NOT NULL DEFAULT 'normal',
                     ev_score REAL NOT NULL DEFAULT 0.0,
+                    ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
                     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
                     source_path TEXT NOT NULL,
                     commit_shas_json TEXT NOT NULL DEFAULT '{{}}',
@@ -785,12 +801,12 @@ class HuntStore:
                     updated_at TEXT NOT NULL
                 );
                 INSERT INTO targets__v8_archived(
-                    target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+                    target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                     source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path,
                     status, paused_from_status, scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
                 )
                 SELECT
-                    target_id, program_id, campaign_mode, {freshness_expr}, {ev_score_expr}, surface_type,
+                    target_id, program_id, campaign_mode, {freshness_expr}, {ev_score_expr}, {ev_pinned_expr}, surface_type,
                     source_path, {commit_shas_expr}, {last_audited_expr}, shared_folder, {apk_path_expr},
                     status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {hunt_epoch_expr}, updated_at
                 FROM targets;
@@ -1104,16 +1120,36 @@ class HuntStore:
     def get_program(self, program_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM programs WHERE program_id=?", (program_id,))
 
+    def update_program_anti_ai(
+        self,
+        program_id: str,
+        anti_ai_status: str,
+        *,
+        policy_text: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        if policy_text is not None:
+            self.conn.execute(
+                "UPDATE programs SET anti_ai_status=?, policy_text=?, updated_at=? WHERE program_id=?",
+                (anti_ai_status, policy_text, now, program_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE programs SET anti_ai_status=?, updated_at=? WHERE program_id=?",
+                (anti_ai_status, now, program_id),
+            )
+        self.conn.commit()
+
     # ------------------------------------------------------------------ targets
     def upsert_target(self, t: Target) -> None:
         self.conn.execute(
             """
             INSERT INTO targets(
-                target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+                target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                 source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, paused_from_status,
                 scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
             ) VALUES (
-                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
+                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :ev_pinned, :surface_type,
                 :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :paused_from_status,
                 :scout_ended_at, :coverage_gaps_json, :hunt_epoch, :updated_at
             )
@@ -1121,6 +1157,7 @@ class HuntStore:
                 campaign_mode=excluded.campaign_mode,
                 freshness_tier=excluded.freshness_tier,
                 ev_score=excluded.ev_score,
+                ev_pinned=excluded.ev_pinned,
                 surface_type=excluded.surface_type,
                 source_path=excluded.source_path,
                 commit_shas_json=excluded.commit_shas_json,
@@ -1184,9 +1221,9 @@ class HuntStore:
     def delete_target(self, target_id: str) -> dict[str, Any]:
         """Transactionally delete a target and all dependent rows across all child/grandchild tables.
 
-        Also deletes any additional child tables referencing `targets` (such as `target_lockouts`
-        or `sweep_checkpoints`) and removes the linked `programs` row when no other target
-        references it.
+        Also deletes any additional child tables referencing `targets` (such as `target_lockouts`,
+        `sweep_checkpoints`, or `waf_freezes`) and removes the linked `programs` row when no other
+        target references it.
         """
         t = self.get_target(target_id)
         if t is None:
@@ -1215,6 +1252,7 @@ class HuntStore:
             "relay_state",
             "target_lockouts",
             "sweep_checkpoints",
+            "waf_freezes",
             "runs",
             "targets",
             "programs",
@@ -1338,6 +1376,9 @@ class HuntStore:
             cur = self.conn.execute("DELETE FROM sweep_checkpoints WHERE target_id=?", (target_id,))
             deleted_counts["sweep_checkpoints"] = cur.rowcount
 
+            cur = self.conn.execute("DELETE FROM waf_freezes WHERE target_id=?", (target_id,))
+            deleted_counts["waf_freezes"] = cur.rowcount
+
             # Remove rows from any additional child tables referencing `targets` or carrying `target_id`
             # (e.g. future surface child tables).
             extra_tables = [
@@ -1393,6 +1434,36 @@ class HuntStore:
             "program_deleted": program_deleted,
             "deleted_counts": deleted_counts,
         }
+
+    def update_target_ev(
+        self,
+        target_id: str,
+        *,
+        ev_score: float,
+        freshness_tier: str,
+        only_queued_unpinned: bool = True,
+    ) -> bool:
+        """Update a target's EV score and freshness tier.
+
+        When ``only_queued_unpinned`` is True (default), refuses to modify active
+        (``scouting``/``verifying``/``chaining``), paused/done, or operator-pinned targets.
+        """
+        clamped = round(max(0.0, min(10.0, float(ev_score))), 2)
+        tier = str(freshness_tier or "normal").strip().lower()
+        now = utc_now_iso()
+        if only_queued_unpinned:
+            cur = self.conn.execute(
+                "UPDATE targets SET ev_score=?, freshness_tier=?, updated_at=? "
+                "WHERE target_id=? AND status='queued' AND ev_pinned=0",
+                (clamped, tier, now, target_id),
+            )
+        else:
+            cur = self.conn.execute(
+                "UPDATE targets SET ev_score=?, freshness_tier=?, updated_at=? WHERE target_id=?",
+                (clamped, tier, now, target_id),
+            )
+        self.conn.commit()
+        return int(cur.rowcount or 0) > 0
 
     # ------------------------------------------------- target lockouts ledger
     def open_lockout(
@@ -1648,14 +1719,14 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
+                nudge_count, retry_count, context_tokens, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
                 unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
                 status, hunt_epoch, last_progress_at, started_at, ended_at, wave
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
+                :nudge_count, :retry_count, :context_tokens, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
                 :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
                 :status, :hunt_epoch, :last_progress_at, :started_at, :ended_at, :wave
             )
@@ -1766,6 +1837,7 @@ class HuntStore:
         queued_at: str | None = None,
         nudge_count: int | None = None,
         retry_count: int | None = None,
+        context_tokens: int | None = None,
         retry_after_at: str | None = None,
         clear_retry_after: bool = False,
         silent_nudge_at: str | None = None,
@@ -1805,6 +1877,9 @@ class HuntStore:
         if retry_count is not None:
             sets.append("retry_count=?")
             vals.append(int(retry_count))
+        if context_tokens is not None:
+            sets.append("context_tokens=?")
+            vals.append(max(0, int(context_tokens)))
         if clear_retry_after:
             sets.append("retry_after_at=NULL")
         elif retry_after_at is not None:
@@ -1848,6 +1923,90 @@ class HuntStore:
         payload = safe_json_dumps(state)
         with self.conn:
             self.conn.execute("UPDATE runs SET watchdog_state_json=? WHERE run_id=?", (payload, run_id))
+
+    # -------------------------------------------------------------- waf_freezes
+    def set_waf_freeze(
+        self,
+        host: str,
+        frozen_until_epoch: float,
+        *,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+        started_at_epoch: float | None = None,
+    ) -> None:
+        h = host.strip().lower()
+        if not h:
+            return
+        now_iso = utc_now_iso()
+        start_e = time.time() if started_at_epoch is None else float(started_at_epoch)
+        until_e = float(frozen_until_epoch)
+        src = str(source or "http")
+        self.conn.execute(
+            """
+            INSERT INTO waf_freezes(host, frozen_until_epoch, target_id, status, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host) DO UPDATE SET
+                frozen_until_epoch=MAX(waf_freezes.frozen_until_epoch, excluded.frozen_until_epoch),
+                target_id=COALESCE(excluded.target_id, waf_freezes.target_id),
+                status=COALESCE(excluded.status, waf_freezes.status),
+                source=excluded.source,
+                updated_at=excluded.updated_at
+            """,
+            (h, until_e, target_id, status, src, now_iso),
+        )
+        tid = str(target_id or "").strip()
+        if tid and until_e > start_e:
+            from datetime import datetime, timezone
+
+            started_iso = datetime.fromtimestamp(start_e, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            expires_iso = datetime.fromtimestamp(until_e, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            reason = f"HTTP {status} WAF freeze on {h} ({src})" if status is not None else f"WAF freeze on {h} ({src})"
+            self.open_lockout(
+                tid,
+                "waf_freeze",
+                scope_key=h,
+                reason=reason,
+                started_at=started_iso,
+                expires_at=expires_iso,
+            )
+        self.conn.commit()
+
+    def clear_waf_freeze(self, host: str | None = None, *, now_epoch: float | None = None) -> list[str]:
+        """Delete active/stored SQLite WAF freeze row(s) for *host* (or all hosts if None) and return cleared active hosts."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        with self.conn:
+            if host is not None and str(host).strip():
+                h = str(host).strip().lower()
+                row = self._one("SELECT frozen_until_epoch FROM waf_freezes WHERE host=?", (h,))
+                self.conn.execute("DELETE FROM waf_freezes WHERE host=?", (h,))
+                return [h] if (row is not None and float(row["frozen_until_epoch"]) > now) else []
+            rows = self._all("SELECT host FROM waf_freezes WHERE frozen_until_epoch > ? ORDER BY host", (now,))
+            self.conn.execute("DELETE FROM waf_freezes")
+            return [str(r["host"]) for r in rows]
+
+    def get_waf_freeze(self, host: str, *, now_epoch: float | None = None) -> float | None:
+        h = host.strip().lower()
+        if not h:
+            return None
+        now = time.time() if now_epoch is None else float(now_epoch)
+        row = self._one("SELECT frozen_until_epoch FROM waf_freezes WHERE host=?", (h,))
+        if row is None:
+            return None
+        until = float(row["frozen_until_epoch"])
+        if until <= now:
+            self.conn.execute("DELETE FROM waf_freezes WHERE host=? AND frozen_until_epoch <= ?", (h, now))
+            self.conn.commit()
+            return None
+        return until
+
+    def list_active_waf_freezes(self, *, now_epoch: float | None = None) -> dict[str, float]:
+        now = time.time() if now_epoch is None else float(now_epoch)
+        rows = self._all(
+            "SELECT host, frozen_until_epoch FROM waf_freezes WHERE frozen_until_epoch > ? ORDER BY host",
+            (now,),
+        )
+        return {str(r["host"]): round(float(r["frozen_until_epoch"]) - now, 1) for r in rows}
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
@@ -2153,6 +2312,15 @@ class HuntStore:
             (int(cand_id),),
         )
 
+    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
+        return self._all(
+            """
+            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
+            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
+            """,
+            (int(cand_id),),
+        )
+
     # ------------------------------------------------------------------ reports
     def add_report(
         self, *, cand_id: int, written_by: str, title: str, markdown: str, self_proved: bool, auto_submit_after: str | None
@@ -2258,17 +2426,21 @@ class HuntStore:
         self,
         report_id: str,
         *,
+        title: str | None = None,
+        markdown: str | None = None,
         polished_title: str | None = None,
         polished_markdown: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             UPDATE reports
-            SET polished_title=COALESCE(?, polished_title),
+            SET title=COALESCE(?, title),
+                markdown=COALESCE(?, markdown),
+                polished_title=COALESCE(?, polished_title),
                 polished_markdown=COALESCE(?, polished_markdown)
             WHERE report_id=?
             """,
-            (polished_title, polished_markdown, report_id),
+            (title, markdown, polished_title, polished_markdown, report_id),
         )
         self.conn.commit()
 
@@ -2288,7 +2460,6 @@ class HuntStore:
         if matched:
             self.conn.commit()
         return len(matched)
-
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:
         pid = probe_id or new_ulid("oob_")
@@ -2593,7 +2764,12 @@ class HuntStore:
             if earliest_iso:
                 from hackbot.core.util import compute_run_budget
 
-                b = compute_run_budget(self.config, earliest_iso)
+                lockout_s = (
+                    self.total_locked_seconds(target_id, earliest_ts, time.time())
+                    if earliest_ts is not None
+                    else 0.0
+                )
+                b = compute_run_budget(self.config, earliest_iso, excluded_seconds=lockout_s)
                 if b is not None:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
@@ -2870,25 +3046,71 @@ class HuntStore:
         jwt_raw: str | None = None,
         expires_at: str | None = None,
         status: str = "valid",
+        merge: bool = False,
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
         pid = self._program_id_for_target(target_id)
         if not pid:
             raise KeyError(f"target {target_id} not found")
+        merged_cookies: dict[str, Any] = dict(cookies or {})
+        merged_headers: dict[str, Any] = dict(headers or {})
+        merged_jwt: str | None = jwt_raw
+        merged_expires_at: str | None = expires_at
+        if merge:
+            existing = self.get_session(target_id, norm_actor)
+            if existing is not None:
+                prev_cookies = safe_json_loads(existing["cookies_json"], {})
+                if isinstance(prev_cookies, dict):
+                    merged_cookies = {**prev_cookies, **merged_cookies}
+                prev_headers = safe_json_loads(existing["headers_json"], {})
+                if isinstance(prev_headers, dict):
+                    # Case-insensitive header merge so updating "authorization" replaces "Authorization".
+                    combined: dict[str, Any] = dict(prev_headers)
+                    low_map = {str(k).lower(): str(k) for k in combined}
+                    auth_replaced = False
+                    for hk, hv in merged_headers.items():
+                        low = str(hk).lower()
+                        if low == "authorization":
+                            auth_replaced = True
+                        if low in low_map and low_map[low] != hk:
+                            combined.pop(low_map[low], None)
+                        combined[hk] = hv
+                        low_map[low] = hk
+                    merged_headers = combined
+                else:
+                    auth_replaced = any(str(k).lower() == "authorization" for k in merged_headers)
+                if merged_jwt is None and not auth_replaced:
+                    prev_jwt = existing["jwt_raw"]
+                    merged_jwt = str(prev_jwt) if prev_jwt else None
+                if merged_expires_at is None and not auth_replaced and jwt_raw is None:
+                    prev_exp = existing["expires_at"]
+                    merged_expires_at = str(prev_exp) if prev_exp else None
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
                 program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
-                cookies_json=safe_json_dumps(cookies or {}),
-                headers_json=safe_json_dumps(headers or {}),
-                jwt_raw=jwt_raw,
-                expires_at=expires_at,
+                cookies_json=safe_json_dumps(merged_cookies),
+                headers_json=safe_json_dumps(merged_headers),
+                jwt_raw=merged_jwt,
+                expires_at=merged_expires_at,
                 status=status,
                 updated_at=utc_now_iso(),
             )
         )
+
+    def delete_session(self, target_id: str, actor_profile: str) -> bool:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return False
+        norm = (actor_profile or "").strip().lower()
+        cur = self.conn.execute(
+            "DELETE FROM sessions WHERE program_id=? AND lower(actor_profile)=?",
+            (pid, norm),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
         pid = self._program_id_for_target(target_id)
@@ -2929,6 +3151,44 @@ class HuntStore:
             return 0
         row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
+
+    def active_session_secrets(self, target_id: str | None = None) -> list[str]:
+        """Extract non-empty live credential strings (>= 12 chars, non-trivial) from stored sessions for redaction."""
+        from hackbot.core.redact import is_extractable_session_secret, is_sensitive_key
+
+        secrets: set[str] = set()
+
+        def _add(val: Any) -> None:
+            s = str(val or "").strip()
+            if is_extractable_session_secret(s):
+                secrets.add(s)
+
+        for row in self.list_sessions(target_id):
+            _add(row["jwt_raw"])
+            cookies = safe_json_loads(row["cookies_json"], {})
+            if isinstance(cookies, dict):
+                for v in cookies.values():
+                    _add(v)
+            headers = safe_json_loads(row["headers_json"], {})
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    sv = str(v or "").strip()
+                    if not sv:
+                        continue
+                    kl = str(k).lower()
+                    if kl in ("authorization", "proxy-authorization"):
+                        parts = sv.split(None, 1)
+                        if len(parts) == 2:
+                            _add(parts[1])
+                        _add(sv)
+                    elif kl in ("cookie", "set-cookie"):
+                        for seg in sv.split(";"):
+                            _n, eq, val = seg.strip().partition("=")
+                            if eq:
+                                _add(val)
+                    elif is_sensitive_key(str(k)):
+                        _add(sv)
+        return sorted(secrets, key=len, reverse=True)
 
     def insert_observation(self, obs: Observation) -> None:
         self.conn.execute(

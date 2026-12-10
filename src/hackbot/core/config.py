@@ -341,6 +341,9 @@ class HackbotConfig:
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )
+    max_tokens_per_run: int = field(
+        default_factory=lambda: max(0, int(os.environ.get("HACKBOT_MAX_TOKENS_PER_RUN", "0")))
+    )
     # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
     def script_mode_for(self, role: str) -> str:
         if role in ("cartographer", "web_broad"):
@@ -392,6 +395,12 @@ class HackbotConfig:
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0
     max_redirect_hops: int = 5
+
+    # Optional opt-in single-flight session reauth hooks (disabled by default; JSON map of "<target_id>:<actor>" or "<actor>" -> {"cmd": [...], "timeout_s": 30, "cooldown_s": 300})
+    session_reauth_hooks_json: str = field(default_factory=lambda: os.environ.get("HACKBOT_SESSION_REAUTH_HOOKS", ""))
+    session_reauth_cooldown_s: float = field(
+        default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_SESSION_REAUTH_COOLDOWN_S", "300")))
+    )
 
     # Host-mediated static analysis (`hb static`)
     hb_cache_root: Path = field(default_factory=lambda: Path(os.environ.get("HACKBOT_CACHE_ROOT", HB_CACHE_ROOT)))

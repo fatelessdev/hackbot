@@ -24,7 +24,7 @@ from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.notify import dispatch_webhooks_async
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
-from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import compute_run_budget, parse_iso_ts, safe_json_loads, utc_now_iso
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
 from hackbot.runtime.runner import Launcher
@@ -35,6 +35,13 @@ log = logging.getLogger("hackbot.orchestrator")
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 # §3.7 #5: Frontier no-downgrade lock — never silently downgrade these to replacement_models.
 FRONTIER_LOCKED_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate", "tiebreaker"})
+# Active verification/chaining/gating frontier roles get a clean grace checkpoint instead of immediate hard-kill on wall-clock budget hit.
+BUDGET_GRACE_ROLES = FRONTIER_LOCKED_ROLES - {"web_deep"}
+BUDGET_GRACE_SECONDS = 300.0
+BUDGET_GRACE_PROMPT = (
+    "[BUDGET GRACE CHECKPOINT] The hunt wall-clock budget has been reached. "
+    "Do not start new exploration; finish and submit your current verdict, chain, or report cleanly now."
+)
 TRANSIENT_PROVIDER_ERRORS = (
     "429",
     "502",
@@ -226,6 +233,9 @@ class Orchestrator:
         self._web_proxies: dict[str, Any] = {}
         self._proxy_wrapup_deadlines: dict[str, float] = {}
         self._retry = hq.read_settings(self.cfg)["retry"]
+        self._pending_stop_targets: list[str] = []
+        self._pending_abort_runs: list[str] = []
+        self._budget_grace_sent: dict[str, float] = {}
 
     @property
     def paused_why(self) -> dict[str, str]:
@@ -273,11 +283,14 @@ class Orchestrator:
             self._recovered = True
         self._follow()
         hq.write_heartbeat(self.cfg)
-        # §3.7 #9: skip `list_sessions()` when paused with 0 active runs.
+        # §3.7 #9: skip `list_sessions()` when paused with 0 active runs and no pending stop/abort requests.
         active_runs = self.store.list_runs(status="running")
-        if not self.hunting and not active_runs:
+        if not self.hunting and not active_runs and not self._pending_stop_targets and not self._pending_abort_runs:
             return
         self.sessions = {str(s.get("chatId")): s for s in await self.ipc.list_sessions()}
+        if self._pending_stop_targets or self._pending_abort_runs:
+            await self._drain_abort_requests()
+            hq.write_heartbeat(self.cfg)
         if self.hunting:
             await self.start_targets()
         await self._check_runtime_health()
@@ -295,15 +308,77 @@ class Orchestrator:
         await asyncio.to_thread(self.filer.reconcile_expired, auto_submit_enabled=bool(self.hunting and self.auto_submit))
 
     def _follow(self) -> None:
-        """Hackbot HQ's settings, read each turn. Pausing starts nothing new; it never stops a running agent."""
+        """Hackbot HQ's settings, read each turn. Pausing starts nothing new; explicit stop/abort requests are queued."""
         if not self.follow_hq:
             return
         now = hq.read_settings(self.cfg)
         if now["retry"] != self._retry:
             self._retry = now["retry"]
             self.resume(target_id=now.get("retry_target"))
+        for tid in now.get("stop_targets") or []:
+            if tid not in self._pending_stop_targets:
+                self._pending_stop_targets.append(tid)
+        for rid in now.get("abort_runs") or []:
+            if rid not in self._pending_abort_runs:
+                self._pending_abort_runs.append(rid)
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
+
+    def _release_run_candidate(self, run: Any) -> None:
+        rid = str(run["run_id"])
+        if run["current_cand_id"] is None:
+            return
+        cand_id = int(run["current_cand_id"])
+        cand = self.store.get_candidate(cand_id)
+        if cand is not None and str(cand["status"]) not in ("closed", "reported", "held", "unproved"):
+            self.store.set_candidate_status(cand_id, "queued")
+        self.store.set_current_cand(rid, None)
+
+    async def _abort_run(self, run_id: str, *, reason: str = "operator_abort") -> None:
+        run = self.store.get_run(run_id)
+        if run is None or str(run["status"]) != "running":
+            return
+        self.outbox = [item for item in self.outbox if item[1] != run_id]
+        self.tokens.pop(run_id, None)
+        self._release_run_candidate(run)
+        self.store.update_run_status(run_id, "aborted", ended=True)
+        if run["role"] == "scout_lead":
+            for sub in self.store.list_runs(target_id=str(run["target_id"]), role="scout_sub", status="running"):
+                self.store.update_run_status(str(sub["run_id"]), "aborted", ended=True)
+        await self._end(run_id)
+        self.store.append_event(
+            "run_aborted",
+            {"run_id": run_id, "target_id": str(run["target_id"]), "role": str(run["role"]), "reason": reason},
+        )
+
+    async def _stop_target(self, target_id: str) -> None:
+        for run in self.store.list_runs(target_id=target_id, status="running"):
+            await self._abort_run(str(run["run_id"]), reason="operator_stop")
+        proxy = self._web_proxies.pop(target_id, None)
+        if proxy is not None:
+            with contextlib.suppress(Exception):
+                await proxy.stop()
+        self.target_ids = [tid for tid in self.target_ids if tid != target_id]
+        if self.store.get_target(target_id) is not None:
+            self._pause(target_id, "Stopped by operator")
+
+    async def _drain_abort_requests(self) -> None:
+        stops = list(dict.fromkeys(self._pending_stop_targets))
+        aborts = list(dict.fromkeys(self._pending_abort_runs))
+        self._pending_stop_targets.clear()
+        self._pending_abort_runs.clear()
+        for tid in stops:
+            await self._stop_target(tid)
+        for rid in aborts:
+            await self._abort_run(rid, reason="operator_abort")
+        if self.follow_hq and (stops or aborts):
+            processed_stops = set(stops)
+            processed_aborts = set(aborts)
+            cur = hq.read_settings(self.cfg)
+            rem_stops = [t for t in cur["stop_targets"] if t not in processed_stops]
+            rem_aborts = [r for r in cur["abort_runs"] if r not in processed_aborts]
+            if rem_stops != cur["stop_targets"] or rem_aborts != cur["abort_runs"]:
+                hq.write_settings(self.cfg, stop_targets=rem_stops, abort_runs=rem_aborts)
 
     def _requeue_held_candidate(self, role: str, cand_id: Any) -> None:
         """Revert a candidate held by a crashed/rotated/proxy-failed run back to `queued`."""
@@ -488,6 +563,7 @@ class Orchestrator:
         self.store.append_event("run_started", {"run_id": run_id, "role": run["role"], "model": run["model_id"]})
 
     async def _end(self, run_id: str) -> None:
+        self._budget_grace_sent.pop(run_id, None)
         run = self.store.get_run(run_id)
         if run is None:
             return
@@ -550,6 +626,85 @@ class Orchestrator:
             if t is None or t["status"] in ("paused", "done", "archived"):
                 continue
             rid = str(run["run_id"])
+            sess_id = await self._ensure_run_session_id(run)
+            sampled_tokens = self._droid_session_context_tokens(run, session_id=sess_id or None)
+            prev_tokens = int(run["context_tokens"] or 0) if "context_tokens" in run.keys() else 0
+            if sampled_tokens > 0 and sampled_tokens != prev_tokens:
+                self.store.update_run_sync(rid, context_tokens=sampled_tokens)
+                run = self.store.get_run(rid)
+            effective_tokens = sampled_tokens if sampled_tokens > 0 else prev_tokens
+            lockout_s = 0.0
+            if run["started_at"]:
+                try:
+                    lockout_s = self.store.total_locked_seconds(
+                        str(run["target_id"]),
+                        _ts(str(run["started_at"])),
+                        now,
+                    )
+                except ValueError:
+                    lockout_s = 0.0
+            budget = compute_run_budget(
+                self.cfg,
+                run["started_at"],
+                now=datetime.fromtimestamp(now, tz=timezone.utc),
+                excluded_seconds=lockout_s,
+            )
+            max_tokens = int(getattr(self.cfg, "max_tokens_per_run", 0) or 0)
+            wall_exceeded = budget is not None and budget["remaining_m"] <= 0.0
+            token_exceeded = max_tokens > 0 and effective_tokens >= max_tokens
+            budget_reason: str | None = None
+            if token_exceeded:
+                budget_reason = f"{run['role']} exceeded token budget ({effective_tokens} / {max_tokens} tokens)"
+            elif wall_exceeded:
+                role = str(run["role"])
+                if role in BUDGET_GRACE_ROLES:
+                    grace_sent_at = self._budget_grace_sent.get(rid)
+                    if grace_sent_at is None:
+                        self._budget_grace_sent[rid] = now
+                        with contextlib.suppress(Exception):
+                            await self.ipc.command(
+                                str(run["chat_id"]),
+                                {"kind": "steer", "prompt": BUDGET_GRACE_PROMPT},
+                            )
+                        self.store.append_event(
+                            "budget_grace_checkpoint",
+                            {
+                                "run_id": rid,
+                                "target_id": str(run["target_id"]),
+                                "role": role,
+                                "grace_s": BUDGET_GRACE_SECONDS,
+                                "budget": budget,
+                            },
+                        )
+                    elif (now - grace_sent_at) >= BUDGET_GRACE_SECONDS:
+                        budget_reason = (
+                            f"{role} exceeded hunt time budget + grace window "
+                            f"({budget['elapsed_m']}m / {budget['budget_m']}m)"
+                        )
+                else:
+                    budget_reason = f"{role} exceeded hunt time budget ({budget['elapsed_m']}m / {budget['budget_m']}m)"
+            if budget_reason is not None:
+                self.outbox = [item for item in self.outbox if item[1] != rid]
+                self.tokens.pop(rid, None)
+                self._release_run_candidate(run)
+                self.store.update_run_status(rid, "budget_exceeded", ended=True)
+                if run["role"] == "scout_lead":
+                    for sub in self.store.list_runs(target_id=str(run["target_id"]), role="scout_sub", status="running"):
+                        self.store.update_run_status(str(sub["run_id"]), "budget_exceeded", ended=True)
+                await self._end(rid)
+                self.store.append_event(
+                    "budget_exceeded",
+                    {
+                        "run_id": rid,
+                        "target_id": str(run["target_id"]),
+                        "role": str(run["role"]),
+                        "reason": budget_reason,
+                        "context_tokens": effective_tokens,
+                        "budget": budget,
+                    },
+                )
+                self._pause(str(run["target_id"]), budget_reason)
+                continue
             session = self.sessions.get(str(run["chat_id"])) or self._session_missing(run, now)
             if session is None:
                 continue
@@ -779,6 +934,28 @@ class Orchestrator:
         if resolved:
             self.store.set_run_session(rid, session_id=resolved)
         return resolved
+
+    def _droid_session_context_tokens(self, run: Any, *, session_id: str | None = None) -> int:
+        """Read latest context fill (`inputTokens + cacheReadTokens`) from Droid's session `.settings.json`."""
+        sess_id = str(session_id or run["session_id"] or "").strip()
+        if not sess_id:
+            return 0
+        try:
+            slug_dir = self._droid_session_slug_dir(run)
+            direct = (slug_dir / f"{sess_id}.settings.json") if slug_dir is not None else None
+            candidates = (
+                [direct]
+                if (direct is not None and direct.is_file())
+                else list(self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"))
+            )
+            for sf in candidates:
+                data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
+                last = data.get("lastCallTokenUsage") or {}
+                if isinstance(last, dict):
+                    return int(last.get("inputTokens") or 0) + int(last.get("cacheReadTokens") or 0)
+        except Exception:
+            pass
+        return 0
 
     async def _watch_agent(self, run: Any, session: dict[str, Any] | None, now: float) -> None:
         rid = str(run["run_id"])
