@@ -61,11 +61,16 @@ def test_scope_checker_requires_anti_ai_status_and_enforces_fail_closed() -> Non
         dec = checker.check_url("https://app.example.com/api/me")
         assert dec.allowed is False
         assert "anti_ai_denied" in dec.reason
+        host_dec = checker.check_host("app.example.com")
+        assert host_dec.allowed is False
+        assert "anti_ai_denied" in host_dec.reason
 
     for ok_status in ("allowed", "restricted"):
         checker = ScopeChecker(scope, h, anti_ai_status=ok_status, allow_local_fixture=False)
         assert checker.check_url("https://app.example.com/api/me").allowed is True
+        assert checker.check_host("app.example.com").allowed is True
         assert checker.check_url("https://evil.example.org/").allowed is False
+        assert checker.check_host("evil.example.org").allowed is False
 
     # Local loopback CTF fixtures remain exempt when allow_local_fixture=True
     local_scope = {"include": ["http://127.0.0.1:8080"], "exclude": [], "blocked_paths": []}
