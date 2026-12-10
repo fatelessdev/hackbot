@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
 
 from hackbot.core.models import Fact
+from hackbot.core.redact import CREDENTIAL_HEADERS
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, utc_now_iso
 from hackbot.surfaces.web.ops import _is_empty_200_noop
@@ -67,6 +68,9 @@ def _cache_put(
     max_entries: int = _STEP_CACHE_MIN_ENTRIES,
 ) -> None:
     cap = max(max_entries, _STEP_CACHE_MIN_ENTRIES)
+    if entry is not None:  # actor Cookie/Authorization never reach the step cache or workflows.steps_json
+        hdrs = entry.get("request_headers") or {}
+        entry = {**entry, "request_headers": {k: v for k, v in hdrs.items() if str(k).lower() not in CREDENTIAL_HEADERS}}
     with _STEP_CACHE_LOCK:
         store_buckets = _STEP_CACHE.get(store)
         if store_buckets is None:
@@ -176,7 +180,7 @@ def stitch_from_observations(store: HuntStore, target_id: str, actor: str, *, wi
         SELECT flow_id, host, method, path_shape, status, flow_file_ref, entities_json
         FROM observations
         WHERE target_id=? AND actor_profile=? AND status >= 200 AND status < 300
-          AND UPPER(method) IN ('POST', 'PUT', 'PATCH', 'DELETE')
+          AND method IN ('POST', 'PUT', 'PATCH', 'DELETE')
         ORDER BY ts DESC, rowid DESC
         LIMIT ?
         """,

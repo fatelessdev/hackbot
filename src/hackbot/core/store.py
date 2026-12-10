@@ -363,6 +363,10 @@ CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status)
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor_profile);
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
+-- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
+-- order for same-second ts ties) with no temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
+    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
@@ -1873,7 +1877,7 @@ class HuntStore:
                 :entities_json, :scope_status, :unreliable
             )
             """,
-            asdict(obs),
+            {**asdict(obs), "method": str(obs.method or "").upper()},
         )
         self.conn.commit()
 

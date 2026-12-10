@@ -577,3 +577,27 @@ def test_workflow_stitch_graphql_read_filter_missing_gz_fallback_and_store_isola
     finally:
         other_store.close()
 
+
+
+def test_workflow_step_cache_strips_credentials_and_mutation_window_uses_partial_index(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web import workflow as wf_mod
+
+    tid = _seed_loopback_target(store, tmp_cfg, "https://app.example.test")
+    wf_mod._cache_put(
+        store, tid, "user_a", "flow_cred",
+        {"url": "https://app.example.test/api/orders", "request_headers": {"Cookie": "sid=s3cr3t", "AUTHORIZATION": "Bearer t0k", "X-Trace": "1"}},
+    )
+    hit, entry = wf_mod._cache_get(store, tid, "user_a", "flow_cred")
+    assert hit and entry is not None and entry["request_headers"] == {"X-Trace": "1"}
+
+    plan = " | ".join(
+        str(r[3])
+        for r in store.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT flow_id FROM observations WHERE target_id=? AND actor_profile=? "
+            "AND status >= 200 AND status < 300 AND method IN ('POST', 'PUT', 'PATCH', 'DELETE') ORDER BY ts DESC, rowid DESC LIMIT 50",
+            (tid, "user_a"),
+        ).fetchall()
+    )
+    assert "idx_obs_mutation_2xx" in plan and "TEMP B-TREE" not in plan, plan
