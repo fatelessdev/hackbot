@@ -525,9 +525,10 @@ class V7Ops:
         tid = str(run["target_id"])
         role = str(run["role"])
         roots: list[Path] = [self.notes_path(tid, role, run_id=str(run["run_id"]))]
-        t = self._target(run)
-        if t and t["shared_folder"]:
-            roots.append(Path(str(t["shared_folder"])))
+        if role not in ("final_gate", "jury"):
+            t = self._target(run)
+            if t and t["shared_folder"]:
+                roots.append(Path(str(t["shared_folder"])))
         return tuple(roots)
 
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:

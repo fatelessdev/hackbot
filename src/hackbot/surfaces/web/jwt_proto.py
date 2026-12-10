@@ -641,14 +641,17 @@ def resolve_target_pubkeys(
             if len(pubkeys) >= 4:
                 break
 
-    if shared_folder is not None and shared_folder.is_dir():
+    if shared_folder is not None and shared_folder.is_dir() and not shared_folder.is_symlink():
         for pattern in ("*.pem", "*jwks*.json"):
             for cand_file in list(shared_folder.glob(pattern))[:4]:
+                if cand_file.is_symlink():
+                    continue
                 try:
+                    safe_cand = fs_safe.resolve_confined_path(cand_file, (shared_folder,), require_file=True)
                     pubkeys.extend(
-                        _extract_public_keys_from_text(cand_file.read_text(encoding="utf-8", errors="replace"), cand_file.name)
+                        _extract_public_keys_from_text(safe_cand.read_text(encoding="utf-8", errors="replace"), safe_cand.name)
                     )
-                except OSError:
+                except (ValueError, OSError):
                     pass
     return pubkeys
 

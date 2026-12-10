@@ -464,64 +464,66 @@ def test_validate_proof_and_stage_final_gate_artifacts_confinement(
     assert not outside_dst.exists()
 
 
-@pytest.mark.asyncio
-async def test_live_af_unix_gateway_server_rejects_outside_canary_files(
+def test_live_af_unix_gateway_server_rejects_outside_canary_files(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
-    """End-to-end live AF_UNIX GatewayServer verification matching the acceptance criteria."""
-    env = _setup_workspace(store, tmp_cfg, tmp_path, role="web_deep")
-    canary_file_1 = env["outside"] / "host_canary_candidate.txt"
-    canary_file_1.write_text("---\ntitle: CANARY1\nat:\n  - GET /a\n---\nSECRET_CANARY_1\n", encoding="utf-8")
-    canary_file_3 = env["outside"] / "host_canary_js.js"
-    canary_file_3.write_text('const q = gql`query HostCanaryOp { secret }`;', encoding="utf-8")
+    async def _run() -> None:
+        """End-to-end live AF_UNIX GatewayServer verification matching the acceptance criteria."""
+        env = _setup_workspace(store, tmp_cfg, tmp_path, role="web_deep")
+        canary_file_1 = env["outside"] / "host_canary_candidate.txt"
+        canary_file_1.write_text("---\ntitle: CANARY1\nat:\n  - GET /a\n---\nSECRET_CANARY_1\n", encoding="utf-8")
+        canary_file_3 = env["outside"] / "host_canary_js.js"
+        canary_file_3.write_text('const q = gql`query HostCanaryOp { secret }`;', encoding="utf-8")
 
-    # Keep AF_UNIX path short (<108 bytes on Linux)
-    sock_path = Path(f"/tmp/hb-confine-{os.getpid()}.sock")
-    if sock_path.exists():
-        sock_path.unlink()
-
-    handler = GatewayHandler(
-        store,
-        config=tmp_cfg,
-        http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""},
-        dns_resolver=_public_dns,
-    )
-    server = GatewayServer(handler, sock_path)
-    await server.start()
-
-    async def send_rpc(req: dict[str, Any]) -> dict[str, Any]:
-        reader, writer = await asyncio.open_unix_connection(str(sock_path))
-        try:
-            writer.write((json.dumps(req) + "\n").encode("utf-8"))
-            await writer.drain()
-            line = await reader.readline()
-            return json.loads(line.decode("utf-8"))
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    try:
-        hunter_tok = env["tok"]
-        sample_jwt = _jwt({"alg": "RS256", "typ": "JWT"}, {"sub": "u1"})
-
-        add_resp = await send_rpc({"op": "candidate_add", "token": hunter_tok, "file": str(canary_file_1)})
-        js_resp = await send_rpc({"op": "js_extract", "token": hunter_tok, "path": str(canary_file_3)})
-        jwt_resp = await send_rpc({
-            "op": "jwt",
-            "token": hunter_tok,
-            "action": "tamper",
-            "jwt": sample_jwt,
-            "mode": "hs256",
-            "pubkey_file": str(canary_file_1),
-        })
-
-        assert add_resp["ok"] is False
-        assert js_resp["ok"] is False
-        assert jwt_resp["ok"] is False
-        assert "SECRET_CANARY_1" not in json.dumps(add_resp)
-        assert "HostCanaryOp" not in json.dumps(js_resp)
-        assert "variants" not in jwt_resp
-    finally:
-        await server.stop()
+        # Keep AF_UNIX path short (<108 bytes on Linux)
+        sock_path = Path(f"/tmp/hb-confine-{os.getpid()}.sock")
         if sock_path.exists():
             sock_path.unlink()
+
+        handler = GatewayHandler(
+            store,
+            config=tmp_cfg,
+            http_transport=lambda *a, **k: {"status": 200, "headers": {}, "body": ""},
+            dns_resolver=_public_dns,
+        )
+        server = GatewayServer(handler, sock_path)
+        await server.start()
+
+        async def send_rpc(req: dict[str, Any]) -> dict[str, Any]:
+            reader, writer = await asyncio.open_unix_connection(str(sock_path))
+            try:
+                writer.write((json.dumps(req) + "\n").encode("utf-8"))
+                await writer.drain()
+                line = await reader.readline()
+                return json.loads(line.decode("utf-8"))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        try:
+            hunter_tok = env["tok"]
+            sample_jwt = _jwt({"alg": "RS256", "typ": "JWT"}, {"sub": "u1"})
+
+            add_resp = await send_rpc({"op": "candidate_add", "token": hunter_tok, "file": str(canary_file_1)})
+            js_resp = await send_rpc({"op": "js_extract", "token": hunter_tok, "path": str(canary_file_3)})
+            jwt_resp = await send_rpc({
+                "op": "jwt",
+                "token": hunter_tok,
+                "action": "tamper",
+                "jwt": sample_jwt,
+                "mode": "hs256",
+                "pubkey_file": str(canary_file_1),
+            })
+
+            assert add_resp["ok"] is False
+            assert js_resp["ok"] is False
+            assert jwt_resp["ok"] is False
+            assert "SECRET_CANARY_1" not in json.dumps(add_resp)
+            assert "HostCanaryOp" not in json.dumps(js_resp)
+            assert "variants" not in jwt_resp
+        finally:
+            await server.stop()
+            if sock_path.exists():
+                sock_path.unlink()
+
+    asyncio.run(_run())
