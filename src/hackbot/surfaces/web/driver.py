@@ -611,6 +611,7 @@ class WebSurfaceDriver:
             target_id,
             port=0,
             allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
+            upstream_transport=orch.cfg.upstream_transport(),
             notifier=getattr(orch, "notifier", None),
         )
         await proxy.start()

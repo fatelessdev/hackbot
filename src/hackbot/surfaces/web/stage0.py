@@ -55,6 +55,13 @@ from hackbot.surfaces.web.proxy import (
 )
 from hackbot.surfaces.web.scope import ScopeChecker
 
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_pd_httpx_flags,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
+
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
@@ -541,6 +548,7 @@ def _probe_hosts_pd_httpx(
     proxy_env: dict[str, str] | None = None,
     timeout_s: float = 25.0,
     allow_local_fixture_scope: bool = False,
+    upstream_transport: UpstreamTransportConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
     through `WebScopeProxy` to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
@@ -567,6 +575,8 @@ def _probe_hosts_pd_httpx(
         argv.extend(["-deny", _PD_HTTPX_DENY_CIDRS])
     if proxy_url:
         argv.extend(["-http-proxy", proxy_url])
+    elif upstream_transport is not None:
+        argv.extend(build_pd_httpx_flags(upstream_transport))
     for hk, hv in req_headers.items():
         argv.extend(["-H", f"{hk}: {hv}"])
     env = {**os.environ, **proxy_env} if proxy_env else None
@@ -659,6 +669,7 @@ def collect_live_stage0(
     browser_pages: list[dict[str, Any]] = []
     mirrored_js: list[dict[str, Any]] = []
 
+    transport_cfg = cfg.upstream_transport()
     if os.environ.get("HACKBOT_STAGE0_OFFLINE") == "1":
         enable_network = False
 
@@ -696,12 +707,21 @@ def collect_live_stage0(
     def _safe_http_get(url: str) -> dict[str, Any] | None:
         if not checker.check_url(url).allowed:
             return None
+        target_host = (urlparse(url).hostname or "").strip().strip("[]")
+        if is_metadata_or_link_local_host(target_host):
+            unknowns.append(f"blocked link-local/metadata host for {url}")
+            return None
         if not active_allow_local:
-            try:
-                verify_resolved_host_public(url)
-            except Exception as exc:
-                unknowns.append(f"blocked non-public host for {url}: {exc}")
-                return None
+            if transport_cfg.uses_remote_proxy_dns:
+                if is_literal_private_or_metadata_host(target_host):
+                    unknowns.append(f"blocked literal private host for {url}")
+                    return None
+            else:
+                try:
+                    verify_resolved_host_public(url)
+                except Exception as exc:
+                    unknowns.append(f"blocked non-public host for {url}: {exc}")
+                    return None
         if proxy_http_client is None:
             unknowns.append(f"web_proxy_dead: refusing direct HTTP GET for {url}")
             return None
@@ -749,6 +769,7 @@ def collect_live_stage0(
                     cfg,
                     target_id,
                     allow_local_fixture_scope=allow_local_fixture_scope,
+                    upstream_transport=transport_cfg,
                 )
                 try:
                     info = ephemeral_proxy.start()
@@ -832,11 +853,18 @@ def collect_live_stage0(
             for pu in probe_candidates:
                 if not checker.check_url(pu).allowed:
                     continue
+                pu_host = (urlparse(pu).hostname or "").strip().strip("[]")
+                if is_metadata_or_link_local_host(pu_host):
+                    continue
                 if not active_allow_local:
-                    try:
-                        verify_resolved_host_public(pu)
-                    except Exception:
-                        continue
+                    if transport_cfg.uses_remote_proxy_dns:
+                        if is_literal_private_or_metadata_host(pu_host):
+                            continue
+                    else:
+                        try:
+                            verify_resolved_host_public(pu)
+                        except Exception:
+                            continue
                 safe_probe_urls.append(pu)
             if pd_httpx and safe_probe_urls:
                 is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)

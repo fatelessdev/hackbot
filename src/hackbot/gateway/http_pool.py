@@ -15,6 +15,12 @@ from curl_cffi import CurlOpt
 from curl_cffi.requests import Session as CurlSession
 
 from hackbot.core.net import is_private_or_metadata_ip
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_curl_cffi_kwargs,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 
 CURL_IMPERSONATE = "chrome"
 DEFAULT_DNS_TTL_SECONDS = 30.0
@@ -183,14 +189,16 @@ class GatewayHttpPool:
         dns_ttl_s: float = DEFAULT_DNS_TTL_SECONDS,
         max_sessions: int = DEFAULT_MAX_SESSIONS,
         allow_local_fixture_scope: bool = False,
+        upstream_transport: UpstreamTransportConfig | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._owns_dns_cache = dns_cache is None
         self.dns_cache = dns_cache or DnsPinCache(resolver=resolver, ttl_s=dns_ttl_s, clock=clock)
         self.max_sessions = max(1, int(max_sessions))
         self.allow_local_fixture_scope = bool(allow_local_fixture_scope)
+        self.upstream_transport: UpstreamTransportConfig = upstream_transport or UpstreamTransportConfig()
         self._lock = threading.RLock()
-        self._sessions: OrderedDict[tuple[str, int, tuple[str, ...], float], _PooledSession] = OrderedDict()
+        self._sessions: OrderedDict[tuple[Any, ...], _PooledSession] = OrderedDict()
 
     def __enter__(self) -> "GatewayHttpPool":
         return self
@@ -205,18 +213,35 @@ class GatewayHttpPool:
         except Exception:
             pass
 
+    @staticmethod
+    def _transport_key(cfg: UpstreamTransportConfig) -> tuple[Any, ...]:
+        return (
+            cfg.upstream_proxy,
+            str(cfg.upstream_ca_bundle) if cfg.upstream_ca_bundle is not None else None,
+            str(cfg.client_cert) if cfg.client_cert is not None else None,
+            str(cfg.client_key) if cfg.client_key is not None else None,
+            cfg.client_key_password,
+            cfg.upstream_verify_tls,
+            cfg.uses_remote_proxy_dns,
+        )
+
     def _checkout_curl_session(
         self,
         host: str,
         port: int,
-        ips: list[str],
+        ips: list[str] | None,
         timeout_s: float,
+        transport_cfg: UpstreamTransportConfig,
     ) -> _PooledSession:
-        pin_tuple = _order_and_dedupe_ips(ips)
-        if not pin_tuple:
-            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+        if ips is None:
+            pin_tuple: tuple[str, ...] = ("__remote_proxy_dns__",)
+        else:
+            pin_tuple = _order_and_dedupe_ips(ips)
+            if not pin_tuple:
+                raise PermissionError(f"DNS resolved to a blocked address: {ips}")
         host_key = host.lower()
-        key = (host_key, int(port), pin_tuple, float(timeout_s))
+        tkey = self._transport_key(transport_cfg)
+        key = (host_key, int(port), pin_tuple, float(timeout_s), tkey)
         to_close: list[Any] = []
 
         with self._lock:
@@ -226,10 +251,10 @@ class GatewayHttpPool:
                 entry.in_use += 1
                 return entry
 
-            # Retire any existing sessions for the same (host, port, timeout_s) whose IP pin changed.
+            # Retire any existing sessions for the same (host, port, timeout_s, transport) whose IP pin changed.
             stale_keys = [
                 k for k in self._sessions
-                if k[0] == host_key and k[1] == int(port) and k[3] == float(timeout_s) and k[2] != pin_tuple
+                if k[0] == host_key and k[1] == int(port) and k[3] == float(timeout_s) and k[4] == tkey and k[2] != pin_tuple
             ]
             for sk in stale_keys:
                 stale = self._sessions.pop(sk)
@@ -237,17 +262,24 @@ class GatewayHttpPool:
                 if stale.in_use == 0:
                     to_close.append(stale.session)
 
-            pin = format_curl_resolve_pin(host, int(port), list(pin_tuple))
-            session = CurlSession(
-                impersonate=CURL_IMPERSONATE,
-                verify=True,
-                allow_redirects=False,
-                timeout=float(timeout_s),
-                trust_env=False,
-                use_thread_local_curl=True,
-                discard_cookies=True,
-                curl_options={CurlOpt.RESOLVE: [pin]},
-            )
+            curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
+            curl_options: dict[Any, Any] = {}
+            if ips is not None:
+                pin = format_curl_resolve_pin(host, int(port), list(pin_tuple))
+                curl_options[CurlOpt.RESOLVE] = [pin]
+            if transport_cfg.client_key_password is not None:
+                curl_options[CurlOpt.KEYPASSWD] = transport_cfg.client_key_password
+            session_kwargs: dict[str, Any] = {
+                "impersonate": CURL_IMPERSONATE,
+                "allow_redirects": False,
+                "timeout": float(timeout_s),
+                "use_thread_local_curl": True,
+                "discard_cookies": True,
+                **curl_kwargs,
+            }
+            if curl_options:
+                session_kwargs["curl_options"] = curl_options
+            session = CurlSession(**session_kwargs)
             entry = _PooledSession(session=session, in_use=1)
             self._sessions[key] = entry
             self._sessions.move_to_end(key)
@@ -281,14 +313,32 @@ class GatewayHttpPool:
         timeout_s: float = 15.0,
         resolved_ips: list[str] | None = None,
         allow_local_fixture_scope: bool | None = None,
+        upstream_transport: UpstreamTransportConfig | None = None,
     ) -> dict[str, Any]:
         """Send one synchronous HTTP request (never follows redirects, never persists cookies)."""
         allow_local = self.allow_local_fixture_scope if allow_local_fixture_scope is None else bool(allow_local_fixture_scope)
+        transport_cfg = upstream_transport if upstream_transport is not None else self.upstream_transport
         parsed = urlparse(url)
         host = (parsed.hostname or "").strip().strip("[]")
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-        if resolved_ips is None:
+        if is_metadata_or_link_local_host(host):
+            raise PermissionError(f"blocked link-local/metadata host: {host}")
+
+        ips: list[str] | None
+        if transport_cfg.uses_remote_proxy_dns:
+            if not allow_local and is_literal_private_or_metadata_host(host):
+                raise PermissionError(f"literal private/metadata host blocked: {host}")
+            proxy_hp = transport_cfg.proxy_host_port()
+            if proxy_hp is not None:
+                proxy_host, proxy_port = proxy_hp
+                if is_metadata_or_link_local_host(proxy_host):
+                    raise PermissionError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+                proxy_ips = self.dns_cache.resolve(proxy_host, proxy_port, allow_local_fixture_scope=True)
+                if not proxy_ips or any(is_metadata_or_link_local_host(ip) for ip in proxy_ips):
+                    raise PermissionError(f"upstream proxy DNS resolved to a blocked address: {proxy_ips}")
+            ips = None
+        elif resolved_ips is None:
             ips = self.dns_cache.resolve(host, port, allow_local_fixture_scope=allow_local)
         else:
             ips = list(resolved_ips)
@@ -296,8 +346,9 @@ class GatewayHttpPool:
                 raise PermissionError(f"DNS resolved to a blocked address: {ips}")
 
         data = body.encode("utf-8") if body is not None else None
+        curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
 
-        entry = self._checkout_curl_session(host, port, ips, float(timeout_s))
+        entry = self._checkout_curl_session(host, port, ips, float(timeout_s), transport_cfg)
         try:
             resp = entry.session.request(
                 method,
@@ -305,7 +356,7 @@ class GatewayHttpPool:
                 headers=headers,
                 data=data,
                 allow_redirects=False,
-                verify=True,
+                verify=curl_kwargs["verify"],
                 impersonate=CURL_IMPERSONATE,
                 timeout=float(timeout_s),
             )

@@ -64,6 +64,13 @@ from websockets.frames import Frame as WsFrame, Opcode as WsOpcode
 
 from hackbot.core.models import Fact, Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_httpx_kwargs,
+    build_ssl_context,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.core.net import verify_resolved_host_public
 from hackbot.surfaces.web.dns_pin import create_pinned_async_transport, pinned_dns_context
@@ -696,7 +703,7 @@ class EphemeralWebScopeProxy:
         port: int = 0,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] | None = None,
-        upstream_verify_tls: bool = True,
+        upstream_transport: UpstreamTransportConfig | None = None,
     ) -> None:
         self._proxy = WebScopeProxy(
             store,
@@ -706,7 +713,7 @@ class EphemeralWebScopeProxy:
             port=port,
             allow_local_fixture_scope=allow_local_fixture_scope,
             dns_resolver=dns_resolver,
-            upstream_verify_tls=upstream_verify_tls,
+            upstream_transport=upstream_transport,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -788,8 +795,8 @@ class WebScopeProxy:
         port: int = 0,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] | None = None,
-        upstream_verify_tls: bool = True,
-        notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        upstream_transport: UpstreamTransportConfig | None = None,
+        notifier: Callable[[str, dict[str, Any]], Any] | None = None,
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
         reauth_coordinator: Any = None,
@@ -806,7 +813,9 @@ class WebScopeProxy:
         self.requested_port = port
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
-        self.upstream_verify_tls = upstream_verify_tls
+        self.upstream_transport: UpstreamTransportConfig = (
+            upstream_transport if upstream_transport is not None else cfg.upstream_transport()
+        )
         self.notifier: Callable[[str, dict[str, Any]], Any] = notifier or (
             lambda title, detail: dispatch_webhooks(cfg, title, detail, store=store)
         )
@@ -878,18 +887,27 @@ class WebScopeProxy:
         return proxy_env_vars(self.url, self.ca_bundle, allow_local_fixture_scope=self.allow_local_fixture_scope)
 
     async def start(self) -> dict[str, Any]:
-        self._client = httpx.AsyncClient(
-            transport=create_pinned_async_transport(
-                verify=self.upstream_verify_tls,
+        if self.upstream_transport.upstream_proxy is not None:
+            httpx_kwargs = build_httpx_kwargs(self.upstream_transport, always_ssl_context=True)
+            self._client = httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
+                cookies=_NoOpCookieJar(),
+                **httpx_kwargs,
+            )
+        else:
+            self._client = httpx.AsyncClient(
+                transport=create_pinned_async_transport(
+                    verify=build_ssl_context(self.upstream_transport),
+                    trust_env=False,
+                    allow_local_fixture_scope=self.allow_local_fixture_scope,
+                    dns_resolver=self.dns_resolver,
+                ),
+                follow_redirects=False,
+                timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
+                cookies=_NoOpCookieJar(),
                 trust_env=False,
-                allow_local_fixture_scope=self.allow_local_fixture_scope,
-                dns_resolver=self.dns_resolver,
-            ),
-            follow_redirects=False,
-            timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
-            cookies=_NoOpCookieJar(),
-            trust_env=False,
-        )
+            )
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
@@ -930,6 +948,7 @@ class WebScopeProxy:
         state_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(state_dir, 0o700)
         state_file = proxy_state_path(self.cfg, self.target_id)
+        upstream_summary = self.upstream_transport.safe_summary()
         info = {
             "ok": True,
             "target_id": self.target_id,
@@ -939,6 +958,7 @@ class WebScopeProxy:
             "ca_cert": str(self.ca.cert_path),
             "ca_bundle": str(self.ca_bundle),
             "allow_local_fixture_scope": self.allow_local_fixture_scope,
+            "upstream_transport": upstream_summary,
             "started_at": utc_now_iso(),
         }
         fd = os.open(state_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -947,9 +967,28 @@ class WebScopeProxy:
         os.chmod(state_file, 0o600)
         self.store.append_event(
             "web_proxy_started",
-            {"target_id": self.target_id, "proxy_url": self.url, "control_socket": str(self.control_socket_path), "pid": os.getpid()},
+            {
+                "target_id": self.target_id,
+                "proxy_url": self.url,
+                "control_socket": str(self.control_socket_path),
+                "pid": os.getpid(),
+                "upstream_transport": upstream_summary,
+            },
         )
-        log.info("web_proxy_started target=%s url=%s ctl=%s pid=%d", self.target_id, self.url, self.control_socket_path, os.getpid())
+        if not self.upstream_transport.upstream_verify_tls:
+            log.warning("web_proxy_insecure_tls target=%s upstream_verify_tls=False", self.target_id)
+            self.store.append_event(
+                "web_proxy_insecure_tls",
+                {"target_id": self.target_id, "upstream_transport": upstream_summary},
+            )
+        log.info(
+            "web_proxy_started target=%s url=%s ctl=%s pid=%d upstream_proxy=%s",
+            self.target_id,
+            self.url,
+            self.control_socket_path,
+            os.getpid(),
+            upstream_summary["upstream_proxy"],
+        )
         return info
 
     async def stop(self) -> None:
@@ -1174,7 +1213,35 @@ class WebScopeProxy:
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
             return False, f"scope_denied: {dec.reason}", []
+        target_host = (urlparse(url).hostname or "").strip().strip("[]")
+        if is_metadata_or_link_local_host(target_host):
+            reason = f"link-local/metadata host blocked: {target_host}"
+            self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": reason, "via": "proxy"})
+            return False, f"ssrf_denied: {reason}", []
         if not self.allow_local_fixture_scope:
+            if self.upstream_transport.uses_remote_proxy_dns:
+                if is_literal_private_or_metadata_host(target_host):
+                    reason = f"literal private/metadata host blocked: {target_host}"
+                    self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": reason, "via": "proxy"})
+                    return False, f"ssrf_denied: {reason}", []
+                proxy_hp = self.upstream_transport.proxy_host_port()
+                if proxy_hp is not None:
+                    proxy_host, proxy_port = proxy_hp
+                    try:
+                        if is_metadata_or_link_local_host(proxy_host):
+                            raise OSError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+                        getaddr = self.dns_resolver or socket.getaddrinfo
+                        infos = getaddr(proxy_host, proxy_port, type=socket.SOCK_STREAM)
+                        if not infos:
+                            raise OSError(f"DNS returned no addresses for upstream proxy host {proxy_host}")
+                        for info in infos:
+                            ip_str = str(info[4][0]).split("%", 1)[0]
+                            if is_metadata_or_link_local_host(ip_str):
+                                raise OSError(f"upstream proxy resolved to link-local/metadata IP {ip_str}")
+                    except Exception as exc:
+                        self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
+                        return False, f"ssrf_denied: {exc}", []
+                return True, "ok", []
             try:
                 ips = verify_resolved_host_public(url, resolver=self.dns_resolver)
             except Exception as exc:
@@ -2211,12 +2278,7 @@ class WebScopeProxy:
 
         up_ssl: ssl.SSLContext | None = None
         if is_tls_upstream:
-            if self.upstream_verify_tls:
-                up_ssl = ssl.create_default_context()
-            else:
-                up_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                up_ssl.check_hostname = False
-                up_ssl.verify_mode = ssl.CERT_NONE
+            up_ssl = build_ssl_context(self.upstream_transport)
 
         dial_host = ws_ips[0] if ws_ips else host
         try:

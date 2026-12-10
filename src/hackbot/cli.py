@@ -1578,6 +1578,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     px.add_argument("--host", default="127.0.0.1")
     px.add_argument("--port", type=int, default=18080, help="Bind port (default 18080; 0 for ephemeral)")
     px.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/local fixture targets")
+    px.add_argument("--upstream-proxy", default=None, help="Upstream proxy URL (http://, https://, socks5://, socks5h://)")
+    px.add_argument("--upstream-ca-bundle", default=None, help="Custom PEM CA bundle path for upstream TLS verification")
+    px.add_argument("--client-cert", default=None, help="Client PEM certificate path for upstream mTLS")
+    px.add_argument("--client-key", default=None, help="Client PEM private key path for upstream mTLS")
+    px.add_argument("--upstream-insecure-tls", action="store_true", help="Disable upstream TLS certificate verification (staging only)")
 
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
@@ -2042,7 +2047,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
 
         async def _serve_proxy() -> dict[str, Any]:
             from hackbot.core.notify import dispatch_webhooks
+            from hackbot.core.transport import UpstreamTransportConfig
 
+            transport = UpstreamTransportConfig(
+                upstream_proxy=args.upstream_proxy if args.upstream_proxy is not None else config.upstream_proxy,
+                upstream_ca_bundle=args.upstream_ca_bundle if args.upstream_ca_bundle is not None else config.upstream_ca_bundle,
+                client_cert=args.client_cert if args.client_cert is not None else config.client_cert,
+                client_key=args.client_key if args.client_key is not None else config.client_key,
+                client_key_password=config.client_key_password,
+                upstream_verify_tls=not bool(args.upstream_insecure_tls or config.upstream_insecure_tls),
+                upstream_proxy_dns=config.upstream_proxy_dns,
+            )
             proxy = proxy_mod.WebScopeProxy(
                 store,
                 config,
@@ -2050,10 +2065,13 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 host=str(args.host),
                 port=int(args.port),
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
+                upstream_transport=transport,
                 notifier=lambda title, detail: dispatch_webhooks(config, title, detail, store=store),
             )
+            from hackbot.core.transport import scrub_proxy_credentials_in_data
+
             info = await proxy.start()
-            print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)
+            print(json.dumps(scrub_proxy_credentials_in_data({**info, "env": proxy.env()}), sort_keys=True), flush=True)
             try:
                 await asyncio.Event().wait()
             except (KeyboardInterrupt, asyncio.CancelledError):
@@ -2681,9 +2699,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "coverage-hook":
             decision = _coverage_hook(args, cl.config, cl)
             if decision is not None:
-                sys.stdout.write(json.dumps(decision) + "\n")
+                from hackbot.core.transport import scrub_proxy_credentials_in_data
+
+                sys.stdout.write(json.dumps(scrub_proxy_credentials_in_data(decision)) + "\n")
             return 0
-        res = dispatch(args, cl)
+        from hackbot.core.transport import scrub_proxy_credentials_in_data
+
+        res = scrub_proxy_credentials_in_data(dispatch(args, cl))
         if args.cmd == "report" and getattr(args, "sub", None) == "export" and (not getattr(args, "output", None) or args.output == "-"):
             content = str(res.get("content", "")) if isinstance(res, dict) else ""
             sys.stdout.write(content)
@@ -2692,12 +2714,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
     except HbError as exc:
+        from hackbot.core.transport import scrub_proxy_credentials_in_data, scrub_proxy_credentials_in_text
+
         if isinstance(exc.payload, dict) and exc.payload.get("hint"):
-            sys.stderr.write(f"[hb] hint: {exc.payload['hint']}\n")
-        sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
+            sys.stderr.write(f"[hb] hint: {scrub_proxy_credentials_in_text(str(exc.payload['hint']))}\n")
+        err_obj = scrub_proxy_credentials_in_data(
+            {"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}
+        )
+        sys.stdout.write(safe_json_dumps(err_obj) + "\n")
         return 1
     except Exception as exc:  # pragma: no cover - defensive CLI JSON guarantee
-        sys.stdout.write(safe_json_dumps({"ok": False, "error": str(exc)}) + "\n")
+        from hackbot.core.transport import scrub_proxy_credentials_in_text
+
+        sys.stdout.write(safe_json_dumps({"ok": False, "error": scrub_proxy_credentials_in_text(str(exc))}) + "\n")
         return 1
 
 

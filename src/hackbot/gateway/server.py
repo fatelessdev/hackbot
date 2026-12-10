@@ -433,7 +433,12 @@ class GatewayHandler(V7Ops):
             resolver=lambda *a, **kw: self.dns_resolver(*a, **kw),
             clock=clock,
         )
-        self._http_pool = GatewayHttpPool(dns_cache=self._dns_cache, allow_local_fixture_scope=allow_local_fixture_scope, clock=clock)
+        self._http_pool = GatewayHttpPool(
+            dns_cache=self._dns_cache,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
+            clock=clock,
+        )
         self._native_exec = subprocess_runner is None
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
@@ -484,6 +489,7 @@ class GatewayHandler(V7Ops):
             timeout_s=self.config.http_timeout_seconds,
             resolved_ips=resolved_ips,
             allow_local_fixture_scope=self.allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
         )
 
     def _authenticate(self, raw_token: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -842,7 +848,7 @@ class GatewayHandler(V7Ops):
         req_t0 = time.perf_counter()
         while True:
             resolved_ips: list[str] | None = None
-            if not self.allow_local_fixture_scope:
+            if not self.allow_local_fixture_scope and not self.config.upstream_transport().uses_remote_proxy_dns:
                 try:
                     _, _, resolved_ips = self._dns_cache.resolve_url(cur_url, allow_local_fixture_scope=False)
                 except OSError as exc:

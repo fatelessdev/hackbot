@@ -113,6 +113,8 @@ _LOCAL_HOME_WIN_RE = re.compile(r"(?i)C:\\Users\\(?!operator(?:\\|$|[^A-Za-z0-9_
 _INTERNAL_PATH_RE = re.compile(r"(?:/opt/hb-tools|/var/flows|/tmp/hb-)[^\s\"'`<>]*")
 _FORM_KEY_RE = re.compile(r"^[A-Za-z0-9_.%\[\]-]+$")
 
+from hackbot.core.transport import scrub_proxy_credentials_in_text
+
 CREDENTIAL_HEADERS: frozenset[str] = frozenset({"authorization", "cookie", "proxy-authorization"})
 
 AUTH_DIGEST_SECRET_RE = _AUTH_DIGEST_RE
@@ -421,7 +423,7 @@ def _redact_home_paths(text: str) -> str:
 
 
 def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
-    out = text
+    out = scrub_proxy_credentials_in_text(text)
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
     out = _CARD_CANDIDATE_RE.sub(_redact_card_in_text, out)
