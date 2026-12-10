@@ -79,7 +79,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
     sinks = store.read_twin_sidecar(handle, "sinks")
     sessions = store.conn.execute(
-        "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
+        "SELECT actor_profile, status, cookies_json, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
         (target_id,),
     ).fetchall()
     from hackbot.surfaces.web.jwt_proto import describe_session_auth

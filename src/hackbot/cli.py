@@ -1226,15 +1226,16 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_t = jwt_sub.add_parser("tamper")
     jwt_t.add_argument("token", nargs="?", default=None)
     jwt_t.add_argument("--actor", default=None, help="Tamper JWT from a stored actor session (e.g. user_a)")
-    jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "claim"))
+    jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "x5u", "jwk", "claim"))
     jwt_t.add_argument("--claims-json", default=None)
     jwt_t.add_argument("--pubkey-file", default=None)
-    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku (defaults to latest hb oob probe)")
+    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku/x5u (defaults to latest hb oob probe)")
 
     pr_p = _add("proto", help="Offline Protobuf/gRPC wire decoder")
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
     pr_d = pr_sub.add_parser("decode")
-    pr_d.add_argument("data", help="Base64/hex payload or file path")
+    pr_d.add_argument("data", help="Base64/hex payload, file path, or flow_id")
+    pr_d.add_argument("--part", default="auto", choices=("auto", "request", "response"), help="Which flow body to decode when given a flow_id")
 
     # obs & evidence-index
     ob = _add("obs", help="List or inspect captured observations")
@@ -1589,7 +1590,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             jku_url=args.jku_url,
         )
     if cmd == "proto":
-        return cl.call("proto", action="decode", data=args.data)
+        return cl.call("proto", action="decode", data=args.data, part=args.part)
     if cmd == "obs":
         if args.sub == "jwt":
             return cl.call(

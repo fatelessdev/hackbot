@@ -749,7 +749,7 @@ def recommend_micro_skills(
     from hackbot.surfaces.web.jwt_proto import describe_session_auth
 
     sessions = store.conn.execute(
-        "SELECT actor_profile, headers_json, jwt_raw FROM sessions WHERE target_id=?",
+        "SELECT actor_profile, cookies_json, headers_json, jwt_raw FROM sessions WHERE target_id=?",
         (target_id,),
     ).fetchall()
     jwt_actors = [str(s["actor_profile"]) for s in sessions if describe_session_auth(s).get("auth_kind") == "jwt"]

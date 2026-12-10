@@ -20,6 +20,7 @@ redirect hop, and WebSocket upgrade:
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import contextlib
 import datetime as dt
@@ -787,6 +788,8 @@ class WebScopeProxy:
         fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
         body_text = resp_body.decode("utf-8", errors="replace")
         req_text = req_body.decode("utf-8", errors="replace") if req_body else None
+        req_b64 = base64.b64encode(req_body).decode("ascii") if req_body else None
+        resp_b64 = base64.b64encode(resp_body).decode("ascii") if resp_body else None
         ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
         with gzip.open(fpath, "wt", encoding="utf-8") as gz:
             gz.write(
@@ -800,8 +803,10 @@ class WebScopeProxy:
                         "content_type": ct,
                         "request_headers": req_headers,
                         "request_body": req_text,
+                        "request_body_b64": req_b64,
                         "response_headers": resp_headers,
                         "response_body": body_text,
+                        "response_body_b64": resp_b64,
                     },
                     ensure_ascii=True,
                 )

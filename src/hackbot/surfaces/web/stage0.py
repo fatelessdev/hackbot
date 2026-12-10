@@ -35,6 +35,7 @@ from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_is
 from hackbot.surfaces.web import html_forms, js_intel
 from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
 from hackbot.surfaces.web.driver import compile_surface_dossier
+from hackbot.surfaces.web.evidence_index import merge_evidence_index
 from hackbot.surfaces.web.scope import ScopeChecker
 
 if TYPE_CHECKING:
@@ -666,12 +667,24 @@ def collect_live_stage0(
             dest = js_dir / fname
             dest.write_text(body, encoding="utf-8", errors="replace")
             entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
-            map_resp = _safe_http_get(js_u + ".map")
-            if map_resp and int(map_resp.get("status") or 0) == 200:
-                map_body = str(map_resp.get("body") or "")
-                if map_body.strip().startswith("{"):
-                    (js_dir / (fname + ".map")).write_text(map_body, encoding="utf-8", errors="replace")
+            resolved_map = js_intel.resolve_sourcemap(
+                js_u,
+                body,
+                resp.get("headers") if isinstance(resp.get("headers"), dict) else {},
+                checker=checker,
+                verify_public=None if allow_local_fixture_scope else _verify_host_public,
+            )
+            if resolved_map is not None:
+                if resolved_map["kind"] == "inline":
+                    (js_dir / (fname + ".map")).write_text(resolved_map["map_body"], encoding="utf-8", errors="replace")
                     entry["source_map"] = True
+                elif resolved_map["kind"] == "url":
+                    map_resp = _safe_http_get(resolved_map["url"])
+                    if map_resp and int(map_resp.get("status") or 0) == 200:
+                        map_body = str(map_resp.get("body") or "")
+                        if map_body.strip().startswith("{"):
+                            (js_dir / (fname + ".map")).write_text(map_body, encoding="utf-8", errors="replace")
+                            entry["source_map"] = True
             mirrored_js.append(entry)
 
     # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
@@ -756,27 +769,28 @@ def collect_live_stage0(
         store.merge_twin_sidecar(handle, "sinks", sinks)
 
     idx_path = shared / "evidence-index.json"
-    idx_payload = {
-        "generated_at": utc_now_iso(),
-        "target_id": target_id,
-        "llm_tokens_used": 0,
-        "network_enabled": enable_network,
-        "hosts": discovered_hosts[:100],
-        "live_hosts": live_hosts[:50],
-        "tech_stack": tech_stack,
-        "routes": discovered_routes[:200],
-        "forms_count": len(merged_forms),
-        "forms_path": str(forms_path),
-        "graphql_ops": gql_ops[:100],
-        "sinks": sinks[:100],
-        "well_known_hits": well_known_hits,
-        "browser_pages": browser_pages,
-        "mirrored_js": mirrored_js,
-        "sourcemaps_unpacked": sourcemaps_unpacked,
-        "jsluice_urls": jsluice_urls[:100],
-        "unknowns": unknowns[:40],
-    }
-    idx_path.write_text(json.dumps(idx_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+    merge_evidence_index(
+        idx_path,
+        {
+            "target_id": target_id,
+            "llm_tokens_used": 0,
+            "network_enabled": enable_network,
+            "hosts": discovered_hosts[:100],
+            "live_hosts": live_hosts[:50],
+            "tech_stack": tech_stack,
+            "routes": discovered_routes[:200],
+            "forms_count": len(merged_forms),
+            "forms_path": str(forms_path),
+            "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
+            "sinks": sinks[:100],
+            "well_known_hits": well_known_hits,
+            "browser_pages": browser_pages,
+            "mirrored_js": mirrored_js,
+            "sourcemaps_unpacked": sourcemaps_unpacked,
+            "jsluice_urls": jsluice_urls[:100],
+            "unknowns": unknowns[:40],
+        },
+    )
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
     store.append_event(

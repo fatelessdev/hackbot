@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.surfaces.web import html_forms, js_intel, schema
+from hackbot.surfaces.web.evidence_index import merge_evidence_index
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -114,14 +115,17 @@ def materialize_site_repo(
                 unknowns.append(f"unparseable source map {sm.name}: {exc}")
 
         # 2. Copy decompiled/unbundled JS & detect obfuscated chunks -> explicit unknowns[]!
+        # Exclude Stage-0 / js_decompile `*-src/` unpacked sourcemap directories so sourcemap
+        # sources are stored ONLY once under `src/sourcemap-recovered/` and never double-counted.
         decompiled = js_dir / "decompiled"
-        search_roots = [decompiled] if decompiled.is_dir() else [js_dir]
-        for root in search_roots:
-            for f in sorted(root.rglob("*")):
+        if decompiled.is_dir():
+            for f in sorted(decompiled.rglob("*")):
                 if not f.is_file():
                     continue
+                rel = f.relative_to(decompiled)
+                if any(part.endswith("-src") for part in rel.parts[:-1]):
+                    continue
                 if f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".jsx"):
-                    rel = f.relative_to(root)
                     dest = src_unb / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     text = f.read_text(encoding="utf-8", errors="replace")
@@ -134,15 +138,25 @@ def materialize_site_repo(
                     shutil.copy2(f, dest)
                     wasm_files.append(str(dest))
 
-        # Also copy top-level JS files when `decompiled/` only had sourcemaps
-        for f in sorted(js_dir.glob("*.js")):
-            dest = src_unb / f.name
-            if not dest.exists():
-                text = f.read_text(encoding="utf-8", errors="replace")
-                dest.write_text(text, encoding="utf-8")
-                unbundled_files.append(str(dest))
-                if _OBFUSCATED_RE.search(text):
-                    unknowns.append(f"obfuscated JS chunk detected in {f.name} (static recovery partial)")
+        # Always copy top-level `.js`, `.mjs`, `.cjs`, and `.wasm` assets from `<shared>/js/`
+        # (even when `<shared>/js/decompiled/` exists).
+        for f in sorted(js_dir.iterdir()):
+            if not f.is_file():
+                continue
+            suf = f.suffix.lower()
+            if suf in (".js", ".mjs", ".cjs"):
+                dest = src_unb / f.name
+                if not dest.exists():
+                    text = f.read_text(encoding="utf-8", errors="replace")
+                    dest.write_text(text, encoding="utf-8")
+                    unbundled_files.append(str(dest))
+                    if _OBFUSCATED_RE.search(text):
+                        unknowns.append(f"obfuscated JS chunk detected in {f.name} (static recovery partial)")
+            elif f.name.endswith(".wasm.dcmp") or suf == ".wasm":
+                dest = src_wasm / f.name
+                if not dest.exists():
+                    shutil.copy2(f, dest)
+                    wasm_files.append(str(dest))
 
     # 3. Extract GraphQL schema, routes, and grouped observations into `site-repo/api/`
     gql_ops: list[dict[str, str]] = []
@@ -245,15 +259,16 @@ def materialize_site_repo(
     }
     (repo / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    evidence_index = {
-        "generated_at": utc_now_iso(),
+    evidence_patch = {
+        "target_id": target_id,
+        "hosts": hosts,
         "routes": routes[:100],
         "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
         "whitebox_leads": findings[:100],
         "unknowns": unknowns,
     }
-    (repo / "evidence-index.json").write_text(json.dumps(evidence_index, indent=2), encoding="utf-8")
-    (shared / "evidence-index.json").write_text(json.dumps(evidence_index, indent=2), encoding="utf-8")
+    merged_index = merge_evidence_index(shared / "evidence-index.json", evidence_patch)
+    merge_evidence_index(repo / "evidence-index.json", merged_index)
 
     attack_targets_path = write_attack_targets_md(shared, findings, unknowns, ssr_fallback=ssr_fallback)
 
