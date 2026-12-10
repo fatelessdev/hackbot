@@ -664,8 +664,9 @@ def test_workflow_breaker_refuses_self_lockout_and_respects_rate_limit(
         allow_local_fixture_scope=True,
         notifier=lambda *a: None,
     )
-    r1 = gw._execute_scoped_http({"role": "web_deep", "target_id": tid}, tid, "user_a", "GET", f"{base_url}/api/orders/ord_1")
-    r2 = gw._execute_scoped_http({"role": "web_deep", "target_id": tid}, tid, "user_a", "GET", f"{base_url}/api/orders/ord_2")
+    run_row = dict(store.get_run("run_rl") or {})
+    r1 = gw._execute_scoped_http(run_row, tid, "user_a", "GET", f"{base_url}/api/orders/ord_1")
+    r2 = gw._execute_scoped_http(run_row, tid, "user_a", "GET", f"{base_url}/api/orders/ord_2")
     assert r1["ok"] is True
     assert r2["ok"] is False and r2["error"] == "host_rate_limit"
     _ = tok
