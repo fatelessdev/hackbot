@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Split `ScopeChecker` Blocklists & Host-Level `CONNECT` Validation in `WebScopeProxy`
+- **Root Cause & Primary Evidence:**
+  1. `WebScopeProxy._handle_connect` (`src/hackbot/surfaces/web/proxy.py`) probed a synthetic root URL `https://{host}/` via `ScopeChecker.check_url` before TLS setup, causing `_entry_matches` (`src/hackbot/surfaces/web/scope.py`) to reject every path-scoped HTTPS scope entry with HTTP 403 before decrypted requests could reach `_forward_http`.
+  2. `ScopeChecker.check_url` enforced a single `HARDCODED_BLOCKED_HOSTS` tuple unconditionally before `self.include`, blocking explicitly approved cloud, CDN, and SSO targets alongside cloud metadata endpoints.
+- **Changes Applied:**
+  1. **Split Blocklists & `check_host` (`src/hackbot/surfaces/web/scope.py`):** Replaced `HARDCODED_BLOCKED_HOSTS` with `METADATA_BLOCKED_HOSTS` (unconditionally blocked first, even if explicitly included or `allow_local_fixture=True`) and `THIRD_PARTY_BLOCKED_HOSTS` (overridable only by an exact non-wildcard host in `self.include`, never by wildcards like `*.amazonaws.com`). Extracted `_parse_entry` from `_entry_matches` and added `ScopeChecker.check_host` to validate non-empty hosts, private IPs, metadata hosts, third-party blocklist rules, host-only exclusions, and host matches in `self.include` without checking request paths.
+  2. **Host-Level `CONNECT` Check (`src/hackbot/surfaces/web/proxy.py`):** Added `host_only: bool = False` to `WebScopeProxy._check_scope_and_ssrf` (calling `self.checker.check_host` when `True` while keeping `_verify_host_public` active) and passed `host_only=True` in `_handle_connect`. `_forward_http` continues calling `_check_scope_and_ssrf(url)` for full path scope, path exclusions, and `blocked_paths` enforcement on every decrypted HTTPS request.
+  3. **Tests (`tests/core/test_store_and_scope.py`, `tests/web/test_web_proxy.py`):** Added unit tests for `check_host`, path-scoped inclusions, host vs. path exclusions, exact cloud/SSO inclusions, wildcard rejections, and unconditional metadata blocks, plus an end-to-end HTTPS proxy test verifying HTTP 200 on allowed paths and HTTP 403 on root and excluded paths without hitting upstream.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `pytest tests/core/test_store_and_scope.py tests/web/test_web_proxy.py tests/web/test_intake_and_scope.py tests/gateway/test_gateway_web.py tests/test_architecture_boundaries.py tests/test_spec_parity.py -k "not test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding"` passed (`58 passed`, `0 failed` on Python 3.12; `test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding` requires Python 3.14 stdlib `compression.zstd`).
+  - **FAIL:** Any path-scoped HTTPS target failing `CONNECT`, any out-of-scope or excluded HTTPS path reaching upstream, any wildcard bypassing `THIRD_PARTY_BLOCKED_HOSTS`, or any metadata host bypassing `METADATA_BLOCKED_HOSTS`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

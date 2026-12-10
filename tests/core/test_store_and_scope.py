@@ -107,3 +107,84 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
     bad_h1, _ = validate_researcher_alias("dashi@gmail.com", "hackerone", "dashi")
     assert not bad_h1
 
+
+def test_scope_checker_check_host_and_split_blocklists() -> None:
+    # 1. Path-scoped inclusions and host-only vs path-scoped exclusions
+    scope_paths = {
+        "include": ["https://app.example.com/api/v1", "portal.example.com/v2/*"],
+        "exclude": ["billing.example.com", "https://app.example.com/api/v1/admin"],
+        "blocked_paths": [],
+    }
+    checker = ScopeChecker(scope_paths, compute_scope_hash(scope_paths))
+
+    assert not checker.check_host("").allowed
+    assert not checker.check_host("   ").allowed
+    assert not checker.check_host("127.0.0.1").allowed
+    assert not checker.check_host("10.0.0.5").allowed
+
+    # Path-scoped include allows host CONNECT, then check_url enforces paths
+    assert checker.check_host("app.example.com").allowed
+    assert checker.check_host("portal.example.com").allowed
+    assert checker.check_url("https://app.example.com/api/v1/orders").allowed
+    assert not checker.check_url("https://app.example.com/").allowed
+    assert not checker.check_url("https://app.example.com/other").allowed
+    assert checker.check_url("https://portal.example.com/v2/home").allowed
+    assert not checker.check_url("https://portal.example.com/").allowed
+
+    # Host-only exclusion rejects CONNECT immediately; path-scoped exclusion allows CONNECT and blocks in check_url
+    assert not checker.check_host("billing.example.com").allowed
+    assert checker.check_host("app.example.com").allowed
+    assert not checker.check_url("https://app.example.com/api/v1/admin").allowed
+    assert not checker.check_url("https://app.example.com/api/v1/admin/users").allowed
+
+    # 2. Exact non-wildcard cloud/CDN/SSO host in include overrides THIRD_PARTY_BLOCKED_HOSTS
+    scope_cloud = {
+        "include": [
+            "mybucket.s3.amazonaws.com",
+            "https://mytenant.okta.com/app/custom",
+            "accounts.google.com",
+        ],
+        "exclude": [],
+        "blocked_paths": [],
+    }
+    cloud_checker = ScopeChecker(scope_cloud, compute_scope_hash(scope_cloud))
+    assert cloud_checker.check_host("mybucket.s3.amazonaws.com").allowed
+    assert cloud_checker.check_url("https://mybucket.s3.amazonaws.com/key").allowed
+    assert not cloud_checker.check_host("otherbucket.s3.amazonaws.com").allowed
+    assert not cloud_checker.check_url("https://otherbucket.s3.amazonaws.com/key").allowed
+
+    assert cloud_checker.check_host("mytenant.okta.com").allowed
+    assert cloud_checker.check_url("https://mytenant.okta.com/app/custom/login").allowed
+    assert not cloud_checker.check_url("https://mytenant.okta.com/other").allowed
+    assert not cloud_checker.check_host("other.okta.com").allowed
+
+    assert cloud_checker.check_host("accounts.google.com").allowed
+    assert cloud_checker.check_url("https://accounts.google.com/o/oauth2/auth").allowed
+
+    # 3. Broad wildcards in include MUST NOT override THIRD_PARTY_BLOCKED_HOSTS
+    scope_wild = {
+        "include": ["*.amazonaws.com", "*.okta.com", "*-prod.cloudfront.net"],
+        "exclude": [],
+        "blocked_paths": [],
+    }
+    wild_checker = ScopeChecker(scope_wild, compute_scope_hash(scope_wild))
+    assert not wild_checker.check_host("mybucket.s3.amazonaws.com").allowed
+    assert not wild_checker.check_url("https://mybucket.s3.amazonaws.com/key").allowed
+    assert not wild_checker.check_host("mytenant.okta.com").allowed
+    assert not wild_checker.check_url("https://mytenant.okta.com/").allowed
+    assert not wild_checker.check_host("edge-prod.cloudfront.net").allowed
+    assert not wild_checker.check_url("https://edge-prod.cloudfront.net/asset.js").allowed
+
+    # 4. METADATA_BLOCKED_HOSTS always block unconditionally, even if explicitly included or allow_local_fixture=True
+    scope_meta = {
+        "include": ["169.254.169.254", "metadata.google.internal", "metadata.goog"],
+        "exclude": [],
+        "blocked_paths": [],
+    }
+    for allow_local in (False, True):
+        meta_checker = ScopeChecker(scope_meta, compute_scope_hash(scope_meta), allow_local_fixture=allow_local)
+        for meta_host in ("169.254.169.254", "metadata.google.internal", "metadata.goog"):
+            assert not meta_checker.check_host(meta_host).allowed
+            assert not meta_checker.check_url(f"http://{meta_host}/latest/meta-data/").allowed
+
+
