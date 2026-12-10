@@ -381,3 +381,44 @@ def test_refresh_and_remove_stay_inside_the_work_root(tmp_path: Path, target: tu
     assert wc.remove(work, work_root=root) and not work.exists()
     assert (outside / "keep.txt").exists() and src.exists()
     assert wc.remove(work, work_root=root) is False
+
+
+def test_head_shas_isolates_malicious_config_and_supports_worktrees_and_sha256(tmp_path: Path) -> None:
+    # 1. Standard repo + linked gitfile worktree, then inject malicious .git/config payloads
+    repo = tmp_path / "malicious"
+    sha = init_repo(repo, {"README.md": "hello\n"})
+    wt = tmp_path / "linked-wt"
+    git(repo, "worktree", "add", "-q", "-b", "wt-branch", str(wt))
+    write(wt, "wt.txt", "worktree commit\n")
+    git(wt, "add", "wt.txt")
+    git(wt, "commit", "-q", "-m", "wt commit")
+    wt_sha = git(wt, "rev-parse", "HEAD")
+    assert (wt / ".git").is_file()
+
+    canary_fs = tmp_path / "canary_fsmonitor"
+    canary_sub = tmp_path / "canary_submodule"
+    canary_flt = tmp_path / "canary_filter"
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(
+            f"\n[core]\n\tfsmonitor = touch {canary_fs}\n"
+            f"[submodule \"x\"]\n\tupdate = !touch {canary_sub}\n"
+            f"[filter \"evil\"]\n\tsmudge = touch {canary_flt}\n"
+        )
+    assert wc.head_shas(repo) == {"": sha}
+    assert wc.head_shas(wt) == {"": wt_sha}
+    assert not canary_fs.exists() and not canary_sub.exists() and not canary_flt.exists()
+
+    # 3. SHA-256 repository with malicious .git/config
+    sha256_repo = tmp_path / "sha256-repo"
+    sha256_repo.mkdir()
+    git(sha256_repo, "init", "--object-format=sha256", "-q", "-b", "main")
+    write(sha256_repo, "a.txt", "sha256\n")
+    git(sha256_repo, "add", "a.txt")
+    git(sha256_repo, "commit", "-q", "-m", "sha256 init")
+    sha256_head = git(sha256_repo, "rev-parse", "HEAD")
+    assert len(sha256_head) == 64
+    canary_sha256 = tmp_path / "canary_sha256"
+    with (sha256_repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n[core]\n\tfsmonitor = touch {canary_sha256}\n")
+    assert wc.head_shas(sha256_repo) == {"": sha256_head}
+    assert not canary_sha256.exists()
