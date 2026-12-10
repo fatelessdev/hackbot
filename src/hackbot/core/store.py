@@ -366,15 +366,50 @@ CREATE TABLE IF NOT EXISTS oob_hits (
     source_reason TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS workflows (
-    workflow_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS workflow_graphs (
+    graph_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    name TEXT NOT NULL DEFAULT '',
-    actor TEXT NOT NULL DEFAULT 'user_a',
-    steps_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'recorded',
+    name TEXT NOT NULL,
+    actors_json TEXT NOT NULL,
+    status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_nodes (
+    node_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL,
+    flow_id TEXT NOT NULL,
+    actor_profile TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path_shape TEXT NOT NULL,
+    url TEXT NOT NULL,
+    request_template_json TEXT NOT NULL,
+    readback_hint_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_edges (
+    edge_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    src_node_id TEXT NOT NULL REFERENCES workflow_nodes(node_id) ON DELETE CASCADE,
+    dst_node_id TEXT NOT NULL REFERENCES workflow_nodes(node_id) ON DELETE CASCADE,
+    edge_kind TEXT NOT NULL CHECK (edge_kind IN ('dataflow_id','csrf_token','etag_version','cookie_state','role_handoff')),
+    artifact_class TEXT NOT NULL,
+    src_locator TEXT NOT NULL,
+    dst_locator TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_breaks (
+    break_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    mutation_kind TEXT NOT NULL,
+    violated_edge_id TEXT,
+    actor_sequence_json TEXT NOT NULL,
+    proof_flow_ids_json TEXT NOT NULL,
+    readback_before_sig TEXT NOT NULL,
+    readback_after_sig TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS handoffs (
@@ -398,14 +433,18 @@ CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
 -- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
 -- order for same-second ts ties) with no temp B-tree.
-CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
-    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
+DROP INDEX IF EXISTS idx_obs_mutation_2xx;  -- superseded by the cross-actor 2xx/3xx window (PR #69)
+CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx_3xx ON observations(target_id, ts)
+    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 400;
 CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_probe ON oob_hits(probe_id);
-CREATE INDEX IF NOT EXISTS idx_workflows_target ON workflows(target_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_graphs_target ON workflow_graphs(target_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
 """
 
@@ -1740,40 +1779,165 @@ class HuntStore:
             args.append(target_id)
         return self._all(sql + " ORDER BY received_at ASC", args)
 
-    # ------------------------------------------------- v8 Workflows (Add-On A)
-    def upsert_workflow(
+    # ------------------------------------------------- v8 Workflow Provenance DAGs (Add-On A)
+    def upsert_workflow_graph(
         self,
         *,
         target_id: str,
         name: str,
-        actor: str,
-        steps: list[dict[str, Any]],
-        workflow_id: str | None = None,
-        status: str = "recorded",
+        actors: list[str],
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        graph_id: str | None = None,
+        status: str = "detected",
     ) -> str:
-        wid = workflow_id or new_ulid("wf_")
+        gid = graph_id or new_ulid("wfg_")
         now = utc_now_iso()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO workflow_graphs(graph_id, target_id, name, actors_json, status, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(graph_id) DO UPDATE SET
+                    name=excluded.name,
+                    actors_json=excluded.actors_json,
+                    status=excluded.status,
+                    updated_at=excluded.updated_at
+                """,
+                (gid, target_id, name, safe_json_dumps(actors), status, now, now),
+            )
+            self.conn.execute("DELETE FROM workflow_edges WHERE graph_id=?", (gid,))
+            self.conn.execute("DELETE FROM workflow_nodes WHERE graph_id=?", (gid,))
+            for node in nodes:
+                self.conn.execute(
+                    """
+                    INSERT INTO workflow_nodes(
+                        node_id, graph_id, step_index, flow_id, actor_profile,
+                        method, path_shape, url, request_template_json, readback_hint_json
+                    )
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(node["node_id"]),
+                        gid,
+                        int(node["step_index"]),
+                        str(node["flow_id"]),
+                        str(node["actor_profile"]),
+                        str(node["method"]),
+                        str(node["path_shape"]),
+                        str(node["url"]),
+                        safe_json_dumps(node.get("request_template") or {}),
+                        safe_json_dumps(node.get("readback_hint") or {}),
+                    ),
+                )
+            for edge in edges:
+                self.conn.execute(
+                    """
+                    INSERT INTO workflow_edges(
+                        edge_id, graph_id, src_node_id, dst_node_id,
+                        edge_kind, artifact_class, src_locator, dst_locator
+                    )
+                    VALUES (?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(edge["edge_id"]),
+                        gid,
+                        str(edge["src_node_id"]),
+                        str(edge["dst_node_id"]),
+                        str(edge["edge_kind"]),
+                        str(edge["artifact_class"]),
+                        str(edge["src_locator"]),
+                        str(edge["dst_locator"]),
+                    ),
+                )
+        return gid
+
+    def update_workflow_graph_status(self, graph_id: str, status: str) -> None:
         self.conn.execute(
-            """
-            INSERT INTO workflows(workflow_id, target_id, name, actor, steps_json, status, created_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(workflow_id) DO UPDATE SET
-                name=excluded.name,
-                actor=excluded.actor,
-                steps_json=excluded.steps_json,
-                status=excluded.status,
-                updated_at=excluded.updated_at
-            """,
-            (wid, target_id, name, actor, safe_json_dumps(steps), status, now, now),
+            "UPDATE workflow_graphs SET status=?, updated_at=? WHERE graph_id=?",
+            (status, utc_now_iso(), graph_id),
         )
         self.conn.commit()
-        return wid
 
-    def get_workflow(self, workflow_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM workflows WHERE workflow_id=?", (workflow_id,))
+    def get_workflow_graph(self, graph_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM workflow_graphs WHERE graph_id=?", (graph_id,))
+        if row is None:
+            return None
+        nodes = [dict(r) for r in self.list_workflow_nodes(graph_id)]
+        edges = [dict(r) for r in self.list_workflow_edges(graph_id)]
+        breaks = [dict(r) for r in self.list_workflow_breaks(graph_id)]
+        out = dict(row)
+        out["actors"] = safe_json_loads(row["actors_json"], [])
+        out["nodes"] = nodes
+        out["edges"] = edges
+        out["breaks"] = breaks
+        return out
 
-    def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
-        return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
+    def list_workflow_graphs(self, target_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_graphs WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
+
+    def list_workflow_nodes(self, graph_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_nodes WHERE graph_id=? ORDER BY step_index ASC", (graph_id,))
+
+    def list_workflow_edges(self, graph_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_edges WHERE graph_id=? ORDER BY rowid ASC", (graph_id,))
+
+    def insert_workflow_break(
+        self,
+        *,
+        graph_id: str,
+        mutation_kind: str,
+        violated_edge_id: str | None,
+        actor_sequence: list[str],
+        proof_flow_ids: list[str],
+        readback_before_sig: str,
+        readback_after_sig: str,
+        break_id: str | None = None,
+    ) -> str:
+        bid = break_id or new_ulid("wfb_")
+        self.conn.execute(
+            """
+            INSERT INTO workflow_breaks(
+                break_id, graph_id, mutation_kind, violated_edge_id,
+                actor_sequence_json, proof_flow_ids_json,
+                readback_before_sig, readback_after_sig, created_at
+            )
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                bid,
+                graph_id,
+                mutation_kind,
+                violated_edge_id,
+                safe_json_dumps(actor_sequence),
+                safe_json_dumps(proof_flow_ids),
+                readback_before_sig,
+                readback_after_sig,
+                utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return bid
+
+    def list_workflow_breaks(
+        self,
+        graph_id: str | None = None,
+        *,
+        target_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        if graph_id is not None:
+            return self._all("SELECT * FROM workflow_breaks WHERE graph_id=? ORDER BY created_at ASC", (graph_id,))
+        if target_id is not None:
+            return self._all(
+                """
+                SELECT wb.* FROM workflow_breaks wb
+                JOIN workflow_graphs wg ON wg.graph_id = wb.graph_id
+                WHERE wg.target_id=?
+                ORDER BY wb.created_at ASC
+                """,
+                (target_id,),
+            )
+        return self._all("SELECT * FROM workflow_breaks ORDER BY created_at ASC")
 
     def _resolve_caller_wave(self, *, run_id: str | None = None, caller_wave: int | None = None) -> int | None:
         if caller_wave is not None:
@@ -1862,9 +2026,9 @@ class HuntStore:
             lines.append("CANDIDATES: " + "; ".join(f"#{c['cand_id']}[{c['status']}] {str(c['title'])[:48]}" for c in cands[:10]))
         else:
             lines.append("CANDIDATES: none filed yet (file proved bugs immediately via hb candidate add + hb verdict)")
-        wfs = self.list_workflows(target_id)
+        wfs = self.list_workflow_graphs(target_id)
         if wfs:
-            lines.append("WORKFLOWS: " + ", ".join(f"{w['workflow_id']}({w['name']})" for w in wfs[:5]))
+            lines.append("WORKFLOWS: " + ", ".join(f"{w['graph_id']}({w['name']})" for w in wfs[:5]))
         probes = self.list_oob_probes(target_id)
         if probes:
             hits = self.list_oob_hits(target_id=target_id)

@@ -24,6 +24,9 @@ SECURITY_HEADER_NAMES: frozenset[str] = frozenset(
         "content-type",
         "location",
         "set-cookie",
+        "etag",
+        "x-csrf-token",
+        "x-xsrf-token",
         "access-control-allow-origin",
         "access-control-allow-credentials",
         "access-control-allow-methods",
@@ -146,8 +149,28 @@ _TRIVIAL_REFLECT_VALUES: frozenset[str] = frozenset(
 )
 
 _ID_KEY_RE = re.compile(
-    r"^(?:id|uuid|slug|(?:[a-z]+_)?(?:id|uuid|slug)|(?:org|project|team|workspace|account|user|tenant|invoice|order|invite|document|file|member|role)Id)$"
+    r"^(?:id|uuid|slug|(?:[a-z][a-z0-9]*_)?(?:id|uuid|slug)|(?:org|project|team|workspace|account|user|tenant|invoice|order|invite|document|file|member|role|draft|request|approval|checkout|payment|ticket|session|workflow)Id)$"
 )
+_CSRF_KEY_RE = re.compile(r"(?i)^(?:x_?)?(?:csrf|xsrf|anti_?forgery|state_?token|nonce|approval_?token|invite_?token)(?:_?token)?$")
+_ETAG_KEY_RE = re.compile(r"(?i)^(?:etag|e_tag|version_?tag|revision_?tag|concurrency_?token)$")
+_UUID_VAL_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_ULID_VAL_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+_NUMERIC_ID_RE = re.compile(r"^\d{4,}$")
+_HIGH_ENTROPY_TOKEN_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9._~+/=-]{8,}$|^[0-9a-fA-F]{12,}$")
+_PREFIXED_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{1,15}_[A-Za-z0-9_-]{2,}$")
+_TRIVIAL_ARTIFACT_VALUES: frozenset[str] = frozenset(
+    {
+        "true", "false", "null", "none", "ok", "yes", "no", "error", "success", "failed",
+        "draft", "paid", "pending", "approved", "rejected", "finalized", "completed", "cancelled",
+        "active", "inactive", "open", "closed", "done", "user", "admin", "staff", "guest", "unauth",
+        "order", "orders", "item", "items", "data", "status", "result", "value", "type", "kind",
+    }
+)
+_COOKIE_ATTR_NAMES: frozenset[str] = frozenset(
+    {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "priority", "partitioned"}
+)
+_RESP_CSRF_HEADERS: frozenset[str] = frozenset({"x-csrf-token", "x-xsrf-token"})
+_REQ_CSRF_HEADERS: frozenset[str] = frozenset({"x-csrf-token", "x-xsrf-token"})
 _SESSION_COOKIE_RE = re.compile(r"(?:^|[\s;,])(session|sess|sid|token|auth|jwt|csrf|access_token)=", re.I)
 _NOOP_ZERO_KEYS = ("affected", "updated", "deleted", "modified", "count", "rowsAffected", "changed")
 
@@ -282,65 +305,302 @@ def parse_markdown_submission(file_path: str | Path) -> dict[str, Any]:
     return meta
 
 
-def extract_auto_ids(status: int, body: str, content_type: str | None = None) -> list[dict[str, str]]:
-    """Passively extract created/returned entity IDs from 200/201 JSON/GraphQL, SSE, and 101 WebSocket payloads."""
-    if status not in (101, 200, 201) or not body:
-        return []
-    ct = (content_type or "").lower()
-    stripped = body.lstrip()
-    parsed_roots: list[Any] = []
-    if "text/event-stream" in ct or status == 101:
-        for raw_ln in body.splitlines():
-            ln = raw_ln.strip()
-            if ln.startswith("data:"):
-                ln = ln[5:].strip()
-            if ln.startswith(("{", "[")):
-                try:
-                    parsed_roots.append(json.loads(ln))
-                except (ValueError, TypeError):
-                    continue
-            if len(parsed_roots) >= 20:
-                break
-    else:
-        if ct and "json" not in ct and not stripped.startswith(("{", "[")):
-            return []
-        if not stripped.startswith(("{", "[")):
-            return []
-        try:
-            parsed_roots.append(json.loads(body))
-        except (ValueError, TypeError):
-            return []
-    if not parsed_roots:
-        return []
+def normalize_artifact_value(value: str, *, artifact_class: str = "dataflow_id") -> str:
+    """Normalize an artifact value for exact producer-to-consumer matching."""
+    v = str(value or "").strip()
+    if artifact_class == "etag_version":
+        if v.startswith(("W/", "w/")):
+            v = v[2:].strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1].strip()
+    return v
 
+
+def is_matchable_artifact_value(value: str, *, artifact_class: str = "dataflow_id", explicit_key: bool = False) -> bool:
+    """Return True only for structured values that meet minimum length (>= 4) or typed ID/token patterns."""
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 256:
+        return False
+    norm = normalize_artifact_value(raw, artifact_class=artifact_class)
+    if not norm or norm.lower() in _TRIVIAL_ARTIFACT_VALUES:
+        return False
+    if artifact_class == "etag_version":
+        # ETags are explicitly typed header values (e.g. `"v1-abc"` or `"v1"` with quotes len >= 4).
+        return len(norm) >= 2 and (len(raw) >= 4 or len(norm) >= 4)
+    if len(norm) < 4:
+        return False
+    if _UUID_VAL_RE.match(norm) or _ULID_VAL_RE.match(norm) or _NUMERIC_ID_RE.match(norm):
+        return True
+    if _PREFIXED_ID_RE.match(norm) or _HIGH_ENTROPY_TOKEN_RE.match(norm):
+        return True
+    if artifact_class in ("csrf_token", "cookie_state"):
+        return len(norm) >= 4
+    if explicit_key and len(norm) >= 4:
+        return True
+    return False
+
+
+def _parse_set_cookie_pairs(raw_header: str) -> list[tuple[str, str]]:
+    """Parse one or more Set-Cookie header values into (cookie_name, cookie_value) pairs."""
+    pairs: list[tuple[str, str]] = []
+    if not raw_header:
+        return pairs
+    # Split multiple Set-Cookie headers joined by newline or comma (avoiding commas inside Expires=Day, DD ...)
+    parts = re.split(r"\r?\n|,(?=\s*[A-Za-z0-9_.-]+=)", raw_header)
+    for part in parts:
+        first = part.split(";", 1)[0].strip()
+        if "=" not in first:
+            continue
+        k, v = first.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k or k.lower() in _COOKIE_ATTR_NAMES:
+            continue
+        pairs.append((k, v))
+    return pairs
+
+
+def _parse_cookie_header_pairs(raw_header: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if not raw_header:
+        return pairs
+    for chunk in raw_header.split(";"):
+        chunk = chunk.strip()
+        if "=" not in chunk:
+            continue
+        k, v = chunk.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k and v:
+            pairs.append((k, v))
+    return pairs
+
+
+def _walk_json_artifacts(
+    parsed: Any,
+    *,
+    is_response: bool,
+    max_items: int = 48,
+) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
 
-    def _walk(node: Any, prefix: str = "", depth: int = 0) -> None:
-        if depth > 4 or len(found) >= 12:
+    def _emit(artifact_class: str, locator_path: str, field_name: str, val: str) -> None:
+        sig = (artifact_class, locator_path, val)
+        if sig in seen or len(found) >= max_items:
+            return
+        seen.add(sig)
+        found.append(
+            {
+                "artifact_class": artifact_class,
+                "location_kind": "json_body",
+                "locator_path": locator_path,
+                "field": field_name,
+                "value": val,
+            }
+        )
+
+    def _walk(node: Any, json_path: str = "$", field_prefix: str = "", depth: int = 0) -> None:
+        if depth > 6 or len(found) >= max_items:
             return
         if isinstance(node, dict):
             for k, v in node.items():
                 key = str(k)
-                path = f"{prefix}.{key}" if prefix else key
+                next_jpath = f"{json_path}.{key}"
+                next_field = f"{field_prefix}.{key}" if field_prefix else key
                 if isinstance(v, (str, int)) and not isinstance(v, bool):
                     val = str(v).strip()
-                    if val and len(val) <= 128 and _ID_KEY_RE.match(key):
-                        sig = (path, val)
-                        if sig not in seen:
-                            seen.add(sig)
-                            found.append({"field": path, "value": val})
+                    if not val or len(val) > 256:
+                        continue
+                    if _CSRF_KEY_RE.match(key):
+                        if is_matchable_artifact_value(val, artifact_class="csrf_token", explicit_key=True):
+                            _emit("csrf_token", next_jpath, next_field, val)
+                    elif _ETAG_KEY_RE.match(key):
+                        if is_matchable_artifact_value(val, artifact_class="etag_version", explicit_key=True):
+                            _emit("etag_version", next_jpath, next_field, val)
+                    elif _ID_KEY_RE.match(key):
+                        if is_matchable_artifact_value(val, artifact_class="dataflow_id", explicit_key=True):
+                            _emit("dataflow_id", next_jpath, next_field, val)
+                    elif not is_response:
+                        # Request fields may bind to any producer value under an arbitrary parameter name
+                        if is_matchable_artifact_value(val, artifact_class="dataflow_id", explicit_key=False):
+                            _emit("dataflow_id", next_jpath, next_field, val)
+                    else:
+                        # Response fields with typed UUID/ULID/high-entropy values under generic keys (e.g. token/ref)
+                        if (
+                            _UUID_VAL_RE.match(val)
+                            or _ULID_VAL_RE.match(val)
+                            or _PREFIXED_ID_RE.match(val)
+                            or (_HIGH_ENTROPY_TOKEN_RE.match(val) and "token" in key.lower())
+                        ):
+                            cls = "csrf_token" if "csrf" in key.lower() or "xsrf" in key.lower() else "dataflow_id"
+                            _emit(cls, next_jpath, next_field, val)
                 elif isinstance(v, (dict, list)):
-                    _walk(v, path, depth + 1)
+                    _walk(v, next_jpath, next_field, depth + 1)
         elif isinstance(node, list):
-            for idx, item in enumerate(node[:5]):
-                _walk(item, f"{prefix}[{idx}]", depth + 1)
+            for idx, item in enumerate(node[:10]):
+                _walk(item, f"{json_path}[{idx}]", f"{field_prefix}[{idx}]", depth + 1)
 
-    for root in parsed_roots:
-        _walk(root)
-        if len(found) >= 12:
-            break
+    _walk(parsed)
     return found
+
+
+def extract_response_artifacts(
+    status: int,
+    headers: dict[str, Any] | None,
+    body: str | None,
+    content_type: str | None = None,
+) -> list[dict[str, str]]:
+    """Extract typed `(artifact_class, location_kind, locator_path, field, value)` records from an HTTP response.
+
+    SSE (`text/event-stream`) and HTTP 101 WebSocket transcripts are parsed per line (`data:` prefix stripped), up to
+    20 JSON frames, so IDs minted over realtime channels reach the provenance graph like any JSON response."""
+    if not (200 <= int(status or 0) < 400 or int(status or 0) == 101):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(artifact_class: str, location_kind: str, locator_path: str, field_name: str, value: str) -> None:
+        sig = (artifact_class, locator_path, value)
+        if sig in seen:
+            return
+        seen.add(sig)
+        out.append(
+            {
+                "artifact_class": artifact_class,
+                "location_kind": location_kind,
+                "locator_path": locator_path,
+                "field": field_name,
+                "value": value,
+            }
+        )
+
+    # 1. Response headers: ETag, X-CSRF-Token, X-XSRF-Token, Location, Set-Cookie
+    for raw_k, raw_v in (headers or {}).items():
+        k = str(raw_k)
+        low = k.lower()
+        v = str(raw_v or "").strip()
+        if not v:
+            continue
+        if low == "etag":
+            if is_matchable_artifact_value(v, artifact_class="etag_version", explicit_key=True):
+                _add("etag_version", "resp_header", "header:ETag", "ETag", v)
+        elif low in _RESP_CSRF_HEADERS:
+            if is_matchable_artifact_value(v, artifact_class="csrf_token", explicit_key=True):
+                _add("csrf_token", "resp_header", f"header:{k}", k, v)
+        elif low == "location":
+            loc_path = urlparse(v).path or ""
+            for seg in (s for s in loc_path.split("/") if s):
+                if is_matchable_artifact_value(seg, artifact_class="dataflow_id", explicit_key=False):
+                    _add("dataflow_id", "resp_header", "header:Location", "Location", seg)
+        elif low == "set-cookie":
+            for ck_name, ck_val in _parse_set_cookie_pairs(v):
+                cls = "csrf_token" if ("csrf" in ck_name.lower() or "xsrf" in ck_name.lower()) else "cookie_state"
+                if is_matchable_artifact_value(ck_val, artifact_class=cls, explicit_key=True):
+                    _add(cls, "cookie", f"cookie:{ck_name}", ck_name, ck_val)
+
+    # 2. Response JSON body (one document), or JSON frames of an SSE stream / WebSocket transcript
+    if body:
+        ct = (content_type or "").lower()
+        roots: list[Any] = []
+        if "text/event-stream" in ct or int(status or 0) == 101:
+            for raw_ln in body.splitlines():
+                ln = raw_ln.strip()
+                if ln.startswith("data:"):
+                    ln = ln[5:].strip()
+                if ln.startswith(("{", "[")):
+                    try:
+                        roots.append(json.loads(ln))
+                    except (ValueError, TypeError):
+                        continue
+                if len(roots) >= 20:
+                    break
+        elif body.lstrip().startswith(("{", "[")):
+            try:
+                roots.append(json.loads(body))
+            except (ValueError, TypeError):
+                pass
+        for parsed in roots:
+            for item in _walk_json_artifacts(parsed, is_response=True):
+                _add(item["artifact_class"], item["location_kind"], item["locator_path"], item["field"], item["value"])
+    return out
+
+
+def extract_request_artifacts(
+    url: str,
+    headers: dict[str, Any] | None,
+    body: str | None,
+) -> list[dict[str, str]]:
+    """Extract typed `(artifact_class, location_kind, locator_path, field, value)` records consumed by an HTTP request."""
+    from urllib.parse import parse_qsl
+
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(artifact_class: str, location_kind: str, locator_path: str, field_name: str, value: str) -> None:
+        sig = (artifact_class, locator_path, value)
+        if sig in seen:
+            return
+        seen.add(sig)
+        out.append(
+            {
+                "artifact_class": artifact_class,
+                "location_kind": location_kind,
+                "locator_path": locator_path,
+                "field": field_name,
+                "value": value,
+            }
+        )
+
+    pu = urlparse(url or "")
+    segs = [s for s in (pu.path or "").split("/") if s]
+    for idx, seg in enumerate(segs):
+        if is_matchable_artifact_value(seg, artifact_class="dataflow_id", explicit_key=False):
+            _add("dataflow_id", "url_path", f"url_path:{idx}", f"path[{idx}]", seg)
+    if pu.query:
+        for qk, qv in parse_qsl(pu.query, keep_blank_values=False):
+            cls = "csrf_token" if ("csrf" in qk.lower() or "xsrf" in qk.lower()) else "dataflow_id"
+            explicit = bool(_ID_KEY_RE.match(qk) or _CSRF_KEY_RE.match(qk))
+            if is_matchable_artifact_value(qv, artifact_class=cls, explicit_key=explicit):
+                _add(cls, "url_query", f"url_query:{qk}", qk, qv)
+
+    for raw_k, raw_v in (headers or {}).items():
+        k = str(raw_k)
+        low = k.lower()
+        v = str(raw_v or "").strip()
+        if not v:
+            continue
+        if low == "if-match":
+            if is_matchable_artifact_value(v, artifact_class="etag_version", explicit_key=True):
+                _add("etag_version", "req_header", "header:If-Match", "If-Match", v)
+        elif low in _REQ_CSRF_HEADERS:
+            if is_matchable_artifact_value(v, artifact_class="csrf_token", explicit_key=True):
+                _add("csrf_token", "req_header", f"header:{k}", k, v)
+        elif low == "x-idempotency-key":
+            if is_matchable_artifact_value(v, artifact_class="dataflow_id", explicit_key=True):
+                _add("dataflow_id", "req_header", f"header:{k}", k, v)
+        elif low == "cookie":
+            for ck_name, ck_val in _parse_cookie_header_pairs(v):
+                cls = "csrf_token" if ("csrf" in ck_name.lower() or "xsrf" in ck_name.lower()) else "cookie_state"
+                if is_matchable_artifact_value(ck_val, artifact_class=cls, explicit_key=True):
+                    _add(cls, "cookie", f"cookie:{ck_name}", ck_name, ck_val)
+
+    if body and isinstance(body, str):
+        stripped = body.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(body)
+            except (ValueError, TypeError):
+                parsed = None
+            if parsed is not None:
+                for item in _walk_json_artifacts(parsed, is_response=False):
+                    _add(
+                        item["artifact_class"],
+                        item["location_kind"],
+                        item["locator_path"],
+                        item["field"],
+                        item["value"],
+                    )
+    return out
 
 
 def _hdr_lookup(headers: dict[str, Any], name: str) -> str | None:

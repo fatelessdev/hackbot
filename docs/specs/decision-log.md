@@ -1302,6 +1302,13 @@
 
 ---
 
+## Turn 68 — PR #69 Merge Follow-Ups: Realtime Artifacts, Spliced Walker, Superseded Mutation Index
+
+- **Decision:** `extract_response_artifacts` (PR #69's single response extractor, replacing `extract_auto_ids`) keeps #45's realtime coverage: HTTP 101 WebSocket transcripts and `text/event-stream` bodies are parsed per line (`data:` stripped, ≤ 20 JSON frames), so IDs minted over realtime channels reach the provenance DAG. The textual merge had spliced `extract_auto_ids`'s tail (`for root in parsed_roots`) into `_walk_json_artifacts`, a `NameError` on every JSON response that no test reached; restored to the PR's `_walk(parsed)`. `idx_obs_mutation_2xx` (#46) is dropped: its only reader now scans `idx_obs_mutation_2xx_3xx ON observations(target_id, ts)` across all actors (still ascending, `ORDER BY ts DESC, rowid DESC`, pinned with `INDEXED BY`).
+- **External Check — PASS:** `tests/web/test_response_artifacts_realtime.py` (SSE and 101 IDs extracted; 2/3 fail on the PR-only extractor), full suite green. **FAIL:** SSE/WebSocket IDs missing from `auto_ids`, or a temp B-tree on the mutation window.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
