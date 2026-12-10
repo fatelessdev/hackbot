@@ -45,6 +45,7 @@ from hackbot.surfaces.web.ops import (
     extract_request_artifacts,
     extract_response_artifacts,
     has_genuine_state_change,
+    is_privileged_actor as _is_privileged_actor,
     is_silent_noop,
     normalize_artifact_value,
 )
@@ -64,21 +65,6 @@ _KEEP_TEMPLATE_HEADERS = frozenset(
         "x-xsrf-token",
         "x-idempotency-key",
         "x-requested-with",
-    }
-)
-_PRIVILEGED_ACTORS = frozenset(
-    {
-        "admin",
-        "staff",
-        "moderator",
-        "mod",
-        "operator",
-        "superadmin",
-        "superuser",
-        "owner",
-        "manager",
-        "reviewer",
-        "approver",
     }
 )
 _JSON_PATH_TOKEN_RE = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
@@ -291,11 +277,46 @@ def _replace_url_query_param(url: str, param_name: str, new_value: str) -> str:
     return urlunparse((pu.scheme, pu.netloc, pu.path, pu.params, urlencode(new_pairs), pu.fragment))
 
 
-def _is_privileged_actor(actor: str) -> bool:
-    low = (actor or "").strip().lower()
-    if low in _PRIVILEGED_ACTORS:
-        return True
-    return any(tag in low for tag in ("admin", "staff", "super", "mod", "operator"))
+def _lookup_observed_get_readback_url(
+    store: HuntStore,
+    target_id: str,
+    recorded_id: str | None,
+    live_id: str | None,
+) -> str | None:
+    """Discover a real read-back GET URL from observed 2xx GET flows containing `recorded_id` and substitute `live_id`."""
+    if not recorded_id or not live_id:
+        return None
+    rows = store.conn.execute(
+        """
+        SELECT host, path_shape, flow_file_ref
+        FROM observations
+        WHERE target_id=? AND UPPER(method)='GET' AND status BETWEEN 200 AND 299
+        ORDER BY ts DESC, rowid DESC
+        LIMIT 200
+        """,
+        (target_id,),
+    ).fetchall()
+    for r in rows:
+        raw = _load_flow_raw(r["flow_file_ref"])
+        url = str(raw.get("url") or f"https://{r['host']}{r['path_shape']}")
+        if not url or _is_self_lockout_url(url):
+            continue
+        pu = urlparse(url)
+        segs = [s for s in pu.path.split("/") if s]
+        if recorded_id in segs:
+            new_segs = [live_id if s == recorded_id else s for s in segs]
+            new_path = "/" + "/".join(new_segs)
+            candidate = urlunparse((pu.scheme, pu.netloc, new_path, pu.params, pu.query, pu.fragment))
+            if not _is_self_lockout_url(candidate):
+                return candidate
+        if pu.query:
+            pairs = parse_qsl(pu.query, keep_blank_values=True)
+            if any(v == recorded_id for _, v in pairs):
+                new_pairs = [(k, live_id if v == recorded_id else v) for k, v in pairs]
+                candidate = urlunparse((pu.scheme, pu.netloc, pu.path, pu.params, urlencode(new_pairs), pu.fragment))
+                if not _is_self_lockout_url(candidate):
+                    return candidate
+    return None
 
 
 def _normalize_produced_artifacts(items: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -531,12 +552,10 @@ def stitch_from_observations(store: HuntStore, target_id: str, *, window: int = 
     for idx in range(len(candidates)):
         comp_nodes.setdefault(_find(idx), []).append(idx)
 
-    # Index existing graphs by root flow_id or name so growing DAGs update in place
+    # Index existing graphs strictly by Step 1 root flow_id so distinct workflow runs never overwrite each other
     existing_by_root_flow: dict[str, str] = {}
-    existing_by_name: dict[str, str] = {}
     for g in store.list_workflow_graphs(target_id):
         gid_old = str(g["graph_id"])
-        existing_by_name[str(g["name"])] = gid_old
         g_nodes = store.list_workflow_nodes(gid_old)
         if g_nodes:
             existing_by_root_flow[str(g_nodes[0]["flow_id"])] = gid_old
@@ -555,7 +574,7 @@ def stitch_from_observations(store: HuntStore, target_id: str, *, window: int = 
         name = " -> ".join(f"{c['method']} {c['path_shape']}" for c in ordered_cands[:6])[:160]
 
         root_flow_id = ordered_cands[0]["flow_id"]
-        matched_gid = existing_by_root_flow.get(root_flow_id) or existing_by_name.get(name)
+        matched_gid = existing_by_root_flow.get(root_flow_id)
 
         idx_to_node_id: dict[int, str] = {}
         nodes_payload: list[dict[str, Any]] = []
@@ -974,15 +993,21 @@ class WorkflowBreaker:
         root_node = nodes[0]
         last_node = nodes[-1]
         root_actor = str(root_node["actor_profile"] or owner_actor)
+        root_rb_hint = safe_json_loads(root_node.get("readback_hint_json"), {})
+        recorded_root_id = str(root_rb_hint.get("primary_id_value") or "").strip() or None
         mutations: list[dict[str, Any]] = []
         broken_signals: list[str] = []
         break_ids: list[str] = []
         waf_aborted = False
+        mint_failures = 0
 
         def _rb_url(ctx: BindingContext, target_node: dict[str, Any]) -> str | None:
             fid_val = ctx.primary_resource_id
             if readback_url_template and fid_val:
                 return readback_url_template.replace("{id}", fid_val)
+            observed_url = _lookup_observed_get_readback_url(self.store, target_id, recorded_root_id, fid_val)
+            if observed_url:
+                return observed_url
             bound_target_url, _, _ = ctx.bind_request(
                 target_node,
                 incoming_by_node.get(str(target_node["node_id"]), []),
@@ -1021,6 +1046,7 @@ class WorkflowBreaker:
 
         def _run_prefix(end_exclusive: int) -> tuple[BindingContext, list[str], list[str], bool]:
             """Execute nodes `0 .. end_exclusive - 1` with their recorded actors."""
+            nonlocal mint_failures
             ctx = BindingContext()
             flow_ids: list[str] = []
             actor_seq: list[str] = []
@@ -1041,7 +1067,11 @@ class WorkflowBreaker:
                 if _is_waf_frozen(r):
                     return ctx, flow_ids, actor_seq, True
                 if not (200 <= int(r.get("status", 0)) < 400):
+                    if idx == 0 and ctx.primary_resource_id is None:
+                        mint_failures += 1
                     return ctx, flow_ids, actor_seq, False
+                if idx == 0 and ctx.primary_resource_id is None:
+                    mint_failures += 1
             return ctx, flow_ids, actor_seq, False
 
         # 1. step_skip (requires >= 3 nodes): execute root -> skip intermediate -> execute final node directly
@@ -1451,6 +1481,25 @@ class WorkflowBreaker:
                         }
                     )
 
+        if not waf_aborted and not mutations and mint_failures > 0:
+            self.store.update_workflow_graph_status(workflow_id, "mint_failed")
+            return {
+                "ok": False,
+                "status": "mint_failed",
+                "error": "Step 1 minting returned no primary resource ID; no mutations executed",
+                "graph_id": workflow_id,
+                "workflow_id": workflow_id,
+                "name": str(graph["name"]),
+                "actors": graph["actors"],
+                "step_count": len(nodes),
+                "edge_count": len(edges),
+                "broken": False,
+                "signals": [],
+                "break_ids": [],
+                "mutations": [],
+                "waf_aborted": False,
+            }
+
         new_status = "broken" if broken_signals else "checked"
         self.store.update_workflow_graph_status(workflow_id, new_status)
         if broken_signals:
@@ -1466,6 +1515,7 @@ class WorkflowBreaker:
 
         return {
             "ok": True,
+            "status": new_status,
             "graph_id": workflow_id,
             "workflow_id": workflow_id,
             "name": str(graph["name"]),

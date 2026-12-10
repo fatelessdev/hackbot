@@ -173,9 +173,38 @@ _RESP_CSRF_HEADERS: frozenset[str] = frozenset({"x-csrf-token", "x-xsrf-token"})
 _REQ_CSRF_HEADERS: frozenset[str] = frozenset({"x-csrf-token", "x-xsrf-token"})
 _SESSION_COOKIE_RE = re.compile(r"(?:^|[\s;,])(session|sess|sid|token|auth|jwt|csrf|access_token)=", re.I)
 _NOOP_ZERO_KEYS = ("affected", "updated", "deleted", "modified", "count", "rowsAffected", "changed")
-_NOOP_FALSE_KEYS: frozenset[str] = frozenset(
-    {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
+_NOOP_HARD_FALSE_KEYS: frozenset[str] = frozenset(
+    {"ok", "success", "applied", "enrolled", "granted", "replacement_available"}
 )
+_NOOP_UPSERT_FALSE_KEYS: frozenset[str] = frozenset({"created", "updated", "changed"})
+_NOOP_POSITIVE_BOOL_KEYS: frozenset[str] = frozenset(
+    {"created", "updated", "changed", "applied", "enrolled", "granted"}
+)
+_NOOP_FALSE_KEYS: frozenset[str] = _NOOP_HARD_FALSE_KEYS | _NOOP_UPSERT_FALSE_KEYS
+
+_PRIVILEGED_ACTORS: frozenset[str] = frozenset(
+    {
+        "admin",
+        "staff",
+        "moderator",
+        "mod",
+        "operator",
+        "superadmin",
+        "superuser",
+        "owner",
+        "manager",
+        "reviewer",
+        "approver",
+    }
+)
+
+
+def is_privileged_actor(actor: str) -> bool:
+    """Return True when `actor` denotes an elevated/admin principal."""
+    low = (actor or "").strip().lower()
+    if low in _PRIVILEGED_ACTORS:
+        return True
+    return any(tag in low for tag in ("admin", "staff", "super", "mod", "operator"))
 
 # Canonical volatile-field matcher shared across flow diffing, sweep masking, and semantic extraction.
 VOLATILE_KEY_RE = re.compile(
@@ -639,12 +668,64 @@ def mask_volatile(node: Any, depth: int = 0, *, max_depth: int = 6, max_list: in
     return node
 
 
+def _is_noop_dict(obj: dict[str, Any], depth: int = 0) -> bool:
+    if depth > 4:
+        return False
+    if not obj:
+        return True
+    # Bool-safe integer zero counts (strictly excluding bool so False != 0)
+    for k in _NOOP_ZERO_KEYS:
+        if k in obj:
+            v = obj[k]
+            if (isinstance(v, int) and not isinstance(v, bool) and v == 0) or v in (None, []):
+                return True
+    # Explicit boolean failure keys
+    if any(obj.get(k) is False for k in _NOOP_HARD_FALSE_KEYS):
+        return True
+    # Upsert-sensitive boolean keys (`created`/`updated`/`changed`) with positive-evidence guard
+    if any(obj.get(k) is False for k in _NOOP_UPSERT_FALSE_KEYS):
+        has_pos_bool = any(obj.get(pk) is True for pk in _NOOP_POSITIVE_BOOL_KEYS)
+        has_pos_count = any(
+            isinstance(obj.get(ck), int) and not isinstance(obj.get(ck), bool) and obj[ck] > 0
+            for ck in _NOOP_ZERO_KEYS
+        )
+        if not (has_pos_bool or has_pos_count):
+            return True
+    # GraphQL errors / null-data / nested-data no-op detection
+    errs = obj.get("errors")
+    has_gql_errors = isinstance(errs, list) and len(errs) > 0
+    if "data" in obj:
+        data = obj["data"]
+        if data is None:
+            return True
+        if isinstance(data, dict):
+            if not data:
+                return True
+
+            def _is_noop_val(val: Any) -> bool:
+                if val is None or val is False or val == [] or val == {}:
+                    return True
+                if isinstance(val, int) and not isinstance(val, bool) and val == 0:
+                    return True
+                if isinstance(val, dict):
+                    return _is_noop_dict(val, depth + 1)
+                return False
+
+            if all(_is_noop_val(v) for v in data.values()):
+                return True
+        elif has_gql_errors and data in (False, [], ""):
+            return True
+    elif has_gql_errors:
+        return True
+    return False
+
+
 def is_silent_noop(method: str, status: int, body: str) -> bool:
-    """Canonical detector for state-changing HTTP 200 responses that performed no actual mutation."""
-    if method.upper() not in ("POST", "PUT", "PATCH", "DELETE") or status != 200:
+    """Canonical detector for state-changing HTTP 200/201/202 responses (never 204) that performed no actual mutation."""
+    if method.upper() not in ("POST", "PUT", "PATCH", "DELETE") or status not in (200, 201, 202):
         return False
     s = (body or "").strip()
-    if s in ("", "{}", "[]", "null", "true", "false"):
+    if s in ("", "{}", "[]", "null", "false"):
         return True
     if s.startswith("{"):
         try:
@@ -652,16 +733,7 @@ def is_silent_noop(method: str, status: int, body: str) -> bool:
         except ValueError:
             return False
         if isinstance(obj, dict):
-            if not obj:
-                return True
-            for k in _NOOP_ZERO_KEYS:
-                if k in obj and obj[k] in (0, False, None, []):
-                    return True
-            if any(k in obj and obj[k] is False for k in _NOOP_FALSE_KEYS):
-                return True
-            data = obj.get("data")
-            if isinstance(data, dict) and data and all(v in (None, False, 0, [], {}) for v in data.values()):
-                return True
+            return _is_noop_dict(obj)
     return False
 
 
@@ -852,16 +924,22 @@ def compute_auto_signals(
     resp_headers: dict[str, Any],
     resp_body: str,
     body_hash: str,
+    req_body: str | None = None,
 ) -> list[str]:
     """Deterministic Gateway Auto-Signals (implementation.md §3.4)."""
     signals: list[str] = []
 
-    # 1. Cross-actor CANARY_LEAK detection
-    if resp_body:
+    # 1. Cross-actor CANARY_LEAK detection (gated on 2xx or WebSocket 101, excluding request-body reflection)
+    if resp_body and (200 <= status < 300 or status == 101):
+        req_body_s = (
+            req_body
+            if isinstance(req_body, str)
+            else (json.dumps(req_body) if req_body is not None else "")
+        )
         for obj in store.list_actor_objects(target_id):
             canary = str(obj["canary_token"] or "").strip()
             owner = str(obj["actor"] or "")
-            if canary and owner != actor and canary in resp_body:
+            if canary and owner != actor and canary in resp_body and not (req_body_s and canary in req_body_s):
                 tag = f"CANARY_LEAK:{owner}:{canary}"
                 if tag not in signals:
                     signals.append(tag)
@@ -1067,17 +1145,8 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
                         elif isinstance(v, list):
                             st = "nonempty" if len(v) > 0 else "empty"
                             _add_unit(f"json:{p}:list={st}", f"{p}=[{len(v)} items]")
-                            for item in v[:20]:
-                                if len(units) >= 120:
-                                    break
-                                if isinstance(item, (dict, list)):
-                                    _walk(item, f"{p}[]", depth + 1)
-                                elif isinstance(item, bool):
-                                    _add_unit(f"json:{p}[]:bool={str(item).lower()}", f"{p}[]={str(item).lower()}")
-                                elif item is not None and _ROLE_ENUM_JSON_KEY_RE.search(ks):
-                                    ivs = str(item).strip()
-                                    if ivs and len(ivs) <= 40:
-                                        _add_unit(f"json:{p}[]={_norm_unit_template(ivs).lower()}", f"{p}[]={ivs}")
+                            if v:
+                                _walk(v[0], f"{p}[]", depth + 1)
                         elif isinstance(v, bool):
                             _add_unit(f"json:{p}:bool={str(v).lower()}", f"{p}={str(v).lower()}")
                         elif v is None or (isinstance(v, str) and not v.strip()):
@@ -1091,11 +1160,8 @@ def extract_semantic_units(body_text: str, content_type: str = "") -> tuple[list
                 elif isinstance(node, list):
                     st = "nonempty" if len(node) > 0 else "empty"
                     _add_unit(f"json:{prefix or 'root'}:list={st}", f"{prefix or 'root'}=[{len(node)} items]")
-                    for item in node[:20]:
-                        if len(units) >= 120:
-                            break
-                        if isinstance(item, (dict, list)):
-                            _walk(item, f"{prefix}[]", depth + 1)
+                    if node:
+                        _walk(node[0], f"{prefix}[]", depth + 1)
 
             _walk(parsed)
             return units, []

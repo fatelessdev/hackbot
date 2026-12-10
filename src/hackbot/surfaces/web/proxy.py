@@ -1103,6 +1103,7 @@ class WebScopeProxy:
             resp_headers=resp_headers,
             resp_body=body_text,
             body_hash=body_hash,
+            req_body=req_text,
         )
         for sig in auto_sigs:
             if sig == "CSWSH_ORIGIN_ACCEPTED" or sig.startswith("CANARY_LEAK:"):
