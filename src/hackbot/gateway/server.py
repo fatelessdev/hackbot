@@ -25,7 +25,16 @@ import httpx
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.models import (
+    CLOSURE_FACT_KINDS,
+    FACT_KINDS,
+    ActorObject,
+    Fact,
+    Observation,
+    ProjectionContext,
+    is_anti_ai_eligible,
+    normalize_fact_kind,
+)
 from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.notify import dispatch_webhooks_async
 from hackbot.core.redact import (
@@ -44,7 +53,7 @@ from hackbot.gateway.http_pool import (
     format_curl_resolve_pin,
     resolve_and_verify_ips,
 )
-from hackbot.gateway.ops import _NETWORK_SYNC_OPS, LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
+from hackbot.gateway.ops import _NETWORK_SYNC_OPS, LIVE_NETWORK_OPS, ROLE_OPS, ROLE_PROJECTIONS, V7Ops
 
 
 def _surface_module(surface: str, submodule: str) -> Any:
@@ -59,6 +68,7 @@ from hackbot.core.util import (
     canonical_path_shape,
     hash_cap_token,
     new_ulid,
+    parse_cap_token_claims,
     safe_json_dumps,
     safe_json_loads,
     sha256_text,
@@ -484,7 +494,35 @@ class GatewayHandler(V7Ops):
             return None, "invalid capability token"
         if str(row["status"]) not in ("queued", "running"):
             return None, f"inactive run status={row['status']}"
-        return dict(row), None
+        run_dict = dict(row)
+        role = str(run_dict["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        base_ops = proj.allowed_ops if proj is not None else frozenset()
+        claims = parse_cap_token_claims(raw_token)
+        wave_epoch = max(1, int(run_dict.get("wave_epoch") or 1), int(run_dict.get("wave") or 1))
+        cand_id = int(run_dict["current_cand_id"]) if run_dict.get("current_cand_id") is not None else None
+        allowed_ops = base_ops
+        if claims is not None:
+            c_rid = claims.get("run_id")
+            if c_rid and str(c_rid) != str(run_dict["run_id"]):
+                return None, "capability token run_id mismatch"
+            c_role = claims.get("role")
+            if c_role and str(c_role) != role:
+                return None, "capability token role mismatch"
+            if claims.get("wave_epoch") is not None:
+                wave_epoch = max(1, int(claims["wave_epoch"]))
+            if claims.get("cand_id") is not None and cand_id is None:
+                cand_id = int(claims["cand_id"])
+            if isinstance(claims.get("allowed_ops"), list):
+                allowed_ops = base_ops & frozenset(str(o) for o in claims["allowed_ops"])
+        run_dict["_cap"] = ProjectionContext(
+            run_id=str(run_dict["run_id"]),
+            role=role,
+            wave_epoch=wave_epoch,
+            cand_id=cand_id,
+            allowed_ops=allowed_ops,
+        )
+        return run_dict, None
 
     def _scope_checker_for_target(self, target_id: str) -> tuple[dict[str, Any], dict[str, Any], ScopeChecker]:
         t = self.store.get_target(target_id)
@@ -547,6 +585,7 @@ class GatewayHandler(V7Ops):
             self.store.append_event("auth_denied", {"op": op, "error": auth_err})
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
+        cap = run.get("_cap")
         sid = payload.get("session_id")
         if sid is not None and sid != "":
             if not isinstance(sid, str) or not is_valid_session_id(sid):
@@ -556,7 +595,20 @@ class GatewayHandler(V7Ops):
             sid = None
         title = payload.get("session_title")
         run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), sid, str(title) if title else None))
-        if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
+        role = str(run["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        if isinstance(cap, ProjectionContext) and cap.role == role:
+            run["_cap"] = cap
+        else:
+            run["_cap"] = ProjectionContext(
+                run_id=str(run["run_id"]),
+                role=role,
+                wave_epoch=max(1, int(run.get("wave_epoch") or 1), int(run.get("wave") or 1)),
+                cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
+                allowed_ops=proj.allowed_ops if proj is not None else frozenset(),
+            )
+        eff_cap: ProjectionContext = run["_cap"]
+        if op not in eff_cap.allowed_ops:
             log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
             return op, run, {"ok": False, "error": f"op {op!r} isn't open to the {run['role']} role"}
@@ -711,6 +763,8 @@ class GatewayHandler(V7Ops):
                 return self._op_jwt(run, payload)
             if op == "proto":
                 return self._op_proto(run, payload)
+            if op == "oracle_replay":
+                return self._op_oracle_replay(run, payload)
             return {"ok": False, "error": f"unknown op {op!r}"}
         except Exception as exc:
             log.error("gateway_error op=%s run=%s: %s", op, run["run_id"], exc)
@@ -1811,16 +1865,77 @@ class GatewayHandler(V7Ops):
     _OBS_MAX_PATTERN_LEN = 256
     _OBS_MAX_BODY_CHARS = 32_768
 
+    def _allowed_judge_flow_ids(self, run: dict[str, Any]) -> set[str]:
+        """Return flow_ids visible to an assigned-candidate judge (`final_gate` / `jury`):
+        flows cited by its assigned/verdicted candidate(s) or produced by its `oracle_replay` calls."""
+        tid = str(run["target_id"])
+        rid = str(run["run_id"])
+        cand_ids: set[int] = set()
+        if run.get("current_cand_id") is not None:
+            cand_ids.add(int(run["current_cand_id"]))
+        cap = self._run_cap(run)
+        if cap.cand_id is not None:
+            cand_ids.add(int(cap.cand_id))
+        for vr in self.store.conn.execute("SELECT DISTINCT cand_id FROM verdicts WHERE run_id = ?", (rid,)).fetchall():
+            cand_ids.add(int(vr[0]))
+
+        allowed: set[str] = set()
+        flow_rx = re.compile(r"\bflow_[A-Za-z0-9_-]{4,}\b")
+        for cid in cand_ids:
+            cand = self.store.get_candidate(cid)
+            if cand is None or str(cand["target_id"]) != tid:
+                continue
+            for v in self.store.list_verdicts_with_models(cid):
+                pa = safe_json_loads(v["proof_artifacts_json"], {})
+                if isinstance(pa, dict):
+                    for key in ("proof_flows", "control_flows"):
+                        for fid in pa.get(key) or []:
+                            s = str(fid).strip()
+                            if s:
+                                allowed.add(s)
+            for txt in (cand["attacker_story"], cand["new_evidence"]):
+                if txt:
+                    allowed.update(flow_rx.findall(str(txt)))
+            draft = self.store.get_draft(cid)
+            if draft is not None and draft["markdown"]:
+                allowed.update(flow_rx.findall(str(draft["markdown"])))
+            for rep in self.store.list_oracle_replays(tid, cand_id=cid):
+                allowed.add(str(rep["parent_flow_id"]))
+                allowed.add(str(rep["replay_flow_id"]))
+        for rep in self.store.list_oracle_replays(tid, run_id=rid):
+            allowed.add(str(rep["parent_flow_id"]))
+            allowed.add(str(rep["replay_flow_id"]))
+        for obs in self.store.conn.execute(
+            "SELECT flow_id FROM observations WHERE target_id = ? AND run_id = ?",
+            (tid, rid),
+        ).fetchall():
+            allowed.add(str(obs["flow_id"]))
+        return allowed
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
-        redact_secrets = str(run["role"]) == "final_gate"
+        role = str(run["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        scoped_flows: set[str] | None = (
+            self._allowed_judge_flow_ids(run)
+            if (proj is not None and proj.obs_scope == "assigned_candidate")
+            else None
+        )
+        redact_secrets = role == "final_gate"
         if action == "diff":
             flow_ids = payload.get("flow_ids")
             flow_a = str(payload.get("flow_a") or (flow_ids[0] if isinstance(flow_ids, list) and len(flow_ids) >= 1 else "") or "").strip()
             flow_b = str(payload.get("flow_b") or (flow_ids[1] if isinstance(flow_ids, list) and len(flow_ids) >= 2 else "") or "").strip()
             if not flow_a or not flow_b:
                 return {"ok": False, "error": "obs diff requires flow_a and flow_b"}
+            if scoped_flows is not None:
+                for fid in (flow_a, flow_b):
+                    if fid not in scoped_flows:
+                        return {
+                            "ok": False,
+                            "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                        }
             raw_headers = bool(payload.get("raw_headers"))
             fa = self._read_obs_flow(tid, flow_a, raw_headers=raw_headers, redact_secrets=redact_secrets)
             if fa is None:
@@ -1837,6 +1952,11 @@ class GatewayHandler(V7Ops):
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
                 return {"ok": False, "error": "obs jwt requires flow_id"}
+            if scoped_flows is not None and fid not in scoped_flows:
+                return {
+                    "ok": False,
+                    "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                }
             t_row = self.store.get_target(tid)
             shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
             jwt_mod = _surface_module("web", "jwt_proto")
@@ -1855,18 +1975,40 @@ class GatewayHandler(V7Ops):
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
                 missing: list[str] = []
+                denied: list[str] = []
                 for fid in flow_ids[:25]:
+                    sfid = str(fid)
+                    if scoped_flows is not None and sfid not in scoped_flows:
+                        denied.append(sfid)
+                        continue
                     got = self._read_obs_flow(
-                        tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
+                        tid, sfid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
                     )
                     if got is None:
-                        missing.append(str(fid))
+                        missing.append(sfid)
                     else:
                         items.append(got)
-                return {"ok": len(items) > 0, "flows": items, "missing": missing, **({"error": f"flows not found: {missing}"} if not items else {})}
+                if denied and not items:
+                    return {
+                        "ok": False,
+                        "error": f"{role} isolation: flows {denied} are outside your assigned candidate's cited flows or oracle replays",
+                        "denied": denied,
+                    }
+                return {
+                    "ok": len(items) > 0,
+                    "flows": items,
+                    "missing": missing,
+                    **({"denied": denied} if denied else {}),
+                    **({"error": f"flows not found: {missing}"} if not items else {}),
+                }
             fid = str(flow_ids[0]) if (isinstance(flow_ids, list) and flow_ids) else str(payload.get("flow_id") or "")
             if not fid:
                 return {"ok": False, "error": "obs get requires flow_id"}
+            if scoped_flows is not None and fid not in scoped_flows:
+                return {
+                    "ok": False,
+                    "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                }
             got = self._read_obs_flow(
                 tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
             )
@@ -1923,7 +2065,7 @@ class GatewayHandler(V7Ops):
             return clean
 
         has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
-        if not has_any_filter:
+        if not has_any_filter and scoped_flows is None:
             rows = [_redact_obs_row(dict(r)) for r in self.store.list_observations(tid, limit=limit)]
             return {"ok": True, "observations": rows}
 
@@ -1933,6 +2075,8 @@ class GatewayHandler(V7Ops):
         scanned_truncated = False
         for r in self.store.iter_observations(tid):
             d_full = dict(r)
+            if scoped_flows is not None and str(d_full.get("flow_id") or "") not in scoped_flows:
+                continue
             if method_flt and str(d_full.get("method") or "").upper() != method_flt:
                 continue
             if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
@@ -2043,13 +2187,14 @@ class GatewayHandler(V7Ops):
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
         tid = str(run["target_id"])
+        cap = self._run_cap(run)
         rid = str(run["run_id"])
-        run_wave = int(run.get("wave") or 1)
+        run_wave = max(cap.wave_epoch, int(run.get("wave") or 1))
         t = self.store.get_target(tid)
         if not t:
             return {"ok": False, "error": "target not found"}
         if action == "brief":
-            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, run_id=rid)}
+            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, cap=cap, run_id=rid)}
         if action == "add":
             try:
                 kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
@@ -2120,11 +2265,71 @@ class GatewayHandler(V7Ops):
                 created_at=utc_now_iso(),
                 run_id=rid,
                 wave=run_wave,
+                wave_epoch=run_wave,
             )
             self.store.insert_fact(fact)
-            return {"ok": True, "fact_id": fact.fact_id}
-        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), run_id=rid)
+            out_fact: dict[str, Any] = {"ok": True, "fact_id": fact.fact_id}
+            # Automatic host oracle control check on `ruled_out` web closures when a live WebScopeProxy is available.
+            if kind == "ruled_out" and str(t["surface_type"]) == "web" and flow:
+                proxy_mod = _surface_module("web", "proxy")
+                if proxy_mod.proxy_state_path(self.config, tid).is_file():
+                    oracle_mod = _surface_module("web", "oracle")
+                    obs = self.store.get_observation(flow)
+                    parent_actor = str(obs["actor_profile"]) if obs is not None else "direct"
+                    swap_actor = "unauth" if parent_actor not in ("unauth", "direct") else None
+                    verifier = oracle_mod.OracleVerifier(
+                        self.store,
+                        self.config,
+                        allow_local_fixture_scope=self.allow_local_fixture_scope,
+                    )
+                    spec: dict[str, Any] = {"flow_id": flow}
+                    if swap_actor:
+                        spec["actor"] = swap_actor
+                    else:
+                        spec["idempotency"] = True
+                    check = verifier.replay(
+                        tid,
+                        spec,
+                        run_id=rid,
+                        fact_id=fact.fact_id,
+                        closure_check=True,
+                    )
+                    out_fact["oracle_check"] = check
+            return out_fact
+        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), cap=cap, run_id=rid)
         return {"ok": True, "facts": [dict(r) for r in rows]}
+
+    def _op_oracle_replay(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Host-executed deterministic replay anchored to an existing `flow_id` via `WebScopeProxy`."""
+        tid = str(run["target_id"])
+        t = self.store.get_target(tid)
+        if t is None or str(t["surface_type"]) != "web":
+            return {"ok": False, "error": "oracle_replay is only available on web targets"}
+        oracle_mod = _surface_module("web", "oracle")
+        cand_raw = payload.get("cand_id")
+        cand_id = int(cand_raw) if cand_raw is not None else (int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None)
+        fact_id = str(payload.get("fact_id") or "").strip() or None
+        verifier = oracle_mod.OracleVerifier(
+            self.store,
+            self.config,
+            allow_local_fixture_scope=self.allow_local_fixture_scope,
+        )
+        spec = {
+            "flow_id": payload.get("flow_id"),
+            "url": payload.get("url") or payload.get("target_url"),
+            "actor": payload.get("actor"),
+            "header_override": payload.get("header_override"),
+            "param_override": payload.get("param_override"),
+            "idempotency": bool(payload.get("idempotency", False)),
+        }
+        return verifier.replay(
+            tid,
+            spec,
+            run_id=str(run["run_id"]),
+            cand_id=cand_id,
+            fact_id=fact_id,
+            closure_check=bool(payload.get("closure_check", False)),
+        )
 
     def _clear_actor_streak(self, target_id: str, actor: str) -> None:
         self._auth_fail_streak.pop((target_id, actor), None)
@@ -2140,10 +2345,26 @@ class GatewayHandler(V7Ops):
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_set refused (run belongs to {tid}, not {target_hint})"}
-        return _svc_set_session(
+        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
+        try:
+            actor = validate_actor_profile(raw_actor)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        lease = self.store.acquire_actor_lease(tid, actor, str(run["run_id"]))
+        if not lease.get("ok"):
+            self.store.append_event(
+                "actor_lease_denied",
+                {"target_id": tid, "run_id": run["run_id"], "actor": actor, "owner_run_id": lease.get("owner_run_id")},
+            )
+            return {
+                "ok": False,
+                "error": str(lease.get("error") or "actor_lease_denied"),
+                "owner_run_id": lease.get("owner_run_id"),
+            }
+        res = _svc_set_session(
             self.store,
             tid,
-            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            actor,
             cookies_raw=payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
             headers_raw=payload.get("headers"),
             jwt_raw=payload.get("jwt_raw"),
@@ -2152,6 +2373,10 @@ class GatewayHandler(V7Ops):
             run_id=str(run["run_id"]),
             clear_streak_cb=self._clear_actor_streak,
         )
+        if res.get("ok"):
+            res["fencing_token"] = lease.get("fencing_token")
+            res["lease_expires_at"] = lease.get("expires_at")
+        return res
 
     def _op_session_import(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Import actor session credentials directly from a captured flow_id (Set-Cookie / JSON bearer token / request auth)."""

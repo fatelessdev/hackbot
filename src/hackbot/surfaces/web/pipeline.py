@@ -710,13 +710,62 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Start by reading `{pack_path}` and `{rep_file}` (plus `hb scope` and `hb candidate show {cid}`; use `hb obs jwt <flow_id>` for sealed-token JWT header/claims/signature verification on redacted flows; fetch additional flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md` or `shared/primitives.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
+        f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} <real|false_positive|uncertain> <severity> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= 5` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
         f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
         f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
         f"(`verdict: proved`, `proof_flows: [flow_...]`, `control_flows: [flow_...]`, `severity: <low|medium|high|critical matching CVSS>`, `cvss: \"CVSS:3.1/...\"`, `cwe: CWE-...`, `reason: \"...\"`) "
         f"and run `hb verdict {cid} {fg_notes}/verdict-{cid}.md --report {rep_file} --file approve` (or `--file hold --hold-reason \"...\"`, or `hb verdict {cid} drop --rule ... --reason \"...\"`)."
     )
+
+
+def run_borderline_oracle_check(
+    store: HuntStore,
+    cfg: "HackbotConfig",
+    target_id: str,
+    cand_id: int,
+    flow_id: str,
+    *,
+    run_id: str | None = None,
+    actor: str | None = None,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    idempotency: bool = False,
+    allow_local_fixture_scope: bool = False,
+) -> dict[str, Any]:
+    """Host-executed bounded deterministic replay for borderline candidates via `OracleVerifier`."""
+    from hackbot.surfaces.web.oracle import OracleVerifier
+
+    verifier = OracleVerifier(
+        store,
+        cfg,
+        allow_local_fixture_scope=bool(allow_local_fixture_scope or cfg.allow_local_fixture_scope),
+    )
+    spec: dict[str, Any] = {"flow_id": flow_id, "idempotency": bool(idempotency)}
+    if actor:
+        spec["actor"] = actor
+    if headers:
+        spec["header_override"] = headers
+    if params:
+        spec["param_override"] = params
+    res = verifier.replay(
+        target_id,
+        spec,
+        run_id=run_id,
+        cand_id=cand_id,
+    )
+    store.append_event(
+        "borderline_oracle_check",
+        {
+            "target_id": target_id,
+            "cand_id": cand_id,
+            "parent_flow_id": flow_id,
+            "replay_flow_id": res.get("replay_flow_id"),
+            "ok": bool(res.get("ok")),
+            "refuted": bool(res.get("refuted")),
+        },
+    )
+    return res
 
 
 def final_gate_variant_label(cfg: "HackbotConfig") -> str:
