@@ -63,7 +63,9 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
         summary="Superseded note about transfer ledger batch path",
         created_at=utc_now_iso(),
     )
-    store.supersede_fact(f_tgt.fact_id, f_new)
+    store.insert_fact(f_new)
+    store.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (f_new.fact_id, f_tgt.fact_id))
+    store.conn.commit()
     active_all = store.search_facts("*", program_id="prg_store")
     assert {r["fact_id"] for r in active_all} == {f_null.fact_id, f_new.fact_id}
 
