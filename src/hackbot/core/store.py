@@ -26,6 +26,22 @@ VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep",
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
+_HUNTER_STEER_ROLES: frozenset[str] = frozenset({"web_deep", "web_broad", "scout_lead"})
+_COMPOUND_TAG_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+_FLOW_ID_RE = re.compile(r"\bflow_[A-Za-z0-9_-]+\b")
+_VERIFIED_FLOW_RE = re.compile(r"VERIFIED\(([^)]+)\)")
+_AUTOMATED_TRANSCRIPT_PREFIXES: tuple[str, ...] = (
+    "<system-reminder>",
+    "[Progress & Pivot Advisory]",
+    "[Relay Checkpoint]",
+    "Soft web coverage advisory",
+    "Conversation history has been compacted",
+    "Final Gate requested ONE targeted proof clarification",
+    "Verify candidate ",
+    "You have gone quiet.",
+    "Hackbot runs unattended:",
+    "Your subagents have gone quiet.",
+)
 
 
 def validate_actor_profile(actor: str) -> str:
@@ -1527,7 +1543,7 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55) -> str:
+    def compact_brief(self, target_id: str, *, max_lines: int = 55, run_id: str | None = None, transcript_path: str = "") -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
@@ -1673,24 +1689,44 @@ class HuntStore:
             """,
             (t["program_id"], target_id),
         )
-        ruled_out_blob = "\n".join(
-            str(f["summary"] or "").upper() for f in facts if str(f["fact_kind"]) == "ruled_out"
-        )
-        # Preserve recent operator steering messages from active session transcript(s) across compaction.
+        ruled_out_tags: set[str] = set()
+        ruled_out_flows: set[str] = set()
+        for f in facts:
+            if str(f["fact_kind"]) != "ruled_out":
+                continue
+            summary = str(f["summary"] or "")
+            ruled_out_tags.update(t for t in _COMPOUND_TAG_RE.findall(summary) if t != "FLOW_ID")
+            ruled_out_flows.update(fid for fid in _FLOW_ID_RE.findall(summary) if fid != "flow_id")
+        # Preserve recent operator steering messages from scoped or active hunter session transcript(s) across compaction.
         steer_msgs: list[str] = []
         sess_root = getattr(self.config, "droid_sessions_dir", None)
-        if active_runs and sess_root is not None and Path(sess_root).is_dir():
+        if run_id:
+            scoped_run = self.get_run(run_id)
+            steer_runs = [scoped_run] if (scoped_run is not None and str(scoped_run["target_id"]) == target_id) else []
+        else:
+            steer_runs = sorted(
+                (ar for ar in active_runs if str(ar["role"]) in _HUNTER_STEER_ROLES),
+                key=lambda r: str(r["started_at"] or ""),
+            )
+        if steer_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
-            for ar in active_runs:
+            for ar in steer_runs:
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
-                for jpath in Path(sess_root).rglob(f"*{sid}*.jsonl"):
+                hook_tp = Path(transcript_path) if transcript_path else None
+                jpaths = (
+                    [hook_tp]  # the PreCompact hook named this run's own transcript: read just that file
+                    if hook_tp is not None and sid in hook_tp.name and hook_tp.is_file() and not hook_tp.is_symlink()
+                    else Path(sess_root).rglob(f"*{sid}*.jsonl")
+                )
+                for jpath in jpaths:
                     try:
                         raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
                     except OSError:
                         continue
-                    for raw_ln in raw_lines[3:]:
+                    skipped_initial = False
+                    for raw_ln in raw_lines:
                         obj = safe_json_loads(raw_ln, None)
                         if not isinstance(obj, dict):
                             continue
@@ -1710,15 +1746,12 @@ class HuntStore:
                             text = content.strip()
                         else:
                             continue
-                        if not text:
+                        if not text or text.startswith("<system-reminder>"):
                             continue
-                        if text.startswith((
-                            "<system-reminder>",
-                            "[Progress & Pivot Advisory]",
-                            "Soft web coverage advisory",
-                            "Conversation history has been compacted",
-                            "Final Gate requested ONE targeted proof clarification",
-                        )):
+                        if not skipped_initial:
+                            skipped_initial = True
+                            continue
+                        if text.startswith(_AUTOMATED_TRANSCRIPT_PREFIXES):
                             continue
                         compact_t = " ".join(text.split())[:180]
                         if compact_t and compact_t not in seen_steers:
@@ -1734,14 +1767,19 @@ class HuntStore:
                 _invalid_markers = ("INVALIDATED", "SUPERSEDED", "DECOY", "RETRACTED", "FALSE_POSITIVE")
                 for raw in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
                     ln = raw.strip()
-                    if not ln or "VERIFIED(" not in ln:
+                    if not ln or ln.startswith("#") or "VERIFIED(" not in ln:
                         continue
                     up = ln.upper()
                     if "~~" in ln or any(mk in up for mk in _invalid_markers):
                         continue
-                    # Drop primitives whose uppercase tag (e.g. PLAINTEXT_REF_EXPORT) was later ruled_out in SQLite.
-                    tag_m = re.search(r"\b([A-Z][A-Z0-9_]{4,})\b", ln)
-                    if tag_m and tag_m.group(1) not in ("VERIFIED", "FLOW_ID") and tag_m.group(1) in ruled_out_blob:
+                    # Drop primitives whose compound tag or VERIFIED(flow_id) was later ruled_out in SQLite.
+                    line_tags = {tag for tag in _COMPOUND_TAG_RE.findall(ln) if tag != "FLOW_ID"}
+                    line_flows = {
+                        fid
+                        for verified_arg in _VERIFIED_FLOW_RE.findall(ln)
+                        for fid in _FLOW_ID_RE.findall(verified_arg)
+                    }
+                    if (line_tags & ruled_out_tags) or (line_flows & ruled_out_flows):
                         continue
                     if len(lines) < max_lines - 1:
                         lines.append("PRIMITIVE: " + ln.lstrip("-* ").strip()[:140])
