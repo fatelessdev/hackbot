@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
+from hackbot.core.redact import scan_secret_leaks
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
 from hackbot.core.net import verify_resolved_host_public
@@ -1594,6 +1595,17 @@ class BountyChromeSubmitter:
         chrome_dir = self.config.bounty_chrome_dir
         if "bounty-chrome" not in str(chrome_dir).replace("\\", "/") and "chromium-dumbass" not in str(chrome_dir).replace("\\", "/"):
             raise PermissionError(f"Refusing non-bounty Chrome profile path: {chrome_dir}")
+
+        # Fail-closed secret check before any report text leaves the host for a bounty platform
+        combined = "\n".join(str(v) for v in (fields or {}).values() if isinstance(v, str) and v)
+        audit = scan_secret_leaks(combined)
+        if not audit["clean"]:
+            return {
+                "status": "blocked_secret_leak",
+                "submission_url": None,
+                "reason": f"Secret check blocked submission: {audit['issue_count']} unredacted secret(s) detected",
+                "secret_audit": audit,
+            }
 
         if platform == "hackerone":
             url = f"https://hackerone.com/{program_handle}/reports/new"
