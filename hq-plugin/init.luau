@@ -88,6 +88,9 @@ zeron.tab("finding", function(tab: any): Node
 			changed = function()
 				changed:set(changed:peek() + 1)
 			end,
+			open_finding = function(candidate: any)
+				showing:set(tostring(candidate))
+			end,
 		}
 	end, { w_full = true, h_full = true })
 end)
@@ -942,7 +945,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 								},
 							},
 						},
-						ui.column { w_full = true, grow = 1, min_h = 0, Finding { id = id :: string, changed = load } },
+						ui.column { w_full = true, grow = 1, min_h = 0, Finding { id = id :: string, changed = load, open_finding = open_finding } },
 					},
 				}
 			end

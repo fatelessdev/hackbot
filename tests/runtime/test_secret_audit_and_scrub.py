@@ -199,7 +199,7 @@ def test_hq_finding_detail_secret_audit_blocks_approval_and_scrub_recovers(
     assert sa["issue_count"] >= 3
     assert detail["secret_audit"] == sa
     # Proof output returned by finding_detail() is redacted
-    assert sess_tok not in detail["verdicts"][-1]["exploit"]["out"]
+    assert sess_tok not in detail["verdicts"][-1]["exploit"]["out"]["text"]
     # Zero raw secret values in secret_audit JSON
     sa_json = json.dumps(sa)
     assert "live_cookie_value_9988776655" not in sa_json

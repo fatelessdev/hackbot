@@ -356,6 +356,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.target_detail(store, args.id, cfg)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
+        if what == "evidence":
+            return hq.evidence_detail(store, cfg, args.id, args.kind, args.ref)
         if what == "log":
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
@@ -1435,6 +1437,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
+    ev_hq = hq_sub.add_parser("evidence", help="Load full HTTP flow, OOB hit, or bounded artifact preview for a candidate")
+    ev_hq.add_argument("id", type=int)
+    ev_hq.add_argument("--kind", required=True, choices=("flow", "oob", "artifact"))
+    ev_hq.add_argument("--ref", required=True)
     for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
     blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
