@@ -28,7 +28,6 @@ class WebVariantSpec:
     role_options: Callable[..., dict[str, Any]]
     label: str = ""
     description: str = ""
-    web_deep_script_mode: bool = True
 
 
 def _start_template1(orch: Any, target_id: str) -> None:
@@ -62,7 +61,6 @@ VARIANT_REGISTRY: dict[str, WebVariantSpec] = {
         role_options=offline_web_broad_role_options,
         label=str(WEB_VARIANT_METADATA["var-04-solo"]["label"]),
         description=str(WEB_VARIANT_METADATA["var-04-solo"]["description"]),
-        web_deep_script_mode=bool(WEB_VARIANT_METADATA["var-04-solo"]["web_deep_script_mode"]),
     ),
     "var-08-relay": WebVariantSpec(
         name="var-08-relay",
@@ -72,7 +70,6 @@ VARIANT_REGISTRY: dict[str, WebVariantSpec] = {
         role_options=offline_web_broad_role_options,
         label=str(WEB_VARIANT_METADATA["var-08-relay"]["label"]),
         description=str(WEB_VARIANT_METADATA["var-08-relay"]["description"]),
-        web_deep_script_mode=bool(WEB_VARIANT_METADATA["var-08-relay"]["web_deep_script_mode"]),
     ),
     "template-1": WebVariantSpec(
         name="template-1",
@@ -82,7 +79,6 @@ VARIANT_REGISTRY: dict[str, WebVariantSpec] = {
         role_options=_template1_role_options,
         label=str(WEB_VARIANT_METADATA["template-1"]["label"]),
         description=str(WEB_VARIANT_METADATA["template-1"]["description"]),
-        web_deep_script_mode=bool(WEB_VARIANT_METADATA["template-1"]["web_deep_script_mode"]),
     ),
 }
 

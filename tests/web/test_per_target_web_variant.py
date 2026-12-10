@@ -27,7 +27,6 @@ from hackbot.surfaces.web.pipeline import (
 )
 from hackbot.surfaces.web.site_repo import materialize_site_repo
 from hackbot.variants import resolve_web_variant
-from hackbot.variants.relay import save_relay_state
 from tests.seed import seed_run
 
 
@@ -103,7 +102,6 @@ def test_variant_metadata_centralized_and_exposed_on_spec() -> None:
         spec = resolve_web_variant(name)
         assert spec.label == meta["label"]
         assert spec.description == meta["description"]
-        assert spec.web_deep_script_mode == meta["web_deep_script_mode"]
 
 
 def test_variant_resolution_precedence(tmp_path: Path) -> None:
@@ -130,7 +128,7 @@ def test_variant_resolution_precedence(tmp_path: Path) -> None:
 
 
 def test_concurrent_solo_and_template1_targets_get_distinct_script_mode_and_dispatch(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path, web_variant="var-04-solo")
+    cfg = _make_cfg(tmp_path, web_variant="var-04-solo", allow_local_fixture_scope=True)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         solo_res = hq.add_web_target(store, cfg, handle="solo-app", urls=["https://solo.test"], variant="solo")
@@ -246,22 +244,43 @@ def test_cli_hq_variants_add_web_variant_default_variant_and_guards(tmp_path: Pa
     with pytest.raises(hb.HbError, match="web variants apply only to web targets"):
         hb.dispatch(parser.parse_args(["hq", "variant", code_added["target"], "solo"]), client, cfg)
 
-    # Rejects active runs unless paused or --force
+    # Refuses mid-run switches unless target is resting (with no active runs) or paused
+    hq.write_settings(cfg, paused=False, hunting=[tid])
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         store.set_target_status(tid, "scouting")
         seed_run(store, run_id="run_active_1", target_id=tid, role="web_deep")
     finally:
         store.close()
-    with pytest.raises(hb.HbError, match="active run"):
+    # Active run while hunting & unpaused -> refused
+    with pytest.raises(hb.HbError, match="mid-run"):
         hb.dispatch(parser.parse_args(["hq", "variant", tid, "relay"]), client, cfg)
 
-    forced = hb.dispatch(parser.parse_args(["hq", "variant", tid, "relay", "--force"]), client, cfg)
-    assert forced["ok"] is True and forced["web_variant"] == "var-08-relay"
+    # Resting (removed from hunting) while a run is still running -> still refused
+    hq.write_settings(cfg, paused=False, hunting=[])
+    with pytest.raises(hb.HbError, match="mid-run"):
+        hb.dispatch(parser.parse_args(["hq", "variant", tid, "relay"]), client, cfg)
 
-    # Allowed when paused
+    # Mid-run status ('scouting') while actively hunting even with 0 active runs -> refused
     store = HuntStore(cfg.db_path, config=cfg)
     try:
+        store.update_run_status("run_active_1", "done", ended=True)
+    finally:
+        store.close()
+    hq.write_settings(cfg, paused=False, hunting=[tid])
+    with pytest.raises(hb.HbError, match="mid-run"):
+        hb.dispatch(parser.parse_args(["hq", "variant", tid, "relay"]), client, cfg)
+
+    # Allowed when resting (not hunting) and no active runs
+    hq.write_settings(cfg, paused=False, hunting=[])
+    resting_ok = hb.dispatch(parser.parse_args(["hq", "variant", tid, "relay"]), client, cfg)
+    assert resting_ok["ok"] is True and resting_ok["web_variant"] == "var-08-relay"
+
+    # Allowed when target is paused (even if a run record exists)
+    hq.write_settings(cfg, paused=False, hunting=[tid])
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        seed_run(store, run_id="run_active_2", target_id=tid, role="web_deep")
         store.set_target_status(tid, "paused")
     finally:
         store.close()
@@ -277,60 +296,63 @@ def test_cli_hq_variants_add_web_variant_default_variant_and_guards(tmp_path: Pa
     assert listed_after["default"] == "var-08-relay"
 
 
-def test_hq_target_and_snapshot_expose_variant_and_relay_state_defensively(tmp_path: Path) -> None:
+def test_hq_target_and_snapshot_expose_variant_and_relay_state_from_sqlite(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         added = hq.add_web_target(store, cfg, handle="relay-hq", urls=["https://relay-hq.test"], variant="relay")
         tid = added["target"]
-        shared = Path(str(store.get_target(tid)["shared_folder"]))
 
-        # Missing relay-state.json -> relay is None, variant fields still present
+        # No relay_state row -> relay is None, variant fields still present
         detail_empty = hq.target_detail(store, tid, cfg)
         assert detail_empty["web_variant"] == "var-08-relay"
         assert detail_empty["web_variant_label"] == "Cross-Model Relay"
         assert detail_empty["relay"] is None
 
-        # Corrupt/partial relay-state.json -> never breaks HQ rendering
-        shared.mkdir(parents=True, exist_ok=True)
-        (shared / "relay-state.json").write_text("{corrupt json", encoding="utf-8")
-        assert hq.target_detail(store, tid, cfg)["relay"] is None
+        # Populated SQLite relay_state + wave runs -> surfaces wave progress and history
+        from hackbot.core.models import Run
+        from hackbot.core.util import generate_cap_token
 
-        # Valid relay-state.json -> surfaces current_wave, max_waves, active model, handoff_reason, and waves history
-        save_relay_state(
-            shared,
-            {
-                "variant": "var-08-relay",
-                "current_wave": 2,
-                "started_at": "2026-12-10T00:00:00Z",
-                "waves": [
-                    {
-                        "wave": 1,
-                        "run_id": "run_w1",
-                        "harness": "acp.daemon-droid",
-                        "model_id": "custom:opencode-go-deepseek-v4.1-flash",
-                        "started_at": "2026-12-10T00:00:00Z",
-                        "ended_at": "2026-12-10T00:45:00Z",
-                        "handoff_reason": "initial",
-                    },
-                    {
-                        "wave": 2,
-                        "run_id": "run_w2",
-                        "harness": "acp.daemon-droid",
-                        "model_id": "custom:claude-plan-haiku-5-5",
-                        "started_at": "2026-12-10T00:46:00Z",
-                        "ended_at": None,
-                        "handoff_reason": "wave_completed",
-                    },
-                ],
-            },
+        for run_id, model_id, status, wave, started_at, ended_at in (
+            ("run_w1", "custom:opencode-go-deepseek-v4.1-flash", "done", 1, "2026-12-10T00:00:00Z", "2026-12-10T00:45:00Z"),
+            ("run_w2", "custom:claude-plan-haiku-5-5", "running", 2, "2026-12-10T00:46:00Z", None),
+        ):
+            _, tok_hash = generate_cap_token()
+            store.insert_run(
+                Run(
+                    run_id=run_id,
+                    target_id=tid,
+                    role="web_deep",
+                    harness="acp.daemon-droid",
+                    model_id=model_id,
+                    model_family="deepseek" if wave == 1 else "anthropic",
+                    script_mode="on",
+                    cap_token_hash=tok_hash,
+                    session_id=f"sess-{run_id}",
+                    session_title="web_deep",
+                    status=status,
+                    last_progress_at=started_at,
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    wave=wave,
+                )
+            )
+        store.upsert_relay_state(
+            tid,
+            started_at="2026-12-10T00:00:00Z",
+            current_wave=2,
+            wave_state="running",
+            active_run_id="run_w2",
+            wave_started_at="2026-12-10T00:46:00Z",
+            draining_reason="stall_rotation",
         )
         detail = hq.target_detail(store, tid, cfg)
         assert detail["relay"] is not None
         assert detail["relay"]["current_wave"] == 2
         assert detail["relay"]["max_waves"] == cfg.relay_max_waves
+        assert detail["relay"]["wave_state"] == "running"
         assert detail["relay"]["model"] == "Haiku 5.5"
-        assert detail["relay"]["handoff_reason"] == "wave_completed"
+        assert detail["relay"]["handoff_reason"] == "stall_rotation"
         assert detail["relay"]["completed_waves"] == 1
         assert len(detail["relay"]["waves"]) == 2
         assert detail["relay"]["waves"][0]["completed"] is True

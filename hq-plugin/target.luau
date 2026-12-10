@@ -56,7 +56,7 @@ return function(zeron: any, hb: any, P: any): any
 			ui.after(0, load)
 			zeron.every(10, load)
 		end)
-		local function act(args: { string }, said: string?)
+		local function act(args: { string }, said: (string | ((data: any) -> string?))?)
 			if busy:peek() then
 				return
 			end
@@ -64,8 +64,9 @@ return function(zeron: any, hb: any, P: any): any
 			hb(args, function(data: any, why: string?)
 				busy:set(false)
 				if data then
-					if said then
-						zeron.toast(said)
+					local msg: string? = if type(said) == "function" then (said :: (any) -> string?)(data) else (said :: string?)
+					if msg then
+						zeron.toast(msg)
 					end
 					load()
 					props.changed()
@@ -119,7 +120,7 @@ return function(zeron: any, hb: any, P: any): any
 							line_height = "$font.line.md",
 							color = function(): string
 								local st = now:get().status
-								return if st == "reported" then P.YOU elseif st == "unproved" then P.STUCK else "$text.tertiary"
+								return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
 							end,
 						},
 					},
@@ -199,9 +200,15 @@ return function(zeron: any, hb: any, P: any): any
 				end
 				local rel = x.relay
 				local rkey = if type(rel) == "table"
-					then `{rel.current_wave or 0}/{rel.max_waves or 2}:{rel.model or ""}:{rel.handoff_reason or ""}:{rel.completed_waves or 0}:{#(rel.waves or {})}`
+					then `{rel.current_wave or 0}/{rel.max_waves or 2}:{rel.wave_state or ""}:{rel.model or ""}:{rel.handoff_reason or ""}:{rel.completed_waves or 0}:{#(rel.waves or {})}`
 					else ""
-				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.web_variant or ""}|{rkey}`
+				local active_agents = 0
+				for _, a in (x.agents or {}) do
+					if a.status == "running" then
+						active_agents += 1
+					end
+				end
+				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.hunting == true}|{x.hq_paused == true}|{active_agents}|{x.web_variant or ""}|{rkey}`
 			end, function(key: string): Node
 				local x = d:peek()
 				if not x then
@@ -212,6 +219,17 @@ return function(zeron: any, hb: any, P: any): any
 				local rows: { Node } = {}
 				if x.surface == "web" then
 					local vlabel = x.web_variant_label or x.web_variant or "Solo"
+					local has_active_run = false
+					for _, a in (x.agents or {}) do
+						if a.status == "running" then
+							has_active_run = true
+							break
+						end
+					end
+					local is_mid_run = has_active_run or x.status == "scouting" or x.status == "verifying" or x.status == "chaining"
+					local is_paused = x.status == "paused" or x.hq_paused == true
+					local is_resting = not (x.hunting == true)
+					local can_switch = (not is_mid_run) or is_paused or (is_resting and not has_active_run)
 					local vbuttons: { Node } = {}
 					for _, v in (x.web_variants or {}) do
 						local active = v.name == x.web_variant
@@ -219,10 +237,10 @@ return function(zeron: any, hb: any, P: any): any
 							v.label or v.name,
 							tone = if active then "primary" else "secondary",
 							size = "sm",
-							disabled = active,
+							disabled = active or not can_switch,
 							busy = is_busy,
 							on_click = function()
-								if not active then
+								if not active and can_switch then
 									act({ "hq", "variant", props.id, v.name }, `Switched strategy to {v.label or v.name}`)
 								end
 							end,
@@ -230,7 +248,7 @@ return function(zeron: any, hb: any, P: any): any
 					end
 					table.insert(rows, Settings.Row {
 						label = "Web strategy",
-						description = x.web_variant or "",
+						description = if can_switch then (x.web_variant or "") else `{x.web_variant or ""} — rest or pause before switching`,
 						badge = Badge { vlabel, tone = "info" },
 						control = if #vbuttons > 0 then ui.row { gap = "$space.2", items = "center", flex_wrap = true, table.unpack(vbuttons) } else nil,
 					})
@@ -282,6 +300,8 @@ return function(zeron: any, hb: any, P: any): any
 							else (if is_web then "Web hunt hasn't started" else "The scout hasn't run"),
 						description = if x.status == "scouting" or x.status == "chaining"
 							then (if is_web then "Maps hosts, API routes, JS bundles, and roles before verifying and chaining" else "It ends when it has read every file it should, or says why it can't")
+							elseif x.hunting and x.hq_paused then "Waiting for HQ to resume"
+							elseif x.hunting then "Waiting its turn"
 							else "It starts when you press Start",
 						control = if x.status == "scouting" or x.status == "chaining" then P.ring(14) else nil,
 					})
@@ -416,31 +436,41 @@ return function(zeron: any, hb: any, P: any): any
 						Text { row().name or props.id, style = "title", heading = 1, truncate = true, min_w = 0 },
 						P.caption(function(): string
 							local r = row()
-							local cur = d:get()
+							local x = d:get()
+							local st = if x then x.status else r.status
+							local hunting = if x and x.hunting ~= nil then x.hunting else r.hunting
+							local hq_paused = if x then x.hq_paused == true else false
+							local state = if r.paused and r.paused ~= ""
+								then r.paused
+								elseif st == "done" then "finished"
+								elseif not hunting then "Resting"
+								elseif hq_paused then "HQ paused"
+								else st or ""
 							local parts: { string } = {}
 							if type(r.about) == "string" and r.about ~= "" then
 								table.insert(parts, r.about)
 							end
-							local vlabel = if cur and type(cur.web_variant_label) == "string" and cur.web_variant_label ~= ""
-								then cur.web_variant_label
+							local vlabel = if x and type(x.web_variant_label) == "string" and x.web_variant_label ~= ""
+								then x.web_variant_label
 								elseif type(r.web_variant_label) == "string" and r.web_variant_label ~= "" then r.web_variant_label
 								else nil
 							if vlabel then
 								table.insert(parts, vlabel)
 							end
-							local st = if r.paused and r.paused ~= "" then r.paused elseif r.status == "done" then "finished" else r.status or ""
-							if st ~= "" then
-								table.insert(parts, st)
+							if state ~= "" then
+								table.insert(parts, state)
 							end
 							return P.join(parts)
 						end),
 					},
 					ui.switch(function(): string
-						return if row().hunting then "on" else "off"
+						local x = d:get()
+						local hunting = if x and x.hunting ~= nil then x.hunting else row().hunting
+						return if hunting then "on" else "off"
 					end, {
 						on = Button {
-							"Pause",
-							id = "hackbot-hq-target-pause",
+							"Rest",
+							id = "hackbot-hq-target-rest",
 							tone = "secondary",
 							size = "sm",
 							busy = is_busy,
@@ -455,7 +485,9 @@ return function(zeron: any, hb: any, P: any): any
 							size = "sm",
 							busy = is_busy,
 							on_click = function()
-								act({ "hq", "hunt", props.id }, nil)
+								act({ "hq", "hunt", props.id }, function(res: any): string
+									return if res.resumed then "Hunting started. HQ resumed." else "Hunting started."
+								end)
 							end,
 						},
 					}),

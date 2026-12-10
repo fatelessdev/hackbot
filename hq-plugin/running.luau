@@ -119,6 +119,7 @@ return function(zeron: any, hb: any, P: any): any
 					number("Being worked on", fixed("Waiting, or with agent 2, 3 or 4"), week("open")),
 					number("Dropped", fixed("Agents 2 and 3 agreed, or agent 4 decided, it isn't a bug here"), week("dropped")),
 					number("Unproved", fixed("Agent 4 thought it real but nobody could prove it"), week("unproved")),
+					number("Held", fixed("Held for operator review"), week("held")),
 					number("Reported", fixed("Proved, checked, and written up for you"), week("reported")),
 				},
 			},
@@ -130,7 +131,7 @@ return function(zeron: any, hb: any, P: any): any
 						return if b == nil then "It has never run" elseif read().loop.alive then `Last turn {P.count(b, "second")} ago` else `Last turn {P.ago(b)} ago`
 					end, function(): (string, string)
 						if read().loop.alive then
-							return if read().settings.paused then "Paused" else "Running", if read().settings.paused then "neutral" else "success"
+							return if read().settings.paused then "HQ paused" else "Running", if read().settings.paused then "neutral" else "success"
 						end
 						return "Stopped", "warning"
 					end),
