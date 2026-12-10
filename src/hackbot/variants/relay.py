@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core.paths import notes_path
+from hackbot.core.paths import notes_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import (
     parse_iso_ts,
     resolve_hunt_budget_minutes,
@@ -272,7 +272,7 @@ def archive_wave_notes(
         name = entry.name
         if name.startswith(".") or _PRESERVE_NOTE_RE.match(name):
             continue
-        archive_dir.mkdir(parents=True, exist_ok=True)
+        safe_mkdir(shared, archive_dir)
         dest = archive_dir / name
         if dest.is_symlink() or dest.exists():
             if dest.is_dir() and not dest.is_symlink():
@@ -288,12 +288,11 @@ def sanitize_and_archive_primitives(shared: Path, prev_wave: int) -> list[str]:
     """Archive raw `<shared>/primitives.md` to `<shared>/wave-archives/wave-<N>/primitives.md`
     and rewrite `<shared>/primitives.md` on disk keeping ONLY lines matching `VERIFIED(flow_...)`."""
     prim_file = shared / "primitives.md"
-    if not prim_file.is_file():
+    if not prim_file.is_symlink() and not prim_file.is_file():
         return []
-    raw_text = prim_file.read_text(encoding="utf-8", errors="replace")
+    raw_text = safe_read_text(shared, prim_file, encoding="utf-8", errors="replace")
     archive_dir = wave_archive_dir(shared, prev_wave)
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    (archive_dir / "primitives.md").write_text(raw_text, encoding="utf-8")
+    safe_write_text(shared, archive_dir / "primitives.md", raw_text, encoding="utf-8")
 
     verified_lines: list[str] = []
     for raw_line in raw_text.splitlines():
@@ -301,9 +300,12 @@ def sanitize_and_archive_primitives(shared: Path, prev_wave: int) -> list[str]:
         if _VERIFIED_PRIM_RE.search(line):
             verified_lines.append(line if line.startswith("-") else f"- {line}")
 
-    tmp = prim_file.with_suffix(".md.tmp")
-    tmp.write_text(("\n".join(verified_lines) + "\n") if verified_lines else "", encoding="utf-8")
-    os.replace(tmp, prim_file)
+    safe_write_text(
+        shared,
+        prim_file,
+        ("\n".join(verified_lines) + "\n") if verified_lines else "",
+        encoding="utf-8",
+    )
     return verified_lines
 
 
@@ -334,6 +336,7 @@ def compile_unanchored_handoff(
     if t is None:
         raise KeyError(f"target {target_id} not found")
     shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)  # host-owned root; hunter-writable symlinks can only exist beneath it
     out_path = shared / f"relay-handoff-w{wave}.md"
 
     static_clauses = " AND ".join("LOWER(path_shape) NOT LIKE ?" for _ in _STATIC_EXTS)
@@ -428,8 +431,8 @@ def compile_unanchored_handoff(
     else:
         prim_file = shared / "primitives.md"
         prim_lines = []
-        if prim_file.is_file():
-            for raw_line in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if prim_file.is_symlink() or prim_file.is_file():
+            for raw_line in safe_read_text(shared, prim_file, encoding="utf-8", errors="replace").splitlines():
                 line = raw_line.strip()
                 if _VERIFIED_PRIM_RE.search(line):
                     prim_lines.append(line if line.startswith("-") else f"- {line}")
@@ -465,9 +468,7 @@ def compile_unanchored_handoff(
     ]
     if len(lines) > 220:
         lines = lines[:219] + ["- *(truncated; query `hb obs list` / `hb evidence-index` for more)*"]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out_path
+    return safe_write_text(shared, out_path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _prepare_next_wave_handoff(
