@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
+from hackbot.core.models import CLOSURE_FACT_KINDS, ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
 from hackbot.core.paths import droid_session_slug_dir, find_droid_session_file
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
@@ -1468,11 +1468,15 @@ class HuntStore:
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
         facts = self._all(
             """
-            SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
-            ORDER BY CASE fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
-                                    WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
-                     created_at DESC
+            SELECT f.fact_kind, f.summary, f.proof_flow_id,
+                   o.status AS obs_status, o.method AS obs_method,
+                   o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
+            FROM facts f
+            LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            ORDER BY CASE f.fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
+                                      WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
+                     f.created_at DESC
             LIMIT 18
             """,
             (t["program_id"], target_id),
@@ -1554,7 +1558,7 @@ class HuntStore:
         for f in facts:
             if len(lines) >= max_lines - 1:
                 break
-            lines.append(f"{str(f['fact_kind']).upper()}: {' '.join(str(f['summary']).split())[:140]}")
+            lines.append(self._format_fact_brief_line(f, summary_limit=140))
         return "\n".join(lines[:max_lines])
 
     # ------------------------------------------------- sessions & actor_objects
@@ -1742,6 +1746,25 @@ class HuntStore:
             fallback_args = ['"' + q.replace('"', '""') + '"', *args[1:]]
             return self._all(sql, fallback_args)
 
+    @staticmethod
+    def _format_fact_brief_line(row: sqlite3.Row, *, summary_limit: int) -> str:
+        kind = str(row["fact_kind"])
+        summary = " ".join(str(row["summary"]).split())
+        proof_prefix = ""
+        proof_flow_id = str(row["proof_flow_id"] or "").strip()
+        if kind in CLOSURE_FACT_KINDS and proof_flow_id:
+            obs_status = row["obs_status"]
+            obs_method = row["obs_method"]
+            if obs_status is not None or obs_method is not None:
+                st = obs_status if obs_status is not None else "?"
+                meth = str(obs_method or "?")
+                pshape = str(row["obs_path_shape"] or "?")
+                actor = str(row["obs_actor"] or "?")
+                proof_prefix = f"[{proof_flow_id} {st} {meth} {pshape} {actor}] "
+            else:
+                proof_prefix = f"[{proof_flow_id}] "
+        return f"{kind.upper()}: {proof_prefix}{summary[:summary_limit]}"
+
     def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
         """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
@@ -1759,11 +1782,15 @@ class HuntStore:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
         rows = self._all(
             """
-            SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
-            ORDER BY CASE fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
-                                    WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
-                     created_at DESC
+            SELECT f.fact_kind, f.summary, f.proof_flow_id,
+                   o.status AS obs_status, o.method AS obs_method,
+                   o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
+            FROM facts f
+            LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            ORDER BY CASE f.fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
+                                      WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
+                     f.created_at DESC
             LIMIT 30
             """,
             (t["program_id"], target_id),
@@ -1774,7 +1801,7 @@ class HuntStore:
             summary = " ".join(str(r["summary"]).split())
             # The Operator's own notes (scope, rules) are shown whole; other facts are cut to keep the brief short.
             cut = len(OPERATOR_NOTE) + OPERATOR_NOTE_MAX if summary.startswith(OPERATOR_NOTE) else 180
-            lines.append(f"{r['fact_kind'].upper()}: {summary[:cut]}")
+            lines.append(self._format_fact_brief_line(r, summary_limit=cut))
         if p:
             key = self.twin_key(str(p["handle"]))
             counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
