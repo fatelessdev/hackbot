@@ -14,6 +14,7 @@ from hackbot.core.paths import notes_path
 from hackbot.core.redact import redact_body_text, redact_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
+from hackbot.gateway import hostexec
 from hackbot.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -217,11 +218,19 @@ def _stage_final_gate_artifacts(
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
     if raw_artifacts:
+        t = store.get_target(target_id)
+        allowed_roots: list[Path] = []
+        prover_role = str(latest_proved["role"] or "").strip()
+        if prover_role:
+            allowed_roots.append(notes_path(cfg, target_id, prover_role))
+        if t and t["shared_folder"]:
+            allowed_roots.append(Path(str(t["shared_folder"])))
         dest_dir = fg_notes / f"artifacts-{cid}"
         dest_dir.mkdir(parents=True, exist_ok=True)
         for idx, raw_path in enumerate(raw_artifacts):
-            src = Path(raw_path)
-            if not src.is_file():
+            try:
+                src = hostexec.resolve_confined_path(raw_path, allowed_roots, require_file=True)
+            except (ValueError, OSError):
                 continue
             dst = dest_dir / src.name
             if dst.exists() and dst.resolve() != src.resolve():

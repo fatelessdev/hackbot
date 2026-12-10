@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core.util import new_ulid, sha256_text
+from hackbot.gateway import hostexec
 from hackbot.surfaces.web.sweep import receipt_body
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -176,37 +177,74 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     return {"ok": True, "mirrored": mirrored, "count": len(mirrored), "errors": errors, "js_dir": str(jsdir)}
 
 
-def _collect_files(base: Path, suffixes: tuple[str, ...]) -> list[Path]:
+def _collect_files(base: Path, suffixes: tuple[str, ...], *, allowed_root: Path | None = None) -> list[Path]:
+    root = allowed_root.resolve(strict=False) if allowed_root is not None else None
+
+    def _is_confined(p: Path) -> Path | None:
+        try:
+            resolved = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if root is not None and resolved != root and not resolved.is_relative_to(root):
+            return None
+        return resolved if resolved.is_file() else None
+
     if base.is_file():
-        return [base]
+        resolved = _is_confined(base)
+        return [resolved] if resolved is not None else []
     out: list[Path] = []
     for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in suffixes and len(out) < _MAX_FILES:
-            out.append(p)
+        if p.suffix.lower() not in suffixes or len(out) >= _MAX_FILES:
+            continue
+        resolved = _is_confined(p)
+        if resolved is not None:
+            out.append(resolved)
     return out
+
+
+def _resolve_js_path(handler: "GatewayHandler", target_id: str, raw_path: Any, *, create_default: bool) -> tuple[Path, Path]:
+    """Return ``(base, shared_root)`` with *raw_path* confined strictly inside the target's ``shared_folder``."""
+    t = handler.store.get_target(target_id)
+    if t is None or not t["shared_folder"]:
+        raise hostexec.PathConfinementError("target shared_folder is not configured")
+    shared = Path(str(t["shared_folder"]))
+    shared_root = shared.resolve(strict=False)
+    jsdir = shared / "js"
+    if create_default:
+        jsdir.mkdir(parents=True, exist_ok=True)
+    if raw_path:
+        base = hostexec.resolve_confined_path(raw_path, (jsdir, shared), require_file=False)
+        return base, shared_root
+    return jsdir, shared_root
 
 
 def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     jsdir = _shared_js_dir(handler, target_id)
-    base = Path(str(payload.get("path"))) if payload.get("path") else jsdir
+    try:
+        base, shared_root = _resolve_js_path(handler, target_id, payload.get("path"), create_default=True)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
     if not base.exists():
-        return {"ok": False, "error": f"path {base} does not exist"}
+        return {"ok": False, "error": "js directory does not exist in shared_folder"}
     out_dir = jsdir / "decompiled"
     out_dir.mkdir(parents=True, exist_ok=True)
     unknowns: list[str] = []
     sourcemaps: list[dict[str, Any]] = []
-    for js in _collect_files(base, (".js", ".mjs", ".cjs")):
+    for js in _collect_files(base, (".js", ".mjs", ".cjs"), allowed_root=shared_root):
         if "decompiled" in js.parts:
             continue
         for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
-            if cand.is_file():
-                try:
-                    written = unpack_sourcemap(cand.read_text(encoding="utf-8", errors="replace"), out_dir / (js.stem + "-src"))
-                    sourcemaps.append({"js": js.name, "sources_written": len(written)})
-                except (ValueError, json.JSONDecodeError) as exc:
-                    unknowns.append(f"source map {cand.name} unparseable: {exc}")
-                break
+            try:
+                cand_resolved = hostexec.resolve_confined_path(cand, (shared_root,), require_file=True)
+            except (ValueError, OSError):
+                continue
+            try:
+                written = unpack_sourcemap(cand_resolved.read_text(encoding="utf-8", errors="replace"), out_dir / (js.stem + "-src"))
+                sourcemaps.append({"js": js.name, "sources_written": len(written)})
+            except (ValueError, json.JSONDecodeError) as exc:
+                unknowns.append(f"source map {cand_resolved.name} unparseable: {exc}")
+            break
 
     unbundled = False
     if _tool_available(handler.config.wakaru_bin):
@@ -218,7 +256,7 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
     else:
         unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
 
-    wasm_files = _collect_files(base, (".wasm",))
+    wasm_files = _collect_files(base, (".wasm",), allowed_root=shared_root)
     wasm_decompiled: list[str] = []
     if wasm_files:
         if _tool_available(handler.config.wasm_decompile_bin):
@@ -262,12 +300,14 @@ def _jsluice(handler: "GatewayHandler", mode: str, path: Path) -> list[dict[str,
 def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     t = handler.store.get_target(target_id)
-    shared = Path(str(t["shared_folder"]))
-    jsdir = shared / "js"
-    base = Path(str(payload.get("path"))) if payload.get("path") else jsdir
+    try:
+        base, shared_root = _resolve_js_path(handler, target_id, payload.get("path"), create_default=False)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
+    shared = shared_root
     if not base.exists():
-        return {"ok": False, "error": f"path {base} does not exist"}
-    files = _collect_files(base, _JS_SUFFIXES)
+        return {"ok": False, "error": "js directory does not exist in shared_folder"}
+    files = _collect_files(base, _JS_SUFFIXES, allowed_root=shared_root)
     unknowns: list[str] = []
     urls: set[str] = set()
     api_paths: set[str] = set()

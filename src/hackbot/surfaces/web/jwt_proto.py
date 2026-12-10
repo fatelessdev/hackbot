@@ -15,10 +15,31 @@ import hmac
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
+
+from hackbot.core.paths import notes_path
+from hackbot.gateway import hostexec
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.core.store import HuntStore
+
+
+def _allowed_roots_from_run(
+    store: "HuntStore | None",
+    run: dict[str, Any] | None,
+    allowed_roots: Iterable[Path | None] | None = None,
+) -> tuple[Path, ...] | None:
+    if allowed_roots is not None:
+        return tuple(Path(r) for r in allowed_roots if r is not None)
+    if store is None or run is None:
+        return None
+    tid = str(run["target_id"])
+    role = str(run["role"])
+    roots: list[Path] = [notes_path(store.config, tid, role)]
+    t = store.get_target(tid)
+    if t and t["shared_folder"]:
+        roots.append(Path(str(t["shared_folder"])))
+    return tuple(roots)
 
 _KID_INJECTION = "../../../../dev/null"
 _JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
@@ -148,11 +169,22 @@ def jwt_tamper(
     claims: dict[str, Any] | None = None,
     pubkey_file: str | None = None,
     jku_url: str | None = None,
+    allowed_roots: Iterable[Path | None] | None = None,
 ) -> dict[str, Any]:
     try:
         header, payload, _sig = _split(token)
     except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"cannot parse JWT: {exc}"}
+
+    resolved_pubkey: Path | None = None
+    if pubkey_file:
+        if allowed_roots is not None:
+            try:
+                resolved_pubkey = hostexec.resolve_confined_path(pubkey_file, allowed_roots, require_file=True)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"pubkey_file rejected: {exc}"}
+        else:
+            resolved_pubkey = Path(pubkey_file)
 
     variants: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
@@ -169,9 +201,9 @@ def jwt_tamper(
         variants["alg_none"] = {"token": f"{_encode_segment(hdr)}.{_encode_segment(tampered_claims)}.", "note": "alg:none, empty signature"}
 
     if _want("hs256"):
-        if pubkey_file:
+        if resolved_pubkey is not None:
             try:
-                secret = Path(pubkey_file).read_bytes()
+                secret = resolved_pubkey.read_bytes()
                 hdr = {**header, "alg": "HS256"}
                 signing_input = f"{_encode_segment(hdr)}.{_encode_segment(tampered_claims)}"
                 variants["hs256"] = {
@@ -505,6 +537,7 @@ def handle_jwt_op(
     *,
     store: "HuntStore | None" = None,
     run: dict[str, Any] | None = None,
+    allowed_roots: Iterable[Path | None] | None = None,
 ) -> dict[str, Any]:
     action = str(payload.get("action", "inspect"))
     # The JWT travels under "jwt": the reserved "token" key is the caller's capability token.
@@ -551,11 +584,18 @@ def handle_jwt_op(
             claims=claims if isinstance(claims, dict) else None,
             pubkey_file=payload.get("pubkey_file"),
             jku_url=jku_url,
+            allowed_roots=_allowed_roots_from_run(store, run, allowed_roots),
         )
     return {"ok": False, "error": f"unknown jwt action {action!r}; use inspect or tamper"}
 
 
-def _coerce_proto_bytes(store: "HuntStore | None", run: dict[str, Any] | None, data: str) -> tuple[bytes | None, str | None]:
+def _coerce_proto_bytes(
+    store: "HuntStore | None",
+    run: dict[str, Any] | None,
+    data: str,
+    *,
+    allowed_roots: Iterable[Path | None] | None = None,
+) -> tuple[bytes | None, str | None]:
     raw = (data or "").strip()
     if not raw:
         return None, "proto decode requires data (base64/hex payload, file path, or flow_id)"
@@ -570,9 +610,15 @@ def _coerce_proto_bytes(store: "HuntStore | None", run: dict[str, Any] | None, d
             body = flow.get("body") or flow.get("request_body") or ""
             return body.encode("latin-1", errors="replace") if isinstance(body, str) else bytes(body or b""), None
         return None, f"flow file for {raw!r} is missing on disk"
-    p = Path(raw)
-    if len(raw) < 4096 and p.is_file():
-        return p.read_bytes(), None
+    roots = _allowed_roots_from_run(store, run, allowed_roots)
+    if len(raw) < 4096 and roots is not None:
+        try:
+            confined = hostexec.resolve_confined_path(raw, roots, require_file=True)
+            return confined.read_bytes(), None
+        except hostexec.PathConfinementError as exc:
+            return None, f"proto data path rejected: {exc}"
+        except (ValueError, OSError):
+            pass
     try:
         return base64.b64decode(raw, validate=True), None
     except (binascii.Error, ValueError):
@@ -584,11 +630,17 @@ def _coerce_proto_bytes(store: "HuntStore | None", run: dict[str, Any] | None, d
         return None, "could not interpret data as base64, hex, a file path, or a flow_id"
 
 
-def handle_proto_op(store: "HuntStore | None", run: dict[str, Any] | None, payload: dict[str, Any]) -> dict[str, Any]:
+def handle_proto_op(
+    store: "HuntStore | None",
+    run: dict[str, Any] | None,
+    payload: dict[str, Any],
+    *,
+    allowed_roots: Iterable[Path | None] | None = None,
+) -> dict[str, Any]:
     action = str(payload.get("action", "decode"))
     if action != "decode":
         return {"ok": False, "error": f"unknown proto action {action!r}; use decode"}
-    raw_bytes, err = _coerce_proto_bytes(store, run, str(payload.get("data", "")))
+    raw_bytes, err = _coerce_proto_bytes(store, run, str(payload.get("data", "")), allowed_roots=allowed_roots)
     if err:
         return {"ok": False, "error": err}
     try:

@@ -258,7 +258,9 @@ def test_jwt_inspect_flags_and_tamper_variants(store: HuntStore, tmp_cfg: Hackbo
     assert ins["ok"] is True
     assert "ASYMMETRIC_CONFUSABLE" in ins["flags"] and "HAS_KID" in ins["flags"]
 
-    pub = tmp_path / "pub.pem"
+    notes_dir = gw.notes_path(tid, "web_deep")
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    pub = notes_dir / "pub.pem"
     pub.write_bytes(b"-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----\n")
     tam = gw.handle_rpc(
         {"token": tok, "op": "jwt", "action": "tamper", "jwt": token, "mode": "all", "claims": {"role": "admin"}, "pubkey_file": str(pub)}

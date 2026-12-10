@@ -71,7 +71,9 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
     seed_run(store, run_id="run_deep", target_id=tid, role="web_deep")
     probe_id = store.add_oob_probe(target_id=tid, run_id="run_deep", canary_host="p1.oast.fun", label="ssrf")
     hit_id = store.add_oob_hit(probe_id=probe_id, target_id=tid, protocol="http", remote_ip="198.51.100.5", raw_request="GET / HTTP/1.1")
-    shot = tmp_path / "xss.png"
+    notes_dir = tmp_cfg.work_dir / tid / "notes" / "web_deep"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    shot = notes_dir / "xss.png"
     shot.write_bytes(b"PNG")
 
     run_deep = store.get_run("run_deep")

@@ -19,6 +19,7 @@ from hackbot.core.paths import notes_path
 from hackbot.core.paths import work_path as _work_path
 from hackbot.core.redact import redact_text
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
+from hackbot.gateway import hostexec
 from hackbot.runtime import pipeline
 from hackbot.surfaces.registry import driver_for, load_surface_module
 
@@ -423,13 +424,19 @@ class V7Ops:
         if str(run["role"]) not in HUNTER_ROLES and str(run["role"]) != "chainer":
             return {"ok": False, "error": "only hunters or chainer add candidates"}
         if payload.get("file"):
-            notes = self.notes_path(tid, str(run["role"])).resolve()
-            raw_cfile = Path(str(payload["file"]))
-            cpath = (raw_cfile if raw_cfile.is_absolute() else (notes / raw_cfile)).resolve()
-            if not cpath.is_file():
-                return {"ok": False, "error": f"candidate file not found: {raw_cfile}"}
+            try:
+                cpath = hostexec.resolve_confined_path(
+                    payload["file"],
+                    self._allowed_workspace_roots(run),
+                    require_file=True,
+                )
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"candidate file rejected: {exc}"}
             web_ops = load_surface_module("web", "ops")
-            parsed = web_ops.parse_markdown_submission(cpath)
+            try:
+                parsed = web_ops.parse_markdown_submission(cpath)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
         t = self._target(run)
         is_web = str(t["surface_type"]) in ("web", "mobile")
@@ -488,6 +495,16 @@ class V7Ops:
         if budget is not None:
             out_res["budget"] = budget
         return out_res
+
+    def _allowed_workspace_roots(self, run: dict[str, Any]) -> tuple[Path, ...]:
+        """Return the caller's allowed workspace root directories (notes_path, plus shared_folder if configured)."""
+        tid = str(run["target_id"])
+        role = str(run["role"])
+        roots: list[Path] = [self.notes_path(tid, role)]
+        t = self._target(run)
+        if t and t["shared_folder"]:
+            roots.append(Path(str(t["shared_folder"])))
+        return tuple(roots)
 
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
         """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
@@ -602,11 +619,14 @@ class V7Ops:
             vfile = payload.get("file")
             payload = {k: v for k, v in payload.items() if k != "file"}
         if vfile:
-            notes = self.notes_path(str(run["target_id"]), role).resolve()
-            raw_vfile = Path(str(vfile))
-            vpath = (raw_vfile if raw_vfile.is_absolute() else (notes / raw_vfile)).resolve()
-            if not vpath.is_file():
-                return {"ok": False, "error": f"verdict file not found: {raw_vfile}"}
+            try:
+                vpath = hostexec.resolve_confined_path(
+                    vfile,
+                    self._allowed_workspace_roots(run),
+                    require_file=True,
+                )
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"verdict file rejected: {exc}"}
             web_ops = load_surface_module("web", "ops")
             try:
                 parsed = web_ops.parse_markdown_submission(vpath)
@@ -656,9 +676,9 @@ class V7Ops:
                 report_arg = payload.get("report") or payload.get("report_path")
                 if report_arg:
                     notes = self.notes_path(str(run["target_id"]), role).resolve()
-                    raw_rep = Path(str(report_arg))
-                    path = (raw_rep if raw_rep.is_absolute() else (notes / raw_rep)).resolve()
-                    if not path.is_relative_to(notes) or not path.is_file():
+                    try:
+                        path = hostexec.resolve_confined_path(report_arg, (notes,), require_file=True)
+                    except (ValueError, OSError):
                         return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
                     markdown = path.read_text(encoding="utf-8", errors="replace")
                     report, report_path = (pipeline.report_title(markdown, str(cand["title"])), markdown), path

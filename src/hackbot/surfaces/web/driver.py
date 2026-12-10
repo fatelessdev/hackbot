@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from hackbot.core import cvss
 from hackbot.core.paths import notes_path, run_sandbox
 from hackbot.core.util import safe_json_loads, utc_now_iso
+from hackbot.gateway import hostexec
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -373,10 +374,17 @@ class WebSurfaceDriver:
             hit = store.get_oob_hit(hid)
             if hit is None or str(hit["target_id"]) != target_id:
                 raise ValueError(f"oob_hit_id {hid!r} not found in gateway oob_hits for target {target_id}")
+        t = store.get_target(target_id)
+        allowed_roots: list[Path] = [notes_path(cfg, target_id, str(run["role"]))]
+        if t and t["shared_folder"]:
+            allowed_roots.append(Path(str(t["shared_folder"])))
+        resolved_artifacts: list[str] = []
         for art in artifacts:
-            p = Path(art)
-            if not p.is_file():
-                raise ValueError(f"artifact path {art!r} does not exist on disk")
+            try:
+                p = hostexec.resolve_confined_path(art, allowed_roots, require_file=True)
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"artifact path rejected: {exc}") from exc
+            resolved_artifacts.append(str(p))
 
         severity = str(payload.get("severity") or "").strip().lower()
         cvss_vec = str(payload.get("cvss") or payload.get("cvss_vector") or "").strip()
@@ -398,7 +406,7 @@ class WebSurfaceDriver:
                     "control_flows": control_flows,
                     "no_control_reason": no_control_reason or None,
                     "oob_hits": oob_hits,
-                    "artifacts": artifacts,
+                    "artifacts": resolved_artifacts,
                 }
             ),
             "severity": severity,
