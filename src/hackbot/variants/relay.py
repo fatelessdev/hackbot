@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.config import DEFAULT_DROID_HARNESS, infer_model_family
 from hackbot.core.paths import notes_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import (
     parse_iso_ts,
@@ -81,18 +82,6 @@ def wave_archive_dir(shared: Path, prev_wave: int) -> Path:
     return shared / "wave-archives" / f"wave-{int(prev_wave)}"
 
 
-def model_family(model_id: str) -> str:
-    low = model_id.strip().lower()
-    for needle, family in (
-        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"), ("haiku", "anthropic"),
-        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
-        ("gpt", "openai"), ("o1", "openai"), ("o3", "openai"), ("muse", "muse"), ("mimo", "xiaomi"),
-    ):
-        if needle in low:
-            return family
-    return low or "unknown"
-
-
 def resolve_wave_model(
     cfg: "HackbotConfig",
     wave: int,
@@ -110,21 +99,12 @@ def resolve_wave_model(
         return configured_w2
 
     prev_id = prev_model[1] if prev_model else cfg.web_deep[1]
-    prev_fam = model_family(prev_id)
-    if model_family(configured_w2[1]) != prev_fam:
+    prev_fam = infer_model_family(prev_id, fallback_to_id=True)
+    if infer_model_family(configured_w2[1], fallback_to_id=True) != prev_fam:
         return configured_w2
 
-    use_prod = os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
-    pool: list[tuple[str, str]] = [
-        ("acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash"),
-        (
-            "acp.daemon-droid",
-            "custom:claude-plan-opus-4-8" if use_prod else "custom:claude-plan-haiku-5-5",
-        ),
-        ("acp.daemon-droid", "custom:opencode-go-glm-5.3"),
-    ]
-    for cand in pool:
-        if model_family(cand[1]) != prev_fam:
+    for cand in cfg.relay_fallback_models:
+        if infer_model_family(cand[1], fallback_to_id=True) != prev_fam:
             return cand
     return configured_w2
 
@@ -491,20 +471,17 @@ def compile_unanchored_handoff(
         for r in endpoint_rows
     ]
 
-    sess_rows = store.conn.execute(
-        """
-        SELECT actor_profile, status, updated_at
-        FROM sessions
-        WHERE target_id = ? AND LOWER(actor_profile) NOT LIKE 'auth_%'
-        ORDER BY actor_profile
-        """,
-        (target_id,),
-    ).fetchall()
+    sess_rows = [
+        r
+        for r in store.list_sessions(target_id)
+        if not str(r["actor_profile"]).lower().startswith("auth_")
+    ]
     sessions_lines = [f"- `{r['actor_profile']}` (status={r['status']})" for r in sess_rows]
 
+    program_id = str(store.get_target(target_id)["program_id"])  # actor_objects are program-scoped (PR #65)
     actor_cnt_row = store.conn.execute(
-        "SELECT COUNT(DISTINCT actor) AS n FROM actor_objects WHERE target_id = ?",
-        (target_id,),
+        "SELECT COUNT(DISTINCT actor) AS n FROM actor_objects WHERE program_id = ?",
+        (program_id,),
     ).fetchone()
     actor_cnt = max(1, int(actor_cnt_row["n"] or 1)) if actor_cnt_row else 1
     per_actor_quota = max(2, 40 // actor_cnt)
@@ -515,13 +492,13 @@ def compile_unanchored_handoff(
             SELECT actor, entity_type, field_name, value,
                    ROW_NUMBER() OVER (PARTITION BY actor ORDER BY entity_type, field_name, value) AS rn
             FROM actor_objects
-            WHERE target_id = ?
+            WHERE program_id = ?
         )
         WHERE rn <= ?
         ORDER BY rn, actor, entity_type, field_name, value
         LIMIT 40
         """,
-        (target_id, per_actor_quota),
+        (program_id, per_actor_quota),
     ).fetchall()
     obj_lines = [
         f"- `{r['actor']}` · `{r['entity_type']}`.`{r['field_name']}` = `{r['value']}`"
@@ -630,7 +607,7 @@ def _previous_wave_model(store: "HuntStore", target_id: str, prev_wave: int) -> 
     ).fetchone()
     if row is None:
         return None
-    return (str(row["harness"] or "acp.daemon-droid"), str(row["model_id"] or ""))
+    return (str(row["harness"] or DEFAULT_DROID_HARNESS), str(row["model_id"] or ""))
 
 
 def _latest_wave_run(store: "HuntStore", target_id: str, wave: int, active_run_id: str | None) -> Any:

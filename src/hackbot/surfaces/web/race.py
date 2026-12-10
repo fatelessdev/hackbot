@@ -9,7 +9,7 @@ within one 15-second per-host cooldown window:
   body prefixes, sends a warmup `PING`, and writes all final `END_STREAM` frames in one TCP write.
 - `last_byte`: opens one DNS-pinned socket per request, holds the final byte at a barrier,
   and flushes all final bytes together.
-- `gather`: fires via `asyncio.gather` over one shared `CurlAsyncSession` (or `httpx`).
+- `gather`: fires via `asyncio.gather` over one shared DNS-pinned `CurlAsyncSession`.
 """
 
 from __future__ import annotations
@@ -26,7 +26,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from curl_cffi import CurlOpt
+
 from hackbot.core.models import Observation
+from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.util import (
     canonical_path_shape,
     new_ulid,
@@ -222,7 +225,9 @@ async def _resolve_and_pin_ips(handler: "GatewayHandler", host: str, port: int) 
     from hackbot.gateway import server as _srv
 
     ips = await _srv.resolve_for_pin(host, port)
-    if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
+    # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
+    # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
+    if not ips or (not handler.allow_local_fixture_scope and any(is_private_or_metadata_ip(ip) for ip in ips)):
         raise PermissionError(f"DNS resolved to a blocked address: {ips}")
     return _order_ips_ipv4_first(ips)
 
@@ -427,6 +432,7 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             spec.body,
             resp,
             burst_meta=burst_meta,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
         entry: dict[str, Any] = {
             "index": i,
@@ -1006,7 +1012,7 @@ async def _shared_session_burst(
     count: int | None = None,
     starts_out: list[float] | None = None,
 ) -> _BurstOutcome | list[Any]:
-    """Fire requests over ONE shared HTTP/2 session via asyncio.gather (curl_cffi Chrome TLS, else httpx).
+    """Fire requests over ONE shared HTTP/2 curl_cffi session via asyncio.gather (Chrome TLS, DNS-pinned to the checked IPs).
 
     Supports both ``(handler, specs) -> _BurstOutcome`` and the legacy 7-argument signature
     ``(handler, method, url, headers, body, count, starts) -> list[Any]``.
@@ -1043,74 +1049,39 @@ async def _shared_session_burst(
     timeout_s = float(handler.config.http_timeout_seconds)
     starts: list[float] = []
 
-    if _srv.CurlAsyncSession is not None:
-        from curl_cffi import CurlOpt
+    pins: list[str] = []
+    seen_hp: set[tuple[str, int]] = set()
+    for spec in specs:
+        hp = (spec.host, spec.port)
+        if hp in seen_hp:
+            continue
+        seen_hp.add(hp)
+        ips = await _resolve_and_pin_ips(handler, spec.host, spec.port)
+        pins.append(_srv.format_curl_resolve_pin(spec.host, spec.port, ips))
 
-        pins: list[str] = []
-        seen_hp: set[tuple[str, int]] = set()
-        for spec in specs:
-            hp = (spec.host, spec.port)
-            if hp in seen_hp:
-                continue
-            seen_hp.add(hp)
-            ips = await _resolve_and_pin_ips(handler, spec.host, spec.port)
-            pins.append(_srv.format_curl_resolve_pin(spec.host, spec.port, ips))
-
-        async with _srv.CurlAsyncSession(
-            impersonate=_srv.CURL_IMPERSONATE,
-            verify=True,
-            allow_redirects=False,
-            timeout=timeout_s,
-            trust_env=False,
-            curl_options={CurlOpt.RESOLVE: pins},
-        ) as session:
-
-            async def _one(spec: _RaceRequestSpec) -> dict[str, Any]:
-                t0 = time.perf_counter()
-                starts.append(t0)
-                data = spec.body_bytes if spec.body is not None else None
-                resp = await session.request(
-                    spec.method,
-                    spec.url,
-                    headers=spec.headers,
-                    data=data,
-                    allow_redirects=False,
-                    verify=True,
-                    impersonate=_srv.CURL_IMPERSONATE,
-                    timeout=timeout_s,
-                )
-                hdrs = _srv._headers_to_dict(resp.headers)
-                return {
-                    "status": int(resp.status_code),
-                    "headers": hdrs,
-                    "body": resp.text,
-                    "content_type": _srv.header_get(hdrs, "content-type"),
-                    "receipt_ms": round((time.perf_counter() - t0) * 1000, 2),
-                }
-
-            raw = list(await asyncio.gather(*[_one(s) for s in specs], return_exceptions=True))
-            if legacy_call:
-                if starts_out is not None:
-                    starts_out.extend(starts)
-                return raw
-            gate_write_us = int(round((max(starts) - min(starts)) * 1_000_000)) if len(starts) >= 2 else 0
-            return _BurstOutcome(
-                responses=raw,
-                sync_mode_used="gather",
-                alpn_protocol=None,
-                gate_write_us=gate_write_us,
-                starts=starts,
-            )
-
-    import httpx
-
-    async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+    async with _srv.CurlAsyncSession(
+        impersonate=_srv.CURL_IMPERSONATE,
+        verify=True,
+        allow_redirects=False,
+        timeout=timeout_s,
+        trust_env=False,
+        curl_options={CurlOpt.RESOLVE: pins},
+    ) as session:
 
         async def _one(spec: _RaceRequestSpec) -> dict[str, Any]:
             t0 = time.perf_counter()
             starts.append(t0)
             data = spec.body_bytes if spec.body is not None else None
-            resp = await client.request(spec.method, spec.url, headers=spec.headers, content=data)
+            resp = await session.request(
+                spec.method,
+                spec.url,
+                headers=spec.headers,
+                data=data,
+                allow_redirects=False,
+                verify=True,
+                impersonate=_srv.CURL_IMPERSONATE,
+                timeout=timeout_s,
+            )
             hdrs = _srv._headers_to_dict(resp.headers)
             return {
                 "status": int(resp.status_code),
@@ -1147,6 +1118,7 @@ def _persist_race_flow(
     resp: dict[str, Any],
     *,
     burst_meta: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -1186,6 +1158,7 @@ def _persist_race_flow(
             entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
             unreliable=0,
+            run_id=run_id,
         )
     )
     return flow_id

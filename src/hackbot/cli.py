@@ -301,7 +301,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             counters = _gateway_counters(client)
             return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
         if what == "target":
-            return hq.target_detail(store, args.id)
+            return hq.target_detail(store, args.id, cfg)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "log":
@@ -331,7 +331,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "start":
             return hq.start_loop()
         if what == "add":
-            return hq.add_target(store, cfg, Path(args.repo), args.name or "")
+            return hq.add_target(store, cfg, Path(args.repo), args.name or "", program_id=args.program)
         if what == "add-web":
             return hq.add_web_target(
                 store,
@@ -349,6 +349,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                program_id=args.program,
             )
         if what == "verify-policy":
             return hq.verify_web_policy(
@@ -807,6 +808,9 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     if args.actor:
         headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
         headers["X-HB-Actor"] = str(args.actor).strip()
+    env_run_id = os.environ.get("HB_RUN_ID", "").strip()
+    if env_run_id and not any(k.lower() == "x-hb-run-id" for k in headers):
+        headers["X-HB-Run-Id"] = env_run_id
 
     body_sources = sum(
         bool(x)
@@ -1201,10 +1205,12 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
+    ad.add_argument("--program", default=None, help="Existing program_id to attach this target to (e.g. prg_acme)")
     adw = hq_sub.add_parser("add-web", help="Add a live web target (manual or from catalog)")
     adw.add_argument("--from-catalog", default=None, help="Program handle from synced bounty-targets-data catalog")
     adw.add_argument("--platform", default="yeswehack", choices=("yeswehack", "intigriti", "hackerone", "bugcrowd", "other"))
     adw.add_argument("--handle", default=None)
+    adw.add_argument("--program", default=None, help="Existing program_id to attach this web target to (e.g. prg_acme)")
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
     adw.add_argument("--import-file", action="append", default=[], help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, or URL list (repeatable)")
@@ -1374,15 +1380,23 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_t = jwt_sub.add_parser("tamper")
     jwt_t.add_argument("token", nargs="?", default=None)
     jwt_t.add_argument("--actor", default=None, help="Tamper JWT from a stored actor session (e.g. user_a)")
-    jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "claim"))
+    jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "x5u", "jwk", "claim"))
     jwt_t.add_argument("--claims-json", default=None)
     jwt_t.add_argument("--pubkey-file", default=None)
-    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku (defaults to latest hb oob probe)")
+    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku/x5u (defaults to latest hb oob probe)")
 
-    pr_p = _add("proto", help="Offline Protobuf/gRPC wire decoder")
+    pr_p = _add("proto", help="Offline Protobuf/gRPC-Web wire decoder and encoder")
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
     pr_d = pr_sub.add_parser("decode")
-    pr_d.add_argument("data", help="Base64/hex payload or file path")
+    pr_d.add_argument("data", help="Base64/hex payload, file path, or flow_id")
+    pr_d.add_argument("--part", default="auto", choices=("auto", "request", "response"), help="Flow body part to decode (default: auto)")
+    pr_d.add_argument("--grpc-web-text", action="store_true", help="Force gRPC-Web-Text base64 chunk decoding")
+    pr_e = pr_sub.add_parser("encode")
+    pr_e.add_argument("--message-json", required=True, help="JSON object of Protobuf field values (hex strings for bytes fields)")
+    pr_e.add_argument("--typedef-json", required=True, help="JSON object of blackboxprotobuf field typedefs")
+    pr_e.add_argument("--grpc-web", action="store_true", help="Wrap encoded message in a 5-byte gRPC-Web frame")
+    pr_e.add_argument("--gzip", action="store_true", help="Gzip-compress payload inside a gRPC-Web frame (flag 0x01)")
+    pr_e.add_argument("--grpc-web-text", action="store_true", help="Base64-encode gRPC-Web frame as grpc-web-text")
 
     # obs & evidence-index
     ob = _add("obs", help="List or inspect captured observations")
@@ -1805,7 +1819,23 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             jku_url=args.jku_url,
         )
     if cmd == "proto":
-        return cl.call("proto", action="decode", data=args.data)
+        if args.sub == "decode":
+            return cl.call(
+                "proto",
+                action="decode",
+                data=args.data,
+                part=args.part,
+                grpc_web_text=bool(args.grpc_web_text),
+            )
+        return cl.call(
+            "proto",
+            action="encode",
+            message=args.message_json,
+            typedef=args.typedef_json,
+            grpc_web=bool(args.grpc_web),
+            gzip=bool(args.gzip),
+            grpc_web_text=bool(args.grpc_web_text),
+        )
     if cmd == "obs":
         if args.sub == "jwt":
             return cl.call(

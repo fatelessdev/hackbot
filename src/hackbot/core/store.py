@@ -24,6 +24,7 @@ from hackbot.core.models import (
     SessionRecord,
     Target,
 )
+from hackbot.core.paths import droid_session_slug_dir, find_droid_session_file
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
@@ -36,6 +37,7 @@ ROLES: tuple[str, ...] = (
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
+SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{1,127}\Z")
 _HUNTER_STEER_ROLES: frozenset[str] = frozenset({"web_deep", "web_broad", "scout_lead"})
 _COMPOUND_TAG_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
 _FLOW_ID_RE = re.compile(r"\bflow_[A-Za-z0-9_-]+\b")
@@ -52,6 +54,13 @@ _AUTOMATED_TRANSCRIPT_PREFIXES: tuple[str, ...] = (
     "Hackbot runs unattended:",
     "Your subagents have gone quiet.",
 )
+
+
+def is_valid_session_id(session_id: str | None) -> bool:
+    """Return True iff *session_id* is a safe 2-128 char identifier (no glob or path metacharacters)."""
+    if not isinstance(session_id, str):
+        return False
+    return bool(SESSION_ID_RE.fullmatch(session_id))
 
 
 def validate_actor_profile(actor: str) -> str:
@@ -164,6 +173,7 @@ CREATE TABLE IF NOT EXISTS relay_state (
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor_profile TEXT NOT NULL CHECK (
         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -175,7 +185,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'valid',
     updated_at TEXT NOT NULL,
-    UNIQUE (target_id, actor_profile)
+    UNIQUE (program_id, actor_profile)
 );
 
 CREATE TABLE IF NOT EXISTS observations (
@@ -193,11 +203,13 @@ CREATE TABLE IF NOT EXISTS observations (
     flow_file_ref TEXT NOT NULL,
     entities_json TEXT NOT NULL DEFAULT '{}',
     scope_status TEXT NOT NULL,
-    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
+    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1)),
+    run_id TEXT REFERENCES runs(run_id)
 );
 
 CREATE TABLE IF NOT EXISTS actor_objects (
     obj_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor TEXT NOT NULL,
     entity_type TEXT NOT NULL,
@@ -364,15 +376,50 @@ CREATE TABLE IF NOT EXISTS oob_hits (
     source_reason TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS workflows (
-    workflow_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS workflow_graphs (
+    graph_id TEXT PRIMARY KEY,
     target_id TEXT NOT NULL REFERENCES targets(target_id),
-    name TEXT NOT NULL DEFAULT '',
-    actor TEXT NOT NULL DEFAULT 'user_a',
-    steps_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'recorded',
+    name TEXT NOT NULL,
+    actors_json TEXT NOT NULL,
+    status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_nodes (
+    node_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    step_index INTEGER NOT NULL,
+    flow_id TEXT NOT NULL,
+    actor_profile TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path_shape TEXT NOT NULL,
+    url TEXT NOT NULL,
+    request_template_json TEXT NOT NULL,
+    readback_hint_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_edges (
+    edge_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    src_node_id TEXT NOT NULL REFERENCES workflow_nodes(node_id) ON DELETE CASCADE,
+    dst_node_id TEXT NOT NULL REFERENCES workflow_nodes(node_id) ON DELETE CASCADE,
+    edge_kind TEXT NOT NULL CHECK (edge_kind IN ('dataflow_id','csrf_token','etag_version','cookie_state','role_handoff')),
+    artifact_class TEXT NOT NULL,
+    src_locator TEXT NOT NULL,
+    dst_locator TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_breaks (
+    break_id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL REFERENCES workflow_graphs(graph_id) ON DELETE CASCADE,
+    mutation_kind TEXT NOT NULL,
+    violated_edge_id TEXT,
+    actor_sequence_json TEXT NOT NULL,
+    proof_flow_ids_json TEXT NOT NULL,
+    readback_before_sig TEXT NOT NULL,
+    readback_after_sig TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS handoffs (
@@ -396,14 +443,18 @@ CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
 -- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
 -- order for same-second ts ties) with no temp B-tree.
-CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
-    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
+DROP INDEX IF EXISTS idx_obs_mutation_2xx;  -- superseded by the cross-actor 2xx/3xx window (PR #69)
+CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx_3xx ON observations(target_id, ts)
+    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 400;
 CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_probe ON oob_hits(probe_id);
-CREATE INDEX IF NOT EXISTS idx_workflows_target ON workflows(target_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_graphs_target ON workflow_graphs(target_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
 """
 
@@ -526,12 +577,16 @@ class HuntStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
-        self._upgrade_sessions_constraint()
+        self._upgrade_sessions_program_scope()
+        self._upgrade_actor_objects_program_scope()
         self._upgrade_candidates_status_constraint()
         self._upgrade_reports_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
-        self._add_columns()
+        self._add_columns()  # after every table rebuild
+        self._ensure_migration_indexes()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_program_actor ON sessions(program_id, actor_profile)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_objects_program_actor ON actor_objects(program_id, actor)")
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -561,6 +616,9 @@ class HuntStore:
                 ("nudged_cand_id", "INTEGER"),
                 ("watchdog_state_json", "TEXT"),
                 ("wave", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+            "observations": [
+                ("run_id", "TEXT REFERENCES runs(run_id)"),
             ],
             "facts": [
                 ("run_id", "TEXT REFERENCES runs(run_id)"),
@@ -595,10 +653,13 @@ class HuntStore:
         ddl = str(row[0] or "")
         if "fact_kind IN (" not in ddl:
             return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(facts)")}
+        run_id_expr = "run_id" if "run_id" in cols else "NULL"
+        wave_expr = "wave" if "wave" in cols else "1"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             self.conn.executescript(
-                """
+                f"""
                 BEGIN IMMEDIATE;
                 DROP TRIGGER IF EXISTS facts_ai;
                 DROP TRIGGER IF EXISTS facts_ad;
@@ -612,9 +673,17 @@ class HuntStore:
                     summary TEXT NOT NULL,
                     proof_flow_id TEXT REFERENCES observations(flow_id),
                     superseded_by TEXT REFERENCES facts(fact_id),
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    run_id TEXT REFERENCES runs(run_id),
+                    wave INTEGER NOT NULL DEFAULT 1
                 );
-                INSERT INTO facts__v8_kinds SELECT * FROM facts;
+                INSERT INTO facts__v8_kinds(
+                    fact_id, program_id, target_id, commit_sha, fact_kind, summary,
+                    proof_flow_id, superseded_by, created_at, run_id, wave
+                )
+                SELECT fact_id, program_id, target_id, commit_sha, fact_kind, summary,
+                       proof_flow_id, superseded_by, created_at, {run_id_expr}, {wave_expr}
+                FROM facts;
                 DROP TABLE facts;
                 ALTER TABLE facts__v8_kinds RENAME TO facts;
                 INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
@@ -637,6 +706,11 @@ class HuntStore:
             )
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _ensure_migration_indexes(self) -> None:
+        """Create indexes on migrated columns after `_add_columns` and table rebuilds."""
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_target_run_ts ON observations(target_id, run_id, ts)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_target_run_ts ON facts(target_id, run_id, created_at)")
 
     def _upgrade_candidates_status_constraint(self) -> None:
         """Rebuild legacy `candidates` tables missing `'held'` in the status CHECK constraint."""
@@ -771,21 +845,30 @@ class HuntStore:
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
 
-    def _upgrade_sessions_constraint(self) -> None:
-        """Rebuild legacy `sessions` tables that still carry the 3-actor `IN ('user_a','user_b','admin')` CHECK."""
+    def _upgrade_sessions_program_scope(self) -> None:
+        """Rebuild legacy `sessions` tables (3-actor CHECK or target-scoped UNIQUE) into program-scoped schema."""
         row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
         if row is None:
             return
         ddl = str(row[0] or "")
-        if "actor_profile IN ('user_a','user_b','admin')" not in ddl and "actor_profile IN ('user_a', 'user_b', 'admin')" not in ddl:
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)")}
+        has_legacy_check = (
+            "actor_profile IN ('user_a','user_b','admin')" in ddl
+            or "actor_profile IN ('user_a', 'user_b', 'admin')" in ddl
+        )
+        has_program_unique = "UNIQUE (program_id, actor_profile)" in ddl or "UNIQUE(program_id, actor_profile)" in ddl
+        if "program_id" in cols and has_program_unique and not has_legacy_check:
             return
+        # runs before `_add_columns()`, so a pre-`status` table takes the column's declared default
+        status_expr = "s.status" if "status" in cols else "'valid'"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             self.conn.executescript(
                 """
                 BEGIN IMMEDIATE;
-                CREATE TABLE sessions__v8_actors (
+                CREATE TABLE sessions__v9_program (
                     session_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
                     target_id TEXT NOT NULL REFERENCES targets(target_id),
                     actor_profile TEXT NOT NULL CHECK (
                         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -797,15 +880,80 @@ class HuntStore:
                     expires_at TEXT,
                     status TEXT NOT NULL DEFAULT 'valid',
                     updated_at TEXT NOT NULL,
-                    UNIQUE (target_id, actor_profile)
+                    UNIQUE (program_id, actor_profile)
                 );
-                INSERT INTO sessions__v8_actors(
-                    session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                INSERT INTO sessions__v9_program(
+                    session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
+                    jwt_raw, expires_at, status, updated_at
                 )
-                SELECT session_id, target_id, lower(trim(actor_profile)), cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
-                FROM sessions;
+                SELECT session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
+                       jwt_raw, expires_at, status, updated_at
+                FROM (
+                    SELECT s.session_id,
+                           t.program_id AS program_id,
+                           s.target_id,
+                           lower(trim(s.actor_profile)) AS actor_profile,
+                           s.cookies_json,
+                           s.headers_json,
+                           s.jwt_raw,
+                           s.expires_at,
+                           __STATUS_EXPR__ AS status,
+                           s.updated_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY t.program_id, lower(trim(s.actor_profile))
+                               ORDER BY s.updated_at DESC, s.session_id DESC
+                           ) AS rn
+                    FROM sessions s
+                    JOIN targets t ON t.target_id = s.target_id
+                )
+                WHERE rn = 1;
                 DROP TABLE sessions;
-                ALTER TABLE sessions__v8_actors RENAME TO sessions;
+                ALTER TABLE sessions__v9_program RENAME TO sessions;
+                COMMIT;
+                """.replace("__STATUS_EXPR__", status_expr)
+            )
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_actor_objects_program_scope(self) -> None:
+        """Rebuild legacy target-only `actor_objects` tables to include `program_id` backfilled from `targets`."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='actor_objects'").fetchone()
+        if row is None:
+            return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(actor_objects)")}
+        if "program_id" in cols:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE actor_objects__v9_program (
+                    obj_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
+                    target_id TEXT NOT NULL REFERENCES targets(target_id),
+                    actor TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    field_name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    parent_org_id TEXT,
+                    read_verify_flow_id TEXT REFERENCES observations(flow_id),
+                    canary_token TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO actor_objects__v9_program(
+                    obj_id, program_id, target_id, actor, entity_type, field_name, value,
+                    parent_org_id, read_verify_flow_id, canary_token, created_at
+                )
+                SELECT a.obj_id, t.program_id, a.target_id, a.actor, a.entity_type, a.field_name, a.value,
+                       a.parent_org_id, a.read_verify_flow_id, a.canary_token, a.created_at
+                FROM actor_objects a
+                JOIN targets t ON t.target_id = a.target_id;
+                DROP TABLE actor_objects;
+                ALTER TABLE actor_objects__v9_program RENAME TO actor_objects;
                 COMMIT;
                 """
             )
@@ -1178,6 +1326,12 @@ class HuntStore:
         self.conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE run_id=?", vals)
         self.conn.commit()
 
+    def set_run_watchdog_state(self, run_id: str, state: dict[str, Any]) -> None:
+        """Atomically persist the run-scoped watchdog state machine JSON into `runs.watchdog_state_json`."""
+        payload = safe_json_dumps(state)
+        with self.conn:
+            self.conn.execute("UPDATE runs SET watchdog_state_json=? WHERE run_id=?", (payload, run_id))
+
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
 
@@ -1205,7 +1359,12 @@ class HuntStore:
     def caller_run(self, token_run: sqlite3.Row, session_id: str | None, session_title: str | None) -> sqlite3.Row:
         """Who called: the token's own run, or for a scout lead's token from another session, that scout subagent
         (registered once under the lead). Nothing the caller passes as a flag decides it (spec §3.2)."""
-        if token_run["role"] != "scout_lead" or not session_id or session_id == token_run["session_id"]:
+        if (
+            token_run["role"] != "scout_lead"
+            or not session_id
+            or not is_valid_session_id(session_id)
+            or session_id == token_run["session_id"]
+        ):
             return token_run
         row = self._one(
             "SELECT * FROM runs WHERE parent_run_id=? AND session_id=?", (token_run["run_id"], session_id)
@@ -1661,40 +1820,165 @@ class HuntStore:
             args.append(target_id)
         return self._all(sql + " ORDER BY received_at ASC", args)
 
-    # ------------------------------------------------- v8 Workflows (Add-On A)
-    def upsert_workflow(
+    # ------------------------------------------------- v8 Workflow Provenance DAGs (Add-On A)
+    def upsert_workflow_graph(
         self,
         *,
         target_id: str,
         name: str,
-        actor: str,
-        steps: list[dict[str, Any]],
-        workflow_id: str | None = None,
-        status: str = "recorded",
+        actors: list[str],
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        graph_id: str | None = None,
+        status: str = "detected",
     ) -> str:
-        wid = workflow_id or new_ulid("wf_")
+        gid = graph_id or new_ulid("wfg_")
         now = utc_now_iso()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO workflow_graphs(graph_id, target_id, name, actors_json, status, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(graph_id) DO UPDATE SET
+                    name=excluded.name,
+                    actors_json=excluded.actors_json,
+                    status=excluded.status,
+                    updated_at=excluded.updated_at
+                """,
+                (gid, target_id, name, safe_json_dumps(actors), status, now, now),
+            )
+            self.conn.execute("DELETE FROM workflow_edges WHERE graph_id=?", (gid,))
+            self.conn.execute("DELETE FROM workflow_nodes WHERE graph_id=?", (gid,))
+            for node in nodes:
+                self.conn.execute(
+                    """
+                    INSERT INTO workflow_nodes(
+                        node_id, graph_id, step_index, flow_id, actor_profile,
+                        method, path_shape, url, request_template_json, readback_hint_json
+                    )
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(node["node_id"]),
+                        gid,
+                        int(node["step_index"]),
+                        str(node["flow_id"]),
+                        str(node["actor_profile"]),
+                        str(node["method"]),
+                        str(node["path_shape"]),
+                        str(node["url"]),
+                        safe_json_dumps(node.get("request_template") or {}),
+                        safe_json_dumps(node.get("readback_hint") or {}),
+                    ),
+                )
+            for edge in edges:
+                self.conn.execute(
+                    """
+                    INSERT INTO workflow_edges(
+                        edge_id, graph_id, src_node_id, dst_node_id,
+                        edge_kind, artifact_class, src_locator, dst_locator
+                    )
+                    VALUES (?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        str(edge["edge_id"]),
+                        gid,
+                        str(edge["src_node_id"]),
+                        str(edge["dst_node_id"]),
+                        str(edge["edge_kind"]),
+                        str(edge["artifact_class"]),
+                        str(edge["src_locator"]),
+                        str(edge["dst_locator"]),
+                    ),
+                )
+        return gid
+
+    def update_workflow_graph_status(self, graph_id: str, status: str) -> None:
         self.conn.execute(
-            """
-            INSERT INTO workflows(workflow_id, target_id, name, actor, steps_json, status, created_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(workflow_id) DO UPDATE SET
-                name=excluded.name,
-                actor=excluded.actor,
-                steps_json=excluded.steps_json,
-                status=excluded.status,
-                updated_at=excluded.updated_at
-            """,
-            (wid, target_id, name, actor, safe_json_dumps(steps), status, now, now),
+            "UPDATE workflow_graphs SET status=?, updated_at=? WHERE graph_id=?",
+            (status, utc_now_iso(), graph_id),
         )
         self.conn.commit()
-        return wid
 
-    def get_workflow(self, workflow_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM workflows WHERE workflow_id=?", (workflow_id,))
+    def get_workflow_graph(self, graph_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM workflow_graphs WHERE graph_id=?", (graph_id,))
+        if row is None:
+            return None
+        nodes = [dict(r) for r in self.list_workflow_nodes(graph_id)]
+        edges = [dict(r) for r in self.list_workflow_edges(graph_id)]
+        breaks = [dict(r) for r in self.list_workflow_breaks(graph_id)]
+        out = dict(row)
+        out["actors"] = safe_json_loads(row["actors_json"], [])
+        out["nodes"] = nodes
+        out["edges"] = edges
+        out["breaks"] = breaks
+        return out
 
-    def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
-        return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
+    def list_workflow_graphs(self, target_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_graphs WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
+
+    def list_workflow_nodes(self, graph_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_nodes WHERE graph_id=? ORDER BY step_index ASC", (graph_id,))
+
+    def list_workflow_edges(self, graph_id: str) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM workflow_edges WHERE graph_id=? ORDER BY rowid ASC", (graph_id,))
+
+    def insert_workflow_break(
+        self,
+        *,
+        graph_id: str,
+        mutation_kind: str,
+        violated_edge_id: str | None,
+        actor_sequence: list[str],
+        proof_flow_ids: list[str],
+        readback_before_sig: str,
+        readback_after_sig: str,
+        break_id: str | None = None,
+    ) -> str:
+        bid = break_id or new_ulid("wfb_")
+        self.conn.execute(
+            """
+            INSERT INTO workflow_breaks(
+                break_id, graph_id, mutation_kind, violated_edge_id,
+                actor_sequence_json, proof_flow_ids_json,
+                readback_before_sig, readback_after_sig, created_at
+            )
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                bid,
+                graph_id,
+                mutation_kind,
+                violated_edge_id,
+                safe_json_dumps(actor_sequence),
+                safe_json_dumps(proof_flow_ids),
+                readback_before_sig,
+                readback_after_sig,
+                utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return bid
+
+    def list_workflow_breaks(
+        self,
+        graph_id: str | None = None,
+        *,
+        target_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        if graph_id is not None:
+            return self._all("SELECT * FROM workflow_breaks WHERE graph_id=? ORDER BY created_at ASC", (graph_id,))
+        if target_id is not None:
+            return self._all(
+                """
+                SELECT wb.* FROM workflow_breaks wb
+                JOIN workflow_graphs wg ON wg.graph_id = wb.graph_id
+                WHERE wg.target_id=?
+                ORDER BY wb.created_at ASC
+                """,
+                (target_id,),
+            )
+        return self._all("SELECT * FROM workflow_breaks ORDER BY created_at ASC")
 
     def _resolve_caller_wave(self, *, run_id: str | None = None, caller_wave: int | None = None) -> int | None:
         if caller_wave is not None:
@@ -1756,7 +2040,7 @@ class HuntStore:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
                     )
-        sess = self._all("SELECT actor_profile, status, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
+        sess = self.list_sessions(target_id)
         if sess:
             named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]
             inferred_n = len(sess) - len(named)
@@ -1783,9 +2067,9 @@ class HuntStore:
             lines.append("CANDIDATES: " + "; ".join(f"#{c['cand_id']}[{c['status']}] {str(c['title'])[:48]}" for c in cands[:10]))
         else:
             lines.append("CANDIDATES: none filed yet (file proved bugs immediately via hb candidate add + hb verdict)")
-        wfs = self.list_workflows(target_id)
+        wfs = self.list_workflow_graphs(target_id)
         if wfs:
-            lines.append("WORKFLOWS: " + ", ".join(f"{w['workflow_id']}({w['name']})" for w in wfs[:5]))
+            lines.append("WORKFLOWS: " + ", ".join(f"{w['graph_id']}({w['name']})" for w in wfs[:5]))
         probes = self.list_oob_probes(target_id)
         if probes:
             hits = self.list_oob_hits(target_id=target_id)
@@ -1897,52 +2181,57 @@ class HuntStore:
                 if str(ar["role"] or "") == "final_gate":
                     continue
                 sid = str(ar["session_id"] or "").strip()
-                if not sid:
+                if not sid or not is_valid_session_id(sid):
                     continue
                 hook_tp = Path(transcript_path) if transcript_path else None
-                jpaths = (
-                    [hook_tp]  # the PreCompact hook named this run's own transcript: read just that file
-                    if hook_tp is not None and sid in hook_tp.name and hook_tp.is_file() and not hook_tp.is_symlink()
-                    else Path(sess_root).rglob(f"*{sid}*.jsonl")
-                )
-                for jpath in jpaths:
-                    try:
-                        raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                    except OSError:
+                if (
+                    hook_tp is not None
+                    and hook_tp.name == f"{sid}.jsonl"
+                    and hook_tp.is_file()
+                    and not hook_tp.is_symlink()
+                ):
+                    jpath: Path | None = hook_tp
+                else:
+                    slug_dir = droid_session_slug_dir(self.config, target_id, str(ar["role"]))
+                    jpath = find_droid_session_file(Path(sess_root), f"{sid}.jsonl", expected_slug_dir=slug_dir)
+                if jpath is None:
+                    continue
+                try:
+                    raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                skipped_initial = False
+                for raw_ln in raw_lines:
+                    obj = safe_json_loads(raw_ln, None)
+                    if not isinstance(obj, dict):
                         continue
-                    skipped_initial = False
-                    for raw_ln in raw_lines:
-                        obj = safe_json_loads(raw_ln, None)
-                        if not isinstance(obj, dict):
+                    msg = obj.get("message")
+                    if not isinstance(msg, dict) or msg.get("role") != "user":
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
                             continue
-                        msg = obj.get("message")
-                        if not isinstance(msg, dict) or msg.get("role") != "user":
-                            continue
-                        content = msg.get("content")
-                        if isinstance(content, list):
-                            if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
-                                continue
-                            text = " ".join(
-                                str(c.get("text") or "").strip()
-                                for c in content
-                                if isinstance(c, dict) and c.get("type") == "text"
-                            ).strip()
-                        elif isinstance(content, str):
-                            text = content.strip()
-                        else:
-                            continue
-                        if not text or text.startswith("<system-reminder>"):
-                            continue
-                        if not skipped_initial:
-                            skipped_initial = True
-                            continue
-                        if text.startswith(_AUTOMATED_TRANSCRIPT_PREFIXES):
-                            continue
-                        compact_t = " ".join(text.split())[:180]
-                        if compact_t and compact_t not in seen_steers:
-                            seen_steers.add(compact_t)
-                            steer_msgs.append(compact_t)
-                    break
+                        text = " ".join(
+                            str(c.get("text") or "").strip()
+                            for c in content
+                            if isinstance(c, dict) and c.get("type") == "text"
+                        ).strip()
+                    elif isinstance(content, str):
+                        text = content.strip()
+                    else:
+                        continue
+                    if not text or text.startswith("<system-reminder>"):
+                        continue
+                    if not skipped_initial:
+                        skipped_initial = True
+                        continue
+                    if text.startswith(_AUTOMATED_TRANSCRIPT_PREFIXES):
+                        continue
+                    compact_t = " ".join(text.split())[:180]
+                    if compact_t and compact_t not in seen_steers:
+                        seen_steers.add(compact_t)
+                        steer_msgs.append(compact_t)
         for sm in steer_msgs[-3:]:
             if len(lines) < max_lines - 1:
                 lines.append("OPERATOR_STEER: " + sm)
@@ -1975,17 +2264,26 @@ class HuntStore:
         return "\n".join(lines[:max_lines])
 
     # ------------------------------------------------- sessions & actor_objects
+    def _program_id_for_target(self, target_id: str) -> str | None:
+        row = self._one("SELECT program_id FROM targets WHERE target_id=?", (target_id,))
+        return str(row["program_id"]) if row is not None else None
+
     def upsert_session(self, s: SessionRecord) -> None:
         data = asdict(s)
         data["actor_profile"] = validate_actor_profile(str(data["actor_profile"]))
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO sessions(
-                session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                session_id, program_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
             ) VALUES (
-                :session_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
+                :session_id, :program_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
             )
-            ON CONFLICT(target_id, actor_profile) DO UPDATE SET
+            ON CONFLICT(program_id, actor_profile) DO UPDATE SET
+                target_id=excluded.target_id,
                 cookies_json=excluded.cookies_json,
                 headers_json=excluded.headers_json,
                 jwt_raw=excluded.jwt_raw,
@@ -2009,9 +2307,13 @@ class HuntStore:
         status: str = "valid",
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            raise KeyError(f"target {target_id} not found")
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
+                program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
                 cookies_json=safe_json_dumps(cookies or {}),
@@ -2024,24 +2326,36 @@ class HuntStore:
         )
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return None
         norm = (actor_profile or "").strip().lower()
-        return self._one("SELECT * FROM sessions WHERE target_id=? AND lower(actor_profile)=?", (target_id, norm))
+        return self._one("SELECT * FROM sessions WHERE program_id=? AND lower(actor_profile)=?", (pid, norm))
 
     def list_sessions(self, target_id: str | None = None) -> list[sqlite3.Row]:
         if target_id:
-            return self._all("SELECT * FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
-        return self._all("SELECT * FROM sessions ORDER BY target_id, actor_profile")
+            pid = self._program_id_for_target(target_id)
+            if not pid:
+                return []
+            return self._all("SELECT * FROM sessions WHERE program_id=? ORDER BY actor_profile", (pid,))
+        return self._all("SELECT * FROM sessions ORDER BY program_id, actor_profile")
 
     def set_session_status(self, target_id: str, actor_profile: str, status: str) -> None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return
         norm = (actor_profile or "").strip().lower()
         self.conn.execute(
-            "UPDATE sessions SET status=?, updated_at=? WHERE target_id=? AND lower(actor_profile)=?",
-            (status, utc_now_iso(), target_id, norm),
+            "UPDATE sessions SET status=?, updated_at=? WHERE program_id=? AND lower(actor_profile)=?",
+            (status, utc_now_iso(), pid, norm),
         )
         self.conn.commit()
 
     def count_target_sessions(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
     def insert_observation(self, obs: Observation) -> None:
@@ -2050,11 +2364,11 @@ class HuntStore:
             INSERT INTO observations(
                 flow_id, ts, target_id, actor_profile, host, method, path_shape,
                 status, content_type, body_hash, body_len, flow_file_ref,
-                entities_json, scope_status, unreliable
+                entities_json, scope_status, unreliable, run_id
             ) VALUES (
                 :flow_id, :ts, :target_id, :actor_profile, :host, :method, :path_shape,
                 :status, :content_type, :body_hash, :body_len, :flow_file_ref,
-                :entities_json, :scope_status, :unreliable
+                :entities_json, :scope_status, :unreliable, :run_id
             )
             """,
             {**asdict(obs), "method": str(obs.method or "").upper()},
@@ -2150,36 +2464,52 @@ class HuntStore:
         )
 
     def insert_actor_object(self, obj: ActorObject) -> None:
+        data = asdict(obj)
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO actor_objects(
-                obj_id, target_id, actor, entity_type, field_name, value,
+                obj_id, program_id, target_id, actor, entity_type, field_name, value,
                 parent_org_id, read_verify_flow_id, canary_token, created_at
             ) VALUES (
-                :obj_id, :target_id, :actor, :entity_type, :field_name, :value,
+                :obj_id, :program_id, :target_id, :actor, :entity_type, :field_name, :value,
                 :parent_org_id, :read_verify_flow_id, :canary_token, :created_at
             )
             """,
-            asdict(obj),
+            data,
         )
         self.conn.commit()
 
     def list_actor_objects(self, target_id: str, *, actor: str | None = None) -> list[sqlite3.Row]:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return []
         if actor is not None:
             return self._all(
-                "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
+                "SELECT * FROM actor_objects WHERE program_id=? AND actor=? ORDER BY created_at ASC", (pid, actor)
             )
-        return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
+        return self._all("SELECT * FROM actor_objects WHERE program_id=? ORDER BY created_at ASC", (pid,))
 
-    def count_actor_objects(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+    def count_actor_objects(self, target_id: str, *, program_id: str | None = None) -> int:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
-    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+    def page_actor_object_summaries(
+        self, target_id: str, *, offset: int = 0, limit: int = 25, program_id: str | None = None
+    ) -> list[sqlite3.Row]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return []
         return self._all(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
-            (target_id, int(limit), int(offset)),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (pid, int(limit), int(offset)),
         )
 
     def filter_actor_object_summaries(
@@ -2191,11 +2521,15 @@ class HuntStore:
         offset: int = 0,
         limit: int = 25,
         count_only: bool = False,
+        program_id: str | None = None,
     ) -> tuple[int, list[str]]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0, []
         return self._filter_projected_rows(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
-            (target_id,),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC",
+            (pid,),
             formatter,
             matcher,
             offset=offset,

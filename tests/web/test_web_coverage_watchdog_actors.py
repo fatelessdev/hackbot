@@ -853,18 +853,14 @@ def test_watchdog_helper_edge_cases_exception_safety_gate_keys_and_403_spray(
     assert "last_checkpoint_ts" not in state1
     assert state1.get("steered_gates", {}) == {}
 
-    # 2. static_gate_fixation records gate_key & base_gate_key, NOT ep_gate_key, yet dedups against ep_gate_key
+    # 2. static_gate_fixation records canonical (host, path_shape, response_class) dedup key and deduplicates against it
     res1 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state1)
     assert res1 is not None and res1[0] == "static_gate_fixation"
-    expected_base = "app.example.com|POST|/api/locked|403"
-    expected_gate = f"{expected_base}|locked_hash"
-    expected_ep = "app.example.com|POST|/api/locked|4xx"
-    assert expected_gate in state1["steered_gates"]
-    assert expected_base in state1["steered_gates"]
-    assert expected_ep not in state1["steered_gates"]
+    expected_canonical = "app.example.com|/api/locked|4xx_gate"
+    assert expected_canonical in state1["steered_gates"]
 
-    # If ep_gate_key was recorded (e.g. by gate_status_fixation), static_gate_fixation must dedup against it
-    state_ep: dict[str, Any] = {"steered_gates": {expected_ep: now1 - 60.0}}
+    # If the canonical key was recorded (e.g. by gate_status_fixation), static_gate_fixation must dedup against it
+    state_ep: dict[str, Any] = {"steered_gates": {expected_canonical: now1 - 60.0}}
     assert watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r1, now=now1, state=state_ep) is None
 
     # 3. blind_403_spray triggers and deduplicates within GATE_DEDUP_SECONDS
@@ -886,7 +882,7 @@ def test_watchdog_helper_edge_cases_exception_safety_gate_keys_and_403_spray(
     now2 = parse_iso_ts(_iso_offset(base, 120)).timestamp()
     res2 = watchdog.evaluate_web_hunter_steer(store, tmp_cfg, r2, now=now2, state=state2)
     assert res2 is not None and res2[0] == "blind_403_spray"
-    assert "app.example.com|*|403_spray" in state2["steered_gates"]
+    assert "app.example.com|*|blind_403_spray" in state2["steered_gates"]
     # Past global cooldown (10m) but within GATE_DEDUP_SECONDS (30m): still deduped
     for i in range(45, 90):
         _insert_obs(
