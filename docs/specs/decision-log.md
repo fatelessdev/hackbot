@@ -1356,6 +1356,16 @@
 - **External Check — PASS:** `tests/gateway/test_session_id_validation.py` + full suite pass; wildcard/traversal `session_id` values return `ok: False` and leak zero cross-slug transcript markers. **FAIL:** any wildcard/glob/substring match or cross-slug leak in `compact_brief`.
 
 ---
+
+## Turn 68 — Canonicalize URL Paths in `ScopeChecker` and Workflow Self-Lockout Checks (PR #4)
+- **Primary Evidence:** `surfaces/web/scope.py` (`_normal_path`, `_parse_scope_entry`, `_entry_matches`, `ScopeChecker.check_url`) and `surfaces/web/workflow.py` (`_is_self_lockout_url`). Single-pass unquoting without dot-segment resolution allowed `/./admin`, `/public/../admin`, `/%2e/admin`, `/%252e/logout`, and backslash paths past exclusions and self-lockout guards while upstream clients (`httpx.URL`) collapsed them on the wire.
+- **Changes Applied (Zero Fallbacks):**
+  1. Upgraded `_normal_path` to bounded iterative percent-decoding (up to 3 passes until fixed point), backslash-to-slash conversion, repeated-slash collapse before and after `posixpath.normpath` (handling `posixpath.normpath('//a') == '//a'`), and trailing-slash preservation.
+  2. Normalized both scope-entry paths (`_parse_scope_entry`) and candidate request paths (`_entry_matches`, `ScopeChecker.check_url` blocked-path checks) through `_normal_path`, preserving `#10` port/scheme/CIDR validation.
+  3. Unified `workflow._is_self_lockout_url` onto `_normal_path` + `fnmatchcase` against `DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS`.
+- **External Check — PASS:** `tests/core/test_store_and_scope.py::test_scope_checker_and_workflow_canonicalize_dot_segments_and_encodings` and raw wire `tests/web/test_web_proxy.py::test_proxy_blocks_dot_segment_and_encoded_scope_bypasses` block all dot-segment/encoded bypasses with HTTP 403 `scope_denied` and 0 upstream hits. **FAIL:** any dot-segment, double-encoded, or backslash bypass reaching upstream.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
