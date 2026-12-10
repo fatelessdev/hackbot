@@ -224,15 +224,12 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		view:set({ kind = "add" })
 	end
 	local function on_added(d: any)
-		-- Catalog adds return `warnings` (stale catalog, AI policy, import notes); a local folder returns one `warning`.
+		-- Target adds (catalog, manual web, local folder) return `warnings` when readiness notes apply.
 		local notes: { string } = {}
 		if type(d.warnings) == "table" then
 			for _, w in d.warnings do
 				table.insert(notes, tostring(w))
 			end
-		end
-		if type(d.warning) == "string" and d.warning ~= "" then
-			table.insert(notes, d.warning)
 		end
 		last_warning:set(if #notes > 0 then table.concat(notes, "\n") else nil)
 		zeron.toast(if #(d.submodules or {}) > 0 then `Added, with {P.count(#d.submodules, "submodule")} filled` else "Added. Press Start when you're ready.")

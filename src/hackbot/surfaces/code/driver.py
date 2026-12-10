@@ -308,11 +308,14 @@ class CodeSurfaceDriver:
         filled = submodules.init_submodules(repo)
         store.append_event("operator", {"title": "You added a target", "target_id": tid, "program_id": pid, "submodules": filled})
         out: dict[str, Any] = {"ok": True, "target": tid, "program": pid, "submodules": filled}
+        warnings: list[str] = []
         if not workcopy.head_shas(repo):
             if not workcopy.repos(repo):
-                out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
+                warnings.append("No git repository in it: agents can't prove anything here until it has a commit.")
             else:
-                out["warning"] = "Git repository has no commits yet: agents can't prove anything here until it has a commit."
+                warnings.append("Git repository has no commits yet: agents can't prove anything here until it has a commit.")
+        if warnings:
+            out["warnings"] = warnings
         return out
 
     def target_warning(self, target: Any, program: Any) -> str | None:

@@ -476,7 +476,8 @@ def test_hq_snapshot_emits_persistent_code_git_readiness_warning_until_commit(
     (repo / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
 
     added = hq.add_target(store, tmp_cfg, repo, "plain-code")
-    assert "warning" in added and "No git repository" in added["warning"]
+    assert "warning" not in added
+    assert any("No git repository" in w for w in added["warnings"])
 
     snap = hq.snapshot(store, tmp_cfg)
     (row,) = [t for t in snap["targets"] if t["id"] == added["target"]]
@@ -595,10 +596,12 @@ def test_catalog_picker_rows_carry_policy_evidence_and_adds_show_every_warning(t
     assert row["anti_ai_hits"], row
     assert row["url"] == "https://yeswehack.com/programs/acme-restricted"
 
+    import re
+
     plugin = Path(__file__).resolve().parents[2] / "hq-plugin"
     init_luau = (plugin / "init.luau").read_text(encoding="utf-8")
     on_added = init_luau[init_luau.index("local function on_added(d: any)") :]
     on_added = on_added[: on_added.index("\n\tend\n")]
-    assert "d.warnings" in on_added and "d.warning" in on_added
+    assert "d.warnings" in on_added and not re.search(r"\bd\.warning\b", on_added)
     add_luau = (plugin / "add_target.luau").read_text(encoding="utf-8")
     assert "p.anti_ai_hits" in add_luau and "p.url" in add_luau
