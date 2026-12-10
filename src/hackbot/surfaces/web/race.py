@@ -15,11 +15,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from curl_cffi import CurlOpt
+
 from hackbot.core.models import Observation
+from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.transport import (
     UpstreamTransportConfig,
     build_curl_cffi_kwargs,
-    build_httpx_kwargs,
     is_literal_private_or_metadata_host,
     is_metadata_or_link_local_host,
 )
@@ -111,14 +113,21 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         return {"ok": False, "error": f"scope denied: {dec.reason}"}
 
     host = (urlparse(url).hostname or "").lower()
+    upstream_fn = getattr(handler.config, "upstream_transport", None)
+    transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
     if not handler.allow_local_fixture_scope:
-        from hackbot.gateway.server import verify_resolved_host_public
+        if transport_cfg.uses_remote_proxy_dns:
+            if is_literal_private_or_metadata_host(host):
+                handler.store.append_event("ssrf_denied", {"target_id": target_id, "url": url, "via": "race", "error": f"literal private/metadata host blocked: {host}"})
+                return {"ok": False, "error": f"ssrf denied: literal private/metadata host blocked: {host}"}
+        else:
+            from hackbot.gateway.server import verify_resolved_host_public
 
-        try:
-            verify_resolved_host_public(url, resolver=handler.dns_resolver)
-        except OSError as exc:
-            handler.store.append_event("ssrf_denied", {"target_id": target_id, "url": url, "via": "race", "error": str(exc)})
-            return {"ok": False, "error": f"ssrf denied: {exc}"}
+            try:
+                verify_resolved_host_public(url, resolver=handler.dns_resolver)
+            except OSError as exc:
+                handler.store.append_event("ssrf_denied", {"target_id": target_id, "url": url, "via": "race", "error": str(exc)})
+                return {"ok": False, "error": f"ssrf denied: {exc}"}
 
     frozen = handler.guard.frozen_remaining(host)
     if frozen > 0:
@@ -198,7 +207,17 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             if not _is_negative_noop_2xx(rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
-            handler, target_id, str(run["role"]), actor, method, url, headers, body, resp, burst_meta=burst_meta
+            handler,
+            target_id,
+            str(run["role"]),
+            actor,
+            method,
+            url,
+            headers,
+            body,
+            resp,
+            burst_meta=burst_meta,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
         results.append(
             {
@@ -254,7 +273,7 @@ async def _shared_session_burst(
     count: int,
     starts: list[float],
 ) -> list[Any]:
-    """Fire *count* requests over ONE shared HTTP/2 session (curl_cffi Chrome TLS, else httpx)."""
+    """Fire *count* requests over ONE shared HTTP/2 curl_cffi session (Chrome TLS, DNS-pinned to the checked IPs)."""
     from hackbot.gateway import server as _srv
 
     data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
@@ -280,56 +299,40 @@ async def _shared_session_burst(
             if not proxy_ips or any(is_metadata_or_link_local_host(ip) for ip in proxy_ips):
                 raise PermissionError(f"upstream proxy DNS resolved to a blocked address: {proxy_ips}")
 
-    if _srv.CurlAsyncSession is not None:
-        from curl_cffi import CurlOpt
-
-        curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
-        curl_options: dict[Any, Any] = {}
-        if not transport_cfg.uses_remote_proxy_dns:
-            ips = await _srv.resolve_for_pin(hostname, port)
-            # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
-            # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
-            if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
-                raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-            pin = _srv.format_curl_resolve_pin(hostname, port, ips)
-            curl_options[CurlOpt.RESOLVE] = [pin]
-        if transport_cfg.client_key_password is not None:
-            curl_options[CurlOpt.KEYPASSWD] = transport_cfg.client_key_password
-        session_kwargs: dict[str, Any] = {
-            "impersonate": _srv.CURL_IMPERSONATE,
-            "allow_redirects": False,
-            "timeout": timeout_s,
-            **curl_kwargs,
-        }
-        if curl_options:
-            session_kwargs["curl_options"] = curl_options
-        async with _srv.CurlAsyncSession(**session_kwargs) as session:
-
-            async def _one(_i: int) -> dict[str, Any]:
-                starts.append(time.perf_counter())
-                resp = await session.request(
-                    method,
-                    url,
-                    headers=headers,
-                    data=data,
-                    allow_redirects=False,
-                    verify=curl_kwargs["verify"],
-                    impersonate=_srv.CURL_IMPERSONATE,
-                    timeout=timeout_s,
-                )
-                hdrs = _srv._headers_to_dict(resp.headers)
-                return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
-
-            return await asyncio.gather(*[_one(i) for i in range(count)], return_exceptions=True)
-
-    import httpx
-
-    httpx_kwargs = build_httpx_kwargs(transport_cfg)
-    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout_s, **httpx_kwargs) as client:
+    curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
+    curl_options: dict[Any, Any] = {}
+    if not transport_cfg.uses_remote_proxy_dns:
+        ips = await _srv.resolve_for_pin(hostname, port)
+        # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
+        # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
+        if not ips or (not handler.allow_local_fixture_scope and any(is_private_or_metadata_ip(ip) for ip in ips)):
+            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+        pin = _srv.format_curl_resolve_pin(hostname, port, ips)
+        curl_options[CurlOpt.RESOLVE] = [pin]
+    if transport_cfg.client_key_password is not None:
+        curl_options[CurlOpt.KEYPASSWD] = transport_cfg.client_key_password
+    session_kwargs: dict[str, Any] = {
+        "impersonate": _srv.CURL_IMPERSONATE,
+        "allow_redirects": False,
+        "timeout": timeout_s,
+        **curl_kwargs,
+    }
+    if curl_options:
+        session_kwargs["curl_options"] = curl_options
+    async with _srv.CurlAsyncSession(**session_kwargs) as session:
 
         async def _one(_i: int) -> dict[str, Any]:
             starts.append(time.perf_counter())
-            resp = await client.request(method, url, headers=headers, content=data)
+            resp = await session.request(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                allow_redirects=False,
+                verify=curl_kwargs["verify"],
+                impersonate=_srv.CURL_IMPERSONATE,
+                timeout=timeout_s,
+            )
             hdrs = _srv._headers_to_dict(resp.headers)
             return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
 
@@ -348,6 +351,7 @@ def _persist_race_flow(
     resp: dict[str, Any],
     *,
     burst_meta: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -387,6 +391,7 @@ def _persist_race_flow(
             entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
             unreliable=0,
+            run_id=run_id,
         )
     )
     return flow_id

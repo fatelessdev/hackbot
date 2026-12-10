@@ -310,9 +310,11 @@ def test_mtls_and_private_ca_across_proxy_gateway_and_race(tmp_path: Path, monke
         )
         default_transport = UpstreamTransportConfig()
 
-        # 1. gateway.async_http_request (curl_cffi): succeeds with mTLS+CA, fails without
-        res_curl = asyncio.run(
-            gateway.async_http_request(
+        # 1. GatewayHttpPool (curl_cffi): succeeds with mTLS+CA, fails without
+        from hackbot.gateway.http_pool import GatewayHttpPool
+
+        with GatewayHttpPool(allow_local_fixture_scope=True) as pool:
+            res_curl = pool.request(
                 "GET",
                 f"{mtls_url}/mtls-curl",
                 {},
@@ -320,13 +322,11 @@ def test_mtls_and_private_ca_across_proxy_gateway_and_race(tmp_path: Path, monke
                 allow_local_fixture_scope=True,
                 upstream_transport=good_transport,
             )
-        )
-        assert res_curl["status"] == 200
-        assert json.loads(res_curl["body"])["mtls_peer"] is True
+            assert res_curl["status"] == 200
+            assert json.loads(res_curl["body"])["mtls_peer"] is True
 
-        with pytest.raises(Exception):
-            asyncio.run(
-                gateway.async_http_request(
+            with pytest.raises(Exception):
+                pool.request(
                     "GET",
                     f"{mtls_url}/mtls-curl-fail",
                     {},
@@ -334,39 +334,6 @@ def test_mtls_and_private_ca_across_proxy_gateway_and_race(tmp_path: Path, monke
                     allow_local_fixture_scope=True,
                     upstream_transport=default_transport,
                 )
-            )
-
-        # 2. gateway.async_http_request (httpx fallback): succeeds with mTLS+CA, fails without
-        orig_curl = gateway.CurlAsyncSession
-        monkeypatch.setattr(gateway, "CurlAsyncSession", None)
-        try:
-            res_httpx = asyncio.run(
-                gateway.async_http_request(
-                    "GET",
-                    f"{mtls_url}/mtls-httpx",
-                    {},
-                    None,
-                    allow_local_fixture_scope=True,
-                    upstream_transport=good_transport,
-                )
-            )
-            assert res_httpx["status"] == 200
-            assert res_httpx["transport"] == "httpx"
-            assert json.loads(res_httpx["body"])["mtls_peer"] is True
-
-            with pytest.raises(Exception):
-                asyncio.run(
-                    gateway.async_http_request(
-                        "GET",
-                        f"{mtls_url}/mtls-httpx-fail",
-                        {},
-                        None,
-                        allow_local_fixture_scope=True,
-                        upstream_transport=default_transport,
-                    )
-                )
-        finally:
-            monkeypatch.setattr(gateway, "CurlAsyncSession", orig_curl)
 
         # 3. WebScopeProxy: succeeds with mTLS+CA, returns 502 TLS error when omitted
         cfg = _make_cfg(tmp_path)
@@ -458,12 +425,17 @@ def test_http_and_socks5_upstream_proxy_routing_and_credential_redaction(tmp_pat
                 assert r.status_code == 200
                 assert any("/via-http-chain" in entry for entry in http_seen)
 
-                # Verify proxy.json and events.jsonl redact credentials and record insecure_tls warning
-                pjson_text = proxy_state_path(proxy.shared_folder).read_text(encoding="utf-8")
+                # Verify host-owned proxy.json and events.jsonl redact credentials and record insecure_tls warning
+                pjson_text = proxy_state_path(cfg, tid).read_text(encoding="utf-8")
                 assert "alice" not in pjson_text
                 assert "topsecretpass" not in pjson_text
                 assert "[REDACTED]" in pjson_text
 
+                # Also verify arbitrary event payloads containing embedded proxy URLs are scrubbed in events.jsonl
+                store.append_event(
+                    "http_transport_error",
+                    {"target_id": tid, "error": f"connect failed via {cred_http_proxy}"},
+                )
                 events_text = cfg.events_log_path.read_text(encoding="utf-8")
                 assert "alice" not in events_text
                 assert "topsecretpass" not in events_text
@@ -491,11 +463,13 @@ def test_http_and_socks5_upstream_proxy_routing_and_credential_redaction(tmp_pat
                 asyncio.run_coroutine_threadsafe(proxy_s5.stop(), loop2).result(timeout=5.0)
                 _stop_proxy_thread(loop2, th2)
 
-            # 3. SOCKS5H upstream proxy via gateway.async_http_request (remote DNS resolves on SOCKS5 server!)
+            # 3. SOCKS5H upstream proxy via GatewayHttpPool (remote DNS resolves on SOCKS5 server!)
+            from hackbot.gateway.http_pool import GatewayHttpPool
+
             socks5h_url = socks_url.replace("socks5://", "socks5h://")
             target_port = target_srv.server_address[1]
-            res_s5h = asyncio.run(
-                gateway.async_http_request(
+            with GatewayHttpPool(allow_local_fixture_scope=False) as pool:
+                res_s5h = pool.request(
                     "GET",
                     f"http://staging.internal.test:{target_port}/remote-dns",
                     {},
@@ -503,14 +477,12 @@ def test_http_and_socks5_upstream_proxy_routing_and_credential_redaction(tmp_pat
                     allow_local_fixture_scope=False,  # NOT local scope, yet succeeds because remote DNS!
                     upstream_transport=UpstreamTransportConfig(upstream_proxy=socks5h_url),
                 )
-            )
-            assert res_s5h["status"] == 200
-            assert f"staging.internal.test:{target_port}" in socks_seen
+                assert res_s5h["status"] == 200
+                assert f"staging.internal.test:{target_port}" in socks_seen
 
-            # 4. Remote proxy DNS still blocks literal private IP and metadata hosts when not local scope
-            with pytest.raises(PermissionError):
-                asyncio.run(
-                    gateway.async_http_request(
+                # 4. Remote proxy DNS still blocks literal private IP and metadata hosts when not local scope
+                with pytest.raises(PermissionError):
+                    pool.request(
                         "GET",
                         "http://169.254.169.254/latest/meta-data/",
                         {},
@@ -518,10 +490,8 @@ def test_http_and_socks5_upstream_proxy_routing_and_credential_redaction(tmp_pat
                         allow_local_fixture_scope=False,
                         upstream_transport=UpstreamTransportConfig(upstream_proxy=socks5h_url),
                     )
-                )
-            with pytest.raises(PermissionError):
-                asyncio.run(
-                    gateway.async_http_request(
+                with pytest.raises(PermissionError):
+                    pool.request(
                         "GET",
                         "http://10.0.0.1/admin",
                         {},
@@ -529,7 +499,6 @@ def test_http_and_socks5_upstream_proxy_routing_and_credential_redaction(tmp_pat
                         allow_local_fixture_scope=False,
                         upstream_transport=UpstreamTransportConfig(upstream_proxy=socks5h_url),
                     )
-                )
 
             # 5. race._shared_session_burst routes through HTTP upstream proxy
             http_seen.clear()
@@ -604,7 +573,11 @@ def test_stage0_and_browser_transport_propagation_and_remote_dns(tmp_path: Path,
         tid = hq.add_web_target(store, cfg, handle="browse-s5h", urls=["https://staging.internal.corp"])["target"]
         t = store.get_target(tid)
         p = store.get_program(str(t["program_id"]))
-        checker = ScopeChecker(str(p["scope_json"]), str(p["approved_scope_hash"]))
+        checker = ScopeChecker(
+            str(p["scope_json"]),
+            str(p["approved_scope_hash"]),
+            anti_ai_status="allowed",
+        )
 
         class _FakeDriver:
             def execute_action(self, actor: str, action: str, args: dict[str, Any], cookies: Any, headers: Any) -> dict[str, Any]:

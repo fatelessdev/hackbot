@@ -312,3 +312,70 @@ def test_hackbot_config_env_vars_and_cli_proxy_flags(tmp_path: Path, monkeypatch
     assert ns.client_cert == str(pems["cert"])
     assert ns.client_key == str(pems["key"])
     assert ns.upstream_insecure_tls is True
+
+
+def test_scrub_proxy_credentials_in_text_data_redact_and_cli_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    from hackbot import cli as cli_mod
+    from hackbot.core.redact import redact_text
+    from hackbot.core.transport import scrub_proxy_credentials_in_data, scrub_proxy_credentials_in_text
+
+    raw_err = (
+        "proxy connect failed for http://alice:supersecret@127.0.0.1:8080 "
+        "and socks5h://bob:s3cr3t@bastion.internal:1080"
+    )
+    scrubbed = scrub_proxy_credentials_in_text(raw_err)
+    assert "alice" not in scrubbed
+    assert "supersecret" not in scrubbed
+    assert "bob" not in scrubbed
+    assert "s3cr3t" not in scrubbed
+    assert "http://[REDACTED]@127.0.0.1:8080" in scrubbed
+    assert "socks5h://[REDACTED]@bastion.internal:1080" in scrubbed
+
+    redacted = redact_text(raw_err)
+    assert "supersecret" not in redacted
+    assert "s3cr3t" not in redacted
+
+    payload = {
+        "ok": True,
+        "upstream_proxy": "https://user:pass123@proxy.corp:8443",
+        "nested": [{"msg": raw_err}],
+    }
+    cleaned = scrub_proxy_credentials_in_data(payload)
+    assert cleaned["upstream_proxy"] == "https://[REDACTED]@proxy.corp:8443"
+    assert "supersecret" not in cleaned["nested"][0]["msg"]
+
+    # CLI JSON success output scrubs embedded credentials
+    monkeypatch.setattr(cli_mod, "dispatch", lambda _args, _cl: payload)
+    rc_ok = cli_mod.main(["status"])
+    assert rc_ok == 0
+    out_ok = capsys.readouterr().out
+    assert "pass123" not in out_ok
+    assert "supersecret" not in out_ok
+    assert json.loads(out_ok)["upstream_proxy"] == "https://[REDACTED]@proxy.corp:8443"
+
+    # CLI JSON error output scrubs embedded credentials
+    def _boom(_args: object, _cl: object) -> dict[str, object]:
+        raise RuntimeError("dial failed via http://carol:hunter2@127.0.0.1:8080")
+
+    monkeypatch.setattr(cli_mod, "dispatch", _boom)
+    rc_err = cli_mod.main(["status"])
+    assert rc_err == 1
+    out_err = capsys.readouterr().out
+    assert "carol" not in out_err
+    assert "hunter2" not in out_err
+    assert "http://[REDACTED]@127.0.0.1:8080" in json.loads(out_err)["error"]
+
+
+def test_socksio_declared_in_pyproject_and_install_arch() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "socksio>=1.0" in pyproject
+
+    install_sh = (repo_root / "deploy" / "arch" / "install-arch.sh").read_text(encoding="utf-8")
+    assert "semgrep slither-analyzer solc-select socksio" in install_sh
+    assert "pyjwt cryptography blackboxprotobuf socksio" in install_sh
+    assert "scripts/build-hb-zipapp.sh" in install_sh
+

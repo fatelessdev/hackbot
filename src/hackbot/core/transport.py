@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import ssl
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
+PROXY_URL_CREDS_RE: re.Pattern[str] = re.compile(
+    r"(?i)\b((?:https?|socks5h?)://)([^\s/@\"'<>`]+)@"
+)
 _METADATA_HOSTNAMES: frozenset[str] = frozenset(
     {
         "169.254.169.254",
@@ -57,7 +61,12 @@ def redact_proxy_url(raw_url: str | None) -> str | None:
     cleaned = _normalize_optional_str(raw_url)
     if cleaned is None:
         return None
-    parsed = urlparse(cleaned)
+    if "://[REDACTED]@" in cleaned:
+        return cleaned
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return scrub_proxy_credentials_in_text(cleaned)
     if parsed.username is None and parsed.password is None:
         return cleaned
     host = parsed.hostname or ""
@@ -68,6 +77,32 @@ def redact_proxy_url(raw_url: str | None) -> str | None:
     query_part = f"?{parsed.query}" if parsed.query else ""
     frag_part = f"#{parsed.fragment}" if parsed.fragment else ""
     return f"{parsed.scheme}://[REDACTED]@{host}{port_part}{path_part}{query_part}{frag_part}"
+
+
+def scrub_proxy_credentials_in_text(text: str) -> str:
+    """Scrub embedded ``user[:pass]@`` credentials from any proxy URLs appearing in *text*."""
+    if "@" not in text or "://" not in text:
+        return text
+    return PROXY_URL_CREDS_RE.sub(r"\1[REDACTED]@", text)
+
+
+def scrub_proxy_credentials_in_data(obj: Any) -> Any:
+    """Recursively scrub embedded proxy URL credentials from dicts, lists, tuples, and strings."""
+    if isinstance(obj, dict):
+        cleaned: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if str(k) == "upstream_proxy" and isinstance(v, str):
+                cleaned[k] = redact_proxy_url(v)
+            else:
+                cleaned[k] = scrub_proxy_credentials_in_data(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [scrub_proxy_credentials_in_data(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(scrub_proxy_credentials_in_data(x) for x in obj)
+    if isinstance(obj, str):
+        return scrub_proxy_credentials_in_text(obj)
+    return obj
 
 
 def is_metadata_or_link_local_host(host: str) -> bool:

@@ -300,18 +300,24 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
                 assert any(h["path"] == "/api/from-chromium" and h["headers"].get("x-yeswehack") == "researcher-proxy" for h in up["in_hits"])
 
             # 8. WebSurfaceDriver.role_sandbox() exposes allowNetwork=True + proxyUrl/proxyCaFile for live roles
+            from hackbot.surfaces.web.proxy import proxy_state_path
+
             drv = driver_for("web")
             sb_deep = drv.role_sandbox(cfg, store, tid, "web_deep")
             assert sb_deep["allowNetwork"] is True
             assert sb_deep["proxyUrl"] == proxy.url
             shared_dir = Path(str(store.get_target(tid)["shared_folder"]))
-            assert sb_deep["proxyCaFile"] == str(shared_dir / "proxy-ca-bundle.pem")
-            assert (shared_dir / "proxy.json").is_file()
+            assert sb_deep["proxyCaFile"] == str(proxy.ca_bundle.resolve())
+            assert proxy_state_path(cfg, tid).is_file()
+            assert not (shared_dir / "proxy.json").exists()
+            assert not (shared_dir / "proxy-ca-bundle.pem").exists()
             assert not (shared_dir / "proxy.env").exists()
             assert "hostsFile" not in sb_deep
-            sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate")
+            sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate", run_id="run_fg_proxy")
             assert sb_fg["allowNetwork"] is False
             assert "proxyUrl" not in sb_fg
+            assert sb_fg["readOnlyRoots"] == []
+            assert sb_fg["writableRoots"] == [str(cfg.work_dir / tid / "notes" / "final_gate" / "run_fg_proxy")]
         finally:
             _stop_proxy_thread(loop, th, holder)
     finally:
@@ -326,7 +332,13 @@ def test_proxy_blocks_metadata_ip_when_local_scope_disabled(tmp_path: Path) -> N
     cfg = _make_cfg(tmp_path)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
-        tid = hq.add_web_target(store, cfg, handle="pub-app", urls=["https://app.example.com"])["target"]
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="pub-app",
+            urls=["https://app.example.com"],
+            policy_text="AI tools are allowed.",
+        )["target"]
         proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=False)
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -339,6 +351,64 @@ def test_proxy_blocks_metadata_ip_when_local_scope_disabled(tmp_path: Path) -> N
             _stop_proxy_thread(loop, th, holder)
     finally:
         store.close()
+
+
+def test_proxy_allows_path_scoped_https_and_blocks_root_and_excluded_paths(tmp_path: Path) -> None:
+    """Path-scoped HTTPS target must pass CONNECT via check_host, return 200 on allowed paths,
+    and enforce full path scope + path exclusions inside _forward_http (returning 403 without hitting upstream)."""
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="path-scoped-https",
+            urls=[f"{up['https_url']}/app"],
+            excludes=[f"{up['https_url']}/app/admin", "localhost"],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+            with httpx.Client(proxy=proxy.url, verify=tls_ctx, timeout=10.0) as client:
+                # Allowed path under /app succeeds with 200
+                r_ok = client.get(f"{up['https_url']}/app/orders")
+                assert r_ok.status_code == 200
+                assert r_ok.json()["path"] == "/app/orders"
+
+                # Root path is outside /app and must be rejected with 403 inside _forward_http
+                r_root = client.get(f"{up['https_url']}/")
+                assert r_root.status_code == 403
+                assert "scope_denied" in r_root.text
+
+                # Path-scoped exclusion under /app/admin must be rejected with 403 inside _forward_http
+                r_excl = client.get(f"{up['https_url']}/app/admin")
+                assert r_excl.status_code == 403
+                assert "scope_denied" in r_excl.text
+
+                r_excl_sub = client.get(f"{up['https_url']}/app/admin/users")
+                assert r_excl_sub.status_code == 403
+                assert "scope_denied" in r_excl_sub.text
+
+            # Verify upstream only saw the allowed /app/orders request
+            seen_paths = [h["path"] for h in up["in_hits"]]
+            assert seen_paths == ["/app/orders"]
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()
 
 
 def test_p0_1_in_sandbox_session_set_check_and_zero_ambient_cookie_leak(tmp_path: Path) -> None:
@@ -750,3 +820,981 @@ def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path
     finally:
         store.close()
         srv.shutdown()
+
+
+def test_websocket_ws_and_wss_relay_actor_injection_frames_and_signals(tmp_path: Path) -> None:
+    """Real loopback `ws://` and `wss://` WebSocket clients through `WebScopeProxy`:
+    1) Enforces safe-harbor headers, `X-HB-Actor` session injection (and strips `X-HB-Actor`), and preserves `Origin`.
+    2) Returns `101 Switching Protocols` with `X-HB-Flow-Id`.
+    3) Relays text and binary RFC 6455 frames bidirectionally and persists them into `flows/<flow_id>.json.gz` + SQLite `observations`.
+    4) Emits passive `CSWSH_ORIGIN_ACCEPTED`, `CANARY_LEAK`, and `auto_ids` with zero extra traffic.
+    """
+    import base64
+    import gzip
+    import time
+    import websockets
+    from hackbot.core.models import ActorObject
+    from hackbot.core.util import new_ulid, utc_now_iso
+
+    seen_handshakes: list[dict[str, Any]] = []
+    ws_ready = threading.Event()
+    ws_holder: dict[str, Any] = {}
+    ws_loop = asyncio.new_event_loop()
+    up_ca = ProxyCA(tmp_path / "ws-upstream-ca")
+
+    async def _ws_handler(websocket: Any) -> None:
+        hdrs = {k.lower(): v for k, v in websocket.request.headers.items()}
+        seen_handshakes.append({"path": websocket.request.path, "headers": hdrs})
+        async for msg in websocket:
+            if isinstance(msg, str):
+                await websocket.send(json.dumps({"echo": msg, "orderId": "ord_ws_77", "leak": "CANARY_SECRET_WS_999"}))
+            else:
+                await websocket.send(b"BIN:" + msg)
+
+    def _run_ws_servers() -> None:
+        asyncio.set_event_loop(ws_loop)
+
+        async def _main() -> None:
+            ws_srv = await websockets.serve(_ws_handler, "127.0.0.1", 0)
+            wss_ctx = up_ca.ssl_context_for_host("127.0.0.1")
+            wss_srv = await websockets.serve(_ws_handler, "127.0.0.1", 0, ssl=wss_ctx)
+            ws_holder["ws_port"] = ws_srv.sockets[0].getsockname()[1]
+            ws_holder["wss_port"] = wss_srv.sockets[0].getsockname()[1]
+            ws_holder["stop"] = asyncio.Event()
+            ws_ready.set()
+            await ws_holder["stop"].wait()
+            ws_srv.close()
+            wss_srv.close()
+            await ws_srv.wait_closed()
+            await wss_srv.wait_closed()
+
+        ws_loop.run_until_complete(_main())
+        ws_loop.close()
+
+    ws_th = threading.Thread(target=_run_ws_servers, daemon=True)
+    ws_th.start()
+    assert ws_ready.wait(timeout=5.0)
+
+    ws_url = f"ws://127.0.0.1:{ws_holder['ws_port']}/ws/chat"
+    wss_url = f"wss://127.0.0.1:{ws_holder['wss_port']}/ws/secure"
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="ws-lab",
+            platform="yeswehack",
+            urls=[f"http://127.0.0.1:{ws_holder['ws_port']}", f"https://127.0.0.1:{ws_holder['wss_port']}"],
+            headers={"X-YesWeHack": "researcher-ws"},
+        )["target"]
+        store.save_session(tid, "user_b", cookies={"sid": "ws_user_b_secret"}, headers={"X-Role": "user_b"})
+        store.insert_actor_object(
+            ActorObject(
+                obj_id=new_ulid("obj_"),
+                target_id=tid,
+                actor="user_a",
+                entity_type="order",
+                field_name="orderId",
+                value="ord_ws_77",
+                parent_org_id=None,
+                read_verify_flow_id=None,
+                canary_token="CANARY_SECRET_WS_999",
+                created_at=utc_now_iso(),
+            )
+        )
+
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+
+            async def _exercise(target_ws: str, *, use_ssl: bool) -> str:
+                kw: dict[str, Any] = {
+                    "proxy": proxy.url,
+                    "origin": "https://evil.example",
+                    "additional_headers": {"X-HB-Actor": "user_b"},
+                }
+                if use_ssl:
+                    kw["ssl"] = tls_ctx
+                async with websockets.connect(target_ws, **kw) as client:
+                    assert client.response.status_code == 101
+                    flow_id = client.response.headers.get("X-HB-Flow-Id", "")
+                    assert flow_id.startswith("flow_")
+                    await client.send("hello-ws")
+                    txt_reply = await client.recv()
+                    assert isinstance(txt_reply, str) and "CANARY_SECRET_WS_999" in txt_reply
+                    await client.send(b"\x00\x01\x02bin-payload")
+                    bin_reply = await client.recv()
+                    assert bin_reply == b"BIN:\x00\x01\x02bin-payload"
+                return flow_id
+
+            fid_ws = asyncio.run(_exercise(ws_url, use_ssl=False))
+            fid_wss = asyncio.run(_exercise(wss_url, use_ssl=True))
+
+            # Wait briefly for proxy's post-close flow persistence
+            for fid in (fid_ws, fid_wss):
+                deadline = time.monotonic() + 3.0
+                while store.get_observation(fid) is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+            assert len(seen_handshakes) == 2
+            for hs in seen_handshakes:
+                assert hs["headers"].get("x-yeswehack") == "researcher-ws"
+                assert "sid=ws_user_b_secret" in str(hs["headers"].get("cookie") or "")
+                assert hs["headers"].get("origin") == "https://evil.example"
+                assert "x-hb-actor" not in hs["headers"]
+
+            for fid, expected_scheme in ((fid_ws, "ws://"), (fid_wss, "wss://")):
+                obs = store.get_observation(fid)
+                assert obs is not None
+                assert obs["status"] == 101
+                assert obs["actor_profile"] == "user_b"
+                ent = json.loads(str(obs["entities_json"]))
+                sigs = ent.get("signals") or []
+                assert "CSWSH_ORIGIN_ACCEPTED" in sigs
+                assert "CANARY_LEAK:user_a:CANARY_SECRET_WS_999" in sigs
+                assert any(a.get("value") == "ord_ws_77" for a in (ent.get("auto_ids") or []))
+
+                with gzip.open(str(obs["flow_file_ref"]), "rt", encoding="utf-8") as gz:
+                    flow = json.loads(gz.read())
+                assert flow["url"].startswith(expected_scheme)
+                ws_frames = flow.get("ws_frames") or []
+                assert any(f.get("direction") == "c2s" and f.get("opcode") == "text" and f.get("data") == "hello-ws" for f in ws_frames)
+                assert any(
+                    f.get("direction") == "s2c"
+                    and f.get("opcode") == "binary"
+                    and base64.b64decode(f.get("data_b64", "")) == b"BIN:\x00\x01\x02bin-payload"
+                    for f in ws_frames
+                )
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        ws_loop.call_soon_threadsafe(ws_holder["stop"].set)
+        ws_th.join(timeout=5.0)
+        up_ca.cleanup()
+
+
+def test_websocket_out_of_scope_and_rfc1918_blocked_fail_closed(tmp_path: Path) -> None:
+    """Out-of-scope and RFC1918 WebSocket upgrade requests MUST receive HTTP 403 without contacting upstream."""
+    import socket as std_socket
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        # 1. Out-of-scope WS upgrade (direct HTTP GET + Upgrade: websocket and CONNECT)
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="ws-scope-lab",
+            urls=[up["http_url"]],
+            excludes=["localhost"],
+        )["target"]
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=True)
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            # Direct HTTP proxy Upgrade: websocket to out-of-scope host -> 403
+            with std_socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                req = (
+                    f"GET {up['oos_url']}/ws HTTP/1.1\r\n"
+                    f"Host: localhost\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                s.sendall(req)
+                resp_raw = s.recv(4096).decode("iso-8859-1", errors="replace")
+            assert resp_raw.startswith("HTTP/1.1 403 ")
+            assert "scope_denied" in resp_raw
+            assert len(up["oos_hits"]) == 0
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+
+        # 2. RFC1918 WebSocket upgrade with allow_local_fixture_scope=False -> 403
+        tid_prod = hq.add_web_target(store, cfg, handle="ws-ssrf-lab", urls=["https://app.example.com"])["target"]
+        proxy_prod = WebScopeProxy(store, cfg, tid_prod, port=0, allow_local_fixture_scope=False)
+        loop2, th2, holder2 = _run_proxy_in_thread(proxy_prod)
+        try:
+            with std_socket.create_connection(("127.0.0.1", proxy_prod.port), timeout=5.0) as s:
+                req = (
+                    "GET http://10.0.0.5:8080/ws HTTP/1.1\r\n"
+                    "Host: 10.0.0.5:8080\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                s.sendall(req)
+                resp_raw = s.recv(4096).decode("iso-8859-1", errors="replace")
+            assert resp_raw.startswith("HTTP/1.1 403 ")
+        finally:
+            _stop_proxy_thread(loop2, th2, holder2)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()
+
+
+def test_sse_streaming_curl_and_httpx_incremental_delivery_persistence_and_idle_timeout(tmp_path: Path) -> None:
+    """Real loopback `text/event-stream` SSE tests with `httpx` and `curl -N`:
+    1) Delivers Event 1 BEFORE the server emits Event 2 or closes the stream (zero response buffering).
+    2) Stamps `X-HB-Flow-Id` and `Transfer-Encoding: chunked` immediately on headers.
+    3) Persists closed stream transcript into `flows/<flow_id>.json.gz` with `CANARY_LEAK` and `auto_ids`.
+    4) Enforces configurable `stream_idle_timeout_s` on stalled streams and persists partial transcript.
+    """
+    import gzip
+    import time
+    from hackbot.core.models import ActorObject
+    from hackbot.core.util import new_ulid, utc_now_iso
+
+    release_second_event = threading.Event()
+
+    class SseHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                ev1 = b'event: msg\ndata: {"orderId": "ev_101", "text": "first"}\n\n'
+                self.wfile.write(ev1)
+                self.wfile.flush()
+                release_second_event.wait(timeout=3.0)
+                ev2 = b'event: msg\ndata: {"orderId": "ev_202", "secret": "CANARY_SSE_ALPHA"}\n\n'
+                self.wfile.write(ev2)
+                self.wfile.flush()
+                return
+            if self.path == "/sse-hang":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'data: {"orderId": "ev_hang_1"}\n\n')
+                self.wfile.flush()
+                time.sleep(3.0)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    sse_srv = ThreadingHTTPServer(("127.0.0.1", 0), SseHandler)
+    sse_url = f"http://127.0.0.1:{sse_srv.server_address[1]}"
+    threading.Thread(target=sse_srv.serve_forever, daemon=True).start()
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="sse-lab", urls=[sse_url])["target"]
+        store.save_session(tid, "user_b", cookies={"sid": "sse_user_b"})
+        store.insert_actor_object(
+            ActorObject(
+                obj_id=new_ulid("obj_"),
+                target_id=tid,
+                actor="user_a",
+                entity_type="event",
+                field_name="eventId",
+                value="ev_202",
+                parent_org_id=None,
+                read_verify_flow_id=None,
+                canary_token="CANARY_SSE_ALPHA",
+                created_at=utc_now_iso(),
+            )
+        )
+
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            stream_idle_timeout_s=0.45,
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            # 1. `httpx.stream` receives Event 1 BEFORE `release_second_event` is set!
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                with client.stream("GET", f"{sse_url}/sse", headers={"X-HB-Actor": "user_b"}) as resp:
+                    assert resp.status_code == 200
+                    fid_httpx = resp.headers.get("x-hb-flow-id", "")
+                    assert fid_httpx.startswith("flow_")
+                    assert "chunked" in resp.headers.get("transfer-encoding", "").lower()
+                    lines_iter = resp.iter_lines()
+                    got_first = False
+                    collected: list[str] = []
+                    for ln in lines_iter:
+                        collected.append(ln)
+                        if "ev_101" in ln and not got_first:
+                            got_first = True
+                            # Event 1 arrived while Event 2 is still blocked on the server!
+                            assert not release_second_event.is_set()
+                            release_second_event.set()
+                    assert got_first
+                    assert any("CANARY_SSE_ALPHA" in ln for ln in collected)
+
+            deadline = time.monotonic() + 3.0
+            while store.get_observation(fid_httpx) is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            obs = store.get_observation(fid_httpx)
+            assert obs is not None and obs["actor_profile"] == "user_b"
+            assert "text/event-stream" in str(obs["content_type"]).lower()
+            ent = json.loads(str(obs["entities_json"]))
+            assert "CANARY_LEAK:user_a:CANARY_SSE_ALPHA" in (ent.get("signals") or [])
+            auto_vals = {a.get("value") for a in (ent.get("auto_ids") or [])}
+            assert {"ev_101", "ev_202"}.issubset(auto_vals)
+            with gzip.open(str(obs["flow_file_ref"]), "rt", encoding="utf-8") as gz:
+                flow = json.loads(gz.read())
+            assert "ev_101" in flow["response_body"] and "CANARY_SSE_ALPHA" in flow["response_body"]
+
+            # 2. Native `curl -N` receives SSE events and X-HB-Flow-Id through proxy
+            env = {**os.environ, **proxy.env()}
+            proc = subprocess.run(
+                ["curl", "-N", "-sS", "-i", "-H", "Accept: text/event-stream", f"{sse_url}/sse"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            hdr_part, _, body_part = proc.stdout.replace("\r\n", "\n").partition("\n\n")
+            fid_curl = next(
+                (ln.split(":", 1)[1].strip() for ln in hdr_part.splitlines() if ln.lower().startswith("x-hb-flow-id:")),
+                "",
+            )
+            assert fid_curl.startswith("flow_")
+            assert "ev_101" in body_part and "ev_202" in body_part
+
+            # 3. Stalled SSE stream closes cleanly on `stream_idle_timeout_s` and persists partial transcript
+            t0 = time.monotonic()
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                r_hang = client.get(f"{sse_url}/sse-hang")
+            elapsed = time.monotonic() - t0
+            assert r_hang.status_code == 200
+            assert elapsed < 2.0
+            fid_hang = r_hang.headers.get("x-hb-flow-id", "")
+            assert fid_hang.startswith("flow_")
+            assert "ev_hang_1" in r_hang.text
+            deadline = time.monotonic() + 3.0
+            while store.get_observation(fid_hang) is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert store.get_observation(fid_hang) is not None
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        sse_srv.shutdown()
+
+
+def test_realtime_signals_har_parsing_and_micro_skill_recommendation(tmp_path: Path) -> None:
+    """Verify `compute_auto_signals` (`CSWSH_ORIGIN_ACCEPTED` + `CANARY_LEAK`), `parse_har_entries` (`_webSocketMessages`),
+    `recommend_micro_skills` (`bb-web-realtime`), and `skills/bb-web-realtime/SKILL.md` budget + registration."""
+    from hackbot.core.models import ActorObject, Observation
+    from hackbot.core.util import compute_scope_hash, new_ulid, utc_now_iso
+    from hackbot.runtime.prompts import WEB_SKILLS
+    from hackbot.surfaces.web import ops as web_ops
+    from hackbot.surfaces.web.browse import parse_har_entries
+    from hackbot.surfaces.web.scope import ScopeChecker
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="rt-signals-lab", urls=["https://app.example.com"])["target"]
+        store.insert_actor_object(
+            ActorObject(
+                obj_id=new_ulid("obj_"),
+                target_id=tid,
+                actor="user_a",
+                entity_type="note",
+                field_name="id",
+                value="note_1",
+                parent_org_id=None,
+                read_verify_flow_id=None,
+                canary_token="CANARY_RT_777",
+                created_at=utc_now_iso(),
+            )
+        )
+
+        # 1. Cross-origin authenticated 101 -> CSWSH_ORIGIN_ACCEPTED + CANARY_LEAK
+        sigs_cswsh = web_ops.compute_auto_signals(
+            store,
+            target_id=tid,
+            actor="user_b",
+            method="GET",
+            url="wss://app.example.com/ws",
+            req_headers={"Origin": "https://attacker.test", "Cookie": "sid=abc"},
+            status=101,
+            resp_headers={"Upgrade": "websocket"},
+            resp_body='{"msg":"CANARY_RT_777"}',
+            body_hash="0" * 16,
+        )
+        assert "CSWSH_ORIGIN_ACCEPTED" in sigs_cswsh
+        assert "CANARY_LEAK:user_a:CANARY_RT_777" in sigs_cswsh
+
+        # Same-origin 101 must NOT emit CSWSH_ORIGIN_ACCEPTED
+        sigs_same = web_ops.compute_auto_signals(
+            store,
+            target_id=tid,
+            actor="user_b",
+            method="GET",
+            url="wss://app.example.com/ws",
+            req_headers={"Origin": "https://app.example.com", "Cookie": "sid=abc"},
+            status=101,
+            resp_headers={"Upgrade": "websocket"},
+            resp_body="",
+            body_hash="0" * 16,
+        )
+        assert "CSWSH_ORIGIN_ACCEPTED" not in sigs_same
+
+        # Unauthenticated cross-origin 101 must NOT emit CSWSH_ORIGIN_ACCEPTED
+        sigs_unauth = web_ops.compute_auto_signals(
+            store,
+            target_id=tid,
+            actor="unauth",
+            method="GET",
+            url="wss://app.example.com/ws",
+            req_headers={"Origin": "https://attacker.test"},
+            status=101,
+            resp_headers={"Upgrade": "websocket"},
+            resp_body="",
+            body_hash="0" * 16,
+        )
+        assert "CSWSH_ORIGIN_ACCEPTED" not in sigs_unauth
+
+        # 2. `parse_har_entries` preserves `_webSocketMessages` for in-scope entries and drops out-of-scope entries
+        scope_obj = {"include": ["https://app.example.com"], "exclude": [], "blocked_paths": []}
+        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed")
+        har = {
+            "log": {
+                "entries": [
+                    {
+                        "time": 120,
+                        "request": {"method": "GET", "url": "wss://app.example.com/graphql", "headers": [{"name": "Upgrade", "value": "websocket"}]},
+                        "response": {"status": 101, "headers": [], "content": {"mimeType": "", "text": ""}},
+                        "_webSocketMessages": [
+                            {"type": "send", "time": 1.0, "opcode": 1, "data": '{"type":"connection_init"}'},
+                            {"type": "receive", "time": 1.1, "opcode": 1, "data": '{"type":"next","payload":{"data":"ok"}}'},
+                        ],
+                    },
+                    {
+                        "time": 10,
+                        "request": {"method": "GET", "url": "wss://evil-oos.test/ws", "headers": []},
+                        "response": {"status": 101, "headers": [], "content": {}},
+                        "_webSocketMessages": [{"type": "receive", "time": 1.0, "opcode": 1, "data": "secret"}],
+                    },
+                ]
+            }
+        }
+        parsed = parse_har_entries(har, checker)
+        assert len(parsed) == 1
+        assert parsed[0]["url"] == "wss://app.example.com/graphql"
+        assert parsed[0]["status"] == 101
+        assert len(parsed[0]["ws_messages"]) == 2
+        assert "connection_init" in parsed[0]["response_body"]
+
+        # 3. `recommend_micro_skills` omits `bb-web-realtime` without evidence, recommends on 101 or SSE
+        assert all(r["skill"] != "bb-web-realtime" for r in web_ops.recommend_micro_skills(store, tid))
+
+        store.insert_observation(
+            Observation(
+                flow_id=new_ulid("flow_"),
+                ts=utc_now_iso(),
+                target_id=tid,
+                actor_profile="user_a",
+                host="app.example.com",
+                method="GET",
+                path_shape="/ws",
+                status=101,
+                content_type="application/websocket",
+                body_hash="a" * 16,
+                body_len=10,
+                entities_json="{}",
+                flow_file_ref="",
+                scope_status="in_scope",
+            )
+        )
+        assert any(r["skill"] == "bb-web-realtime" for r in web_ops.recommend_micro_skills(store, tid))
+
+        # Fresh target with only text/event-stream observation also triggers `bb-web-realtime`
+        tid_sse = hq.add_web_target(store, cfg, handle="rt-sse-rec-lab", urls=["https://sse.example.com"])["target"]
+        assert all(r["skill"] != "bb-web-realtime" for r in web_ops.recommend_micro_skills(store, tid_sse))
+        store.insert_observation(
+            Observation(
+                flow_id=new_ulid("flow_"),
+                ts=utc_now_iso(),
+                target_id=tid_sse,
+                actor_profile="user_a",
+                host="sse.example.com",
+                method="GET",
+                path_shape="/events",
+                status=200,
+                content_type="text/event-stream; charset=utf-8",
+                body_hash="b" * 16,
+                body_len=24,
+                entities_json="{}",
+                flow_file_ref="",
+                scope_status="in_scope",
+            )
+        )
+        assert any(r["skill"] == "bb-web-realtime" for r in web_ops.recommend_micro_skills(store, tid_sse))
+
+        # 4. `bb-web-realtime` registered in `WEB_SKILLS["web_deep"]` and <= 16 lines
+        assert "bb-web-realtime" in WEB_SKILLS["web_deep"]
+        skill_path = Path(__file__).resolve().parents[2] / "skills" / "bb-web-realtime" / "SKILL.md"
+        assert skill_path.is_file()
+        assert len(skill_path.read_text(encoding="utf-8").splitlines()) <= 16
+    finally:
+        store.close()
+
+
+def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) -> None:
+    """Proxy state and CA bundle live in host-owned dirs outside hunter writableRoots,
+    forged `<shared>/proxy.json` is ignored, and non-loopback URLs / outside or symlinked CA paths are rejected."""
+    import stat
+
+    import pytest
+
+    from hackbot.surfaces.web.driver import WebSurfaceDriver
+    from hackbot.surfaces.web.proxy import (
+        probe_proxy_url,
+        probe_proxy_url_sync,
+        proxy_ca_dir,
+        proxy_state_dir,
+        proxy_state_path,
+        validate_proxy_ca_bundle,
+        validate_proxy_url,
+    )
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="proxy-iso-lab", urls=["https://app.example.test"])["target"]
+        shared_dir = Path(str(store.get_target(tid)["shared_folder"]))
+        outside_canary = tmp_path / "host-secret.txt"
+        outside_canary.write_text("TOP_SECRET_CANARY", encoding="utf-8")
+
+        async def _run() -> None:
+            proxy = WebScopeProxy(store, cfg, tid, host="127.0.0.1", port=0, allow_local_fixture_scope=True)
+            info = await proxy.start()
+            try:
+                state_dir = proxy_state_dir(cfg)
+                state_file = proxy_state_path(cfg, tid)
+                assert state_file.is_file()
+                assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+                assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+                assert stat.S_IMODE(proxy.ca_bundle.stat().st_mode) == 0o644
+                assert info["ca_bundle"] == str(proxy.ca_bundle)
+                assert not (shared_dir / "proxy.json").exists()
+                assert not (shared_dir / "proxy-ca-bundle.pem").exists()
+
+                drv = WebSurfaceDriver()
+                # Confirm proxy state file and CA bundle are outside all hunter writableRoots
+                for hunter_role in ("cartographer", "web_broad", "web_deep"):
+                    hunter_sb = drv.role_sandbox(cfg, store, tid, hunter_role)
+                    wroots = [Path(str(r)).resolve() for r in hunter_sb["writableRoots"]]
+                    assert not any(state_file.resolve().is_relative_to(wr) for wr in wroots)
+                    assert not any(proxy.ca_bundle.resolve().is_relative_to(wr) for wr in wroots)
+
+                # Overwrite <shared>/proxy.json with decoy loopback URL and outside host file path
+                (shared_dir / "proxy.json").write_text(
+                    json.dumps(
+                        {
+                            "proxy_url": "http://127.0.0.1:19999",
+                            "ca_bundle": str(outside_canary),
+                            "allow_local_fixture_scope": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                for role in ("verifier", "chainer", "web_deep"):
+                    sb = drv.role_sandbox(cfg, store, tid, role)
+                    assert sb["proxyUrl"] == info["proxy_url"]
+                    assert sb["proxyCaFile"] == str(proxy.ca_bundle.resolve())
+                    assert sb["proxyCaFile"] != str(outside_canary)
+
+                # URL validation rejects non-loopback, non-http, invalid port, creds, paths
+                assert validate_proxy_url("http://127.0.0.1:18080") == ("127.0.0.1", 18080)
+                assert validate_proxy_url("http://[::1]:18080") == ("::1", 18080)
+                for bad_url in (
+                    "http://192.0.2.1:8080",
+                    "http://169.254.169.254:80",
+                    "http://localhost:18080",
+                    "https://127.0.0.1:18080",
+                    "http://127.0.0.1:0",
+                    "http://127.0.0.1",
+                    "http://user:pass@127.0.0.1:18080",
+                    "http://127.0.0.1:18080/evil",
+                ):
+                    with pytest.raises(ValueError):
+                        validate_proxy_url(bad_url)
+                    ok_sync, _ = probe_proxy_url_sync(bad_url)
+                    assert ok_sync is False
+                    ok_async, _ = await probe_proxy_url(bad_url)
+                    assert ok_async is False
+
+                # CA bundle validation rejects outside paths, symlinks, and ca.key
+                assert validate_proxy_ca_bundle(cfg, proxy.ca_bundle) == proxy.ca_bundle.resolve()
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, outside_canary)
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, proxy.ca.key_path)
+                sym_out = proxy_ca_dir(cfg) / "sym-out.pem"
+                sym_out.symlink_to(outside_canary)
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, sym_out)
+                sym_in = proxy_ca_dir(cfg) / "sym-in.pem"
+                sym_in.symlink_to(proxy.ca_bundle)
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, sym_in)
+
+                # Tampered host state with non-loopback URL or outside/symlinked CA is rejected
+                for bad_payload in (
+                    {"proxy_url": "http://192.0.2.1:8080", "ca_bundle": str(proxy.ca_bundle)},
+                    {"proxy_url": info["proxy_url"], "ca_bundle": str(outside_canary)},
+                    {"proxy_url": info["proxy_url"], "ca_bundle": str(sym_out)},
+                ):
+                    state_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+                    cfg.web_proxy_enabled = False
+                    sb_soft = drv.role_sandbox(cfg, store, tid, "verifier")
+                    assert "proxyUrl" not in sb_soft
+                    assert "proxyCaFile" not in sb_soft
+                    cfg.web_proxy_enabled = True
+                    with pytest.raises(RuntimeError, match="web_proxy_dead"):
+                        drv.role_sandbox(cfg, store, tid, "verifier")
+            finally:
+                await proxy.stop()
+            assert not proxy_state_path(cfg, tid).exists()
+
+        asyncio.run(_run())
+    finally:
+        store.close()
+
+
+def test_proxy_blocks_dot_segment_and_encoded_scope_bypasses(tmp_path: Path) -> None:
+    """Raw HTTP wire test: WebScopeProxy MUST reject dot-segment and percent-encoded
+    exclusions and self-lockout paths with HTTP 403 `scope_denied` and zero upstream hits."""
+    import http.client
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="proxy-canonical-lab",
+            platform="yeswehack",
+            urls=[up["http_url"]],
+            excludes=[f"{up['http_url']}/admin"],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            proxy_host, proxy_port = "127.0.0.1", proxy.port
+            target_host_port = up["http_url"].removeprefix("http://")
+
+            def _send_raw(raw_path: str) -> tuple[int, str]:
+                conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=5.0)
+                try:
+                    conn.request("GET", f"{up['http_url']}{raw_path}", headers={"Host": target_host_port})
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, body
+                finally:
+                    conn.close()
+
+            bypass_paths = [
+                "/./admin",
+                "/public/../admin",
+                "/%2e/admin",
+                "/public/%2e%2e/admin",
+                "/%2e/logout",
+                "/public/%2e%2e/logout",
+                "/%252e/logout",
+                "/public/../logout",
+            ]
+            for raw_path in bypass_paths:
+                status, resp = _send_raw(raw_path)
+                assert status == 403, f"expected 403 for {raw_path}, got {status}: {resp!r}"
+                assert "scope_denied" in resp, f"expected scope_denied for {raw_path}, got {resp!r}"
+
+            assert len(up["in_hits"]) == 0, f"upstream should receive zero requests for blocked paths: {up['in_hits']}"
+
+            # Valid in-scope path still succeeds
+            ok_status, _ = _send_raw("/public/ok")
+            assert ok_status == 200
+            assert len(up["in_hits"]) == 1
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()
+
+
+def test_proxy_dns_rebinding_pinned_single_lookup(tmp_path: Path, monkeypatch: Any) -> None:
+    """Regression test for DNS rebinding SSRF (CWE-918): a stateful resolver returning a public IP on
+    lookup 1 and 127.0.0.1 on lookup 2 MUST NOT reach the loopback canary server and MUST only
+    perform one DNS lookup."""
+    import socket
+
+    canary_hits: list[str] = []
+
+    class CanaryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            canary_hits.append(self.path)
+            body = b"HB_REBIND_CANARY"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    canary_srv = ThreadingHTTPServer(("127.0.0.1", 0), CanaryHandler)
+    canary_port = canary_srv.server_address[1]
+    threading.Thread(target=canary_srv.serve_forever, daemon=True).start()
+
+    orig_getaddrinfo = socket.getaddrinfo
+    lookups = 0
+
+    def rebinding_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal lookups
+        if str(host).lower().rstrip(".") == "rebind.allowed.example":
+            lookups += 1
+            ip = "93.184.216.34" if lookups == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, int(port or 80)))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_getaddrinfo)
+
+    cfg = _make_cfg(tmp_path)
+    cfg.http_timeout_seconds = 1.0
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="rebind-lab",
+            urls=[f"http://rebind.allowed.example:{canary_port}"],
+        )["target"]
+        hq.verify_web_policy(store, cfg, tid, status="allowed")
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=False)
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, trust_env=False, timeout=5.0) as client:
+                resp = client.get(f"http://rebind.allowed.example:{canary_port}/canary")
+            assert not canary_hits, f"DNS rebinding reached loopback canary: {canary_hits}"
+            assert "HB_REBIND_CANARY" not in resp.text
+            assert lookups == 1, f"Expected exactly 1 DNS lookup, got {lookups}"
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        canary_srv.shutdown()
+
+
+def test_verify_host_public_and_proxy_reject_multicast_mapped_and_mixed_ips(tmp_path: Path) -> None:
+    """_verify_host_public returns validated IPs and rejects multicast, IPv4-mapped private, and mixed answers."""
+    import socket
+    import pytest
+    from hackbot.core.net import is_private_or_metadata_ip, verify_resolved_host_public
+
+    def _mk_resolver(ips: list[str]) -> Any:
+        def _res(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+            out = []
+            for ip in ips:
+                fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+                addr = (ip, int(port or 80), 0, 0) if fam == socket.AF_INET6 else (ip, int(port or 80))
+                out.append((fam, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", addr))
+            return out
+        return _res
+
+    assert verify_resolved_host_public("https://ok.example/path", resolver=_mk_resolver(["93.184.216.34"])) == ["93.184.216.34"]
+    for bad in (
+        ["224.0.0.1"],
+        ["ff02::1"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:10.0.0.1"],
+        ["100.64.0.1"],
+        ["93.184.216.34", "127.0.0.1"],
+        ["93.184.216.34", "::ffff:192.168.1.1"],
+    ):
+        with pytest.raises(OSError, match="non-public IP"):
+            verify_resolved_host_public("https://bad.example/path", resolver=_mk_resolver(bad))
+
+    # Proxy must reject mixed public + private answer with 403 ssrf_denied before dialing
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="mixed-ip", urls=["http://mixed.allowed.example:8080"])["target"]
+        hq.verify_web_policy(store, cfg, tid, status="allowed")
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=False,
+            dns_resolver=_mk_resolver(["93.184.216.34", "127.0.0.1"]),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, trust_env=False, timeout=5.0) as client:
+                r = client.get("http://mixed.allowed.example:8080/secret")
+            assert r.status_code == 403
+            assert "ssrf_denied" in r.text
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+
+
+def test_proxy_pinned_https_preserves_sni_cert_verify_and_host_header(tmp_path: Path) -> None:
+    """Dialing a pinned IP over HTTPS MUST preserve TLS SNI, certificate verification, and Host header."""
+    import socket
+
+    seen_hosts: list[str] = []
+
+    class SniHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            seen_hosts.append(str(self.headers.get("Host") or ""))
+            payload = json.dumps({"ok": True, "host": self.headers.get("Host")}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    https_srv = ThreadingHTTPServer(("127.0.0.1", 0), SniHandler)
+    https_port = https_srv.server_address[1]
+    up_ca = ProxyCA(tmp_path / "sni-upstream-ca")
+    # Mint upstream cert ONLY for hostname `sni.pinned.example` (not 127.0.0.1)
+    https_srv.socket = up_ca.ssl_context_for_host("sni.pinned.example").wrap_socket(https_srv.socket, server_side=True)
+    threading.Thread(target=https_srv.serve_forever, daemon=True).start()
+
+    def _resolve_to_loopback(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        if str(host).lower().rstrip(".") == "sni.pinned.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port or 443)))]
+        return socket.getaddrinfo(host, port, *args, **kwargs)
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="sni-lab",
+            urls=[f"https://sni.pinned.example:{https_port}"],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            dns_resolver=_resolve_to_loopback,
+            upstream_transport=UpstreamTransportConfig(upstream_ca_bundle=up_ca.cert_path),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+            with httpx.Client(proxy=proxy.url, verify=tls_ctx, trust_env=False, timeout=5.0) as client:
+                r = client.get(f"https://sni.pinned.example:{https_port}/tls-sni")
+            assert r.status_code == 200, r.text
+            assert r.json()["host"] == f"sni.pinned.example:{https_port}"
+            assert seen_hosts == [f"sni.pinned.example:{https_port}"]
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        https_srv.shutdown()
+        up_ca.cleanup()
+
+
+def test_stage0_pd_httpx_guards_private_cidrs_and_uses_live_proxy(monkeypatch: Any) -> None:
+    """_probe_hosts_pd_httpx MUST pass private-CIDR -deny in production and -http-proxy when proxy is active."""
+    from hackbot.surfaces.web import stage0
+
+    captured_argvs: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> Any:
+        captured_argvs.append(list(argv))
+        return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(stage0.subprocess, "run", _fake_run)
+
+    stage0._probe_hosts_pd_httpx(
+        "/opt/hb-tools/bin/pd-httpx",
+        ["https://app.example.com"],
+        req_headers={"X-Test": "1"},
+        rate_limit=2,
+        allow_local_fixture_scope=False,
+        upstream_transport=UpstreamTransportConfig(upstream_proxy="http://127.0.0.1:45678"),
+    )
+    assert len(captured_argvs) == 1
+    argv_prod = captured_argvs[0]
+    assert "-deny" in argv_prod
+    deny_val = argv_prod[argv_prod.index("-deny") + 1]
+    for cidr in ("127.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "::1/128", "::ffff:127.0.0.0/104"):
+        assert cidr in deny_val
+    assert "-http-proxy" in argv_prod
+    assert argv_prod[argv_prod.index("-http-proxy") + 1] == "http://127.0.0.1:45678"
+
+    stage0._probe_hosts_pd_httpx(
+        "/opt/hb-tools/bin/pd-httpx",
+        ["http://127.0.0.1:8080"],
+        req_headers={},
+        rate_limit=15,
+        allow_local_fixture_scope=True,
+        upstream_transport=None,
+    )
+    assert len(captured_argvs) == 2
+    argv_local = captured_argvs[1]
+    assert "-deny" not in argv_local
+    assert "-http-proxy" not in argv_local
+
+
+def test_core_net_rejects_empty_dns_zone_ids_and_unparseable_ips() -> None:
+    import pytest
+    import socket
+    from hackbot.core.net import is_private_or_metadata_ip, verify_resolved_host_public
+
+    assert is_private_or_metadata_ip("fe80::1%eth0") is True
+    assert is_private_or_metadata_ip("224.0.0.1") is True
+    assert is_private_or_metadata_ip("93.184.216.34") is False
+    with pytest.raises(PermissionError):
+        verify_resolved_host_public("https://empty.example/", resolver=lambda *a, **kw: [])
+    with pytest.raises(PermissionError):
+        verify_resolved_host_public("https://zone.example/", resolver=lambda *a, **kw: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("fe80::1%eth0", 443))])
+    with pytest.raises(PermissionError):
+        verify_resolved_host_public("https://garbage.example/", resolver=lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 443))])
