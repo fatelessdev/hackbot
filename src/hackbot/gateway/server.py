@@ -28,16 +28,15 @@ except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
+from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
-_web_browse = load_surface_module("web", "browse")
 _web_scope = load_surface_module("web", "scope")
 _web_sweep = load_surface_module("web", "sweep")
-BountyChromeSubmitter = _web_browse.BountyChromeSubmitter
 ScopeChecker = _web_scope.ScopeChecker
 _is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
 validate_researcher_alias = _web_scope.validate_researcher_alias
@@ -70,7 +69,6 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
 _ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
 CURL_IMPERSONATE = "chrome"
 
@@ -456,7 +454,6 @@ class GatewayHandler(V7Ops):
         store: HuntStore,
         *,
         config: HackbotConfig | None = None,
-        submitter: BountyChromeSubmitter | None = None,
         http_transport: HttpTransportFn | None = None,
         async_http_transport: AsyncHttpTransportFn | None = None,
         notifier: NotifierFn | None = None,
@@ -470,7 +467,6 @@ class GatewayHandler(V7Ops):
         # A few at once: one slow target never holds up another agent's call. Each store write is one statement and its
         # commit (SQLite is serialized), and the rate guard takes its own lock.
         self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")
-        self.submitter = submitter or BountyChromeSubmitter(self.config)
         self.sweeper = ParameterSweeper(store)
         self.guard = RateAndWafGuard(self.config, clock=clock)
         self.http_transport = http_transport or self._default_http_transport
@@ -531,6 +527,7 @@ class GatewayHandler(V7Ops):
         checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"]),
             allow_local_fixture=self.allow_local_fixture_scope,
         )
         return dict(p), dict(t), checker
@@ -595,8 +592,43 @@ class GatewayHandler(V7Ops):
                 "ok": False,
                 "error": f"op {op!r} requires live network access (disabled for offline {run['role']!r} run)",
             }
+        if op in LIVE_NETWORK_OPS and not self.allow_local_fixture_scope:
+            anti_ai_err = self._check_anti_ai_for_run(run, op)
+            if anti_ai_err is not None:
+                return op, run, anti_ai_err
         self.store.touch_run(str(run["run_id"]))
         return op, run, None
+
+    def _check_anti_ai_for_run(self, run: dict[str, Any], op: str) -> dict[str, Any] | None:
+        """Fail-closed Anti-AI eligibility gate for live gateway network ops against web/mobile targets."""
+        t = self.store.get_target(str(run["target_id"]))
+        if t is None or str(t["surface_type"]) not in ("web", "mobile"):
+            return None
+        p = self.store.get_program(str(t["program_id"]))
+        cur_status = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
+        if not is_anti_ai_eligible(cur_status):
+            log.warning(
+                "anti_ai_denied run=%s target=%s op=%s status=%s",
+                run["run_id"],
+                run["target_id"],
+                op,
+                cur_status,
+            )
+            self.store.append_event(
+                "anti_ai_denied",
+                {
+                    "run_id": run["run_id"],
+                    "target_id": str(run["target_id"]),
+                    "op": op,
+                    "anti_ai_status": cur_status,
+                    "via": "gateway",
+                },
+            )
+            return {
+                "ok": False,
+                "error": f"anti_ai_denied: program anti_ai_status={cur_status!r} blocks live network op {op!r} (run `hb hq verify-policy {run['target_id']} --status allowed|restricted`)",
+            }
+        return None
 
     def _is_live_network_disabled(self, run: dict[str, Any]) -> bool:
         """True when a web/mobile run is strictly offline (0-RPS), closing the `/run/hackbot/hb.sock` host bridge."""
@@ -810,7 +842,7 @@ class GatewayHandler(V7Ops):
                 break
             chain.append({"url": cur_url, "status": status, "location": next_url})
             if next_host.lower() != hop_host.lower():
-                headers = {k: v for k, v in headers.items() if k.lower() not in _CREDENTIAL_HEADERS}
+                headers = {k: v for k, v in headers.items() if k.lower() not in CREDENTIAL_HEADERS}
             if status == 303 or (status in (301, 302) and cur_method == "POST"):
                 cur_method, cur_body = "GET", None
             cur_url, hop_host = next_url, next_host
@@ -865,6 +897,7 @@ class GatewayHandler(V7Ops):
         flow_id = new_ulid("flow_")
         self.config.flows_dir.mkdir(parents=True, exist_ok=True)
         flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
+        sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in CREDENTIAL_HEADERS}
         with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
             gz.write(
                 json.dumps(
@@ -873,7 +906,7 @@ class GatewayHandler(V7Ops):
                         "method": method.upper(),
                         "actor": actor,
                         "request_body": body,
-                        "request_headers": {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS},
+                        "request_headers": sanitized_req_headers,
                         **resp,
                         "elapsed_ms": elapsed_ms,
                         "final_url": cur_url,
@@ -934,6 +967,10 @@ class GatewayHandler(V7Ops):
                 status=status,
                 url=cur_url,
                 request_body=body,
+                flow_id=flow_id,
+                path_shape=obs.path_shape,
+                request_headers=sanitized_req_headers,
+                auto_ids=auto_ids,
             )
         except Exception:
             pass
@@ -1586,9 +1623,13 @@ class GatewayHandler(V7Ops):
                 return True
         return False
 
+    _OBS_MAX_PATTERN_LEN = 256
+    _OBS_MAX_BODY_CHARS = 32_768
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        redact_secrets = str(run["role"]) in ("final_gate", "jury")
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
@@ -1607,7 +1648,6 @@ class GatewayHandler(V7Ops):
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))
             raw_headers = bool(payload.get("raw_headers"))
-            redact_secrets = str(run["role"]) in ("final_gate", "jury")
             flow_ids = payload.get("flow_ids")
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
@@ -1642,13 +1682,26 @@ class GatewayHandler(V7Ops):
         body_grep = str(payload.get("body_grep") or "").strip()
         summary_mode = bool(payload.get("summary"))
 
+        for field_name, pat_val in (("filter", flt), ("path", path_flt), ("body_grep", body_grep)):
+            if len(pat_val) > self._OBS_MAX_PATTERN_LEN:
+                return {
+                    "ok": False,
+                    "error": f"obs list {field_name} pattern exceeds maximum length ({self._OBS_MAX_PATTERN_LEN} chars)",
+                }
+
         def _compile(pattern: str) -> Callable[[str], bool]:
-            try:
-                rx = re.compile(pattern, re.I)
-                return lambda hay: rx.search(hay) is not None
-            except re.error:
-                low = pattern.lower()
-                return lambda hay: low in hay.lower()
+            low = pattern.lower()
+            if "|" in low:
+                terms = tuple(t for t in low.split("|") if t)
+                if len(terms) > 1:
+                    def _match_any(hay: str) -> bool:
+                        hl = hay.lower()
+                        return any(t in hl for t in terms)
+                    return _match_any
+                if len(terms) == 1:
+                    term = terms[0]
+                    return lambda hay: term in hay.lower()
+            return lambda hay: low in hay.lower()
 
         flt_fn = _compile(flt) if flt else None
         path_fn = _compile(path_flt) if path_flt else None
@@ -1696,6 +1749,13 @@ class GatewayHandler(V7Ops):
                             req_b = raw.get("request_body")
                             resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
                             req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
+                            if redact_secrets:
+                                if req_s:
+                                    req_s = redact_body_text(req_s) or ""
+                                if resp_s:
+                                    resp_s = redact_body_text(resp_s) or ""
+                            req_s = req_s[: self._OBS_MAX_BODY_CHARS]
+                            resp_s = resp_s[: self._OBS_MAX_BODY_CHARS]
                             body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
                     except (OSError, ValueError):
                         body_text = ""
@@ -1768,13 +1828,52 @@ class GatewayHandler(V7Ops):
             except ValueError as exc:
                 return {"ok": False, "error": f"{exc} (recommended: {', '.join(FACT_KINDS)})"}
             flow = str(payload.get("proof_flow_id") or "").strip() or None
-            if kind == "ruled_out" and str(t["surface_type"]) in ("web", "mobile") and not flow:
+            is_closure = kind in CLOSURE_FACT_KINDS
+            if is_closure and str(t["surface_type"]) in ("web", "mobile") and not flow:
                 return {
                     "ok": False,
-                    "error": "ruled_out facts on web targets require --flow <flow_id> citing the observed HTTP flow that proved the dead end",
+                    "error": f"{kind} facts on {t['surface_type']} targets require --flow <flow_id> citing the observed HTTP flow that proved the closure",
                 }
-            if flow and not self.store.conn.execute("SELECT 1 FROM observations WHERE flow_id=?", (flow,)).fetchone():
-                return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
+            if flow:
+                obs = self.store.conn.execute(
+                    "SELECT target_id, method, path_shape, status, unreliable, scope_status FROM observations WHERE flow_id=?",
+                    (flow,),
+                ).fetchone()
+                if obs is None:
+                    return {"ok": False, "error": f"no captured flow {flow!r}: --flow takes a flow_id from hb obs (or leave it out)"}
+                if str(obs["target_id"]) != tid:
+                    return {
+                        "ok": False,
+                        "error": f"flow {flow!r} belongs to target {obs['target_id']!r}, not active target {tid!r}",
+                    }
+                if is_closure:
+                    obs_method = str(obs["method"] or "").upper()
+                    obs_status = int(obs["status"] or 0)
+                    obs_unreliable = int(obs["unreliable"] or 0)
+                    obs_scope = str(obs["scope_status"] or "")
+                    if obs_scope != "in_scope":
+                        return {
+                            "ok": False,
+                            "error": f"cannot record {kind} fact from out-of-scope flow {flow!r} (scope_status={obs_scope!r})",
+                        }
+                    if obs_unreliable == 1:
+                        return {
+                            "ok": False,
+                            "error": f"cannot record {kind} fact from unreliable/WAF-blocked flow {flow!r} ({obs_method} {obs['path_shape']} -> {obs_status})",
+                        }
+                    if obs_method in ("OPTIONS", "HEAD"):
+                        return {
+                            "ok": False,
+                            "error": f"cannot record {kind} fact from {obs_method} preflight/metadata flow {flow!r} ({obs['path_shape']})",
+                        }
+                    if obs_status in (0, 422, 429) or obs_status >= 500:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"cannot record {kind} fact from HTTP {obs_status} flow {flow!r} "
+                                f"({obs_method} {obs['path_shape']}): status {obs_status} does not prove a closure"
+                            ),
+                        }
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(
                 "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? LIMIT 1",
@@ -1789,7 +1888,7 @@ class GatewayHandler(V7Ops):
                 commit_sha=payload.get("commit_sha"),
                 fact_kind=kind,
                 summary=summary_text,
-                proof_flow_id=payload.get("proof_flow_id"),
+                proof_flow_id=flow,
                 created_at=utc_now_iso(),
             )
             self.store.insert_fact(fact)
@@ -1858,9 +1957,13 @@ class GatewayHandler(V7Ops):
         self._auth_fail_streak.pop((tid, actor), None)
         t_row = self.store.get_target(tid)
         if t_row is not None and t_row["shared_folder"]:
+            from hackbot.core.paths import SafePathError
+
             try:
                 web_drv = load_surface_module("web", "driver")
                 web_drv.compile_surface_dossier(self.store, tid, Path(str(t_row["shared_folder"])))
+            except SafePathError as exc:
+                return {"ok": False, "error": str(exc)}
             except Exception:
                 pass
         cookie_names = sorted(cookies.keys())
@@ -2027,7 +2130,15 @@ class GatewayHandler(V7Ops):
         oob_mod = load_surface_module("web", "oob")
         if self._oob_manager is None:
             self._oob_manager = oob_mod.InteractshManager(self.config)
-        return oob_mod.handle_oob_op(self.store, self.config, run, op, payload, manager=self._oob_manager)
+        return oob_mod.handle_oob_op(
+            self.store,
+            self.config,
+            run,
+            op,
+            payload,
+            manager=self._oob_manager,
+            allow_local_fixture_scope=self.allow_local_fixture_scope,
+        )
 
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         js_mod = load_surface_module("web", "js_intel")

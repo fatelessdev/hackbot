@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hackbot.core.paths import notes_path, program_of, run_token_file, work_path
+from hackbot.core.paths import SafePathError, notes_path, program_of, run_token_file, safe_write_text, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for, load_surface_module
 from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
@@ -47,9 +47,12 @@ WEB_COVERAGE_HOOK_TIMEOUT_S = 30  # soft web coverage reads SQLite + shared/js/
 PRECOMPACT_HOOK_TIMEOUT_S = 15
 
 
-def precompact_hook_command(cfg: HackbotConfig, target_id: str) -> str:
+def precompact_hook_command(cfg: HackbotConfig, target_id: str, run_id: str | None = None) -> str:
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
-    return shlex.join(["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id])
+    cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
+    if run_id:
+        cmd.extend(["--run-id", run_id])
+    return shlex.join(cmd)
 
 
 def infer_model_family(model_id: str) -> str:
@@ -185,7 +188,10 @@ class Launcher:
                 hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
-            opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
+            opts["droidSession"]["hbPreCompactHook"] = {
+                "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
+                "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+            }
             res = await self.ipc.launch_workstream(
                 project_id=None,
                 cwd=str(t["source_path"]),
@@ -266,10 +272,15 @@ class Launcher:
                     web_drv = load_surface_module("web", "driver")
                     shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else (work / "shared")
                     policy_file = shared_dir / "program-policy.md"
-                    if shared_dir.is_dir() and not policy_file.is_file():
-                        policy_file.write_text(pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                    policy_ok = False
+                    if shared_dir.is_dir():
+                        try:
+                            safe_write_text(shared_dir, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                            policy_ok = True
+                        except SafePathError:
+                            policy_ok = False
                     text += "\n\n---\n## Program Rules & Engagement Policy\n" + web_drv.format_inline_policy(
-                        pol, policy_file=policy_file if policy_file.is_file() else None
+                        pol, policy_file=policy_file if policy_ok else None
                     )
             drv = driver_for(str(t["surface_type"]))
             sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
@@ -317,7 +328,10 @@ class Launcher:
                     if attach_web_stop_hook
                     else None
                 ),
-                hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
+                hb_pre_compact_hook={
+                    "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
+                    "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+                },
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.

@@ -157,7 +157,7 @@ def test_item_a_cli_coverage_hook_dispatches_web_surface_blocks_once_and_allows_
     store.merge_twin_sidecar(str(prog["program_id"]), "routes", ["/api/v1/orders/1", "/api/v1/billing/invoices"])
     store.save_session(tid, "user_a", cookies={"s": "a"}, headers={})
     store.save_session(tid, "user_b", cookies={"s": "b"}, headers={})
-    _insert_obs(store, tid, flow_id="flow_a1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/orders/{id}", actor="user_a")
+    _insert_obs(store, tid, flow_id="flow_a1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/orders/:num", actor="user_a")
 
     monkeypatch.setenv("HACKBOT_DATA_DIR", str(tmp_cfg.data_dir))
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))

@@ -172,11 +172,19 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
         extra_routes=handler.store.read_twin_sidecar(program_id, "routes"),
         forms=all_forms,
     )
-    openapi_path = shared / "site-repo" / "api" / "openapi-inferred.json"
-    openapi_path.parent.mkdir(parents=True, exist_ok=True)
-    openapi_path.write_text(__import__("json").dumps(openapi_doc, indent=2) + "\n", encoding="utf-8")
+    from hackbot.core.paths import SafePathError, safe_write_text
+
+    shared.mkdir(parents=True, exist_ok=True)
+    openapi_path = safe_write_text(
+        shared,
+        shared / "site-repo" / "api" / "openapi-inferred.json",
+        __import__("json").dumps(openapi_doc, indent=2) + "\n",
+        encoding="utf-8",
+    )
     try:
         web_driver.compile_surface_dossier(handler.store, tid, shared)
+    except SafePathError:
+        raise
     except Exception:
         pass
 

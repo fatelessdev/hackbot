@@ -426,16 +426,24 @@ def wrap_offline_argv(
     tool_argv: list[str],
     *,
     ro_binds: Iterable[tuple[str, str]] = (),
+    rw_binds: Iterable[tuple[str, str]] = (),
 ) -> tuple[list[str], dict[str, str]]:
     """``bwrap --unshare-all`` (no network) for offline decompilers (jsluice/wakaru/ast-grep/wasm-decompile).
 
     The JS/WASM inputs are bound read-only at their real paths so the tool's file arguments resolve unchanged;
-    a hostile bundle cannot reach the network, the Operator's home, or hackbot state (ADR-0011/ADR-0014).
+    optional ``rw_binds`` expose dedicated output directories (such as ``decompiled/wakaru``) read-write.
+    A hostile bundle cannot reach the network, the Operator's home, or hackbot state (ADR-0011/ADR-0014).
     """
     env = _offline_sandbox_env()
     argv = bwrap_base_argv(cfg, share_net=False)
     argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]
+    exe = Path(tool_argv[0]) if tool_argv else None
+    if exe is not None and exe.is_absolute() and not exe.is_relative_to(cfg.hb_tools_root) and not exe.is_relative_to("/usr"):
+        # Custom HACKBOT_*_BIN outside /opt/hb-tools (e.g. ~/.local/bin/wakaru) is hidden by the $HOME mask otherwise.
+        argv += ["--ro-bind-try", str(exe), str(exe)]
     for src, dst in ro_binds:
         argv += ["--ro-bind-try", src, dst]
+    for src, dst in rw_binds:
+        argv += ["--bind", src, dst]
     argv += ["--chdir", "/tmp", *_setenv_args(env), "--", *tool_argv]
     return argv, env

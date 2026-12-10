@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from hackbot.surfaces.code.cache import run_sandbox
 from hackbot.core.config import HackbotConfig
+from hackbot.core.paths import run_sandbox
 from hackbot.core.store import HuntStore
 from tests.conftest import make_program, make_target
 
@@ -23,8 +23,16 @@ def test_only_source_hunters_get_the_network(store: HuntStore, tmp_cfg: HackbotC
     _program(store, {"include": [], "exclude": []}, surface)
     sb = run_sandbox(tmp_cfg, store, "tgt_sb", hunter=hunter)
     assert sb["allowNetwork"] is net
+    assert sb["surface"] == surface
     assert Path(sb["cacheDir"]).is_dir() and (Path(sb["cacheDir"]) / "svm").is_dir()
     assert sb["toolsDir"] == str(tmp_cfg.hb_tools_root) and "hostsFile" not in sb
+
+
+def test_missing_target_fails_closed_on_network(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    sb = run_sandbox(tmp_cfg, store, "tgt_missing", hunter=True)
+    assert sb["allowNetwork"] is False
+    assert sb["surface"] == "code"
+    assert "hostsFile" not in sb
 
 
 def test_a_programs_live_hosts_point_nowhere_but_localhost_stays(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -32,7 +40,10 @@ def test_a_programs_live_hosts_point_nowhere_but_localhost_stays(store: HuntStor
     twins = tmp_cfg.twins_dir / store.twin_key("prg_sb")
     twins.mkdir(parents=True)
     (twins / "hosts.txt").write_text("cdn.example.com\n", encoding="utf-8")
-    hosts = Path(run_sandbox(tmp_cfg, store, "tgt_sb", hunter=True)["hostsFile"]).read_text(encoding="utf-8").split("\n")
+    sb = run_sandbox(tmp_cfg, store, "tgt_sb", hunter=True)
+    hosts_path = Path(str(sb["hostsFile"]))
+    assert hosts_path == tmp_cfg.var_dir / "hosts" / "prg_sb.hosts"
+    hosts = hosts_path.read_text(encoding="utf-8").split("\n")
     assert "127.0.0.1 localhost" in hosts and "::1 localhost" in hosts
     for name in ("app.example.com", "api.example.com", "admin.example.com", "cdn.example.com"):
         assert f"0.0.0.0 {name}" in hosts and f":: {name}" in hosts

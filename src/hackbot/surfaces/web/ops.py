@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import yaml
 
+from hackbot.core.report_lint import FLOW_ID_REF_RE as _FLOW_ID_REF_RE
 from hackbot.core.util import canonical_path_shape, safe_json_loads, sha256_text
 
 if TYPE_CHECKING:
@@ -343,32 +346,6 @@ def strip_cdn_noise_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in (headers or {}).items() if str(k).lower() not in CDN_NOISE_HEADERS}
 
 
-_LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("local_path", re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/opt/hb-tools|/var/flows|/tmp/hb-)")),
-    ("pseudo_header", re.compile(r"\bX-HB-(?:Actor|Flow-Id)\s*:", re.I)),
-    ("raw_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b")),
-    ("raw_bearer", re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)),
-    ("raw_cookie", re.compile(r"\b(?:Cookie|Set-Cookie)\s*:\s*[^\n]*(?:session|sid|token|auth)=[A-Za-z0-9._~+/=-]{16,}", re.I)),
-    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    (
-        "truncated_hex",
-        re.compile(
-            r"(?:\b(?:[0-9a-f]{4,}(?:\.\.\.|\u2026)[0-9a-f]{3,}\b|(?=[0-9a-f]*\d)[0-9a-f]{6,}(?:\.\.\.|\u2026)(?![A-Za-z0-9]))|(?<![A-Za-z0-9])(?:\.\.\.|\u2026)(?=[0-9a-f]*\d)[0-9a-f]{6,}\b)",
-            re.I,
-        ),
-    ),
-)
-_CVSS_VEC_RE = re.compile(r"\bCVSS:3\.[01]/[A-Z:/]+\b")
-_CVSS_LINE_SCORE_RE = re.compile(
-    r"\b(CVSS:3\.[01]/[A-Z:/]+)`?\s*(?:[=:\-—,|]\s*(?:\*\*)?|\(\s*(?:\*\*)?)(\d{1,2}\.\d)(?:\*\*)?"
-)
-_CVSS_SCORE_BEFORE_VEC_RE = re.compile(
-    r"(?i)(?<!\d)(\d{1,2}\.\d)(?:\*\*)?(?:\s*(?:[,|/\-—:\(\[]\s*)+|\s+)(?:`|\*\*)?(CVSS:3\.[01]/[A-Z:/]+)\b"
-)
-_DECLARED_SEV_RE = re.compile(
-    r"(?im)^[\s>|*-]*(?:(?:\*\*)?severity(?:\*\*)?\s*(?:[:\-—]|\|)\s*(?:\*\*)?(low|medium|high|critical)\b|(?:\*\*)?(low|medium|high|critical)\s*[\-—:(]\s*cvss\b)"
-)
-
 _HIGH_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PRIVATE_KEY_LEAK", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
@@ -411,7 +388,6 @@ _DYN_ID_NORM_RE = re.compile(
     r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{2,12}_[0-9a-f]{6,}|[0-9a-f]{16,}|\d{3,})\b",
     re.I,
 )
-_FLOW_ID_REF_RE = re.compile(r"\bflow_[0-9A-Za-z]{10,}\b")
 
 
 def _norm_unit_template(text: str) -> str:
@@ -842,88 +818,6 @@ def recommend_micro_skills(
     return recs
 
 
-def lint_report_text(markdown: str, *, existing_flow_ids: set[str] | None = None) -> dict[str, Any]:
-    """Check a vulnerability report for leaked paths/tokens, truncated hex digests, nonexistent flow IDs, CVSS score/severity mismatch, and §8 sections."""
-    text = markdown or ""
-    findings: list[dict[str, Any]] = []
-    from hackbot.core import cvss as _cvss
-
-    for lineno, line in enumerate(text.splitlines(), 1):
-        for kind, pat in _LINT_PATTERNS:
-            for m in pat.finditer(line):
-                findings.append({"line": lineno, "kind": kind, "match": m.group(0)[:80]})
-        if existing_flow_ids is not None:
-            for fm in _FLOW_ID_REF_RE.finditer(line):
-                fid = fm.group(0)
-                if fid not in existing_flow_ids:
-                    findings.append({"line": lineno, "kind": "nonexistent_flow_id", "match": fid})
-        seen_cvss_pairs: set[tuple[str, str]] = set()
-        cvss_pairs: list[tuple[str, str]] = [(m.group(1), m.group(2)) for m in _CVSS_LINE_SCORE_RE.finditer(line)]
-        for m in _CVSS_SCORE_BEFORE_VEC_RE.finditer(line):
-            score_s, vec_s = m.group(1), m.group(2)
-            # Ignore literal "CVSS 3.1" / "CVSS 3.0" version labels immediately preceding the vector (not a numeric score).
-            if score_s in ("3.0", "3.1") and line[: m.start(1)].rstrip().lower().endswith("cvss"):
-                continue
-            cvss_pairs.append((vec_s, score_s))
-        for vec_s, score_s in cvss_pairs:
-            if (vec_s, score_s) in seen_cvss_pairs:
-                continue
-            seen_cvss_pairs.add((vec_s, score_s))
-            try:
-                expected = _cvss.base_score(vec_s)
-                written = float(score_s)
-                if abs(written - expected) >= 0.05:
-                    findings.append(
-                        {
-                            "line": lineno,
-                            "kind": "cvss_score_mismatch",
-                            "match": f"prose score {written:.1f} != authoritative {expected:.1f} for {vec_s}",
-                        }
-                    )
-            except _cvss.CvssError:
-                pass
-
-    # Cross-check CVSS 3.1 vector vs declared Severity label when both appear in the report (parity with hb verdict)
-    vec_m = _CVSS_VEC_RE.search(text)
-    sev_m = _DECLARED_SEV_RE.search(text)
-    if vec_m and sev_m:
-        declared_sev = (sev_m.group(1) or sev_m.group(2) or "").lower()
-        why = _cvss.check(declared_sev, vec_m.group(0))
-        if why:
-            findings.append({"line": 0, "kind": "cvss_severity_mismatch", "match": why[:160]})
-
-    # Advisory §8 structure & CVSS flow-grounding warnings
-    low = text.lower()
-    warnings: list[str] = []
-    if vec_m and not _FLOW_ID_REF_RE.search(text):
-        try:
-            v_parts = dict(seg.split(":", 1) for seg in _cvss.normalize(vec_m.group(0)).split("/")[1:] if ":" in seg)
-            hi = [f"{k}:{v_parts[k]}" for k in ("C", "I", "A") if v_parts.get(k) == "H"]
-            if v_parts.get("S") == "C":
-                hi.append("S:C")
-            if hi:
-                warnings.append(f"high-impact CVSS metrics ({', '.join(hi)}) have no cited flow_id in report body")
-        except _cvss.CvssError:
-            pass
-    if len(text.splitlines()) >= 6:
-        for label, tokens in (
-            ("Severity / CVSS / CWE", ("cvss:", "cwe-")),
-            ("Steps to Reproduce", ("steps to reproduce", "reproduction")),
-            ("Negative Control", ("negative control", "control:")),
-            ("Impact", ("impact",)),
-        ):
-            if not any(tok in low for tok in tokens):
-                warnings.append(f"missing recommended §8 section: {label}")
-
-    return {
-        "ok": len(findings) == 0,
-        "clean": len(findings) == 0,
-        "issue_count": len(findings),
-        "issues": findings,
-        **({"warnings": warnings} if warnings else {}),
-    }
-
-
 def filter_security_headers(headers: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in (headers or {}).items():
@@ -933,10 +827,10 @@ def filter_security_headers(headers: dict[str, Any]) -> dict[str, str]:
 
 
 def persist_body_file(scratch_dir: Path, flow_id: str, body: str) -> str:
-    bodies = scratch_dir / "bodies"
-    bodies.mkdir(parents=True, exist_ok=True)
-    path = bodies / f"{flow_id}.txt"
-    path.write_text(body, encoding="utf-8", errors="replace")
+    from hackbot.core.paths import safe_write_text
+
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    path = safe_write_text(scratch_dir, scratch_dir / "bodies" / f"{flow_id}.txt", body, encoding="utf-8", errors="replace")
     return str(path)
 
 
@@ -977,6 +871,188 @@ def build_compact_receipt(
     }
 
 
+_EVIDENCE_COLLECTIONS: tuple[str, ...] = (
+    "routes",
+    "forms",
+    "pages",
+    "graphql_ops",
+    "feature_flags",
+    "sinks",
+    "flows",
+    "objects",
+    "unknowns",
+)
+
+
+@dataclass(frozen=True)
+class _EvidenceIndexContext:
+    store: "HuntStore"
+    target_id: str
+    target: Any
+    program: Any
+    twin_key: str | None
+    shared_dir: Path
+    matcher: Callable[[str], bool] | None
+
+
+def _compile_evidence_filter(filter_str: str | None) -> Callable[[str], bool] | None:
+    if not filter_str:
+        return None
+    try:
+        pat = re.compile(filter_str, re.I)
+        return lambda s: pat.search(s) is not None
+    except re.error:
+        needle = filter_str.lower()
+        return lambda s: needle in s.lower()
+
+
+def _filter_and_page(
+    items_iter: Iterable[str],
+    matcher: Callable[[str], bool],
+    offset: int,
+    limit: int,
+    *,
+    count_only: bool = False,
+) -> tuple[int, list[str]]:
+    total = 0
+    page: list[str] = []
+    end = offset + limit
+    for item in items_iter:
+        if matcher(item):
+            if not count_only and offset <= total < end:
+                page.append(item)
+            total += 1
+    return total, page
+
+
+def _format_flow_row(r: Any) -> str:
+    return f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
+
+
+def _format_object_row(r: Any) -> str:
+    return f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}"
+
+
+def _format_form_entry(f: dict[str, Any]) -> str:
+    return (
+        f"{f.get('method', 'GET')} {f.get('action_path', '/')} fields=["
+        + ",".join(str(x.get("name") or "") for x in (f.get("fields") or []) if isinstance(x, dict) and x.get("name"))
+        + "]"
+        + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
+    )
+
+
+def _format_page_entry(pg: dict[str, Any]) -> str:
+    return f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
+
+
+def _page_single_collection(
+    ctx: _EvidenceIndexContext,
+    collection: str,
+    *,
+    offset: int,
+    limit: int,
+    count_only: bool = False,
+) -> tuple[int, list[str]] | None:
+    store = ctx.store
+    matcher = ctx.matcher
+
+    if collection == "flows":
+        # Full SQL-backed count & pagination (no silent 500-row cap!)
+        if matcher is None:
+            total = store.count_observations(ctx.target_id)
+            if count_only or offset >= total:
+                return total, []
+            rows = store.page_observation_summaries(ctx.target_id, offset=offset, limit=limit)
+            return total, [_format_flow_row(r) for r in rows]
+        return store.filter_observation_summaries(
+            ctx.target_id,
+            _format_flow_row,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
+    if collection == "objects":
+        if matcher is None:
+            total = store.count_actor_objects(ctx.target_id)
+            if count_only or offset >= total:
+                return total, []
+            rows = store.page_actor_object_summaries(ctx.target_id, offset=offset, limit=limit)
+            return total, [_format_object_row(r) for r in rows]
+        return store.filter_actor_object_summaries(
+            ctx.target_id,
+            _format_object_row,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
+    if collection == "unknowns":
+        rows = store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
+            (ctx.target["program_id"], ctx.target_id),
+        ).fetchall()
+        items = [str(r["summary"]) for r in rows]
+        idx_path = ctx.shared_dir / "evidence-index.json"
+        if idx_path.is_file():
+            data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+            raw_unknowns = data.get("unknowns") if isinstance(data, dict) else None
+            if raw_unknowns:
+                seen = set(items)
+                for u in raw_unknowns:
+                    s = str(u).strip()
+                    if s and s not in seen:
+                        seen.add(s)
+                        items.append(s)
+        if matcher is not None:
+            return _filter_and_page(items, matcher, offset, limit, count_only=count_only)
+        total = len(items)
+        return (total, []) if count_only else (total, items[offset : offset + limit])
+
+    if collection in ("routes", "graphql_ops", "feature_flags", "sinks") and ctx.program is not None:
+        sidecar_key = "flags" if collection == "feature_flags" else collection
+        program_id = str(ctx.program["program_id"])
+        if matcher is None and count_only:
+            return store.count_twin_sidecar(program_id, sidecar_key, twin_key=ctx.twin_key), []
+        return store.page_twin_sidecar(
+            program_id,
+            sidecar_key,
+            offset=offset,
+            limit=limit,
+            twin_key=ctx.twin_key,
+            matcher=matcher,
+            count_only=count_only,
+        )
+
+    if collection == "forms":
+        from hackbot.surfaces.web import html_forms
+
+        forms = html_forms.read_forms_artifact(ctx.shared_dir)
+        if matcher is not None:
+            return _filter_and_page((_format_form_entry(f) for f in forms), matcher, offset, limit, count_only=count_only)
+        total = len(forms)
+        if count_only:
+            return total, []
+        return total, [_format_form_entry(f) for f in forms[offset : offset + limit]]
+
+    if collection == "pages":
+        pages_idx = ctx.shared_dir / "site-repo" / "pages" / "index.json"
+        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
+        raw_pages = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
+        pages_list = [pg for pg in raw_pages if isinstance(pg, dict)]
+        if matcher is not None:
+            return _filter_and_page((_format_page_entry(pg) for pg in pages_list), matcher, offset, limit, count_only=count_only)
+        total = len(pages_list)
+        if count_only:
+            return total, []
+        return total, [_format_page_entry(pg) for pg in pages_list[offset : offset + limit]]
+
+    return None
+
+
 def page_evidence_index(
     store: "HuntStore",
     target_id: str,
@@ -991,14 +1067,24 @@ def page_evidence_index(
     if t is None:
         return {"ok": False, "error": f"target {target_id} not found"}
     p = store.get_program(str(t["program_id"]))
+    twin_key = store.twin_key_for_program(p) if p is not None else None
+    ctx = _EvidenceIndexContext(
+        store=store,
+        target_id=target_id,
+        target=t,
+        program=p,
+        twin_key=twin_key,
+        shared_dir=Path(str(t["shared_folder"])),
+        matcher=_compile_evidence_filter(filter_str),
+    )
     lim = max(1, min(int(limit), 100))
     off = max(0, int(offset))
 
     if collection == "all":
         summary: dict[str, int] = {}
-        for col_name in ("routes", "forms", "pages", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns"):
-            sub = page_evidence_index(store, target_id, col_name, filter_str=filter_str, offset=0, limit=1)
-            summary[col_name] = int(sub.get("total") or 0) if sub.get("ok") else 0
+        for col_name in _EVIDENCE_COLLECTIONS:
+            res = _page_single_collection(ctx, col_name, offset=0, limit=1, count_only=True)
+            summary[col_name] = int(res[0]) if res is not None else 0
         return {
             "ok": True,
             "collection": "all",
@@ -1007,67 +1093,13 @@ def page_evidence_index(
             "hint": "Pass a collection name (e.g. `hb evidence-index routes|forms|pages|flows|objects|unknowns`) to inspect items.",
         }
 
-    if collection == "flows":
-        # Full SQL-backed count & pagination (no silent 500-row cap!)
-        all_rows = list(store.iter_observations(target_id))
-        items = [
-            f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
-            for r in all_rows
-        ]
-    elif collection == "unknowns":
-        rows = store.conn.execute(
-            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
-            (t["program_id"], target_id),
-        ).fetchall()
-        items = [str(r["summary"]) for r in rows]
-        idx_path = Path(str(t["shared_folder"])) / "evidence-index.json"
-        if idx_path.is_file():
-            data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
-            for u in data.get("unknowns") or []:
-                s = str(u).strip()
-                if s and s not in items:
-                    items.append(s)
-    elif collection in ("routes", "graphql_ops", "feature_flags", "sinks") and p is not None:
-        sidecar_key = "flags" if collection == "feature_flags" else collection
-        items = store.read_twin_sidecar(str(p["program_id"]), sidecar_key)
-    elif collection == "objects":
-        objs = store.list_actor_objects(target_id)
-        items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]
-    elif collection == "forms":
-        from hackbot.surfaces.web import html_forms
-
-        forms = html_forms.read_forms_artifact(Path(str(t["shared_folder"])))
-        items = [
-            f"{f.get('method', 'GET')} {f.get('action_path', '/')} fields=["
-            + ",".join(str(x.get("name") or "") for x in (f.get("fields") or []) if isinstance(x, dict) and x.get("name"))
-            + "]"
-            + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
-            for f in forms
-        ]
-    elif collection == "pages":
-        pages_idx = Path(str(t["shared_folder"])) / "site-repo" / "pages" / "index.json"
-        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
-        pages_list = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
-        items = [
-            f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
-            for pg in pages_list
-            if isinstance(pg, dict)
-        ]
-    else:
+    res = _page_single_collection(ctx, collection, offset=off, limit=lim, count_only=False)
+    if res is None:
         return {
             "ok": False,
             "error": f"invalid collection {collection!r}; choose from all, routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms, pages",
         }
-
-    if filter_str:
-        try:
-            pat = re.compile(filter_str, re.I)
-            items = [x for x in items if pat.search(x)]
-        except re.error:
-            needle = filter_str.lower()
-            items = [x for x in items if needle in x.lower()]
-    total = len(items)
-    page = items[off : off + lim]
+    total, page = res
     return {
         "ok": True,
         "collection": collection,

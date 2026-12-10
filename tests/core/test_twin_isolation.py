@@ -14,7 +14,7 @@ from hackbot.core.models import Run
 from hackbot.core.store import SCHEMA_VERSION, TWIN_KINDS, HuntStore
 from hackbot.core.util import new_ulid, utc_now_iso
 from hackbot.gateway.server import GatewayHandler
-from hackbot.surfaces.code.cache import run_sandbox
+from hackbot.core.paths import run_sandbox
 from hackbot.surfaces.registry import driver_for
 from hackbot.surfaces.web import coverage as web_coverage
 from hackbot.surfaces.web import crawl as web_crawl
@@ -47,6 +47,7 @@ def _seed_shared_family_programs(
                 scope_obj={"include": ["https://alpha.example/*"], "exclude": []},
             ),
             shared_code_family="corp-monorepo",
+            anti_ai_status="allowed",
         )
     )
     store.upsert_program(
@@ -58,6 +59,7 @@ def _seed_shared_family_programs(
                 scope_obj={"include": ["https://beta.example/*"], "exclude": []},
             ),
             shared_code_family="corp-monorepo",
+            anti_ai_status="allowed",
         )
     )
 
@@ -109,12 +111,14 @@ def test_twin_key_sanitizes_program_id_and_ignores_shared_code_family(
     assert store.get_program(pid_a)["shared_code_family"] == "corp-monorepo"
     assert store.get_program(pid_b)["shared_code_family"] == "corp-monorepo"
 
-    # twin_key derives strictly from program_id and never from shared_code_family or handle
+    # twin_key and twin_key_for_program derive strictly from program_id and never from shared_code_family or handle
     assert store.twin_key(pid_a) == pid_a
     assert store.twin_key(pid_b) == pid_b
     assert store.twin_key(pid_a) != store.twin_key(pid_b)
     assert store.twin_key(pid_a) != "corp-monorepo"
     assert store.twin_key(pid_a) != "shared-corp"
+    assert store.twin_key_for_program(store.get_program(pid_a)) == pid_a
+    assert store.twin_key_for_program(store.get_program(pid_b)) == pid_b
 
     # Path-safety sanitization
     assert store.twin_key("../escape/dir") == "_escape_dir"
@@ -195,7 +199,7 @@ def test_cross_program_twin_isolation_across_all_nine_consumers(
     for rt in alpha_routes:
         assert rt not in routes_json["routes"]
 
-    # 8. run_sandbox (surfaces/code/cache.py)
+    # 8. run_sandbox (core/paths.py)
     sb_b = run_sandbox(tmp_cfg, store, tid_b_code, hunter=True)
     assert "hostsFile" in sb_b
     hosts_text = Path(str(sb_b["hostsFile"])).read_text(encoding="utf-8")

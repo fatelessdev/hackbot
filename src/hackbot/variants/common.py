@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from hackbot.core.paths import safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.surfaces.web.driver import compile_surface_dossier
 
@@ -29,11 +30,12 @@ def run_deterministic_step0(
     if t is None:
         raise KeyError(f"target {target_id} not found")
     shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)  # host-owned root; hunter-writable symlinks can only exist beneath it
     for sub in ("scratch", "js", "har", "artifacts"):
-        (shared / sub).mkdir(parents=True, exist_ok=True)
+        safe_mkdir(shared, shared / sub)
     prim = shared / "primitives.md"
-    if not prim.exists():
-        prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
+    if not prim.exists() and not prim.is_symlink():
+        safe_write_text(shared, prim, "# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
 
     p = store.get_program(str(t["program_id"]))
     scope = safe_json_loads(p["scope_json"], {}) if p else {}
@@ -72,12 +74,12 @@ def run_deterministic_step0(
         "signal_count": len(signals),
         "signals": signals[:100],
     }
-    sig_path.write_text(json.dumps(sig_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+    safe_write_text(shared, sig_path, json.dumps(sig_payload, indent=2, ensure_ascii=True), encoding="utf-8")
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
-    lines = dossier_path.read_text(encoding="utf-8").splitlines()
+    lines = safe_read_text(shared, dossier_path, encoding="utf-8").splitlines()
     if len(lines) > 200:
-        dossier_path.write_text("\n".join(lines[:200]) + "\n", encoding="utf-8")
+        safe_write_text(shared, dossier_path, "\n".join(lines[:200]) + "\n", encoding="utf-8")
 
     return {
         "ok": True,
