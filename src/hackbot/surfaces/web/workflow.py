@@ -178,7 +178,7 @@ def stitch_from_observations(store: HuntStore, target_id: str, actor: str, *, wi
     rows = store.conn.execute(
         """
         SELECT flow_id, host, method, path_shape, status, flow_file_ref, entities_json
-        FROM observations
+        FROM observations INDEXED BY idx_obs_mutation_2xx
         WHERE target_id=? AND actor_profile=? AND status >= 200 AND status < 300
           AND method IN ('POST', 'PUT', 'PATCH', 'DELETE')
         ORDER BY ts DESC, rowid DESC

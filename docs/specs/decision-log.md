@@ -1124,6 +1124,14 @@
 
 ---
 
+## Turn 68 — SQL-Paged `evidence_index` with Shared Context & Stable Tie-Breaking
+
+- **Decision (PR #39):** `page_evidence_index` builds one `_EvidenceIndexContext` (target/program/twin key/filter read once) and pushes `flows`/`objects` counting and paging into SQLite (`count_observations`, `page_observation_summaries`, `filter_observation_summaries`, actor-object equivalents); `collection="all"` is count-only. One composite `idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC)` serves observation paging, and every paged query carries a unique tiebreak (`ts DESC, flow_id DESC`; actor objects `created_at ASC, rowid ASC`) because `ts` has 1-second precision and `LIMIT/OFFSET` over ties otherwise skips/repeats rows. The workflow mutation window pins `INDEXED BY idx_obs_mutation_2xx` so the planner cannot drift to the new composite index (temp B-tree).
+- **Test budget:** the `collection="all"` memory budget is 100 KiB plus one `io.DEFAULT_BUFFER_SIZE` (128 KiB on CPython 3.14, paid transiently by any file-backed count); PR #39's flat 100 KiB failed on its own branch for that reason alone.
+- **External Check — PASS:** `tests/web/test_evidence_index_paging.py` (5000-flow latency/memory budget; all-ties paging returns 60 unique rows across 7-row pages; `EXPLAIN QUERY PLAN` uses `idx_obs_target_ts_flow` without `TEMP B-TREE`) and `tests/web/test_workflow_breaker.py` partial-index plan check. **FAIL:** duplicate/missing rows across pages, a temp B-tree on paged or mutation-window queries, or O(N) materialization for `all`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
