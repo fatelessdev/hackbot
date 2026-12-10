@@ -14,8 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
-from hackbot.surfaces.web.discovery import PREFIXED_ID_RE
-
 if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
@@ -69,14 +67,16 @@ def learn_openapi_from_observations(
     handle: str,
     extra_routes: list[str] | None = None,
     forms: list[dict[str, Any]] | None = None,
-    limit: int = 1000,
+    openapi_specs: list[dict[str, Any]] | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
-    """Build a learned OpenAPI 3.0.3 schema from real observed HTTP flows + extracted HTML forms."""
-    # Map canonical path_shape -> method_lower -> accumulator (collapsing prefixed IDs like `inv_01`, `cus_9f8a7b6c`)
+    """Build a learned OpenAPI 3.0.3 schema from real observed HTTP flows, extracted HTML forms, and OpenAPI specs."""
+    from hackbot.core.util import canonical_path_shape
+
     ops: dict[str, dict[str, dict[str, Any]]] = {}
 
     def _ensure(path_shape: str, method: str) -> dict[str, Any]:
-        p = PREFIXED_ID_RE.sub("{id}", path_shape or "/")
+        p = canonical_path_shape(path_shape or "/")
         m = method.lower()
         return ops.setdefault(p, {}).setdefault(
             m,
@@ -93,7 +93,7 @@ def learn_openapi_from_observations(
     count = 0
     for obs in store.iter_observations(target_id):
         count += 1
-        if count > limit:
+        if limit is not None and count > limit:
             break
         ps = str(obs["path_shape"] or "/")
         meth = str(obs["method"] or "GET").upper()
@@ -149,15 +149,44 @@ def learn_openapi_from_observations(
                 if isinstance(fld, dict) and fld.get("name"):
                     acc["req_props"].setdefault(str(fld["name"]), "string")
 
-    # Add unvisited discovered routes cleanly (canonicalized to avoid duplicate literal-ID paths)
-    from hackbot.core.util import canonical_path_shape
+    # Fold structured OpenAPI/Swagger specs into learned operations using canonical path shapes
+    _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+    for spec in openapi_specs or []:
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+            continue
+        for raw_path, path_item in spec["paths"].items():
+            if not isinstance(path_item, dict):
+                continue
+            path_params = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
+            for m_key, op_def in path_item.items():
+                ml = str(m_key).lower()
+                if ml not in _HTTP_METHODS or not isinstance(op_def, dict):
+                    continue
+                acc = _ensure(str(raw_path), ml.upper())
+                all_params = [*path_params, *(op_def.get("parameters") if isinstance(op_def.get("parameters"), list) else [])]
+                for param in all_params:
+                    if isinstance(param, dict) and param.get("name"):
+                        if str(param.get("in") or "").lower() == "query":
+                            acc["query_params"].add(str(param["name"]))
+                        elif str(param.get("in") or "").lower() in ("formdata", "body"):
+                            acc["req_props"].setdefault(str(param["name"]), "string")
+                rb_def = op_def.get("requestBody")
+                if isinstance(rb_def, dict) and isinstance(rb_def.get("content"), dict):
+                    for ct_k, media in rb_def["content"].items():
+                        acc["req_content_types"].add(str(ct_k).split(";", 1)[0].strip().lower())
+                        sch = media.get("schema") if isinstance(media, dict) else None
+                        if isinstance(sch, dict) and isinstance(sch.get("properties"), dict):
+                            for prop_k, prop_v in sch["properties"].items():
+                                ptype = str(prop_v.get("type") or "string") if isinstance(prop_v, dict) else "string"
+                                acc["req_props"].setdefault(str(prop_k), ptype)
 
+    # Add unvisited discovered routes cleanly (canonicalized to avoid duplicate literal-ID paths)
     for r in extra_routes or []:
         rs = str(r).strip()
         if not rs:
             continue
         canon = canonical_path_shape(rs)
-        if canon not in ops and rs not in ops:
+        if canon not in ops:
             _ensure(canon, "GET")
 
     paths_out: dict[str, dict[str, Any]] = {}

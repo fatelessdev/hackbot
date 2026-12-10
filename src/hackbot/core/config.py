@@ -458,6 +458,12 @@ class HackbotConfig:
     otp_imap_user: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_EMAIL", "hackbot-otp@gmail.com"))
     otp_imap_app_password: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_APP_PASSWORD", ""))
     discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
+    slack_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_SLACK_WEBHOOK", ""))
+    generic_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK", ""))
+    generic_webhook_secret: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK_SECRET", ""))
+    notify_min_severity: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_NOTIFY_MIN_SEVERITY", "low").strip().lower() or "low"
+    )
     researcher_handle: str = field(default_factory=lambda: os.environ.get("HACKBOT_RESEARCHER_HANDLE", ""))
 
     # An agent quiet this long in a turn is nudged, then replaced (orchestrator.py).

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import socket
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -22,12 +24,12 @@ from hackbot.core.config import (
     web_variant_label,
 )
 from hackbot.core.export import export_reports as _core_export_reports
+from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
 from hackbot.core.redact import redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
-from hackbot.runtime.gate import PLATFORMS, Filer
-from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.surfaces.registry import all_drivers
 
 NOTE = OPERATOR_NOTE
@@ -102,7 +104,7 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
             default_variant = normalize_web_variant(cfg.web_variant)
     else:
         default_variant = normalize_web_variant(cfg.web_variant)
-    return {
+    out: dict[str, Any] = {
         "paused": bool(saved.get("paused", True)),  # nothing hunts until the person says so
         "hunting": [str(t) for t in saved.get("hunting", [])],
         "max_parallel": max(1, min(MAX_PARALLEL, int(saved.get("max_parallel", 1)))),
@@ -110,6 +112,10 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
         "retry": int(saved.get("retry", 0)),  # bumped by "Try again": the loop clears what it paused
         "default_web_variant": default_variant,
     }
+    retry_target = str(saved.get("retry_target") or "").strip()
+    if retry_target:
+        out["retry_target"] = retry_target
+    return out
 
 
 def write_settings(cfg: HackbotConfig, **changes: Any) -> dict[str, Any]:
@@ -123,6 +129,8 @@ def write_settings(cfg: HackbotConfig, **changes: Any) -> dict[str, Any]:
     if "default_web_variant" in changes and changes["default_web_variant"] is not None:
         changes["default_web_variant"] = normalize_web_variant(str(changes["default_web_variant"]))
     now = {**read_settings(cfg), **changes}
+    if not str(now.get("retry_target") or "").strip():
+        now.pop("retry_target", None)
     to_save = dict(now)
     if "default_web_variant" not in changes and not had_explicit_variant:
         to_save.pop("default_web_variant", None)
@@ -202,7 +210,9 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     if status == "auto_submitted_neon":
         return out("filed", f"Filed for you after {who} cleared it.")
     if status == "captcha_paused":
-        return out("captcha", "The platform wants a person: finish it in the bounty browser.")
+        note = str(rep["submit_note"] or "").strip()
+        words = note or "The platform wants a person: finish it in the bounty browser."
+        return {**out("captcha", words), "can_resume": True}
     if status == "approved" and rep["submit_note"]:
         return out("stopped", str(rep["submit_note"]))
     if status != "pending":
@@ -258,6 +268,17 @@ def _verdict(store: HuntStore, v: Any) -> dict[str, Any]:
     }
 
 
+def _candidate_severity(store: HuntStore, rep: Any, verdicts: list[dict[str, Any]]) -> str:
+    if rep is not None:
+        sev = _severity(store, rep)
+        if sev:
+            return sev
+    for v in reversed(verdicts):
+        if v.get("verdict") == "proved" and v.get("severity"):
+            return str(v["severity"])
+    return ""
+
+
 def _candidate_row(store: HuntStore, c: Any) -> dict[str, Any]:
     rep = store.report_for(int(c["cand_id"]))
     verdicts = [_verdict(store, v) for v in store.list_verdicts(int(c["cand_id"]))]
@@ -268,6 +289,7 @@ def _candidate_row(store: HuntStore, c: Any) -> dict[str, Any]:
         "by": ROLES.get(str(c["reporter_title"]), str(c["reporter_title"])),
         "status": c["status"],
         "stage": STAGES.get(str(c["status"]), str(c["status"])),
+        "severity": _candidate_severity(store, rep, verdicts),
         "verdicts": verdicts,
         "report": rep["report_id"] if rep else None,
         "age": _age(c["created_at"]),
@@ -454,7 +476,6 @@ def _target_row(
     t: Any,
     running: list[Any],
     settings: dict[str, Any],
-    hb: dict[str, Any],
     cfg: HackbotConfig | None = None,
 ) -> dict[str, Any]:
     effective_cfg = cfg or store.config
@@ -463,7 +484,7 @@ def _target_row(
     cands = store.list_candidates(tid)
     reports = store.list_reports(target_id=tid)
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
-    paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
+    pause_reason = store.latest_pause_reason(tid) if t["status"] == "paused" else ""
     is_web = str(t["surface_type"]) == "web"
     resolved_variant = resolve_target_web_variant(t, effective_cfg) if is_web else None
     return {
@@ -473,7 +494,7 @@ def _target_row(
         "surface": str(t["surface_type"]),
         "status": t["status"],
         "hunting": tid in settings["hunting"],
-        "paused": (str(paused.get(tid) or "") or "Stopped") if t["status"] == "paused" else "",
+        "paused": (pause_reason or "Stopped") if t["status"] == "paused" else "",
         "warning": _target_warning(t, prog),
         "web_variant": resolved_variant,
         "web_variant_label": web_variant_label(resolved_variant) if resolved_variant else None,
@@ -536,9 +557,9 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
                 "age": _age(h["created_at"]),
             }
         )
-    paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
-        waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Stopped"), "age": _age(t["updated_at"])})
+        tid = str(t["target_id"])
+        waiting.append({"kind": "paused", "target": tid, "title": store.latest_pause_reason(tid) or "Stopped", "age": _age(t["updated_at"])})
     rank = {"captcha": 0, "handoff": 0, "report": 0, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
@@ -552,7 +573,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
         "agents": [_agent(r) for r in running],
         "waiting": waiting,
-        "targets": [_target_row(store, t, running, settings, hb, cfg) for t in store.list_targets()],
+        "targets": [_target_row(store, t, running, settings, cfg) for t in store.list_targets()],
         "week": week(store),
         "activity": activity(store, cfg),
     }
@@ -787,9 +808,95 @@ def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str,
     return {"ok": True, "settings": write_settings(cfg, auto_submit=on)}
 
 
-def retry(cfg: HackbotConfig) -> dict[str, Any]:
-    """Try again what the loop paused (a target's failed turn) without pausing everything first."""
-    return {"ok": True, "settings": write_settings(cfg, retry=read_settings(cfg)["retry"] + 1)}
+def retry(
+    cfg: HackbotConfig,
+    target_id: str | None = None,
+    *,
+    store: HuntStore | None = None,
+) -> dict[str, Any]:
+    """Resume paused target(s) without pausing everything first. Defaults to all paused targets when `target_id` is omitted."""
+    clean_tid = (target_id or "").strip() or None
+    if clean_tid is not None and store is not None:
+        if store.get_target(clean_tid) is None:
+            raise KeyError(f"target {clean_tid} not found")
+    settings = write_settings(cfg, retry=read_settings(cfg)["retry"] + 1, retry_target=clean_tid)
+    out: dict[str, Any] = {"ok": True, "settings": settings}
+    if clean_tid is not None:
+        out["target"] = clean_tid
+    return out
+
+
+def _proxy_control_call(ctl_socket: Path, payload: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]:
+    """Send a single JSON-line command to a host-only proxy control socket synchronously and return the parsed reply."""
+    import os
+
+    if not ctl_socket.exists():
+        raise ValueError(f"no live proxy control socket at {ctl_socket}")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        raw_path = str(ctl_socket)
+        if len(os.fsencode(raw_path)) >= 104 and hasattr(os, "O_DIRECTORY") and Path("/proc/self/fd").is_dir():
+            dfd = os.open(str(ctl_socket.parent), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                sock.connect(f"/proc/self/fd/{dfd}/{ctl_socket.name}")
+            finally:
+                os.close(dfd)
+        else:
+            sock.connect(raw_path)
+        sock.sendall((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            buf = sock.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+            if b"\n" in buf:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise ValueError(f"empty reply from proxy control socket {ctl_socket}")
+        parsed = safe_json_loads(raw, None)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"invalid JSON reply from proxy control socket: {raw[:200]}")
+        return parsed
+    except OSError as exc:
+        raise ValueError(f"could not reach proxy control socket {ctl_socket}: {exc}") from exc
+    finally:
+        sock.close()
+
+
+def unfreeze(store: HuntStore, cfg: HackbotConfig, target_id: str, *, host: str | None = None) -> dict[str, Any]:
+    """Synchronously clear WAF freeze(s) on a target's live `WebScopeProxy` via its host-only control socket."""
+    from hackbot.surfaces.registry import driver_for, has_driver
+
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    surface = str(t["surface_type"])
+    paths = driver_for(surface).proxy_control_paths(cfg, target_id) if has_driver(surface) else None
+    if paths is None:
+        raise ValueError(f"surface {surface!r} does not run a live scope proxy control socket")
+    ctl_path, tok_path = paths
+    if not tok_path.is_file():
+        raise ValueError(f"missing host-only proxy control token for {target_id} ({tok_path})")
+    token = tok_path.read_text(encoding="utf-8").strip()
+    norm_host = host.strip().lower() if host and host.strip() else None
+    resp = _proxy_control_call(ctl_path, {"cmd": "unfreeze", "host": norm_host, "token": token})
+    if not resp.get("ok"):
+        raise ValueError(str(resp.get("error") or "proxy unfreeze failed"))
+    unfrozen = [str(h) for h in (resp.get("unfrozen") or [])]
+    if norm_host:
+        store.close_lockouts(target_id, kind="waf_freeze", scope_key=norm_host, cleared_by="operator")
+    else:
+        store.close_lockouts(target_id, kind="waf_freeze", cleared_by="operator")
+    _mark(store, "You unfroze a target", target_id=target_id, hosts=unfrozen)
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "unfrozen": unfrozen,
+        "frozen_hosts": resp.get("frozen_hosts") or {},
+    }
 
 
 def set_limit(cfg: HackbotConfig, n: int) -> dict[str, Any]:
@@ -860,9 +967,17 @@ def forget(store: HuntStore, fact_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+_PLATFORM_SUBMIT_URLS = {
+    "hackerone": "https://hackerone.com/{handle}/reports/new",
+    "bugcrowd": "https://bugcrowd.com/engagements/{handle}/submissions/new",
+    "intigriti": "https://app.intigriti.com/programs/{handle}/submit",
+    "yeswehack": "https://yeswehack.com/programs/{handle}/report",
+}
+
+
 def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reason: str | None = None, url: str | None = None) -> dict[str, Any]:
-    """A report's decision buttons: ``approve`` (marks approved without submitting), ``hold``, ``dismiss`` (not a bug)
-    or ``submitted`` (the person filed it, with its URL). Any of them stops the auto-submit timer."""
+    """A report's decision buttons: ``approve`` (marks approved without submitting), ``hold``, ``dismiss`` (not a bug),
+    ``submitted`` (the person filed it, with its URL), or ``reopen`` (restores pending without auto-submit). Any of them stops the auto-submit timer."""
     rep = store.report_for(int(cand_id))
     if rep is None:
         raise ValueError("that candidate has no report")
@@ -880,17 +995,183 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
             }
     done = Filer(store, cfg).operator_action(str(rep["report_id"]), action, note=reason, url=url)
     c = store.get_candidate(int(cand_id))
+    superseded = 0
     if action == "dismiss" and reason and reason.strip():
         t = store.get_target(str(c["target_id"]))
         store.insert_fact(Fact(fact_id=new_ulid("fact_"), program_id=str(t["program_id"]), target_id=str(c["target_id"]), fact_kind="architecture",
                                summary=f"Not a bug ({c['title']}): {' '.join(reason.split())[:300]}", created_at=utc_now_iso()))
+    elif action == "reopen" and c is not None:
+        superseded = store.supersede_dismissal_facts(str(c["target_id"]), str(c["title"]))
     _mark(store, {"approve": "You approved a report", "hold": "You held a report", "dismiss": "You said it's not a bug",
-                  "submitted": "You filed a report"}[action], cand_id=int(cand_id))
+                  "submitted": "You filed a report", "reopen": "You reopened a report"}[action], cand_id=int(cand_id))
     if action == "approve":
         title = redact_text(str(rep["polished_title"] or rep["title"]))
         md = redact_text(str(rep["polished_markdown"] or rep["markdown"]))
         return {**done, "ok": True, "report": f"# {title}\n\n{md}\n"}
+    if action == "reopen":
+        return {**done, "ok": True, "superseded_facts": superseded}
     return {**done, "ok": True}
+
+
+def bulk_decide(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    cand_ids: list[int],
+    action: str,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Apply ``hold``, ``dismiss``, or ``reopen`` across multiple candidates."""
+    if action not in ("hold", "dismiss", "reopen"):
+        raise ValueError(f"unsupported bulk action {action!r}: hold, dismiss, reopen")
+    seen: list[int] = []
+    for raw in cand_ids:
+        cid = int(raw)
+        if cid not in seen:
+            seen.append(cid)
+    if not seen:
+        raise ValueError("bulk action requires at least one candidate id")
+    updated: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for cid in seen:
+        c = store.get_candidate(cid)
+        if c is None:
+            skipped.append({"id": cid, "reason": f"candidate {cid} not found"})
+            continue
+        rep = store.report_for(cid)
+        if rep is not None:
+            try:
+                decide(store, cfg, cid, action, reason=reason)
+                updated.append(cid)
+            except (KeyError, ValueError) as exc:
+                skipped.append({"id": cid, "reason": str(exc.args[0]) if exc.args else str(exc)})
+            continue
+        if action == "hold":
+            store.set_candidate_status(cid, "held")
+            _mark(store, "You held a candidate", cand_id=cid)
+            updated.append(cid)
+        elif action == "dismiss":
+            store.set_candidate_status(cid, "closed")
+            if reason and reason.strip():
+                t = store.get_target(str(c["target_id"]))
+                if t is not None:
+                    store.insert_fact(Fact(
+                        fact_id=new_ulid("fact_"),
+                        program_id=str(t["program_id"]),
+                        target_id=str(c["target_id"]),
+                        fact_kind="architecture",
+                        summary=f"Not a bug ({c['title']}): {' '.join(reason.split())[:300]}",
+                        created_at=utc_now_iso(),
+                    ))
+            _mark(store, "You said it's not a bug", cand_id=cid)
+            updated.append(cid)
+        else:
+            if c["status"] in ("held", "closed"):
+                store.set_candidate_status(cid, "queued")
+                store.supersede_dismissal_facts(str(c["target_id"]), str(c["title"]))
+                _mark(store, "You reopened a candidate", cand_id=cid)
+                updated.append(cid)
+            else:
+                skipped.append({"id": cid, "reason": f"candidate {cid} cannot be reopened from status {c['status']!r}"})
+    return {"ok": True, "action": action, "updated": updated, "skipped": skipped}
+
+
+def edit_report(
+    store: HuntStore,
+    cand_id: int,
+    *,
+    title: str | None = None,
+    markdown: str | None = None,
+) -> dict[str, Any]:
+    """Update a candidate report's polished title/markdown after passing text through ``redact_text``."""
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
+        raise ValueError(f"report {rep['report_id']} was already filed; cannot edit")
+    if title is None and markdown is None:
+        raise ValueError("edit-report requires --title and/or --markdown")
+    clean_title: str | None = None
+    if title is not None:
+        clean_title = redact_text(title.strip())
+        if not clean_title:
+            raise ValueError("title cannot be empty")
+    clean_md: str | None = None
+    if markdown is not None:
+        clean_md = redact_text(markdown)
+        if not clean_md.strip():
+            raise ValueError("markdown cannot be empty")
+    rid = str(rep["report_id"])
+    store.update_report_text(rid, polished_title=clean_title, polished_markdown=clean_md)
+    _mark(store, "You edited a report", cand_id=int(cand_id))
+    after = store.get_report(rid)
+    return {
+        "ok": True,
+        "report_id": rid,
+        "title": str(after["polished_title"] or after["title"]),
+        "markdown": str(after["polished_markdown"] or after["markdown"]),
+    }
+
+
+def resume_captcha(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    cand_id: int,
+    *,
+    retry_filing: bool = False,
+    submitter: Any | None = None,
+) -> dict[str, Any]:
+    """Focus/open the bounty browser session for a ``captcha_paused`` report, or retry filing."""
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    if rep["operator_status"] != "captcha_paused":
+        raise ValueError(f"report {rep['report_id']} is not paused at a CAPTCHA")
+    rid = str(rep["report_id"])
+    c = store.get_candidate(int(cand_id))
+    t = store.get_target(str(c["target_id"])) if c else None
+    prog = store.get_program(str(t["program_id"])) if t else None
+    platform = str(prog["platform"]) if prog else ""
+    handle = str(prog["handle"]) if prog else ""
+    url_tpl = _PLATFORM_SUBMIT_URLS.get(platform)
+    url = url_tpl.format(handle=handle) if url_tpl and handle else ""
+
+    if retry_filing:
+        if not prog or platform not in PLATFORMS:
+            raise ValueError("report is not on a supported bounty platform")
+        store.set_operator_status(rid, "pending")
+        store.set_submit_note(rid, "")
+        store.clear_auto_submit_after(rid)
+        verdict = store.latest_verdict(int(cand_id), str(rep["written_by"]))
+        filer = Filer(store, cfg, submitter=submitter)
+        refreshed = store.get_report(rid)
+        if refreshed is not None and not refreshed["neon_verdict"]:
+            raise ValueError("report has no final gate clearance for automated retry")
+        res = filer._file(refreshed, prog, verdict)
+        _mark(store, "You retried a CAPTCHA-paused filing", cand_id=int(cand_id))
+        return {**res, "ok": True, "retried": True, "url": url}
+
+    opened = False
+    if url:
+        browse_bin = Path.home() / ".local" / "bin" / "browse"
+        cmd: list[str] | None = None
+        if browse_bin.is_file():
+            cmd = [str(browse_bin), "navigate", url]
+        elif shutil.which("xdg-open"):
+            cmd = ["xdg-open", url]
+        if cmd is not None:
+            try:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                opened = True
+            except OSError:
+                opened = False
+    note = (
+        f"Bounty browser opened ({url}): finish the CAPTCHA, then save the URL or retry filing."
+        if opened and url
+        else (f"Open {url} in the bounty browser to finish the CAPTCHA, then save the URL or retry filing." if url else "Finish the CAPTCHA in the bounty browser, then save the URL or retry filing.")
+    )
+    store.set_submit_note(rid, note)
+    _mark(store, "You resumed a CAPTCHA-paused filing", cand_id=int(cand_id))
+    return {"ok": True, "report_id": rid, "operator_status": "captcha_paused", "opened": opened, "url": url, "note": note}
 
 
 def export_reports(
@@ -902,6 +1183,7 @@ def export_reports(
     save: bool = False,
     target_id: str | None = None,
     cand_id: int | None = None,
+    cand_ids: list[int] | None = None,
     operator_status: str | None = None,
     neon_verdict: str | None = None,
     min_severity: str | None = None,
@@ -911,8 +1193,10 @@ def export_reports(
     if save and (out_target is None or not str(out_target).strip() or str(out_target).strip() == "-"):
         norm_fmt = str(fmt or "markdown").strip().lower()
         exports_dir = cfg.var_dir / "exports"
-        if cand_id is not None:
+        if cand_id is not None and not cand_ids:
             stem = f"cand-{int(cand_id)}"
+        elif cand_ids and len(cand_ids) == 1 and cand_id is None:
+            stem = f"cand-{int(cand_ids[0])}"
         elif target_id:
             stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(target_id)).strip("-") or "target"
         else:
@@ -926,6 +1210,7 @@ def export_reports(
         output=out_target,
         target_id=target_id,
         cand_id=cand_id,
+        cand_ids=cand_ids,
         operator_status=operator_status,
         neon_verdict=neon_verdict,
         min_severity=min_severity,
@@ -1045,6 +1330,7 @@ def add_web_target(
     headers: dict[str, str] | None = None,
     name: str = "",
     policy_text: str = "",
+    policy_file: str | Path | None = None,
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
@@ -1067,6 +1353,7 @@ def add_web_target(
         headers=headers,
         name=name,
         policy_text=policy_text,
+        policy_file=policy_file,
         campaign_mode=campaign_mode,
         max_rps=max_rps,
         allow_self_lockout=allow_self_lockout,
