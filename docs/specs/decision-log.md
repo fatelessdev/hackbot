@@ -1283,6 +1283,28 @@
 
 - **Decision:** `hb proto` gains `encode` (blackboxprotobuf typedef + message → raw, gRPC-Web or gRPC-Web-Text body, optional gzip frame) next to `decode`, which now unwraps gRPC-Web(-Text) frames and trailers. Gzip frames decompress in 64 KiB chunks under a 4 MiB cap (`_bounded_gzip_decompress`). `verifier`/`jury`/`final_gate` get `proto` for `decode` only. Merge follow-ups: `jury` keeps #35's `oob_poll`; `blackboxprotobuf` is a declared dependency (it ran only because it happened to be in the gateway `.venv`) and its `ImportError` branch is deleted. All proto work runs in the host gateway, so `/opt/hb-tools/venv` does not need it.
 - **External Check — PASS:** `tests/web/test_web_primitives.py` proto encode/decode/framing/gzip-bomb tests and `tests/test_spec_parity.py` (SKILL budgets) pass. **FAIL:** an unbounded gzip read, or proto `encode` allowed for a reviewing role.
+## Turn 68 — Auto-Resume HQ on Target Start & Distinct HQ State Vocabulary
+- **Primary Evidence (First-Run Stall & State Label Audit):**
+  1. `src/hackbot/runtime/hq.py:L79-L91` defaults fresh installs to `paused=True` and `hunting=[]` (preserving `orchestrator.py:L244-L247` idle polling skip), while `set_hunting` (`L467-L474`) only updated `hunting` and left `paused=True`, causing a silent first-run stall when clicking Start in `hq-plugin/target.luau:L366-L375` (which also passed `nil` for toast feedback).
+  2. `target_detail` (`hq.py:L361-L388`) omitted global pause state, leaving the Target view unable to distinguish global HQ pause from per-target rest.
+  3. `"Pause"` / `"Paused"` was overloaded across global HQ pause (`init.luau`, `running.luau`, `hq.py` filing), per-target rest (`target.luau` header button), and error-triggered target stops (`hq.py` `_EVENTS["target_paused"]`, `_target_row`, `snapshot`).
+- **Changes Applied (Zero Fallbacks, Direct Replacement):**
+  1. **Atomic Auto-Resume on Target Start (`src/hackbot/runtime/hq.py`, `src/hackbot/cli.py`):** Kept fresh-install defaults (`paused=True`, `hunting=[]`) intact; updated `set_hunting(..., on=True)` to clear global `paused=False` in the same `write_settings` call and return `resumed: bool` (`True` when global pause changed from `True` to `False`); added `hq_paused` and `hunting` to `target_detail(store, target_id, cfg=None)` and passed `cfg` from `cli.py`.
+  2. **Distinct Three-State Vocabulary (`src/hackbot/runtime/hq.py`, `hq-plugin/{init,target,running}.luau`):**
+     - **Global HQ pause:** `Pause all` / `Resume all` buttons in `init.luau`; `HQ paused` status in `init.luau`, `target.luau`, `running.luau`, and `hq.py` `filing()`.
+     - **Per-target opt-out:** `Rest` button and `Resting` status in `target.luau` and `init.luau`.
+     - **Error-triggered stop:** `Stopped` fallback label in `_target_row`, `snapshot`, and `_EVENTS["target_paused"]` (preserving SQLite `targets.status = 'paused'` schema enum with no migration).
+  3. **Target View Feedback & Scout Card (`hq-plugin/target.luau`):** Clicking Start displays `"Hunting started. HQ resumed."` when `resumed` is true or `"Hunting started."` otherwise; Scout card shows `"Waiting for HQ to resume"` when hunting while HQ is globally paused, `"Waiting its turn"` when hunting and unpaused, and `"It starts when you press Start"` only when resting.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `pytest -q tests/runtime/test_hq.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with assertions covering fresh-install defaults, atomic `set_hunting` auto-resume + `resumed` flag, `target_detail` `hq_paused`/`hunting` fields, and `"Stopped"` fallback copy; (2) grep across `hq-plugin/{init,target,running}.luau` and `src/hackbot/runtime/hq.py` confirms zero overloaded `"Pause"` / `"Paused"` labels; (3) end-to-end `hb hq` CLI smoke test verifies JSON contracts for `add`, `target`, `hunt`, `show`, `rest`, `pause`, and `resume`.
+  - **FAIL:** Any red test, any silent stall on first-run Start, any fresh-install idle regression, or any overloaded `"Pause"` / `"Paused"` label remaining.
+
+---
+
+## Turn 68 — HQ Start Auto-Resumes & Distinct Paused/Stopped Vocabulary (PR #32)
+
+- **Decision:** Starting a target in HQ (`hb hq hunt <id> --on`) also clears the global HQ pause (`resumed: true` in the reply), because a Start that silently waits behind a global pause read as a stall. Per-target pauses read "Stopped"; the global pause reads "HQ paused". Audit follow-up: when HQ is paused and any target is set to hunt, the overview's `held()` banner leads with "All hunting is paused" and a "Resume all" action (`hq resume`, same as the header button), ahead of cooldown/loop banners. Merge follow-up: the waiting-list rank keeps #12's `handoff` kind.
+- **External Check — PASS:** `tests/runtime/test_hq.py` (auto-resume on Start, vocabulary, and `test_hq_plugin_paused_banner_offers_resume_all_before_other_holds`, which fails on the pre-change plugin). **Not verified here:** a live render of the installed HQ plugin (`plugin_status`); the installed copy loads from the operator's checkout. **FAIL:** a Start that leaves HQ paused, or a paused HQ with queued targets and no inline Resume.
 
 ---
 
