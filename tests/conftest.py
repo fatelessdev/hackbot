@@ -23,6 +23,9 @@ def tmp_cfg(tmp_path: Path) -> Iterator[HackbotConfig]:
         bounty_chrome_dir=tmp_path / "bounty-chrome",
         ipc_token_path=tmp_path / "ipc-token",
         discord_webhook_url="",
+        slack_webhook_url="",
+        generic_webhook_url="",
+        notify_min_severity="low",
     )
     cfg.ensure_dirs()
     set_config(cfg)

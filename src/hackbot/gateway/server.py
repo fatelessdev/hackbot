@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - depends on the host install
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
+from hackbot.core.notify import dispatch_webhooks
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
@@ -299,7 +300,7 @@ class RateAndWafGuard:
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
 AsyncHttpTransportFn = Callable[[str, str, dict[str, str], str | None], Awaitable[dict[str, Any]]]
-NotifierFn = Callable[[str, dict[str, Any]], None]
+NotifierFn = Callable[[str, dict[str, Any]], Any]
 
 
 def _headers_to_dict(headers: Any) -> dict[str, str]:
@@ -407,19 +408,6 @@ def default_http_transport(
     )
 
 
-def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
-    if not webhook_url:
-        return False
-    body = {
-        "content": f"**{title}**\n```json\n{json.dumps(payload, indent=2, default=str)[:1800]}\n```"
-    }
-    try:
-        httpx.post(webhook_url, json=body, timeout=5.0)
-        return True
-    except Exception:
-        return False
-
-
 def verify_resolved_host_public(
     url: str,
     *,
@@ -478,7 +466,7 @@ class GatewayHandler(V7Ops):
         self.async_http_transport = async_http_transport
         # Per-host >= 15s cooldown so a race burst can't be hammered back-to-back (core-foundation.md §3.3).
         self._race_cooldown: dict[str, float] = {}
-        self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
+        self.notifier = notifier or (lambda title, data: dispatch_webhooks(self.config, title, data, store=self.store))
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self._native_exec = subprocess_runner is None

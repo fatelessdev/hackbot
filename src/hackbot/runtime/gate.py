@@ -39,7 +39,7 @@ class Filer:
         cfg: HackbotConfig,
         *,
         submitter: Any | None = None,
-        notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        notifier: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.store = store
         self.cfg = cfg

@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.notify import dispatch_webhooks
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
-from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
 from hackbot.runtime.runner import Launcher
@@ -178,7 +178,7 @@ class Orchestrator:
         target_ids: list[str] | None = None,
         max_parallel: int = 1,
         follow_hq: bool = False,
-        notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        notifier: Callable[[str, dict[str, Any]], Any] | None = None,
         filer: gate.Filer | None = None,
     ) -> None:
         self.store = store
@@ -189,7 +189,7 @@ class Orchestrator:
         self.hunting = True
         self.auto_submit = False
         self.max_parallel = max_parallel
-        self.notifier = notifier or (lambda t, d: send_discord_webhook(self.cfg.discord_webhook_url, t, d))
+        self.notifier = notifier or (lambda t, d: dispatch_webhooks(self.cfg, t, d, store=self.store))
         self.filer = filer or gate.Filer(store, self.cfg, notifier=self.notifier)
         self.launcher = Launcher(store, ipc, self.cfg)
         self.pipeline = Pipeline(store, SessionAgents(self), WorkFolders(store, self.cfg), log=log.info)

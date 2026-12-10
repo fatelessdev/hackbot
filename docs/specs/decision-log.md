@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Replace `send_discord_webhook()` With Redacted Multi-Webhook Fan-Out (`core/notify.py`) & `record_filing()` Alerts
+- **Primary Evidence (Notification Security, Reliability & Operator Blindness Audit):**
+  1. `send_discord_webhook()` (`src/hackbot/gateway/server.py:L410-L420`) transmitted unredacted titles/payloads, ignored non-2xx HTTP responses (returning `True` on 400/429/500), silently swallowed exceptions, and supported only `HACKBOT_DISCORD_WEBHOOK`.
+  2. `record_filing()` (`src/hackbot/runtime/pipeline.py:L225-L262`) emitted zero operator alerts on `SUBMIT_APPROVED` or `HOLD`, leaving operators blind under default `auto_submit=False` (`src/hackbot/runtime/hq.py:L89`).
+- **Changes Applied (Zero Fallbacks, Architecture-Boundary Clean):**
+  1. **Config (`src/hackbot/core/config.py`):** Added `slack_webhook_url` (`HACKBOT_SLACK_WEBHOOK`), `generic_webhook_url` (`HACKBOT_GENERIC_WEBHOOK`), and `notify_min_severity` (`HACKBOT_NOTIFY_MIN_SEVERITY`, default `"low"`).
+  2. **Redacted Multi-Webhook Fan-Out (`src/hackbot/core/notify.py`):** Added `dispatch_webhooks()` (strictly layer-agnostic under `core/`, zero `gateway/`/`runtime/`/`surfaces/` imports) scrubbing all titles and payloads via `redact_text()` and `redact_data()` before formatting Discord, Slack, and structured generic JSON bodies, enforcing a 5-second per-request timeout, checking `resp.is_success`, and logging non-2xx responses and transport exceptions via `store.append_event("notification_failed", ...)` without interrupting remaining channels.
+  3. **Zero Legacy Wrappers & Pipeline Wiring (`gateway/server.py`, `gateway/ops.py`, `runtime/orchestrator.py`, `runtime/pipeline.py`, `surfaces/web/pipeline.py`):** Deleted `send_discord_webhook()` completely, wired `dispatch_webhooks()` into `GatewayHandler.__init__`, `Orchestrator.__init__`, and `record_filing()` so both code (`record_verdict`) and web (`record_web_verdict`) pipelines emit redacted alerts on `SUBMIT_APPROVED` and `HOLD` under default `auto_submit=False`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/core/test_notify.py` verifies Discord/Slack/generic formatting and `redact_text()`/`redact_data()` scrubbing, HTTP 400/429/500 and transport exception `False` returns + `notification_failed` events without crashing healthy channels, 5-second timeout enforcement, `notify_min_severity` filtering, and `record_verdict()` + `record_web_verdict()` notifications under `auto_submit=False`; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with zero violations and zero remaining references to `send_discord_webhook()`.
+  - **FAIL:** Any unredacted secret or `$HOME` path in webhook bodies, any non-2xx response returning `True` or missing a `notification_failed` event, any `core/` boundary violation, or any remaining reference to `send_discord_webhook()`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
