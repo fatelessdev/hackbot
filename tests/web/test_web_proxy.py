@@ -299,13 +299,17 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
                 assert any(h["path"] == "/api/from-chromium" and h["headers"].get("x-yeswehack") == "researcher-proxy" for h in up["in_hits"])
 
             # 8. WebSurfaceDriver.role_sandbox() exposes allowNetwork=True + proxyUrl/proxyCaFile for live roles
+            from hackbot.surfaces.web.proxy import proxy_state_path
+
             drv = driver_for("web")
             sb_deep = drv.role_sandbox(cfg, store, tid, "web_deep")
             assert sb_deep["allowNetwork"] is True
             assert sb_deep["proxyUrl"] == proxy.url
             shared_dir = Path(str(store.get_target(tid)["shared_folder"]))
-            assert sb_deep["proxyCaFile"] == str(shared_dir / "proxy-ca-bundle.pem")
-            assert (shared_dir / "proxy.json").is_file()
+            assert sb_deep["proxyCaFile"] == str(proxy.ca_bundle.resolve())
+            assert proxy_state_path(cfg, tid).is_file()
+            assert not (shared_dir / "proxy.json").exists()
+            assert not (shared_dir / "proxy-ca-bundle.pem").exists()
             assert not (shared_dir / "proxy.env").exists()
             assert "hostsFile" not in sb_deep
             sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate")
@@ -799,3 +803,125 @@ def test_proxy_waf_freeze_persists_to_sqlite_inserts_fact_notifies_discord_and_b
         up["https_srv"].shutdown()
         up["oos_srv"].shutdown()
 
+
+def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) -> None:
+    """Proxy state and CA bundle live in host-owned dirs outside hunter writableRoots,
+    forged `<shared>/proxy.json` is ignored, and non-loopback URLs / outside or symlinked CA paths are rejected."""
+    import stat
+
+    import pytest
+
+    from hackbot.surfaces.web.driver import WebSurfaceDriver
+    from hackbot.surfaces.web.proxy import (
+        probe_proxy_url,
+        probe_proxy_url_sync,
+        proxy_ca_dir,
+        proxy_state_dir,
+        proxy_state_path,
+        validate_proxy_ca_bundle,
+        validate_proxy_url,
+    )
+
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="proxy-iso-lab", urls=["https://app.example.test"])["target"]
+        shared_dir = Path(str(store.get_target(tid)["shared_folder"]))
+        outside_canary = tmp_path / "host-secret.txt"
+        outside_canary.write_text("TOP_SECRET_CANARY", encoding="utf-8")
+
+        async def _run() -> None:
+            proxy = WebScopeProxy(store, cfg, tid, host="127.0.0.1", port=0, allow_local_fixture_scope=True)
+            info = await proxy.start()
+            try:
+                state_dir = proxy_state_dir(cfg)
+                state_file = proxy_state_path(cfg, tid)
+                assert state_file.is_file()
+                assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+                assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+                assert stat.S_IMODE(proxy.ca_bundle.stat().st_mode) == 0o644
+                assert info["ca_bundle"] == str(proxy.ca_bundle)
+                assert not (shared_dir / "proxy.json").exists()
+                assert not (shared_dir / "proxy-ca-bundle.pem").exists()
+
+                drv = WebSurfaceDriver()
+                # Confirm proxy state file and CA bundle are outside all hunter writableRoots
+                for hunter_role in ("cartographer", "web_broad", "web_deep"):
+                    hunter_sb = drv.role_sandbox(cfg, store, tid, hunter_role)
+                    wroots = [Path(str(r)).resolve() for r in hunter_sb["writableRoots"]]
+                    assert not any(state_file.resolve().is_relative_to(wr) for wr in wroots)
+                    assert not any(proxy.ca_bundle.resolve().is_relative_to(wr) for wr in wroots)
+
+                # Overwrite <shared>/proxy.json with decoy loopback URL and outside host file path
+                (shared_dir / "proxy.json").write_text(
+                    json.dumps(
+                        {
+                            "proxy_url": "http://127.0.0.1:19999",
+                            "ca_bundle": str(outside_canary),
+                            "allow_local_fixture_scope": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                for role in ("verifier", "chainer", "web_deep"):
+                    sb = drv.role_sandbox(cfg, store, tid, role)
+                    assert sb["proxyUrl"] == info["proxy_url"]
+                    assert sb["proxyCaFile"] == str(proxy.ca_bundle.resolve())
+                    assert sb["proxyCaFile"] != str(outside_canary)
+
+                # URL validation rejects non-loopback, non-http, invalid port, creds, paths
+                assert validate_proxy_url("http://127.0.0.1:18080") == ("127.0.0.1", 18080)
+                assert validate_proxy_url("http://[::1]:18080") == ("::1", 18080)
+                for bad_url in (
+                    "http://192.0.2.1:8080",
+                    "http://169.254.169.254:80",
+                    "http://localhost:18080",
+                    "https://127.0.0.1:18080",
+                    "http://127.0.0.1:0",
+                    "http://127.0.0.1",
+                    "http://user:pass@127.0.0.1:18080",
+                    "http://127.0.0.1:18080/evil",
+                ):
+                    with pytest.raises(ValueError):
+                        validate_proxy_url(bad_url)
+                    ok_sync, _ = probe_proxy_url_sync(bad_url)
+                    assert ok_sync is False
+                    ok_async, _ = await probe_proxy_url(bad_url)
+                    assert ok_async is False
+
+                # CA bundle validation rejects outside paths, symlinks, and ca.key
+                assert validate_proxy_ca_bundle(cfg, proxy.ca_bundle) == proxy.ca_bundle.resolve()
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, outside_canary)
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, proxy.ca.key_path)
+                sym_out = proxy_ca_dir(cfg) / "sym-out.pem"
+                sym_out.symlink_to(outside_canary)
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, sym_out)
+                sym_in = proxy_ca_dir(cfg) / "sym-in.pem"
+                sym_in.symlink_to(proxy.ca_bundle)
+                with pytest.raises(ValueError):
+                    validate_proxy_ca_bundle(cfg, sym_in)
+
+                # Tampered host state with non-loopback URL or outside/symlinked CA is rejected
+                for bad_payload in (
+                    {"proxy_url": "http://192.0.2.1:8080", "ca_bundle": str(proxy.ca_bundle)},
+                    {"proxy_url": info["proxy_url"], "ca_bundle": str(outside_canary)},
+                    {"proxy_url": info["proxy_url"], "ca_bundle": str(sym_out)},
+                ):
+                    state_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+                    cfg.web_proxy_enabled = False
+                    sb_soft = drv.role_sandbox(cfg, store, tid, "verifier")
+                    assert "proxyUrl" not in sb_soft
+                    assert "proxyCaFile" not in sb_soft
+                    cfg.web_proxy_enabled = True
+                    with pytest.raises(RuntimeError, match="web_proxy_dead"):
+                        drv.role_sandbox(cfg, store, tid, "verifier")
+            finally:
+                await proxy.stop()
+            assert not proxy_state_path(cfg, tid).exists()
+
+        asyncio.run(_run())
+    finally:
+        store.close()

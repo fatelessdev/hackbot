@@ -20,7 +20,7 @@ import pytest
 from hackbot.surfaces.code import coverage
 from hackbot.runtime import hq
 from hackbot.surfaces.code import workcopy
-from hackbot.surfaces.code.cache import notes_path, work_path
+from hackbot.core.paths import notes_path, work_path
 from hackbot.core.config import HackbotConfig
 from hackbot.gateway.server import GatewayHandler
 from hackbot.runtime.orchestrator import NUDGE_UNATTENDED, Orchestrator
