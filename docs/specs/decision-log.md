@@ -946,6 +946,18 @@
 
 ---
 
+## Turn 68 — Hackbot HQ Catalog-Backed Web Target Picker, Onboarding View & Persistent Snapshot Readiness Warnings
+- **Context:** Hackbot HQ previously only exposed an inline local-folder-only `add_form` in `hq-plugin/init.luau`, directed first-run users exclusively to local source code, and dropped `d.warning` after target registration — forcing web operators to drop to `hb intake sync`/`hb intake search`/`hb hq add-web` on the CLI and hiding missing-git or unverified AI-policy warnings across reloads.
+- **Changes Applied (Zero Fallbacks, Host-Only Intake Preserved):**
+  1. **Dedicated Onboarding Sub-View (`hq-plugin/add_target.luau`, `hq-plugin/init.luau`):** Replaced the inline `add_form` and its dead state (`adding`, `repo`, `name`) outright with a strict-typed (`--!strict`) `Add target` sub-view navigated via `view:set({ kind = "add" })` with `@ds/layout` `Breadcrumbs` and three `@ds/tabs` modes: `Bounty catalog` (default), `Manual web`, and `Local folder`. Updated the first-run empty state copy to cover live web targets, bounty catalog programs, and local source folders.
+  2. **Catalog Search, Sync & Anti-AI Guardrails (`hq-plugin/add_target.luau`):** `Bounty catalog` queries host-only `hb intake search` with query, platform, and bounty-only filters, renders `anti_ai_status` badges (`AI allowed`/`AI unknown`/`AI restricted`/`AI prohibited`) and scope samples, disables `Add` (`Blocked`) with an explanation on `prohibited` programs without bypassing backend enforcement, surfaces catalog staleness (`stale`, `age_hours`) in a warning `@ds/banner` with inline `Sync catalog` (`hb intake sync`), and handles sync network failures with an inline retryable error banner while leaving `Manual web` and `Local folder` usable offline.
+  3. **Persistent Target Readiness Warnings (`src/hackbot/runtime/hq.py`, `hq-plugin/init.luau`):** Extended `hq.snapshot` (`_target_row`) with a target-level `warning: str | None` field (`_target_warning`) emitted when a `code`/`web3` target's folder has no git commits (`workcopy.head_shas(repo)` empty, dynamically loaded via `surfaces.registry`) or a `web` target has `anti_ai_status` in `("unknown", "restricted")`. Updated `hq-plugin/init.luau` to surface `d.warning` from `hb hq add`/`hb hq add-web` and persistent `t.warning` values in a warning `@ds/banner` on the home view and on each target row until resolved.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/runtime/test_hq.py` verifies `hq.snapshot` emits persistent `warning` for local folders without git or commits and clears it to `None` after a commit, emits `warning` for web targets with `anti_ai_status` in `("unknown", "restricted")` and `None` for `"allowed"`, refuses `prohibited` catalog imports, and keeps `hb intake sync`/`hb intake search` host-only; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the full `pytest` suite pass with `0` regressions; (3) `hq-plugin/init.luau` has zero surviving `add_form` references.
+  - **FAIL:** Any red test, any static surface import in `runtime/hq.py`, any bypassed `prohibited` check, or any surviving `add_form` fallback in `hq-plugin/init.luau`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
