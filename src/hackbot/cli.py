@@ -458,12 +458,15 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         )
         source = Path(str(t["source_path"]))
         shas = store.commit_shas(args.target)
+        delta_manifest = coverage.load_delta_manifest(Path(str(t["shared_folder"])), expected_commit_shas=shas)
         decision, new = coverage.decide(
             {
                 **state,
                 "subagent_working": working,
                 "unread": lambda: coverage.unread_list(
-                    coverage.files_that_exist(source, shas), coverage.read_ranges(family), source
+                    coverage.files_that_exist(source, shas, delta_manifest=delta_manifest),
+                    coverage.read_ranges(family),
+                    source,
                 ),
                 "last_message": coverage.last_assistant_text(hook["transcript_path"]) if hook.get("transcript_path") else "",
             }

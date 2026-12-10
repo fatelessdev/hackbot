@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS targets (
     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
     source_path TEXT NOT NULL,
     commit_shas_json TEXT NOT NULL DEFAULT '{}',
+    last_audited_shas_json TEXT NOT NULL DEFAULT '{}',
     shared_folder TEXT NOT NULL,
     apk_path TEXT,
     status TEXT NOT NULL DEFAULT 'queued'
@@ -513,6 +514,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -829,11 +831,11 @@ class HuntStore:
             """
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
-                source_path, commit_shas_json, shared_folder, apk_path, status, scout_ended_at,
+                source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, scout_ended_at,
                 coverage_gaps_json, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
-                :source_path, :commit_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
+                :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
                 :coverage_gaps_json, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
@@ -843,6 +845,7 @@ class HuntStore:
                 surface_type=excluded.surface_type,
                 source_path=excluded.source_path,
                 commit_shas_json=excluded.commit_shas_json,
+                last_audited_shas_json=excluded.last_audited_shas_json,
                 shared_folder=excluded.shared_folder,
                 apk_path=excluded.apk_path,
                 status=excluded.status,
@@ -878,22 +881,44 @@ class HuntStore:
     def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
         now = utc_now_iso()
         self.conn.execute(
-            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), coverage_gaps_json=?, updated_at=? WHERE target_id=?",
+            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), last_audited_shas_json=commit_shas_json, coverage_gaps_json=?, updated_at=? WHERE target_id=?",
             (now, safe_json_dumps(coverage_gaps), now, target_id),
         )
         self.conn.commit()
 
     def begin_scout(self, target_id: str, commit_shas: dict[str, str]) -> None:
         """A new run over the target (the first or a rerun): the commits it hunts, and no scout end or gaps yet."""
-        self.conn.execute(
-            "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
-            (safe_json_dumps(commit_shas), utc_now_iso(), target_id),
-        )
+        t = self.get_target(target_id)
+        now = utc_now_iso()
+        if t is not None and t["scout_ended_at"]:
+            prior = dict(safe_json_loads(t["commit_shas_json"], {}))
+            if not prior:
+                prior = dict(safe_json_loads(t["last_audited_shas_json"], {}))
+            self.conn.execute(
+                "UPDATE targets SET last_audited_shas_json=?, commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(prior), safe_json_dumps(commit_shas), now, target_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(commit_shas), now, target_id),
+            )
         self.conn.commit()
 
     def commit_shas(self, target_id: str) -> dict[str, str]:
         t = self.get_target(target_id)
         return dict(safe_json_loads(t["commit_shas_json"], {})) if t else {}
+
+    def last_audited_shas(self, target_id: str) -> dict[str, str]:
+        t = self.get_target(target_id)
+        if not t:
+            return {}
+        audited = dict(safe_json_loads(t["last_audited_shas_json"], {}))
+        if audited:
+            return audited
+        if t["scout_ended_at"]:
+            return dict(safe_json_loads(t["commit_shas_json"], {}))
+        return {}
 
     def count_triaged_bootstrap_vdps(self) -> int:
         row = self._one(

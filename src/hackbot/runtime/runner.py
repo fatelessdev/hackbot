@@ -111,7 +111,9 @@ def earlier_run(store: HuntStore, target_id: str, shared: Path) -> dict[str, Any
     """On a rerun (spec §2.1 point 9): the earlier candidates with their verdicts and per-repository commits, written
     to the shared folder for the scout."""
     rows = store.list_candidates(target_id)
-    if not rows:
+    delta_path = shared / "delta-manifest.json"
+    has_delta = delta_path.is_file()
+    if not rows and not has_delta:
         return None
     out = []
     for c in rows:
@@ -128,9 +130,14 @@ def earlier_run(store: HuntStore, target_id: str, shared: Path) -> dict[str, Any
                 ],
             }
         )
+    shared.mkdir(parents=True, exist_ok=True)
     path = shared / "earlier-run.json"
     path.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    return {"commit_shas": store.commit_shas(target_id), "candidates_path": str(path)}
+    prior_shas = store.last_audited_shas(target_id) or store.commit_shas(target_id)
+    res: dict[str, Any] = {"commit_shas": prior_shas, "candidates_path": str(path)}
+    if has_delta:
+        res["delta_manifest_path"] = str(delta_path)
+    return res
 
 
 class Launcher:
@@ -139,12 +146,12 @@ class Launcher:
         self.ipc = ipc
         self.cfg = cfg
 
-    def prepare(self, target_id: str) -> None:
+    def prepare(self, target_id: str) -> dict[str, Any]:
         """Prepare target folders via the target's registered SurfaceDriver."""
         t = self.store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
-        driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
+        return driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
 
     def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
         token, token_hash = generate_cap_token()

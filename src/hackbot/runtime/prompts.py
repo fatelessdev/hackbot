@@ -165,6 +165,8 @@ def first_message(
     rerun = ""
     if earlier_run:
         rerun = f"On this rerun: the earlier run's candidates, verdicts and reasons are in {earlier_run['candidates_path']}, judged on commits {json.dumps(earlier_run['commit_shas'])}."
+        if earlier_run.get("delta_manifest_path"):
+            rerun += f" Changed files since those commits are listed in {earlier_run['delta_manifest_path']}."
     text = _RERUN.sub(rerun, text)
     for key, value in fills.items():
         text = text.replace(key, value)
