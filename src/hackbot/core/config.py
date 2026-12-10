@@ -43,15 +43,6 @@ WORKSTREAM_LEAD_TOOLS: tuple[str, ...] = (
 
 WORKSTREAM_CHILD_TOOLS: tuple[str, ...] = ("send-message",)
 
-BLOCKED_TOOLS: tuple[str, ...] = (
-    "search_sessions_cli",
-    "automation-create-cli",
-    "automation-edit-cli",
-    "automation-delete-cli",
-    "propose-workstream",
-    "ask-user",
-)
-
 HACKBOT_SANDBOX_PROFILE = "hackbot-airgap"
 HACKBOT_WORKSTREAM_PROFILE = "hackbot-hq"
 DEFAULT_DROID_HARNESS = "acp.daemon-droid"
@@ -88,25 +79,6 @@ SEMGREP_RULESETS: dict[str, tuple[str, ...]] = {
     "solidity": ("solidity",),
     "secrets": ("generic/secrets",),
 }
-
-BWRAP_DENY_READ_PATHS: tuple[str, ...] = (
-    "~/.daemon",
-    "~/.local/share/hackbot",
-    "~/hackbot/var",
-    "~/.factory",
-    "~/.ssh",
-    "~/.aws",
-    "~/.gnupg",
-    "~/.config",
-)
-
-NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
-    ("~/.rustup", "/opt/hb-cache/rustup", "RUSTUP_HOME"),
-    ("~/.cargo", "/opt/hb-cache/cargo", "CARGO_HOME"),
-    ("~/go/pkg/mod", "/opt/hb-cache/gomod", "GOMODCACHE"),
-    ("~/.foundry", "/opt/hb-cache/foundry", "FOUNDRY_DIR"),
-    ("~/go/bin", "/opt/hb-cache/gobin", "GOBIN"),
-)
 
 
 def restrict_tool_ids_for(
@@ -207,9 +179,6 @@ def _web_role_default(
     """Testing mode defaults web roles to cheap models until `HACKBOT_PROD_MODELS=1`."""
     use_prod = os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
     return _role_from_env(role, prod_default if use_prod else test_default)
-
-
-V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
 
 
 @dataclass(slots=True)
@@ -323,7 +292,6 @@ class HackbotConfig:
     )
     # §3.7 #9: cut from 900s to 180s; §3.7 #7: 4-hour wall-clock budget (shared across all variants).
     lead_quiet_seconds: int = 180
-    max_candidates_per_target: int = 25
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )

@@ -1205,6 +1205,21 @@
   - **FAIL:** Any shared `notes/final_gate/` write across runs, any `shared/` mount or `hbPreCompactHook` on `final_gate`, duplicate evidence-pack builds, stale draft reuse, or target-wide rotation pause on a fresh candidate.
 
 ---
+
+## Turn 68 — Origin-Exact Scope Matcher, Scope File Import & `hb scope test` Dry-Run
+
+- **Decision (PR #2):** `ScopeChecker` parses every entry into scheme/host/port/path: scheme-qualified URL entries are origins (explicit or default port only), bare hosts match any port, `*.x` excludes the apex, malformed hosts/IPv4/ports are rejected at intake; this completes the port-aware *include* half deferred from PR #22 (excludes were already port-stripped fail-closed). `hb hq add-web --import-file` (Burp/OpenAPI/Postman/HAR/URL list) and `hb scope test` (dry-run against a target or scope file) are added. Merge follow-ups: `ws`/`wss` URLs map to their `http`/`https` origin before matching (otherwise the PR #45 WebSocket relay was refused 403 for every in-scope socket); `core/paths.run_sandbox` keeps reading only `include`/`exclude` and twins by `program_id` (the PR's `in_scope`/`out_of_scope` dual-read and its legacy test were dropped; only the importer normalizes those external keys). Fixtures that scoped `http://127.0.0.1/` but served on ephemeral ports now scope the real origin or a bare host.
+- **External Check — PASS:** `tests/web/test_scope_import_and_cli.py::test_scope_url_entries_are_origins_and_websockets_ride_their_http_origin` plus the PR's importer/dry-run tests and the live WebSocket relay tests. **FAIL:** a non-default port or a cleartext `ws` accepted under an `https` entry, the apex matched by `*.x`, or an in-scope WebSocket refused.
+
+---
+
+## Turn 68 — Dead Constant / Field / Helper Sweep
+
+- **Decision (PR #17):** deleted unread config constants, unused store helpers (`list_drafts`, `supersede_fact`, `next_queued`, `lease`/`release` leftovers), `V7_ROLES`, `M_ENGINE_INFO`, `submodule_status`, and the uncalled `Orchestrator._droid_session_context_tokens` (re-added only with its first real caller, per AGENTS §2). Kept, because merged work reads them: `ScopeDecision.matched_rule` (PR #72 anti-AI denials, PR #2 origin matcher) and `FINAL_STATUSES` (`runtime/pipeline.py`). Also backfills the PR #2 entry above (its follow-up commit missed the log after a non-standard section break).
+- **External Check — PASS:** fast full suite green on the merged tree (604 passed); `grep -rnw` finds zero references to each deleted name in `src/` and `tests/`. **FAIL:** any import/attribute error or a deleted name still referenced.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

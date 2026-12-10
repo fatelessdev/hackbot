@@ -944,24 +944,6 @@ class Orchestrator:
             self.store.set_run_session(rid, session_id=resolved)
         return resolved
 
-    def _droid_session_context_tokens(self, run: Any, *, session_id: str | None = None) -> int:
-        """Read latest context fill (`inputTokens + cacheReadTokens`) from Droid's session `.settings.json`."""
-        sess_id = str(session_id or run["session_id"] or "").strip()
-        if not sess_id:
-            return 0
-        try:
-            slug_dir = self._droid_session_slug_dir(run)
-            direct = (slug_dir / f"{sess_id}.settings.json") if slug_dir is not None else None
-            candidates = [direct] if (direct is not None and direct.is_file()) else list(self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"))
-            for sf in candidates:
-                data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
-                last = data.get("lastCallTokenUsage") or {}
-                if isinstance(last, dict):
-                    return int(last.get("inputTokens") or 0) + int(last.get("cacheReadTokens") or 0)
-        except Exception:
-            pass
-        return 0
-
     async def _maybe_steer_web_hunter(self, run: Any, now: float) -> None:
         """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
         rid = str(run["run_id"])
@@ -1184,9 +1166,3 @@ class Orchestrator:
         self.store.append_event("run_replaced", {"run_id": rid, "by": new["run_id"], "model": new["model_id"], "why": why})
         self.notifier("Hackbot replaced an agent", {"target_id": tid, "role": role, "why": why, "model": new["model_id"]})
         await self.flush()
-
-async def hq_sidebar(ipc: Any, chat_id: str) -> None:
-    from hackbot.runtime.ipc import assign_session_to_hackbot_hq, ensure_hackbot_hq_section
-
-    await ensure_hackbot_hq_section(ipc)
-    await assign_session_to_hackbot_hq(ipc, chat_id)

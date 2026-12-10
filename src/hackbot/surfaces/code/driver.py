@@ -16,7 +16,7 @@ from hackbot.core.paths import (
     run_sandbox,
     work_path,
 )
-from hackbot.surfaces.code import coverage, seeds, submodules, workcopy
+from hackbot.surfaces.code import coverage, seeds, workcopy
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -131,9 +131,6 @@ class CodeSurfaceDriver:
         for role in CODE_AGENT_ROLES:
             folder = work_path(cfg, target_id, role).parent
             workcopy.remove(folder, work_root=cfg.work_dir)
-
-    def submodule_status(self, source_path: Path) -> list[dict[str, Any]]:
-        return submodules.status(source_path)
 
     def head_shas(self, source_path: str | Path) -> dict[str, str]:
         return workcopy.head_shas(str(source_path))
