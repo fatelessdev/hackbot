@@ -153,4 +153,18 @@ def test_proxy_socket_path_keeps_unshared_netns_and_launches_bridge(tmp_path: Pa
         assert wrapped[0].endswith("python3")
         assert wrapped[1:5] == ["-c", BRIDGE_INLINE_SCRIPT, psock, "--"]
         assert wrapped[5:] == ["curl", "-sS", "https://example.com/api/v1"]
+        assert "HB_PROXY_AUTH" not in envs
+
+    argv_auth = bwrap_argv(
+        {
+            "allowNetwork": False,
+            "proxySocketPath": psock,
+            "proxyUrl": "http://run_abc:tok_secret@127.0.0.1:18080",
+            "proxyCaFile": ca_file,
+        },
+        str(tmp_path / "notes"),
+        ["curl", "-sS", "https://example.com/api/v1"],
+        "tok_secret",
+    )
+    assert dict(_pairs(argv_auth, "--setenv"))["HB_PROXY_AUTH"] == "run_abc:tok_secret"
 

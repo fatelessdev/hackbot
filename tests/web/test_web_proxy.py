@@ -29,6 +29,7 @@ import httpx
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.store import HuntStore
+from hackbot.core.transport import UpstreamTransportConfig
 from hackbot.runtime import hq
 from hackbot.surfaces.registry import driver_for
 from hackbot.surfaces.web.proxy import ProxyCA, WebScopeProxy
@@ -186,7 +187,7 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,  # upstream test server uses a self-signed cert
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),  # upstream test server uses a self-signed cert
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -379,7 +380,7 @@ def test_proxy_allows_path_scoped_https_and_blocks_root_and_excluded_paths(tmp_p
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -618,7 +619,14 @@ def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
     asyncio_log.addHandler(cap_handler)
     try:
         tid_tls = hq.add_web_target(store, cfg, handle="tls-eof-lab", urls=[up["https_url"]])["target"]
-        proxy = WebScopeProxy(store, cfg, tid_tls, port=0, allow_local_fixture_scope=True, upstream_verify_tls=False)
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid_tls,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
             tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
@@ -847,7 +855,7 @@ def test_path_scoped_https_connect_precheck_and_post_mitm_enforcement(tmp_path: 
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -945,7 +953,7 @@ def test_unshared_netns_af_unix_proxy_bridge_blocks_direct_egress_and_proxies_na
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -1181,7 +1189,7 @@ def test_websocket_ws_and_wss_relay_actor_injection_frames_and_signals(tmp_path:
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -1796,7 +1804,7 @@ def test_proxy_blocks_dot_segment_and_encoded_scope_bypasses(tmp_path: Path) -> 
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -2002,7 +2010,6 @@ def test_proxy_pinned_https_preserves_sni_cert_verify_and_host_header(tmp_path: 
             handle="sni-lab",
             urls=[f"https://sni.pinned.example:{https_port}"],
         )["target"]
-        upstream_ssl = ssl.create_default_context(cafile=str(up_ca.cert_path))
         proxy = WebScopeProxy(
             store,
             cfg,
@@ -2010,7 +2017,7 @@ def test_proxy_pinned_https_preserves_sni_cert_verify_and_host_header(tmp_path: 
             port=0,
             allow_local_fixture_scope=True,
             dns_resolver=_resolve_to_loopback,
-            upstream_verify_tls=upstream_ssl,  # type: ignore[arg-type]
+            upstream_transport=UpstreamTransportConfig(upstream_ca_bundle=up_ca.cert_path),
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -2046,7 +2053,7 @@ def test_stage0_pd_httpx_guards_private_cidrs_and_uses_live_proxy(monkeypatch: A
         req_headers={"X-Test": "1"},
         rate_limit=2,
         allow_local_fixture_scope=False,
-        proxy_url="http://127.0.0.1:45678",
+        upstream_transport=UpstreamTransportConfig(upstream_proxy="http://127.0.0.1:45678"),
     )
     assert len(captured_argvs) == 1
     argv_prod = captured_argvs[0]
@@ -2063,7 +2070,7 @@ def test_stage0_pd_httpx_guards_private_cidrs_and_uses_live_proxy(monkeypatch: A
         req_headers={},
         rate_limit=15,
         allow_local_fixture_scope=True,
-        proxy_url=None,
+        upstream_transport=None,
     )
     assert len(captured_argvs) == 2
     argv_local = captured_argvs[1]

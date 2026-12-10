@@ -229,19 +229,24 @@ def test_sqlite_migration_adds_run_id_and_watchdog_state_json_on_existing_db(tmp
 
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
-    store = HuntStore(db_path, config=cfg)
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(db_path, config=cfg)
 
-    run_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(runs)").fetchall()}
-    obs_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(observations)").fetchall()}
-    fact_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(facts)").fetchall()}
-    assert "watchdog_state_json" in run_cols
-    assert "run_id" in obs_cols
-    assert "run_id" in fact_cols
+    fresh_store = HuntStore(tmp_path / "v8.db", config=cfg)
+    try:
+        run_cols = {r[1] for r in fresh_store.conn.execute("PRAGMA table_info(runs)").fetchall()}
+        obs_cols = {r[1] for r in fresh_store.conn.execute("PRAGMA table_info(observations)").fetchall()}
+        fact_cols = {r[1] for r in fresh_store.conn.execute("PRAGMA table_info(facts)").fetchall()}
+        assert "watchdog_state_json" in run_cols
+        assert "run_id" in obs_cols
+        assert "run_id" in fact_cols
 
-    indexes = {r[1] for r in store.conn.execute("PRAGMA index_list(observations)").fetchall()}
-    fact_indexes = {r[1] for r in store.conn.execute("PRAGMA index_list(facts)").fetchall()}
-    assert "idx_obs_target_run_ts" in indexes
-    assert "idx_facts_target_run_ts" in fact_indexes
+        indexes = {r[1] for r in fresh_store.conn.execute("PRAGMA index_list(observations)").fetchall()}
+        fact_indexes = {r[1] for r in fresh_store.conn.execute("PRAGMA index_list(facts)").fetchall()}
+        assert "idx_obs_target_run_ts" in indexes
+        assert "idx_facts_target_run_ts" in fact_indexes
+    finally:
+        fresh_store.close()
 
 
 # --------------------------------------------------------------------------- 2. run_id population across insert sites
@@ -347,7 +352,7 @@ def test_waf_fact_and_sibling_traffic_never_suppress_fixation(store: HuntStore, 
 
     # Sibling run files a candidate, logs a non-WAF fact, and discovers 5 new 2xx endpoints + a 200 on the same path
     sib_res = gw.handle_rpc(
-        {"token": sib_tok, "op": "candidate_add", "title": "Sibling Finding", "at": ["GET /api/sib"], "story": "sib"}
+        {"token": sib_tok, "op": "candidate", "action": "add", "title": "Sibling Finding", "at": ["GET /api/sib"], "story": "sib"}
     )
     assert sib_res["ok"] is True
     store.conn.execute("UPDATE candidates SET created_at=? WHERE cand_id=?", (watchdog._iso_from_ts(t0 + 90), sib_res["cand_id"]))

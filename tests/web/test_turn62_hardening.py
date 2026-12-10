@@ -186,9 +186,18 @@ def test_turn62_sealed_token_jwt_oracle_verifies_without_leaking_secret(
     assert forged_stripped not in json.dumps(res_hs)
     assert forged_stripped.split(".")[2] not in json.dumps(res_hs)
 
-    # Verify gateway `_op_obs` routes `obs_jwt` cleanly even for final_gate role
+    # Verify gateway `_op_obs` routes `obs_jwt` cleanly for final_gate when the flow is cited on its assigned candidate
     gw = GatewayHandler(store, config=tmp_cfg)
-    fg_run = {"run_id": "run_fg1", "target_id": tid, "role": "final_gate"}
+    seed_run(store, run_id="run_h_jwt", target_id=tid, role="web_deep")
+    cid_jwt = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_h_jwt"),
+        title="JWT HS256 alg confusion",
+        locations=["GET /api/admin"],
+        shipped_version="live",
+        attacker_story="Forged token in flow_01HS000000000000000001",
+    )
+    fg_run = {"run_id": "run_fg1", "target_id": tid, "role": "final_gate", "current_cand_id": cid_jwt}
     gw_res = gw._op_obs(fg_run, {"action": "jwt", "flow_id": "flow_01HS000000000000000001"})
     assert gw_res["ok"] is True
     assert gw_res["tokens"][0]["verification"]["verified_hs256_stripped_pem"] is True

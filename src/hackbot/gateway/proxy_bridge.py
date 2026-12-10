@@ -152,10 +152,16 @@ class TcpToUnixBridge:
             self._thread = None
 
 
-def bridge_env_vars(local_port: int, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def bridge_env_vars(
+    local_port: int,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    proxy_auth: str | None = None,
+) -> dict[str, str]:
     """Return environment dictionary with standard proxy variables pointing to ``127.0.0.1:<local_port>``."""
     env = dict(base_env if base_env is not None else os.environ)
-    url = f"http://127.0.0.1:{int(local_port)}"
+    auth = proxy_auth if proxy_auth is not None else env.pop("HB_PROXY_AUTH", "")
+    url = f"http://{auth}@127.0.0.1:{int(local_port)}" if auth else f"http://127.0.0.1:{int(local_port)}"
     for key in (
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -251,8 +257,9 @@ BRIDGE_INLINE_SCRIPT = (
     "  except OSError: break\n"
     "  threading.Thread(target=relay,args=(c,),daemon=True).start()\n"
     "threading.Thread(target=loop,daemon=True).start()\n"
-    "url=f'http://127.0.0.1:{port}'\n"
     "env=dict(os.environ)\n"
+    "auth=env.pop('HB_PROXY_AUTH','')\n"
+    "url=f'http://{auth}@127.0.0.1:{port}' if auth else f'http://127.0.0.1:{port}'\n"
     "for k in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy','HB_PROXY_URL','AGENT_BROWSER_PROXY'):\n"
     " env[k]=url\n"
     "p=subprocess.Popen(cmd,env=env)\n"

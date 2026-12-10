@@ -12,11 +12,13 @@ import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+from hackbot.core.config import DEFAULT_GATEWAY_SOCKET_PATH
 from hackbot.core.paths import CACHE, CACHE_ENV, SANDBOX_PATH, TOOLS
 from hackbot.gateway.proxy_bridge import BRIDGE_INLINE_SCRIPT
 
-HB_SOCKET_PATH = "/run/hackbot/hb.sock"
+HB_SOCKET_PATH = DEFAULT_GATEWAY_SOCKET_PATH
 
 SYSTEM_RO_BINDS = (
     "/usr",
@@ -58,6 +60,18 @@ def sandbox_socket_path(hb_sandbox: Mapping[str, Any] | None) -> str:
     return str((hb_sandbox or {}).get("socketPath") or HB_SOCKET_PATH)
 
 
+def _proxy_url_userinfo(proxy_url: str | None) -> str | None:
+    if not proxy_url:
+        return None
+    try:
+        parsed = urlsplit(proxy_url)
+    except ValueError:
+        return None
+    if not parsed.username:
+        return None
+    return f"{parsed.username}:{parsed.password}" if parsed.password is not None else parsed.username
+
+
 def sandbox_environment(
     cap_token: str | None,
     allow_network: bool,
@@ -70,6 +84,7 @@ def sandbox_environment(
     proxy_socket_path: str | None = None,
     proxy_ca_file: str | None = None,
     proxy_no_proxy: Any = None,
+    proxy_auth: str | None = None,
 ) -> list[tuple[str, str]]:
     env: list[tuple[str, str]] = [("PATH", SANDBOX_PATH), ("HOME", "/tmp"), ("HB_SOCKET", socket_path)]
     for name, value in (
@@ -85,6 +100,8 @@ def sandbox_environment(
         env.append(("CARGO_TARGET_DIR", cargo_target_dir))
     if proxy_socket_path:
         env.append(("HB_PROXY_SOCKET", proxy_socket_path))
+        if proxy_auth:
+            env.append(("HB_PROXY_AUTH", proxy_auth))
         no_proxy = "" if proxy_no_proxy == "" else (str(proxy_no_proxy) if proxy_no_proxy is not None else "127.0.0.1,localhost,::1")
         ab_bypass = "<-loopback>" if no_proxy == "" else no_proxy
         env.extend(
@@ -129,6 +146,7 @@ def bwrap_argv(
     proxy_socket_path = str(sb.get("proxySocketPath") or "").strip() or None
     proxy_ca_file = str(sb.get("proxyCaFile") or "").strip() or None
     proxy_no_proxy = sb.get("proxyNoProxy")
+    proxy_auth = _proxy_url_userinfo(str(sb.get("proxyUrl") or "").strip() or None) if proxy_socket_path else None
     share_net = allow_network and not proxy_socket_path
     argv: list[str] = []
     if sb.get("cgroupSlice"):
@@ -186,6 +204,7 @@ def bwrap_argv(
         proxy_socket_path=proxy_socket_path,
         proxy_ca_file=proxy_ca_file,
         proxy_no_proxy=proxy_no_proxy,
+        proxy_auth=proxy_auth,
     ):
         argv += ["--setenv", name, value]
     for name, value in extra_env:

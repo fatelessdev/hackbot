@@ -59,6 +59,8 @@ class SurfaceDriver(Protocol):
         base_text: str,
         work_path: Path | None,
         notes_path: Path,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, Any]:
         """Return launch specification (`text`, `sandbox`, `role_options`, `stop_hook`, `sync_cache_dir`)."""
         ...
@@ -96,6 +98,18 @@ class SurfaceDriver(Protocol):
 
     def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
         """Register a new target for this surface in SQLite and initialize any surface prerequisites."""
+        ...
+
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        """Validate updated target/program scope and policy; return `(validated_scope, new_policy_text, new_anti_ai_status)`."""
         ...
 
     def target_warning(self, target: Any, program: Any) -> str | None:

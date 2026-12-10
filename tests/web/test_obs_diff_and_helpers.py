@@ -242,6 +242,7 @@ def test_obs_diff_enforces_secret_redaction_for_final_gate(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
     _pid, tid = seed_web_target(store)
+    seed_run(store, run_id="run_hunter_diff", target_id=tid, role="web_deep")
     tok_fg = seed_run(store, run_id="run_fg_diff", target_id=tid, role="final_gate")
     fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
 
@@ -261,6 +262,15 @@ def test_obs_diff_enforces_secret_redaction_for_final_gate(
         response_headers={"Content-Type": "application/json", "Set-Cookie": "sid=supersecretB", "X-Api-Key": "secret_hdr_999"},
         response_body=json.dumps({"role": "admin", "api_key": "sk_live_secretBBBB33334444", "note": f"jwt={fake_jwt}"}),
     )
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_hunter_diff"),
+        title="Obs diff redaction check",
+        locations=["GET /api/item"],
+        shipped_version="live",
+        attacker_story="Cited flows: flow_sec_a and flow_sec_b",
+    )
+    store.set_current_cand("run_fg_diff", cid)
 
     gw = GatewayHandler(store, config=tmp_cfg)
     res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "diff", "flow_a": "flow_sec_a", "flow_b": "flow_sec_b"})
@@ -771,19 +781,23 @@ def test_race_cooldown_after_session_validation_and_json_body_serialization(
     monkeypatch.setattr(_srv, "CurlAsyncSession", FakeCurlSession)
     monkeypatch.setattr(_srv, "resolve_for_pin", fake_resolve)
 
-    starts: list[float] = []
-    out = asyncio.run(
-        web_race._shared_session_burst(
-            gw,
-            "POST",
-            "https://api.example.com/v1/redeem",
-            {},
-            {"coupon": "SAVE50", "qty": 1},
-            2,
-            starts,
+    specs = [
+        web_race._RaceRequestSpec(
+            url="https://api.example.com/v1/redeem",
+            method="POST",
+            actor="user_b",
+            extra_headers={},
+            body={"coupon": "SAVE50", "qty": 1},  # type: ignore[arg-type]
+            headers={},
+            scheme="https",
+            host="api.example.com",
+            port=443,
+            path_and_query="/v1/redeem",
         )
-    )
-    assert len(out) == 2
+        for _ in range(2)
+    ]
+    out = asyncio.run(web_race._shared_session_burst(gw, specs))
+    assert len(out.responses) == 2
     assert len(captured) == 2
     for hdrs, data in captured:
         assert hdrs.get("Content-Type") == "application/json"

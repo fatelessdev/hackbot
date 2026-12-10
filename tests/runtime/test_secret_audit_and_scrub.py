@@ -199,7 +199,7 @@ def test_hq_finding_detail_secret_audit_blocks_approval_and_scrub_recovers(
     assert sa["issue_count"] >= 3
     assert detail["secret_audit"] == sa
     # Proof output returned by finding_detail() is redacted
-    assert sess_tok not in detail["verdicts"][-1]["exploit"]["out"]
+    assert sess_tok not in detail["verdicts"][-1]["exploit"]["out"]["text"]
     # Zero raw secret values in secret_audit JSON
     sa_json = json.dumps(sa)
     assert "live_cookie_value_9988776655" not in sa_json
@@ -539,6 +539,7 @@ def test_gateway_op_obs_redacts_url_race_burst_entities_brief_and_body_grep_for_
             entities_json=json.dumps({"emails": [victim_email], "signals": [f"leaked {sess_secret}"]}),
             scope_status="in_scope",
             unreliable=0,
+            run_id="run_fg_obs",
         )
     )
 

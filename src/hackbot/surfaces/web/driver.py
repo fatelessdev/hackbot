@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss, fs_safe
+from hackbot.core.config import normalize_web_variant, resolve_target_web_variant, web_variant_label
 from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
@@ -115,6 +116,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
+    secrets_count = 0
+    wasm_decompiled: list[str] = []
     idx_path = shared / "evidence-index.json"
     if shared.is_dir():
         try:
@@ -123,6 +126,12 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             idx = {}
         if isinstance(idx, dict):
             tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
+            for fw in idx.get("frameworks") or []:
+                s_fw = str(fw).strip()
+                if s_fw and s_fw not in tech_stack:
+                    tech_stack.append(s_fw)
+            secrets_count = int(idx.get("secrets_count") or 0)
+            wasm_decompiled = [Path(str(w)).name for w in (idx.get("wasm_decompiled") or []) if str(w).strip()][:15]
             for u in idx.get("unknowns") or []:
                 s = str(u).strip()
                 if s and s not in unknowns:
@@ -198,6 +207,13 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     ]
     in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
     out_scope_lines = [f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]
+    from hackbot.surfaces.web import spa_analyzer
+
+    capped_sinks, omitted_sinks = spa_analyzer.cap_sink_tags(sinks)
+    sinks_preview = ", ".join(f"`{s}`" for s in capped_sinks) or "*(none observed)*"
+    if omitted_sinks > 0:
+        sinks_preview += f" *(+{omitted_sinks} omitted by per-file/per-category caps — see `evidence-index.json`)*"
+
     sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
@@ -223,7 +239,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **HTML Forms ({len(forms_list)}):** {forms_preview} *(full details in `<shared>/site-repo/api/forms.json` or `hb evidence-index forms`)*",
         f"- **Captured Pages ({len(captured_pages)}):** {pages_preview} *(read directly from `<shared>/site-repo/pages/` or `hb evidence-index pages`)*",
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
-        f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
+        f"- **JS Sinks ({len(sinks)}):** {sinks_preview}",
+        f"- **Offline Secrets & WASM:** `secrets_count={secrets_count}` | **WASM Decompiled ({len(wasm_decompiled)}):** {', '.join(f'`{w}`' for w in wasm_decompiled) or '*(none)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
     ]
     sec4_5_lines: list[str] = [
@@ -378,14 +395,15 @@ class WebSurfaceDriver:
             return False
         orch.launcher.prepare(target_id)
         orch.store.set_target_status(target_id, "scouting")
-        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).start_target(orch, target_id)
         orch.store.append_event("target_started", {"target_id": target_id, "surface_type": str(t["surface_type"])})
         return True
 
     def dispatch_target(self, orch: Any, target_id: str) -> None:
         from hackbot.variants import resolve_web_variant
 
-        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+        t = orch.store.get_target(target_id)
+        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).dispatch_target(orch, target_id)
 
     def resume_target(self, orch: Any, target_id: str) -> bool:
         t = orch.store.get_target(target_id)
@@ -494,6 +512,8 @@ class WebSurfaceDriver:
         base_text: str,
         work_path: Path | None,
         notes_path: Path,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web import pipeline as web_pipe
 
@@ -529,7 +549,7 @@ class WebSurfaceDriver:
                 pol, policy_file=policy_file if policy_ok else None
             )
 
-        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
+        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]), cap_token=cap_token)
         if role_opts.get("allow_live_web_tools") is False:
             # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
             sandbox["allowNetwork"] = False
@@ -596,6 +616,7 @@ class WebSurfaceDriver:
             target_id,
             port=0,
             allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
+            upstream_transport=orch.cfg.upstream_transport(),
             notifier=getattr(orch, "notifier", None),
         )
         await proxy.start()
@@ -699,7 +720,7 @@ class WebSurfaceDriver:
         now = parse_iso_ts(utc_now_iso()).timestamp()
         wrapup_s = float(getattr(orch.cfg, "paused_proxy_wrapup_seconds", 300.0))
         t = orch.store.get_target(target_id)
-        if t is None or t["status"] == "done":
+        if t is None or t["status"] in ("done", "archived"):
             orch._proxy_wrapup_deadlines.pop(target_id, None)
             proxy = orch._web_proxies.pop(target_id, None)
             if proxy is not None:
@@ -834,6 +855,8 @@ class WebSurfaceDriver:
         freshness_tier: str | None = kwargs.get("freshness_tier")
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
         program_id: str | None = kwargs.get("program_id")
+        raw_variant: str | None = kwargs.get("variant")
+        explicit_variant = normalize_web_variant(raw_variant) if raw_variant is not None and str(raw_variant).strip() else None
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
         operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
@@ -1032,12 +1055,21 @@ class WebSurfaceDriver:
                 freshness_tier=target_freshness,
                 ev_score=target_ev,
                 ev_pinned=target_ev_pinned,
+                web_variant=explicit_variant,
                 updated_at=now,
             )
         )
+        resolved_variant = explicit_variant or resolve_target_web_variant(None, cfg)
         store.append_event(
             "operator",
-            {"title": "You added a web target", "target_id": tid, "program_id": pid, "platform": db_plat, "anti_ai_status": anti_ai},
+            {
+                "title": "You added a web target",
+                "target_id": tid,
+                "program_id": pid,
+                "platform": db_plat,
+                "anti_ai_status": anti_ai,
+                "web_variant": resolved_variant,
+            },
         )
         out: dict[str, Any] = {
             "ok": True,
@@ -1052,6 +1084,8 @@ class WebSurfaceDriver:
             "ev_pinned": bool(target_ev_pinned),
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
+            "web_variant": resolved_variant,
+            "web_variant_label": web_variant_label(resolved_variant),
         }
         warnings: list[str] = []
         if imported_meta is not None:
@@ -1067,6 +1101,56 @@ class WebSurfaceDriver:
         if warnings:
             out["warnings"] = warnings
         return out
+
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        """Validate updated web scope via `ScopeChecker` and re-run `intake.classify_anti_ai` (fail-closed on `prohibited`)."""
+        del target
+        from hackbot.surfaces.web import intake, scope as scope_mod
+
+        validated = dict(scope)
+        in_scope = [str(u).strip() for u in (validated.get("include") or []) if str(u).strip()]
+        if not in_scope:
+            raise ValueError("web target requires at least one in-scope --url")
+        validated["include"] = scope_mod.validate_scope_entries(in_scope, kind="include")
+        validated["exclude"] = scope_mod.validate_scope_entries(
+            [str(e).strip() for e in (validated.get("exclude") or []) if str(e).strip()],
+            kind="exclude",
+        )
+        validated.setdefault("blocked_paths", [])
+
+        if policy_text is not None:
+            new_policy_text = policy_text
+            new_anti_ai, anti_ai_hits = intake.classify_anti_ai(new_policy_text)
+        else:
+            new_policy_text = str(program["policy_text"] or "")
+            classified_status, classified_hits = intake.classify_anti_ai(new_policy_text)
+            new_anti_ai, anti_ai_hits = intake.merge_anti_ai_status(
+                (str(program["anti_ai_status"] or "unknown").strip().lower(), []),
+                (classified_status, classified_hits),
+            )
+        if new_anti_ai == "prohibited":
+            raise ValueError(
+                f"program {program['handle']!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
+            )
+
+        scope_json = json.dumps(validated, sort_keys=True)
+        approved_scope_hash = compute_scope_hash(validated)
+        # Validate full ScopeChecker construction before persisting any change.
+        scope_mod.ScopeChecker(
+            scope_json,
+            approved_scope_hash,
+            anti_ai_status=new_anti_ai,
+            allow_local_fixture=bool(getattr(cfg, "allow_local_fixture_scope", False)),
+        )
+        return validated, new_policy_text, new_anti_ai
 
     def make_submitter(self, cfg: "HackbotConfig") -> Any:
         from hackbot.surfaces.web.browse import BountyChromeSubmitter
@@ -1115,6 +1199,8 @@ class WebSurfaceDriver:
         target_id: str,
         role: str,
         run_id: str | None = None,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
@@ -1129,7 +1215,7 @@ class WebSurfaceDriver:
         if live_web_role:
             from hackbot.variants import resolve_web_variant
 
-            opts = resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+            opts = resolve_web_variant(resolve_target_web_variant(t, cfg)).role_options(
                 cfg, store, run={"role": role, "target_id": target_id}, target=t
             ) or {}
             if opts.get("allow_live_web_tools") is False:
@@ -1140,6 +1226,7 @@ class WebSurfaceDriver:
         shared_dir = self._shared_dir(cfg, t, target_id)
         shared = str(shared_dir)
         proxy_invalid_reason = ""
+        raw_proxy_url = ""
         if live_web_role:
             from hackbot.surfaces.web.proxy import (
                 probe_proxy_socket_sync,
@@ -1170,7 +1257,13 @@ class WebSurfaceDriver:
                     else:
                         if validated_sock is not None:
                             out["proxySocketPath"] = str(validated_sock)
-                        out["proxyUrl"] = raw_url
+                        raw_proxy_url = raw_url
+                        if run_id and "://" in raw_url and "@" not in raw_url:
+                            scheme, rest = raw_url.split("://", 1)
+                            cred = f"{run_id}:{cap_token}" if cap_token else run_id
+                            out["proxyUrl"] = f"{scheme}://{cred}@{rest}"
+                        else:
+                            out["proxyUrl"] = raw_url
                         if validated_ca is not None:
                             out["proxyCaFile"] = str(validated_ca)
                         if pdata.get("allow_local_fixture_scope"):
@@ -1181,16 +1274,15 @@ class WebSurfaceDriver:
             # Fail closed: never launch a live web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress or TCP-only fallback).
             proxy_socket = str(out.get("proxySocketPath") or "").strip()
-            proxy_url = str(out.get("proxyUrl") or "").strip()
-            if not proxy_url or not proxy_socket:
+            if not raw_proxy_url or not proxy_socket:
                 detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
                 raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state/socket for target {target_id}{detail} (refusing direct egress)")
             alive, reason = probe_proxy_socket_sync(proxy_socket)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy socket {proxy_socket} for target {target_id} is not reachable ({reason})")
-            alive, reason = probe_proxy_url_sync(proxy_url)
+            alive, reason = probe_proxy_url_sync(raw_proxy_url)
             if not alive:
-                raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
+                raise RuntimeError(f"web_proxy_dead: scope proxy {raw_proxy_url} for target {target_id} is not reachable ({reason})")
         notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
@@ -1203,8 +1295,8 @@ class WebSurfaceDriver:
             out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         else:
-            # Verifier: isolated from mutable hunter shared folder.
-            out["readOnlyRoots"] = [shared]
+            # Verifier: zero-trust isolation — NO shared/ mount.
+            out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         return out
 

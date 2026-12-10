@@ -384,20 +384,17 @@ def test_in_place_migration_from_target_scoped_sessions_and_actor_objects(tmp_pa
     raw.close()
 
     cfg = _mk_cfg(tmp_path)
-    store = HuntStore(db_path, config=cfg)
-    try:
-        # Duplicate (prg_mig, user_a) deduplicated to latest updated_at (`s_new`), visible from both siblings
-        sess = store.get_session("tgt_m1", "user_a")
-        assert sess is not None
-        assert sess["session_id"] == "s_new"
-        assert sess["program_id"] == "prg_mig"
-        assert json.loads(sess["cookies_json"]) == {"sid": "new"}
-        assert sess["status"] == "valid"
+    # Pre-v9 DB without user_version=9 fails fast on HuntStore init (no table-rebuild migrations)
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(db_path, config=cfg)
 
-        # Legacy actor_object backfilled with program_id='prg_mig' and visible from sibling tgt_m2
-        objs = store.list_actor_objects("tgt_m2")
-        assert len(objs) == 1
-        assert objs[0]["obj_id"] == "obj_1"
-        assert objs[0]["program_id"] == "prg_mig"
+    # Fresh v9 HuntStore natively creates program-scoped sessions and actor_objects tables
+    fresh_db = tmp_path / "fresh_v9.db"
+    store = HuntStore(fresh_db, config=cfg)
+    try:
+        sess_ddl = store.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()[0]
+        assert "UNIQUE (program_id, actor_profile)" in sess_ddl
+        obj_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(actor_objects)")}
+        assert "program_id" in obj_cols
     finally:
         store.close()

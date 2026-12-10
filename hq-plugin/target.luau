@@ -13,6 +13,7 @@ local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
 local Switch = require("@ds/switch")
 local Tabs = require("@ds/tabs")
+local TextArea = require("@ds/text_area")
 local TextField = require("@ds/text_field")
 local Tile = require("@ds/tile")
 local status = require("@ds/status")
@@ -59,15 +60,49 @@ return function(zeron: any, hb: any, P: any): any
 		local busy = ui.use_state(false)
 		local exporting = ui.use_state(false)
 		local over = ui.use_state(nil :: any)
+		local urls_text = ui.use_state("")
+		local excludes_text = ui.use_state("")
+		local headers_text = ui.use_state("")
+		local max_rps_text = ui.use_state("0.8")
+		local policy_text = ui.use_state("")
+		local settings_synced = ui.use_state(false)
+		local confirm_delete = ui.use_state(false)
 		local expanded_actor = ui.use_state(nil :: string?)
 		local cookies_in = ui.use_state("")
 		local header_in = ui.use_state("")
 		local merge_in = ui.use_state(true)
 		local auto_opened_sessions = false
+
+		local function format_headers(hdrs: any): string
+			if type(hdrs) ~= "table" then
+				return ""
+			end
+			local lines: { string } = {}
+			for k, v in hdrs do
+				table.insert(lines, `{tostring(k)}: {tostring(v)}`)
+			end
+			table.sort(lines)
+			return table.concat(lines, "\n")
+		end
+
+		local function sync_settings_from(data: any)
+			local scope = if type(data.scope) == "table" then data.scope else {}
+			local inc = if type(scope.include) == "table" then scope.include else {}
+			local exc = if type(scope.exclude) == "table" then scope.exclude else {}
+			urls_text:set(table.concat(inc, "\n"))
+			excludes_text:set(table.concat(exc, "\n"))
+			headers_text:set(format_headers(data.required_headers))
+			max_rps_text:set(tostring(data.max_rps or 0.8))
+			policy_text:set(tostring(data.policy_text or ""))
+			settings_synced:set(true)
+		end
 		local function load()
 			hb({ "hq", "target", props.id }, function(data: any, why: string?)
 				if data then
 					d:set(data)
+					if not settings_synced:peek() then
+						sync_settings_from(data)
+					end
 					if not auto_opened_sessions and type(data.sessions) == "table" then
 						for _, s in data.sessions do
 							if s.status == "expired" or s.jwt_expired == true then
@@ -566,7 +601,17 @@ return function(zeron: any, hb: any, P: any): any
 				if not x then
 					return ""
 				end
-				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.hunting == true}|{x.hq_paused == true}`
+				local rel = x.relay
+				local rkey = if type(rel) == "table"
+					then `{rel.current_wave or 0}/{rel.max_waves or 2}:{rel.wave_state or ""}:{rel.model or ""}:{rel.handoff_reason or ""}:{rel.completed_waves or 0}:{#(rel.waves or {})}`
+					else ""
+				local active_agents = 0
+				for _, a in (x.agents or {}) do
+					if a.status == "running" then
+						active_agents += 1
+					end
+				end
+				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.hunting == true}|{x.hq_paused == true}|{active_agents}|{x.web_variant or ""}|{rkey}`
 			end, function(key: string): Node
 				local x = d:peek()
 				if not x then
@@ -575,6 +620,82 @@ return function(zeron: any, hb: any, P: any): any
 				local s = x.scout
 				local is_web = x.surface == "web"
 				local rows: { Node } = {}
+				if x.surface == "web" then
+					local vlabel = x.web_variant_label or x.web_variant or "Solo"
+					local has_active_run = false
+					for _, a in (x.agents or {}) do
+						if a.status == "running" then
+							has_active_run = true
+							break
+						end
+					end
+					local is_mid_run = has_active_run or x.status == "scouting" or x.status == "verifying" or x.status == "chaining"
+					local is_paused = x.status == "paused" or x.hq_paused == true
+					local is_resting = not (x.hunting == true)
+					local can_switch = (not is_mid_run) or is_paused or (is_resting and not has_active_run)
+					local vbuttons: { Node } = {}
+					for _, v in (x.web_variants or {}) do
+						local active = v.name == x.web_variant
+						table.insert(vbuttons, Button {
+							v.label or v.name,
+							tone = if active then "primary" else "secondary",
+							size = "sm",
+							disabled = active or not can_switch,
+							busy = is_busy,
+							on_click = function()
+								if not active and can_switch then
+									act({ "hq", "variant", props.id, v.name }, `Switched strategy to {v.label or v.name}`)
+								end
+							end,
+						})
+					end
+					table.insert(rows, Settings.Row {
+						label = "Web strategy",
+						description = if can_switch then (x.web_variant or "") else `{x.web_variant or ""} — rest or pause before switching`,
+						badge = Badge { vlabel, tone = "info" },
+						control = if #vbuttons > 0 then ui.row { gap = "$space.2", items = "center", flex_wrap = true, table.unpack(vbuttons) } else nil,
+					})
+					if type(x.relay) == "table" then
+						local rel = x.relay
+						local rparts: { string } = {}
+						if type(rel.model) == "string" and rel.model ~= "" then
+							table.insert(rparts, rel.model)
+						end
+						if type(rel.handoff_reason) == "string" and rel.handoff_reason ~= "" then
+							table.insert(rparts, rel.handoff_reason)
+						end
+						local done_n = tonumber(rel.completed_waves) or 0
+						if done_n > 0 then
+							table.insert(rparts, `{P.count(done_n, "wave")} completed`)
+						end
+						table.insert(rows, Settings.Row {
+							label = if (rel.current_wave or 0) > 0
+								then `Relay wave {rel.current_wave} of {rel.max_waves or 2}`
+								else "Relay waves",
+							description = if #rparts > 0 then P.join(rparts) else "Waiting for Wave 1",
+							badge = Badge { `Wave {rel.current_wave or 0}/{rel.max_waves or 2}`, tone = "info" },
+						})
+						if type(rel.waves) == "table" and #rel.waves > 0 then
+							local hist: { string } = {}
+							for _, w in rel.waves do
+								local wparts: { string } = { `Wave {w.wave or 0}` }
+								if type(w.model) == "string" and w.model ~= "" then
+									table.insert(wparts, w.model)
+								end
+								if type(w.handoff_reason) == "string" and w.handoff_reason ~= "" then
+									table.insert(wparts, w.handoff_reason)
+								end
+								table.insert(wparts, if w.completed then "done" else "active")
+								table.insert(hist, P.join(wparts))
+							end
+							table.insert(rows, Settings.Row {
+								label = "Wave history",
+								stacked = true,
+								control = Text { table.concat(hist, "\n"), literal = true, style = "mono", tone = "secondary", wrap = true },
+							})
+						end
+					end
+				end
 				if s.ended == nil then
 					table.insert(rows, Settings.Row {
 						label = if x.status == "scouting" or x.status == "chaining"
@@ -942,6 +1063,222 @@ return function(zeron: any, hb: any, P: any): any
 			}
 		end
 
+		local function split_lines(raw: string): { string }
+			local out: { string } = {}
+			for line in string.gmatch(raw, "[^\r\n]+") do
+				local trimmed = string.match(line, "^%s*(.-)%s*$") or ""
+				if trimmed ~= "" then
+					table.insert(out, trimmed)
+				end
+			end
+			return out
+		end
+
+		local function save_settings()
+			if busy:peek() then
+				return
+			end
+			local args: { string } = { "hq", "edit", props.id }
+			local x = d:peek()
+			local urls = split_lines(urls_text:peek())
+			if x and x.surface == "web" and #urls == 0 then
+				zeron.toast("Web targets need at least one in-scope URL")
+				return
+			end
+			for _, u in urls do
+				table.insert(args, "--url")
+				table.insert(args, u)
+			end
+			local excludes = split_lines(excludes_text:peek())
+			if #excludes == 0 then
+				table.insert(args, "--clear-excludes")
+			else
+				for _, e in excludes do
+					table.insert(args, "--exclude")
+					table.insert(args, e)
+				end
+			end
+			local hdrs = split_lines(headers_text:peek())
+			if #hdrs == 0 then
+				table.insert(args, "--clear-headers")
+			else
+				for _, h in hdrs do
+					table.insert(args, "-H")
+					table.insert(args, h)
+				end
+			end
+			local rps = string.match(max_rps_text:peek(), "^%s*(.-)%s*$") or ""
+			if rps ~= "" then
+				table.insert(args, "--max-rps")
+				table.insert(args, rps)
+			end
+			table.insert(args, "--policy-text")
+			table.insert(args, policy_text:peek())
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					settings_synced:set(false)
+					zeron.toast("Target settings saved")
+					load()
+					props.changed()
+				else
+					zeron.toast(why or "Couldn't save settings")
+				end
+			end)
+		end
+
+		local function delete_target_now()
+			if busy:peek() then
+				return
+			end
+			busy:set(true)
+			hb({ "hq", "delete", props.id }, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					confirm_delete:set(false)
+					zeron.toast("Target deleted")
+					props.changed()
+					props.back()
+				else
+					zeron.toast(why or "Couldn't delete target")
+				end
+			end)
+		end
+
+		local function settings_tab(): Node
+			return ui.column {
+				w_full = true,
+				gap = "$space.6",
+				Settings.Section {
+					title = "Scope & rate limits",
+					description = "Changes apply live to any running web proxy within 2 seconds.",
+					Settings.Group {
+						Settings.Row {
+							label = "In-scope URLs",
+							description = "One base URL or domain per line",
+							stacked = true,
+							control = TextArea { value = urls_text, placeholder = "https://app.example.com", rows = 3, w_full = true },
+						},
+						Settings.Row {
+							label = "Excluded hosts or paths",
+							description = "One out-of-scope pattern per line",
+							stacked = true,
+							control = TextArea { value = excludes_text, placeholder = "https://app.example.com/logout", rows = 2, w_full = true },
+						},
+						Settings.Row {
+							label = "Required safe-harbor headers",
+							description = "One 'Header: Value' pair per line",
+							stacked = true,
+							control = TextArea { value = headers_text, placeholder = "X-Bug-Bounty: researcher", rows = 2, w_full = true },
+						},
+						Settings.Row {
+							label = "Max RPS",
+							description = "Per-host rate ceiling (0.05 to 10.0)",
+							control = TextField { value = max_rps_text, placeholder = "0.8", w = 100 },
+						},
+						Settings.Row {
+							label = "Policy text",
+							description = "Program rules checked for AI/automation restrictions",
+							stacked = true,
+							control = TextArea { value = policy_text, placeholder = "Program scope and rules", rows = 3, w_full = true },
+						},
+						Settings.Row {
+							label = "Save configuration",
+							description = "Updates scope hash and hot-reloads the web proxy",
+							control = Button {
+								"Save changes",
+								id = "hackbot-hq-target-save",
+								tone = "primary",
+								size = "sm",
+								busy = is_busy,
+								on_click = save_settings,
+							},
+						},
+					},
+				},
+				Settings.Section {
+					title = "Lifecycle",
+					Settings.Group {
+						Settings.Row {
+							label = function(): string
+								local x = d:get()
+								return if x and x.status == "archived" then "Unarchive target" else "Archive target"
+							end,
+							description = function(): string
+								local x = d:get()
+								return if x and x.status == "archived"
+									then "Restore this target to the active Targets list"
+									else "Stop hunting, close any active proxy, and hide from the default target list"
+							end,
+							control = ui.switch(function(): string
+								local x = d:get()
+								return if x and x.status == "archived" then "archived" else "active"
+							end, {
+								archived = Button {
+									"Unarchive",
+									id = "hackbot-hq-target-unarchive",
+									tone = "secondary",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										act({ "hq", "unarchive", props.id }, "Target restored")
+									end,
+								},
+								active = Button {
+									"Archive",
+									id = "hackbot-hq-target-archive",
+									tone = "secondary",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										act({ "hq", "archive", props.id }, "Target archived")
+									end,
+								},
+							}),
+						},
+						Settings.Row {
+							label = "Delete target",
+							description = "Permanently removes this target and all candidates, verdicts, sessions, and observations",
+							control = ui.switch(function(): string
+								return if confirm_delete:get() then "confirm" else "idle"
+							end, {
+								idle = Button {
+									"Delete",
+									id = "hackbot-hq-target-delete",
+									tone = "secondary",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										confirm_delete:set(true)
+									end,
+								},
+								confirm = ui.row {
+									gap = "$space.2",
+									Button {
+										"Confirm delete",
+										id = "hackbot-hq-target-delete-confirm",
+										tone = "danger",
+										size = "sm",
+										busy = is_busy,
+										on_click = delete_target_now,
+									},
+									Button {
+										"Cancel",
+										tone = "ghost",
+										size = "sm",
+										on_click = function()
+											confirm_delete:set(false)
+										end,
+									},
+								},
+							}),
+						},
+					},
+				},
+			}
+		end
+
 		return P.page(
 			props.width,
 			ui.column {
@@ -970,7 +1307,21 @@ return function(zeron: any, hb: any, P: any): any
 								elseif not hunting then "Resting"
 								elseif hq_paused then "HQ paused"
 								else st or ""
-							return P.join { r.about or "", state }
+							local parts: { string } = {}
+							if type(r.about) == "string" and r.about ~= "" then
+								table.insert(parts, r.about)
+							end
+							local vlabel = if x and type(x.web_variant_label) == "string" and x.web_variant_label ~= ""
+								then x.web_variant_label
+								elseif type(r.web_variant_label) == "string" and r.web_variant_label ~= "" then r.web_variant_label
+								else nil
+							if vlabel then
+								table.insert(parts, vlabel)
+							end
+							if state ~= "" then
+								table.insert(parts, state)
+							end
+							return P.join(parts)
 						end),
 					},
 					Button {
@@ -984,13 +1335,28 @@ return function(zeron: any, hb: any, P: any): any
 						end,
 					},
 					ui.switch(function(): string
+						local r = row()
 						local x = d:get()
-						if (x and x.status == "paused") or row().status == "paused" then
+						local st = if x then x.status else r.status
+						if st == "archived" then
+							return "archived"
+						end
+						if st == "paused" then
 							return "paused"
 						end
-						local hunting = if x and x.hunting ~= nil then x.hunting else row().hunting
+						local hunting = if x and x.hunting ~= nil then x.hunting else r.hunting
 						return if hunting then "on" else "off"
 					end, {
+						archived = Button {
+							"Unarchive",
+							id = "hackbot-hq-target-header-unarchive",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "unarchive", props.id }, "Target restored")
+							end,
+						},
 						paused = Button {
 							"Resume",
 							id = "hackbot-hq-target-resume",
@@ -1114,6 +1480,7 @@ return function(zeron: any, hb: any, P: any): any
 						{ value = "sessions", label = "Sessions", count = function(): number
 							return #sessions:get()
 						end },
+						{ value = "settings", label = "Settings" },
 					},
 					rule = true,
 				},
@@ -1126,6 +1493,8 @@ return function(zeron: any, hb: any, P: any): any
 						return EmptyState { icon = "danger-triangle", title = "Can't read this target", body = err:peek() or "", size = "sm", action = { label = "Try again", on_click = load } }
 					elseif kind == "sessions" then
 						return sessions_tab()
+					elseif kind == "settings" then
+						return settings_tab()
 					elseif kind == "learned" then
 						return learned_tab()
 					elseif kind == "agents" then

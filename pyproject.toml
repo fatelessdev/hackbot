@@ -16,6 +16,7 @@ dependencies = [
   "httpx>=0.27",
   "pyjwt>=2.8",
   "pyyaml>=6.0",
+  "socksio>=1.0",
   "websockets>=12.0",
 ]
 
@@ -32,6 +33,9 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["hackbot*"]
+
+[tool.setuptools.package-data]
+hackbot = ["surfaces/web/ast_grep_rules/*.yml", "surfaces/web/ast_grep_rules/rules/*.yml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

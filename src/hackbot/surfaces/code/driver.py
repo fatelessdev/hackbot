@@ -208,8 +208,10 @@ class CodeSurfaceDriver:
         base_text: str,
         work_path: Path | None,
         notes_path: Path,
+        *,
+        cap_token: str | None = None,
     ) -> dict[str, Any]:
-        del target, work_path, notes_path
+        del target, work_path, notes_path, cap_token
         tid = str(run["target_id"])
         role = str(run["role"])
         sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
@@ -258,6 +260,20 @@ class CodeSurfaceDriver:
     def prompt_doc(self, role: str) -> str:
         del role
         return "docs/specs/prompts.md"
+
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        del cfg, target
+        new_policy_text = policy_text if policy_text is not None else str(program["policy_text"] or "")
+        new_anti_ai = str(program["anti_ai_status"] or "unknown").strip().lower()
+        return dict(scope), new_policy_text, new_anti_ai
 
     def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
         repo = Path(kwargs["repo"]).expanduser().resolve()

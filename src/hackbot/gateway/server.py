@@ -25,7 +25,23 @@ import httpx
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.flows import (
+    build_curl_command,
+    build_har_archive,
+    format_headers_text,
+    load_raw_flow,
+    normalize_raw_flow,
+)
+from hackbot.core.models import (
+    CLOSURE_FACT_KINDS,
+    FACT_KINDS,
+    ActorObject,
+    Fact,
+    Observation,
+    ProjectionContext,
+    is_anti_ai_eligible,
+    normalize_fact_kind,
+)
 from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.notify import dispatch_webhooks_async
 from hackbot.core.redact import (
@@ -33,6 +49,7 @@ from hackbot.core.redact import (
     redact_body_text,
     redact_data,
     redact_headers,
+    redact_text,
     redact_url,
 )
 from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
@@ -44,7 +61,7 @@ from hackbot.gateway.http_pool import (
     format_curl_resolve_pin,
     resolve_and_verify_ips,
 )
-from hackbot.gateway.ops import _NETWORK_SYNC_OPS, LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
+from hackbot.gateway.ops import _NETWORK_SYNC_OPS, LIVE_NETWORK_OPS, ROLE_OPS, ROLE_PROJECTIONS, V7Ops
 
 
 def _surface_module(surface: str, submodule: str) -> Any:
@@ -59,6 +76,7 @@ from hackbot.core.util import (
     canonical_path_shape,
     hash_cap_token,
     new_ulid,
+    parse_cap_token_claims,
     safe_json_dumps,
     safe_json_loads,
     sha256_text,
@@ -100,6 +118,18 @@ from hackbot.runtime.sessions import (
     normalize_session_credentials,
     set_session as _svc_set_session,
 )
+
+
+def read_gzipped_flow_json(flow_file_ref: str | Path) -> dict[str, Any]:
+    """Read and parse a gzipped JSON flow file from disk."""
+    fpath = Path(str(flow_file_ref))
+    if not fpath.is_file():
+        raise FileNotFoundError(f"flow file missing: {fpath}")
+    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+        raw = json.loads(gz.read())
+    if not isinstance(raw, dict):
+        raise ValueError(f"flow file {fpath} did not contain a JSON object")
+    return raw
 
 
 _WAF_HOST_MARKERS = (
@@ -391,7 +421,7 @@ class GatewayHandler(V7Ops):
         self.store = store
         self.config = config or store.config
         # Separate fast SQLite metadata RPCs from slow rate-limited network/I/O workflows so sleeping sweeps,
-        # probes, or crawls never starve `status`, `fact_list`, `obs_*`, `candidate*`, or `verdict` calls.
+        # probes, or crawls never starve `status`, `fact`, `obs`, `candidate`, or `verdict` calls.
         # Each store write is serialized by HuntStore's RLock, and RateAndWafGuard takes its own lock.
         fast_workers = max(1, int(self.config.gateway_fast_workers))
         network_workers = max(1, int(self.config.gateway_network_workers))
@@ -423,7 +453,12 @@ class GatewayHandler(V7Ops):
             resolver=lambda *a, **kw: self.dns_resolver(*a, **kw),
             clock=clock,
         )
-        self._http_pool = GatewayHttpPool(dns_cache=self._dns_cache, allow_local_fixture_scope=allow_local_fixture_scope, clock=clock)
+        self._http_pool = GatewayHttpPool(
+            dns_cache=self._dns_cache,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
+            clock=clock,
+        )
         self._native_exec = subprocess_runner is None
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
@@ -474,6 +509,7 @@ class GatewayHandler(V7Ops):
             timeout_s=self.config.http_timeout_seconds,
             resolved_ips=resolved_ips,
             allow_local_fixture_scope=self.allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
         )
 
     def _authenticate(self, raw_token: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -484,7 +520,35 @@ class GatewayHandler(V7Ops):
             return None, "invalid capability token"
         if str(row["status"]) not in ("queued", "running"):
             return None, f"inactive run status={row['status']}"
-        return dict(row), None
+        run_dict = dict(row)
+        role = str(run_dict["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        base_ops = proj.allowed_ops if proj is not None else frozenset()
+        claims = parse_cap_token_claims(raw_token)
+        wave_epoch = max(1, int(run_dict.get("wave_epoch") or 1), int(run_dict.get("wave") or 1))
+        cand_id = int(run_dict["current_cand_id"]) if run_dict.get("current_cand_id") is not None else None
+        allowed_ops = base_ops
+        if claims is not None:
+            c_rid = claims.get("run_id")
+            if c_rid and str(c_rid) != str(run_dict["run_id"]):
+                return None, "capability token run_id mismatch"
+            c_role = claims.get("role")
+            if c_role and str(c_role) != role:
+                return None, "capability token role mismatch"
+            if claims.get("wave_epoch") is not None:
+                wave_epoch = max(1, int(claims["wave_epoch"]))
+            if claims.get("cand_id") is not None and cand_id is None:
+                cand_id = int(claims["cand_id"])
+            if isinstance(claims.get("allowed_ops"), list):
+                allowed_ops = base_ops & frozenset(str(o) for o in claims["allowed_ops"])
+        run_dict["_cap"] = ProjectionContext(
+            run_id=str(run_dict["run_id"]),
+            role=role,
+            wave_epoch=wave_epoch,
+            cand_id=cand_id,
+            allowed_ops=allowed_ops,
+        )
+        return run_dict, None
 
     def _scope_checker_for_target(self, target_id: str) -> tuple[dict[str, Any], dict[str, Any], ScopeChecker]:
         t = self.store.get_target(target_id)
@@ -511,11 +575,12 @@ class GatewayHandler(V7Ops):
         """Merge the program's required (safe-harbor) headers with the actor's stored session (cookies / JWT /
         headers). Returns ``(headers, expired_error)``; ``expired_error`` is set when the actor's session is expired.
         Caller-supplied ``extra_headers`` never override the program's required safe-harbor marks."""
+        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
         headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
         sess = self.store.get_session(target_id, actor)
         if sess:
             sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired":
+            if sess_status == "expired" and not has_auth_override:
                 return headers, f"session_expired: actor {actor!r} session is expired (refresh before retrying)"
             headers.update(safe_json_loads(sess["headers_json"], {}))
             cookies = safe_json_loads(sess["cookies_json"], {})
@@ -532,6 +597,57 @@ class GatewayHandler(V7Ops):
                 headers[k] = v
         return headers, None
 
+    def _read_flow_json(self, flow_file_ref: Any, *, raise_on_error: bool = False) -> dict[str, Any] | None:
+        if not flow_file_ref:
+            if raise_on_error:
+                raise FileNotFoundError("flow file ref is empty")
+            return None
+        try:
+            return read_gzipped_flow_json(flow_file_ref)
+        except (OSError, ValueError):
+            if raise_on_error:
+                raise
+            return None
+
+    def _execute_paced_http(
+        self,
+        run: dict[str, Any],
+        target_id: str,
+        actor: str,
+        method: str,
+        url: str,
+        body: str | None = None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a scoped HTTP request with single-retry pacing on normal ``host_rate_limit`` spacing."""
+        res = self._execute_scoped_http(
+            run,
+            target_id,
+            actor,
+            method,
+            url,
+            body,
+            extra_headers=extra_headers,
+            follow_redirects=follow_redirects,
+        )
+        if res.get("ok") is False and res.get("error") == "host_rate_limit":
+            wait_s = float(res.get("retry_after_s") or 0.0)
+            if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
+                time.sleep(wait_s + 0.05)
+                res = self._execute_scoped_http(
+                    run,
+                    target_id,
+                    actor,
+                    method,
+                    url,
+                    body,
+                    extra_headers=extra_headers,
+                    follow_redirects=follow_redirects,
+                )
+        return res
+
     def _preflight(self, payload: Any) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         """Return ``(op, run, early_response)``; *early_response* ends the request when set."""
         if not isinstance(payload, dict):
@@ -547,6 +663,7 @@ class GatewayHandler(V7Ops):
             self.store.append_event("auth_denied", {"op": op, "error": auth_err})
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
+        cap = run.get("_cap")
         sid = payload.get("session_id")
         if sid is not None and sid != "":
             if not isinstance(sid, str) or not is_valid_session_id(sid):
@@ -556,7 +673,20 @@ class GatewayHandler(V7Ops):
             sid = None
         title = payload.get("session_title")
         run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), sid, str(title) if title else None))
-        if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
+        role = str(run["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        if isinstance(cap, ProjectionContext) and cap.role == role:
+            run["_cap"] = cap
+        else:
+            run["_cap"] = ProjectionContext(
+                run_id=str(run["run_id"]),
+                role=role,
+                wave_epoch=max(1, int(run.get("wave_epoch") or 1), int(run.get("wave") or 1)),
+                cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
+                allowed_ops=proj.allowed_ops if proj is not None else frozenset(),
+            )
+        eff_cap: ProjectionContext = run["_cap"]
+        if op not in eff_cap.allowed_ops:
             log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
             return op, run, {"ok": False, "error": f"op {op!r} isn't open to the {run['role']} role"}
@@ -675,24 +805,10 @@ class GatewayHandler(V7Ops):
                 return self._op_crawl(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
-            if op == "obs_get":
-                return self._op_obs(run, {**payload, "action": "get"})
-            if op == "obs_list":
-                return self._op_obs(run, {**payload, "action": "list"})
-            if op == "obs_jwt":
-                return self._op_obs(run, {**payload, "action": "jwt"})
             if op == "fact":
                 return self._op_fact(run, payload)
-            if op == "fact_add":
-                return self._op_fact(run, {**payload, "action": "add", "fact_kind": payload.get("kind") or payload.get("fact_kind") or "architecture", "summary": payload.get("text") or payload.get("summary") or ""})
-            if op == "fact_list":
-                return self._op_fact(run, {**payload, "action": "list"})
             if op == "obj":
                 return self._op_obj(run, payload)
-            if op == "obj_add":
-                return self._op_obj(run, {**payload, "action": "add", "canary_token": payload.get("canary") or payload.get("canary_token"), "read_verify_flow_id": payload.get("flow_id") or payload.get("read_verify_flow_id")})
-            if op == "obj_list":
-                return self._op_obj(run, {**payload, "action": "list"})
             if op == "session_list":
                 return self._op_session_list(run, payload)
             if op == "session_set":
@@ -711,6 +827,8 @@ class GatewayHandler(V7Ops):
                 return self._op_jwt(run, payload)
             if op == "proto":
                 return self._op_proto(run, payload)
+            if op == "oracle_replay":
+                return self._op_oracle_replay(run, payload)
             return {"ok": False, "error": f"unknown op {op!r}"}
         except Exception as exc:
             log.error("gateway_error op=%s run=%s: %s", op, run["run_id"], exc)
@@ -758,26 +876,10 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
 
         has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
-        headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
+        headers, expired_err = self.assemble_session_headers(prog, target_id, actor, extra_headers)
+        if expired_err:
+            return {"ok": False, "error": expired_err}
         sess = self.store.get_session(target_id, actor)
-        if sess:
-            sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired" and not has_auth_override:
-                return {"ok": False, "error": f"session_expired: actor {actor!r} session is expired (refresh before retrying)"}
-            headers.update(safe_json_loads(sess["headers_json"], {}))
-            cookies = safe_json_loads(sess["cookies_json"], {})
-            if cookies and "Cookie" not in headers:
-                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
-            if sess["jwt_raw"] and "Authorization" not in headers:
-                headers["Authorization"] = f"Bearer {sess['jwt_raw']}"
-        if extra_headers:
-            # Case-blind, and never over the program's required headers (its safe-harbor marks).
-            required = {k.lower() for k in safe_json_loads(prog.get("required_headers_json"), {})}
-            for k, v in extra_headers.items():
-                if k.lower() in required:
-                    continue
-                headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
-                headers[k] = v
 
         # Every hop (including the first) is DNS-checked; every redirect hop is
         # re-checked against scope, the rate/WAF guard, and the request budget.
@@ -788,7 +890,7 @@ class GatewayHandler(V7Ops):
         req_t0 = time.perf_counter()
         while True:
             resolved_ips: list[str] | None = None
-            if not self.allow_local_fixture_scope:
+            if not self.allow_local_fixture_scope and not self.config.upstream_transport().uses_remote_proxy_dns:
                 try:
                     _, _, resolved_ips = self._dns_cache.resolve_url(cur_url, allow_local_fixture_scope=False)
                 except OSError as exc:
@@ -1034,10 +1136,8 @@ class GatewayHandler(V7Ops):
             obs = self.store.get_observation(str(flow_id))
             if not obs or str(obs["target_id"]) != tid:
                 return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
-            fpath = Path(str(obs["flow_file_ref"]))
-            if fpath.exists():
-                with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-                    raw = json.loads(gz.read())
+            raw = self._read_flow_json(obs["flow_file_ref"])
+            if raw is not None:
                 url = url or str(raw.get("url") or "")
                 method = str(raw.get("method") or obs["method"] or method)
                 if req_body is None:
@@ -1083,32 +1183,16 @@ class GatewayHandler(V7Ops):
                     if low == "content-type":
                         merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
                     merged_hdrs[str(hk)] = str(hv)
-            hdrs_arg = merged_hdrs or None
-            res = self._execute_scoped_http(
+            return self._execute_paced_http(
                 run,
                 tid,
                 actor,
                 method,
                 url,
                 body_str,
-                extra_headers=hdrs_arg,
+                extra_headers=merged_hdrs or None,
                 follow_redirects=follow_redirs,
             )
-            if res.get("ok") is False and res.get("error") == "host_rate_limit":
-                wait_s = float(res.get("retry_after_s") or 0.0)
-                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
-                    time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(
-                        run,
-                        tid,
-                        actor,
-                        method,
-                        url,
-                        body_str,
-                        extra_headers=hdrs_arg,
-                        follow_redirects=follow_redirs,
-                    )
-            return res
 
         if mode in ("id_swap", "matrix", "soft404", "error-precedence", "cache-poison", "cache-deception") and not url.strip():
             return {
@@ -1287,7 +1371,7 @@ class GatewayHandler(V7Ops):
             if body is not None and not any(k.lower() == "content-type" for k in merged_hdrs):
                 if body.lstrip().startswith(("{", "[")):
                     merged_hdrs["Content-Type"] = "application/json"
-            res = self._execute_scoped_http(
+            return self._execute_paced_http(
                 run,
                 tid,
                 a,
@@ -1297,21 +1381,6 @@ class GatewayHandler(V7Ops):
                 extra_headers=merged_hdrs or None,
                 follow_redirects=False,
             )
-            if res.get("ok") is False and res.get("error") == "host_rate_limit":
-                wait_s = float(res.get("retry_after_s") or 0.0)
-                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
-                    time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(
-                        run,
-                        tid,
-                        a,
-                        m,
-                        u,
-                        body,
-                        extra_headers=merged_hdrs or None,
-                        follow_redirects=False,
-                    )
-            return res
 
         resume_id = str(payload.get("resume") or "").strip() or None
 
@@ -1655,11 +1724,12 @@ class GatewayHandler(V7Ops):
         body_only: bool = False,
         raw_headers: bool = False,
         redact_secrets: bool = False,
+        max_body: int | None = None,
+        full: bool = False,
     ) -> dict[str, Any] | None:
         row = self.store.get_observation(fid)
         if not row or row["target_id"] != tid:
             return None
-        obs_dict = dict(row)
         web_ops = _surface_module("web", "ops")
         seen_t = self._inspected_flows.setdefault(tid, set())
         if fid not in seen_t:
@@ -1668,159 +1738,97 @@ class GatewayHandler(V7Ops):
                 web_ops.record_inspected_flow(self.config.var_dir, tid, fid)
             except OSError:
                 pass
-        flow_payload: dict[str, Any] = {}
-        fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
-        max_chars = 32_768
-        raw_req_str: str | None = None
-        raw_resp_str = ""
-        actual_body_len: Any = obs_dict.get("body_len")
-        truncated = False
-        if fpath.is_file():
-            try:
-                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                    raw = json.loads(gz.read())
-                if isinstance(raw, dict):
-                    req_body = raw.get("request_body")
-                    resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                    raw_req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
-                    raw_resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
-                    actual_body_len = len(raw_resp_str.encode("utf-8"))
-                    truncated = (len(raw_resp_str) > max_chars) or (raw_req_str is not None and len(raw_req_str) > max_chars)
-                    req_hdrs = raw.get("request_headers")
-                    resp_hdrs = raw.get("response_headers") or raw.get("headers")
-                    resp_hdrs_dict = dict(resp_hdrs) if isinstance(resp_hdrs, dict) else {}
-                    if not raw_headers:
-                        resp_hdrs_dict = web_ops.strip_cdn_noise_headers(resp_hdrs_dict)
-                    flow_payload = {
-                        "ts": obs_dict.get("ts"),
-                        "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
-                        "method": raw.get("method") or obs_dict["method"],
-                        "actor": raw.get("actor") or obs_dict["actor_profile"],
-                        "status": raw.get("status", obs_dict["status"]),
-                        "body_len": actual_body_len,
-                        "source": raw.get("source") or raw.get("via"),
-                        "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
-                        "request_body": raw_req_str[:max_chars] if raw_req_str is not None else None,
-                        "response_headers": resp_hdrs_dict,
-                        "response_body": raw_resp_str[:max_chars],
-                        "body_truncated": truncated,
-                        **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
-                    }
-            except (OSError, ValueError):
-                flow_payload = {}
-        entities = safe_json_loads(obs_dict.get("entities_json"), {})
-        obs_dict.pop("flow_file_ref", None)
-        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
-        req_ct = header_get(flow_payload.get("request_headers") or {}, "content-type") if flow_payload else None
-        resp_ct = (
-            header_get(flow_payload.get("response_headers") or {}, "content-type")
-            if flow_payload
-            else obs_dict.get("content_type")
-        ) or obs_dict.get("content_type")
-        if redact_secrets:
-            if obs_dict.get("path_shape"):
-                obs_dict["path_shape"] = redact_url(str(obs_dict["path_shape"]), extra_secrets=extra_secrets)
-            entities = redact_data(entities, extra_secrets=extra_secrets)
-            if "entities_json" in obs_dict:
-                obs_dict["entities_json"] = json.dumps(entities, ensure_ascii=True)
-        if redact_secrets and flow_payload:
-            if flow_payload.get("url"):
-                flow_payload["url"] = redact_url(str(flow_payload["url"]), extra_secrets=extra_secrets)
-            flow_payload["request_headers"] = redact_headers(
-                flow_payload.get("request_headers") or {}, extra_secrets=extra_secrets
-            )
-            flow_payload["response_headers"] = redact_headers(
-                flow_payload.get("response_headers") or {}, extra_secrets=extra_secrets
-            )
-            if flow_payload.get("request_body") is not None:
-                flow_payload["request_body"] = (
-                    redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or ""
-                )[:max_chars]
-            flow_payload["response_body"] = (
-                redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or ""
-            )[:max_chars]
-            if isinstance(flow_payload.get("race_burst"), dict):
-                flow_payload["race_burst"] = redact_data(flow_payload["race_burst"], extra_secrets=extra_secrets)
-
-        if body_only:
-            out_body = (
-                (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")
-                if redact_secrets
-                else raw_resp_str
-            )
-            return {
-                "ok": True,
-                "flow_id": fid,
-                "status": flow_payload.get("status", obs_dict["status"]),
-                "content_type": obs_dict.get("content_type"),
-                "body_len": actual_body_len,
-                "body_truncated": truncated,
-                "body": out_body[:max_chars],
-            }
-        if brief:
-            resp_hdrs_map = flow_payload.get("response_headers") or {}
-            sc_val = header_get(resp_hdrs_map, "set-cookie")
-            req_prev = raw_req_str[:300] if raw_req_str else None
-            resp_prev = " ".join(raw_resp_str[:500].split())
-            if redact_secrets:
-                if sc_val:
-                    sc_val = "[REDACTED]"
-                req_prev = (
-                    (redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or "")[:300]
-                    if raw_req_str
-                    else None
-                )
-                resp_prev = " ".join(
-                    (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")[:500].split()
-                )
-            brief_url = flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}"
-            if redact_secrets:
-                brief_url = redact_url(str(brief_url), extra_secrets=extra_secrets)
-            return {
-                "ok": True,
-                "flow_id": fid,
-                "ts": obs_dict.get("ts"),
-                "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
-                "method": flow_payload.get("method", obs_dict.get("method")),
-                "url": brief_url,
-                "status": flow_payload.get("status", obs_dict.get("status")),
-                "content_type": obs_dict.get("content_type"),
-                "body_len": actual_body_len,
-                "location": header_get(resp_hdrs_map, "location"),
-                "set_cookie": sc_val,
-                "request_body_preview": req_prev,
-                "response_body_preview": resp_prev,
-                "signals": entities.get("signals", []) if isinstance(entities, dict) else [],
-            }
-        return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
+        return read_obs_flow(
+            self.store,
+            tid,
+            fid,
+            brief=brief,
+            body_only=body_only,
+            raw_headers=raw_headers,
+            redact_secrets=redact_secrets,
+            max_body=max_body,
+            full=full,
+            flow_reader=self._read_flow_json,
+        )
 
     @staticmethod
     def _match_status_filter(status: int, status_filter: str) -> bool:
-        for part in str(status_filter).split(","):
-            tok = part.strip().lower()
-            if not tok:
-                continue
-            if len(tok) == 3 and tok.endswith("xx") and tok[0].isdigit():
-                lo = int(tok[0]) * 100
-                if lo <= status < lo + 100:
-                    return True
-            elif tok.isdigit() and status == int(tok):
-                return True
-        return False
+        return _match_status_filter(status, status_filter)
 
     _OBS_MAX_PATTERN_LEN = 256
     _OBS_MAX_BODY_CHARS = 32_768
 
+    def _allowed_judge_flow_ids(self, run: dict[str, Any]) -> set[str]:
+        """Return flow_ids visible to an assigned-candidate judge (`final_gate`):
+        flows cited by its assigned/verdicted candidate(s) or produced by its `oracle_replay` calls."""
+        tid = str(run["target_id"])
+        rid = str(run["run_id"])
+        cand_ids: set[int] = set()
+        if run.get("current_cand_id") is not None:
+            cand_ids.add(int(run["current_cand_id"]))
+        cap = self._run_cap(run)
+        if cap.cand_id is not None:
+            cand_ids.add(int(cap.cand_id))
+        for vr in self.store.conn.execute("SELECT DISTINCT cand_id FROM verdicts WHERE run_id = ?", (rid,)).fetchall():
+            cand_ids.add(int(vr[0]))
+
+        allowed: set[str] = set()
+        flow_rx = re.compile(r"\bflow_[A-Za-z0-9_-]{4,}\b")
+        for cid in cand_ids:
+            cand = self.store.get_candidate(cid)
+            if cand is None or str(cand["target_id"]) != tid:
+                continue
+            for v in self.store.list_verdicts_with_models(cid):
+                pa = safe_json_loads(v["proof_artifacts_json"], {})
+                if isinstance(pa, dict):
+                    for key in ("proof_flows", "control_flows"):
+                        for fid in pa.get(key) or []:
+                            s = str(fid).strip()
+                            if s:
+                                allowed.add(s)
+            for txt in (cand["attacker_story"], cand["new_evidence"]):
+                if txt:
+                    allowed.update(flow_rx.findall(str(txt)))
+            draft = self.store.get_draft(cid)
+            if draft is not None and draft["markdown"]:
+                allowed.update(flow_rx.findall(str(draft["markdown"])))
+            for rep in self.store.list_oracle_replays(tid, cand_id=cid):
+                allowed.add(str(rep["parent_flow_id"]))
+                allowed.add(str(rep["replay_flow_id"]))
+        for rep in self.store.list_oracle_replays(tid, run_id=rid):
+            allowed.add(str(rep["parent_flow_id"]))
+            allowed.add(str(rep["replay_flow_id"]))
+        for obs in self.store.conn.execute(
+            "SELECT flow_id FROM observations WHERE target_id = ? AND run_id = ?",
+            (tid, rid),
+        ).fetchall():
+            allowed.add(str(obs["flow_id"]))
+        return allowed
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
-        redact_secrets = str(run["role"]) == "final_gate"
+        role = str(run["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        scoped_flows: set[str] | None = (
+            self._allowed_judge_flow_ids(run)
+            if (proj is not None and proj.obs_scope == "assigned_candidate")
+            else None
+        )
+        redact_secrets = role == "final_gate"
         if action == "diff":
             flow_ids = payload.get("flow_ids")
             flow_a = str(payload.get("flow_a") or (flow_ids[0] if isinstance(flow_ids, list) and len(flow_ids) >= 1 else "") or "").strip()
             flow_b = str(payload.get("flow_b") or (flow_ids[1] if isinstance(flow_ids, list) and len(flow_ids) >= 2 else "") or "").strip()
             if not flow_a or not flow_b:
                 return {"ok": False, "error": "obs diff requires flow_a and flow_b"}
+            if scoped_flows is not None:
+                for fid in (flow_a, flow_b):
+                    if fid not in scoped_flows:
+                        return {
+                            "ok": False,
+                            "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                        }
             raw_headers = bool(payload.get("raw_headers"))
             fa = self._read_obs_flow(tid, flow_a, raw_headers=raw_headers, redact_secrets=redact_secrets)
             if fa is None:
@@ -1837,6 +1845,11 @@ class GatewayHandler(V7Ops):
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
                 return {"ok": False, "error": "obs jwt requires flow_id"}
+            if scoped_flows is not None and fid not in scoped_flows:
+                return {
+                    "ok": False,
+                    "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                }
             t_row = self.store.get_target(tid)
             shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
             jwt_mod = _surface_module("web", "jwt_proto")
@@ -1847,209 +1860,111 @@ class GatewayHandler(V7Ops):
                 pubkey_flow_id=str(payload.get("pubkey_flow_id") or "").strip() or None,
                 shared_folder=shared,
             )
+        if action == "export":
+            raw_ids = payload.get("flow_ids")
+            if isinstance(raw_ids, list):
+                fids = [str(x).strip() for x in raw_ids if str(x).strip()]
+            else:
+                one = str(payload.get("flow_id") or "").strip()
+                fids = [one] if one else []
+            if scoped_flows is not None:
+                denied = [fid for fid in fids if fid not in scoped_flows]
+                if denied:
+                    return {
+                        "ok": False,
+                        "error": f"{role} isolation: flows {denied} are outside your assigned candidate's cited flows or oracle replays",
+                        "denied": denied,
+                    }
+            fmt = str(payload.get("format") or "har").strip().lower()
+            redact = bool(payload.get("redact")) or redact_secrets
+            return export_obs_flows(self.store, tid, fids, fmt=fmt, redact=redact)
         if action == "get":
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))
             raw_headers = bool(payload.get("raw_headers"))
+            full = bool(payload.get("full"))
+            max_body_raw = payload.get("max_body")
+            max_body = int(max_body_raw) if max_body_raw is not None else None
             flow_ids = payload.get("flow_ids")
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
                 missing: list[str] = []
+                denied: list[str] = []
                 for fid in flow_ids[:25]:
+                    sfid = str(fid)
+                    if scoped_flows is not None and sfid not in scoped_flows:
+                        denied.append(sfid)
+                        continue
                     got = self._read_obs_flow(
-                        tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
+                        tid,
+                        sfid,
+                        brief=brief,
+                        body_only=body_only,
+                        raw_headers=raw_headers,
+                        redact_secrets=redact_secrets,
+                        max_body=max_body,
+                        full=full,
                     )
                     if got is None:
-                        missing.append(str(fid))
+                        missing.append(sfid)
                     else:
                         items.append(got)
-                return {"ok": len(items) > 0, "flows": items, "missing": missing, **({"error": f"flows not found: {missing}"} if not items else {})}
+                if denied and not items:
+                    return {
+                        "ok": False,
+                        "error": f"{role} isolation: flows {denied} are outside your assigned candidate's cited flows or oracle replays",
+                        "denied": denied,
+                    }
+                return {
+                    "ok": len(items) > 0,
+                    "flows": items,
+                    "missing": missing,
+                    **({"denied": denied} if denied else {}),
+                    **({"error": f"flows not found: {missing}"} if not items else {}),
+                }
             fid = str(flow_ids[0]) if (isinstance(flow_ids, list) and flow_ids) else str(payload.get("flow_id") or "")
             if not fid:
                 return {"ok": False, "error": "obs get requires flow_id"}
+            if scoped_flows is not None and fid not in scoped_flows:
+                return {
+                    "ok": False,
+                    "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                }
             got = self._read_obs_flow(
-                tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
+                tid,
+                fid,
+                brief=brief,
+                body_only=body_only,
+                raw_headers=raw_headers,
+                redact_secrets=redact_secrets,
+                max_body=max_body,
+                full=full,
             )
             if got is None:
                 return {"ok": False, "error": f"flow {fid} not found"}
             return got
 
-        limit = max(1, min(int(payload.get("limit", 50)), 200))
-        offset = max(0, int(payload.get("offset", 0)))
-        flt = str(payload.get("filter") or "").strip()
-        path_flt = str(payload.get("path") or "").strip()
-        status_flt = str(payload.get("status") or "").strip() if payload.get("status") is not None else ""
-        method_flt = str(payload.get("method") or "").strip().upper()
-        actor_flt = str(payload.get("actor") or "").strip().lower()
-        since_flt = str(payload.get("since") or "").strip()
-        body_grep = str(payload.get("body_grep") or "").strip()
-        summary_mode = bool(payload.get("summary"))
-
-        for field_name, pat_val in (("filter", flt), ("path", path_flt), ("body_grep", body_grep)):
-            if len(pat_val) > self._OBS_MAX_PATTERN_LEN:
-                return {
-                    "ok": False,
-                    "error": f"obs list {field_name} pattern exceeds maximum length ({self._OBS_MAX_PATTERN_LEN} chars)",
-                }
-
-        def _compile(pattern: str) -> Callable[[str], bool]:
-            low = pattern.lower()
-            if "|" in low:
-                terms = tuple(t for t in low.split("|") if t)
-                if len(terms) > 1:
-                    def _match_any(hay: str) -> bool:
-                        hl = hay.lower()
-                        return any(t in hl for t in terms)
-                    return _match_any
-                if len(terms) == 1:
-                    term = terms[0]
-                    return lambda hay: term in hay.lower()
-            return lambda hay: low in hay.lower()
-
-        flt_fn = _compile(flt) if flt else None
-        path_fn = _compile(path_flt) if path_flt else None
-        body_fn = _compile(body_grep) if body_grep else None
-
-        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
-
-        def _redact_obs_row(row_dict: dict[str, Any]) -> dict[str, Any]:
-            clean = {k: v for k, v in row_dict.items() if k != "flow_file_ref"}
-            if redact_secrets:
-                if clean.get("path_shape"):
-                    clean["path_shape"] = redact_url(str(clean["path_shape"]), extra_secrets=extra_secrets)
-                if clean.get("entities_json"):
-                    ents = safe_json_loads(clean["entities_json"], {})
-                    clean["entities_json"] = json.dumps(redact_data(ents, extra_secrets=extra_secrets), ensure_ascii=True)
-            return clean
-
-        has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
-        if not has_any_filter:
-            rows = [_redact_obs_row(dict(r)) for r in self.store.list_observations(tid, limit=limit)]
-            return {"ok": True, "observations": rows}
-
-        matched: list[dict[str, Any]] = []
-        summary_buckets: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-        scanned_bodies = 0
-        scanned_truncated = False
-        for r in self.store.iter_observations(tid):
-            d_full = dict(r)
-            if method_flt and str(d_full.get("method") or "").upper() != method_flt:
-                continue
-            if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
-                continue
-            if status_flt and not self._match_status_filter(int(d_full.get("status") or 0), status_flt):
-                continue
-            if since_flt and str(d_full.get("ts") or "") < since_flt:
-                continue
-            full_path = f"{d_full.get('host', '')}{d_full.get('path_shape', '')}"
-            if path_fn and not path_fn(str(d_full.get("path_shape") or "")) and not path_fn(full_path):
-                continue
-            if flt_fn:
-                hay = f"{d_full.get('flow_id', '')} {d_full.get('actor_profile', '')} {d_full.get('method', '')} {full_path} {d_full.get('status', '')}"
-                if not flt_fn(hay):
-                    continue
-            if body_fn:
-                if scanned_bodies >= 1500:
-                    scanned_truncated = True
-                    break
-                scanned_bodies += 1
-                fpath = Path(str(d_full.get("flow_file_ref") or ""))
-                body_text = ""
-                if fpath.is_file():
-                    try:
-                        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                            raw = json.loads(gz.read())
-                        if isinstance(raw, dict):
-                            rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                            req_b = raw.get("request_body")
-                            resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                            req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
-                            if redact_secrets:
-                                req_hdrs = raw.get("request_headers")
-                                resp_hdrs = raw.get("response_headers") or raw.get("headers")
-                                req_ct = header_get(req_hdrs, "content-type") if isinstance(req_hdrs, dict) else None
-                                resp_ct = (
-                                    (header_get(resp_hdrs, "content-type") if isinstance(resp_hdrs, dict) else None)
-                                    or d_full.get("content_type")
-                                )
-                                if req_s:
-                                    req_s = (
-                                        redact_body_text(req_s, content_type=req_ct, extra_secrets=extra_secrets) or ""
-                                    )
-                                if resp_s:
-                                    resp_s = (
-                                        redact_body_text(resp_s, content_type=resp_ct, extra_secrets=extra_secrets) or ""
-                                    )
-                            req_s = req_s[: self._OBS_MAX_BODY_CHARS]
-                            resp_s = resp_s[: self._OBS_MAX_BODY_CHARS]
-                            body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
-                    except (OSError, ValueError):
-                        body_text = ""
-                if not body_fn(body_text):
-                    continue
-            d_clean = _redact_obs_row(d_full)
-            if summary_mode:
-                skey = (
-                    str(d_clean.get("method") or ""),
-                    str(d_clean.get("path_shape") or ""),
-                    str(d_clean.get("actor_profile") or ""),
-                    int(d_clean.get("status") or 0),
-                )
-                b = summary_buckets.get(skey)
-                if b is None:
-                    summary_buckets[skey] = {
-                        "method": skey[0],
-                        "path_shape": skey[1],
-                        "actor": skey[2],
-                        "status": skey[3],
-                        "count": 1,
-                        "latest_flow_id": d_clean.get("flow_id"),
-                        "max_body_len": int(d_clean.get("body_len") or 0),
-                    }
-                else:
-                    b["count"] += 1
-                    b["max_body_len"] = max(b["max_body_len"], int(d_clean.get("body_len") or 0))
-            else:
-                matched.append(d_clean)
-
-        if summary_mode:
-            groups = sorted(summary_buckets.values(), key=lambda x: (-x["count"], x["path_shape"], x["method"]))
-            out: dict[str, Any] = {
-                "ok": True,
-                "summary": groups[offset : offset + limit],
-                "total_groups": len(groups),
-                "offset": offset,
-                "limit": limit,
-            }
-            if body_fn:
-                out["bodies_scanned"] = scanned_bodies
-                out["scanned_truncated"] = scanned_truncated
-            return out
-        total = len(matched)
-        page = matched[offset : offset + limit]
-        out = {
-            "ok": True,
-            "observations": page,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": offset + limit < total,
-        }
-        if body_fn:
-            out["bodies_scanned"] = scanned_bodies
-            out["scanned_truncated"] = scanned_truncated
-        return out
+        return list_obs_flows(
+            self.store,
+            tid,
+            payload,
+            redact_secrets=redact_secrets,
+            max_body_chars=self._OBS_MAX_BODY_CHARS,
+            scoped_flows=scoped_flows,
+            flow_reader=self._read_flow_json,
+        )
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
         tid = str(run["target_id"])
+        cap = self._run_cap(run)
         rid = str(run["run_id"])
-        run_wave = int(run.get("wave") or 1)
+        run_wave = max(cap.wave_epoch, int(run.get("wave") or 1))
         t = self.store.get_target(tid)
         if not t:
             return {"ok": False, "error": "target not found"}
         if action == "brief":
-            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, run_id=rid)}
+            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, cap=cap, run_id=rid)}
         if action == "add":
             try:
                 kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
@@ -2120,11 +2035,71 @@ class GatewayHandler(V7Ops):
                 created_at=utc_now_iso(),
                 run_id=rid,
                 wave=run_wave,
+                wave_epoch=run_wave,
             )
             self.store.insert_fact(fact)
-            return {"ok": True, "fact_id": fact.fact_id}
-        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), run_id=rid)
+            out_fact: dict[str, Any] = {"ok": True, "fact_id": fact.fact_id}
+            # Automatic host oracle control check on `ruled_out` web closures when a live WebScopeProxy is available.
+            if kind == "ruled_out" and str(t["surface_type"]) == "web" and flow:
+                proxy_mod = _surface_module("web", "proxy")
+                if proxy_mod.proxy_state_path(self.config, tid).is_file():
+                    oracle_mod = _surface_module("web", "oracle")
+                    obs = self.store.get_observation(flow)
+                    parent_actor = str(obs["actor_profile"]) if obs is not None else "direct"
+                    swap_actor = "unauth" if parent_actor not in ("unauth", "direct") else None
+                    verifier = oracle_mod.OracleVerifier(
+                        self.store,
+                        self.config,
+                        allow_local_fixture_scope=self.allow_local_fixture_scope,
+                    )
+                    spec: dict[str, Any] = {"flow_id": flow}
+                    if swap_actor:
+                        spec["actor"] = swap_actor
+                    else:
+                        spec["idempotency"] = True
+                    check = verifier.replay(
+                        tid,
+                        spec,
+                        run_id=rid,
+                        fact_id=fact.fact_id,
+                        closure_check=True,
+                    )
+                    out_fact["oracle_check"] = check
+            return out_fact
+        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), cap=cap, run_id=rid)
         return {"ok": True, "facts": [dict(r) for r in rows]}
+
+    def _op_oracle_replay(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Host-executed deterministic replay anchored to an existing `flow_id` via `WebScopeProxy`."""
+        tid = str(run["target_id"])
+        t = self.store.get_target(tid)
+        if t is None or str(t["surface_type"]) != "web":
+            return {"ok": False, "error": "oracle_replay is only available on web targets"}
+        oracle_mod = _surface_module("web", "oracle")
+        cand_raw = payload.get("cand_id")
+        cand_id = int(cand_raw) if cand_raw is not None else (int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None)
+        fact_id = str(payload.get("fact_id") or "").strip() or None
+        verifier = oracle_mod.OracleVerifier(
+            self.store,
+            self.config,
+            allow_local_fixture_scope=self.allow_local_fixture_scope,
+        )
+        spec = {
+            "flow_id": payload.get("flow_id"),
+            "url": payload.get("url") or payload.get("target_url"),
+            "actor": payload.get("actor"),
+            "header_override": payload.get("header_override"),
+            "param_override": payload.get("param_override"),
+            "idempotency": bool(payload.get("idempotency", False)),
+        }
+        return verifier.replay(
+            tid,
+            spec,
+            run_id=str(run["run_id"]),
+            cand_id=cand_id,
+            fact_id=fact_id,
+            closure_check=bool(payload.get("closure_check", False)),
+        )
 
     def _clear_actor_streak(self, target_id: str, actor: str) -> None:
         self._auth_fail_streak.pop((target_id, actor), None)
@@ -2140,10 +2115,26 @@ class GatewayHandler(V7Ops):
         target_hint = str(payload.get("target_id") or "").strip()
         if target_hint.startswith("tgt_") and target_hint != tid:
             return {"ok": False, "error": f"cross-target session_set refused (run belongs to {tid}, not {target_hint})"}
-        return _svc_set_session(
+        raw_actor = str(payload.get("actor") or payload.get("actor_profile") or "")
+        try:
+            actor = validate_actor_profile(raw_actor)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        lease = self.store.acquire_actor_lease(tid, actor, str(run["run_id"]))
+        if not lease.get("ok"):
+            self.store.append_event(
+                "actor_lease_denied",
+                {"target_id": tid, "run_id": run["run_id"], "actor": actor, "owner_run_id": lease.get("owner_run_id")},
+            )
+            return {
+                "ok": False,
+                "error": str(lease.get("error") or "actor_lease_denied"),
+                "owner_run_id": lease.get("owner_run_id"),
+            }
+        res = _svc_set_session(
             self.store,
             tid,
-            str(payload.get("actor") or payload.get("actor_profile") or ""),
+            actor,
             cookies_raw=payload.get("cookies") if "cookies" in payload else payload.get("cookies_json"),
             headers_raw=payload.get("headers"),
             jwt_raw=payload.get("jwt_raw"),
@@ -2152,6 +2143,10 @@ class GatewayHandler(V7Ops):
             run_id=str(run["run_id"]),
             clear_streak_cb=self._clear_actor_streak,
         )
+        if res.get("ok"):
+            res["fencing_token"] = lease.get("fencing_token")
+            res["lease_expires_at"] = lease.get("expires_at")
+        return res
 
     def _op_session_import(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Import actor session credentials directly from a captured flow_id (Set-Cookie / JSON bearer token / request auth)."""
@@ -2167,6 +2162,7 @@ class GatewayHandler(V7Ops):
             merge=bool(payload.get("merge", False)),
             run_id=str(run["run_id"]),
             clear_streak_cb=self._clear_actor_streak,
+            flow_loader=lambda ref: self._read_flow_json(ref, raise_on_error=True),
         )
 
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -2462,3 +2458,443 @@ class GatewayServer:
         if self.socket_path.exists():
             self.socket_path.unlink()
         log.info("gateway daemon stopped (%s)", self.socket_path)
+
+
+def _match_status_filter(status: int, status_filter: str) -> bool:
+    for part in str(status_filter).split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        if len(tok) == 3 and tok.endswith("xx") and tok[0].isdigit():
+            lo = int(tok[0]) * 100
+            if lo <= status < lo + 100:
+                return True
+        elif tok.isdigit() and status == int(tok):
+            return True
+    return False
+
+
+def read_obs_flow(
+    store: HuntStore,
+    tid: str,
+    fid: str,
+    *,
+    brief: bool = False,
+    body_only: bool = False,
+    raw_headers: bool = False,
+    redact_secrets: bool = False,
+    max_body: int | None = None,
+    full: bool = False,
+    flow_reader: Callable[[Any], dict[str, Any] | None] | None = None,
+) -> dict[str, Any] | None:
+    """Read a captured observation and its flow payload from HuntStore + `flows/*.json.gz`."""
+    row = store.get_observation(fid)
+    if not row or row["target_id"] != tid:
+        return None
+    obs_dict = dict(row)
+    web_ops = _surface_module("web", "ops")
+    flow_payload: dict[str, Any] = {}
+    max_chars: int | None = None if full else (max(256, int(max_body)) if max_body is not None else 32_768)
+    raw_req_str: str | None = None
+    raw_resp_str = ""
+    actual_body_len: Any = obs_dict.get("body_len")
+    truncated = False
+
+    raw = (
+        normalize_raw_flow(flow_reader(obs_dict.get("flow_file_ref")))
+        if flow_reader is not None
+        else load_raw_flow(obs_dict.get("flow_file_ref"))
+    )
+    if raw:
+        raw_req_str = raw.get("request_body")
+        raw_resp_str = str(raw.get("response_body") or "")
+        actual_body_len = len(raw_resp_str.encode("utf-8"))
+        if max_chars is not None:
+            truncated = (len(raw_resp_str) > max_chars) or (raw_req_str is not None and len(raw_req_str) > max_chars)
+        resp_hdrs_dict = dict(raw.get("response_headers") or {})
+        if not raw_headers:
+            resp_hdrs_dict = web_ops.strip_cdn_noise_headers(resp_hdrs_dict)
+        flow_payload = {
+            "ts": obs_dict.get("ts"),
+            "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+            "method": raw.get("method") or obs_dict["method"],
+            "actor": raw.get("actor") or obs_dict["actor_profile"],
+            "status": raw.get("status") if raw.get("status") is not None else obs_dict["status"],
+            "body_len": actual_body_len,
+            "source": raw.get("source"),
+            "request_headers": dict(raw.get("request_headers") or {}),
+            "request_body": (raw_req_str[:max_chars] if max_chars is not None else raw_req_str) if raw_req_str is not None else None,
+            "response_headers": resp_hdrs_dict,
+            "response_body": raw_resp_str[:max_chars] if max_chars is not None else raw_resp_str,
+            "body_truncated": truncated,
+            **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
+        }
+
+    entities = safe_json_loads(obs_dict.get("entities_json"), {})
+    obs_dict.pop("flow_file_ref", None)
+    obs_dict.pop("fts_indexed", None)
+
+    extra_secrets = store.active_session_secrets(tid) if redact_secrets else []
+    req_ct = header_get(flow_payload.get("request_headers") or {}, "content-type") if flow_payload else None
+    resp_ct = (
+        header_get(flow_payload.get("response_headers") or {}, "content-type")
+        if flow_payload
+        else obs_dict.get("content_type")
+    ) or obs_dict.get("content_type")
+
+    if redact_secrets:
+        if obs_dict.get("path_shape"):
+            obs_dict["path_shape"] = redact_url(str(obs_dict["path_shape"]), extra_secrets=extra_secrets)
+        entities = redact_data(entities, extra_secrets=extra_secrets)
+        if "entities_json" in obs_dict:
+            obs_dict["entities_json"] = json.dumps(entities, ensure_ascii=True)
+
+    if redact_secrets and flow_payload:
+        if flow_payload.get("url"):
+            flow_payload["url"] = redact_url(str(flow_payload["url"]), extra_secrets=extra_secrets)
+        flow_payload["request_headers"] = redact_headers(
+            flow_payload.get("request_headers") or {}, extra_secrets=extra_secrets
+        )
+        flow_payload["response_headers"] = redact_headers(
+            flow_payload.get("response_headers") or {}, extra_secrets=extra_secrets
+        )
+        if flow_payload.get("request_body") is not None:
+            red_req = redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or ""
+            flow_payload["request_body"] = red_req[:max_chars] if max_chars is not None else red_req
+        red_resp = redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+        flow_payload["response_body"] = red_resp[:max_chars] if max_chars is not None else red_resp
+        if isinstance(flow_payload.get("race_burst"), dict):
+            flow_payload["race_burst"] = redact_data(flow_payload["race_burst"], extra_secrets=extra_secrets)
+
+    if body_only:
+        out_body = (
+            (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")
+            if redact_secrets
+            else raw_resp_str
+        )
+        return {
+            "ok": True,
+            "flow_id": fid,
+            "status": flow_payload.get("status", obs_dict["status"]),
+            "content_type": obs_dict.get("content_type"),
+            "body_len": actual_body_len,
+            "body_truncated": truncated,
+            "body": out_body[:max_chars] if max_chars is not None else out_body,
+        }
+    if brief:
+        resp_hdrs_map = flow_payload.get("response_headers") or {}
+        sc_val = header_get(resp_hdrs_map, "set-cookie")
+        req_prev = raw_req_str[:300] if raw_req_str else None
+        resp_prev = " ".join(raw_resp_str[:500].split())
+        if redact_secrets:
+            if sc_val:
+                sc_val = "[REDACTED]"
+            req_prev = (
+                (redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or "")[:300]
+                if raw_req_str
+                else None
+            )
+            resp_prev = " ".join(
+                (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")[:500].split()
+            )
+        brief_url = flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}"
+        if redact_secrets:
+            brief_url = redact_url(str(brief_url), extra_secrets=extra_secrets)
+        return {
+            "ok": True,
+            "flow_id": fid,
+            "ts": obs_dict.get("ts"),
+            "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
+            "method": flow_payload.get("method", obs_dict.get("method")),
+            "url": brief_url,
+            "status": flow_payload.get("status", obs_dict.get("status")),
+            "content_type": obs_dict.get("content_type"),
+            "body_len": actual_body_len,
+            "location": header_get(resp_hdrs_map, "location"),
+            "set_cookie": sc_val,
+            "request_body_preview": req_prev,
+            "response_body_preview": resp_prev,
+            "signals": entities.get("signals", []) if isinstance(entities, dict) else [],
+        }
+    return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
+
+
+def export_obs_flows(
+    store: HuntStore,
+    tid: str | None,
+    flow_ids: list[str],
+    *,
+    fmt: str = "har",
+    redact: bool = False,
+) -> dict[str, Any]:
+    """Export one or more captured flows with full un-truncated bodies as HAR 1.2 or POSIX cURL."""
+    if fmt not in ("har", "curl"):
+        return {"ok": False, "error": f"unsupported export format {fmt!r}; expected 'har' or 'curl'"}
+    if not flow_ids:
+        return {"ok": False, "error": "obs export requires at least one flow_id"}
+
+    entries: list[dict[str, Any]] = []
+    found_ids: list[str] = []
+    missing: list[str] = []
+    for fid in flow_ids:
+        row = store.get_observation(fid)
+        if not row or (tid is not None and row["target_id"] != tid):
+            missing.append(fid)
+            continue
+        obs = dict(row)
+        raw = load_raw_flow(obs.get("flow_file_ref"))
+        entry = {
+            "flow_id": fid,
+            "ts": obs.get("ts"),
+            "url": raw.get("url") or f"https://{obs['host']}{obs['path_shape']}",
+            "method": raw.get("method") or obs["method"],
+            "actor": raw.get("actor") or obs["actor_profile"],
+            "status": raw.get("status") if raw.get("status") is not None else obs["status"],
+            "content_type": raw.get("content_type") or obs.get("content_type"),
+            "request_headers": dict(raw.get("request_headers") or {}),
+            "request_body": raw.get("request_body"),
+            "response_headers": dict(raw.get("response_headers") or {}),
+            "response_body": str(raw.get("response_body") or ""),
+        }
+        entries.append(entry)
+        found_ids.append(fid)
+
+    if not entries:
+        return {"ok": False, "error": f"flows not found: {missing}", "missing": missing}
+
+    if fmt == "har":
+        return {
+            "ok": True,
+            "format": "har",
+            "count": len(entries),
+            "flow_ids": found_ids,
+            "missing": missing,
+            "redacted": redact,
+            "har": build_har_archive(entries, redact=redact),
+        }
+
+    commands = [build_curl_command(e, redact=redact) for e in entries]
+    return {
+        "ok": True,
+        "format": "curl",
+        "count": len(entries),
+        "flow_ids": found_ids,
+        "missing": missing,
+        "redacted": redact,
+        "commands": commands,
+        "curl": "\n\n".join(commands),
+    }
+
+
+_OBS_MAX_PATTERN_LEN = 256
+_OBS_MAX_BODY_SCANS = 1500
+
+
+def list_obs_flows(
+    store: HuntStore,
+    tid: str,
+    payload: dict[str, Any],
+    *,
+    redact_secrets: bool = False,
+    max_body_chars: int | None = None,
+    scoped_flows: set[str] | None = None,
+    flow_reader: Callable[[Any], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """List/search observations for *tid* with FTS5-backed `--header-grep` and `--body-grep` (no 1,500 cap)."""
+    limit = max(1, min(int(payload.get("limit", 50)), 200))
+    offset = max(0, int(payload.get("offset", 0)))
+    flt = str(payload.get("filter") or "").strip()
+    path_flt = str(payload.get("path") or "").strip()
+    status_flt = str(payload.get("status") or "").strip() if payload.get("status") is not None else ""
+    method_flt = str(payload.get("method") or "").strip().upper()
+    actor_flt = str(payload.get("actor") or "").strip().lower()
+    since_flt = str(payload.get("since") or "").strip()
+    header_grep = str(payload.get("header_grep") or "").strip()
+    body_grep = str(payload.get("body_grep") or "").strip()
+    summary_mode = bool(payload.get("summary"))
+
+    for field_name, pat_val in (("filter", flt), ("path", path_flt), ("header_grep", header_grep), ("body_grep", body_grep)):
+        if len(pat_val) > _OBS_MAX_PATTERN_LEN:
+            return {
+                "ok": False,
+                "error": f"obs list {field_name} pattern exceeds maximum length ({_OBS_MAX_PATTERN_LEN} chars)",
+            }
+
+    def _compile(pattern: str) -> Callable[[str], bool]:
+        low = pattern.lower()
+        if "|" in low:
+            terms = tuple(t for t in low.split("|") if t)
+            if len(terms) > 1:
+                def _match_any(hay: str) -> bool:
+                    hl = hay.lower()
+                    return any(t in hl for t in terms)
+                return _match_any
+            if len(terms) == 1:
+                term = terms[0]
+                return lambda hay: term in hay.lower()
+        return lambda hay: low in hay.lower()
+
+    flt_fn = _compile(flt) if flt else None
+    path_fn = _compile(path_flt) if path_flt else None
+    header_fn = _compile(header_grep) if header_grep else None
+    body_fn = _compile(body_grep) if body_grep else None
+
+    extra_secrets = store.active_session_secrets(tid) if redact_secrets else []
+
+    def _redact_obs_row(row_dict: dict[str, Any]) -> dict[str, Any]:
+        clean = {k: v for k, v in row_dict.items() if k not in ("flow_file_ref", "fts_indexed")}
+        if redact_secrets:
+            if clean.get("path_shape"):
+                clean["path_shape"] = redact_url(str(clean["path_shape"]), extra_secrets=extra_secrets)
+            if clean.get("entities_json"):
+                ents = safe_json_loads(clean["entities_json"], {})
+                clean["entities_json"] = json.dumps(redact_data(ents, extra_secrets=extra_secrets), ensure_ascii=True)
+        return clean
+
+    has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, header_fn, body_fn, summary_mode, offset > 0))
+    if not has_any_filter and scoped_flows is None:
+        rows = [_redact_obs_row(dict(r)) for r in store.list_observations(tid, limit=limit)]
+        return {"ok": True, "observations": rows}
+
+    fts_candidates: set[str] | None = None
+    if (header_fn or body_fn) and not redact_secrets:
+        fts_candidates = store.search_observations_fts(
+            tid,
+            header_query=header_grep or None,
+            body_query=body_grep or None,
+        )
+
+    candidate_ids: set[str] | None = fts_candidates
+    if scoped_flows is not None:
+        candidate_ids = set(scoped_flows) if candidate_ids is None else (candidate_ids & scoped_flows)
+
+    row_iter = (
+        store.iter_observations_by_ids(tid, candidate_ids)
+        if candidate_ids is not None
+        else store.iter_observations(tid)
+    )
+
+    matched: list[dict[str, Any]] = []
+    summary_buckets: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    scanned_bodies = 0
+    scanned_truncated = False
+    for r in row_iter:
+        d_full = dict(r)
+        if scoped_flows is not None and str(d_full.get("flow_id") or "") not in scoped_flows:
+            continue
+        if method_flt and str(d_full.get("method") or "").upper() != method_flt:
+            continue
+        if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
+            continue
+        if status_flt and not _match_status_filter(int(d_full.get("status") or 0), status_flt):
+            continue
+        if since_flt and str(d_full.get("ts") or "") < since_flt:
+            continue
+        full_path = f"{d_full.get('host', '')}{d_full.get('path_shape', '')}"
+        if path_fn and not path_fn(str(d_full.get("path_shape") or "")) and not path_fn(full_path):
+            continue
+        if flt_fn:
+            hay = f"{d_full.get('flow_id', '')} {d_full.get('actor_profile', '')} {d_full.get('method', '')} {full_path} {d_full.get('status', '')}"
+            if not flt_fn(hay):
+                continue
+
+        if header_fn or body_fn:
+            if scanned_bodies >= _OBS_MAX_BODY_SCANS:
+                scanned_truncated = True
+                break
+            scanned_bodies += 1
+            fid = str(d_full.get("flow_id") or "")
+            fts_row = None if (redact_secrets or flow_reader is not None) else store.get_observation_fts(fid)
+            if fts_row is not None:
+                req_h = str(fts_row["req_headers"] or "")
+                resp_h = str(fts_row["resp_headers"] or "")
+                req_b = str(fts_row["req_body"] or "")
+                resp_b = str(fts_row["resp_body"] or "")
+            else:
+                raw = (
+                    normalize_raw_flow(flow_reader(d_full.get("flow_file_ref")))
+                    if flow_reader is not None
+                    else load_raw_flow(d_full.get("flow_file_ref"))
+                )
+                req_hdr_map = dict(raw.get("request_headers") or {})
+                resp_hdr_map = dict(raw.get("response_headers") or {})
+                req_ct = header_get(req_hdr_map, "content-type")
+                resp_ct = header_get(resp_hdr_map, "content-type") or d_full.get("content_type")
+                if redact_secrets:
+                    req_hdr_map = redact_headers(req_hdr_map, extra_secrets=extra_secrets)
+                    resp_hdr_map = redact_headers(resp_hdr_map, extra_secrets=extra_secrets)
+                req_h = format_headers_text(req_hdr_map)
+                resp_h = format_headers_text(resp_hdr_map)
+                req_b = str(raw.get("request_body") or "")
+                resp_b = str(raw.get("response_body") or "")
+                if redact_secrets:
+                    if req_b:
+                        req_b = redact_body_text(req_b, content_type=req_ct, extra_secrets=extra_secrets) or ""
+                    if resp_b:
+                        resp_b = redact_body_text(resp_b, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+            if max_body_chars is not None:
+                req_b = req_b[:max_body_chars]
+                resp_b = resp_b[:max_body_chars]
+            if header_fn:
+                hdr_hay = f"{req_h}\n{resp_h}" if (req_h and resp_h) else (req_h or resp_h)
+                if not header_fn(hdr_hay):
+                    continue
+            if body_fn:
+                body_hay = f"{req_b}\n{resp_b}" if (req_b and resp_b) else (req_b or resp_b)
+                if not body_fn(body_hay):
+                    continue
+
+        d_clean = _redact_obs_row(d_full)
+        if summary_mode:
+            skey = (
+                str(d_clean.get("method") or ""),
+                str(d_clean.get("path_shape") or ""),
+                str(d_clean.get("actor_profile") or ""),
+                int(d_clean.get("status") or 0),
+            )
+            b = summary_buckets.get(skey)
+            if b is None:
+                summary_buckets[skey] = {
+                    "method": skey[0],
+                    "path_shape": skey[1],
+                    "actor": skey[2],
+                    "status": skey[3],
+                    "count": 1,
+                    "latest_flow_id": d_clean.get("flow_id"),
+                    "max_body_len": int(d_clean.get("body_len") or 0),
+                }
+            else:
+                b["count"] += 1
+                b["max_body_len"] = max(b["max_body_len"], int(d_clean.get("body_len") or 0))
+        else:
+            matched.append(d_clean)
+
+    if summary_mode:
+        groups = sorted(summary_buckets.values(), key=lambda x: (-x["count"], x["path_shape"], x["method"]))
+        out: dict[str, Any] = {
+            "ok": True,
+            "summary": groups[offset : offset + limit],
+            "total_groups": len(groups),
+            "offset": offset,
+            "limit": limit,
+        }
+        if header_fn or body_fn:
+            out["bodies_scanned"] = scanned_bodies
+            out["scanned_truncated"] = scanned_truncated
+        return out
+
+    total = len(matched)
+    page = matched[offset : offset + limit]
+    out = {
+        "ok": True,
+        "observations": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + limit < total,
+    }
+    if header_fn or body_fn:
+        out["bodies_scanned"] = scanned_bodies
+        out["scanned_truncated"] = scanned_truncated
+    return out
+

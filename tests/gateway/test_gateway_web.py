@@ -280,13 +280,30 @@ def test_race_shared_burst_blocks_loopback_by_default_and_allows_fixture_scope(m
     monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
     monkeypatch.setattr(gateway, "resolve_for_pin", loopback)
 
+    def _specs(n: int) -> list[Any]:
+        return [
+            race._RaceRequestSpec(
+                url="http://127.0.0.1:18882/redeem",
+                method="POST",
+                actor="user_a",
+                extra_headers={},
+                body="{}",
+                headers={},
+                scheme="http",
+                host="127.0.0.1",
+                port=18882,
+                path_and_query="/redeem",
+            )
+            for _ in range(n)
+        ]
+
     handler_prod = type("H", (), {"allow_local_fixture_scope": False, "config": type("C", (), {"http_timeout_seconds": 5.0})()})()
     with pytest.raises(PermissionError):
-        asyncio.run(race._shared_session_burst(handler_prod, "POST", "http://127.0.0.1:18882/redeem", {}, "{}", 2, []))
+        asyncio.run(race._shared_session_burst(handler_prod, _specs(2)))
 
     handler_fix = type("H", (), {"allow_local_fixture_scope": True, "config": type("C", (), {"http_timeout_seconds": 5.0})()})()
-    res = asyncio.run(race._shared_session_burst(handler_fix, "POST", "http://127.0.0.1:18882/redeem", {}, "{}", 3, []))
-    assert len(res) == 3 and all(r["status"] == 200 for r in res)
+    outcome = asyncio.run(race._shared_session_burst(handler_fix, _specs(3)))
+    assert len(outcome.responses) == 3 and all(r["status"] == 200 for r in outcome.responses)
 
 
 def test_hunt_store_locked_connection_handles_concurrent_threads(tmp_path: Path) -> None:
@@ -369,6 +386,11 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
         )
     tok_deep = seed_run(store, run_id="run_d_cov", target_id=tid, role="web_deep")
     tok_fg = seed_run(store, run_id="run_fg_cov", target_id=tid, role="final_gate")
+    cid_obs = store.add_candidate(
+        target_id=tid, reporter=store.get_run("run_d_cov"), title="Obs strip check",
+        locations=["GET /v1/item"], shipped_version="live", attacker_story="flow_strip_1 and flow_strip_ctrl",
+    )
+    store.set_current_cand("run_fg_cov", cid_obs)
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
     obs_g = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_strip_1"})
     assert obs_g["ok"] is True and "flow_file_ref" not in obs_g["observation"]
@@ -525,7 +547,7 @@ def test_gateway_executor_pool_sizing_and_routing(
 
     async def _exercise() -> None:
         r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
-        r_facts = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_facts = await gw.handle_rpc_async({"token": tok, "op": "fact", "action": "list"})
         r_oob = await gw.handle_rpc_async({"token": tok, "op": "oob_list"})
         r_sweep = await gw.handle_rpc_async({
             "token": tok, "op": "sweep", "mode": "matrix",
@@ -539,7 +561,7 @@ def test_gateway_executor_pool_sizing_and_routing(
         gw.close()
 
     assert seen_threads["status"].startswith("hb-fast")
-    assert seen_threads["fact_list"].startswith("hb-fast")
+    assert seen_threads["fact"].startswith("hb-fast")
     assert seen_threads["oob_list"].startswith("hb-network")
     assert seen_threads["sweep"].startswith("hb-network")
 
@@ -612,7 +634,7 @@ def test_saturated_network_worker_pool_does_not_stall_fast_metadata_rpcs(
         status_ms = (time.perf_counter() - t0) * 1000.0
 
         t1 = time.perf_counter()
-        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact", "action": "list"})
         fact_ms = (time.perf_counter() - t1) * 1000.0
 
         assert r_status["ok"] is True and r_fact["ok"] is True
@@ -678,7 +700,7 @@ def test_concurrent_rate_limited_sweeps_and_crawls_keep_metadata_under_10ms(
         r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
         sweep_status_ms = (time.perf_counter() - t0) * 1000.0
         t1 = time.perf_counter()
-        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact", "action": "list"})
         sweep_fact_ms = (time.perf_counter() - t1) * 1000.0
         assert r_status["ok"] is True and r_fact["ok"] is True
         await asyncio.gather(*sweeps)
@@ -790,45 +812,56 @@ def test_obs_list_redacts_secrets_for_final_gate_and_avoids_redos(
             )
         )
 
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_obs_hunter"),
+        title="Auth flow redaction test candidate",
+        locations=["POST /v1/auth/login"],
+        shipped_version="live",
+        attacker_story="Cited flows: flow_redaction_redos and flow_long_body",
+    )
+    store.set_current_cand("run_obs_fg", cid)
+    store.set_current_cand("run_obs_jury", cid)
+
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
 
-    # 1. final_gate cannot match redacted password, token, or JWT values via obs_list body_grep,
+    # 1. final_gate cannot match redacted password, token, or JWT values via obs list body_grep,
     #    while non-sensitive fields in both request and response remain searchable.
     for role_tok in (tok_fg,):
         for secret_needle in ("HB_REDACTED_CANARY_X", "REQ_PASS_CANARY_991", "TOK_SECRET_CANARY_777", "SflKxwRJSMeKKF2"):
-            res = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": secret_needle})
+            res = gw.handle_rpc({"token": role_tok, "op": "obs", "action": "list", "body_grep": secret_needle})
             assert res["ok"] is True
-            assert [r["flow_id"] for r in res["observations"]] == [], f"leaked {secret_needle} via obs_list"
+            assert [r["flow_id"] for r in res["observations"]] == [], f"leaked {secret_needle} via obs list"
         for safe_needle in ("SAFE_VISIBLE_TAG_42", "login_visible_marker"):
-            res_ok = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": safe_needle})
+            res_ok = gw.handle_rpc({"token": role_tok, "op": "obs", "action": "list", "body_grep": safe_needle})
             assert res_ok["ok"] is True
             assert [r["flow_id"] for r in res_ok["observations"]] == ["flow_redaction_redos"]
 
     # 2. Non-redacted hunter roles can still search unredacted bodies as before.
-    hunter_res = gw.handle_rpc({"token": tok_hunter, "op": "obs_list", "body_grep": "HB_REDACTED_CANARY_X"})
+    hunter_res = gw.handle_rpc({"token": tok_hunter, "op": "obs", "action": "list", "body_grep": "HB_REDACTED_CANARY_X"})
     assert hunter_res["ok"] is True
     assert [r["flow_id"] for r in hunter_res["observations"]] == ["flow_redaction_redos"]
 
     # 3. Pathological ReDoS pattern `(a+)+$` against 24 repeated 'a's + '!' must complete in < 0.1s (no backtracking).
     t0 = time.monotonic()
-    redos_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "(a+)+$"})
+    redos_res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "body_grep": "(a+)+$"})
     elapsed = time.monotonic() - t0
-    assert elapsed < 0.1, f"obs_list body_grep took {elapsed:.3f}s on ReDoS pattern"
+    assert elapsed < 0.1, f"obs list body_grep took {elapsed:.3f}s on ReDoS pattern"
     assert redos_res["ok"] is True or "error" in redos_res
 
     # 4. Simple `|` alternation continues to work safely across filter, path, and body_grep.
-    alt_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "NOPE_1|SAFE_VISIBLE_TAG_42"})
+    alt_res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "body_grep": "NOPE_1|SAFE_VISIBLE_TAG_42"})
     assert alt_res["ok"] is True and [r["flow_id"] for r in alt_res["observations"]] == ["flow_redaction_redos"]
-    path_alt = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "path": "/v1/nope|/v1/auth/login"})
+    path_alt = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "path": "/v1/nope|/v1/auth/login"})
     assert path_alt["ok"] is True and [r["flow_id"] for r in path_alt["observations"]] == ["flow_redaction_redos"]
 
     # 5. Patterns exceeding 256 characters are rejected cleanly.
     too_long = "a" * 257
     for field in ("filter", "path", "body_grep"):
-        err_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", field: too_long})
+        err_res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", field: too_long})
         assert err_res["ok"] is False and "maximum length" in err_res["error"]
 
     # 6. Per-flow body_grep slice is capped at 32,768 chars.
-    tail_res = gw.handle_rpc({"token": tok_hunter, "op": "obs_list", "body_grep": "TAIL_BEYOND_32K_CAP"})
+    tail_res = gw.handle_rpc({"token": tok_hunter, "op": "obs", "action": "list", "body_grep": "TAIL_BEYOND_32K_CAP"})
     assert tail_res["ok"] is True and tail_res["observations"] == []
 

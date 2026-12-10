@@ -473,10 +473,11 @@ def test_legacy_sqlite_oob_hits_table_migrates_idempotently(tmp_path: Path) -> N
     pid = st0.add_oob_probe(target_id=tid, run_id=None, label="legacy", canary_host="p1.uid.oast.fun")
     st0.close()
 
-    # Downgrade oob_hits table to the legacy 7-column schema and insert a legacy row
+    # Downgrade oob_hits table and schema version to pre-v8
     raw = sqlite3.connect(db_path)
     raw.executescript(
         f"""
+        PRAGMA user_version=7;
         DROP TABLE oob_hits;
         CREATE TABLE oob_hits (
             hit_id TEXT PRIMARY KEY,
@@ -495,12 +496,23 @@ def test_legacy_sqlite_oob_hits_table_migrates_idempotently(tmp_path: Path) -> N
     raw.commit()
     raw.close()
 
-    # Reopen HuntStore: idempotent ALTER TABLE migration adds the 3 columns with safe defaults
-    st = HuntStore(db_path)
+    # Reopen HuntStore: pre-v8 databases fail fast instead of running legacy ALTER TABLE shims
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version 7"):
+        HuntStore(db_path)
+
+    # Fresh v8 HuntStore includes the 3 columns with safe defaults
+    st = HuntStore(tmp_path / "v8_oob.db")
     try:
+        _p2, tid2 = seed_web_target(st)
+        pid2 = st.add_oob_probe(target_id=tid2, run_id=None, label="v8", canary_host="p2.uid.oast.fun")
         cols = {r[1] for r in st.conn.execute("PRAGMA table_info(oob_hits)").fetchall()}
         assert {"interaction_at", "source_status", "source_reason"} <= cols
-        row = st.get_oob_hit("ooh_legacy")
+        st.conn.execute(
+            "INSERT INTO oob_hits (hit_id, probe_id, target_id, protocol, remote_ip, raw_request, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("ooh_v8", pid2, tid2, "http", "8.8.4.4", "GET / HTTP/1.1", "2026-12-10T09:00:00Z"),
+        )
+        st.conn.commit()
+        row = st.get_oob_hit("ooh_v8")
         assert row is not None
         assert row["source_status"] == "valid"
         assert row["source_reason"] == ""
