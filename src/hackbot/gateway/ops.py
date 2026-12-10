@@ -730,6 +730,7 @@ class V7Ops:
                     report=report,
                     filing=filing,
                     auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                    notifier=self.notifier,
                     **fields,
                 )
             except pipeline.VerdictRefused as exc:
@@ -861,6 +862,7 @@ class V7Ops:
                 report=report,
                 filing=filing,
                 auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                notifier=self.notifier,
                 **fields,
             )
         except pipeline.VerdictRefused as exc:
