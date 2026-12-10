@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS targets (
     campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
     freshness_tier TEXT NOT NULL DEFAULT 'normal',
     ev_score REAL NOT NULL DEFAULT 0.0,
+    ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
     source_path TEXT NOT NULL,
     commit_shas_json TEXT NOT NULL DEFAULT '{}',
@@ -640,6 +641,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("ev_pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1))"),
                 ("paused_from_status", "TEXT"),
                 ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
@@ -1053,16 +1055,36 @@ class HuntStore:
     def get_program(self, program_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM programs WHERE program_id=?", (program_id,))
 
+    def update_program_anti_ai(
+        self,
+        program_id: str,
+        anti_ai_status: str,
+        *,
+        policy_text: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        if policy_text is not None:
+            self.conn.execute(
+                "UPDATE programs SET anti_ai_status=?, policy_text=?, updated_at=? WHERE program_id=?",
+                (anti_ai_status, policy_text, now, program_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE programs SET anti_ai_status=?, updated_at=? WHERE program_id=?",
+                (anti_ai_status, now, program_id),
+            )
+        self.conn.commit()
+
     # ------------------------------------------------------------------ targets
     def upsert_target(self, t: Target) -> None:
         self.conn.execute(
             """
             INSERT INTO targets(
-                target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+                target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                 source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, paused_from_status,
                 scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
             ) VALUES (
-                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
+                :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :ev_pinned, :surface_type,
                 :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :paused_from_status,
                 :scout_ended_at, :coverage_gaps_json, :hunt_epoch, :updated_at
             )
@@ -1070,6 +1092,7 @@ class HuntStore:
                 campaign_mode=excluded.campaign_mode,
                 freshness_tier=excluded.freshness_tier,
                 ev_score=excluded.ev_score,
+                ev_pinned=excluded.ev_pinned,
                 surface_type=excluded.surface_type,
                 source_path=excluded.source_path,
                 commit_shas_json=excluded.commit_shas_json,
@@ -1107,6 +1130,36 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    def update_target_ev(
+        self,
+        target_id: str,
+        *,
+        ev_score: float,
+        freshness_tier: str,
+        only_queued_unpinned: bool = True,
+    ) -> bool:
+        """Update a target's EV score and freshness tier.
+
+        When ``only_queued_unpinned`` is True (default), refuses to modify active
+        (``scouting``/``verifying``/``chaining``), paused/done, or operator-pinned targets.
+        """
+        clamped = round(max(0.0, min(10.0, float(ev_score))), 2)
+        tier = str(freshness_tier or "normal").strip().lower()
+        now = utc_now_iso()
+        if only_queued_unpinned:
+            cur = self.conn.execute(
+                "UPDATE targets SET ev_score=?, freshness_tier=?, updated_at=? "
+                "WHERE target_id=? AND status='queued' AND ev_pinned=0",
+                (clamped, tier, now, target_id),
+            )
+        else:
+            cur = self.conn.execute(
+                "UPDATE targets SET ev_score=?, freshness_tier=?, updated_at=? WHERE target_id=?",
+                (clamped, tier, now, target_id),
+            )
+        self.conn.commit()
+        return int(cur.rowcount or 0) > 0
 
     # ------------------------------------------------- target lockouts ledger
     def open_lockout(
@@ -2689,25 +2742,71 @@ class HuntStore:
         jwt_raw: str | None = None,
         expires_at: str | None = None,
         status: str = "valid",
+        merge: bool = False,
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
         pid = self._program_id_for_target(target_id)
         if not pid:
             raise KeyError(f"target {target_id} not found")
+        merged_cookies: dict[str, Any] = dict(cookies or {})
+        merged_headers: dict[str, Any] = dict(headers or {})
+        merged_jwt: str | None = jwt_raw
+        merged_expires_at: str | None = expires_at
+        if merge:
+            existing = self.get_session(target_id, norm_actor)
+            if existing is not None:
+                prev_cookies = safe_json_loads(existing["cookies_json"], {})
+                if isinstance(prev_cookies, dict):
+                    merged_cookies = {**prev_cookies, **merged_cookies}
+                prev_headers = safe_json_loads(existing["headers_json"], {})
+                if isinstance(prev_headers, dict):
+                    # Case-insensitive header merge so updating "authorization" replaces "Authorization".
+                    combined: dict[str, Any] = dict(prev_headers)
+                    low_map = {str(k).lower(): str(k) for k in combined}
+                    auth_replaced = False
+                    for hk, hv in merged_headers.items():
+                        low = str(hk).lower()
+                        if low == "authorization":
+                            auth_replaced = True
+                        if low in low_map and low_map[low] != hk:
+                            combined.pop(low_map[low], None)
+                        combined[hk] = hv
+                        low_map[low] = hk
+                    merged_headers = combined
+                else:
+                    auth_replaced = any(str(k).lower() == "authorization" for k in merged_headers)
+                if merged_jwt is None and not auth_replaced:
+                    prev_jwt = existing["jwt_raw"]
+                    merged_jwt = str(prev_jwt) if prev_jwt else None
+                if merged_expires_at is None and not auth_replaced and jwt_raw is None:
+                    prev_exp = existing["expires_at"]
+                    merged_expires_at = str(prev_exp) if prev_exp else None
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
                 program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
-                cookies_json=safe_json_dumps(cookies or {}),
-                headers_json=safe_json_dumps(headers or {}),
-                jwt_raw=jwt_raw,
-                expires_at=expires_at,
+                cookies_json=safe_json_dumps(merged_cookies),
+                headers_json=safe_json_dumps(merged_headers),
+                jwt_raw=merged_jwt,
+                expires_at=merged_expires_at,
                 status=status,
                 updated_at=utc_now_iso(),
             )
         )
+
+    def delete_session(self, target_id: str, actor_profile: str) -> bool:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return False
+        norm = (actor_profile or "").strip().lower()
+        cur = self.conn.execute(
+            "DELETE FROM sessions WHERE program_id=? AND lower(actor_profile)=?",
+            (pid, norm),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
         pid = self._program_id_for_target(target_id)

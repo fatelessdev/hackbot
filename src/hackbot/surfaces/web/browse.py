@@ -38,7 +38,7 @@ from hackbot.core.redact import scan_secret_leaks
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
 from hackbot.core.net import verify_resolved_host_public
-from hackbot.surfaces.web.scope import ScopeChecker
+from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, ScopeChecker
 
 
 _CAPTCHA_MARKERS = (
@@ -177,6 +177,53 @@ def allowed_domains_from_scope(scope: dict[str, Any]) -> list[str]:
             seen.add(host)
             domains.append(host)
     return domains
+
+
+def scope_abort_patterns(scope_checker: ScopeChecker | None) -> list[str]:
+    """Build `agent-browser network route <pattern> --abort` globs from `ScopeChecker.exclude`,
+    `ScopeChecker.blocked_paths`, and `DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS` as a fast pre-proxy short-circuit."""
+    patterns: list[str] = []
+    seen: set[str] = set()
+
+    def _add(pat: str) -> None:
+        cleaned = re.sub(r"\*{2,}", "*", pat.strip())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            patterns.append(cleaned)
+
+    if scope_checker is not None:
+        for raw_ex in scope_checker.exclude:
+            s = str(raw_ex).strip()
+            if not s:
+                continue
+            if "://" in s:
+                parsed = urlparse(s)
+                host = (parsed.hostname or "").lower()
+                path = parsed.path if parsed.path not in ("", "/") else ""
+                if host:
+                    _add(f"*{host}{path}*")
+            else:
+                core = s.lstrip("*")
+                if core.startswith("."):
+                    core = core[1:]
+                if core:
+                    _add(f"*{core}*")
+
+        blocked = list(scope_checker.blocked_paths)
+        if not bool(scope_checker.scope_obj.get("allow_self_lockout_paths", False)):
+            blocked.extend(DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS)
+    else:
+        blocked = list(DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS)
+
+    for raw_bp in blocked:
+        bp = str(raw_bp).strip()
+        if not bp:
+            continue
+        if not bp.startswith("/"):
+            bp = "/" + bp
+        _add(f"*{bp}" if bp.endswith("*") else f"*{bp}*")
+
+    return patterns
 
 
 def sanitize_session_name(target_id: str, actor: str) -> str:
@@ -326,6 +373,10 @@ class AgentBrowserDriver:
         cmd_runner: CmdRunner | None = None,
         abort_patterns: tuple[str, ...] = DEFAULT_ABORT_PATTERNS,
         abort_resource_types: str = DEFAULT_ABORT_RESOURCE_TYPES,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
+        ca_bundle: str | Path | None = None,
+        allow_local_fixture_scope: bool = False,
     ) -> None:
         self.binary = binary or get_config().agent_browser_bin
         self.executable_path = executable_path or shutil.which("chromium") or shutil.which("chromium-browser")
@@ -334,6 +385,10 @@ class AgentBrowserDriver:
         self.cmd_runner: CmdRunner = cmd_runner or self._default_run
         self.abort_patterns = abort_patterns
         self.abort_resource_types = abort_resource_types
+        self.proxy_url = proxy_url
+        self.proxy_bypass = proxy_bypass
+        self.ca_bundle = Path(ca_bundle) if ca_bundle else None
+        self.allow_local_fixture_scope = allow_local_fixture_scope
         self._bootstrapped_sessions: set[str] = set()
 
     @staticmethod
@@ -367,6 +422,14 @@ class AgentBrowserDriver:
             if marker in combined:
                 raise PermissionError(f"Browser A strictly forbidden from accessing Browser B profile ({marker})")
 
+    @staticmethod
+    def _is_local_loopback_proxy(proxy_url: str | None) -> bool:
+        if not proxy_url:
+            return False
+        parsed = urlparse(proxy_url)
+        host = (parsed.hostname or "").strip().lower()
+        return parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+
     def _base_argv(
         self,
         session: str,
@@ -376,6 +439,8 @@ class AgentBrowserDriver:
         enable_features: list[str] | None = None,
         init_scripts: list[str] | None = None,
         json_output: bool = True,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
     ) -> list[str]:
         if not allowed_domains:
             raise ValueError("Browser A refuses to start without non-empty --allowed-domains")
@@ -388,6 +453,14 @@ class AgentBrowserDriver:
             "--allowed-domains",
             ",".join(allowed_domains),
         ]
+        eff_proxy = proxy_url if proxy_url is not None else self.proxy_url
+        eff_bypass = proxy_bypass if proxy_bypass is not None else self.proxy_bypass
+        if eff_proxy:
+            argv.extend(["--proxy", eff_proxy])
+            if eff_bypass:
+                argv.extend(["--proxy-bypass", eff_bypass])
+            if self._is_local_loopback_proxy(eff_proxy):
+                argv.append("--ignore-https-errors")
         if self.executable_path:
             argv.extend(["--executable-path", self.executable_path])
         if headed:
@@ -400,10 +473,32 @@ class AgentBrowserDriver:
             argv.append("--json")
         return argv
 
-    def _env(self) -> dict[str, str]:
+    def _env(
+        self,
+        *,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
+        ca_bundle: str | Path | None = None,
+        allow_local_fixture_scope: bool | None = None,
+    ) -> dict[str, str]:
         env = dict(os.environ)
         # Keep Browser A isolated from any accidental Browser B env variables
         env.pop("HACKBOT_BOUNTY_CHROME_DIR", None)
+        eff_proxy = proxy_url if proxy_url is not None else self.proxy_url
+        eff_ca = ca_bundle if ca_bundle is not None else self.ca_bundle
+        eff_bypass = proxy_bypass if proxy_bypass is not None else self.proxy_bypass
+        eff_local = self.allow_local_fixture_scope if allow_local_fixture_scope is None else allow_local_fixture_scope
+        if eff_proxy:
+            from hackbot.surfaces.web.proxy import proxy_env_vars
+
+            ca_path = Path(eff_ca) if eff_ca else Path("")
+            p_env = proxy_env_vars(eff_proxy, ca_path, allow_local_fixture_scope=eff_local)
+            if not eff_ca:
+                for k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+                    p_env.pop(k, None)
+            if eff_bypass is not None:
+                p_env["AGENT_BROWSER_PROXY_BYPASS"] = eff_bypass
+            env.update(p_env)
         return env
 
     def _run(
@@ -417,6 +512,10 @@ class AgentBrowserDriver:
         init_scripts: list[str] | None = None,
         json_output: bool = True,
         timeout_s: float | None = None,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
+        ca_bundle: str | Path | None = None,
+        allow_local_fixture_scope: bool | None = None,
     ) -> subprocess.CompletedProcess[str]:
         argv = self._base_argv(
             session,
@@ -425,8 +524,19 @@ class AgentBrowserDriver:
             enable_features=enable_features,
             init_scripts=init_scripts,
             json_output=json_output,
+            proxy_url=proxy_url,
+            proxy_bypass=proxy_bypass,
         ) + cmd_args
-        return self.cmd_runner(argv, env=self._env(), timeout=timeout_s or self.timeout_s)
+        return self.cmd_runner(
+            argv,
+            env=self._env(
+                proxy_url=proxy_url,
+                proxy_bypass=proxy_bypass,
+                ca_bundle=ca_bundle,
+                allow_local_fixture_scope=allow_local_fixture_scope,
+            ),
+            timeout=timeout_s or self.timeout_s,
+        )
 
     @staticmethod
     def _parse_json_or_text(proc: subprocess.CompletedProcess[str]) -> tuple[bool, Any, str]:
@@ -449,28 +559,44 @@ class AgentBrowserDriver:
         headers: dict[str, Any],
         cookies: dict[str, Any],
         url: str | None,
+        *,
+        extra_abort_patterns: list[str] | tuple[str, ...] | None = None,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
+        ca_bundle: str | Path | None = None,
+        allow_local_fixture_scope: bool | None = None,
     ) -> None:
         if session in self._bootstrapped_sessions:
             return
-        # 1. Drop third-party analytics/fonts/media noise so SPAs load quickly without extra traffic.
-        for pattern in self.abort_patterns:
-            self._run(session, allowed_domains, ["network", "route", pattern, "--abort"])
+        run_kw: dict[str, Any] = {
+            "proxy_url": proxy_url,
+            "proxy_bypass": proxy_bypass,
+            "ca_bundle": ca_bundle,
+            "allow_local_fixture_scope": allow_local_fixture_scope,
+        }
+        # 1. Drop third-party analytics/fonts/media noise AND fast pre-proxy short-circuit for
+        #    ScopeChecker exclusions, blocked_paths, and DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS.
+        extra = list(extra_abort_patterns) if extra_abort_patterns is not None else scope_abort_patterns(None)
+        all_abort_patterns = list(dict.fromkeys([*self.abort_patterns, *extra]))
+        for pattern in all_abort_patterns:
+            self._run(session, allowed_domains, ["network", "route", pattern, "--abort"], **run_kw)
         if self.abort_resource_types:
             self._run(
                 session,
                 allowed_domains,
                 ["network", "route", "*", "--abort", "--resource-type", self.abort_resource_types],
+                **run_kw,
             )
         # 2. Apply origin-scoped safe-harbor headers (e.g., X-YesWeHack, X-Intigriti-Username).
         if headers:
-            self._run(session, allowed_domains, ["set", "headers", json.dumps(headers, ensure_ascii=True)])
+            self._run(session, allowed_domains, ["set", "headers", json.dumps(headers, ensure_ascii=True)], **run_kw)
         # 3. Reload stored SQLite cookies (since `--allowed-domains` disables `--restore`).
         cookie_url = url or (f"https://{allowed_domains[0]}/" if allowed_domains else "")
         for cname, cval in (cookies or {}).items():
             cmd = ["cookies", "set", str(cname), str(cval)]
             if cookie_url:
                 cmd.extend(["--url", cookie_url])
-            self._run(session, allowed_domains, cmd)
+            self._run(session, allowed_domains, cmd, **run_kw)
         self._bootstrapped_sessions.add(session)
 
     def execute_action(
@@ -495,9 +621,38 @@ class AgentBrowserDriver:
         act = action.strip().lower()
         artifacts_dir = Path(str(args.get("_artifacts_dir") or "."))
         artifacts_dir.mkdir(parents=True, exist_ok=True)
+        proxy_url = args.get("_proxy_url") if "_proxy_url" in args else self.proxy_url
+        proxy_bypass = args.get("_proxy_bypass") if "_proxy_bypass" in args else self.proxy_bypass
+        ca_bundle = args.get("_ca_bundle") if "_ca_bundle" in args else self.ca_bundle
+        allow_local_fixture_scope = (
+            bool(args["_allow_local_fixture_scope"])
+            if "_allow_local_fixture_scope" in args
+            else self.allow_local_fixture_scope
+        )
+        extra_abort = args.get("_scope_abort_patterns")
+        proxy_kw: dict[str, Any] = {
+            "proxy_url": proxy_url,
+            "proxy_bypass": proxy_bypass,
+            "ca_bundle": ca_bundle,
+            "allow_local_fixture_scope": allow_local_fixture_scope,
+        }
+
+        def _run_cmd(cmd_args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            return self._run(session, allowed_domains, cmd_args, **proxy_kw, **kw)
+
+        def _bootstrap(nav_url: str | None) -> None:
+            self._bootstrap_session(
+                session,
+                allowed_domains,
+                headers,
+                cookies,
+                nav_url,
+                extra_abort_patterns=extra_abort,
+                **proxy_kw,
+            )
 
         if act == "close":
-            proc = self._run(session, allowed_domains, ["close"])
+            proc = _run_cmd(["close"])
             self._bootstrapped_sessions.discard(session)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "data": data, "error": err or None}
@@ -508,7 +663,7 @@ class AgentBrowserDriver:
             url = str(args.get("url") or "")
             msg = str(args.get("message") or args.get("msg") or "Human login / CAPTCHA / 2FA required")
             cmd = ["open", url] if url else ["snapshot", "-i"]
-            proc = self._run(session, allowed_domains, cmd, headed=True)
+            proc = _run_cmd(cmd, headed=True)
             ok, data, err = self._parse_json_or_text(proc)
             return {
                 "ok": ok,
@@ -528,10 +683,10 @@ class AgentBrowserDriver:
             # Restart or open with --init-script so the override runs before page scripts execute.
             self._bootstrapped_sessions.discard(session)
             cmd = ["open", url] if url else ["reload"]
-            proc = self._run(session, allowed_domains, cmd, init_scripts=[str(script_path)])
+            proc = _run_cmd(cmd, init_scripts=[str(script_path)])
             ok, data, err = self._parse_json_or_text(proc)
-            self._bootstrap_session(session, allowed_domains, headers, cookies, url or None)
-            snap_proc = self._run(session, allowed_domains, ["snapshot", "-i"])
+            _bootstrap(url or None)
+            snap_proc = _run_cmd(["snapshot", "-i"])
             _, snap_data, _ = self._parse_json_or_text(snap_proc)
             return {
                 "ok": ok,
@@ -551,20 +706,18 @@ class AgentBrowserDriver:
             har_path = artifacts_dir / f"har_{new_ulid('har_')}.har"
 
             # Start HAR capture, bootstrap routes/headers/cookies, navigate, stop HAR, snapshot, sync cookies.
-            self._bootstrap_session(session, allowed_domains, headers, cookies, url)
-            self._run(session, allowed_domains, ["network", "har", "start"])
-            proc = self._run(
-                session,
-                allowed_domains,
+            _bootstrap(url)
+            _run_cmd(["network", "har", "start"])
+            proc = _run_cmd(
                 ["open", url],
                 enable_features=enable_feats,
                 init_scripts=init_scripts,
             )
             ok, data, err = self._parse_json_or_text(proc)
-            self._run(session, allowed_domains, ["network", "har", "stop", str(har_path)])
-            snap_proc = self._run(session, allowed_domains, ["snapshot", "-i"])
+            _run_cmd(["network", "har", "stop", str(har_path)])
+            snap_proc = _run_cmd(["snapshot", "-i"])
             _, snap_data, _ = self._parse_json_or_text(snap_proc)
-            c_proc = self._run(session, allowed_domains, ["cookies", "get"])
+            c_proc = _run_cmd(["cookies", "get"])
             synced = parse_agent_browser_cookies(c_proc.stdout)
 
             har_data: dict[str, Any] | None = None
@@ -586,7 +739,7 @@ class AgentBrowserDriver:
 
         if act == "snapshot":
             cmd = ["snapshot", "-i"] if args.get("interactive", True) else ["snapshot"]
-            proc = self._run(session, allowed_domains, cmd)
+            proc = _run_cmd(cmd)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "dom_text": data if isinstance(data, str) else json.dumps(data or {}, ensure_ascii=True), "error": err or None}
 
@@ -594,7 +747,7 @@ class AgentBrowserDriver:
             sel = str(args.get("ref") or args.get("selector") or "")
             if not sel:
                 return {"ok": False, "error": f"{act} requires ref or selector"}
-            proc = self._run(session, allowed_domains, [act, sel])
+            proc = _run_cmd([act, sel])
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "dom_text": json.dumps(data or {}, ensure_ascii=True), "error": err or None}
 
@@ -603,13 +756,13 @@ class AgentBrowserDriver:
             val = str(args.get("value") if args.get("value") is not None else args.get("text", ""))
             if not sel:
                 return {"ok": False, "error": f"{act} requires ref or selector"}
-            proc = self._run(session, allowed_domains, [act, sel, val])
+            proc = _run_cmd([act, sel, val])
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "dom_text": json.dumps(data or {}, ensure_ascii=True), "error": err or None}
 
         if act in ("press", "wait"):
             val = str(args.get("key") or args.get("value") or args.get("selector") or "")
-            proc = self._run(session, allowed_domains, [act, val] if val else [act])
+            proc = _run_cmd([act, val] if val else [act])
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "dom_text": json.dumps(data or {}, ensure_ascii=True), "error": err or None}
 
@@ -617,7 +770,7 @@ class AgentBrowserDriver:
             js = str(args.get("js") or args.get("expression") or "")
             if not js:
                 return {"ok": False, "error": "eval requires js"}
-            proc = self._run(session, allowed_domains, ["eval", js])
+            proc = _run_cmd(["eval", js])
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "result": data, "dom_text": json.dumps(data, ensure_ascii=True), "error": err or None}
 
@@ -625,7 +778,7 @@ class AgentBrowserDriver:
             cmd = [act]
             if args.get("clear"):
                 cmd.append("--clear")
-            proc = self._run(session, allowed_domains, cmd)
+            proc = _run_cmd(cmd)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, act: data, "dom_text": json.dumps(data or [], ensure_ascii=True), "error": err or None}
 
@@ -641,10 +794,10 @@ class AgentBrowserDriver:
                     cmd.append("--httpOnly")
                 if args.get("secure", False):
                     cmd.append("--secure")
-                proc = self._run(session, allowed_domains, cmd)
+                proc = _run_cmd(cmd)
                 ok, data, err = self._parse_json_or_text(proc)
                 return {"ok": ok, "data": data, "error": err or None}
-            proc = self._run(session, allowed_domains, ["cookies", "get"])
+            proc = _run_cmd(["cookies", "get"])
             ok, data, err = self._parse_json_or_text(proc)
             synced = parse_agent_browser_cookies(proc.stdout)
             return {"ok": ok, "synced_cookies": synced, "dom_text": json.dumps(synced, ensure_ascii=True), "error": err or None}
@@ -656,7 +809,7 @@ class AgentBrowserDriver:
                 cmd = ["react", "inspect", fid] if fid else ["react", "tree"]
             else:
                 cmd = ["react", "tree"]
-            proc = self._run(session, allowed_domains, cmd, enable_features=["react-devtools"])
+            proc = _run_cmd(cmd, enable_features=["react-devtools"])
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "react": data, "dom_text": data if isinstance(data, str) else json.dumps(data or {}, ensure_ascii=True), "error": err or None}
 
@@ -668,7 +821,7 @@ class AgentBrowserDriver:
                     cmd.extend(["--params", json.dumps(args["params"], ensure_ascii=True)])
             else:
                 cmd = ["webmcp", "list"]
-            proc = self._run(session, allowed_domains, cmd)
+            proc = _run_cmd(cmd)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "webmcp": data, "dom_text": json.dumps(data or [], ensure_ascii=True), "error": err or None}
 
@@ -678,14 +831,14 @@ class AgentBrowserDriver:
             cmd = ["screenshot", str(out_path)]
             if args.get("annotate", True):
                 cmd.append("--annotate")
-            proc = self._run(session, allowed_domains, cmd)
+            proc = _run_cmd(cmd)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "artifact_path": str(out_path), "data": data, "dom_text": str(out_path), "error": err or None}
 
         if act == "record":
             sub = str(args.get("subaction") or "start").lower()
             if sub == "stop":
-                proc = self._run(session, allowed_domains, ["record", "stop"])
+                proc = _run_cmd(["record", "stop"])
                 ok, data, err = self._parse_json_or_text(proc)
                 return {"ok": ok, "data": data, "dom_text": json.dumps(data or {}, ensure_ascii=True), "error": err or None}
             out_path = Path(str(args.get("path") or (artifacts_dir / f"rec_{new_ulid('vid_')}.webm")))
@@ -693,7 +846,7 @@ class AgentBrowserDriver:
             cmd = ["record", "start", str(out_path)]
             if args.get("url"):
                 cmd.append(str(args["url"]))
-            proc = self._run(session, allowed_domains, cmd)
+            proc = _run_cmd(cmd)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "artifact_path": str(out_path), "data": data, "dom_text": str(out_path), "error": err or None}
 
@@ -705,7 +858,7 @@ class AgentBrowserDriver:
             if args.get("bail"):
                 cmd.append("--bail")
             cmd.extend(commands)
-            proc = self._run(session, allowed_domains, cmd)
+            proc = _run_cmd(cmd)
             ok, data, err = self._parse_json_or_text(proc)
             return {"ok": ok, "results": data, "dom_text": json.dumps(data or [], ensure_ascii=True), "error": err or None}
 
@@ -721,8 +874,8 @@ class AgentBrowserDriver:
                 f"}}); const t = await r.text(); "
                 f"return {{ status: r.status, content_type: r.headers.get('content-type') || '', body: t }}; }})()"
             )
-            self._bootstrap_session(session, allowed_domains, headers, cookies, url)
-            proc = self._run(session, allowed_domains, ["eval", js])
+            _bootstrap(url)
+            proc = _run_cmd(["eval", js])
             ok, data, err = self._parse_json_or_text(proc)
             resp_obj = data if isinstance(data, dict) else {}
             return {
@@ -756,11 +909,42 @@ class BrowserABroker:
         config: HackbotConfig | None = None,
         driver: BrowserDriverProtocol | None = None,
         notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
+        ca_bundle: str | Path | None = None,
     ) -> None:
         self.store = store
         self.config = config or store.config
-        self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
+        self.proxy_url = proxy_url
+        self.proxy_bypass = proxy_bypass
+        self.ca_bundle = Path(ca_bundle) if ca_bundle else None
+        self.driver: BrowserDriverProtocol = (
+            driver
+            if driver is not None
+            else AgentBrowserDriver(
+                binary=self.config.agent_browser_bin,
+                proxy_url=proxy_url,
+                proxy_bypass=proxy_bypass,
+                ca_bundle=ca_bundle,
+            )
+        )
         self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (lambda _title, _payload: None)
+
+    @staticmethod
+    def _proxy_flow_id_from_flow(flow: dict[str, Any]) -> str:
+        direct = str(flow.get("flow_id") or "").strip()
+        if direct:
+            return direct
+        for hdr_key in ("response_headers", "headers"):
+            hdrs = flow.get(hdr_key)
+            if isinstance(hdrs, dict):
+                for k, v in hdrs.items():
+                    if str(k).lower() == "x-hb-flow-id":
+                        raw_v = v[0] if isinstance(v, list) and v else ("" if isinstance(v, list) else v)
+                        val = str(raw_v or "").strip()
+                        if val:
+                            return val
+        return ""
 
     def _persist_flow(
         self,
@@ -776,6 +960,11 @@ class BrowserABroker:
             return None
         if not scope_checker.check_url(f_url).allowed:
             return None
+        existing_fid = self._proxy_flow_id_from_flow(flow)
+        if existing_fid:
+            existing_obs = self.store.get_observation(existing_fid)
+            if existing_obs is not None and str(existing_obs["target_id"]) == target_id:
+                return existing_fid
         from hackbot.surfaces.web import ops as web_ops
 
         body = str(flow.get("response_body", ""))
@@ -815,6 +1004,9 @@ class BrowserABroker:
         allow_local_fixture_scope: bool = False,
         dns_resolver: Any = None,
         run_id: str | None = None,
+        proxy_url: str | None = None,
+        proxy_bypass: str | None = None,
+        ca_bundle: Path | str | None = None,
     ) -> dict[str, Any]:
         if args.get("url"):
             url_str = str(args["url"])
@@ -831,6 +1023,71 @@ class BrowserABroker:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
                     return {"ok": False, "error": f"ssrf denied: {exc}"}
 
+        t = self.store.get_target(target_id)
+        shared_dir = Path(str(t["shared_folder"])) if t and t["shared_folder"] else None
+        resolved_proxy_url = proxy_url or self.proxy_url
+        resolved_ca_bundle: Path | str | None = ca_bundle or self.ca_bundle
+        resolved_local = bool(allow_local_fixture_scope)
+
+        if action.strip().lower() != "close":
+            from hackbot.surfaces.web.proxy import (
+                probe_proxy_url_sync,
+                read_proxy_state,
+                validate_proxy_ca_bundle,
+            )
+
+            pstate = read_proxy_state(self.config, target_id)
+            if not resolved_proxy_url and pstate is not None:
+                resolved_proxy_url = str(pstate.get("proxy_url") or "").strip() or None
+                if not resolved_ca_bundle and pstate.get("ca_bundle"):
+                    try:
+                        resolved_ca_bundle = validate_proxy_ca_bundle(self.config, str(pstate.get("ca_bundle")))
+                    except ValueError as exc:
+                        self.store.append_event(
+                            "web_proxy_dead",
+                            {"target_id": target_id, "proxy_url": resolved_proxy_url or "", "reason": str(exc), "via": "browse"},
+                        )
+                        return {
+                            "ok": False,
+                            "error": f"web_proxy_dead: invalid proxy ca_bundle for target {target_id} ({exc})",
+                        }
+                if pstate.get("allow_local_fixture_scope"):
+                    resolved_local = True
+
+            if resolved_proxy_url:
+                alive, reason = probe_proxy_url_sync(resolved_proxy_url)
+                if not alive:
+                    self.store.append_event(
+                        "web_proxy_dead",
+                        {"target_id": target_id, "proxy_url": resolved_proxy_url, "reason": reason, "via": "browse"},
+                    )
+                    return {
+                        "ok": False,
+                        "error": f"web_proxy_dead: scope proxy {resolved_proxy_url} for target {target_id} is not reachable ({reason})",
+                    }
+            elif pstate is not None:
+                self.store.append_event(
+                    "web_proxy_dead",
+                    {"target_id": target_id, "proxy_url": "", "reason": "missing proxy_url in proxy state", "via": "browse"},
+                )
+                return {
+                    "ok": False,
+                    "error": f"web_proxy_dead: corrupt or empty proxy state for target {target_id} (refusing direct egress)",
+                }
+            elif getattr(self.config, "web_proxy_enabled", False):
+                self.store.append_event(
+                    "web_proxy_dead",
+                    {"target_id": target_id, "proxy_url": "", "reason": "missing proxy state", "via": "browse"},
+                )
+                return {
+                    "ok": False,
+                    "error": f"web_proxy_dead: missing live proxy state for target {target_id} (refusing direct egress)",
+                }
+
+        resolved_proxy_bypass = proxy_bypass if proxy_bypass is not None else self.proxy_bypass
+        if resolved_proxy_bypass is None and resolved_proxy_url:
+            resolved_proxy_bypass = "<-loopback>" if resolved_local else "127.0.0.1,localhost,::1"
+
         from hackbot.core.store import RESERVED_ACTOR_PROFILES
 
         is_reserved_actor = (actor or "").strip().lower() in RESERVED_ACTOR_PROFILES
@@ -840,14 +1097,20 @@ class BrowserABroker:
         if sess:
             headers.update(json.loads(sess["headers_json"]))
 
-        t = self.store.get_target(target_id)
-        shared_artifacts = Path(str(t["shared_folder"])) / "artifacts" if t and t["shared_folder"] else (Path(workspace_dir) / "artifacts" if workspace_dir else self.config.var_dir / "logs")
-        driver_args = {
+        shared_artifacts = shared_dir / "artifacts" if shared_dir is not None else (Path(workspace_dir) / "artifacts" if workspace_dir else self.config.var_dir / "logs")
+        driver_args: dict[str, Any] = {
             **args,
             "_target_id": target_id,
             "_allowed_domains": allowed_domains_from_scope(getattr(scope_checker, "scope_obj", {})),
             "_artifacts_dir": str(shared_artifacts),
+            "_scope_abort_patterns": scope_abort_patterns(scope_checker),
+            "_allow_local_fixture_scope": resolved_local,
         }
+        if resolved_proxy_url:
+            driver_args["_proxy_url"] = resolved_proxy_url
+            driver_args["_proxy_bypass"] = resolved_proxy_bypass
+            if resolved_ca_bundle:
+                driver_args["_ca_bundle"] = str(resolved_ca_bundle)
         raw = self.driver.execute_action(actor, action, driver_args, cookies, headers)
 
         flow_ids: list[str] = []

@@ -1,6 +1,6 @@
 # Hackbot Web / SPA / API Agent Prompts — v8
 
-> Concise runtime prompts for `surface_type = "web"` (`<= 35` lines each). Detailed methodology lives in slim core skills (`bb-web-hunt`, `bb-web-verify`, `bb-web-chain`) and optional native-disclosure micro-skills (`bb-web-graphql`, `bb-web-oauth`, `bb-web-spa-xss`, `bb-web-races-ssrf`, `bb-web-jwt-proto`, `bb-web-cache`, `bb-web-realtime`).
+> Concise runtime prompts for `surface_type = "web"` (`<= 35` lines each). Detailed methodology lives in slim core skills (`bb-web-hunt`, `bb-web-verify`, `bb-web-chain`) and optional native-disclosure micro-skills (`bb-web-graphql`, `bb-web-oauth`, `bb-web-spa-xss`, `bb-web-races-ssrf`, `bb-web-jwt-proto`, `bb-web-cache`, `bb-web-realtime`, `bb-web-desync`).
 > Submit findings and verdicts via clean Markdown/YAML-frontmatter files (`hb candidate add <file.md>`, `hb verdict <N> <file.md>`).
 
 ---

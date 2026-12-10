@@ -447,6 +447,25 @@ class ScopeChecker:
 
         return ScopeDecision(False, f"host {h!r} is outside approved scope")
 
+    def allows_scheme_host_port(self, scheme: str, host: str, port: int | None = None) -> bool:
+        """Return True iff at least one approved include rule can match `(scheme, host, port)` (ignoring path)."""
+        if not self.check_host(host).allowed:
+            return False
+        scheme_low = (scheme or "").strip().lower()
+        effective_port = _effective_port(scheme_low, port)
+        for inc in self.include:
+            try:
+                parsed = _parse_scope_entry(inc)
+            except ValueError:
+                continue
+            if parsed.scheme and scheme_low and scheme_low != parsed.scheme:
+                continue
+            if parsed.port is not None and effective_port is not None and effective_port != parsed.port:
+                continue
+            if parsed.host and _host_matches(host, parsed.host):
+                return True
+        return False
+
     def check_url(self, url: str) -> ScopeDecision:
         if not is_anti_ai_eligible(self.anti_ai_status, allow_local_fixture=self.allow_local_fixture):
             return ScopeDecision(
