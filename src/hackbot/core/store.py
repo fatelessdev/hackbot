@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
-from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.config import HackbotConfig, get_config, normalize_web_variant
 from hackbot.core.models import (
     CLOSURE_FACT_KINDS,
     WAVE_ISOLATED_FACT_KINDS,
@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS targets (
     paused_from_status TEXT,
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
+    web_variant TEXT,
     hunt_epoch INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
@@ -675,6 +676,7 @@ class HuntStore:
                 ("ev_pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1))"),
                 ("paused_from_status", "TEXT"),
                 ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("web_variant", "TEXT"),
                 ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "runs": [
@@ -808,6 +810,7 @@ class HuntStore:
         paused_from_expr = "paused_from_status" if "paused_from_status" in cols else "NULL"
         scout_ended_expr = "scout_ended_at" if "scout_ended_at" in cols else "NULL"
         coverage_gaps_expr = "coverage_gaps_json" if "coverage_gaps_json" in cols else "NULL"
+        web_variant_expr = "web_variant" if "web_variant" in cols else "NULL"
         hunt_epoch_expr = "hunt_epoch" if "hunt_epoch" in cols else "1"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
@@ -832,18 +835,19 @@ class HuntStore:
                     paused_from_status TEXT,
                     scout_ended_at TEXT,
                     coverage_gaps_json TEXT,
+                    web_variant TEXT,
                     hunt_epoch INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
                 INSERT INTO targets__v8_archived(
                     target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                     source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path,
-                    status, paused_from_status, scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
+                    status, paused_from_status, scout_ended_at, coverage_gaps_json, web_variant, hunt_epoch, updated_at
                 )
                 SELECT
                     target_id, program_id, campaign_mode, {freshness_expr}, {ev_score_expr}, {ev_pinned_expr}, surface_type,
                     source_path, {commit_shas_expr}, {last_audited_expr}, shared_folder, {apk_path_expr},
-                    status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {hunt_epoch_expr}, updated_at
+                    status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {web_variant_expr}, {hunt_epoch_expr}, updated_at
                 FROM targets;
                 DROP TABLE targets;
                 ALTER TABLE targets__v8_archived RENAME TO targets;
@@ -1182,11 +1186,11 @@ class HuntStore:
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
                 source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, paused_from_status,
-                scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
+                scout_ended_at, coverage_gaps_json, web_variant, hunt_epoch, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :ev_pinned, :surface_type,
                 :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :paused_from_status,
-                :scout_ended_at, :coverage_gaps_json, :hunt_epoch, :updated_at
+                :scout_ended_at, :coverage_gaps_json, :web_variant, :hunt_epoch, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
@@ -1203,6 +1207,7 @@ class HuntStore:
                 paused_from_status=excluded.paused_from_status,
                 scout_ended_at=excluded.scout_ended_at,
                 coverage_gaps_json=excluded.coverage_gaps_json,
+                web_variant=excluded.web_variant,
                 hunt_epoch=MAX(targets.hunt_epoch, excluded.hunt_epoch),
                 updated_at=excluded.updated_at
             """,
@@ -1238,6 +1243,17 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    def set_target_variant(self, target_id: str, variant: str | None) -> str | None:
+        canonical = normalize_web_variant(variant) if variant is not None else None
+        cur = self.conn.execute(
+            "UPDATE targets SET web_variant=?, updated_at=? WHERE target_id=?",
+            (canonical, utc_now_iso(), target_id),
+        )
+        self.conn.commit()
+        if not cur.rowcount:
+            raise KeyError(f"target {target_id} not found")
+        return canonical
 
     def archive_target(self, target_id: str) -> None:
         t = self.get_target(target_id)

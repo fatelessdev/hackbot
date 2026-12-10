@@ -63,6 +63,7 @@ class Target:
     paused_from_status: str | None = None
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
+    web_variant: str | None = None
     hunt_epoch: int = 1
 
 

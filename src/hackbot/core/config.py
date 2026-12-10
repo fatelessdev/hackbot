@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 BASE_CLI_TOOLS: tuple[str, ...] = (
     "read-cli",
@@ -201,6 +203,23 @@ WEB_VARIANT_ALIASES: dict[str, str] = {
     "template1": "template-1",
     "staged": "template-1",
 }
+WEB_VARIANT_METADATA: dict[str, dict[str, Any]] = {
+    "var-04-solo": {
+        "label": "Solo",
+        "description": "Single unbroken CodeMode hunter with 0-token Step 0 and detached final_gate.",
+        "web_deep_script_mode": True,
+    },
+    "var-08-relay": {
+        "label": "Cross-Model Relay",
+        "description": "Multi-wave cross-model hunter with unanchored handoffs and detached final_gate.",
+        "web_deep_script_mode": True,
+    },
+    "template-1": {
+        "label": "Staged (Template 1)",
+        "description": "Classic staged pipeline: cartographer -> web_broad + web_deep -> verifier -> chainer -> final_gate.",
+        "web_deep_script_mode": False,
+    },
+}
 
 
 def normalize_web_variant(raw: str | None) -> str:
@@ -213,6 +232,75 @@ def normalize_web_variant(raw: str | None) -> str:
         valid = ", ".join(sorted(set(WEB_VARIANT_ALIASES.values())))
         raise ValueError(f"unknown web variant {raw!r} (expected one of: {valid}, or aliases solo, relay)")
     return canonical
+
+
+def web_variant_label(name: str | None) -> str:
+    """Return human-readable label for a web variant name or alias."""
+    canonical = normalize_web_variant(name)
+    return str(WEB_VARIANT_METADATA[canonical]["label"])
+
+
+def web_variant_aliases(canonical: str) -> list[str]:
+    """Return sorted non-canonical aliases for a canonical web variant name."""
+    norm = normalize_web_variant(canonical)
+    return sorted(alias for alias, target in WEB_VARIANT_ALIASES.items() if target == norm and alias != norm)
+
+
+def _read_hq_default_web_variant(cfg: Any | None) -> str | None:
+    """Read explicit `default_web_variant` from `<var_dir>/hq.json` if present and valid."""
+    if cfg is None:
+        return None
+    var_dir = getattr(cfg, "var_dir", None)
+    if not var_dir:
+        return None
+    path = Path(var_dir) / "hq.json"
+    if not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    raw = saved.get("default_web_variant")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return normalize_web_variant(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def resolve_target_web_variant(target: Any | None, cfg: Any | None = None) -> str:
+    """Single-source per-target web variant resolver.
+
+    Precedence:
+      1. `target["web_variant"]` (or `target.web_variant`) if non-empty
+      2. `default_web_variant` in `<cfg.var_dir>/hq.json` if explicitly set
+      3. `cfg.web_variant` if provided
+      4. `DEFAULT_WEB_VARIANT`
+    """
+    raw_target_variant: Any = None
+    if target is not None:
+        if isinstance(target, dict):
+            raw_target_variant = target.get("web_variant")
+        else:
+            try:
+                raw_target_variant = target["web_variant"]
+            except (KeyError, IndexError, TypeError):
+                raw_target_variant = getattr(target, "web_variant", None)
+    if isinstance(raw_target_variant, str) and raw_target_variant.strip():
+        return normalize_web_variant(raw_target_variant)
+
+    hq_default = _read_hq_default_web_variant(cfg)
+    if hq_default:
+        return hq_default
+
+    cfg_variant = getattr(cfg, "web_variant", None) if cfg is not None else None
+    if isinstance(cfg_variant, str) and cfg_variant.strip():
+        return normalize_web_variant(cfg_variant)
+
+    return DEFAULT_WEB_VARIANT
 
 
 def _web_role_default(
@@ -345,11 +433,13 @@ class HackbotConfig:
         default_factory=lambda: max(0, int(os.environ.get("HACKBOT_MAX_TOKENS_PER_RUN", "0")))
     )
     # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
-    def script_mode_for(self, role: str) -> str:
+    def script_mode_for(self, role: str, web_variant: str | None = None) -> str:
         if role in ("cartographer", "web_broad"):
             return "on"
-        if role == "web_deep" and normalize_web_variant(self.web_variant) in ("var-04-solo", "var-08-relay"):
-            return "on"
+        if role == "web_deep":
+            canonical = normalize_web_variant(web_variant if web_variant is not None else self.web_variant)
+            if WEB_VARIANT_METADATA[canonical]["web_deep_script_mode"]:
+                return "on"
         return self.default_script_mode
 
     def reasoning_for(self, role: str) -> str:

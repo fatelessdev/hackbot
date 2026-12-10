@@ -164,6 +164,7 @@ def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_targ
         "max_parallel": 1,
         "auto_submit": False,
         "retry": 0,
+        "default_web_variant": "var-04-solo",
         "stop_targets": [],
         "abort_runs": [],
     }
@@ -1187,3 +1188,39 @@ def test_catalog_picker_rows_carry_policy_evidence_and_adds_show_every_warning(t
     assert "d.warnings" in on_added and not re.search(r"\bd\.warning\b", on_added)
     add_luau = (plugin / "add_target.luau").read_text(encoding="utf-8")
     assert "p.anti_ai_hits" in add_luau and "p.url" in add_luau
+
+
+def test_hq_refuses_mid_run_variant_switch_unless_resting_or_paused(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.seed import seed_run
+
+    added = hq.add_web_target(store, tmp_cfg, handle="var-guard", urls=["https://varguard.example"], variant="solo")
+    tid = added["target"]
+    hq.write_settings(tmp_cfg, paused=False, hunting=[tid])
+    store.set_target_status(tid, "scouting")
+    seed_run(store, run_id="run_var_guard_1", target_id=tid, role="web_deep")
+
+    # Actively hunting + running -> refused
+    with pytest.raises(ValueError, match="mid-run"):
+        hq.set_target_variant(store, tmp_cfg, tid, "relay")
+
+    # Actively hunting + mid-run status even with no active run -> refused
+    store.update_run_status("run_var_guard_1", "done", ended=True)
+    with pytest.raises(ValueError, match="mid-run"):
+        hq.set_target_variant(store, tmp_cfg, tid, "relay")
+
+    # Resting (not hunting) with no active runs -> allowed
+    hq.write_settings(tmp_cfg, paused=False, hunting=[])
+    out = hq.set_target_variant(store, tmp_cfg, tid, "relay")
+    assert out["ok"] is True and out["web_variant"] == "var-08-relay"
+
+    # Paused target -> allowed even when hunting/active
+    hq.write_settings(tmp_cfg, paused=False, hunting=[tid])
+    seed_run(store, run_id="run_var_guard_2", target_id=tid, role="web_deep")
+    store.set_target_status(tid, "paused")
+    out_paused = hq.set_target_variant(store, tmp_cfg, tid, "template-1")
+    assert out_paused["ok"] is True and out_paused["web_variant"] == "template-1"
+
+    # Target Luau disables variant switching while mid-run
+    target_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
+    assert "can_switch" in target_luau and "disabled = active or not can_switch" in target_luau
+

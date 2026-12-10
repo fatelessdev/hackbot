@@ -137,7 +137,18 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
             hunt_epoch INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL
         );
-        INSERT INTO targets__pre_arch SELECT * FROM targets;
+        INSERT INTO targets__pre_arch(
+            target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned,
+            surface_type, source_path, commit_shas_json, last_audited_shas_json,
+            shared_folder, apk_path, status, paused_from_status, scout_ended_at,
+            coverage_gaps_json, hunt_epoch, updated_at
+        )
+        SELECT
+            target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned,
+            surface_type, source_path, commit_shas_json, last_audited_shas_json,
+            shared_folder, apk_path, status, paused_from_status, scout_ended_at,
+            coverage_gaps_json, hunt_epoch, updated_at
+        FROM targets;
         DROP TABLE targets;
         ALTER TABLE targets__pre_arch RENAME TO targets;
         COMMIT;

@@ -26,6 +26,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.config import resolve_target_web_variant
 from hackbot.core.paths import SafePathError, safe_copy_file, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.surfaces.web import html_forms, js_intel, schema, spa_analyzer
@@ -319,7 +320,7 @@ def materialize_site_repo(
     }
     manifest = {
         "generated_at": utc_now_iso(),
-        "variant": str(getattr(cfg, "web_variant", "template-0")),
+        "variant": resolve_target_web_variant(t, cfg),
         "target_id": target_id,
         "handle": handle,
         "hosts": hosts,
