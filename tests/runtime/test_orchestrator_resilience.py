@@ -175,7 +175,7 @@ def test_5_per_run_id_final_gate_token_isolation_and_airgap_droid_shield_false(s
 def test_6_paused_with_zero_active_runs_skips_list_sessions_and_lazy_web_spawn(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
     shared = tmp_path / "web_shared"
     shared.mkdir()
-    store.upsert_program(make_program("prg_w", handle="web-prog"))
+    store.upsert_program(make_program("prg_w", handle="web-prog", anti_ai_status="allowed"))
     store.upsert_target(make_target("tgt_web_1", "prg_w", surface_type="web", status="queued", shared_folder=str(shared)))
     daemon = FakeDaemon()
     list_calls = 0

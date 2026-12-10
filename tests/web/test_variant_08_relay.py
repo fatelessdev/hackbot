@@ -32,13 +32,13 @@ from hackbot.runtime import hq
 from hackbot.runtime.runner import infer_model_family
 from hackbot.surfaces.web import coverage
 from hackbot.surfaces.web.pipeline import dispatch_web_target
+from hackbot.variants.common import run_deterministic_step0
 from hackbot.variants.relay import (
     archive_wave_notes,
     build_relay_first_message,
     dispatch_relay_target,
     load_relay_state,
     resolve_wave_model,
-    run_deterministic_step0,
     save_relay_state,
     start_relay_target,
 )
@@ -61,6 +61,7 @@ def _cfg(tmp_path: Path, **overrides: object) -> HackbotConfig:
 def _seed_web_target(store: HuntStore, cfg: HackbotConfig, handle: str = "relay-app") -> tuple[str, str, Path]:
     res = hq.add_web_target(store, cfg, handle=handle, urls=["https://app.relay.test"])
     tid = str(res["target"])
+    hq.verify_web_policy(store, cfg, tid, status="allowed")
     t = store.get_target(tid)
     assert t is not None
     return tid, str(t["program_id"]), Path(str(t["shared_folder"]))
@@ -153,7 +154,7 @@ def test_unanchored_handoff_strips_ruled_out_preserves_ground_truth_and_resets_c
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         tid, prog_id, shared = _seed_web_target(store, cfg, "relay-handoff")
-        run_deterministic_step0(store, cfg, tid)
+        run_deterministic_step0(store, cfg, tid, variant_name="var-08-relay")
 
         now = utc_now_iso()
         store.insert_observation(

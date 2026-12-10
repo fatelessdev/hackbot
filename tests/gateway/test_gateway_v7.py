@@ -110,7 +110,6 @@ def env(tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path, monkeypatch: p
     handler.admission = buildrunner.BuildAdmission(
         buildrunner.ProfileStore(tmp_cfg.var_dir / "build-profiles.json"), mem_available=lambda: 16 * GIB
     )
-    monkeypatch.setattr(buildrunner, "peer_pid", lambda sock: 4242)
     monkeypatch.setattr(buildrunner, "scope_of", lambda pid: tmp_path / "hackbot-builds.slice" / "run-x.scope")
     monkeypatch.setattr(buildrunner.ScopeWatch, "open", classmethod(lambda cls, scope: FakeWatch(scope)))
 

@@ -37,7 +37,6 @@ from hackbot.core.util import (
 from hackbot.surfaces.web import coverage
 from hackbot.variants.common import (
     load_dossier_brief_parts,
-    run_deterministic_step0 as _shared_step0,
     start_step0_and_optional_decompile,
 )
 
@@ -452,21 +451,6 @@ def compile_unanchored_handoff(
     return safe_write_text(shared, out_path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_deterministic_step0(
-    store: "HuntStore",
-    cfg: "HackbotConfig",
-    target_id: str,
-    *,
-    extra_signals: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    res = _shared_step0(store, cfg, target_id, variant_name="var-08-relay", extra_signals=extra_signals)
-    t = store.get_target(target_id)
-    if t is not None:
-        shared = Path(str(t["shared_folder"]))
-        save_relay_state(shared, load_relay_state(shared))
-    return res
-
-
 def _launch_wave(
     orch: Any,
     target_id: str,
@@ -623,7 +607,7 @@ def dispatch_relay_target(
 
     from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
 
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="relay")
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
 
     analyst_live = store.live_run(target_id, "web_broad")
     if analyst_live is not None:

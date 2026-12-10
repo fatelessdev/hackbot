@@ -46,7 +46,7 @@ def run_deterministic_step0(
         if h and "*" not in h and h not in seed_hosts:
             seed_hosts.append(h)
     if p is not None and seed_hosts:
-        store.merge_twin_sidecar(str(p["handle"]), "hosts", seed_hosts)
+        store.merge_twin_sidecar(str(p["program_id"]), "hosts", seed_hosts)
 
     signals: list[dict[str, Any]] = list(extra_signals or [])
     for obs in store.list_observations(target_id, limit=500):
