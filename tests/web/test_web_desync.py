@@ -201,7 +201,7 @@ def test_desync_policy_scope_ssrf_waf_and_cooldown(tmp_cfg: HackbotConfig, store
         assert "waf_frozen" in res_waf["error"]
 
         # Cooldown enforced (>= 15s per host)
-        gw.guard._frozen_until.clear()
+        gw.guard.unfreeze("app.example.com")
         gw._desync_cooldown["app.example.com"] = now[0] - 5.0
         res_cd = await gw.handle_rpc_async(
             {"token": tok, "op": "desync", "url": "https://app.example.com/api", "mode": "cl-te"}
