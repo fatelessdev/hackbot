@@ -46,6 +46,98 @@ return function(zeron: any, hb: any, P: any): any
 			table.insert(into, mono(string.sub(run.out, -600), true))
 		end
 	end
+	local function format_headers(hdrs: any): string
+		if type(hdrs) ~= "table" then
+			return ""
+		end
+		local keys: { string } = {}
+		for k, _ in hdrs do
+			table.insert(keys, tostring(k))
+		end
+		table.sort(keys)
+		local lines: { string } = {}
+		for _, k in keys do
+			table.insert(lines, `{k}: {tostring(hdrs[k])}`)
+		end
+		return table.concat(lines, "\n")
+	end
+
+	local FlowCard = ui.component(function(props: { flow: any, quiet: boolean? }): Node
+		local f = props.flow
+		local expanded = ui.use_state(false)
+		local found = f.found == true
+		local status_code = if type(f.status) == "number" then tostring(f.status) else ""
+		local status_tone = if type(f.status) == "number" and f.status >= 400 then "danger" elseif type(f.status) == "number" and f.status >= 200 and f.status < 300 then "success" else "neutral"
+		local headline = if found then `{f.method or "GET"} {f.url or f.flow_id}` else tostring(f.flow_id)
+		local subline = if found then P.join { tostring(f.flow_id), if f.actor and f.actor ~= "" then tostring(f.actor) else nil, if type(f.body_len) == "number" then `{f.body_len} B` else nil } else "Flow payload not found"
+		local req_hdr_str = format_headers(f.request_headers)
+		local resp_hdr_str = format_headers(f.response_headers)
+		local has_curl = type(f.curl) == "string" and f.curl ~= ""
+
+		return ui.column {
+			w_full = true,
+			gap = "$space.2",
+			px = "$space.3",
+			py = "$space.2",
+			rounded = "$radius.sm",
+			bg = "$zeron.primary.bg",
+			ui.row {
+				w_full = true,
+				gap = "$space.2",
+				items = "center",
+				if status_code ~= "" then Badge { status_code, tone = status_tone } else nil,
+				ui.column {
+					grow = 1,
+					min_w = 0,
+					gap = "$zeron.space.hair",
+					mono(headline, props.quiet),
+					P.caption(subline),
+				},
+				if found
+					then Button {
+						function(): string
+							return if expanded:get() then "Hide" else "Inspect"
+						end,
+						tone = "ghost",
+						size = "sm",
+						on_click = function()
+							expanded:set(not expanded:peek())
+						end,
+					}
+					else nil,
+				if has_curl
+					then Button {
+						"Copy as cURL",
+						tone = "secondary",
+						size = "sm",
+						on_click = function()
+							local copied = pcall(ui.clipboard.write, f.curl)
+							zeron.toast(if copied then "cURL copied" else "Clipboard didn't take it")
+						end,
+					}
+					else nil,
+			},
+			if found
+				then ui.show(function(): boolean
+					return expanded:get()
+				end, ui.column {
+					w_full = true,
+					gap = "$space.2",
+					pt = "$space.2",
+					Text { "Request", style = "caption", tone = "primary" },
+					mono(`{f.method or "GET"} {f.url or ""}`),
+					if req_hdr_str ~= "" then mono(req_hdr_str, true) else nil,
+					if type(f.request_body) == "string" and f.request_body ~= "" then mono(f.request_body) else nil,
+					if f.request_body_truncated then P.caption("Request body preview truncated at 8 KiB") else nil,
+					Text { `Response ({status_code})`, style = "caption", tone = "primary", mt = "$space.1" },
+					if resp_hdr_str ~= "" then mono(resp_hdr_str, true) else nil,
+					if type(f.response_body) == "string" and f.response_body ~= "" then mono(f.response_body, true) else nil,
+					if f.response_body_truncated then P.caption("Response body preview truncated at 8 KiB") else nil,
+				})
+				else nil,
+		}
+	end)
+
 	local OK, QUIET = "$zeron.tone.success.ink", "$text.tertiary"
 
 	-- One agent's verdict: proved with its exploit and control, dropped by a
@@ -61,11 +153,21 @@ return function(zeron: any, hb: any, P: any): any
 			ran("Control", v.control, body)
 			if type(v.web_proof) == "table" then
 				local wp = v.web_proof
-				if type(wp.proof_flows) == "table" and #wp.proof_flows > 0 then
+				if type(wp.proof_flow_details) == "table" and #wp.proof_flow_details > 0 then
+					table.insert(body, Text { "Proof flows", style = "caption", tone = "primary", mt = "$space.2" })
+					for _, flow_item in wp.proof_flow_details do
+						table.insert(body, FlowCard { flow = flow_item })
+					end
+				elseif type(wp.proof_flows) == "table" and #wp.proof_flows > 0 then
 					table.insert(body, Text { "Proof flows", style = "caption", tone = "primary", mt = "$space.2" })
 					table.insert(body, mono(table.concat(wp.proof_flows, ", ")))
 				end
-				if type(wp.control_flows) == "table" and #wp.control_flows > 0 then
+				if type(wp.control_flow_details) == "table" and #wp.control_flow_details > 0 then
+					table.insert(body, Text { "Negative control flows", style = "caption", tone = "primary", mt = "$space.2" })
+					for _, flow_item in wp.control_flow_details do
+						table.insert(body, FlowCard { flow = flow_item, quiet = true })
+					end
+				elseif type(wp.control_flows) == "table" and #wp.control_flows > 0 then
 					table.insert(body, Text { "Negative control flows", style = "caption", tone = "primary", mt = "$space.2" })
 					table.insert(body, mono(table.concat(wp.control_flows, ", "), true))
 				elseif type(wp.no_control_reason) == "string" and wp.no_control_reason ~= "" then

@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.flows import build_curl_command, build_har_archive, format_headers_text, load_raw_flow
 from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
@@ -1469,11 +1470,12 @@ class GatewayHandler(V7Ops):
         body_only: bool = False,
         raw_headers: bool = False,
         redact_secrets: bool = False,
+        max_body: int | None = None,
+        full: bool = False,
     ) -> dict[str, Any] | None:
         row = self.store.get_observation(fid)
         if not row or row["target_id"] != tid:
             return None
-        obs_dict = dict(row)
         web_ops = load_surface_module("web", "ops")
         seen_t = self._inspected_flows.setdefault(tid, set())
         if fid not in seen_t:
@@ -1482,113 +1484,26 @@ class GatewayHandler(V7Ops):
                 web_ops.record_inspected_flow(self.config.var_dir, tid, fid)
             except OSError:
                 pass
-        flow_payload: dict[str, Any] = {}
-        fpath = Path(str(obs_dict.get("flow_file_ref") or ""))
-        max_chars = 32_768
-        raw_req_str: str | None = None
-        raw_resp_str = ""
-        actual_body_len: Any = obs_dict.get("body_len")
-        truncated = False
-        if fpath.is_file():
-            try:
-                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                    raw = json.loads(gz.read())
-                if isinstance(raw, dict):
-                    req_body = raw.get("request_body")
-                    resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                    raw_req_str = req_body if isinstance(req_body, str) else (json.dumps(req_body) if req_body is not None else None)
-                    raw_resp_str = resp_body if isinstance(resp_body, str) else (json.dumps(resp_body) if resp_body is not None else "")
-                    actual_body_len = len(raw_resp_str.encode("utf-8"))
-                    truncated = (len(raw_resp_str) > max_chars) or (raw_req_str is not None and len(raw_req_str) > max_chars)
-                    req_hdrs = raw.get("request_headers")
-                    resp_hdrs = raw.get("response_headers") or raw.get("headers")
-                    resp_hdrs_dict = dict(resp_hdrs) if isinstance(resp_hdrs, dict) else {}
-                    if not raw_headers:
-                        resp_hdrs_dict = web_ops.strip_cdn_noise_headers(resp_hdrs_dict)
-                    flow_payload = {
-                        "ts": obs_dict.get("ts"),
-                        "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
-                        "method": raw.get("method") or obs_dict["method"],
-                        "actor": raw.get("actor") or obs_dict["actor_profile"],
-                        "status": raw.get("status", obs_dict["status"]),
-                        "body_len": actual_body_len,
-                        "source": raw.get("source") or raw.get("via"),
-                        "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
-                        "request_body": raw_req_str[:max_chars] if raw_req_str is not None else None,
-                        "response_headers": resp_hdrs_dict,
-                        "response_body": raw_resp_str[:max_chars],
-                        "body_truncated": truncated,
-                        **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
-                    }
-            except (OSError, ValueError):
-                flow_payload = {}
-        entities = safe_json_loads(obs_dict.get("entities_json"), {})
-        obs_dict.pop("flow_file_ref", None)
-        from hackbot.core.redact import redact_body_text, redact_data
-
-        if redact_secrets and flow_payload:
-            flow_payload["request_headers"] = redact_data(flow_payload.get("request_headers") or {})
-            flow_payload["response_headers"] = redact_data(flow_payload.get("response_headers") or {})
-            if flow_payload.get("request_body") is not None:
-                flow_payload["request_body"] = (redact_body_text(raw_req_str) or "")[:max_chars]
-            flow_payload["response_body"] = (redact_body_text(raw_resp_str) or "")[:max_chars]
-
-        if body_only:
-            out_body = (redact_body_text(raw_resp_str) or "") if redact_secrets else raw_resp_str
-            return {
-                "ok": True,
-                "flow_id": fid,
-                "status": flow_payload.get("status", obs_dict["status"]),
-                "content_type": obs_dict.get("content_type"),
-                "body_len": actual_body_len,
-                "body_truncated": truncated,
-                "body": out_body[:max_chars],
-            }
-        if brief:
-            resp_hdrs_map = flow_payload.get("response_headers") or {}
-            sc_val = header_get(resp_hdrs_map, "set-cookie")
-            req_prev = raw_req_str[:300] if raw_req_str else None
-            resp_prev = " ".join(raw_resp_str[:500].split())
-            if redact_secrets:
-                if sc_val:
-                    sc_val = "[REDACTED]"
-                req_prev = (redact_body_text(raw_req_str) or "")[:300] if raw_req_str else None
-                resp_prev = " ".join((redact_body_text(raw_resp_str) or "")[:500].split())
-            return {
-                "ok": True,
-                "flow_id": fid,
-                "ts": obs_dict.get("ts"),
-                "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
-                "method": flow_payload.get("method", obs_dict.get("method")),
-                "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
-                "status": flow_payload.get("status", obs_dict.get("status")),
-                "content_type": obs_dict.get("content_type"),
-                "body_len": actual_body_len,
-                "location": header_get(resp_hdrs_map, "location"),
-                "set_cookie": sc_val,
-                "request_body_preview": req_prev,
-                "response_body_preview": resp_prev,
-                "signals": entities.get("signals", []) if isinstance(entities, dict) else [],
-            }
-        return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
+        return read_obs_flow(
+            self.store,
+            tid,
+            fid,
+            brief=brief,
+            body_only=body_only,
+            raw_headers=raw_headers,
+            redact_secrets=redact_secrets,
+            max_body=max_body,
+            full=full,
+        )
 
     @staticmethod
     def _match_status_filter(status: int, status_filter: str) -> bool:
-        for part in str(status_filter).split(","):
-            tok = part.strip().lower()
-            if not tok:
-                continue
-            if len(tok) == 3 and tok.endswith("xx") and tok[0].isdigit():
-                lo = int(tok[0]) * 100
-                if lo <= status < lo + 100:
-                    return True
-            elif tok.isdigit() and status == int(tok):
-                return True
-        return False
+        return _match_status_filter(status, status_filter)
 
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        redact_role = str(run["role"]) in ("final_gate", "jury")
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
@@ -1603,18 +1518,37 @@ class GatewayHandler(V7Ops):
                 pubkey_flow_id=str(payload.get("pubkey_flow_id") or "").strip() or None,
                 shared_folder=shared,
             )
+        if action == "export":
+            raw_ids = payload.get("flow_ids")
+            if isinstance(raw_ids, list):
+                fids = [str(x).strip() for x in raw_ids if str(x).strip()]
+            else:
+                one = str(payload.get("flow_id") or "").strip()
+                fids = [one] if one else []
+            fmt = str(payload.get("format") or "har").strip().lower()
+            redact = bool(payload.get("redact")) or redact_role
+            return export_obs_flows(self.store, tid, fids, fmt=fmt, redact=redact)
         if action == "get":
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))
             raw_headers = bool(payload.get("raw_headers"))
-            redact_secrets = str(run["role"]) in ("final_gate", "jury")
+            full = bool(payload.get("full"))
+            max_body_raw = payload.get("max_body")
+            max_body = int(max_body_raw) if max_body_raw is not None else None
             flow_ids = payload.get("flow_ids")
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
                 missing: list[str] = []
                 for fid in flow_ids[:25]:
                     got = self._read_obs_flow(
-                        tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
+                        tid,
+                        str(fid),
+                        brief=brief,
+                        body_only=body_only,
+                        raw_headers=raw_headers,
+                        redact_secrets=redact_role,
+                        max_body=max_body,
+                        full=full,
                     )
                     if got is None:
                         missing.append(str(fid))
@@ -1625,134 +1559,20 @@ class GatewayHandler(V7Ops):
             if not fid:
                 return {"ok": False, "error": "obs get requires flow_id"}
             got = self._read_obs_flow(
-                tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
+                tid,
+                fid,
+                brief=brief,
+                body_only=body_only,
+                raw_headers=raw_headers,
+                redact_secrets=redact_role,
+                max_body=max_body,
+                full=full,
             )
             if got is None:
                 return {"ok": False, "error": f"flow {fid} not found"}
             return got
 
-        limit = max(1, min(int(payload.get("limit", 50)), 200))
-        offset = max(0, int(payload.get("offset", 0)))
-        flt = str(payload.get("filter") or "").strip()
-        path_flt = str(payload.get("path") or "").strip()
-        status_flt = str(payload.get("status") or "").strip() if payload.get("status") is not None else ""
-        method_flt = str(payload.get("method") or "").strip().upper()
-        actor_flt = str(payload.get("actor") or "").strip().lower()
-        since_flt = str(payload.get("since") or "").strip()
-        body_grep = str(payload.get("body_grep") or "").strip()
-        summary_mode = bool(payload.get("summary"))
-
-        def _compile(pattern: str) -> Callable[[str], bool]:
-            try:
-                rx = re.compile(pattern, re.I)
-                return lambda hay: rx.search(hay) is not None
-            except re.error:
-                low = pattern.lower()
-                return lambda hay: low in hay.lower()
-
-        flt_fn = _compile(flt) if flt else None
-        path_fn = _compile(path_flt) if path_flt else None
-        body_fn = _compile(body_grep) if body_grep else None
-
-        has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
-        if not has_any_filter:
-            rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=limit)]
-            return {"ok": True, "observations": rows}
-
-        matched: list[dict[str, Any]] = []
-        summary_buckets: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-        scanned_bodies = 0
-        scanned_truncated = False
-        for r in self.store.iter_observations(tid):
-            d_full = dict(r)
-            if method_flt and str(d_full.get("method") or "").upper() != method_flt:
-                continue
-            if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
-                continue
-            if status_flt and not self._match_status_filter(int(d_full.get("status") or 0), status_flt):
-                continue
-            if since_flt and str(d_full.get("ts") or "") < since_flt:
-                continue
-            full_path = f"{d_full.get('host', '')}{d_full.get('path_shape', '')}"
-            if path_fn and not path_fn(str(d_full.get("path_shape") or "")) and not path_fn(full_path):
-                continue
-            if flt_fn:
-                hay = f"{d_full.get('flow_id', '')} {d_full.get('actor_profile', '')} {d_full.get('method', '')} {full_path} {d_full.get('status', '')}"
-                if not flt_fn(hay):
-                    continue
-            if body_fn:
-                if scanned_bodies >= 1500:
-                    scanned_truncated = True
-                    break
-                scanned_bodies += 1
-                fpath = Path(str(d_full.get("flow_file_ref") or ""))
-                body_text = ""
-                if fpath.is_file():
-                    try:
-                        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                            raw = json.loads(gz.read())
-                        if isinstance(raw, dict):
-                            rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                            req_b = raw.get("request_body")
-                            resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                            req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
-                            body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
-                    except (OSError, ValueError):
-                        body_text = ""
-                if not body_fn(body_text):
-                    continue
-            d_clean = {k: v for k, v in d_full.items() if k != "flow_file_ref"}
-            if summary_mode:
-                skey = (
-                    str(d_clean.get("method") or ""),
-                    str(d_clean.get("path_shape") or ""),
-                    str(d_clean.get("actor_profile") or ""),
-                    int(d_clean.get("status") or 0),
-                )
-                b = summary_buckets.get(skey)
-                if b is None:
-                    summary_buckets[skey] = {
-                        "method": skey[0],
-                        "path_shape": skey[1],
-                        "actor": skey[2],
-                        "status": skey[3],
-                        "count": 1,
-                        "latest_flow_id": d_clean.get("flow_id"),
-                        "max_body_len": int(d_clean.get("body_len") or 0),
-                    }
-                else:
-                    b["count"] += 1
-                    b["max_body_len"] = max(b["max_body_len"], int(d_clean.get("body_len") or 0))
-            else:
-                matched.append(d_clean)
-
-        if summary_mode:
-            groups = sorted(summary_buckets.values(), key=lambda x: (-x["count"], x["path_shape"], x["method"]))
-            out: dict[str, Any] = {
-                "ok": True,
-                "summary": groups[offset : offset + limit],
-                "total_groups": len(groups),
-                "offset": offset,
-                "limit": limit,
-            }
-            if body_fn:
-                out["bodies_scanned"] = scanned_bodies
-                out["scanned_truncated"] = scanned_truncated
-            return out
-        total = len(matched)
-        page = matched[offset : offset + limit]
-        out = {
-            "ok": True,
-            "observations": page,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": offset + limit < total,
-        }
-        if body_fn:
-            out["bodies_scanned"] = scanned_bodies
-            out["scanned_truncated"] = scanned_truncated
-        return out
+        return list_obs_flows(self.store, tid, payload)
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
@@ -2248,3 +2068,339 @@ class GatewayServer:
         if self.socket_path.exists():
             self.socket_path.unlink()
         log.info("gateway daemon stopped (%s)", self.socket_path)
+
+
+def _match_status_filter(status: int, status_filter: str) -> bool:
+    for part in str(status_filter).split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        if len(tok) == 3 and tok.endswith("xx") and tok[0].isdigit():
+            lo = int(tok[0]) * 100
+            if lo <= status < lo + 100:
+                return True
+        elif tok.isdigit() and status == int(tok):
+            return True
+    return False
+
+
+def read_obs_flow(
+    store: HuntStore,
+    tid: str,
+    fid: str,
+    *,
+    brief: bool = False,
+    body_only: bool = False,
+    raw_headers: bool = False,
+    redact_secrets: bool = False,
+    max_body: int | None = None,
+    full: bool = False,
+) -> dict[str, Any] | None:
+    """Read a captured observation and its flow payload from HuntStore + `flows/*.json.gz`."""
+    row = store.get_observation(fid)
+    if not row or row["target_id"] != tid:
+        return None
+    obs_dict = dict(row)
+    web_ops = load_surface_module("web", "ops")
+    flow_payload: dict[str, Any] = {}
+    max_chars: int | None = None if full else (max(256, int(max_body)) if max_body is not None else 32_768)
+    raw_req_str: str | None = None
+    raw_resp_str = ""
+    actual_body_len: Any = obs_dict.get("body_len")
+    truncated = False
+
+    raw = load_raw_flow(obs_dict.get("flow_file_ref"))
+    if raw:
+        raw_req_str = raw.get("request_body")
+        raw_resp_str = str(raw.get("response_body") or "")
+        actual_body_len = len(raw_resp_str.encode("utf-8"))
+        if max_chars is not None:
+            truncated = (len(raw_resp_str) > max_chars) or (raw_req_str is not None and len(raw_req_str) > max_chars)
+        resp_hdrs_dict = dict(raw.get("response_headers") or {})
+        if not raw_headers:
+            resp_hdrs_dict = web_ops.strip_cdn_noise_headers(resp_hdrs_dict)
+        flow_payload = {
+            "ts": obs_dict.get("ts"),
+            "url": raw.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+            "method": raw.get("method") or obs_dict["method"],
+            "actor": raw.get("actor") or obs_dict["actor_profile"],
+            "status": raw.get("status") if raw.get("status") is not None else obs_dict["status"],
+            "body_len": actual_body_len,
+            "source": raw.get("source"),
+            "request_headers": dict(raw.get("request_headers") or {}),
+            "request_body": (raw_req_str[:max_chars] if max_chars is not None else raw_req_str) if raw_req_str is not None else None,
+            "response_headers": resp_hdrs_dict,
+            "response_body": raw_resp_str[:max_chars] if max_chars is not None else raw_resp_str,
+            "body_truncated": truncated,
+            **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
+        }
+
+    entities = safe_json_loads(obs_dict.get("entities_json"), {})
+    obs_dict.pop("flow_file_ref", None)
+    obs_dict.pop("fts_indexed", None)
+    from hackbot.core.redact import redact_body_text, redact_data
+
+    if redact_secrets and flow_payload:
+        flow_payload["request_headers"] = redact_data(flow_payload.get("request_headers") or {})
+        flow_payload["response_headers"] = redact_data(flow_payload.get("response_headers") or {})
+        if flow_payload.get("request_body") is not None:
+            red_req = redact_body_text(raw_req_str) or ""
+            flow_payload["request_body"] = red_req[:max_chars] if max_chars is not None else red_req
+        red_resp = redact_body_text(raw_resp_str) or ""
+        flow_payload["response_body"] = red_resp[:max_chars] if max_chars is not None else red_resp
+
+    if body_only:
+        out_body = (redact_body_text(raw_resp_str) or "") if redact_secrets else raw_resp_str
+        return {
+            "ok": True,
+            "flow_id": fid,
+            "status": flow_payload.get("status", obs_dict["status"]),
+            "content_type": obs_dict.get("content_type"),
+            "body_len": actual_body_len,
+            "body_truncated": truncated,
+            "body": out_body[:max_chars] if max_chars is not None else out_body,
+        }
+    if brief:
+        resp_hdrs_map = flow_payload.get("response_headers") or {}
+        sc_val = header_get(resp_hdrs_map, "set-cookie")
+        req_prev = raw_req_str[:300] if raw_req_str else None
+        resp_prev = " ".join(raw_resp_str[:500].split())
+        if redact_secrets:
+            if sc_val:
+                sc_val = "[REDACTED]"
+            req_prev = (redact_body_text(raw_req_str) or "")[:300] if raw_req_str else None
+            resp_prev = " ".join((redact_body_text(raw_resp_str) or "")[:500].split())
+        return {
+            "ok": True,
+            "flow_id": fid,
+            "ts": obs_dict.get("ts"),
+            "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
+            "method": flow_payload.get("method", obs_dict.get("method")),
+            "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+            "status": flow_payload.get("status", obs_dict.get("status")),
+            "content_type": obs_dict.get("content_type"),
+            "body_len": actual_body_len,
+            "location": header_get(resp_hdrs_map, "location"),
+            "set_cookie": sc_val,
+            "request_body_preview": req_prev,
+            "response_body_preview": resp_prev,
+            "signals": entities.get("signals", []) if isinstance(entities, dict) else [],
+        }
+    return {"ok": True, "observation": obs_dict, "entities": entities, "flow": flow_payload}
+
+
+def export_obs_flows(
+    store: HuntStore,
+    tid: str | None,
+    flow_ids: list[str],
+    *,
+    fmt: str = "har",
+    redact: bool = False,
+) -> dict[str, Any]:
+    """Export one or more captured flows with full un-truncated bodies as HAR 1.2 or POSIX cURL."""
+    if fmt not in ("har", "curl"):
+        return {"ok": False, "error": f"unsupported export format {fmt!r}; expected 'har' or 'curl'"}
+    if not flow_ids:
+        return {"ok": False, "error": "obs export requires at least one flow_id"}
+
+    entries: list[dict[str, Any]] = []
+    found_ids: list[str] = []
+    missing: list[str] = []
+    for fid in flow_ids:
+        row = store.get_observation(fid)
+        if not row or (tid is not None and row["target_id"] != tid):
+            missing.append(fid)
+            continue
+        obs = dict(row)
+        raw = load_raw_flow(obs.get("flow_file_ref"))
+        entry = {
+            "flow_id": fid,
+            "ts": obs.get("ts"),
+            "url": raw.get("url") or f"https://{obs['host']}{obs['path_shape']}",
+            "method": raw.get("method") or obs["method"],
+            "actor": raw.get("actor") or obs["actor_profile"],
+            "status": raw.get("status") if raw.get("status") is not None else obs["status"],
+            "content_type": raw.get("content_type") or obs.get("content_type"),
+            "request_headers": dict(raw.get("request_headers") or {}),
+            "request_body": raw.get("request_body"),
+            "response_headers": dict(raw.get("response_headers") or {}),
+            "response_body": str(raw.get("response_body") or ""),
+        }
+        entries.append(entry)
+        found_ids.append(fid)
+
+    if not entries:
+        return {"ok": False, "error": f"flows not found: {missing}", "missing": missing}
+
+    if fmt == "har":
+        return {
+            "ok": True,
+            "format": "har",
+            "count": len(entries),
+            "flow_ids": found_ids,
+            "missing": missing,
+            "redacted": redact,
+            "har": build_har_archive(entries, redact=redact),
+        }
+
+    commands = [build_curl_command(e, redact=redact) for e in entries]
+    return {
+        "ok": True,
+        "format": "curl",
+        "count": len(entries),
+        "flow_ids": found_ids,
+        "missing": missing,
+        "redacted": redact,
+        "commands": commands,
+        "curl": "\n\n".join(commands),
+    }
+
+
+def list_obs_flows(store: HuntStore, tid: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """List/search observations for *tid* with FTS5-backed `--header-grep` and `--body-grep` (no 1,500 cap)."""
+    limit = max(1, min(int(payload.get("limit", 50)), 200))
+    offset = max(0, int(payload.get("offset", 0)))
+    flt = str(payload.get("filter") or "").strip()
+    path_flt = str(payload.get("path") or "").strip()
+    status_flt = str(payload.get("status") or "").strip() if payload.get("status") is not None else ""
+    method_flt = str(payload.get("method") or "").strip().upper()
+    actor_flt = str(payload.get("actor") or "").strip().lower()
+    since_flt = str(payload.get("since") or "").strip()
+    header_grep = str(payload.get("header_grep") or "").strip()
+    body_grep = str(payload.get("body_grep") or "").strip()
+    summary_mode = bool(payload.get("summary"))
+
+    def _compile(pattern: str) -> Callable[[str], bool]:
+        try:
+            rx = re.compile(pattern, re.I)
+            return lambda hay: rx.search(hay) is not None
+        except re.error:
+            low = pattern.lower()
+            return lambda hay: low in hay.lower()
+
+    flt_fn = _compile(flt) if flt else None
+    path_fn = _compile(path_flt) if path_flt else None
+    header_fn = _compile(header_grep) if header_grep else None
+    body_fn = _compile(body_grep) if body_grep else None
+
+    has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, header_fn, body_fn, summary_mode, offset > 0))
+    if not has_any_filter:
+        rows = [
+            {k: v for k, v in dict(r).items() if k not in ("flow_file_ref", "fts_indexed")}
+            for r in store.list_observations(tid, limit=limit)
+        ]
+        return {"ok": True, "observations": rows}
+
+    fts_candidates: set[str] | None = None
+    if header_fn or body_fn:
+        fts_candidates = store.search_observations_fts(
+            tid,
+            header_query=header_grep or None,
+            body_query=body_grep or None,
+        )
+
+    row_iter = (
+        store.iter_observations_by_ids(tid, fts_candidates)
+        if fts_candidates is not None
+        else store.iter_observations(tid)
+    )
+
+    matched: list[dict[str, Any]] = []
+    summary_buckets: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+    scanned_bodies = 0
+    for r in row_iter:
+        d_full = dict(r)
+        if method_flt and str(d_full.get("method") or "").upper() != method_flt:
+            continue
+        if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
+            continue
+        if status_flt and not _match_status_filter(int(d_full.get("status") or 0), status_flt):
+            continue
+        if since_flt and str(d_full.get("ts") or "") < since_flt:
+            continue
+        full_path = f"{d_full.get('host', '')}{d_full.get('path_shape', '')}"
+        if path_fn and not path_fn(str(d_full.get("path_shape") or "")) and not path_fn(full_path):
+            continue
+        if flt_fn:
+            hay = f"{d_full.get('flow_id', '')} {d_full.get('actor_profile', '')} {d_full.get('method', '')} {full_path} {d_full.get('status', '')}"
+            if not flt_fn(hay):
+                continue
+
+        if header_fn or body_fn:
+            scanned_bodies += 1
+            fid = str(d_full.get("flow_id") or "")
+            fts_row = store.get_observation_fts(fid)
+            if fts_row is not None:
+                req_h = str(fts_row["req_headers"] or "")
+                resp_h = str(fts_row["resp_headers"] or "")
+                req_b = str(fts_row["req_body"] or "")
+                resp_b = str(fts_row["resp_body"] or "")
+            else:
+                raw = load_raw_flow(d_full.get("flow_file_ref"))
+                req_h = format_headers_text(raw.get("request_headers"))
+                resp_h = format_headers_text(raw.get("response_headers"))
+                req_b = str(raw.get("request_body") or "")
+                resp_b = str(raw.get("response_body") or "")
+            if header_fn:
+                hdr_hay = f"{req_h}\n{resp_h}" if (req_h and resp_h) else (req_h or resp_h)
+                if not header_fn(hdr_hay):
+                    continue
+            if body_fn:
+                body_hay = f"{req_b}\n{resp_b}" if (req_b and resp_b) else (req_b or resp_b)
+                if not body_fn(body_hay):
+                    continue
+
+        d_clean = {k: v for k, v in d_full.items() if k not in ("flow_file_ref", "fts_indexed")}
+        if summary_mode:
+            skey = (
+                str(d_clean.get("method") or ""),
+                str(d_clean.get("path_shape") or ""),
+                str(d_clean.get("actor_profile") or ""),
+                int(d_clean.get("status") or 0),
+            )
+            b = summary_buckets.get(skey)
+            if b is None:
+                summary_buckets[skey] = {
+                    "method": skey[0],
+                    "path_shape": skey[1],
+                    "actor": skey[2],
+                    "status": skey[3],
+                    "count": 1,
+                    "latest_flow_id": d_clean.get("flow_id"),
+                    "max_body_len": int(d_clean.get("body_len") or 0),
+                }
+            else:
+                b["count"] += 1
+                b["max_body_len"] = max(b["max_body_len"], int(d_clean.get("body_len") or 0))
+        else:
+            matched.append(d_clean)
+
+    if summary_mode:
+        groups = sorted(summary_buckets.values(), key=lambda x: (-x["count"], x["path_shape"], x["method"]))
+        out: dict[str, Any] = {
+            "ok": True,
+            "summary": groups[offset : offset + limit],
+            "total_groups": len(groups),
+            "offset": offset,
+            "limit": limit,
+        }
+        if header_fn or body_fn:
+            out["bodies_scanned"] = scanned_bodies
+            out["scanned_truncated"] = False
+        return out
+
+    total = len(matched)
+    page = matched[offset : offset + limit]
+    out = {
+        "ok": True,
+        "observations": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + limit < total,
+    }
+    if header_fn or body_fn:
+        out["bodies_scanned"] = scanned_bodies
+        out["scanned_truncated"] = False
+    return out
+

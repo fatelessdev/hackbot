@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.flows import build_curl_command, load_raw_flow
 from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.core.models import Fact, Program, Target
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
@@ -398,6 +399,69 @@ def _output(path: Any, limit: int = 20_000) -> str:
         return "(missing)"
 
 
+HQ_FLOW_PREVIEW_CAP = 8_192
+
+
+def _resolve_hq_flow(store: HuntStore, flow_id: str, *, max_body: int = HQ_FLOW_PREVIEW_CAP) -> dict[str, Any]:
+    """Resolve one flow_id for Hackbot HQ with headers, bounded 8 KiB body previews, and preformatted cURL."""
+    fid = str(flow_id).strip()
+    row = store.get_observation(fid)
+    if not row:
+        return {"flow_id": fid, "found": False}
+    obs = dict(row)
+    raw = load_raw_flow(obs.get("flow_file_ref"))
+    url = str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}")
+    method = str(raw.get("method") or obs["method"] or "GET").upper()
+    actor = str(raw.get("actor") or obs["actor_profile"] or "")
+    status = int(raw.get("status") if raw.get("status") is not None else obs["status"])
+    req_hdrs = dict(raw.get("request_headers") or {})
+    resp_hdrs = dict(raw.get("response_headers") or {})
+    req_body_full = raw.get("request_body")
+    resp_body_full = str(raw.get("response_body") or "")
+
+    req_truncated = isinstance(req_body_full, str) and len(req_body_full) > max_body
+    resp_truncated = len(resp_body_full) > max_body
+    req_preview = req_body_full[:max_body] if isinstance(req_body_full, str) else None
+    resp_preview = resp_body_full[:max_body]
+
+    curl_flow = {
+        "method": method,
+        "url": url,
+        "request_headers": req_hdrs,
+        "request_body": req_body_full,
+    }
+    return {
+        "flow_id": fid,
+        "found": True,
+        "ts": obs.get("ts"),
+        "actor": actor,
+        "method": method,
+        "url": url,
+        "status": status,
+        "content_type": raw.get("content_type") or obs.get("content_type"),
+        "body_len": len(resp_body_full.encode("utf-8")) if raw else int(obs.get("body_len") or 0),
+        "request_headers": req_hdrs,
+        "response_headers": resp_hdrs,
+        "request_body": req_preview,
+        "request_body_truncated": req_truncated,
+        "response_body": resp_preview,
+        "response_body_truncated": resp_truncated,
+        "curl": build_curl_command(curl_flow),
+    }
+
+
+def _enrich_web_proof(store: HuntStore, raw_artifacts: dict[str, Any]) -> dict[str, Any]:
+    """Attach resolved HTTP transcript details + cURL commands for `proof_flows` and `control_flows`."""
+    enriched = dict(raw_artifacts)
+    proof_ids = raw_artifacts.get("proof_flows")
+    if isinstance(proof_ids, list) and proof_ids:
+        enriched["proof_flow_details"] = [_resolve_hq_flow(store, str(fid)) for fid in proof_ids if str(fid).strip()]
+    control_ids = raw_artifacts.get("control_flows")
+    if isinstance(control_ids, list) and control_ids:
+        enriched["control_flow_details"] = [_resolve_hq_flow(store, str(fid)) for fid in control_ids if str(fid).strip()]
+    return enriched
+
+
 def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = None) -> dict[str, Any]:
     """One candidate: what the scout said, every verdict with its proof, and its report."""
     c = store.get_candidate(int(cand_id))
@@ -413,7 +477,10 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             item["origin_tag"] = str(v["origin_tag"])
         if v["verdict"] == "proved":
             raw_artifacts = safe_json_loads(v["proof_artifacts_json"], {}) if "proof_artifacts_json" in v.keys() else {}
-            web_proof = raw_artifacts if isinstance(raw_artifacts, dict) and any(raw_artifacts.get(k) for k in ("proof_flows", "oob_hits", "artifacts")) else None
+            has_web_proof = isinstance(raw_artifacts, dict) and any(
+                raw_artifacts.get(k) for k in ("proof_flows", "control_flows", "oob_hits", "artifacts")
+            )
+            web_proof = _enrich_web_proof(store, raw_artifacts) if has_web_proof else None
             item |= {
                 "exploit": {"cmd": v["exploit_cmd"], "out": _output(v["exploit_output_path"])},
                 "control": {"cmd": v["control_cmd"], "out": _output(v["control_output_path"])},

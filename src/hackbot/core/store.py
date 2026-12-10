@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.flows import extract_fts_fields, extract_fts_trigram_terms, load_raw_flow
 from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
@@ -141,7 +142,18 @@ CREATE TABLE IF NOT EXISTS observations (
     flow_file_ref TEXT NOT NULL,
     entities_json TEXT NOT NULL DEFAULT '{}',
     scope_status TEXT NOT NULL,
-    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
+    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1)),
+    fts_indexed INTEGER NOT NULL DEFAULT 0 CHECK (fts_indexed IN (0,1))
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
+    flow_id UNINDEXED,
+    target_id UNINDEXED,
+    req_headers,
+    resp_headers,
+    req_body,
+    resp_body,
+    tokenize='trigram'
 );
 
 CREATE TABLE IF NOT EXISTS actor_objects (
@@ -449,6 +461,7 @@ class HuntStore:
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
         self._add_columns()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_fts_pending ON observations(target_id, fts_indexed)")
         self._upgrade_sessions_constraint()
         self._upgrade_candidates_status_constraint()
         self._upgrade_drafts_pk()
@@ -482,6 +495,9 @@ class HuntStore:
             ],
             "sessions": [
                 ("status", "TEXT NOT NULL DEFAULT 'valid'"),
+            ],
+            "observations": [
+                ("fts_indexed", "INTEGER NOT NULL DEFAULT 0"),
             ],
         }
         for table, columns in added.items():
@@ -1612,21 +1628,128 @@ class HuntStore:
         return int(row["cnt"]) if row else 0
 
     def insert_observation(self, obs: Observation) -> None:
+        fts_indexed = 0
+        fts_fields: tuple[str, str, str, str] | None = None
+        if not obs.flow_file_ref:
+            fts_indexed = 1
+        else:
+            raw_flow = load_raw_flow(obs.flow_file_ref)
+            if raw_flow:
+                fts_fields = extract_fts_fields(raw_flow, content_type=obs.content_type)
+                fts_indexed = 1
+        params = asdict(obs)
+        params["fts_indexed"] = fts_indexed
         self.conn.execute(
             """
             INSERT INTO observations(
                 flow_id, ts, target_id, actor_profile, host, method, path_shape,
                 status, content_type, body_hash, body_len, flow_file_ref,
-                entities_json, scope_status, unreliable
+                entities_json, scope_status, unreliable, fts_indexed
             ) VALUES (
                 :flow_id, :ts, :target_id, :actor_profile, :host, :method, :path_shape,
                 :status, :content_type, :body_hash, :body_len, :flow_file_ref,
-                :entities_json, :scope_status, :unreliable
+                :entities_json, :scope_status, :unreliable, :fts_indexed
             )
             """,
-            asdict(obs),
+            params,
         )
+        if fts_fields is not None:
+            self.conn.execute(
+                """
+                INSERT INTO observations_fts(flow_id, target_id, req_headers, resp_headers, req_body, resp_body)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (obs.flow_id, obs.target_id, *fts_fields),
+            )
         self.conn.commit()
+
+    def backfill_observations_fts(self, target_id: str | None = None) -> int:
+        """Lazily index any unindexed observations into `observations_fts` from their `flows/*.json.gz` files."""
+        if target_id is not None:
+            pending = self._all(
+                "SELECT flow_id, target_id, content_type, flow_file_ref FROM observations WHERE target_id=? AND fts_indexed=0",
+                (target_id,),
+            )
+        else:
+            pending = self._all(
+                "SELECT flow_id, target_id, content_type, flow_file_ref FROM observations WHERE fts_indexed=0"
+            )
+        if not pending:
+            return 0
+        indexed = 0
+        for row in pending:
+            fid = str(row["flow_id"])
+            tid = str(row["target_id"])
+            ref = str(row["flow_file_ref"] or "")
+            raw_flow = load_raw_flow(ref) if ref else {}
+            if raw_flow:
+                req_h, resp_h, req_b, resp_b = extract_fts_fields(raw_flow, content_type=row["content_type"])
+                self.conn.execute("DELETE FROM observations_fts WHERE flow_id=?", (fid,))
+                self.conn.execute(
+                    """
+                    INSERT INTO observations_fts(flow_id, target_id, req_headers, resp_headers, req_body, resp_body)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (fid, tid, req_h, resp_h, req_b, resp_b),
+                )
+            self.conn.execute("UPDATE observations SET fts_indexed=1 WHERE flow_id=?", (fid,))
+            indexed += 1
+        self.conn.commit()
+        return indexed
+
+    def search_observations_fts(
+        self,
+        target_id: str,
+        *,
+        header_query: str | None = None,
+        body_query: str | None = None,
+    ) -> set[str] | None:
+        """Return candidate `flow_id`s from `observations_fts` matching trigram terms, or None if full scan is needed."""
+        self.backfill_observations_fts(target_id)
+        clauses: list[str] = []
+        if header_query:
+            for term in extract_fts_trigram_terms(header_query):
+                esc = term.replace('"', '""')
+                clauses.append(f'{{req_headers resp_headers}} : "{esc}"')
+        if body_query:
+            for term in extract_fts_trigram_terms(body_query):
+                esc = term.replace('"', '""')
+                clauses.append(f'{{req_body resp_body}} : "{esc}"')
+        if not clauses:
+            return None
+        match_expr = " AND ".join(clauses)
+        try:
+            rows = self._all(
+                "SELECT flow_id FROM observations_fts WHERE target_id=? AND observations_fts MATCH ?",
+                (target_id, match_expr),
+            )
+            return {str(r["flow_id"]) for r in rows}
+        except sqlite3.OperationalError:
+            return None
+
+    def get_observation_fts(self, flow_id: str) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT req_headers, resp_headers, req_body, resp_body FROM observations_fts WHERE flow_id=?",
+            (flow_id,),
+        )
+
+    def iter_observations_by_ids(self, target_id: str, flow_ids: set[str]):
+        """Yield observations for *target_id* whose `flow_id` is in *flow_ids*, ordered newest-first."""
+        if not flow_ids:
+            return
+        ids_list = list(flow_ids)
+        rows: list[sqlite3.Row] = []
+        for i in range(0, len(ids_list), 500):
+            chunk = ids_list[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(
+                self._all(
+                    f"SELECT * FROM observations WHERE target_id=? AND flow_id IN ({placeholders})",
+                    (target_id, *chunk),
+                )
+            )
+        rows.sort(key=lambda r: str(r["ts"] or ""), reverse=True)
+        yield from rows
 
     def get_observation(self, flow_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM observations WHERE flow_id=?", (flow_id,))

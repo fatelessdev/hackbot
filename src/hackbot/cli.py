@@ -679,24 +679,310 @@ def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
-def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
+def _resolve_host_target(store: Any, explicit_target: str | None) -> str:
+    """Resolve `--target` on host, defaulting to the single active or most recently updated target."""
+    if explicit_target:
+        if store.get_target(explicit_target) is None:
+            raise HbError(f"target {explicit_target!r} not found")
+        return str(explicit_target)
+    targets = store.list_targets()
+    if not targets:
+        raise HbError("no targets found in HuntStore; pass --target <target_id>")
+    active = [t for t in targets if str(t["status"]) in ("scouting", "verifying", "chaining", "queued")]
+    if len(active) == 1:
+        return str(active[0]["target_id"])
+    # Default to most recently updated target (active first if multiple active)
+    pool = active if active else targets
+    best = max(pool, key=lambda t: str(t["updated_at"] or ""))
+    return str(best["target_id"])
+
+
+def _load_flow_for_replay(
+    flow_id: str,
+    cfg: HackbotConfig,
+    cl: HbClient,
+    *,
+    target_id: str | None = None,
+) -> dict[str, Any]:
+    """Load a stored flow for `hb req --from-flow` via Gateway (agent) or HuntStore (host)."""
+    if cl.cap_token:
+        res = cl.call("obs", action="get", flow_id=flow_id, full=True, raw_headers=True)
+        if not res.get("ok"):
+            raise HbError(str(res.get("error") or f"flow {flow_id} not found"))
+        flow = res.get("flow") or {}
+        obs = res.get("observation") or {}
+        return {
+            "url": flow.get("url") or f"https://{obs.get('host', '')}{obs.get('path_shape', '')}",
+            "method": flow.get("method") or obs.get("method") or "GET",
+            "actor": flow.get("actor") or obs.get("actor_profile"),
+            "request_headers": dict(flow.get("request_headers") or {}),
+            "request_body": flow.get("request_body"),
+        }
+
+    from hackbot.core.flows import load_raw_flow
+    from hackbot.core.store import HuntStore
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        row = store.get_observation(flow_id)
+        if not row or (target_id is not None and str(row["target_id"]) != target_id):
+            raise HbError(f"flow {flow_id} not found")
+        raw = load_raw_flow(row["flow_file_ref"])
+        return {
+            "url": raw.get("url") or f"https://{row['host']}{row['path_shape']}",
+            "method": raw.get("method") or row["method"] or "GET",
+            "actor": raw.get("actor") or row["actor_profile"],
+            "request_headers": dict(raw.get("request_headers") or {}),
+            "request_body": raw.get("request_body"),
+        }
+    finally:
+        store.close()
+
+
+def _obs_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
+    """Handle `hb obs` (list/get/export/jwt) via Gateway when tokenized or directly via HuntStore on host."""
+    sub = args.sub
+    if cl.cap_token:
+        if sub == "jwt":
+            return cl.call(
+                "obs",
+                action="jwt",
+                flow_id=args.flow_id,
+                pubkey_flow_id=args.pubkey_flow,
+            )
+        if sub == "export":
+            res = cl.call(
+                "obs",
+                action="export",
+                flow_ids=list(args.flow_ids),
+                format=args.format,
+                redact=bool(args.redact),
+            )
+            return _finalize_obs_export(res, out_path=args.out)
+        if sub == "get":
+            fids = list(args.flow_ids)
+            return cl.call(
+                "obs",
+                action="get",
+                flow_id=fids[0],
+                flow_ids=fids if len(fids) > 1 else None,
+                brief=bool(args.brief),
+                body_only=bool(args.body),
+                raw_headers=bool(args.raw_headers),
+                max_body=getattr(args, "max_body", None),
+                full=bool(getattr(args, "full", False)),
+            )
+        return cl.call(
+            "obs",
+            action="list",
+            limit=args.limit,
+            offset=args.offset,
+            filter=getattr(args, "filter", None),
+            path=getattr(args, "path", None),
+            status=getattr(args, "status", None),
+            method=getattr(args, "method", None),
+            actor=getattr(args, "actor", None),
+            since=getattr(args, "since", None),
+            header_grep=getattr(args, "header_grep", None),
+            body_grep=getattr(args, "body_grep", None),
+            summary=bool(getattr(args, "summary", False)),
+        )
+
+    # Host-side execution directly against HuntStore (no HB_CAP_TOKEN or .hb-token required)
+    from hackbot.core.store import HuntStore
+    from hackbot.gateway.server import export_obs_flows, list_obs_flows, read_obs_flow
+    from hackbot.surfaces.registry import load_surface_module
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        explicit_target = getattr(args, "target", None)
+        if sub == "jwt":
+            fid = str(args.flow_id or "").strip()
+            row = store.get_observation(fid)
+            tid = str(explicit_target or (row["target_id"] if row else _resolve_host_target(store, None)))
+            t_row = store.get_target(tid)
+            shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
+            jwt_mod = load_surface_module("web", "jwt_proto")
+            return jwt_mod.inspect_flow_jwts(
+                store,
+                tid,
+                fid,
+                pubkey_flow_id=args.pubkey_flow,
+                shared_folder=shared,
+            )
+        if sub == "export":
+            res = export_obs_flows(
+                store,
+                explicit_target,
+                list(args.flow_ids),
+                fmt=str(args.format or "har").strip().lower(),
+                redact=bool(args.redact),
+            )
+            return _finalize_obs_export(res, out_path=args.out)
+        if sub == "get":
+            fids = list(args.flow_ids)
+            brief = bool(args.brief)
+            body_only = bool(args.body)
+            raw_headers = bool(args.raw_headers)
+            max_body = getattr(args, "max_body", None)
+            full = bool(getattr(args, "full", False))
+            if len(fids) > 1:
+                items: list[dict[str, Any]] = []
+                missing: list[str] = []
+                for fid in fids[:25]:
+                    row = store.get_observation(fid)
+                    if not row or (explicit_target and str(row["target_id"]) != explicit_target):
+                        missing.append(fid)
+                        continue
+                    got = read_obs_flow(
+                        store,
+                        str(row["target_id"]),
+                        fid,
+                        brief=brief,
+                        body_only=body_only,
+                        raw_headers=raw_headers,
+                        max_body=max_body,
+                        full=full,
+                    )
+                    if got is None:
+                        missing.append(fid)
+                    else:
+                        items.append(got)
+                return {
+                    "ok": len(items) > 0,
+                    "flows": items,
+                    "missing": missing,
+                    **({"error": f"flows not found: {missing}"} if not items else {}),
+                }
+            fid = fids[0]
+            row = store.get_observation(fid)
+            if not row or (explicit_target and str(row["target_id"]) != explicit_target):
+                return {"ok": False, "error": f"flow {fid} not found"}
+            got = read_obs_flow(
+                store,
+                str(row["target_id"]),
+                fid,
+                brief=brief,
+                body_only=body_only,
+                raw_headers=raw_headers,
+                max_body=max_body,
+                full=full,
+            )
+            return got if got is not None else {"ok": False, "error": f"flow {fid} not found"}
+
+        tid = _resolve_host_target(store, explicit_target)
+        return list_obs_flows(
+            store,
+            tid,
+            {
+                "limit": args.limit,
+                "offset": args.offset,
+                "filter": getattr(args, "filter", None),
+                "path": getattr(args, "path", None),
+                "status": getattr(args, "status", None),
+                "method": getattr(args, "method", None),
+                "actor": getattr(args, "actor", None),
+                "since": getattr(args, "since", None),
+                "header_grep": getattr(args, "header_grep", None),
+                "body_grep": getattr(args, "body_grep", None),
+                "summary": bool(getattr(args, "summary", False)),
+            },
+        )
+    finally:
+        store.close()
+
+
+def _finalize_obs_export(res: dict[str, Any], *, out_path: str | None) -> dict[str, Any]:
+    """Write HAR/cURL export to `--out` if given, or return raw HAR dict / raw cURL stdout marker."""
+    if res.get("ok") is False:
+        return res
+    fmt = str(res.get("format") or "har")
+    if out_path:
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if fmt == "har":
+            dest.write_text(json.dumps(res["har"], indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        else:
+            dest.write_text(str(res.get("curl") or "") + "\n", encoding="utf-8")
+        return {
+            "ok": True,
+            "format": fmt,
+            "count": res.get("count", 0),
+            "flow_ids": res.get("flow_ids", []),
+            "missing": res.get("missing", []),
+            "redacted": bool(res.get("redacted", False)),
+            "out": str(dest),
+        }
+    if fmt == "har":
+        return dict(res["har"])
+    return {"_raw_stdout": str(res.get("curl") or "")}
+
+
+def _req_cmd(args: argparse.Namespace, cfg: HackbotConfig | None = None, cl: HbClient | None = None) -> dict[str, Any]:
     """First-class scoped HTTP request helper through `HTTP_PROXY`/`HTTPS_PROXY` + `SSL_CERT_FILE`.
 
     Strips HTTP CONNECT preambles and CDN noise headers, parses `X-HB-Flow-Id`, auto-sets `Content-Type`
-    for `--json`/`--form`, optionally fetches a CSRF token (`--csrf-from`), and returns compact JSON.
+    for `--json`/`--form`, optionally fetches a CSRF token (`--csrf-from`), supports `--from-flow <flow_id>`
+    replay with CLI overrides, and returns compact JSON.
     """
     import re
     from urllib.parse import urljoin
 
     import httpx
+    from hackbot.core.flows import strip_hop_by_hop_headers
     from hackbot.surfaces.web.ops import strip_cdn_noise_headers
 
-    method = str(args.method).upper()
-    url = str(args.url).strip()
-    headers = _parse_headers(args.header)
-    if args.actor:
+    from_flow_id = getattr(args, "from_flow", None)
+    pos_method = getattr(args, "method", None)
+    pos_url = getattr(args, "url", None)
+    opt_method = getattr(args, "method_opt", None)
+
+    loaded_headers: dict[str, str] = {}
+    loaded_body: str | None = None
+    loaded_actor: str | None = None
+
+    if from_flow_id:
+        eff_cfg = cfg or (cl.config if cl is not None else get_config())
+        eff_cl = cl or HbClient(config=eff_cfg)
+        loaded = _load_flow_for_replay(
+            str(from_flow_id).strip(),
+            eff_cfg,
+            eff_cl,
+            target_id=getattr(args, "target", None),
+        )
+        # Allow `hb req --from-flow flow_1 https://override.example/path`
+        if pos_method and pos_url is None and str(pos_method).lower().startswith(("http://", "https://")):
+            pos_url = pos_method
+            pos_method = None
+        method = str(opt_method or pos_method or loaded.get("method") or "GET").upper()
+        url = str(pos_url or loaded.get("url") or "").strip()
+        loaded_headers = strip_hop_by_hop_headers(loaded.get("request_headers"))
+        loaded_body = loaded.get("request_body")
+        loaded_actor = str(loaded.get("actor") or "").strip() or None
+    else:
+        if pos_method and pos_url is None and opt_method and str(pos_method).lower().startswith(("http://", "https://")):
+            pos_url = pos_method
+            pos_method = None
+        method_raw = opt_method or pos_method
+        if not method_raw or not pos_url:
+            raise HbError("usage: hb req <METHOD> <URL> ... OR hb req --from-flow <flow_id> [overrides]")
+        method = str(method_raw).upper()
+        url = str(pos_url).strip()
+
+    cli_headers = _parse_headers(args.header)
+    headers = dict(loaded_headers)
+    for k, v in cli_headers.items():
+        headers = {ek: ev for ek, ev in headers.items() if ek.lower() != k.lower()}
+        headers[k] = v
+
+    effective_actor = str(args.actor).strip() if args.actor else loaded_actor
+    if effective_actor and effective_actor.lower() != "direct":
         headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
-        headers["X-HB-Actor"] = str(args.actor).strip()
+        headers["X-HB-Actor"] = effective_actor
+    elif args.actor and str(args.actor).strip().lower() == "direct":
+        headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
 
     body_sources = sum(
         bool(x)
@@ -711,7 +997,8 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     if body_sources > 1:
         raise HbError("conflicting body flags: pass only one of --json, --form, --body, --body-file, or --stdin")
 
-    body: str | None = None
+    cli_has_ct = any(k.lower() == "content-type" for k in cli_headers)
+    body: str | None = loaded_body
     if args.json is not None:
         raw_json = str(args.json)
         try:
@@ -719,13 +1006,15 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
         except json.JSONDecodeError as exc:
             raise HbError(f"invalid --json payload: {exc.msg} (use --body for raw non-JSON strings)") from exc
         body = raw_json
-        if not any(k.lower() == "content-type" for k in headers):
+        if not cli_has_ct:
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
             headers["Content-Type"] = "application/json"
     elif args.form is not None:
         body = str(args.form)
-        if not any(k.lower() == "content-type" for k in headers):
+        if not cli_has_ct:
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-    else:
+    elif body_sources == 1:
         body = _read_body_arg(args.body, args.body_file, bool(args.json_stdin))
         if body is not None and not any(k.lower() == "content-type" for k in headers):
             if body.lstrip().startswith(("{", "[")):
@@ -735,14 +1024,19 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     verify: bool | str = ssl_cert if (ssl_cert and Path(ssl_cert).is_file()) else True
     timeout_s = max(1.0, min(float(args.timeout), 120.0))
     max_body = max(256, min(int(args.max_body), 131_072))
+    proxy_url = getattr(args, "proxy", None)
+
+    client_kwargs: dict[str, Any] = {
+        "verify": verify,
+        "follow_redirects": bool(args.follow),
+        "timeout": timeout_s,
+        "trust_env": True,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = str(proxy_url).strip()
 
     try:
-        with httpx.Client(
-            verify=verify,
-            follow_redirects=bool(args.follow),
-            timeout=timeout_s,
-            trust_env=True,
-        ) as client:
+        with httpx.Client(**client_kwargs) as client:
             if args.csrf_from:
                 from urllib.parse import parse_qsl, quote_plus
 
@@ -839,9 +1133,10 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
         "ok": not bool(proxy_err),
         **({"error": proxy_err, "proxy_blocked": True} if proxy_err else {}),
         "flow_id": flow_id,
+        **({"replayed_from": str(from_flow_id)} if from_flow_id else {}),
         **({"signals": hb_signals} if hb_signals else {}),
         **({"delta": hb_delta} if hb_delta else {}),
-        "actor": args.actor,
+        "actor": effective_actor,
         "method": method,
         "url": url,
         "final_url": str(resp.url),
@@ -1112,9 +1407,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
 
     # req (first-class scoped HTTP helper via WebScopeProxy)
-    rq = _add("req", help="Send one scoped HTTP request via WebScopeProxy and return clean JSON (flow_id, status, headers, body)")
-    rq.add_argument("method", help="HTTP verb (GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD)")
-    rq.add_argument("url", help="In-scope target URL")
+    rq = _add("req", help="Send one scoped HTTP request (or replay --from-flow) via WebScopeProxy and return clean JSON")
+    rq.add_argument("method", nargs="?", default=None, help="HTTP verb (GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD)")
+    rq.add_argument("url", nargs="?", default=None, help="In-scope target URL")
+    rq.add_argument("--from-flow", default=None, help="Replay a captured flow_id (loads method, URL, headers, actor, and body)")
+    rq.add_argument("-X", "--method", dest="method_opt", default=None, help="Override HTTP verb (especially with --from-flow)")
+    rq.add_argument("--target", default=None, help="Optional target_id when resolving --from-flow on host")
+    rq.add_argument("--proxy", default=None, help="Optional WebScopeProxy URL override (defaults to HTTP_PROXY/HTTPS_PROXY)")
     rq.add_argument("--actor", default=None, help="Named actor profile (sends X-HB-Actor)")
     rq.add_argument("--json", default=None, help="JSON request body (auto-sets Content-Type: application/json)")
     rq.add_argument("--form", default=None, help="Form-encoded request body (auto-sets Content-Type: application/x-www-form-urlencoded)")
@@ -1237,9 +1536,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pr_d.add_argument("data", help="Base64/hex payload or file path")
 
     # obs & evidence-index
-    ob = _add("obs", help="List or inspect captured observations")
+    ob = _add("obs", help="List, inspect, or export captured observations (works in sandbox via gateway and on host)")
     ob_sub = ob.add_subparsers(dest="sub", required=True)
     ob_l = ob_sub.add_parser("list")
+    ob_l.add_argument("--target", default=None, help="Target id when running on host (defaults to active/most recent target)")
     ob_l.add_argument("--limit", type=int, default=50)
     ob_l.add_argument("--offset", type=int, default=0)
     ob_l.add_argument("--filter", default=None, help="Case-insensitive regex/substring filter")
@@ -1248,19 +1548,30 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ob_l.add_argument("--method", default=None, help="HTTP verb filter (GET, POST, ...)")
     ob_l.add_argument("--actor", default=None, help="Actor profile filter")
     ob_l.add_argument("--since", default=None, help="ISO timestamp prefix filter (ts >= since)")
-    ob_l.add_argument("--body-grep", default=None, help="Regex/substring match inside stored response bodies")
+    ob_l.add_argument("--header-grep", default=None, help="Regex/substring match inside stored request/response headers (FTS5-backed)")
+    ob_l.add_argument("--body-grep", default=None, help="Regex/substring match inside stored request/response bodies (FTS5-backed)")
     ob_l.add_argument("--summary", action="store_true", help="Group counts by (method, path_shape, actor, status)")
     ob_g = ob_sub.add_parser("get")
     ob_g.add_argument("flow_ids", nargs="+", help="One or more flow_ids to inspect")
+    ob_g.add_argument("--target", default=None, help="Optional target id filter when running on host")
     ob_g.add_argument("--brief", action="store_true", help="Compact summary without verbose headers")
     ob_g.add_argument("--body", action="store_true", help="Return response body only")
     ob_g.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
+    ob_g.add_argument("--max-body", type=int, default=None, help="Max body chars/bytes to return (default 32768)")
+    ob_g.add_argument("--full", action="store_true", help="Return full un-truncated request and response bodies")
+    ob_e = ob_sub.add_parser("export", help="Export one or more flows with full bodies as HAR 1.2 JSON or POSIX cURL")
+    ob_e.add_argument("flow_ids", nargs="+", help="One or more flow_ids to export")
+    ob_e.add_argument("--format", default="har", choices=("har", "curl"), help="Export format: har (HAR 1.2 JSON) or curl")
+    ob_e.add_argument("--out", default=None, help="Write export output to file path instead of stdout")
+    ob_e.add_argument("--redact", action="store_true", help="Scrub cookies, Authorization headers, JWTs, and sensitive secrets")
+    ob_e.add_argument("--target", default=None, help="Optional target id filter when running on host")
     ob_j = ob_sub.add_parser(
         "jwt",
         help="Sealed-token JWT inspection on a captured flow (decodes header/claims & verifies signatures on host without exposing raw tokens)",
     )
     ob_j.add_argument("flow_id", help="Captured flow_id to inspect for JWTs")
     ob_j.add_argument("--pubkey-flow", default=None, help="Optional flow_id carrying the server PEM/JWKS public key")
+    ob_j.add_argument("--target", default=None, help="Optional target id when running on host")
 
     _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
@@ -1487,7 +1798,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "status":
         return _host_status(config, cl)
     if cmd == "req":
-        return _req_cmd(args)
+        return _req_cmd(args, config, cl)
     if cmd == "report":
         return _report_cmd(args, cl)
     if cmd == "cvss":
@@ -1591,38 +1902,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "proto":
         return cl.call("proto", action="decode", data=args.data)
     if cmd == "obs":
-        if args.sub == "jwt":
-            return cl.call(
-                "obs",
-                action="jwt",
-                flow_id=args.flow_id,
-                pubkey_flow_id=args.pubkey_flow,
-            )
-        if args.sub == "get":
-            fids = list(args.flow_ids)
-            return cl.call(
-                "obs",
-                action="get",
-                flow_id=fids[0],
-                flow_ids=fids if len(fids) > 1 else None,
-                brief=bool(args.brief),
-                body_only=bool(args.body),
-                raw_headers=bool(args.raw_headers),
-            )
-        return cl.call(
-            "obs",
-            action="list",
-            limit=args.limit,
-            offset=args.offset,
-            filter=getattr(args, "filter", None),
-            path=getattr(args, "path", None),
-            status=getattr(args, "status", None),
-            method=getattr(args, "method", None),
-            actor=getattr(args, "actor", None),
-            since=getattr(args, "since", None),
-            body_grep=getattr(args, "body_grep", None),
-            summary=bool(getattr(args, "summary", False)),
-        )
+        return _obs_cmd(args, config, cl)
     if cmd == "evidence-index":
         col = args.collection_opt or args.collection or "all"
         return cl.call("evidence_index", collection=col, filter=args.filter, offset=args.offset, limit=args.limit)
@@ -1772,6 +2052,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(decision) + "\n")
             return 0
         res = dispatch(args, cl)
+        if isinstance(res, dict) and set(res.keys()) == {"_raw_stdout"}:
+            raw_text = str(res["_raw_stdout"])
+            sys.stdout.write(raw_text + ("\n" if raw_text and not raw_text.endswith("\n") else ""))
+            return 0
         out_json = json.dumps(res, ensure_ascii=True) if args.cmd == "crawl" else safe_json_dumps(res)
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1

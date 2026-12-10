@@ -946,6 +946,22 @@
 
 ---
 
+## Turn 68 — Host Flow Inspection/Replay (`hb obs`, `hb req --from-flow`), HAR 1.2 / cURL Export, SQLite FTS5 `observations_fts` & HQ HTTP Viewer
+- **Primary Evidence:**
+  1. `src/hackbot/cli.py` gated `hb obs` behind agent capability tokens (`HB_CAP_TOKEN`/`.hb-token`) and omitted `hb obs export`, `--header-grep`, `--max-body`/`--full`, and `hb req --from-flow`.
+  2. `src/hackbot/gateway/server.py` capped `_read_obs_flow` at 32 KiB and stopped `--body-grep` at `scanned_bodies >= 1500`.
+  3. `src/hackbot/runtime/hq.py` and `hq-plugin/finding.luau` rendered `web_proof` flows only as comma-separated IDs without HTTP transcripts or cURL copy.
+- **Changes Applied:**
+  1. **Core Flow Utilities (`src/hackbot/core/flows.py`):** Added surface-agnostic `load_raw_flow`, `strip_hop_by_hop_headers`, `is_binary_content_type`, `extract_fts_fields` (256 KiB cap, binary MIME skip), `extract_fts_trigram_terms`, `build_curl_command`, and `build_har_archive` (HAR 1.2 with optional `--redact`).
+  2. **SQLite FTS5 `observations_fts` (`src/hackbot/core/store.py`):** Bumped `SCHEMA_VERSION = 9`, added `observations_fts` (`USING fts5(..., tokenize='trigram')`) + `fts_indexed` column migration, ingestion indexing, lazy `backfill_observations_fts()`, and `search_observations_fts()`.
+  3. **Gateway & Host `hb obs` + `hb req --from-flow` (`src/hackbot/gateway/server.py`, `src/hackbot/cli.py`):** Enabled host-side `hb obs` (`list`, `get`, `export`, `jwt`) against `HuntStore` when no agent token is present while preserving sandbox isolation and `final_gate`/`jury` secret redaction; added `--header-grep`, FTS5-backed search with no 1,500-flow cap (`scanned_truncated: false`), `--max-body`/`--full` on `hb obs get`, `hb obs export --format har|curl [--out] [--redact]`, and `hb req --from-flow <flow_id>` with CLI overrides routed through `WebScopeProxy`.
+  4. **HQ HTTP Transcript Viewer (`src/hackbot/runtime/hq.py`, `hq-plugin/finding.luau`):** Enriched `finding_detail()` with `proof_flow_details` and `control_flow_details` (8 KiB body preview cap + preformatted cURL) and added expandable `FlowCard` components with `Copy as cURL` (`ui.clipboard.write`) in `hq-plugin/finding.luau`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/gateway/test_host_obs_replay_export.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full sandbox-compatible `pytest` suites pass with zero failures; live `WebScopeProxy` replay records a new `flow_id` with hop-by-hop headers stripped; FTS5 search returns matches past 1,600 flows with `scanned_truncated == False`.
+  - **FAIL:** Any red test, any AST boundary violation, any `final_gate`/`jury` redaction bypass, or any truncated HAR/full export.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
