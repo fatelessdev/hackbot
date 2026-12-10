@@ -946,6 +946,22 @@
 
 ---
 
+## Turn 68 — Hackbot HQ Tabbed Finding Review, Host-Parsed Markdown Blocks, `hb hq evidence` & Cross-Platform `open_path`
+- **Primary Evidence (HQ UI & Host Runtime Audit):**
+  1. `hq-plugin/finding.luau` rendered `r.markdown` as raw Markdown text, silently sliced `run.out` to 600 bytes, dropped `origin_tag`/`primitive_summary`/`chain_of`, and invoked `hq open` with a no-op callback.
+  2. `src/hackbot/runtime/hq.py` hardcoded Linux-only `xdg-open` without checking platform/display/executable availability or exit status, returned bare strings from `_output()`, and had no on-demand host endpoint to inspect HTTP flows, OOB hits, or candidate artifacts.
+- **Changes Applied (Zero Fallbacks, Host/Plugin 1:1 Sync):**
+  1. **Host Markdown Block Parser (`src/hackbot/runtime/hq.py`):** Added `parse_markdown_blocks()` emitting typed JSON blocks (`heading`, `paragraph`, `list`, `code`, `table`, `blockquote`) with inline Markdown stripped and attached as `report.blocks` in `finding_detail()`; replaced raw `r.markdown` rendering in `hq-plugin/finding.luau`.
+  2. **Structured Proof Outputs & Enriched `chain_of` (`src/hackbot/runtime/hq.py`):** Replaced `_output()` string return with `{text, total_bytes, truncated}` (20,000-byte cap) and enriched `finding_detail()["chain_of"]` with parent `{id, title, status, stage, exists}`.
+  3. **Operator-Only `hb hq evidence` (`src/hackbot/cli.py`, `src/hackbot/runtime/hq.py`):** Added `hb hq evidence <cand_id> --kind {flow,oob,artifact} --ref <ref>` gated by `not client.cap_token`, reading `store.get_observation` + flow JSON, `store.get_oob_hit`, and candidate-folder-confined bounded text previews (blocking path traversal and symlink escapes).
+  4. **Cross-Platform Verified `open_path` (`src/hackbot/runtime/hq.py`, `hq-plugin/finding.luau`):** Replaced hardcoded `xdg-open` with platform dispatch (`open` on macOS, `xdg-open` on Linux with headless `DISPLAY`/`WAYLAND_DISPLAY` check), `shutil.which` verification, and exit-status checks paired with explicit toast feedback in HQ.
+  5. **Three-Tab Finding Review UI (`hq-plugin/finding.luau`, `hq-plugin/init.luau`):** Restructured finding view with `@ds/tabs` (`Report`, `Proofs & Flows`, `Artifacts & Chain`) above the pinned decision footer, surfacing `origin_tag`, `primitive_summary`, full output cards with copy buttons, on-demand HTTP/OOB/artifact previews, and clickable `chain_of` navigation.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/runtime/test_hq.py` passes covering `parse_markdown_blocks`, `_output` byte/truncation metadata, `chain_of` enrichment, `hb hq evidence` flow/OOB/artifact loading + path-traversal/symlink/worker-token rejection, and cross-platform `open_path`; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full `pytest` pass cleanly.
+  - **FAIL:** Any red test, any path traversal escaping `candidate_dir`, any worker token reaching `hb hq evidence`, or `open_path` returning `ok=True` when the launcher is missing or headless.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

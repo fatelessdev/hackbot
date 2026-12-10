@@ -6,9 +6,13 @@ socket, which sandboxed agents hold. Words are the page's own (plain, no interna
 
 from __future__ import annotations
 
+import gzip
 import json
+import os
 import re
+import shutil
 import subprocess
+import sys
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -388,14 +392,225 @@ def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
     }
 
 
-def _output(path: Any, limit: int = 20_000) -> str:
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_MD_FENCE_RE = re.compile(r"^(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
+_MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
+_MD_OL_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
+_MD_BQ_RE = re.compile(r"^\s*>\s?(.*)$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_MD_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*([^*]+)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<!\w)__([^_]+)__(?!\w)")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
+_MD_STRIKE_RE = re.compile(r"~~([^~]+)~~")
+
+_BINARY_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf",
+    ".webm", ".mp4", ".mov", ".zip", ".gz", ".tar", ".tgz", ".wasm",
+    ".bin", ".exe", ".so", ".dylib", ".ttf", ".woff", ".woff2",
+})
+
+
+def _strip_inline_markdown(text: str) -> str:
+    """Remove raw inline Markdown markers while preserving snake_case identifiers."""
+    out = _MD_LINK_RE.sub(lambda m: m.group(1) if m.group(1).strip() == m.group(2).strip() else f"{m.group(1)} ({m.group(2)})", text)
+    out = _MD_INLINE_CODE_RE.sub(r"\1", out)
+    out = _MD_BOLD_STAR_RE.sub(r"\1", out)
+    out = _MD_BOLD_UNDER_RE.sub(r"\1", out)
+    out = _MD_ITALIC_STAR_RE.sub(r"\1", out)
+    out = _MD_ITALIC_UNDER_RE.sub(r"\1", out)
+    out = _MD_STRIKE_RE.sub(r"\1", out)
+    return out
+
+
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith(r"\|"):
+        stripped = stripped[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in stripped:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "|":
+            cells.append(_strip_inline_markdown("".join(buf).strip()))
+            buf = []
+        else:
+            buf.append(ch)
+    cells.append(_strip_inline_markdown("".join(buf).strip()))
+    return cells
+
+
+def parse_markdown_blocks(markdown: str) -> list[dict[str, Any]]:
+    """Parse Markdown into typed JSON blocks for host-rendered HQ views."""
+    if not markdown or not markdown.strip():
+        return []
+    lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: list[dict[str, Any]] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+
+        # Fenced code block
+        fm = _MD_FENCE_RE.match(line.strip())
+        if fm:
+            fence_char = fm.group(1)[0]
+            fence_len = len(fm.group(1))
+            lang = fm.group(2).strip()
+            code_lines: list[str] = []
+            i += 1
+            while i < n:
+                close = lines[i].strip()
+                if close.startswith(fence_char * fence_len) and set(close) == {fence_char}:
+                    i += 1
+                    break
+                code_lines.append(lines[i])
+                i += 1
+            blocks.append({"type": "code", "lang": lang, "code": "\n".join(code_lines)})
+            continue
+
+        # ATX Heading
+        hm = _MD_HEADING_RE.match(line.strip())
+        if hm:
+            blocks.append({
+                "type": "heading",
+                "level": len(hm.group(1)),
+                "text": _strip_inline_markdown(hm.group(2).strip()),
+            })
+            i += 1
+            continue
+
+        # GFM Table (header + separator row)
+        if "|" in line and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(line)
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                row = _split_table_row(lines[i])
+                if len(row) < len(headers):
+                    row.extend([""] * (len(headers) - len(row)))
+                elif len(row) > len(headers):
+                    row = row[: len(headers)]
+                rows.append(row)
+                i += 1
+            blocks.append({"type": "table", "headers": headers, "rows": rows})
+            continue
+
+        # Blockquote
+        bqm = _MD_BQ_RE.match(line)
+        if bqm:
+            bq_lines: list[str] = []
+            while i < n:
+                m = _MD_BQ_RE.match(lines[i])
+                if not m:
+                    break
+                bq_lines.append(_strip_inline_markdown(m.group(1).strip()))
+                i += 1
+            blocks.append({"type": "blockquote", "text": "\n".join(l for l in bq_lines if l)})
+            continue
+
+        # Unordered or ordered list
+        ulm = _MD_UL_RE.match(line)
+        olm = _MD_OL_RE.match(line) if not ulm else None
+        if ulm or olm:
+            ordered = olm is not None
+            pat = _MD_OL_RE if ordered else _MD_UL_RE
+            items: list[str] = []
+            while i < n:
+                m = pat.match(lines[i])
+                if m:
+                    items.append(_strip_inline_markdown(m.group(1).strip()))
+                    i += 1
+                    continue
+                if lines[i].startswith(("  ", "\t")) and items and lines[i].strip():
+                    items[-1] = f"{items[-1]} {_strip_inline_markdown(lines[i].strip())}"
+                    i += 1
+                    continue
+                break
+            blocks.append({"type": "list", "ordered": ordered, "items": items})
+            continue
+
+        # Paragraph
+        para_lines: list[str] = []
+        while i < n:
+            cur = lines[i]
+            if not cur.strip():
+                break
+            if (
+                _MD_FENCE_RE.match(cur.strip())
+                or _MD_HEADING_RE.match(cur.strip())
+                or _MD_BQ_RE.match(cur)
+                or _MD_UL_RE.match(cur)
+                or _MD_OL_RE.match(cur)
+                or ("|" in cur and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]))
+            ):
+                break
+            para_lines.append(_strip_inline_markdown(cur.strip()))
+            i += 1
+        if para_lines:
+            blocks.append({"type": "paragraph", "text": " ".join(para_lines)})
+
+    return blocks
+
+
+def _output(path: Any, limit: int = 20_000) -> dict[str, Any]:
     if not path:
-        return ""
+        return {"text": "", "total_bytes": 0, "truncated": False}
     try:
-        with open(str(path), encoding="utf-8", errors="replace") as f:
-            return f.read(limit)
+        p = Path(str(path))
+        total_bytes = p.stat().st_size
+        with p.open("rb") as f:
+            raw = f.read(limit)
+        return {
+            "text": raw.decode("utf-8", errors="replace"),
+            "total_bytes": total_bytes,
+            "truncated": total_bytes > limit,
+        }
     except OSError:
-        return "(missing)"
+        return {"text": "(missing)", "total_bytes": 0, "truncated": False}
+
+
+def _enrich_chain_of(store: HuntStore, raw_chain: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_chain, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw_chain:
+        try:
+            pid = int(entry)
+        except (TypeError, ValueError):
+            continue
+        parent = store.get_candidate(pid)
+        if parent is not None:
+            status = str(parent["status"])
+            out.append({
+                "id": pid,
+                "title": str(parent["title"]),
+                "status": status,
+                "stage": STAGES.get(status, status),
+                "exists": True,
+            })
+        else:
+            out.append({
+                "id": pid,
+                "title": f"Candidate {pid}",
+                "status": "unknown",
+                "stage": "unknown",
+                "exists": False,
+            })
+    return out
 
 
 def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = None) -> dict[str, Any]:
@@ -427,12 +642,14 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
         verdicts.append(item)
     report = None
     if rep:
+        md = str(rep["polished_markdown"] or rep["markdown"] or "")
         report = {
             "id": rep["report_id"],
             "by": ROLES.get(str(rep["written_by"]), ""),
             "self_proved": bool(rep["self_proved"]),
             "title": rep["polished_title"] or rep["title"],
-            "markdown": rep["polished_markdown"] or rep["markdown"],
+            "markdown": md,
+            "blocks": parse_markdown_blocks(md),
             "neon": {"verdict": rep["neon_verdict"], "note": rep["neon_note"] or ""} if rep["neon_verdict"] else None,
             "split": _split(rep),
             "severity": _severity(store, rep),
@@ -448,11 +665,165 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
         "version": c["shipped_version"],
         "already_checked": c["already_checked"],
         "new_evidence": c["new_evidence"],
-        "chain_of": safe_json_loads(c["chain_of_json"], []),
+        "chain_of": _enrich_chain_of(store, safe_json_loads(c["chain_of_json"], [])),
         "verdicts": verdicts,
         "report": report,
         "folder": str(store.candidate_dir(int(cand_id))),
     }
+
+
+def _read_flow_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as gz:
+            parsed = json.loads(gz.read())
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+
+def evidence_detail(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    cand_id: int,
+    kind: str,
+    ref: str,
+    *,
+    max_bytes: int = 20_000,
+) -> dict[str, Any]:
+    """Load on-demand HTTP flow details, raw OOB hit payload, or bounded candidate artifact preview."""
+    c = store.get_candidate(int(cand_id))
+    if not c:
+        raise KeyError(f"candidate {cand_id} not found")
+    ref = str(ref or "").strip()
+    if not ref or "\x00" in ref:
+        raise ValueError("evidence reference is required")
+
+    if kind == "flow":
+        obs = store.get_observation(ref)
+        if not obs:
+            raise KeyError(f"flow {ref} not found")
+        if str(obs["target_id"]) != str(c["target_id"]):
+            raise ValueError(f"flow {ref} does not belong to target {c['target_id']}")
+        raw = _read_flow_json(Path(str(obs["flow_file_ref"] or "")))
+        req_body_raw = raw.get("request_body")
+        resp_body_raw = raw.get("response_body") if "response_body" in raw else raw.get("body")
+        req_body_str = (
+            req_body_raw
+            if isinstance(req_body_raw, str)
+            else (json.dumps(req_body_raw, indent=2) if req_body_raw is not None else "")
+        )
+        resp_body_str = (
+            resp_body_raw
+            if isinstance(resp_body_raw, str)
+            else (json.dumps(resp_body_raw, indent=2) if resp_body_raw is not None else "")
+        )
+        truncated = len(req_body_str) > max_bytes or len(resp_body_str) > max_bytes
+        req_hdrs = raw.get("request_headers")
+        resp_hdrs = raw.get("response_headers") or raw.get("headers")
+        return {
+            "ok": True,
+            "kind": "flow",
+            "ref": ref,
+            "flow_id": str(obs["flow_id"]),
+            "ts": str(obs["ts"]),
+            "actor": str(raw.get("actor") or obs["actor_profile"]),
+            "method": str(raw.get("method") or obs["method"]),
+            "host": str(obs["host"]),
+            "path_shape": str(obs["path_shape"]),
+            "url": str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}"),
+            "status": int(raw.get("status", obs["status"])),
+            "content_type": str(obs["content_type"] or ""),
+            "body_len": int(obs["body_len"]),
+            "request_headers": dict(req_hdrs) if isinstance(req_hdrs, dict) else {},
+            "request_body": req_body_str[:max_bytes],
+            "response_headers": dict(resp_hdrs) if isinstance(resp_hdrs, dict) else {},
+            "response_body": resp_body_str[:max_bytes],
+            "truncated": truncated,
+        }
+
+    if kind == "oob":
+        hit = store.get_oob_hit(ref)
+        if not hit:
+            raise KeyError(f"OOB hit {ref} not found")
+        if str(hit["target_id"]) != str(c["target_id"]):
+            raise ValueError(f"OOB hit {ref} does not belong to target {c['target_id']}")
+        raw_req = str(hit["raw_request"] or "")
+        return {
+            "ok": True,
+            "kind": "oob",
+            "ref": ref,
+            "hit_id": str(hit["hit_id"]),
+            "probe_id": str(hit["probe_id"]),
+            "protocol": str(hit["protocol"]),
+            "remote_ip": str(hit["remote_ip"] or ""),
+            "received_at": str(hit["received_at"]),
+            "raw_request": raw_req[:max_bytes],
+            "truncated": len(raw_req) > max_bytes,
+        }
+
+    if kind == "artifact":
+        cand_dir = store.candidate_dir(int(cand_id)).resolve()
+        raw_path = Path(ref)
+        candidate_paths: list[Path] = []
+        if raw_path.is_absolute():
+            candidate_paths.append(raw_path)
+        else:
+            candidate_paths.append(cand_dir / raw_path)
+            for v in store.list_verdicts(int(cand_id)):
+                cs_dir = v["change_set_dir"]
+                if cs_dir:
+                    candidate_paths.append(Path(str(cs_dir)) / raw_path)
+
+        resolved: Path | None = None
+        for idx, p in enumerate(candidate_paths):
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if not rp.is_relative_to(cand_dir):
+                if idx == 0:
+                    raise ValueError("artifact path must stay inside the candidate folder")
+                continue
+            if rp.is_file():
+                resolved = rp
+                break
+
+        if resolved is None:
+            raise KeyError(f"artifact {ref} not found")
+
+        total_bytes = resolved.stat().st_size
+        with resolved.open("rb") as f:
+            sample = f.read(max_bytes)
+        is_binary = (resolved.suffix.lower() in _BINARY_EXTS) or (b"\x00" in sample)
+        if is_binary:
+            return {
+                "ok": True,
+                "kind": "artifact",
+                "ref": ref,
+                "name": resolved.name,
+                "binary": True,
+                "total_bytes": total_bytes,
+                "truncated": False,
+                "text": "",
+            }
+        return {
+            "ok": True,
+            "kind": "artifact",
+            "ref": ref,
+            "name": resolved.name,
+            "binary": False,
+            "total_bytes": total_bytes,
+            "truncated": total_bytes > max_bytes,
+            "text": sample.decode("utf-8", errors="replace"),
+        }
+
+    raise ValueError(f"unknown evidence kind: {kind}")
 
 
 # ---------------------------------------------------------------- what the person does
@@ -531,8 +902,41 @@ def open_path(store: HuntStore, cfg: HackbotConfig, what: str) -> dict[str, Any]
     path = cfg.events_log_path if what == "log" else store.candidate_dir(int(what)) if what.isdigit() else None
     if path is None or not path.exists():
         raise ValueError("there's nothing to open yet")
-    subprocess.Popen(["xdg-open", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return {"ok": True}
+    plat = sys.platform
+    if plat == "darwin":
+        launcher = "open"
+    elif plat.startswith("linux"):
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise ValueError(f"cannot open {path} in a headless Linux session (no DISPLAY or WAYLAND_DISPLAY)")
+        launcher = "xdg-open"
+    else:
+        raise ValueError(f"opening folders is not supported on platform {plat}")
+
+    exe = shutil.which(launcher)
+    if not exe:
+        raise ValueError(f"file manager launcher '{launcher}' is not installed")
+
+    try:
+        proc = subprocess.Popen(
+            [exe, str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise ValueError(f"failed to launch {launcher}: {exc}") from exc
+
+    try:
+        rc = proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        return {"ok": True, "path": str(path), "launcher": launcher}
+
+    if rc != 0:
+        err = (proc.stderr.read() if proc.stderr else "").strip()
+        raise ValueError(err or f"{launcher} exited with status {rc}")
+    return {"ok": True, "path": str(path), "launcher": launcher}
 
 
 def start_loop() -> dict[str, Any]:
