@@ -736,22 +736,20 @@ def test_js_extract_batches_jsluice_with_bounded_concurrency_and_filename_fallba
 def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
-    # Verify inline YAML rules cover all _SINK_PATTERNS across JS/TS/TSX with unique rule IDs.
-    docs = list(yaml.safe_load_all(js_intel._SINK_INLINE_RULES_YAML))
-    ids = [d["id"] for d in docs]
+    from hackbot.surfaces.web import spa_analyzer
+
+    # Legacy inline-rule shims are replaced outright by the bundled ast-grep rule pack (`AGENTS.md §2`).
+    assert not hasattr(js_intel, "_SINK_INLINE_RULES_YAML")
+    assert not hasattr(js_intel, "_SINK_PATTERNS")
+    assert spa_analyzer.AST_GREP_CONFIG_PATH.is_file()
+    rule_docs: list[dict[str, Any]] = []
+    for rf in sorted((spa_analyzer.AST_GREP_RULES_DIR / "rules").glob("*.yml")):
+        for doc in yaml.safe_load_all(rf.read_text(encoding="utf-8")):
+            if isinstance(doc, dict) and doc.get("id"):
+                rule_docs.append(doc)
+    ids = [str(d["id"]) for d in rule_docs]
     assert len(ids) == len(set(ids))
-    assert len(docs) == 15
-    assert len(docs) == len(js_intel._SINK_PATTERNS) * len(js_intel._AST_GREP_LANGUAGES)
-    for label, pattern in js_intel._SINK_PATTERNS:
-        js_doc = next(d for d in docs if d["id"] == label)
-        ts_doc = next(d for d in docs if d["id"] == f"{label}__ts")
-        tsx_doc = next(d for d in docs if d["id"] == f"{label}__tsx")
-        assert js_doc["language"] == "JavaScript" and js_doc["rule"]["pattern"] == pattern
-        assert ts_doc["language"] == "TypeScript" and ts_doc["rule"]["pattern"] == pattern
-        assert tsx_doc["language"] == "Tsx" and tsx_doc["rule"]["pattern"] == pattern
-        assert js_intel._SINK_RULE_ID_TO_LABEL[label] == label
-        assert js_intel._SINK_RULE_ID_TO_LABEL[f"{label}__ts"] == label
-        assert js_intel._SINK_RULE_ID_TO_LABEL[f"{label}__tsx"] == label
+    assert len(rule_docs) >= 15
 
     _prog, tid = seed_web_target(store)
     tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
@@ -769,13 +767,11 @@ def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
     async def ok_runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
         tool_argv = _extract_tool_argv(argv)
         ast_calls.append(tool_argv)
-        # Emit matches out of _SINK_PATTERNS order, mixing JS, TS, and TSX ruleIds.
         payload = [
-            {"ruleId": "postMessage__ts", "file": "b.ts"},
-            {"ruleId": "eval", "file": "a.js"},
-            {"ruleId": "eval__tsx", "file": "b.tsx"},
-            {"ruleId": "dangerouslySetInnerHTML__tsx", "file": "b.tsx"},
-            {"ruleId": "unknown_rule", "file": "a.js"},
+            {"ruleId": "postmessage-wildcard-send", "file": str(jsdir / "b.tsx"), "range": {"start": {"line": 0}}},
+            {"ruleId": "dom-xss-eval", "file": str(jsdir / "a.js"), "range": {"start": {"line": 0}}},
+            {"ruleId": "dom-xss-eval", "file": str(jsdir / "b.tsx"), "range": {"start": {"line": 0}}},
+            {"ruleId": "dom-xss-dangerously-set-inner-html", "file": str(jsdir / "b.tsx"), "range": {"start": {"line": 0}}},
         ]
         return hostexec.ProcResult(0, json.dumps(payload).encode(), b"")
 
@@ -783,30 +779,41 @@ def test_js_extract_single_pass_ast_grep_rules_and_error_fallbacks(
     res = asyncio.run(gw.handle_rpc_async({"token": tok, "op": "js_extract"}))
     assert res["ok"] is True
     assert len(ast_calls) == 1
-    assert ast_calls[0][:3] == [tmp_cfg.ast_grep_bin, "scan", "--inline-rules"]
-    assert ast_calls[0][4:] == ["--json", str(jsdir)]
-    # Sinks are tallied in _SINK_PATTERNS order and combine JS/TS/TSX matches per sink label.
-    assert res["summary"]["sinks"] == [
-        {"sink": "dangerouslySetInnerHTML", "count": 1},
-        {"sink": "eval", "count": 2},
-        {"sink": "postMessage", "count": 1},
+    assert ast_calls[0] == [
+        tmp_cfg.ast_grep_bin,
+        "scan",
+        "--config",
+        str(spa_analyzer.AST_GREP_CONFIG_PATH),
+        "--json",
+        str(jsdir),
     ]
+    by_sink = {s["sink"]: s["count"] for s in res["summary"]["sinks"]}
+    assert by_sink["dangerouslySetInnerHTML"] == 1
+    assert by_sink["eval"] == 2
+    assert by_sink["postmessage_send"] == 1
+    assert by_sink["innerHTML_assign"] == 1
 
-    # Non-zero exit code -> graceful empty sinks
+    # Non-zero exit code -> records unknown and falls back cleanly to pure-Python static sink scan
     async def nonzero_runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
-        return hostexec.ProcResult(2, b'[{"ruleId": "eval"}]', b"parse error")
+        return hostexec.ProcResult(2, b'[{"ruleId": "dom-xss-eval"}]', b"parse error")
 
     gw_err = _mkgw(store, tmp_cfg, runner=nonzero_runner)
     res_err = asyncio.run(gw_err.handle_rpc_async({"token": tok, "op": "js_extract"}))
-    assert res_err["ok"] is True and res_err["summary"]["sinks"] == []
+    assert res_err["ok"] is True
+    assert any("ast-grep scan failed (rc=2)" in u for u in res_err["unknowns"])
+    err_sinks = {s["sink"] for s in res_err["summary"]["sinks"]}
+    assert {"eval", "innerHTML_assign", "dangerouslySetInnerHTML"}.issubset(err_sinks)
 
-    # Non-JSON stdout -> graceful empty sinks
+    # Non-JSON stdout -> records unknown and falls back cleanly to pure-Python static sink scan
     async def bad_json_runner(argv: list[str], *, env: dict[str, str], timeout_s: float, on_stdout_line: Any = None) -> hostexec.ProcResult:
         return hostexec.ProcResult(0, b"not valid json at all", b"")
 
     gw_bad = _mkgw(store, tmp_cfg, runner=bad_json_runner)
     res_bad = asyncio.run(gw_bad.handle_rpc_async({"token": tok, "op": "js_extract"}))
-    assert res_bad["ok"] is True and res_bad["summary"]["sinks"] == []
+    assert res_bad["ok"] is True
+    assert any("non-JSON" in u for u in res_bad["unknowns"])
+    bad_sinks = {s["sink"] for s in res_bad["summary"]["sinks"]}
+    assert {"eval", "innerHTML_assign", "dangerouslySetInnerHTML"}.issubset(bad_sinks)
 
 
 def test_js_extract_async_and_sync_dispatch_avoid_sync_worker_on_async_path(
@@ -831,7 +838,7 @@ def test_js_extract_async_and_sync_dispatch_avoid_sync_worker_on_async_path(
         if tool_argv[0] == tmp_cfg.jsluice_bin and tool_argv[1] == "urls":
             return hostexec.ProcResult(0, b'{"url":"/api/v1/ping"}\n', b"")
         if tool_argv[0] == tmp_cfg.ast_grep_bin:
-            return hostexec.ProcResult(0, b'[{"ruleId":"eval"}]', b"")
+            return hostexec.ProcResult(0, b'[{"ruleId":"dom-xss-eval"}]', b"")
         return hostexec.ProcResult(0, b"", b"")
 
     gw = _mkgw(store, tmp_cfg, runner=runner)
@@ -881,7 +888,7 @@ def test_js_extract_400_file_benchmark_spawn_count_and_latency(
             return hostexec.ProcResult(0, b"", b"")
         if tool_argv[0] == tmp_cfg.ast_grep_bin:
             spawns["ast_grep"] += 1
-            return hostexec.ProcResult(0, b'[{"ruleId":"innerHTML_assign"}]', b"")
+            return hostexec.ProcResult(0, b'[{"ruleId":"dom-xss-inner-html"}]', b"")
         raise AssertionError(f"unexpected tool argv: {tool_argv}")
 
     gw = _mkgw(store, tmp_cfg, runner=runner)
@@ -896,7 +903,7 @@ def test_js_extract_400_file_benchmark_spawn_count_and_latency(
     assert spawns["jsluice_secrets"] == expected_chunks == 8
     assert spawns["ast_grep"] == 1
     assert sum(spawns.values()) == 2 * expected_chunks + 1 == 17
-    assert res["summary"]["routes"] == 8
+    assert res["summary"]["routes"] == 8 + n_files
     assert res["summary"]["sinks"] == [{"sink": "innerHTML_assign", "count": 1}]
     # With 16 jsluice batches at concurrency 4 + 1 ast-grep call (~25ms simulated sleep), wall-clock stays tiny.
     assert elapsed_s < 2.0, f"400-file js_extract took too long: {elapsed_s:.3f}s"

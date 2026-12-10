@@ -258,11 +258,19 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             frozen = dict(store.list_active_waf_freezes())
             for host, secs in (counters.get("frozen_hosts") or {}).items():
                 frozen[host] = max(float(frozen.get(host, 0.0)), float(secs))
-            return hq.snapshot(store, cfg, frozen=frozen, gateway=bool(counters))
+            return hq.snapshot(
+                store,
+                cfg,
+                frozen=frozen,
+                gateway=bool(counters),
+                include_archived=bool(getattr(args, "include_archived", False)),
+            )
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
+        if what == "evidence":
+            return hq.evidence_detail(store, cfg, args.id, args.kind, args.ref)
         if what == "log":
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
@@ -410,6 +418,33 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 status=args.status,
                 policy_text=args.policy_text,
                 policy_file=Path(args.policy_file) if args.policy_file else None,
+            )
+        if what == "edit":
+            return hq.update_target(
+                store,
+                cfg,
+                args.id,
+                urls=list(args.url) if args.url is not None else None,
+                excludes=list(args.exclude) if args.exclude is not None else None,
+                clear_excludes=bool(args.clear_excludes),
+                headers=_parse_headers(args.header) if args.header is not None else None,
+                clear_headers=bool(args.clear_headers),
+                max_rps=args.max_rps,
+                policy_text=args.policy_text,
+                allow_self_lockout=args.allow_self_lockout,
+                campaign_mode=args.campaign_mode,
+            )
+        if what == "archive":
+            return hq.archive_target(store, cfg, args.id)
+        if what == "unarchive":
+            return hq.unarchive_target(store, cfg, args.id)
+        if what == "delete":
+            return hq.delete_target(
+                store,
+                cfg,
+                args.id,
+                force=bool(args.force),
+                purge_files=bool(args.purge_files),
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -1298,11 +1333,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start"):
+    shw = hq_sub.add_parser("show")
+    shw.add_argument("--include-archived", action="store_true", help="Include archived targets in the snapshot")
+    for name in ("log", "pause", "resume", "start"):
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
-    for name in ("target", "rest", "stop", "abort", "forget", "open"):
+    for name in ("target", "rest", "stop", "abort", "forget", "open", "archive", "unarchive"):
         hq_sub.add_parser(name).add_argument("id")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
     uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
@@ -1311,6 +1348,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
+    ev_hq = hq_sub.add_parser("evidence", help="Load full HTTP flow, OOB hit, or bounded artifact preview for a candidate")
+    ev_hq.add_argument("id", type=int)
+    ev_hq.add_argument("--kind", required=True, choices=("flow", "oob", "artifact"))
+    ev_hq.add_argument("--ref", required=True)
     for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
     blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
@@ -1405,6 +1446,23 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
     vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
     vp.add_argument("--policy-text", default=None, help="Inline program policy text")
+
+    edw = hq_sub.add_parser("edit", help="Live-edit target scope, rate limit, required headers, or policy")
+    edw.add_argument("id", help="Target id (e.g. tgt_acme)")
+    edw.add_argument("--url", action="append", default=None, help="Replace in-scope base URLs/domains (repeatable)")
+    edw.add_argument("--exclude", action="append", default=None, help="Replace out-of-scope host/path patterns (repeatable)")
+    edw.add_argument("--clear-excludes", action="store_true", help="Clear all out-of-scope exclusions")
+    edw.add_argument("-H", "--header", action="append", default=None, help="Replace required safe-harbor headers 'Key: Value' (repeatable)")
+    edw.add_argument("--clear-headers", action="store_true", help="Clear all required safe-harbor headers")
+    edw.add_argument("--max-rps", type=float, default=None, help="Per-host RPS ceiling (0.05..10.0)")
+    edw.add_argument("--policy-text", default=None, help="Updated program policy text (re-runs anti-AI check)")
+    edw.add_argument("--allow-self-lockout", action=argparse.BooleanOptionalAction, default=None, help="Permit or block /logout* and account-switch paths in ScopeChecker")
+    edw.add_argument("--campaign-mode", default=None, choices=("vdp", "bounty"), help="Campaign mode")
+
+    dl = hq_sub.add_parser("delete", help="Permanently delete a target and all dependent rows")
+    dl.add_argument("id", help="Target id (e.g. tgt_acme)")
+    dl.add_argument("--force", action="store_true", help="End any running agents before deleting")
+    dl.add_argument("--purge-files", action="store_true", help="Also delete the target's work_dir artifacts")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
@@ -1505,8 +1563,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
-    rc_race = _add("race", help="Single HTTP/2 burst race probe (<=10 concurrent requests)")
-    rc_race.add_argument("url")
+    rc_race = _add("race", help="Single-packet HTTP/2 or last-byte race burst (<=10 concurrent requests)")
+    rc_race.add_argument("url", nargs="?", default=None)
     rc_race.add_argument("-X", "--method", default="POST")
     rc_race.add_argument("--actor", default="user_a")
     rc_race.add_argument("-H", "--header", action="append", default=[])
@@ -1514,6 +1572,25 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rc_race.add_argument("--body-file", default=None)
     rc_race.add_argument("--json-stdin", action="store_true")
     rc_race.add_argument("--count", type=int, default=8)
+    rc_race.add_argument(
+        "--sync",
+        dest="sync_mode",
+        choices=("auto", "h2_single_packet", "last_byte", "gather"),
+        default="auto",
+        help="Wire synchronization mode (default: auto -> h2_single_packet with http/1.1 last_byte fallback)",
+    )
+    rc_race.add_argument(
+        "--req",
+        dest="reqs",
+        action="append",
+        default=[],
+        help="Repeatable JSON request object for multi-endpoint bursts (e.g. '{\"url\":\"...\",\"method\":\"POST\",\"body\":{...}}')",
+    )
+    rc_race.add_argument(
+        "--plan-file",
+        default=None,
+        help="Path to JSON file containing a list of request objects or {\"requests\":[...], \"sync_mode\":\"...\"}",
+    )
 
     # desync
     ds = _add("desync", help="Bounded HTTP/1.1 & HTTP/2 protocol framing timing diagnostic (<=2 probes)")
@@ -1945,6 +2022,53 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             resume=getattr(args, "resume", None),
         )
     if cmd == "race":
+        sync_mode = getattr(args, "sync_mode", "auto") or "auto"
+        batch_reqs: list[dict[str, Any]] = []
+        plan_file = getattr(args, "plan_file", None)
+        if plan_file:
+            try:
+                plan_data = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HbError(f"invalid --plan-file {plan_file!r}: {exc}") from exc
+            if isinstance(plan_data, list):
+                batch_reqs.extend(plan_data)
+            elif isinstance(plan_data, dict) and isinstance(plan_data.get("requests"), list):
+                batch_reqs.extend(plan_data["requests"])
+                if sync_mode == "auto" and plan_data.get("sync_mode"):
+                    sync_mode = str(plan_data["sync_mode"])
+            else:
+                raise HbError("--plan-file must contain a JSON array or {\"requests\": [...]}")
+        for raw_req in getattr(args, "reqs", None) or []:
+            try:
+                parsed_req = json.loads(raw_req)
+            except ValueError as exc:
+                raise HbError(f"invalid --req JSON: {exc}") from exc
+            if not isinstance(parsed_req, dict):
+                raise HbError("--req must be a JSON object")
+            batch_reqs.append(parsed_req)
+        if not batch_reqs and not args.url and args.json_stdin:
+            raw_stdin = sys.stdin.read()
+            try:
+                stdin_data = json.loads(raw_stdin)
+            except ValueError as exc:
+                raise HbError(f"invalid --json-stdin race batch: {exc}") from exc
+            if isinstance(stdin_data, list):
+                batch_reqs.extend(stdin_data)
+            elif isinstance(stdin_data, dict) and isinstance(stdin_data.get("requests"), list):
+                batch_reqs.extend(stdin_data["requests"])
+                if sync_mode == "auto" and stdin_data.get("sync_mode"):
+                    sync_mode = str(stdin_data["sync_mode"])
+            else:
+                raise HbError("--json-stdin without url must be a JSON array or {\"requests\": [...]}")
+        if batch_reqs:
+            return cl.call(
+                "race",
+                requests=batch_reqs,
+                actor=args.actor,
+                sync_mode=sync_mode,
+            )
+        if not args.url:
+            raise HbError("race requires a url, --req, or --plan-file")
         body = _read_body_arg(args.body, args.body_file, args.json_stdin)
         return cl.call(
             "race",
@@ -1954,6 +2078,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             headers=_parse_headers(args.header) or None,
             body=body,
             count=args.count,
+            sync_mode=sync_mode,
         )
     if cmd == "desync":
         return cl.call(

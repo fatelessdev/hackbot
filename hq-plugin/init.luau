@@ -88,6 +88,9 @@ zeron.tab("finding", function(tab: any): Node
 			changed = function()
 				changed:set(changed:peek() + 1)
 			end,
+			open_finding = function(candidate: any)
+				showing:set(tostring(candidate))
+			end,
 		}
 	end, { w_full = true, h_full = true })
 end)
@@ -147,13 +150,15 @@ end
 -- The one reading: the page's, and the sidebar count's.
 local data = ui.state("hackbot_hq.data", nil :: any)
 local err = ui.state("hackbot_hq.err", nil :: string?)
+local show_archived = ui.state("hackbot_hq.show_archived", false)
 local reading = false
 local function load()
 	if reading then
 		return
 	end
 	reading = true
-	hb({ "hq", "show" }, function(d: any, why: string?)
+	local args: { string } = if show_archived:peek() then { "hq", "show", "--include-archived" } else { "hq", "show" }
+	hb(args, function(d: any, why: string?)
 		reading = false
 		if d then
 			-- Neighbours never share a hue.
@@ -399,9 +404,16 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 						return if flag ~= "" then Badge { "Check readiness", tone = "warning" } else ui.div {}
 					end),
 					ui.presence(function(): string
-						local n = now:get().for_you
+						local t = now:get()
+						if t.status == "archived" then
+							return "archived"
+						end
+						local n = t.for_you
 						return if n > 0 then `{n} for you` else ""
 					end, function(words: string): Node
+						if words == "archived" then
+							return Badge { "Archived", tone = "neutral" }
+						end
 						return if words ~= "" then Badge { words, tone = "info" } else ui.div {}
 					end),
 				},
@@ -719,9 +731,31 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			},
 			Settings.Section {
 				title = "Targets",
+				trail = P.link {
+					id = "hackbot-hq-show-archived",
+					label = "Show archived",
+					on_click = function()
+						show_archived:set(not show_archived:peek())
+						load()
+					end,
+					ui.text {
+						function(): string
+							local n = (data:get() or {}).archived_count or 0
+							if show_archived:get() then
+								return "Hide archived"
+							end
+							return if n > 0 then `Show archived ({n})` else "Show archived"
+						end,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+					},
+				},
 				Settings.Each(targets, target_row, { key = function(t: any): any
 					return t.id
 				end }),
+				ui.show(function(): boolean
+					return #targets:get() == 0
+				end, Settings.Group { Settings.Row { label = "No active targets", description = "Toggle Show archived to view archived targets, or add a new target." } }),
 			},
 			Settings.Section { title = "This week", week_card() },
 			ui.show(function(): boolean
@@ -835,7 +869,8 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			if data:get() == nil then
 				return if err:get() then "failed" else "loading"
 			elseif v.kind == "home" then
-				return if #targets:get() == 0 then "first" else "home"
+				local archived_n = (data:get() or {}).archived_count or 0
+				return if #targets:get() == 0 and archived_n == 0 and not show_archived:get() then "first" else "home"
 			end
 			return `{v.kind}:{v.id or ""}`
 		end, function(key: string): Node
@@ -910,7 +945,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 								},
 							},
 						},
-						ui.column { w_full = true, grow = 1, min_h = 0, Finding { id = id :: string, changed = load } },
+						ui.column { w_full = true, grow = 1, min_h = 0, Finding { id = id :: string, changed = load, open_finding = open_finding } },
 					},
 				}
 			end

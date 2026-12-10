@@ -1,0 +1,48 @@
+id: dom-xss-dangerously-set-inner-html
+language: tsx
+severity: warning
+message: "React dangerouslySetInnerHTML DOM-XSS sink"
+rule:
+  pattern: dangerouslySetInnerHTML
+---
+id: dom-xss-inner-html
+language: javascript
+severity: warning
+message: "Direct innerHTML/outerHTML assignment DOM-XSS sink"
+rule:
+  any:
+    - pattern: $EL.innerHTML = $VAL
+    - pattern: $EL.outerHTML = $VAL
+    - pattern: $EL.insertAdjacentHTML($POS, $VAL)
+---
+id: dom-xss-document-write
+language: javascript
+severity: warning
+message: "document.write/writeln DOM-XSS sink"
+rule:
+  any:
+    - pattern: document.write($VAL)
+    - pattern: document.writeln($VAL)
+---
+id: dom-xss-eval
+language: javascript
+severity: warning
+message: "Dynamic code execution via eval() or new Function()"
+rule:
+  any:
+    - pattern: eval($VAL)
+    - pattern: new Function($$$ARGS)
+---
+id: dom-navigation-sink
+language: javascript
+severity: warning
+message: "DOM navigation/open-redirect sink (location.href/assign/replace or window.open)"
+rule:
+  any:
+    - pattern: location.href = $VAL
+    - pattern: window.location.href = $VAL
+    - pattern: location.assign($VAL)
+    - pattern: window.location.assign($VAL)
+    - pattern: location.replace($VAL)
+    - pattern: window.location.replace($VAL)
+    - pattern: window.open($VAL, $$$ARGS)

@@ -280,13 +280,30 @@ def test_race_shared_burst_blocks_loopback_by_default_and_allows_fixture_scope(m
     monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
     monkeypatch.setattr(gateway, "resolve_for_pin", loopback)
 
+    def _specs(n: int) -> list[Any]:
+        return [
+            race._RaceRequestSpec(
+                url="http://127.0.0.1:18882/redeem",
+                method="POST",
+                actor="user_a",
+                extra_headers={},
+                body="{}",
+                headers={},
+                scheme="http",
+                host="127.0.0.1",
+                port=18882,
+                path_and_query="/redeem",
+            )
+            for _ in range(n)
+        ]
+
     handler_prod = type("H", (), {"allow_local_fixture_scope": False, "config": type("C", (), {"http_timeout_seconds": 5.0})()})()
     with pytest.raises(PermissionError):
-        asyncio.run(race._shared_session_burst(handler_prod, "POST", "http://127.0.0.1:18882/redeem", {}, "{}", 2, []))
+        asyncio.run(race._shared_session_burst(handler_prod, _specs(2)))
 
     handler_fix = type("H", (), {"allow_local_fixture_scope": True, "config": type("C", (), {"http_timeout_seconds": 5.0})()})()
-    res = asyncio.run(race._shared_session_burst(handler_fix, "POST", "http://127.0.0.1:18882/redeem", {}, "{}", 3, []))
-    assert len(res) == 3 and all(r["status"] == 200 for r in res)
+    outcome = asyncio.run(race._shared_session_burst(handler_fix, _specs(3)))
+    assert len(outcome.responses) == 3 and all(r["status"] == 200 for r in outcome.responses)
 
 
 def test_hunt_store_locked_connection_handles_concurrent_threads(tmp_path: Path) -> None:

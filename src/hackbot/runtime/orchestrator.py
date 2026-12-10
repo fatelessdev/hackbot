@@ -623,7 +623,7 @@ class Orchestrator:
             if run["role"] == "scout_lead" and t is not None and t["scout_ended_at"]:
                 self._lead_ended(run)
                 continue
-            if t is None or t["status"] in ("paused", "done"):
+            if t is None or t["status"] in ("paused", "done", "archived"):
                 continue
             rid = str(run["run_id"])
             sess_id = await self._ensure_run_session_id(run)
