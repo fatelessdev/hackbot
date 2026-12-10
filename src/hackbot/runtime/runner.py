@@ -255,16 +255,34 @@ class Launcher:
             chat_id = str(res.get("chatId") or "")
             # The gateway tells the lead from its subagents by this id, so it must be known before the lead's first call.
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=str(res.get("sessionId") or "") or None, session_title=title)
-        elif on_host(str(run["harness"])) and not is_web_surface:
-            work = work_path(self.cfg, tid, role)
+        elif on_host(str(run["harness"])):
+            work = None if is_web_surface else work_path(self.cfg, tid, role)
             notes = notes_path(self.cfg, tid, role, run_id=str(run["run_id"]))
-            work.mkdir(parents=True, exist_ok=True)
+            if work is not None:
+                work.mkdir(parents=True, exist_ok=True)
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
             write_token_file(token_file(self.cfg, tid, role, str(run["run_id"])), token)
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 inline_skills=True,
             )
+            if role == "final_gate" and is_web_surface:
+                text += await self._final_gate_candidate_prompt(tid, run)
+                prog = self.store.get_program(str(t["program_id"]))
+                pol = str(prog["policy_text"] or "").strip() if prog else ""
+                if pol and "## Program Rules & Engagement Policy" not in text:
+                    web_drv = load_surface_module("web", "driver")
+                    policy_file = notes / "program-policy.md"
+                    policy_ok = False
+                    if notes.is_dir():
+                        try:
+                            safe_write_text(notes, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                            policy_ok = True
+                        except SafePathError:
+                            policy_ok = False
+                    text += "\n\n---\n## Program Rules & Engagement Policy\n" + web_drv.format_inline_policy(
+                        pol, policy_file=policy_file if policy_ok else None
+                    )
             host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
             res = await self.ipc.create_chat(
                 None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,

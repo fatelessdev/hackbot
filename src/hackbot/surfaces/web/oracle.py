@@ -26,8 +26,31 @@ if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 
-MAX_REPLAYS_PER_DOCKET = 10
+MAX_REPLAYS_PER_DOCKET = 5
 _FORBIDDEN_OVERRIDE_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "proxy-authorization", "x-hb-run-id"})
+
+
+def _candidate_has_verified_controls(store: "HuntStore", target_id: str, cand_id: int) -> bool:
+    """Return True when the candidate's latest proved verdict already cites at least one verified
+    SQLite `control_flows` observation distinct from its `proof_flows`."""
+    verdicts = store.list_verdicts_with_models(cand_id)
+    latest_proved = next((v for v in reversed(verdicts) if str(v["verdict"]) == "proved"), None)
+    if latest_proved is None:
+        return False
+    pa = safe_json_loads(latest_proved["proof_artifacts_json"], {})
+    if not isinstance(pa, dict):
+        return False
+    proof_ids = {str(f).strip() for f in (pa.get("proof_flows") or []) if str(f).strip()}
+    control_ids = [str(f).strip() for f in (pa.get("control_flows") or []) if str(f).strip()]
+    if not control_ids:
+        return False
+    for fid in control_ids:
+        if fid in proof_ids:
+            continue
+        obs = store.get_observation(fid)
+        if obs is not None and str(obs["target_id"]) == target_id:
+            return True
+    return False
 
 
 def _load_parent_flow(store: "HuntStore", target_id: str, flow_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -233,6 +256,15 @@ class OracleVerifier:
             clean_spec = self._validate_spec(target_id, spec, required_headers)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+
+        if cand_id is not None and not closure_check and _candidate_has_verified_controls(self.store, target_id, cand_id):
+            return {
+                "ok": False,
+                "error": (
+                    f"oracle_replay_denied: candidate {cand_id} already has verified control_flows; "
+                    f"oracle_replay is strictly gated to <= {self.max_replays} declarative replays for missing controls"
+                ),
+            }
 
         used = self.store.count_oracle_replays(target_id, cand_id=cand_id, fact_id=fact_id, run_id=run_id if (cand_id is None and fact_id is None) else None)
         if used >= self.max_replays:

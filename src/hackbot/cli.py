@@ -1796,8 +1796,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 "oracle_replay",
                 flow_id=args.flow_id,
                 actor=args.actor,
-                headers=_parse_headers(args.header) or None,
-                params=param_overrides or None,
+                header_override=_parse_headers(args.header) or None,
+                param_override=param_overrides or None,
                 idempotency=bool(args.idempotency),
                 cand_id=args.cand_id,
             )

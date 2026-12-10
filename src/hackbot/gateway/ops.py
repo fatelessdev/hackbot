@@ -40,6 +40,13 @@ HUNTER_ROLES = frozenset({"scout_lead", "scout_sub", "cartographer", "web_broad"
 # Note: `oracle_replay` is intentionally NOT in `LIVE_NETWORK_OPS` because it executes bounded,
 # host-verified replays anchored to existing `flow_id` records strictly through `WebScopeProxy`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
+# Synchronous gateway RPC ops that perform rate-limited network requests or heavy I/O and must run on
+# `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
+_NETWORK_SYNC_OPS: frozenset[str] = frozenset({
+    "sweep", "probe", "crawl",
+    "js_mirror", "js_decompile", "js_extract",
+    "oob_new", "oob_poll", "oob_list",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +128,7 @@ _WEB_JURY_OPS = (
     }
 )
 _WEB_FINAL_GATE_OPS = (
-    _BASE_READ_OPS
+    frozenset({"status", "scope"})
     | _FACT_READ_OPS
     | _OBS_READ_OPS
     | _SESSION_READ_OPS

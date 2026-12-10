@@ -511,25 +511,39 @@ def test_verification_roles_no_shared_mount_no_shared_envelope_no_full_access(
     hunter_block = hunter_env.split("Pointer Envelope:", 1)[1]
     assert '"shared_folder"' in hunter_block
 
-    # Launcher never launches web judges or hunters with host `access="full-access"`
+    # Droid judge runs enforce bwrap isolation (no shared/ mount, never full-access),
+    # while optional on_host (`agy`) test harness execution is preserved with Turn-213 staging.
     created: list[dict[str, Any]] = []
 
     class _FakeDaemon:
-        async def create_chat(self, _proj, _cwd, _harness, _model, _r, _prompt, **kw):
-            created.append(dict(kw))
+        async def create_chat(self, _proj, _cwd, harness, _model, _r, prompt, **kw):
+            created.append({"harness": harness, "prompt": prompt, **dict(kw)})
             return {"chatId": f"chat_{len(created)}"}
 
         async def list_sessions(self):
             return []
 
     launcher = Launcher(store, _FakeDaemon(), tmp_cfg)
-    for role, harness in (("final_gate", "agy"), ("verifier", "acp.daemon-droid"), ("web_deep", "acp.daemon-droid")):
+    for role, harness in (
+        ("final_gate", "acp.daemon-droid"),
+        ("verifier", "acp.daemon-droid"),
+        ("final_gate", "agy"),
+    ):
         run, tok = launcher.new_run(tid, role, harness, "test-model")
         asyncio.run(launcher.launch(run, tok))
 
     assert len(created) == 3
-    for call in created:
+    droid_calls = [c for c in created if c["harness"] == "acp.daemon-droid"]
+    agy_calls = [c for c in created if c["harness"] == "agy"]
+    assert len(droid_calls) == 2
+    for call in droid_calls:
         assert call.get("access") != "full-access"
+        sb = call["droid_session"]["hbSandbox"]
+        assert sb["readOnlyRoots"] == []
+        assert shared not in sb["writableRoots"]
+    assert len(agy_calls) == 1
+    assert agy_calls[0].get("access") == "full-access"
+    assert '"shared_folder"' not in agy_calls[0]["prompt"].split("Pointer Envelope:", 1)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -633,13 +647,14 @@ def test_actor_leases_and_proxy_per_run_isolation(store: HuntStore, tmp_cfg: Hac
 
 
 # ---------------------------------------------------------------------------
-# 5. Host OracleVerifier, oracle_replay RPC, 10-replay cap, out-of-scope block & refuted ruled_out
+# 5. Host OracleVerifier, oracle_replay RPC, 5-replay cap, missing-controls gate, out-of-scope block & refuted ruled_out
 # ---------------------------------------------------------------------------
 
 
 def test_oracle_verifier_live_proxy_cap_out_of_scope_and_refuted_ruled_out(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
+    assert MAX_REPLAYS_PER_DOCKET == 5
     srv, port, _t = _start_loopback_server()
     try:
         store.upsert_program(
@@ -706,15 +721,15 @@ def test_oracle_verifier_live_proxy_cap_out_of_scope_and_refuted_ruled_out(
                 def _sync_oracle_checks() -> None:
                     gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
 
-                    # 1. Offline final_gate calls oracle_replay RPC -> executes through WebScopeProxy
+                    # 1. Offline final_gate calls oracle_replay RPC (missing controls) -> executes through WebScopeProxy
                     rep = gw.handle_rpc(
                         {
                             "token": tok_fg,
                             "op": "oracle_replay",
                             "flow_id": "flow_parent_open",
                             "actor": "unauth",
-                            "headers": {"X-Oracle-Test": "hdr1"},
-                            "params": {"probe": "1"},
+                            "header_override": {"X-Oracle-Test": "hdr1"},
+                            "param_override": {"probe": "1"},
                         }
                     )
                     assert rep["ok"] is True, f"oracle_replay failed: {rep}"
@@ -757,7 +772,8 @@ def test_oracle_verifier_live_proxy_cap_out_of_scope_and_refuted_ruled_out(
                     assert cli_out["ok"] is True
                     assert stub.calls[0][0] == "oracle_replay"
                     assert stub.calls[0][1]["idempotency"] is True
-                    assert stub.calls[0][1]["params"] == {"k": "v"}
+                    assert stub.calls[0][1]["header_override"] == {"X-Oracle-Test": "cli"}
+                    assert stub.calls[0][1]["param_override"] == {"k": "v"}
 
                     # 4. Borderline helper in surfaces/web/pipeline.py
                     bl_res = run_borderline_oracle_check(
@@ -774,7 +790,7 @@ def test_oracle_verifier_live_proxy_cap_out_of_scope_and_refuted_ruled_out(
                     assert bl_res["ok"] is True
                     assert bl_res["replay_status"] == 200
 
-                    # 5. Enforce MAX_REPLAYS_PER_DOCKET (10 replays per candidate)
+                    # 5. Enforce MAX_REPLAYS_PER_DOCKET (5 replays per candidate)
                     # Already used: 1 (direct RPC) + 1 (borderline check) = 2
                     for i in range(MAX_REPLAYS_PER_DOCKET - 2):
                         r = gw.handle_rpc({"token": tok_fg, "op": "oracle_replay", "flow_id": "flow_parent_open", "actor": "unauth"})
@@ -782,6 +798,50 @@ def test_oracle_verifier_live_proxy_cap_out_of_scope_and_refuted_ruled_out(
                     capped = gw.handle_rpc({"token": tok_fg, "op": "oracle_replay", "flow_id": "flow_parent_open", "actor": "unauth"})
                     assert capped["ok"] is False
                     assert "budget" in capped["error"].lower() or "cap" in capped["error"].lower()
+
+                    # 5b. Missing-controls gate: a candidate that already has verified control_flows is rejected
+                    _write_flow(
+                        store,
+                        tmp_cfg,
+                        "tgt_orc",
+                        "flow_ctrl_verified",
+                        url=f"http://127.0.0.1:{port}/api/protected",
+                        actor="unauth",
+                        status=401,
+                        resp_body='{"error": "unauthorized"}',
+                        run_id="run_h_orc",
+                    )
+                    cid_with_ctrl = store.add_candidate(
+                        target_id="tgt_orc",
+                        reporter=store.get_run("run_h_orc"),
+                        title="Candidate with existing control",
+                        locations=["GET /api/unauth-check"],
+                        shipped_version="live",
+                        attacker_story="Already has negative control",
+                    )
+                    store.add_verdict(
+                        cand_id=cid_with_ctrl,
+                        run=store.get_run("run_h_orc"),
+                        verdict="proved",
+                        reason="Verified with control",
+                        proof_artifacts_json=json.dumps(
+                            {"proof_flows": ["flow_parent_open"], "control_flows": ["flow_ctrl_verified"]}
+                        ),
+                        severity="medium",
+                        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+                        cwe="CWE-639",
+                    )
+                    denied_ctrl = gw.handle_rpc(
+                        {
+                            "token": tok_fg,
+                            "op": "oracle_replay",
+                            "flow_id": "flow_parent_open",
+                            "actor": "unauth",
+                            "cand_id": cid_with_ctrl,
+                        }
+                    )
+                    assert denied_ctrl["ok"] is False
+                    assert "missing controls" in denied_ctrl["error"].lower()
 
                     # 6. Automatic ruled_out closure check in _op_fact flags refuted closure
                     fact_res = gw.handle_rpc(
