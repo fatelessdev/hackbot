@@ -946,6 +946,18 @@
 
 ---
 
+## Stitch PR #47 — Symlink-Safe Host Writes Into Agent-Writable `shared/` & `notes/` (P0)
+- **Primary Evidence:** `stitch-loops/harden-application-security/symlink-traversal-in-host-writes-escapes-agent-sandbox/audit.md` (verified on `4c63216`): hunters hold RW bind mounts on `shared/` and `notes/`, and >12 host handlers performed unchecked `Path.mkdir`/`write_text`/`shutil.copy2` into them, so a planted symlink yields arbitrary host file creation/overwrite.
+- **Changes Applied (Zero Fallbacks):**
+  1. **`core/paths.py` Linux-native helpers:** `safe_mkdir`/`safe_write_text`/`safe_write_bytes`/`safe_read_text`/`safe_copy_file`/`safe_check_existing_path` walk every component with `dir_fd` + `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` and raise `SafePathError`. The Stitch PR's non-POSIX `_walk_fallback` path and `getattr(os, "O_NOFOLLOW", 0)` silent-degradation constants were deleted (AGENTS.md §2); flags bind directly to `os.O_*`.
+  2. **Routed host sinks:** web `js_intel`, `site_repo`, `driver`, `crawl`, `html_forms`, `browse`, `ops`, `pipeline`, `proxy`, `stage0`, `gateway/ops.py::_op_prior`, plus audit-tweak sinks `variants/common.py` (Step 0 dirs, `primitives.md`, `auto-signals.json`, dossier truncation), `variants/relay.py::compile_unanchored_handoff`, and `runtime/runner.py` (`program-policy.md` is now rewritten from SQLite `policy_text` on every spawn instead of trusting a pre-existing file).
+  3. **Deferred by design:** `relay-state.json` is retired outright by Stitch PR #71 (SQLite wave state), `archive_wave_notes` by PR #6, and `solo-bounces.json` is decided with PR #36 vs #12 — no interim move is made here to avoid churn.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_safe_paths.py`, `tests/gateway/test_symlink_hardening.py` (incl. `test_variant_step0_and_relay_handoff_refuse_symlinked_shared_files`, which FAILS on the unpatched Stitch commit `3528d62` and PASSES here) and the full `pytest` suite are green; planted file/dir symlinks never create or modify the outside target.
+  - **FAIL:** Any host write into `shared/`/`notes/` that follows a symlink, any reintroduced non-POSIX fallback, or any red test.
+
+---
+
 ## Turn 68 — Enforce Fail-Closed Anti-AI Eligibility in `ScopeChecker`, Runtime Gateways & Target Startup
 - **Problem & Primary Evidence:** Runtime packet paths (`ScopeChecker`, `stage0.py`, `WebScopeProxy`, `GatewayHandler._preflight`) and target startup (`hq.set_hunting`, `Orchestrator.start_targets`, `start_web_target`) ignored `programs.anti_ai_status`, allowing active HTTP/browser packets to reach `unknown` or `prohibited` non-fixture web targets. Additionally, `add_web_target` retained an `allow_prohibited` bypass and mutually exclusive single-string `warning` overwrite, `intake.py` truncated `policy_text` at 4000 chars and ranked `unknown` ahead of `restricted`, and `gateway/ops.py::_op_scope` omitted `anti_ai_status`.
 - **Changes Applied (Zero Fallbacks, Zero Cross-Layer Imports):**
