@@ -181,9 +181,10 @@ def sweep(
     method: str = "GET",
     actor_owner: str = "user_a",
     actor_probe: str = "user_b",
+    resume: str | None = None,
 ) -> dict[str, Any]:
     return _default_client().call(
-        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe
+        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe, resume=resume
     )
 
 
@@ -1276,6 +1277,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pb.add_argument("--header-name", default=None, help="Header name to fuzz with --values")
     pb.add_argument("--values", default=None, help="Comma-separated header values for --header-name")
     pb.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+    pb.add_argument("--resume", default=None, help="Resume an interrupted mutation replay or parameter-mining run from a saved checkpoint_id")
 
     # crawl (authenticated scoped BFS HTML/form/link/schema crawler)
     cr = _add("crawl", help="Authenticated scoped BFS crawler mapping logged-in pages, HTML forms/inputs, and learned OpenAPI schemas")
@@ -1315,6 +1317,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
+    sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
     rc_race = _add("race", help="Single HTTP/2 burst race probe (<=10 concurrent requests)")
@@ -1682,6 +1685,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             header_name=args.header_name,
             values=values_list,
             headers=_parse_headers(args.header) or None,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "crawl":
         return cl.call(
@@ -1708,6 +1712,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             path_filter=getattr(args, "path_filter", None),
             field=args.field,
             canary=args.canary,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "race":
         body = _read_body_arg(args.body, args.body_file, args.json_stdin)

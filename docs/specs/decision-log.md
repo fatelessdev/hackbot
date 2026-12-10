@@ -1426,6 +1426,17 @@
   3. **External Check — PASS:** `git grep -in jury src/ hq-plugin/` returns 0 hits; `tests/test_architecture_boundaries.py` asserts `set(hq.SURFACES) == set(all_drivers())` and `"jury" not in hq.ROLES`; all offline pytest suites pass after merging `latest`. **FAIL:** any surviving `jury` stub in `src/` or `hq-plugin/`, any `hq.SURFACES` drift from `all_drivers()`, or any red test.
 
 ---
+
+## Turn 68 — Persistent SQLite Sweep Checkpoints & `hb sweep`/`hb probe --resume` (PR #34)
+- **Primary Evidence:** `sweep_id_swap`, `replay_set`, `authz_matrix`, and `mine_parameters` (`surfaces/web/sweep.py`) previously aborted on `waf_frozen`, `rate_limit`, `budget`, or `session_expired` without saving resumable cursor state, forcing interrupted sweeps to replay completed items from scratch. (`Orchestrator.resume()` and `hb hq retry` are intentionally omitted here as already covered by `SurfaceDriver.resume_target()` on `latest`.)
+- **Changes Applied (Zero Fallbacks):**
+  1. **SQLite Checkpoint Storage (`core/store.py`):** Added `sweep_checkpoints` table + `idx_sweep_checkpoints_target` index and `HuntStore` CRUD helpers (`save_sweep_checkpoint`, `get_sweep_checkpoint`, `complete_sweep_checkpoint`, `list_sweep_checkpoints`).
+  2. **Deterministic Checkpoint & Resume (`surfaces/web/sweep.py`, `gateway/server.py`, `cli.py`):** Added `compute_sweep_params_hash()` validation, checkpoint persistence on `waf_frozen`/`rate_limit`/`budget`/`session_expired`, completed-item skipping, finding merging, and completion marking across `sweep_id_swap`, `replay_set`, `authz_matrix`, and `mine_parameters`, wired to `hb sweep --resume <checkpoint_id>` and `hb probe --resume <checkpoint_id>`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/web/test_sweep_checkpoints.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and existing core/gateway/runtime/web suites pass with zero regressions; `scripts/build-hb-zipapp.sh` builds and self-verifies the `hb` zipapp cleanly.
+  - **FAIL:** Any unvalidated `params_hash` resume, any duplicate replay of completed items on `--resume`, any missing checkpoint persistence on `waf_frozen`/`rate_limit`/`budget`/`session_expired`, or any boundary/parity violation.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

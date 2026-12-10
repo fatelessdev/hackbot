@@ -436,6 +436,19 @@ CREATE TABLE IF NOT EXISTS handoffs (
     resolved_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS sweep_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    op_kind TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    cursor_index INTEGER NOT NULL DEFAULT 0,
+    completed_json TEXT NOT NULL DEFAULT '[]',
+    stopped_reason TEXT,
+    status TEXT NOT NULL DEFAULT 'incomplete' CHECK (status IN ('incomplete','complete')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
@@ -456,6 +469,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, 
 CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_sweep_checkpoints_target ON sweep_checkpoints(target_id, op_kind, updated_at);
 """
 
 
@@ -2889,3 +2903,78 @@ class HuntStore:
     def merge_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
         return self.write_twin_sidecar(program_id, kind, self.read_twin_sidecar(program_id, kind) + list(lines))
+
+    # --------------------------------------------------------------- sweep checkpoints
+    def save_sweep_checkpoint(
+        self,
+        *,
+        target_id: str,
+        op_kind: str,
+        params_hash: str,
+        cursor_index: int,
+        completed_json: str,
+        stopped_reason: str | None = None,
+        status: str = "incomplete",
+        checkpoint_id: str | None = None,
+    ) -> str:
+        cid = checkpoint_id or new_ulid("chk_")
+        now = utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO sweep_checkpoints (
+                checkpoint_id, target_id, op_kind, params_hash,
+                cursor_index, completed_json, stopped_reason, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(checkpoint_id) DO UPDATE SET
+                cursor_index=excluded.cursor_index,
+                completed_json=excluded.completed_json,
+                stopped_reason=excluded.stopped_reason,
+                status=excluded.status,
+                updated_at=excluded.updated_at
+            """,
+            (
+                cid,
+                target_id,
+                op_kind,
+                params_hash,
+                int(cursor_index),
+                completed_json,
+                stopped_reason,
+                status,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return cid
+
+    def get_sweep_checkpoint(self, checkpoint_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM sweep_checkpoints WHERE checkpoint_id=?", (checkpoint_id,))
+
+    def complete_sweep_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        cursor_index: int,
+        completed_json: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE sweep_checkpoints
+               SET cursor_index=?, completed_json=?, stopped_reason=NULL, status='complete', updated_at=?
+             WHERE checkpoint_id=?
+            """,
+            (int(cursor_index), completed_json, utc_now_iso(), checkpoint_id),
+        )
+        self.conn.commit()
+
+    def list_sweep_checkpoints(self, target_id: str, *, op_kind: str | None = None) -> list[sqlite3.Row]:
+        if op_kind:
+            return self._all(
+                "SELECT * FROM sweep_checkpoints WHERE target_id=? AND op_kind=? ORDER BY updated_at DESC",
+                (target_id, op_kind),
+            )
+        return self._all(
+            "SELECT * FROM sweep_checkpoints WHERE target_id=? ORDER BY updated_at DESC",
+            (target_id,),
+        )
