@@ -281,7 +281,7 @@ CREATE TABLE IF NOT EXISTS reports (
     polished_markdown TEXT,
     auto_submit_after TEXT,
     operator_status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (operator_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
+        CHECK (operator_status IN ('pending','approved','submitted','auto_submitted_neon','held','dismissed','captcha_paused')),
     submission_url TEXT,
     submit_note TEXT,
     operator_note TEXT,
@@ -451,6 +451,7 @@ class HuntStore:
         self._add_columns()
         self._upgrade_sessions_constraint()
         self._upgrade_candidates_status_constraint()
+        self._upgrade_reports_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -578,6 +579,65 @@ class HuntStore:
                 INSERT INTO candidates__v8_held SELECT * FROM candidates;
                 DROP TABLE candidates;
                 ALTER TABLE candidates__v8_held RENAME TO candidates;
+                COMMIT;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_reports_status_constraint(self) -> None:
+        """Rebuild legacy `reports` tables missing `'submitted'` and migrate filed `approved` rows."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='reports'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "'submitted'" in ddl:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE reports__v8_submitted (
+                    report_id TEXT PRIMARY KEY,
+                    cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
+                    written_by TEXT NOT NULL CHECK (written_by IN ('checker','tiebreaker','web_deep','verifier','chainer','final_gate')),
+                    self_proved INTEGER NOT NULL DEFAULT 0 CHECK (self_proved IN (0,1)),
+                    title TEXT NOT NULL,
+                    markdown TEXT NOT NULL,
+                    neon_verdict TEXT CHECK (neon_verdict IN ('SUBMIT_APPROVED','HOLD','REJECT')),
+                    neon_note TEXT,
+                    polished_title TEXT,
+                    polished_markdown TEXT,
+                    auto_submit_after TEXT,
+                    operator_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (operator_status IN ('pending','approved','submitted','auto_submitted_neon','held','dismissed','captcha_paused')),
+                    submission_url TEXT,
+                    submit_note TEXT,
+                    operator_note TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO reports__v8_submitted(
+                    report_id, cand_id, written_by, self_proved, title, markdown,
+                    neon_verdict, neon_note, polished_title, polished_markdown,
+                    auto_submit_after, operator_status, submission_url, submit_note,
+                    operator_note, created_at
+                )
+                SELECT
+                    report_id, cand_id, written_by, self_proved, title, markdown,
+                    neon_verdict, neon_note, polished_title, polished_markdown,
+                    auto_submit_after,
+                    CASE
+                        WHEN operator_status = 'approved'
+                             AND submission_url IS NOT NULL
+                             AND trim(submission_url) != ''
+                        THEN 'submitted'
+                        ELSE operator_status
+                    END,
+                    submission_url, submit_note, operator_note, created_at
+                FROM reports;
+                DROP TABLE reports;
+                ALTER TABLE reports__v8_submitted RENAME TO reports;
                 COMMIT;
                 """
             )
@@ -783,7 +843,7 @@ class HuntStore:
             JOIN candidates c ON c.cand_id = r.cand_id
             JOIN targets t ON t.target_id = c.target_id
             WHERE t.campaign_mode = 'signal_bootstrap'
-              AND r.operator_status IN ('approved','auto_submitted_neon')
+              AND r.operator_status IN ('submitted','auto_submitted_neon')
             """
         )
         return int(row["cnt"]) if row else 0
@@ -1232,6 +1292,15 @@ class HuntStore:
 
     def set_submit_note(self, report_id: str, note: str) -> None:
         self.conn.execute("UPDATE reports SET submit_note=? WHERE report_id=?", (note, report_id))
+        self.conn.commit()
+
+    def reset_for_retry(self, report_id: str, *, auto_submit_after: str | None = None) -> None:
+        """Clear a stopped or CAPTCHA-paused filing state so the next orchestrator tick can retry auto-submit."""
+        due = auto_submit_after or utc_now_iso()
+        self.conn.execute(
+            "UPDATE reports SET submit_note='', operator_status='pending', auto_submit_after=? WHERE report_id=?",
+            (due, report_id),
+        )
         self.conn.commit()
 
     def clear_auto_submit_after(self, report_id: str) -> None:
