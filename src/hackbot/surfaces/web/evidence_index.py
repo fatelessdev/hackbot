@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import secrets
 from pathlib import Path
 from typing import Any
 
+from hackbot.core.paths import SafePathError, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
 _STR_LIST_FIELDS: tuple[str, ...] = (
@@ -137,12 +138,21 @@ def _dedupe_obj_list(existing: list[Any], incoming: list[Any], *, cap: int) -> l
     return out
 
 
-def read_evidence_index(path: Path) -> dict[str, Any]:
+def read_evidence_index(path: Path, *, root: Path | None = None) -> dict[str, Any]:
     """Read an existing `evidence-index.json` or return an empty canonical structure."""
     base = empty_evidence_index()
-    if not path.is_file():
-        return base
-    raw = safe_json_loads(path.read_text(encoding="utf-8", errors="replace"), {})
+    if root is not None:
+        try:
+            raw_text = safe_read_text(root, path, encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return base
+    else:
+        if path.is_symlink():
+            raise SafePathError(f"refusing to read through symlink: {path}")
+        if not path.is_file():
+            return base
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    raw = safe_json_loads(raw_text, {})
     if not isinstance(raw, dict):
         return base
     return _merge_dicts(base, raw)
@@ -176,20 +186,29 @@ def _merge_dicts(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
     return merged
 
 
-def merge_evidence_index(path: Path, patch: dict[str, Any]) -> dict[str, Any]:
-    """Atomically read-modify-write `evidence-index.json` with the canonical schema."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = read_evidence_index(path)
+def merge_evidence_index(path: Path, patch: dict[str, Any], *, root: Path | None = None) -> dict[str, Any]:
+    """Atomically and symlink-safely read-modify-write `evidence-index.json` with the canonical schema."""
+    if root is not None:
+        safe_parent = safe_mkdir(root, path.parent)
+        existing = read_evidence_index(path, root=root)
+        eff_root = root
+    else:
+        if path.parent.is_symlink():
+            raise SafePathError(f"refusing to write through symlinked parent: {path.parent}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        safe_parent = path.parent
+        existing = read_evidence_index(path, root=None)
+        eff_root = path.parent
     merged = _merge_dicts(existing, patch)
     payload = json.dumps(merged, indent=2, ensure_ascii=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".evidence-index-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = safe_parent / f".evidence-index-{os.getpid()}-{secrets.token_hex(6)}.tmp"
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp_name, path)
+        written_tmp = safe_write_text(eff_root, tmp_path, payload, encoding="utf-8")
+        os.replace(written_tmp, safe_parent / path.name)
     except Exception:
         try:
-            os.unlink(tmp_name)
+            if tmp_path.exists() and not tmp_path.is_symlink():
+                os.unlink(tmp_path)
         except OSError:
             pass
         raise

@@ -60,7 +60,7 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -348,7 +348,7 @@ class V7Ops:
         return self._op_candidate(run, {**payload, "action": "show"})
 
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
+        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         web_ops = load_surface_module("web", "ops")
@@ -514,6 +514,7 @@ class V7Ops:
             "ok": True,
             "program": p["handle"] if p else None,
             "platform": p["platform"] if p else None,
+            "anti_ai_status": str(p["anti_ai_status"]) if p else "unknown",
             "scope": safe_json_loads(p["scope_json"], {}) if p else {},
             "policy": policy_out,
             "reporting_bar": severity_floor(str(t["campaign_mode"])),
@@ -558,10 +559,15 @@ class V7Ops:
         out: dict[str, Any] = {"ok": True, "applied": applied, "candidate": self._candidate_view(cand, full=True, run=run)}
         draft = self.store.get_draft(cid)
         if role == "tiebreaker" and draft is not None:
-            path = self.notes_path(str(run["target_id"]), role) / f"report-{cid}.md"
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from hackbot.core.paths import SafePathError, safe_write_text
+
+            notes_root = self.notes_path(str(run["target_id"]), role)
+            notes_root.mkdir(parents=True, exist_ok=True)
+            path = notes_root / f"report-{cid}.md"
+            if path.is_symlink():
+                raise SafePathError(f"refusing to write through symlink: {path}")
             if first or not path.exists():  # later calls keep agent 4's edits
-                path.write_text(draft["markdown"], encoding="utf-8")
+                safe_write_text(notes_root, path, draft["markdown"], encoding="utf-8")
             out["draft"] = (
                 f"Agent 3's report is in {path}. Check it against your own reading and the code, edit it (wording, "
                 "severity, CVSS, CWE, anything wrong), and pass it with --report when you prove the candidate."

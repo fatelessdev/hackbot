@@ -316,7 +316,7 @@ def test_evidence_index_retained_across_stage0_site_repo_and_js_extract(
 # --------------------------------------------------------------------------- Req 5: Shared sourcemap URL resolver
 def test_resolve_sourcemap_headers_directives_inline_query_strip_and_scope(tmp_path: Path) -> None:
     scope_obj = {"include": ["https://app.example.com", "*.example.com"], "exclude": []}
-    checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj))
+    checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed")
     public_calls: list[str] = []
 
     def _verify_pub(u: str) -> None:
@@ -389,7 +389,7 @@ def test_resolve_sourcemap_headers_directives_inline_query_strip_and_scope(tmp_p
 
     # 7. SSRF / non-public IP rejected fail-closed
     wide_scope = {"include": ["*"], "exclude": []}
-    checker_wide = ScopeChecker(wide_scope, compute_scope_hash(wide_scope))
+    checker_wide = ScopeChecker(wide_scope, compute_scope_hash(wide_scope), anti_ai_status="allowed")
     r7 = js_intel.resolve_sourcemap(
         "https://app.example.com/assets/app.js",
         "//# sourceMappingURL=http://169.254.169.254/latest/meta-data\n",
