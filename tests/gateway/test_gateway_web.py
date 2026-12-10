@@ -178,7 +178,9 @@ def test_v8_compact_receipt_auto_signals_evidence_index_and_file_submission(stor
     })
 
     # File-based candidate submission + candidate amend + overlap advisory
-    md = tmp_path / "cand.md"
+    notes_dir = gw.notes_path("tgt_gw", "web_deep")
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    md = notes_dir / "cand.md"
     md.write_text(
         "---\ntitle: Cross-tenant order read\nat:\n  - GET /v1/orders/{id}\nchecked: Verified negative control\n---\nuser_b reads user_a canary.\n",
         encoding="utf-8",

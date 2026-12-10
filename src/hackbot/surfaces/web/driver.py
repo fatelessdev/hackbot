@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from hackbot.core import cvss
+from hackbot.core import cvss, fs_safe
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
@@ -488,10 +488,19 @@ class WebSurfaceDriver:
                 raise ValueError(
                     f"oob_hit_id {hid!r} has no prior gateway observation for target {target_id} at or before {hit_ts!r}"
                 )
+        t = store.get_target(target_id)
+        allowed_roots: list[Path] = [
+            notes_path(cfg, target_id, str(run["role"]), run_id=str(run["run_id"])),
+        ]
+        if t and t["shared_folder"]:
+            allowed_roots.append(Path(str(t["shared_folder"])))
+        resolved_artifacts: list[str] = []
         for art in artifacts:
-            p = Path(art)
-            if not p.is_file():
-                raise ValueError(f"artifact path {art!r} does not exist on disk")
+            try:
+                p = fs_safe.resolve_confined_path(art, allowed_roots, require_file=True)
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"artifact path rejected: {exc}") from exc
+            resolved_artifacts.append(str(p))
 
         severity = str(payload.get("severity") or "").strip().lower()
         cvss_vec = str(payload.get("cvss") or payload.get("cvss_vector") or "").strip()
@@ -513,7 +522,7 @@ class WebSurfaceDriver:
                     "control_flows": control_flows,
                     "no_control_reason": no_control_reason or None,
                     "oob_hits": oob_hits,
-                    "artifacts": artifacts,
+                    "artifacts": resolved_artifacts,
                 }
             ),
             "severity": severity,
