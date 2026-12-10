@@ -83,7 +83,7 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "js_extract"})
+_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "desync", "js_extract"})
 
 log = logging.getLogger("hackbot.gateway")
 
@@ -406,8 +406,9 @@ class GatewayHandler(V7Ops):
         self.http_transport = http_transport or self._default_http_transport
         # Injectable async burst transport (None -> hb race opens a real shared HTTP/2 CurlAsyncSession).
         self.async_http_transport = async_http_transport
-        # Per-host >= 15s cooldown so a race burst can't be hammered back-to-back (core-foundation.md §3.3).
+        # Per-host >= 15s cooldown so a race burst or desync probe can't be hammered back-to-back.
         self._race_cooldown: dict[str, float] = {}
+        self._desync_cooldown: dict[str, float] = {}
         self._notify_worker = concurrent.futures.ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="hb-notify"
         )
@@ -646,6 +647,8 @@ class GatewayHandler(V7Ops):
                 return await self._op_static(run, payload)
             if op == "race":
                 return await self._op_race(run, payload)
+            if op == "desync":
+                return await self._op_desync(run, payload)
             if op == "build_start":
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
@@ -2206,6 +2209,10 @@ class GatewayHandler(V7Ops):
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         race_mod = _surface_module("web", "race")
         return await race_mod.execute_race_burst(self, run, payload)
+
+    async def _op_desync(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        desync_mod = _surface_module("web", "desync")
+        return await desync_mod.execute_desync_probe(self, run, payload)
 
     def _op_oob(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         oob_mod = _surface_module("web", "oob")
