@@ -79,10 +79,15 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     routes = store.read_twin_sidecar(program_id, "routes")
     gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
     sinks = store.read_twin_sidecar(program_id, "sinks")
-    sessions = store.conn.execute(
-        "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
-        (target_id,),
-    ).fetchall()
+    sessions = store.list_sessions(target_id)
+    auth_facts = [
+        str(row["summary"]).strip()
+        for row in store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND fact_kind='auth' AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 10",
+            (program_id,),
+        ).fetchall()
+        if str(row["summary"]).strip()
+    ]
     from hackbot.surfaces.web.jwt_proto import describe_session_auth
 
     def _fmt_session(s: Any) -> str:
@@ -203,6 +208,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             if objs
             else []
         ),
+        *([f"- Auth Flow: {af}" for af in auth_facts[:8]] if auth_facts else []),
         "",
         "## 3. Discovered Hosts, Tech Stack, Routes, Forms, GraphQL, Sinks & Workflows",
         f"- **Hosts ({len(hosts)}):** {', '.join(f'`{h}`' for h in hosts[:20]) or '*(pending)*'}",

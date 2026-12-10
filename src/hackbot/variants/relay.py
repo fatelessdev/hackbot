@@ -491,20 +491,17 @@ def compile_unanchored_handoff(
         for r in endpoint_rows
     ]
 
-    sess_rows = store.conn.execute(
-        """
-        SELECT actor_profile, status, updated_at
-        FROM sessions
-        WHERE target_id = ? AND LOWER(actor_profile) NOT LIKE 'auth_%'
-        ORDER BY actor_profile
-        """,
-        (target_id,),
-    ).fetchall()
+    sess_rows = [
+        r
+        for r in store.list_sessions(target_id)
+        if not str(r["actor_profile"]).lower().startswith("auth_")
+    ]
     sessions_lines = [f"- `{r['actor_profile']}` (status={r['status']})" for r in sess_rows]
 
+    program_id = str(store.get_target(target_id)["program_id"])  # actor_objects are program-scoped (PR #65)
     actor_cnt_row = store.conn.execute(
-        "SELECT COUNT(DISTINCT actor) AS n FROM actor_objects WHERE target_id = ?",
-        (target_id,),
+        "SELECT COUNT(DISTINCT actor) AS n FROM actor_objects WHERE program_id = ?",
+        (program_id,),
     ).fetchone()
     actor_cnt = max(1, int(actor_cnt_row["n"] or 1)) if actor_cnt_row else 1
     per_actor_quota = max(2, 40 // actor_cnt)
@@ -515,13 +512,13 @@ def compile_unanchored_handoff(
             SELECT actor, entity_type, field_name, value,
                    ROW_NUMBER() OVER (PARTITION BY actor ORDER BY entity_type, field_name, value) AS rn
             FROM actor_objects
-            WHERE target_id = ?
+            WHERE program_id = ?
         )
         WHERE rn <= ?
         ORDER BY rn, actor, entity_type, field_name, value
         LIMIT 40
         """,
-        (target_id, per_actor_quota),
+        (program_id, per_actor_quota),
     ).fetchall()
     obj_lines = [
         f"- `{r['actor']}` · `{r['entity_type']}`.`{r['field_name']}` = `{r['value']}`"

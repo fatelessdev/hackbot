@@ -428,11 +428,10 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
                 inspected_js_bundles.add(b)
 
     configured_actors: set[str] = set()
-    for row in store.conn.execute(
-        "SELECT actor_profile FROM sessions WHERE target_id=? AND LOWER(actor_profile) NOT LIKE 'auth_%'",
-        (target_id,),
-    ).fetchall():
-        configured_actors.add(str(row["actor_profile"]).lower())
+    for row in store.list_sessions(target_id):
+        ap = str(row["actor_profile"]).lower()
+        if not ap.startswith("auth_"):
+            configured_actors.add(ap)
     expected_actors = configured_actors | ({"unauth"} if probed_hosts else set())
 
     untouched_hosts = sorted(discovered_hosts - probed_hosts)
