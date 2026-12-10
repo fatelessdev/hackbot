@@ -19,6 +19,7 @@ Verifies every hard invariant from `docs/specs/variants/08-cross-model-unanchore
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from hackbot.runtime.runner import infer_model_family
 from hackbot.surfaces.web import coverage
 from hackbot.surfaces.web.pipeline import dispatch_web_target
 from hackbot.variants.relay import (
+    archive_wave_notes,
     build_relay_first_message,
     dispatch_relay_target,
     load_relay_state,
@@ -508,3 +510,111 @@ def test_relay_crash_resume_mid_epoch_preserves_epoch_and_wave1_state(tmp_path: 
         assert state_after["waves"][0]["run_id"] == str(w1["run_id"])
     finally:
         store.close()
+
+
+def test_archive_wave_notes_rejects_archive_symlink_and_preserves_host_files(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    target_id = "tgt_symlink_archive"
+    notes_dir = notes_path(cfg, target_id, "web_deep")
+    notes_dir.mkdir(parents=True, exist_ok=True)
+
+    host_dir = tmp_path / "host_victim"
+    (host_dir / "victim_dir").mkdir(parents=True, exist_ok=True)
+    (host_dir / "canary.txt").write_text("ORIGINAL_HOST_FILE\n", encoding="utf-8")
+    (host_dir / "victim_dir" / "nested.txt").write_text("ORIGINAL_NESTED\n", encoding="utf-8")
+
+    os.symlink(str(host_dir), notes_dir / ".wave1-archive")
+    (notes_dir / "canary.txt").write_text("HUNTER_CONTROLLED_CONTENT\n", encoding="utf-8")
+    (notes_dir / "victim_dir").write_text("REPLACED_HOST_DIR\n", encoding="utf-8")
+    (notes_dir / "report-1.md").write_text("# Keep Report\n", encoding="utf-8")
+    (notes_dir / "verdict-1.md").write_text("---\ndecision: proved\n---\n", encoding="utf-8")
+
+    moved = archive_wave_notes(cfg, target_id, prev_wave=1)
+
+    assert sorted(moved) == ["canary.txt", "victim_dir"]
+    assert (host_dir / "canary.txt").read_text(encoding="utf-8") == "ORIGINAL_HOST_FILE\n"
+    assert (host_dir / "victim_dir" / "nested.txt").read_text(encoding="utf-8") == "ORIGINAL_NESTED\n"
+
+    archive_dir = notes_dir / ".wave1-archive"
+    assert archive_dir.is_dir() and not archive_dir.is_symlink()
+    assert (archive_dir / "canary.txt").read_text(encoding="utf-8") == "HUNTER_CONTROLLED_CONTENT\n"
+    assert (archive_dir / "victim_dir").read_text(encoding="utf-8") == "REPLACED_HOST_DIR\n"
+    assert (notes_dir / "report-1.md").is_file()
+    assert (notes_dir / "verdict-1.md").is_file()
+
+
+def test_archive_wave_notes_handles_dangling_symlink_and_regular_file_at_archive_dir(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+
+    # Case 1: dangling symlink at .wave1-archive
+    tid_dangling = "tgt_dangling_archive"
+    notes_dangling = notes_path(cfg, tid_dangling, "web_deep")
+    notes_dangling.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(tmp_path / "does_not_exist"), notes_dangling / ".wave1-archive")
+    (notes_dangling / "scratch.txt").write_text("scratch\n", encoding="utf-8")
+
+    moved = archive_wave_notes(cfg, tid_dangling, prev_wave=1)
+    assert moved == ["scratch.txt"]
+    assert (notes_dangling / ".wave1-archive").is_dir()
+    assert not (notes_dangling / ".wave1-archive").is_symlink()
+    assert (notes_dangling / ".wave1-archive" / "scratch.txt").read_text(encoding="utf-8") == "scratch\n"
+
+    # Case 2: regular file at .wave1-archive
+    tid_file = "tgt_file_archive"
+    notes_file = notes_path(cfg, tid_file, "web_deep")
+    notes_file.mkdir(parents=True, exist_ok=True)
+    (notes_file / ".wave1-archive").write_text("blocker file\n", encoding="utf-8")
+    (notes_file / "scratch.txt").write_text("scratch2\n", encoding="utf-8")
+
+    moved2 = archive_wave_notes(cfg, tid_file, prev_wave=1)
+    assert moved2 == ["scratch.txt"]
+    assert (notes_file / ".wave1-archive").is_dir()
+    assert (notes_file / ".wave1-archive" / "scratch.txt").read_text(encoding="utf-8") == "scratch2\n"
+
+
+def test_archive_wave_notes_unlinks_symlinked_destinations_without_traversing_host_targets(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    target_id = "tgt_nested_symlink_dest"
+    notes_dir = notes_path(cfg, target_id, "web_deep")
+    archive_dir = notes_dir / ".wave1-archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    host_dir = tmp_path / "host_nested_victim"
+    host_dir.mkdir(parents=True, exist_ok=True)
+    host_file = tmp_path / "host_secret.txt"
+    host_file.write_text("SECRET_HOST_CONTENT\n", encoding="utf-8")
+    (host_dir / "keep.txt").write_text("KEEP_HOST_DIR\n", encoding="utf-8")
+
+    os.symlink(str(host_dir), archive_dir / "dir_collision")
+    os.symlink(str(host_file), archive_dir / "file_collision")
+    os.symlink(str(tmp_path / "missing_target"), archive_dir / "dangling_collision")
+
+    (notes_dir / "dir_collision").write_text("new_dir_val\n", encoding="utf-8")
+    (notes_dir / "file_collision").write_text("new_file_val\n", encoding="utf-8")
+    (notes_dir / "dangling_collision").write_text("new_dangling_val\n", encoding="utf-8")
+
+    moved = archive_wave_notes(cfg, target_id, prev_wave=1)
+    assert sorted(moved) == ["dangling_collision", "dir_collision", "file_collision"]
+    assert (host_dir / "keep.txt").read_text(encoding="utf-8") == "KEEP_HOST_DIR\n"
+    assert host_file.read_text(encoding="utf-8") == "SECRET_HOST_CONTENT\n"
+    assert (archive_dir / "dir_collision").read_text(encoding="utf-8") == "new_dir_val\n"
+    assert (archive_dir / "file_collision").read_text(encoding="utf-8") == "new_file_val\n"
+    assert (archive_dir / "dangling_collision").read_text(encoding="utf-8") == "new_dangling_val\n"
+
+
+def test_archive_wave_notes_rejects_symlinked_notes_dir(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    target_id = "tgt_symlink_notes_dir"
+    notes_dir = notes_path(cfg, target_id, "web_deep")
+    notes_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    external_dir = tmp_path / "external_notes_target"
+    external_dir.mkdir(parents=True, exist_ok=True)
+    (external_dir / "important.txt").write_text("DO_NOT_MOVE\n", encoding="utf-8")
+
+    os.symlink(str(external_dir), notes_dir)
+
+    moved = archive_wave_notes(cfg, target_id, prev_wave=1)
+    assert moved == []
+    assert (external_dir / "important.txt").read_text(encoding="utf-8") == "DO_NOT_MOVE\n"
+    assert not (external_dir / ".wave1-archive").exists()

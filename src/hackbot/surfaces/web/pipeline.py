@@ -633,42 +633,6 @@ def prepare_final_gate_candidate(
     )
 
 
-def handle_final_gate_needs_repro(orch: Any, target_id: str) -> list[dict[str, Any]]:
-    """Route `final_gate` `unproved` candidates in `var-04-solo` through at most one live `web_deep` bounce."""
-    from hackbot.variants import resolve_web_variant
-    from hackbot.variants.solo import request_needs_repro_bounce
-
-    if resolve_web_variant(getattr(orch.cfg, "web_variant", None)).name != "var-04-solo":
-        return []
-    store: HuntStore = orch.store
-    t = store.get_target(target_id)
-    if t is None:
-        return []
-    if store.live_run(target_id, "web_deep") is None or not hasattr(orch, "post"):
-        return []
-    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
-    epoch_run_ids = {
-        str(r["run_id"])
-        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
-    }
-    results: list[dict[str, Any]] = []
-    for cand in store.list_candidates(target_id):
-        if str(cand["status"]) != "unproved" or str(cand["final_by"] or "") != "final_gate":
-            continue
-        cid = int(cand["cand_id"])
-        verdicts = store.list_verdicts(cid)
-        fg_unproved = next(
-            (v for v in reversed(verdicts) if str(v["role"]) == "final_gate" and str(v["verdict"]) == "unproved"),
-            None,
-        )
-        if fg_unproved is None or str(fg_unproved["run_id"]) not in epoch_run_ids:
-            continue
-        question = str(fg_unproved["reason"] or "").strip() or "Attach verified proof flow and negative control"
-        res = request_needs_repro_bounce(orch, target_id, cid, question)
-        results.append({"cand_id": cid, **res})
-    return results
-
-
 def dispatch_fresh_final_gate(
     orch: Any,
     target_id: str,
@@ -678,7 +642,6 @@ def dispatch_fresh_final_gate(
 ) -> None:
     """Enforce Fresh Judge Per Finding: close any drained `final_gate` session and spawn a fresh session per candidate."""
     store: HuntStore = orch.store
-    handle_final_gate_needs_repro(orch, target_id)
     fg_live = store.live_run(target_id, "final_gate")
     if fg_live is not None and fg_live["current_cand_id"] is None:
         is_idle = True if not getattr(orch, "idle", None) else bool(orch.idle(fg_live))
@@ -981,6 +944,21 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
     resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
 
 
+def _can_spawn_web_role(orch: Any, target_id: str, runs: list[Any], role: str) -> bool:
+    """Enforce per-role `errored` retry cap (`cfg.max_role_error_retries`); pause the target when exhausted."""
+    max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
+    errored = sum(1 for r in runs if str(r["role"]) == role and str(r["status"]) == "errored")
+    if errored >= max_retries:
+        why = f"{role} errored {errored} times (limit {max_retries}); pausing target"
+        if hasattr(orch, "_pause"):
+            orch._pause(target_id, why)
+        else:
+            orch.store.set_target_status(target_id, "paused")
+            orch.store.append_event("target_paused", {"target_id": target_id, "why": why})
+        return False
+    return True
+
+
 def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     """Template 1 lazy stage-gated dispatch for web targets (implementation.md §3.5, §3.7 #6-#7)."""
     store: HuntStore = orch.store
@@ -1001,12 +979,18 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
     has_deep = any(r["role"] == "web_deep" and str(r["status"]) in ("running", "done") for r in runs)
     if not dossier_ready and carto_live is None and not has_carto_done and not has_broad and not has_deep:
+        if not _can_spawn_web_role(orch, target_id, runs, "cartographer"):
+            return
         orch.new_run(target_id, "cartographer")
     elif dossier_ready and carto_live is None:
         if not has_broad:
+            if not _can_spawn_web_role(orch, target_id, runs, "web_broad"):
+                return
             orch.new_run(target_id, "web_broad")
             has_broad = True
         if not has_deep:
+            if not _can_spawn_web_role(orch, target_id, runs, "web_deep"):
+                return
             orch.new_run(target_id, "web_deep")
             has_deep = True
 
@@ -1018,6 +1002,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     if queued:
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is None:
+            if not _can_spawn_web_role(orch, target_id, runs, "verifier"):
+                return
             orch.new_run(target_id, "verifier")
         elif ver_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(ver_live):
             top = queued[0]
@@ -1042,6 +1028,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
             store.update_run_status(str(ver_live["run_id"]), "done", ended=True)
             orch.outbox.append(("end", str(ver_live["run_id"]), ""))
         if should_spawn_chainer(store, cfg, target_id):
+            if not _can_spawn_web_role(orch, target_id, runs, "chainer"):
+                return
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
         elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):

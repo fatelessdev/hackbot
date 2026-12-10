@@ -1,6 +1,6 @@
 """Variant 04 (`var-04-solo`) tests: DeepSeek V4.1 Flash testing default + prod toggle,
 0-token deterministic Step 0 (`<= 200`-line dossier + `auto-signals.json`), single unbroken `web_deep`
-session, max-1 `needs_repro` bounce from `final_gate`, and CLI `--variant` selection."""
+session, error retry cap, and CLI `--variant` selection."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from hackbot.core.config import HackbotConfig
 from hackbot.core.store import HuntStore
 from hackbot.variants.solo import (
     dispatch_solo_target,
-    request_needs_repro_bounce,
     run_deterministic_step0,
     start_solo_target,
 )
@@ -47,7 +46,7 @@ def test_cli_orchestrator_accepts_variant_flag() -> None:
     assert ns.once is True
 
 
-def test_var04_step0_single_hunter_and_max_one_needs_repro_bounce(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+def test_var04_step0_single_hunter_and_final_gate_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _pid, tid = seed_web_target(store)
     step0 = run_deterministic_step0(store, tmp_cfg, tid, extra_signals=[{"flow_id": "flow_s0", "signals": ["CORS_REFLECTS_ORIGIN_WITH_CREDS"]}])
     assert step0["ok"] is True and step0["llm_tokens_used"] == 0
@@ -83,14 +82,6 @@ def test_var04_step0_single_hunter_and_max_one_needs_repro_bounce(store: HuntSto
     dispatch_solo_target(orch, tid)
     assert "final_gate" in orch.spawned
 
-    b1 = request_needs_repro_bounce(orch, tid, cid, "Attach negative control flow for user_a")
-    assert b1["bounced"] is True and b1["bounces"] == 1
-    assert store.get_candidate(cid)["status"] == "queued"
-    assert orch.posted and orch.posted[-1][0] == "web_deep"
-
-    b2 = request_needs_repro_bounce(orch, tid, cid, "One more question")
-    assert b2["bounced"] is False and "max 1 bounce" in b2["reason"]
-
 
 def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     """Resuming a paused var-04-solo target after an errored/ended web_deep must respawn web_deep, not mark target done."""
@@ -122,38 +113,24 @@ def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_
     assert store.get_target(tid)["status"] == "done"
 
 
-def test_var04_rerun_launches_epoch2_web_deep_clears_bounces_and_routes_needs_repro(
+def test_var04_rerun_launches_epoch2_web_deep_and_clears_legacy_bounces(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    """Rerunning a `done` solo target increments `hunt_epoch`, clears `solo-bounces.json`, launches a fresh
-    `web_deep` run in `hunt_epoch=2` after `web_broad`, and routes `final_gate` `unproved` verdicts through
-    `request_needs_repro_bounce()` once per candidate in the active epoch."""
+    """Rerunning a `done` solo target increments `hunt_epoch`, clears any legacy `solo-bounces.json`,
+    launches a fresh `web_deep` run in `hunt_epoch=2` after `web_broad`, and preserves epoch 1 history."""
     from hackbot.runtime import hq
     from hackbot.runtime.runner import Launcher
     from hackbot.surfaces.registry import driver_for
-    from hackbot.surfaces.web.pipeline import record_web_verdict
-    from hackbot.variants.solo import read_bounces, record_bounce
 
     _pid, tid = seed_web_target(store)
     shared = Path(str(store.get_target(tid)["shared_folder"]))
     launcher = Launcher(store, None, tmp_cfg)
 
-    # Epoch 1: completed web_deep + prior bounce + prior unproved candidate
+    # Epoch 1: completed web_deep + final_gate + legacy solo-bounces.json
     e1_deep, _ = launcher.new_run(tid, "web_deep", *tmp_cfg.web_deep)
     assert int(e1_deep["hunt_epoch"]) == 1
     e1_fg, _ = launcher.new_run(tid, "final_gate", *tmp_cfg.final_gate)
-    cid_old = store.add_candidate(
-        target_id=tid,
-        reporter=e1_deep,
-        title="Epoch 1 unproved candidate",
-        locations=["GET /api/v1/old"],
-        shipped_version="live",
-        attacker_story="old",
-    )
-    store.set_current_cand(str(e1_fg["run_id"]), cid_old)
-    record_web_verdict(store, store.get_run(str(e1_fg["run_id"])), cid_old, "unproved", "Missing proof in epoch 1")
-    record_bounce(shared, cid_old)
-    assert read_bounces(shared) == {str(cid_old): 1}
+    (shared / "solo-bounces.json").write_text('{"1": 1}', encoding="utf-8")
 
     store.update_run_status(str(e1_fg["run_id"]), "done", ended=True)
     store.update_run_status(str(e1_deep["run_id"]), "done", ended=True)
@@ -164,26 +141,21 @@ def test_var04_rerun_launches_epoch2_web_deep_clears_bounces_and_routes_needs_re
     assert store.get_target(tid)["status"] == "queued"
     assert int(store.get_target(tid)["hunt_epoch"]) == 2
 
-    # Prepare clears stale solo-bounces.json via reset_solo_state hook
+    # Prepare clears stale legacy solo-bounces.json via reset_solo_state hook
     driver_for("web").prepare(tmp_cfg, store, tid)
     assert not (shared / "solo-bounces.json").exists()
-    assert read_bounces(shared) == {}
 
     class FakeOrch:
         def __init__(self) -> None:
             self.store = store
             self.cfg = tmp_cfg
             self.spawned: list[tuple[str, int]] = []
-            self.posted: list[tuple[str, str]] = []
             self.outbox: list[tuple[str, str, str]] = []
 
         def new_run(self, t_id: str, role: str):
             run, _tok = launcher.new_run(t_id, role, *getattr(tmp_cfg, role))
             self.spawned.append((role, int(run["hunt_epoch"])))
             return run
-
-        def post(self, run, text: str) -> None:
-            self.posted.append((str(run["role"]), text))
 
         def idle(self, run) -> bool:
             del run
@@ -202,54 +174,41 @@ def test_var04_rerun_launches_epoch2_web_deep_clears_bounces_and_routes_needs_re
     assert int(e2_deep["hunt_epoch"]) == 2
     assert ("web_deep", 2) in orch.spawned
     assert store.get_target(tid)["status"] != "done"
-    # Prior epoch's unproved candidate must NOT be bounced in epoch 2
-    assert store.get_candidate(cid_old)["status"] == "unproved"
-    assert orch.posted == []
 
-    # Epoch 2 candidate marked unproved by final_gate -> dispatch routes single needs-repro bounce
-    cid_new = store.add_candidate(
-        target_id=tid,
-        reporter=e2_deep,
-        title="Epoch 2 IDOR",
-        locations=["GET /api/v2/invoices"],
-        shipped_version="live",
-        attacker_story="user_b reads user_a invoice",
-    )
-    store.set_candidate_status(cid_new, "tiebreak")
+    # Completing epoch 2 web_deep closes the target while preserving epoch 1 runs
+    store.update_run_status(str(e2_deep["run_id"]), "done", ended=True)
     dispatch_solo_target(orch, tid)
-    fg_run = store.live_run(tid, "final_gate")
-    assert fg_run is not None and int(fg_run["hunt_epoch"]) == 2
-
-    record_web_verdict(
-        store,
-        store.get_run(str(fg_run["run_id"])),
-        cid_new,
-        "unproved",
-        "Attach negative control flow for user_a",
-    )
-    assert store.get_candidate(cid_new)["status"] == "unproved"
-
-    dispatch_solo_target(orch, tid)
-    assert store.get_candidate(cid_new)["status"] == "queued"
-    assert read_bounces(shared) == {str(cid_new): 1}
-    assert len(orch.posted) == 1
-    assert orch.posted[0][0] == "web_deep"
-    assert "Attach negative control flow for user_a" in orch.posted[0][1]
-
-    # Second unproved verdict on same candidate in epoch 2 must NOT bounce again
-    store.set_candidate_status(cid_new, "tiebreak")
-    dispatch_solo_target(orch, tid)
-    fg_run2 = store.live_run(tid, "final_gate")
-    assert fg_run2 is not None
-    record_web_verdict(
-        store,
-        store.get_run(str(fg_run2["run_id"])),
-        cid_new,
-        "unproved",
-        "Still missing negative control",
-    )
-    dispatch_solo_target(orch, tid)
-    assert store.get_candidate(cid_new)["status"] == "unproved"
-    assert len(orch.posted) == 1
-    # Historical epoch 1 runs remain intact
+    assert store.get_target(tid)["status"] == "done"
     assert len(store.list_runs(target_id=tid, hunt_epoch=1)) == 2
+    assert len(store.list_runs(target_id=tid, hunt_epoch=2)) == 2
+
+
+def test_var04_pauses_target_when_web_deep_error_cap_reached(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    """Solo variant pauses the target instead of respawning web_deep forever once errored runs hit max_role_error_retries."""
+    _pid, tid = seed_web_target(store)
+    store.set_target_status(tid, "scouting")
+    tmp_cfg.max_role_error_retries = 2
+    for i in range(2):
+        rid = f"run_solo_err_{i}"
+        seed_run(store, run_id=rid, target_id=tid, role="web_deep")
+        store.update_run_status(rid, "errored", ended=True)
+
+    class FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[str] = []
+            self.paused: list[tuple[str, str]] = []
+
+        def new_run(self, t_id: str, role: str) -> None:
+            self.spawned.append(role)
+
+        def _pause(self, t_id: str, why: str) -> None:
+            self.paused.append((t_id, why))
+            store.set_target_status(t_id, "paused")
+
+    orch = FakeOrch()
+    dispatch_solo_target(orch, tid)
+    assert orch.spawned == []
+    assert store.get_target(tid)["status"] == "paused"
+    assert orch.paused and "web_deep errored 2 times" in orch.paused[0][1]
