@@ -90,12 +90,16 @@ HB_EXAMPLES["chainer"] = _WEB_HUNTER_EXAMPLES
 HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief && hb obs jwt <flow_id>   # batch flow summary + host-side sealed-token JWT header/claims/signature check (never read var/flows/ or /opt/hb-tools/bin/hb)",
+    'hb prior <N> --stance real|drop|unsure --severity none|low|medium|high|critical --view "..."   # record blind reading of raw flows before unlocking hunter story',
+    'hb oracle replay <flow_id> --actor unauth   # host-executed deterministic replay through WebScopeProxy (<= 10 per candidate)',
     'hb cvss "CVSS:3.1/..."   # authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML (fenced --- or bare key: value): verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
 ]
 HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief && hb obs jwt <flow_id> [--pubkey-flow <pk_flow_id>]   # batch flow inspection (secrets auto-redacted) + host-side sealed-token JWT header/claims/signature oracle (never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
+    'hb prior <N> --stance real|drop|unsure --severity none|low|medium|high|critical --view "..."   # record blind reading of raw proof/control flows before unlocking hunter story & draft report',
+    'hb oracle replay <flow_id> --actor unauth   # host-executed deterministic negative control / parameter replay through WebScopeProxy (<= 10 per candidate)',
     'hb cvss "CVSS:3.1/..."   # authoritative CVSS 3.1 calculator (copy its exact score verbatim; bind every non-None C/I/A/S:C metric to a verified flow_id)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]
@@ -198,8 +202,8 @@ def first_message(
         "surface_type": target["surface_type"],
         **({"target_path": src_path} if src_path and drv.uses_workcopy else {}),
         **({"work_path": str(work_path)} if work_path else {}),
-        # Agents 3, 4, and final_gate get no shared folder: hunter notes there can leak verdicts or anchor judgment.
-        **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker", "final_gate") else {}),
+        # Verification / judge roles get no shared folder: hunter notes there can leak verdicts or unverified claims.
+        **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker", "verifier", "final_gate") else {}),
         **({"notes_folder": str(notes_path)} if notes_path else {}),
         "script_mode": script_mode,
         "target_brief_lines": brief,

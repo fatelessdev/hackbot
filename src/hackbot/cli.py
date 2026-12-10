@@ -34,12 +34,12 @@ OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
-    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
+    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "oracle",
 })
-CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
+CODE_ONLY_COMMANDS = frozenset({"build", "static"})
 WEB_ONLY_COMMANDS = frozenset({
     "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "desync", "oob",
-    "js", "jwt", "proto", "evidence-index", "session",
+    "js", "jwt", "proto", "evidence-index", "session", "oracle",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook", "doctor"})
 _OPERATOR_ENV_PREFIXES = ("HACKBOT_", "HB_", "ZERON_")
@@ -934,6 +934,8 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
         try:
             return store.compact_brief(
                 str(args.target),
+                role=getattr(args, "role", None),
+                wave_epoch=getattr(args, "wave_epoch", None),
                 run_id=getattr(args, "run_id", None) or getattr(args, "run", None),
                 transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
             )
@@ -1795,6 +1797,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         default=None,
         help="Run id for wave-scoped fact filtering and PreCompact hook steering",
     )
+    cb.add_argument("--role", default=None, help="Agent role for zero-trust projection filtering")
+    cb.add_argument("--wave-epoch", dest="wave_epoch", type=int, default=None, help="Wave epoch for cross-wave fact isolation")
+
+    # oracle (bounded host-executed deterministic replay for verifiers/final_gate)
+    orc = _add("oracle", help="Deterministic host-executed replay of captured flows through WebScopeProxy")
+    orc_sub = orc.add_subparsers(dest="sub", required=True)
+    orc_r = orc_sub.add_parser("replay", help="Replay a captured flow_id with bounded actor/header/param/idempotency mutations")
+    orc_r.add_argument("flow_id", help="Captured parent flow_id to replay")
+    orc_r.add_argument("--actor", default=None, help="Actor profile override (e.g. unauth, user_b)")
+    orc_r.add_argument("-H", "--header", action="append", default=[], help="Header override (Key: Value)")
+    orc_r.add_argument("-p", "--param", action="append", default=[], help="Query parameter override (key=value)")
+    orc_r.add_argument("--idempotency", action="store_true", help="Replay twice to check idempotency/replay protection")
+    orc_r.add_argument("--cand-id", dest="cand_id", type=int, default=None, help="Optional candidate id to bind replay docket")
 
     # intake & session
     itk = _add("intake", help="Sync, search, and rescore public bounty-targets-data catalog (host only)")
@@ -2237,6 +2252,24 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             gzip=bool(args.gzip),
             grpc_web_text=bool(args.grpc_web_text),
         )
+    if cmd == "oracle":
+        if args.sub == "replay":
+            param_overrides: dict[str, str] = {}
+            for raw in getattr(args, "param", None) or []:
+                k, eq, v = str(raw).partition("=")
+                if not eq or not k.strip():
+                    raise HbError(f"invalid --param {raw!r}; expected key=value")
+                param_overrides[k.strip()] = v
+            return cl.call(
+                "oracle_replay",
+                flow_id=args.flow_id,
+                actor=args.actor,
+                header_override=_parse_headers(args.header) or None,
+                param_override=param_overrides or None,
+                idempotency=bool(args.idempotency),
+                cand_id=args.cand_id,
+            )
+        raise HbError(f"unknown oracle subcommand {args.sub!r}")
     if cmd == "obs":
         if args.sub == "diff":
             return cl.call(
