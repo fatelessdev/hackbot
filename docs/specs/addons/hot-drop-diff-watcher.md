@@ -14,7 +14,7 @@ Hunting a 3-year-old bounty target cold means competing against 1,000 humans who
    - Replaces cloud `SpaceSyncService` storage with local disk `work/<tid>/listeners/<slug>/` holding the exact 4 standard Droid listener files (`listener.json`, `poll.py`, `triage.md`, `state/cursor.json`), scheduled via Droid's already-offline local `CreateAutomation` / `Loop`.
 2. **0-LLM-Token Periodic Semantic Diff (`poll.py`):**
    - Runs every 2–6 hours at `< 0.5 RPS` across the Operator's watchlist (10–20 YesWeHack/Intigriti targets).
-   - Fetches entry HTML + JS chunk manifest + `/openapi*` / GraphQL schema (when enabled) + `var/twins/<program>/` snapshot.
+   - Fetches entry HTML + JS chunk manifest + `/openapi*` / GraphQL schema (when enabled) + `var/twins/<program_id>/` snapshot.
    - Runs **structural AST diffing** (`wakaru` + `jsluice` + `ast-grep` route/mutation/flag set diff — **ignoring minified variable renames** and cache-busting chunk hashes when AST routes/flags are unchanged!).
 3. **Delta-Only Wake:**
    - **99% of ticks:** No semantic change → `0` LLM tokens spent, cursor updated silently.

@@ -92,7 +92,7 @@ return function(zeron: any, hb: any, P: any): any
 			ui.after(0, load)
 			zeron.every(10, load)
 		end)
-		local function act(args: { string }, said: string?)
+		local function act(args: { string }, said: (string | ((data: any) -> string?))?)
 			if busy:peek() then
 				return
 			end
@@ -100,8 +100,9 @@ return function(zeron: any, hb: any, P: any): any
 			hb(args, function(data: any, why: string?)
 				busy:set(false)
 				if data then
-					if said then
-						zeron.toast(said)
+					local msg: string? = if type(said) == "function" then (said :: (any) -> string?)(data) else (said :: string?)
+					if msg then
+						zeron.toast(msg)
 					end
 					load()
 					props.changed()
@@ -155,7 +156,7 @@ return function(zeron: any, hb: any, P: any): any
 							line_height = "$font.line.md",
 							color = function(): string
 								local st = now:get().status
-								return if st == "reported" then P.YOU elseif st == "unproved" then P.STUCK else "$text.tertiary"
+								return if st == "reported" then P.YOU elseif st == "held" or st == "unproved" then P.STUCK else "$text.tertiary"
 							end,
 						},
 					},
@@ -233,7 +234,7 @@ return function(zeron: any, hb: any, P: any): any
 				if not x then
 					return ""
 				end
-				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}`
+				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.hunting == true}|{x.hq_paused == true}`
 			end, function(key: string): Node
 				local x = d:peek()
 				if not x then
@@ -249,6 +250,8 @@ return function(zeron: any, hb: any, P: any): any
 							else (if is_web then "Web hunt hasn't started" else "The scout hasn't run"),
 						description = if x.status == "scouting" or x.status == "chaining"
 							then (if is_web then "Maps hosts, API routes, JS bundles, and roles before verifying and chaining" else "It ends when it has read every file it should, or says why it can't")
+							elseif x.hunting and x.hq_paused then "Waiting for HQ to resume"
+							elseif x.hunting then "Waiting its turn"
 							else "It starts when you press Start",
 						control = if x.status == "scouting" or x.status == "chaining" then P.ring(14) else nil,
 					})
@@ -599,7 +602,17 @@ return function(zeron: any, hb: any, P: any): any
 						Text { row().name or props.id, style = "title", heading = 1, truncate = true, min_w = 0 },
 						P.caption(function(): string
 							local r = row()
-							return P.join { r.about or "", if r.paused and r.paused ~= "" then r.paused elseif r.status == "done" then "finished" else r.status or "" }
+							local x = d:get()
+							local st = if x then x.status else r.status
+							local hunting = if x and x.hunting ~= nil then x.hunting else r.hunting
+							local hq_paused = if x then x.hq_paused == true else false
+							local state = if r.paused and r.paused ~= ""
+								then r.paused
+								elseif st == "done" then "finished"
+								elseif not hunting then "Resting"
+								elseif hq_paused then "HQ paused"
+								else st or ""
+							return P.join { r.about or "", state }
 						end),
 					},
 					ui.switch(function(): string
@@ -609,7 +622,8 @@ return function(zeron: any, hb: any, P: any): any
 						if st == "archived" then
 							return "archived"
 						end
-						return if r.hunting then "on" else "off"
+						local hunting = if x and x.hunting ~= nil then x.hunting else r.hunting
+						return if hunting then "on" else "off"
 					end, {
 						archived = Button {
 							"Unarchive",
@@ -622,8 +636,8 @@ return function(zeron: any, hb: any, P: any): any
 							end,
 						},
 						on = Button {
-							"Pause",
-							id = "hackbot-hq-target-pause",
+							"Rest",
+							id = "hackbot-hq-target-rest",
 							tone = "secondary",
 							size = "sm",
 							busy = is_busy,
@@ -638,7 +652,9 @@ return function(zeron: any, hb: any, P: any): any
 							size = "sm",
 							busy = is_busy,
 							on_click = function()
-								act({ "hq", "hunt", props.id }, nil)
+								act({ "hq", "hunt", props.id }, function(res: any): string
+									return if res.resumed then "Hunting started. HQ resumed." else "Hunting started."
+								end)
 							end,
 						},
 					}),

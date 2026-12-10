@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sqlite3
 from pathlib import Path
@@ -31,7 +32,8 @@ from tests.seed import seed_run, seed_web_target
 
 def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp_cfg: HackbotConfig) -> None:
     db_path = tmp_path / "legacy_targets.db"
-    # Create a fresh DB first, then downgrade `targets` to the pre-archived CHECK constraint.
+    # Create a fresh DB first, then downgrade `targets` to a pre-archived, pre-last_audited_shas_json,
+    # pre-apk_path schema to prove older SQLite DBs upgrade cleanly.
     s0 = HuntStore(db_path, config=tmp_cfg)
     prog = make_program("prg_leg", handle="leg")
     s0.upsert_program(prog)
@@ -51,14 +53,22 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
             source_path TEXT NOT NULL,
             commit_shas_json TEXT NOT NULL DEFAULT '{}',
             shared_folder TEXT NOT NULL,
-            apk_path TEXT,
             status TEXT NOT NULL DEFAULT 'queued'
                 CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
             scout_ended_at TEXT,
             coverage_gaps_json TEXT,
             updated_at TEXT NOT NULL
         );
-        INSERT INTO targets__old SELECT * FROM targets;
+        INSERT INTO targets__old(
+            target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+            source_path, commit_shas_json, shared_folder, status, scout_ended_at,
+            coverage_gaps_json, updated_at
+        )
+        SELECT
+            target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
+            source_path, commit_shas_json, shared_folder, status, scout_ended_at,
+            coverage_gaps_json, updated_at
+        FROM targets;
         DROP TABLE targets;
         ALTER TABLE targets__old RENAME TO targets;
         COMMIT;
@@ -67,11 +77,14 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
     s0.conn.execute("PRAGMA foreign_keys=ON;")
     s0.close()
 
-    # Reopening HuntStore must rebuild `targets` with `'archived'` in CHECK constraint.
+    # Reopening HuntStore must rebuild `targets` with `'archived'` in CHECK constraint and new columns.
     s1 = HuntStore(db_path, config=tmp_cfg)
     try:
         ddl = str(s1.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='targets'").fetchone()[0])
         assert "'archived'" in ddl
+        cols = {str(r[1]) for r in s1.conn.execute("PRAGMA table_info(targets)")}
+        assert "apk_path" in cols
+        assert "last_audited_shas_json" in cols
         s1.archive_target("tgt_leg")
         assert s1.get_target("tgt_leg")["status"] == "archived"
     finally:
@@ -85,7 +98,7 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
         s2.close()
 
 
-def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_program(
+def test_transactional_delete_target_clears_all_child_tables_including_dynamic_and_orphan_program(
     store: HuntStore,
     tmp_cfg: HackbotConfig,
 ) -> None:
@@ -113,10 +126,17 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
         )
     )
 
+    # Seed relay_state
+    store.conn.execute(
+        "INSERT INTO relay_state(target_id, started_at, current_wave, active_run_id, updated_at) VALUES (?,?,?,?,?)",
+        (tid, now, 1, "run_parent", now),
+    )
+
     # Seed session
     store.upsert_session(
         SessionRecord(
             session_id=new_ulid("sess_"),
+            program_id=pid,
             target_id=tid,
             actor_profile="user_a",
             cookies_json='{"sid":"abc"}',
@@ -141,6 +161,7 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
             body_len=42,
             flow_file_ref="/tmp/f.json.gz",
             scope_status="in_scope",
+            run_id="run_parent",
         )
     )
 
@@ -148,6 +169,7 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
     store.insert_actor_object(
         ActorObject(
             obj_id=new_ulid("obj_"),
+            program_id=pid,
             target_id=tid,
             actor="user_a",
             entity_type="item",
@@ -159,14 +181,14 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
     )
 
     # Seed facts with self-referential `superseded_by` + `proof_flow_id` + FTS5
-    f1 = Fact(fact_id="fact_1", program_id=pid, target_id=tid, fact_kind="architecture", summary="old fact", proof_flow_id=flow_id, created_at=now)
-    f2 = Fact(fact_id="fact_2", program_id=pid, target_id=tid, fact_kind="architecture", summary="new fact", created_at=now)
+    f1 = Fact(fact_id="fact_1", program_id=pid, target_id=tid, fact_kind="architecture", summary="old fact", proof_flow_id=flow_id, created_at=now, run_id="run_parent")
+    f2 = Fact(fact_id="fact_2", program_id=pid, target_id=tid, fact_kind="architecture", summary="new fact", created_at=now, run_id="run_parent")
     store.insert_fact(f1)
     store.insert_fact(f2)
     store.conn.execute("UPDATE facts SET superseded_by='fact_2' WHERE fact_id='fact_1'")
     store.conn.commit()
 
-    # Seed 2 candidates + verdicts (with `duplicate_of` FK) + priors + drafts + reports
+    # Seed 2 candidates + verdicts (with `duplicate_of` FK) + priors + drafts + reports + handoffs
     c1 = store.add_candidate(
         target_id=tid,
         reporter=store.get_run("run_parent"),
@@ -187,9 +209,14 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
     store.set_draft(cand_id=c1, run_id="run_child", title="Draft title", markdown="## Draft")
     store.add_verdict(cand_id=c1, run=store.get_run("run_child"), verdict="proved", reason="confirmed", severity="high")
     store.add_verdict(cand_id=c2, run=store.get_run("run_child"), verdict="drop", reason="dup", drop_rule="duplicate", duplicate_of=c1)
+    rep_id = new_ulid("rep_")
     store.conn.execute(
         "INSERT INTO reports(report_id, cand_id, written_by, title, markdown, created_at) VALUES (?,?,?,?,?,?)",
-        (new_ulid("rep_"), c1, "verifier", "IDOR report", "## Proof", now),
+        (rep_id, c1, "verifier", "IDOR report", "## Proof", now),
+    )
+    store.conn.execute(
+        "INSERT INTO handoffs(handoff_id, target_id, report_id, browser, status, created_at) VALUES (?,?,?,?,?,?)",
+        (new_ulid("hoff_"), tid, rep_id, "browser_b", "waiting_human", now),
     )
 
     # Seed oob_probes + oob_hits
@@ -203,21 +230,60 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
         (new_ulid("hit_"), probe_id, tid, "http", "1.2.3.4", "GET /", now),
     )
 
-    # Seed workflows
+    # Seed workflow_graphs + workflow_nodes + workflow_edges + workflow_breaks
     store.conn.execute(
-        "INSERT INTO workflows(workflow_id, target_id, name, actor, steps_json, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
-        ("wf_1", tid, "checkout", "user_a", "[]", "recorded", now, now),
+        "INSERT INTO workflow_graphs(graph_id, target_id, name, actors_json, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+        ("wf_g1", tid, "checkout", '["user_a"]', "recorded", now, now),
     )
+    store.conn.execute(
+        "INSERT INTO workflow_nodes(node_id, graph_id, step_index, flow_id, actor_profile, method, path_shape, url, request_template_json, readback_hint_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("wf_n1", "wf_g1", 0, flow_id, "user_a", "POST", "/api/cart", "https://api.example.com/api/cart", "{}", "{}"),
+    )
+    store.conn.execute(
+        "INSERT INTO workflow_nodes(node_id, graph_id, step_index, flow_id, actor_profile, method, path_shape, url, request_template_json, readback_hint_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("wf_n2", "wf_g1", 1, flow_id, "user_a", "POST", "/api/pay", "https://api.example.com/api/pay", "{}", "{}"),
+    )
+    store.conn.execute(
+        "INSERT INTO workflow_edges(edge_id, graph_id, src_node_id, dst_node_id, edge_kind, artifact_class, src_locator, dst_locator) VALUES (?,?,?,?,?,?,?,?)",
+        ("wf_e1", "wf_g1", "wf_n1", "wf_n2", "dataflow_id", "order_id", "body.id", "body.order_id"),
+    )
+    store.conn.execute(
+        "INSERT INTO workflow_breaks(break_id, graph_id, mutation_kind, violated_edge_id, actor_sequence_json, proof_flow_ids_json, readback_before_sig, readback_after_sig, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        ("wf_b1", "wf_g1", "step_skip", "wf_e1", '["user_a"]', f'["{flow_id}"]', "before", "after", now),
+    )
+
+    # Seed dynamically added child tables referencing `targets` (e.g. `target_lockouts`, `sweep_checkpoints`).
+    store.conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS target_lockouts (
+            lockout_id TEXT PRIMARY KEY,
+            target_id TEXT NOT NULL REFERENCES targets(target_id),
+            reason TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sweep_checkpoints (
+            checkpoint_id TEXT PRIMARY KEY,
+            target_id TEXT NOT NULL REFERENCES targets(target_id),
+            cursor TEXT NOT NULL
+        );
+        """
+    )
+    store.conn.execute("INSERT INTO target_lockouts(lockout_id, target_id, reason) VALUES (?,?,?)", ("lk_1", tid, "rate_limit"))
+    store.conn.execute("INSERT INTO sweep_checkpoints(checkpoint_id, target_id, cursor) VALUES (?,?,?)", ("cp_1", tid, "page_2"))
     store.conn.commit()
 
     # Verify foreign_keys=ON is active and delete transactionally.
     assert int(store.conn.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
     res = store.delete_target(tid)
     assert res["program_deleted"] is True
+    assert res["deleted_counts"]["target_lockouts"] == 1
+    assert res["deleted_counts"]["sweep_checkpoints"] == 1
+    assert res["deleted_counts"]["relay_state"] == 1
+    assert res["deleted_counts"]["handoffs"] == 1
     assert store.get_target(tid) is None
     assert store.get_program(pid) is None
 
     for table in (
+        "handoffs",
         "oob_hits",
         "oob_probes",
         "reports",
@@ -229,7 +295,13 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
         "facts",
         "observations",
         "sessions",
-        "workflows",
+        "workflow_breaks",
+        "workflow_edges",
+        "workflow_nodes",
+        "workflow_graphs",
+        "relay_state",
+        "target_lockouts",
+        "sweep_checkpoints",
         "runs",
         "targets",
         "programs",
@@ -248,7 +320,13 @@ def test_transactional_delete_target_clears_all_13_child_tables_and_orphan_progr
     assert store.get_target("tgt_s2") is not None
 
 
-def test_hq_update_target_and_target_detail_and_anti_ai_guard(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+def test_hq_update_target_and_target_detail_and_anti_ai_and_scope_validation(
+    store: HuntStore,
+    tmp_cfg: HackbotConfig,
+) -> None:
+    # Zero bypasses: allow_prohibited must not exist on update_target.
+    assert "allow_prohibited" not in inspect.signature(hq.update_target).parameters
+
     added = hq.add_web_target(
         store,
         tmp_cfg,
@@ -269,11 +347,19 @@ def test_hq_update_target_and_target_detail_and_anti_ai_guard(store: HuntStore, 
     assert detail["scope"]["exclude"] == ["https://app.acme.test/static"]
     assert detail["policy_text"] == "AI-assisted research is permitted."
     assert detail["campaign_mode"] == "bounty_ev"
+    assert detail["hunting"] is False
     old_hash = detail["approved_scope_hash"]
 
-    # Prohibited policy text must be refused unless allow_prohibited=True.
+    # Prohibited policy text is always refused (zero bypass).
     with pytest.raises(ValueError, match="prohibits AI"):
         hq.update_target(store, tmp_cfg, tid, policy_text="AI-generated reports are strictly prohibited on this program.")
+
+    # Malformed scope entries are rejected cleanly by ScopeChecker/validate_scope_entries before DB mutation.
+    with pytest.raises(ValueError, match="invalid include scope entry"):
+        hq.update_target(store, tmp_cfg, tid, urls=["https://app.acme.test:99999/bad"])
+    with pytest.raises(ValueError, match="invalid exclude scope entry"):
+        hq.update_target(store, tmp_cfg, tid, excludes=["http://:bad-host"])
+    assert hq.target_detail(store, tid)["approved_scope_hash"] == old_hash
 
     # Valid update recomputes scope hash and updates fields.
     updated = hq.update_target(
@@ -296,7 +382,23 @@ def test_hq_update_target_and_target_detail_and_anti_ai_guard(store: HuntStore, 
     assert updated["required_headers"] == {"X-Safe": "v2", "X-Team": "hb"}
     assert updated["max_rps"] == pytest.approx(2.5)
     assert updated["campaign_mode"] == "signal_bootstrap"
+    assert updated["anti_ai_status"] == "allowed"
 
+    # Even when --policy-text is omitted, classify_anti_ai still runs on the stored policy_text.
+    store.conn.execute(
+        "UPDATE programs SET policy_text=? WHERE program_id=?",
+        ("Automated scanning is strictly prohibited.", detail["program_id"]),
+    )
+    store.conn.commit()
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.update_target(store, tmp_cfg, tid, max_rps=1.0)
+
+    # Restore clean policy and verify target_detail reflects prior valid update.
+    store.conn.execute(
+        "UPDATE programs SET policy_text=? WHERE program_id=?",
+        ("AI-assisted research is permitted.", detail["program_id"]),
+    )
+    store.conn.commit()
     detail2 = hq.target_detail(store, tid)
     assert detail2["approved_scope_hash"] == updated["approved_scope_hash"]
     assert detail2["max_rps"] == pytest.approx(2.5)
@@ -305,7 +407,13 @@ def test_hq_update_target_and_target_detail_and_anti_ai_guard(store: HuntStore, 
 
 
 def test_hq_archive_unarchive_snapshot_filter_and_delete_guards(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    added = hq.add_web_target(store, tmp_cfg, handle="arch-demo", urls=["https://demo.test"])
+    added = hq.add_web_target(
+        store,
+        tmp_cfg,
+        handle="arch-demo",
+        urls=["https://demo.test"],
+        policy_text="AI-assisted research is permitted.",
+    )
     tid = added["target"]
     hq.set_hunting(store, tmp_cfg, tid, True)
     assert tid in hq.read_settings(tmp_cfg)["hunting"]
@@ -338,12 +446,31 @@ def test_hq_archive_unarchive_snapshot_filter_and_delete_guards(store: HuntStore
     with pytest.raises(ValueError, match="running agent"):
         hq.delete_target(store, tmp_cfg, tid)
 
-    deleted = hq.delete_target(store, tmp_cfg, tid, force=True, purge_files=True)
-    assert deleted["ok"] is True
-    assert deleted["ended_runs"] == 1
-    assert deleted["program_deleted"] is True
-    assert not work_dir.exists()
+    # Delete without purge_files preserves workdir artifacts.
+    deleted_keep = hq.delete_target(store, tmp_cfg, tid, force=True, purge_files=False)
+    assert deleted_keep["ok"] is True
+    assert deleted_keep["ended_runs"] == 1
+    assert deleted_keep["program_deleted"] is True
+    assert deleted_keep["purged_files"] is None
+    assert (work_dir / "shared" / "artifact.txt").is_file()
     assert store.get_target(tid) is None
+
+    # Delete with explicit purge_files=True removes workdir artifacts.
+    added2 = hq.add_web_target(
+        store,
+        tmp_cfg,
+        handle="purge-demo",
+        urls=["https://purge.test"],
+        policy_text="AI-assisted testing is allowed.",
+    )
+    tid2 = added2["target"]
+    work_dir2 = tmp_cfg.work_dir / tid2
+    (work_dir2 / "shared").mkdir(parents=True, exist_ok=True)
+    (work_dir2 / "shared" / "artifact.txt").write_text("temp", encoding="utf-8")
+    deleted_purge = hq.delete_target(store, tmp_cfg, tid2, purge_files=True)
+    assert deleted_purge["ok"] is True
+    assert deleted_purge["purged_files"] == str(work_dir2.resolve())
+    assert not work_dir2.exists()
 
 
 def test_cli_hq_lifecycle_subcommands(tmp_cfg: HackbotConfig) -> None:
@@ -351,11 +478,27 @@ def test_cli_hq_lifecycle_subcommands(tmp_cfg: HackbotConfig) -> None:
     client = hb.HbClient(config=tmp_cfg)
 
     add_res = hb.dispatch(
-        parser.parse_args(["hq", "add-web", "--handle", "cli-life", "--url", "https://cli.test"]),
+        parser.parse_args(
+            ["hq", "add-web", "--handle", "cli-life", "--url", "https://cli.test", "--policy-text", "AI tools allowed."]
+        ),
         client,
         tmp_cfg,
     )
     tid = add_res["target"]
+
+    # Prohibited policy or malformed scope entry fails cleanly via HbError.
+    with pytest.raises(hb.HbError, match="prohibits AI"):
+        hb.dispatch(
+            parser.parse_args(["hq", "edit", tid, "--policy-text", "No AI or automated scanning allowed."]),
+            client,
+            tmp_cfg,
+        )
+    with pytest.raises(hb.HbError, match="invalid include scope entry"):
+        hb.dispatch(
+            parser.parse_args(["hq", "edit", tid, "--url", "https://cli.test:99999"]),
+            client,
+            tmp_cfg,
+        )
 
     edit_res = hb.dispatch(
         parser.parse_args(
@@ -398,9 +541,14 @@ def test_cli_hq_lifecycle_subcommands(tmp_cfg: HackbotConfig) -> None:
     unarch_res = hb.dispatch(parser.parse_args(["hq", "unarchive", tid]), client, tmp_cfg)
     assert unarch_res["status"] == "queued"
 
+    work_dir = tmp_cfg.work_dir / tid
+    (work_dir / "shared").mkdir(parents=True, exist_ok=True)
+    (work_dir / "shared" / "keep.txt").write_text("keep", encoding="utf-8")
+
     del_res = hb.dispatch(parser.parse_args(["hq", "delete", tid, "--purge-files"]), client, tmp_cfg)
     assert del_res["ok"] is True
     assert del_res["program_deleted"] is True
+    assert not work_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -446,6 +594,7 @@ async def test_live_proxy_hot_reload_and_failure_safe_sqlite_error(
         urls=[base_url],
         headers={"X-Safe-Harbor": "v1"},
         max_rps=0.8,
+        policy_text="AI-assisted testing is allowed.",
     )
     tid = added["target"]
 

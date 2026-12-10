@@ -163,3 +163,192 @@ def test_daemon_ipc_client_handles_frames_over_1mib(tmp_cfg: HackbotConfig) -> N
 
     snap = asyncio.run(_run())
     assert len(snap["messages"][0]["text"]) == 1_350_000
+
+
+def test_daemon_ipc_client_fails_pending_immediately_on_clean_eof(tmp_cfg: HackbotConfig) -> None:
+    """A clean WebSocket close (code 1000) must fail pending request/snapshot futures immediately with IpcError."""
+    import time
+    import pytest
+    import websockets
+    from hackbot.runtime.ipc import IpcError
+
+    async def _run() -> tuple[float, float]:
+        async def _handler(ws: Any) -> None:
+            async for _raw in ws:
+                await ws.close(code=1000, reason="normal shutdown")
+                return
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            ipc = DaemonIpcClient(tmp_cfg, host="127.0.0.1", ports=(port,), token="test-tok", request_timeout_s=5.0)
+            try:
+                t0 = time.monotonic()
+                with pytest.raises(IpcError, match="closed|lost"):
+                    await ipc.request("LocalDevice", {})
+                req_elapsed = time.monotonic() - t0
+                assert ipc._pending == {}
+                assert ipc._ws is None
+                assert ipc._reader is None
+
+                t1 = time.monotonic()
+                with pytest.raises(IpcError, match="closed|lost"):
+                    await ipc.snapshot("WatchChats", {})
+                snap_elapsed = time.monotonic() - t1
+                assert ipc._pending == {}
+                assert ipc._stream_first == set()
+                return req_elapsed, snap_elapsed
+            finally:
+                await ipc.close()
+
+    req_elapsed, snap_elapsed = asyncio.run(_run())
+    assert req_elapsed < 1.5
+    assert snap_elapsed < 1.5
+
+
+def test_daemon_ipc_client_serializes_concurrent_connects(tmp_cfg: HackbotConfig) -> None:
+    """Concurrent connect() calls serialize under _connect_lock and open only a single WebSocket connection."""
+    import json
+    import websockets
+
+    connections = 0
+
+    async def _run() -> None:
+        nonlocal connections
+
+        async def _handler(ws: Any) -> None:
+            nonlocal connections
+            connections += 1
+            async for raw in ws:
+                req = json.loads(raw)
+                await ws.send(json.dumps({"id": req["id"], "ok": {"deviceId": "dev_single"}}))
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            ipc = DaemonIpcClient(tmp_cfg, host="127.0.0.1", ports=(port,), token="test-tok", request_timeout_s=5.0)
+            try:
+                urls = await asyncio.gather(*(ipc.connect() for _ in range(5)))
+                assert len(set(urls)) == 1
+                assert connections == 1
+                res = await ipc.request(M_LOCAL_DEVICE, {})
+                assert res == {"deviceId": "dev_single"}
+            finally:
+                await ipc.close()
+
+    asyncio.run(_run())
+
+
+def test_daemon_ipc_client_read_loop_guards_socket_identity(tmp_cfg: HackbotConfig) -> None:
+    """An exiting _read_loop for an older socket must not clear or fail a live replacement socket."""
+    import json
+    import websockets
+
+    release_first = asyncio.Event()
+
+    async def _run() -> None:
+        conn_index = 0
+
+        async def _handler(ws: Any) -> None:
+            nonlocal conn_index
+            conn_index += 1
+            idx = conn_index
+            if idx == 1:
+                await release_first.wait()
+                await ws.close(code=1000)
+                return
+            async for raw in ws:
+                req = json.loads(raw)
+                await ws.send(json.dumps({"id": req["id"], "ok": {"conn": idx}}))
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            ipc = DaemonIpcClient(tmp_cfg, host="127.0.0.1", ports=(port,), token="test-tok", request_timeout_s=5.0)
+            try:
+                await ipc.connect()
+                ws1 = ipc._ws
+                reader1 = ipc._reader
+                assert ws1 is not None and reader1 is not None
+
+                # Simulate a live replacement socket installed while reader1 is still unwinding.
+                ws2 = await websockets.connect(f"ws://127.0.0.1:{port}")
+                ipc._ws = ws2
+                ipc._reader = asyncio.create_task(ipc._read_loop(ws2))
+
+                release_first.set()
+                await reader1
+
+                assert ipc._ws is ws2
+                assert ipc._reader is not None and not ipc._reader.done()
+                assert await ipc.request("Ping", {}) == {"conn": 2}
+            finally:
+                await ipc.close()
+
+    asyncio.run(_run())
+
+
+def test_daemon_ipc_client_cleans_maps_on_send_failure(tmp_cfg: HackbotConfig) -> None:
+    """When ws.send() fails, request() and snapshot() pop mid from _pending/_stream_first and skip cancel."""
+    import pytest
+    from hackbot.runtime.ipc import IpcError
+
+    class FailingWs:
+        def __init__(self) -> None:
+            self.send_calls: list[str] = []
+
+        async def send(self, payload: str) -> None:
+            self.send_calls.append(payload)
+            raise RuntimeError("socket write failed")
+
+        async def close(self) -> None:
+            pass
+
+    async def _run() -> None:
+        ipc = DaemonIpcClient(tmp_cfg, host="127.0.0.1", ports=(1,), token="test-tok", request_timeout_s=1.0)
+        ws = FailingWs()
+        ipc._ws = ws
+
+        with pytest.raises(IpcError, match="IPC send failed"):
+            await ipc.request("LocalDevice", {})
+        assert ipc._pending == {}
+        assert ipc._stream_first == set()
+
+        with pytest.raises(IpcError, match="IPC send failed"):
+            await ipc.snapshot("WatchChats", {})
+        assert ipc._pending == {}
+        assert ipc._stream_first == set()
+        # Only the two failed initial sends occurred; snapshot did not send a bogus cancel frame.
+        assert len(ws.send_calls) == 2
+
+    asyncio.run(_run())
+
+
+def test_daemon_ipc_client_close_fails_inflight_requests_cleanly(tmp_cfg: HackbotConfig) -> None:
+    """close() captures/clears _ws and _reader under _connect_lock and fails pending futures with 'IPC client closed'."""
+    import pytest
+    import websockets
+    from hackbot.runtime.ipc import IpcError
+
+    async def _run() -> None:
+        received = asyncio.Event()
+
+        async def _handler(ws: Any) -> None:
+            async for _raw in ws:
+                received.set()
+                await ws.wait_closed()
+                return
+
+        async with websockets.serve(_handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            ipc = DaemonIpcClient(tmp_cfg, host="127.0.0.1", ports=(port,), token="test-tok", request_timeout_s=5.0)
+            await ipc.connect()
+            req_task = asyncio.create_task(ipc.request("SlowMethod", {}))
+            await asyncio.wait_for(received.wait(), timeout=2.0)
+            await ipc.close()
+            with pytest.raises(IpcError, match="IPC client closed"):
+                await req_task
+            assert ipc._ws is None
+            assert ipc._reader is None
+            assert ipc._pending == {}
+            assert ipc._stream_first == set()
+
+    asyncio.run(_run())
+

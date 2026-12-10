@@ -6,7 +6,7 @@ Materializes a clean browsable local virtual codebase INSIDE `<shared>/site-repo
   - `site-repo/src/{sourcemap-recovered,unbundled,wasm}/`
   - `site-repo/api/{routes.json,graphql-schema.graphql,openapi-inferred.json,protobuf/,flows-by-endpoint/}`
   - `site-repo/ui/{react-tree.json,event-listeners.json,feature-flags.json,webmcp-tools.json}`
-  - `site-repo/evidence-index.json` (summary-first retained index)
+  - `<shared>/evidence-index.json` (canonical summary-first retained index)
 
 Used conditionally by Template 0 / unified Solo (`var-04-solo`): when genuinely large or
 complex client code exists (`should_run_offline_decompile(meta) == True`: WASM,
@@ -20,14 +20,16 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hackbot.core.paths import SafePathError, safe_copy_file, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.surfaces.web import html_forms, js_intel, schema
+from hackbot.surfaces.web.evidence_index import merge_evidence_index
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -80,12 +82,16 @@ def materialize_site_repo(
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
-    (shared / "scratch").mkdir(parents=True, exist_ok=True)
+    shared.mkdir(parents=True, exist_ok=True)
+    safe_mkdir(shared, shared / "scratch")
     prim = shared / "primitives.md"
+    if prim.is_symlink():
+        raise SafePathError(f"refusing to write through symlink: {prim}")
     if not prim.exists():
-        prim.write_text("# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
+        safe_write_text(shared, prim, "# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
     js_dir = shared / "js"
 
     repo = site_repo_path(cfg, target_id, shared=shared)
@@ -97,67 +103,127 @@ def materialize_site_repo(
     api_flows = api_dir / "flows-by-endpoint"
     ui_dir = repo / "ui"
     for d in (src_sm, src_unb, src_wasm, api_proto, api_flows, ui_dir):
-        d.mkdir(parents=True, exist_ok=True)
+        safe_mkdir(shared, d)
 
     unknowns: list[str] = []
     recovered_files: list[str] = []
+    recovered_bundles: set[str] = set()
     unbundled_files: list[str] = []
     wasm_files: list[str] = []
 
-    if js_dir.is_dir():
+    def _walk_regular_files(base: Path) -> list[Path]:
+        if base.is_symlink() or not base.is_dir():
+            return []
+        out_files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+            for fn in sorted(filenames):
+                full = Path(dirpath) / fn
+                if not full.is_symlink() and full.is_file():
+                    out_files.append(full)
+        return out_files
+
+    if js_dir.is_dir() and not js_dir.is_symlink():
         # 1. Unpack `.js.map` source maps into `src/sourcemap-recovered/`
-        for sm in sorted(js_dir.rglob("*.map")):
+        for sm in _walk_regular_files(js_dir):
+            if not sm.name.endswith(".map"):
+                continue
             try:
-                written = js_intel.unpack_sourcemap(sm.read_text(encoding="utf-8", errors="replace"), src_sm / sm.stem)
-                recovered_files.extend(written)
+                sm_text = safe_read_text(shared, sm, encoding="utf-8", errors="replace")
+            except SafePathError:
+                unknowns.append(f"skipped symlinked source map {sm.name}")
+                continue
+            try:
+                written = js_intel.unpack_sourcemap(sm_text, src_sm / sm.stem, root=shared)
+                if written:
+                    recovered_files.extend(written)
+                    recovered_bundles.add(sm.stem)
+            except SafePathError:
+                raise
             except Exception as exc:
                 unknowns.append(f"unparseable source map {sm.name}: {exc}")
 
         # 2. Copy decompiled/unbundled JS & detect obfuscated chunks -> explicit unknowns[]!
+        # Exclude Stage-0 / js_decompile `*-src/` unpacked sourcemap directories so sourcemap
+        # sources are stored ONLY once under `src/sourcemap-recovered/` and never double-counted.
         decompiled = js_dir / "decompiled"
-        search_roots = [decompiled] if decompiled.is_dir() else [js_dir]
-        for root in search_roots:
-            for f in sorted(root.rglob("*")):
-                if not f.is_file():
+        if decompiled.is_dir() and not decompiled.is_symlink():
+            for f in _walk_regular_files(decompiled):
+                rel = f.relative_to(decompiled)
+                if any(part.endswith("-src") for part in rel.parts[:-1]):
                     continue
                 if f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".jsx"):
-                    rel = f.relative_to(root)
                     dest = src_unb / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    text = f.read_text(encoding="utf-8", errors="replace")
-                    dest.write_text(text, encoding="utf-8")
+                    try:
+                        text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
+                    except SafePathError:
+                        unknowns.append(f"skipped symlinked JS input {rel}")
+                        continue
+                    safe_write_text(shared, dest, text, encoding="utf-8")
                     unbundled_files.append(str(dest))
                     if _OBFUSCATED_RE.search(text):
                         unknowns.append(f"obfuscated JS chunk detected in {rel} (static recovery partial)")
                 elif f.name.endswith(".wasm.dcmp") or f.suffix.lower() == ".wasm":
                     dest = src_wasm / f.name
-                    shutil.copy2(f, dest)
+                    safe_copy_file(shared, f, dest, src_root=shared)
                     wasm_files.append(str(dest))
 
-        # Also copy top-level JS files when `decompiled/` only had sourcemaps
-        for f in sorted(js_dir.glob("*.js")):
-            dest = src_unb / f.name
-            if not dest.exists():
-                text = f.read_text(encoding="utf-8", errors="replace")
-                dest.write_text(text, encoding="utf-8")
-                unbundled_files.append(str(dest))
-                if _OBFUSCATED_RE.search(text):
-                    unknowns.append(f"obfuscated JS chunk detected in {f.name} (static recovery partial)")
+        # Always copy top-level `.js`, `.mjs`, `.cjs`, and `.wasm` assets from `<shared>/js/`
+        # (even when `<shared>/js/decompiled/` exists).
+        for f in sorted(js_dir.iterdir()):
+            if f.is_symlink() or not f.is_file():
+                continue
+            if f.name in recovered_bundles:
+                continue
+            suf = f.suffix.lower()
+            if suf in (".js", ".mjs", ".cjs"):
+                dest = src_unb / f.name
+                if dest.is_symlink():
+                    raise SafePathError(f"refusing to write through symlink: {dest}")
+                if not dest.exists():
+                    try:
+                        text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
+                    except SafePathError:
+                        unknowns.append(f"skipped symlinked JS input {f.name}")
+                        continue
+                    safe_write_text(shared, dest, text, encoding="utf-8")
+                    unbundled_files.append(str(dest))
+                    if _OBFUSCATED_RE.search(text):
+                        unknowns.append(f"obfuscated JS chunk detected in {f.name} (static recovery partial)")
+            elif f.name.endswith(".wasm.dcmp") or suf == ".wasm":
+                dest = src_wasm / f.name
+                if dest.is_symlink():
+                    raise SafePathError(f"refusing to write through symlink: {dest}")
+                if not dest.exists():
+                    safe_copy_file(shared, f, dest, src_root=shared)
+                    wasm_files.append(str(dest))
 
     # 3. Extract GraphQL schema, routes, and grouped observations into `site-repo/api/`
     gql_ops: list[dict[str, str]] = []
     seen_gql: set[tuple[str, str]] = set()
-    all_src_files = sorted(p_file for p_file in (repo / "src").rglob("*") if p_file.is_file())
+    all_src_files = _walk_regular_files(repo / "src")
     for sf in all_src_files:
-        text = sf.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = safe_read_text(shared, sf, encoding="utf-8", errors="replace")
+        except (SafePathError, OSError):
+            continue
         for op in js_intel.reconstruct_graphql(text):
             k = (op["type"], op["name"])
             if k not in seen_gql:
                 seen_gql.add(k)
                 gql_ops.append(op)
 
-    routes = sorted(set(store.read_twin_sidecar(handle, "routes")))
-    hosts = sorted(set(store.read_twin_sidecar(handle, "hosts")))
+    for entry in store.read_twin_sidecar(program_id, "graphql_ops"):
+        parts = str(entry).strip().split(None, 1)
+        if len(parts) == 2:
+            op_type, op_name = parts[0].strip(), parts[1].strip()
+            k = (op_type, op_name)
+            if op_type and op_name and k not in seen_gql:
+                seen_gql.add(k)
+                gql_ops.append({"type": op_type, "name": op_name, "snippet": f"{op_type} {op_name}"})
+
+    routes = sorted(set(store.read_twin_sidecar(program_id, "routes")))
+    hosts = sorted(set(store.read_twin_sidecar(program_id, "hosts")))
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
     for obs in store.list_observations(target_id, limit=500):
         ep = f"{obs['method']} {obs['path_shape']}"
@@ -168,8 +234,14 @@ def materialize_site_repo(
             {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": int(obs["status"]), "host": str(obs["host"])}
         )
     routes = sorted(set(routes))
-    (api_dir / "routes.json").write_text(json.dumps({"routes": routes, "count": len(routes)}, indent=2), encoding="utf-8")
-    (api_dir / "graphql-schema.graphql").write_text(
+    if routes:
+        store.merge_twin_sidecar(program_id, "routes", routes)
+    if gql_ops:
+        store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
+    safe_write_text(shared, api_dir / "routes.json", json.dumps({"routes": routes, "count": len(routes)}, indent=2), encoding="utf-8")
+    safe_write_text(
+        shared,
+        api_dir / "graphql-schema.graphql",
         "\n\n".join(f"# {o['type']} {o['name']}\n{o['snippet']}" for o in gql_ops) + ("\n" if gql_ops else ""),
         encoding="utf-8",
     )
@@ -201,17 +273,17 @@ def materialize_site_repo(
         extra_routes=routes,
         forms=merged_forms,
     )
-    (api_dir / "openapi-inferred.json").write_text(json.dumps(learned_openapi, indent=2) + "\n", encoding="utf-8")
+    safe_write_text(shared, api_dir / "openapi-inferred.json", json.dumps(learned_openapi, indent=2) + "\n", encoding="utf-8")
     for ep, entries in list(flows_by_ep.items())[:100]:
         slug = re.sub(r"[^A-Za-z0-9._-]", "_", ep)[:80]
-        (api_flows / f"{slug}.json").write_text(json.dumps({"endpoint": ep, "flows": entries[:25]}, indent=2), encoding="utf-8")
+        safe_write_text(shared, api_flows / f"{slug}.json", json.dumps({"endpoint": ep, "flows": entries[:25]}, indent=2), encoding="utf-8")
 
     # 4. Write UI metadata files (`site-repo/ui/`)
     ui = ui_artifacts or {}
-    (ui_dir / "react-tree.json").write_text(json.dumps(ui.get("react_tree", {}), indent=2), encoding="utf-8")
-    (ui_dir / "event-listeners.json").write_text(json.dumps(ui.get("event_listeners", []), indent=2), encoding="utf-8")
-    (ui_dir / "feature-flags.json").write_text(json.dumps(ui.get("feature_flags", {}), indent=2), encoding="utf-8")
-    (ui_dir / "webmcp-tools.json").write_text(json.dumps(ui.get("webmcp_tools", []), indent=2), encoding="utf-8")
+    safe_write_text(shared, ui_dir / "react-tree.json", json.dumps(ui.get("react_tree", {}), indent=2), encoding="utf-8")
+    safe_write_text(shared, ui_dir / "event-listeners.json", json.dumps(ui.get("event_listeners", []), indent=2), encoding="utf-8")
+    safe_write_text(shared, ui_dir / "feature-flags.json", json.dumps(ui.get("feature_flags", {}), indent=2), encoding="utf-8")
+    safe_write_text(shared, ui_dir / "webmcp-tools.json", json.dumps(ui.get("webmcp_tools", []), indent=2), encoding="utf-8")
 
     # 5. Offline white-box scan for `<shared>/attack-targets.md` (0 RPS!)
     findings = scan_site_repo_targets(repo, gql_ops=gql_ops)
@@ -220,7 +292,7 @@ def materialize_site_repo(
     if ssr_fallback:
         unknowns.append("Minimal or zero frontend JS bundles recovered; switching to SSR/API-first mode (`shared/site-repo/api/`).")
 
-    sessions = store.conn.execute("SELECT actor_profile FROM sessions WHERE target_id=?", (target_id,)).fetchall()
+    sessions = store.list_sessions(target_id)
     roles = sorted({str(r["actor_profile"]) for r in sessions})
 
     counts = {
@@ -243,17 +315,17 @@ def materialize_site_repo(
         "counts": counts,
         "unknowns": unknowns,
     }
-    (repo / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    safe_write_text(shared, repo / "manifest.json", json.dumps(manifest, indent=2), encoding="utf-8")
 
-    evidence_index = {
-        "generated_at": utc_now_iso(),
+    evidence_patch = {
+        "target_id": target_id,
+        "hosts": hosts,
         "routes": routes[:100],
         "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
         "whitebox_leads": findings[:100],
         "unknowns": unknowns,
     }
-    (repo / "evidence-index.json").write_text(json.dumps(evidence_index, indent=2), encoding="utf-8")
-    (shared / "evidence-index.json").write_text(json.dumps(evidence_index, indent=2), encoding="utf-8")
+    merge_evidence_index(shared / "evidence-index.json", evidence_patch, root=shared)
 
     attack_targets_path = write_attack_targets_md(shared, findings, unknowns, ssr_fallback=ssr_fallback)
 
@@ -283,24 +355,31 @@ def scan_site_repo_targets(repo: Path, *, gql_ops: list[dict[str, str]] | None =
     hits: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int]] = set()
     src_root = repo / "src"
-    if src_root.is_dir():
-        for sf in sorted(src_root.rglob("*")):
-            if not sf.is_file():
-                continue
-            rel = "site-repo/" + str(sf.relative_to(repo)).replace("\\", "/")
-            for lineno, line in enumerate(sf.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                for kind, rx in (
-                    ("hidden_route", _HIDDEN_ROUTE_RE),
-                    ("feature_flag", _FLAG_RE),
-                    ("client_only_role_check", _CLIENT_ROLE_RE),
-                    ("dom_sink", _DOM_SINK_RE),
-                ):
-                    m = rx.search(line)
-                    if m:
-                        key = (kind, rel, lineno)
-                        if key not in seen:
-                            seen.add(key)
-                            hits.append({"kind": kind, "location": f"{rel}:{lineno}", "snippet": m.group(0)[:140]})
+    if src_root.is_dir() and not src_root.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+            for fn in sorted(filenames):
+                sf = Path(dirpath) / fn
+                if sf.is_symlink() or not sf.is_file():
+                    continue
+                rel = "site-repo/" + str(sf.relative_to(repo)).replace("\\", "/")
+                try:
+                    file_text = safe_read_text(repo, sf, encoding="utf-8", errors="replace")
+                except (SafePathError, OSError):
+                    continue
+                for lineno, line in enumerate(file_text.splitlines(), 1):
+                    for kind, rx in (
+                        ("hidden_route", _HIDDEN_ROUTE_RE),
+                        ("feature_flag", _FLAG_RE),
+                        ("client_only_role_check", _CLIENT_ROLE_RE),
+                        ("dom_sink", _DOM_SINK_RE),
+                    ):
+                        m = rx.search(line)
+                        if m:
+                            key = (kind, rel, lineno)
+                            if key not in seen:
+                                seen.add(key)
+                                hits.append({"kind": kind, "location": f"{rel}:{lineno}", "snippet": m.group(0)[:140]})
     for op in gql_ops or []:
         if op["type"] == "mutation":
             hits.append({"kind": "graphql_mutation", "location": "site-repo/api/graphql-schema.graphql", "snippet": f"mutation {op['name']}"})
@@ -326,10 +405,8 @@ def write_attack_targets_md(
         "## Explicit `unknowns[]`",
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none)*"]),
     ]
-    dest = shared / "attack-targets.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return dest
+    shared.mkdir(parents=True, exist_ok=True)
+    return safe_write_text(shared, shared / "attack-targets.md", "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def build_decompile_first_message(
@@ -349,14 +426,17 @@ def build_decompile_first_message(
     shared = Path(str(target["shared_folder"]))
     repo = site_repo_path(cfg, tid, shared=shared)
     targets_md = shared / "attack-targets.md"
-    preview = targets_md.read_text(encoding="utf-8", errors="replace")[:3500] if targets_md.is_file() else ""
+    try:
+        preview = safe_read_text(shared, targets_md, encoding="utf-8", errors="replace")[:3500]
+    except (SafePathError, OSError):
+        preview = ""
     return (
         base_text
         + "\n\n---\n"
         + "## Offline 0-RPS Factual Surface Map (`shared/site-repo/`)\n"
         + "- You have **ZERO live HTTP/browser tools** (strict 0 RPS; do NOT run `curl`, `agent-browser`, or `hb oob`). "
         + "Keep this offline index concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
-        + f"- Index `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
+        + f"- Index `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`) and `{shared / 'evidence-index.json'}`.\n"
         + f"- Update `{targets_md}` with a **strictly factual, unranked code & doc inventory**: endpoints, HTTP methods, request/response field names, auth headers, feature flags, GraphQL ops, DOM sinks, and verbatim doc quotes with exact `file:line` citations.\n"
         + "- **DO NOT speculate offline:** NEVER invent milestone/rung numbers (`Rung 1/2/3/4`), NEVER label any lead 'most likely' or 'intended privileged channel', and NEVER prescribe untested copy-paste JSON/header exploit payloads (leave all prioritization and payload construction to live `web_deep`).\n\n"
         + preview
