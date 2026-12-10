@@ -38,7 +38,8 @@ from hackbot.core.models import Observation, is_anti_ai_eligible
 from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.gateway import hostexec
 from hackbot.surfaces.web import html_forms, js_intel
-from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
+from hackbot.core.net import verify_resolved_host_public
+from hackbot.surfaces.web.browse import BrowserABroker
 from hackbot.surfaces.web.driver import compile_surface_dossier
 from hackbot.surfaces.web.evidence_index import merge_evidence_index
 from hackbot.surfaces.web.proxy import (
@@ -74,6 +75,30 @@ _WELL_KNOWN_PATHS: tuple[str, ...] = (
     "/.well-known/apple-app-site-association",
 )
 _PASSIVE_TIMEOUT_S = 25.0
+_PD_HTTPX_DENY_CIDRS = ",".join(
+    (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+        "::ffff:10.0.0.0/104",
+        "::ffff:100.64.0.0/106",
+        "::ffff:127.0.0.0/104",
+        "::ffff:169.254.0.0/112",
+        "::ffff:172.16.0.0/108",
+        "::ffff:192.168.0.0/112",
+    )
+)
 
 
 def _resolve_bin(configured: str) -> str | None:
@@ -481,6 +506,8 @@ def _probe_hosts_pd_httpx(
     req_headers: dict[str, str],
     rate_limit: int,
     timeout_s: float = 25.0,
+    allow_local_fixture_scope: bool = False,
+    proxy_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
     to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
@@ -503,6 +530,10 @@ def _probe_hosts_pd_httpx(
         "-timeout",
         "8",
     ]
+    if not allow_local_fixture_scope:
+        argv.extend(["-deny", _PD_HTTPX_DENY_CIDRS])
+    if proxy_url:
+        argv.extend(["-http-proxy", proxy_url])
     for hk, hv in req_headers.items():
         argv.extend(["-H", f"{hk}: {hv}"])
     proc = subprocess.run(
@@ -705,7 +736,7 @@ def _collect_live_stage0_impl(
                 continue
             if not allow_local_fixture_scope:
                 try:
-                    _verify_host_public(pu)
+                    verify_resolved_host_public(pu)
                 except Exception:
                     continue
             safe_probe_urls.append(pu)
@@ -713,7 +744,13 @@ def _collect_live_stage0_impl(
             is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
             rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
             try:
-                live_hosts = _probe_hosts_pd_httpx(pd_httpx, safe_probe_urls, req_headers=req_headers, rate_limit=rl)
+                live_hosts = _probe_hosts_pd_httpx(
+                    pd_httpx,
+                    safe_probe_urls,
+                    req_headers=req_headers,
+                    rate_limit=rl,
+                    allow_local_fixture_scope=allow_local_fixture_scope,
+                )
                 tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
                 tech_stack = sorted(tech_set)[:40]
                 for row in live_hosts:
@@ -790,7 +827,7 @@ def _collect_live_stage0_impl(
 
         # 2b. Scoped shallow Katana crawl (depth 2, JS endpoint extraction, RPS-capped, 20s duration cap)
         # Routed through WebScopeProxy (-proxy) AND constrained with explicit -fs/-cs/-cos flags so
-        # ScopeChecker + _verify_host_public enforce scope, self-lockout, and SSRF BEFORE any request is sent.
+        # ScopeChecker + verify_resolved_host_public enforce scope, self-lockout, and SSRF BEFORE any request is sent.
         katana = _resolve_bin(cfg.katana_bin)
         if katana and seed_urls:
             katana_bases: list[str] = []
@@ -799,7 +836,7 @@ def _collect_live_stage0_impl(
                     continue
                 if not allow_local_fixture_scope:
                     try:
-                        _verify_host_public(base)
+                        verify_resolved_host_public(base)
                     except Exception as exc:
                         unknowns.append(f"blocked non-public host for katana {base}: {exc}")
                         continue
@@ -984,7 +1021,7 @@ def _collect_live_stage0_impl(
                 body,
                 resp.get("headers") if isinstance(resp.get("headers"), dict) else {},
                 checker=checker,
-                verify_public=None if allow_local_fixture_scope else _verify_host_public,
+                verify_public=None if allow_local_fixture_scope else verify_resolved_host_public,
             )
             if resolved_map is not None:
                 if resolved_map["kind"] == "inline":
