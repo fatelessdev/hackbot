@@ -103,6 +103,23 @@ def test_unchanged_rerun_skips_llm_sessions_and_preserves_state(
     assert skipped[0]["target_id"] == tid
     assert skipped[0]["commit_shas"] == {"": sha1}
 
+    # `hb hq hunt <id> --force`: the same unchanged commit is re-audited in full (no skip, no delta manifest).
+    from hackbot.cli import build_parser
+
+    assert build_parser().parse_args(["hq", "hunt", tid, "--force"]).force is True
+    hq.set_hunting(store, tmp_cfg, tid, True, force=True)
+    prep = orch.launcher.prepare(tid)
+    assert prep["skipped"] is False and "delta" not in prep
+    assert store.get_target(tid)["scout_ended_at"] is None
+
+
+def test_force_reaudit_rejected_for_web_targets(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
+    from tests.seed import seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    with pytest.raises(ValueError, match="only applies to code/web3"):
+        hq.set_hunting(store, tmp_cfg, tid, True, force=True)
+
 
 def test_changed_rerun_writes_delta_manifest_preserves_prior_shas_and_scopes_stop1_coverage(
     tmp_cfg: HackbotConfig, store: HuntStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

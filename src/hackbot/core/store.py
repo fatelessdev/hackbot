@@ -920,6 +920,14 @@ class HuntStore:
             return dict(safe_json_loads(t["commit_shas_json"], {}))
         return {}
 
+    def force_full_reaudit(self, target_id: str) -> None:
+        """Operator `hb hq hunt <id> --force`: forget audited commits so the next prepare runs a fresh full scout."""
+        self.conn.execute(
+            "UPDATE targets SET last_audited_shas_json='{}', scout_ended_at=NULL, updated_at=? WHERE target_id=?",
+            (utc_now_iso(), target_id),
+        )
+        self.conn.commit()
+
     def count_triaged_bootstrap_vdps(self) -> int:
         row = self._one(
             """

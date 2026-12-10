@@ -317,7 +317,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what in ("pause", "resume"):
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
-            return hq.set_hunting(store, cfg, args.id, what == "hunt")
+            return hq.set_hunting(store, cfg, args.id, what == "hunt", force=bool(getattr(args, "force", False)))
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -1089,8 +1089,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     for name in ("show", "log", "pause", "resume", "start", "retry"):
         hq_sub.add_parser(name)
-    for name in ("target", "hunt", "rest", "forget", "open"):
+    for name in ("target", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
+    hunt_p = hq_sub.add_parser("hunt", help="Start hunting a target (a finished one reruns on new commits only)")
+    hunt_p.add_argument("id")
+    hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)

@@ -1156,7 +1156,7 @@
 - **External Check — PASS:**
   - **PASS:** (1) `tests/code/test_commit_gate_delta_coverage.py` proves zero runs + preserved coverage state + `target_skipped_unchanged` on unchanged `code`/`web3` reruns, delta-scoped Stop 1 coverage + prior SHA prompt metadata on changed reruns, and per-repo full-coverage fail-open on force-pushed/new repos; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the Hackbot pytest suite pass; (3) `docs/specs/prompts.md` and v7 code skills remain untouched.
   - **FAIL:** Any LLM session spawned on unchanged commits, any architecture boundary violation, any error on unreachable prior SHAs, or any edit to frozen prompts/skills.
-
+- **Merge follow-up — operator override:** `hb hq hunt <id> --force` (code/web3 only; web targets refuse) calls `store.force_full_reaudit()`, which clears `last_audited_shas_json` and `scout_ended_at` so the next `prepare` runs a fresh full scout on an identical commit instead of `target_skipped_unchanged`. External check: `tests/code/test_commit_gate_delta_coverage.py` asserts the forced prepare is `skipped=False` with no delta manifest and a web target raises.
 ---
 
 ## External Check (Pass / Fail Criterion)
