@@ -47,11 +47,11 @@ WEB_COVERAGE_HOOK_TIMEOUT_S = 30  # soft web coverage reads SQLite + shared/js/
 PRECOMPACT_HOOK_TIMEOUT_S = 15
 
 
-def precompact_hook_command(cfg: HackbotConfig, target_id: str, *, run_id: str | None = None) -> str:
+def precompact_hook_command(cfg: HackbotConfig, target_id: str, run_id: str | None = None) -> str:
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
     if run_id:
-        cmd.extend(["--run", str(run_id)])
+        cmd.extend(["--run-id", str(run_id)])
     return shlex.join(cmd)
 
 
@@ -111,7 +111,9 @@ def earlier_run(store: HuntStore, target_id: str, shared: Path) -> dict[str, Any
     """On a rerun (spec §2.1 point 9): the earlier candidates with their verdicts and per-repository commits, written
     to the shared folder for the scout."""
     rows = store.list_candidates(target_id)
-    if not rows:
+    delta_path = shared / "delta-manifest.json"
+    has_delta = delta_path.is_file()
+    if not rows and not has_delta:
         return None
     out = []
     for c in rows:
@@ -128,9 +130,14 @@ def earlier_run(store: HuntStore, target_id: str, shared: Path) -> dict[str, Any
                 ],
             }
         )
+    shared.mkdir(parents=True, exist_ok=True)
     path = shared / "earlier-run.json"
     path.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    return {"commit_shas": store.commit_shas(target_id), "candidates_path": str(path)}
+    prior_shas = store.last_audited_shas(target_id) or store.commit_shas(target_id)
+    res: dict[str, Any] = {"commit_shas": prior_shas, "candidates_path": str(path)}
+    if has_delta:
+        res["delta_manifest_path"] = str(delta_path)
+    return res
 
 
 class Launcher:
@@ -139,12 +146,12 @@ class Launcher:
         self.ipc = ipc
         self.cfg = cfg
 
-    def prepare(self, target_id: str) -> None:
+    def prepare(self, target_id: str) -> dict[str, Any]:
         """Prepare target folders via the target's registered SurfaceDriver."""
         t = self.store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
-        driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
+        return driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
 
     def new_run(self, target_id: str, role: str, harness: str, model: str, *, wave: int = 1) -> tuple[Any, str]:
         token, token_hash = generate_cap_token()
@@ -189,7 +196,10 @@ class Launcher:
                 hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
-            opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
+            opts["droidSession"]["hbPreCompactHook"] = {
+                "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
+                "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+            }
             res = await self.ipc.launch_workstream(
                 project_id=None,
                 cwd=str(t["source_path"]),
@@ -220,13 +230,8 @@ class Launcher:
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 inline_skills=True,
             )
-            if role == "final_gate" and is_web and run["current_cand_id"] is not None:
-                cand = self.store.get_candidate(int(run["current_cand_id"]))
-                if cand is not None:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                        self.store, self.cfg, tid, cand, run
-                    )
+            if role == "final_gate" and is_web:
+                text += await self._final_gate_candidate_prompt(tid, run)
             host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
             res = await self.ipc.create_chat(
                 None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,
@@ -258,12 +263,8 @@ class Launcher:
                         text = custom
                 if hasattr(web_pipe, "variant_role_options"):
                     role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
-                if role == "final_gate" and run["current_cand_id"] is not None:
-                    cand = self.store.get_candidate(int(run["current_cand_id"]))
-                    if cand is not None:
-                        text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                            self.store, self.cfg, tid, cand, run
-                        )
+                if role == "final_gate":
+                    text += await self._final_gate_candidate_prompt(tid, run)
                 prog = self.store.get_program(str(t["program_id"]))
                 pol = str(prog["policy_text"] or "").strip() if prog else ""
                 if pol and "## Program Rules & Engagement Policy" not in text:
@@ -326,7 +327,10 @@ class Launcher:
                     if attach_web_stop_hook
                     else None
                 ),
-                hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
+                hb_pre_compact_hook={
+                    "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
+                    "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+                },
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.
@@ -346,6 +350,17 @@ class Launcher:
         except Exception as exc:
             self.store.append_event("sidebar_error", {"chat_id": chat_id, "error": str(exc)})
         return chat_id
+
+    async def _final_gate_candidate_prompt(self, tid: str, run: Any) -> str:
+        """The web final_gate's assigned candidate (report draft + evidence pack), built once off the event loop."""
+        if run["current_cand_id"] is None:
+            return ""
+        cand = self.store.get_candidate(int(run["current_cand_id"]))
+        if cand is None:
+            return ""
+        web_pipe = load_surface_module("web", "pipeline")
+        cand_prompt = await asyncio.to_thread(web_pipe.prepare_final_gate_candidate, self.store, self.cfg, tid, cand, run)
+        return "\n\n---\n## Assigned Candidate\n" + cand_prompt
 
     def forget_token(self, run: Any) -> None:
         if on_host(str(run["harness"])):

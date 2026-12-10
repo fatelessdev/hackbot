@@ -47,13 +47,13 @@ from hackbot.runtime.orchestrator import Orchestrator
 from hackbot.runtime.runner import infer_model_family, precompact_hook_command
 from hackbot.surfaces.web import coverage
 from hackbot.surfaces.web.pipeline import dispatch_web_target
+from hackbot.variants.common import run_deterministic_step0
 from hackbot.variants.relay import (
     archive_wave_notes,
     build_relay_first_message,
     compile_unanchored_handoff,
     dispatch_relay_target,
     resolve_wave_model,
-    run_deterministic_step0,
     start_relay_target,
     wave_archive_dir,
 )
@@ -299,7 +299,7 @@ def test_unanchored_handoff_archives_externally_rewrites_primitives_and_resets_c
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         tid, prog_id, shared = _seed_web_target(store, cfg, "relay-handoff")
-        run_deterministic_step0(store, cfg, tid)
+        run_deterministic_step0(store, cfg, tid, variant_name="var-08-relay")
         assert not (shared / "relay-state.json").exists()
 
         now = utc_now_iso()

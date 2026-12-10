@@ -41,7 +41,6 @@ from hackbot.surfaces.web import coverage
 from hackbot.surfaces.web.watchdog import FIXATION_STEER_TRIGGERS
 from hackbot.variants.common import (
     load_dossier_brief_parts,
-    run_deterministic_step0 as _shared_step0,
     start_step0_and_optional_decompile,
 )
 
@@ -653,20 +652,6 @@ def _latest_wave_run(store: "HuntStore", target_id: str, wave: int, active_run_i
     ).fetchone()
 
 
-def run_deterministic_step0(
-    store: "HuntStore",
-    cfg: "HackbotConfig",
-    target_id: str,
-    *,
-    extra_signals: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    res = _shared_step0(store, cfg, target_id, variant_name="var-08-relay", extra_signals=extra_signals)
-    t = store.get_target(target_id)
-    if t is not None:
-        _ensure_relay_state(store, target_id)
-    return res
-
-
 def _launch_wave(
     orch: Any,
     target_id: str,
@@ -859,7 +844,7 @@ def dispatch_relay_target(
 
     from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
 
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="relay")
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
 
     analyst_live = store.live_run(target_id, "web_broad")
     if analyst_live is not None:
