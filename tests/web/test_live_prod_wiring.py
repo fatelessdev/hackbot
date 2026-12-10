@@ -245,10 +245,10 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
             dns_resolver=lambda host, port=443, **kw: [(_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))],
         )
 
-        # 1. hb_state: obs_list honors filter
-        obs = gw.handle_rpc({"token": tok_deep, "op": "obs_list", "filter": "redeem", "limit": 5})
+        # 1. obs list honors filter
+        obs = gw.handle_rpc({"token": tok_deep, "op": "obs", "action": "list", "filter": "redeem", "limit": 5})
         assert obs["ok"] and len(obs["observations"]) == 1 and obs["observations"][0]["flow_id"] == "flow_cm_1"
-        obs_miss = gw.handle_rpc({"token": tok_deep, "op": "obs_list", "filter": "nonexistent", "limit": 5})
+        obs_miss = gw.handle_rpc({"token": tok_deep, "op": "obs", "action": "list", "filter": "nonexistent", "limit": 5})
         assert obs_miss["ok"] and obs_miss["observations"] == []
 
         # 2. hb_js_decompile: js_mirror accepts plural `urls` array
@@ -271,9 +271,9 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         assert rc["ok"] and rc["count"] == 2, rc
         assert any(b and '"qty": 9' in str(b) for _, u, b in http_calls if u == "https://api.example.com/v1/redeem")
 
-        # 5. hb_finding: candidate_add + verdict_set using `candidate_id`, `decision`, `report_path`
+        # 5. candidate add + verdict using `candidate_id`, `decision`, `report_path`
         cand = gw.handle_rpc({
-            "token": tok_deep, "op": "candidate_add", "title": "Coupon Race",
+            "token": tok_deep, "op": "candidate", "action": "add", "title": "Coupon Race",
             "at": ["POST /v1/redeem"], "story": "Concurrent redeem succeeds twice.",
         })
         assert cand["ok"], cand
@@ -318,7 +318,7 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
 
         # 7. Turn-26 live-eval fixes:
         # (a) obs get returns full verbatim headers (incl. Authorization/Set-Cookie for JWT/cookie verification) + body + race burst metadata
-        got_flow = gw.handle_rpc({"token": tok_deep, "op": "obs_get", "flow_id": "flow_cm_1"})
+        got_flow = gw.handle_rpc({"token": tok_deep, "op": "obs", "action": "get", "flow_id": "flow_cm_1"})
         assert got_flow["ok"] and got_flow["flow"]["response_body"] == '{"ok":true}'
         assert got_flow["flow"]["request_body"] == json.dumps({"coupon": "SAVE50", "qty": 1})
         assert got_flow["flow"]["request_headers"]["Authorization"] == "Bearer eyJhbGciOiJub25lIn0.eyJyb2xlIjoiYWRtaW4ifQ."
@@ -327,7 +327,7 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         monkeypatch.setenv("HB_SESSION_PREFIX", "hb-var-06")
         assert sanitize_session_name("tgt_lab", "unauth").startswith("hb-var-06-")
         race_fid = rc["results"][0]["flow_id"]
-        got_race = gw.handle_rpc({"token": tok_deep, "op": "obs_get", "flow_id": race_fid})
+        got_race = gw.handle_rpc({"token": tok_deep, "op": "obs", "action": "get", "flow_id": race_fid})
         assert got_race["ok"] and got_race["entities"]["burst_count"] == 2 and got_race["entities"]["success_count"] == 2
         assert got_race["flow"]["race_burst"]["burst_count"] == 2
 
@@ -365,7 +365,7 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         shot = notes_dir / "xss-proof.png"
         shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
         cand2 = gw.handle_rpc({
-            "token": tok_deep, "op": "candidate_add", "title": "DOM XSS",
+            "token": tok_deep, "op": "candidate", "action": "add", "title": "DOM XSS",
             "at": ["GET /search"], "story": "Alert fires.",
         })
         assert cand2["ok"]

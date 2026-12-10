@@ -332,7 +332,11 @@ def test_legacy_db_migrates_last_audited_shas_json(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    st = HuntStore(db_path)
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(db_path)
+
+    fresh_path = tmp_path / "v8.db"
+    st = HuntStore(fresh_path)
     try:
         cols = {r[1] for r in st.conn.execute("PRAGMA table_info(targets)")}
         assert "last_audited_shas_json" in cols

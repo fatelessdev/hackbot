@@ -336,10 +336,10 @@ def test_cli_coverage_hook_fails_open_when_default_gateway_socket_unlinked(
     store.merge_twin_sidecar("sock", "routes", ["/api/v1/untouched"])
     _insert_run(store, run_id="run_sock_1", tid=tid, role="web_deep", status="running", started_at=_iso_ago(5))
 
-    # Ensure gateway_socket_path is unlinked (as GatewayServer.stop does) and HACKBOT_SOCKET is unset
+    # Ensure gateway_socket_path is unlinked (as GatewayServer.stop does) and HB_SOCKET is unset
     tmp_cfg.gateway_socket_path.unlink(missing_ok=True)
     assert not tmp_cfg.gateway_socket_path.exists()
-    monkeypatch.delenv("HACKBOT_SOCKET", raising=False)
+    monkeypatch.delenv("HB_SOCKET", raising=False)
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
     monkeypatch.setenv("HACKBOT_DATA_DIR", str(tmp_cfg.data_dir))
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(tmp_cfg.var_dir))
