@@ -1677,7 +1677,7 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
         {"token": tok_ms, "op": "session_set", "actor": "user_a", "jwt_raw": "opaque_random_token_not_jwt_12345"}
     )
     assert s_opaque["ok"] is True and "recommended_skill" not in s_opaque
-    store.merge_twin_sidecar(str(store.get_program(str(store.get_target(tid_ms)["program_id"]))["handle"]), "routes", ["/api/csrf-token"])
+    store.merge_twin_sidecar(str(store.get_target(tid_ms)["program_id"]), "routes", ["/api/csrf-token"])
     assert web_ops.recommend_micro_skills(store, tid_ms) == []
 
     s_jwt = gw_ms.handle_rpc(

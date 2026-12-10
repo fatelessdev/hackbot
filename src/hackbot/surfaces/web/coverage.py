@@ -142,7 +142,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
-    handle = str(p["handle"]) if p else target_id
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     scope = safe_json_loads(p["scope_json"], {}) if p else {}
     shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
 
@@ -155,17 +155,17 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             h = raw.split("/", 1)[0].split(":", 1)[0].lower()
         if h and "*" not in h:
             discovered_hosts.add(h)
-    for h in store.read_twin_sidecar(handle, "hosts"):
+    for h in store.read_twin_sidecar(program_id, "hosts"):
         h_clean = str(h).strip().lower()
         if h_clean and "*" not in h_clean:
             discovered_hosts.add(h_clean)
 
     discovered_groups: set[str] = set()
-    for r in store.read_twin_sidecar(handle, "routes"):
+    for r in store.read_twin_sidecar(program_id, "routes"):
         if _is_meaningful_route(r):
             discovered_groups.add(_route_group(r))
 
-    discovered_gql = sorted(set(store.read_twin_sidecar(handle, "graphql_ops")))
+    discovered_gql = sorted(set(store.read_twin_sidecar(program_id, "graphql_ops")))
 
     spa_catchall_hashes = {
         str(r["body_hash"])

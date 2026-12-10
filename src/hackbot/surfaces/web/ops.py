@@ -731,13 +731,13 @@ def recommend_micro_skills(
     if t is None:
         return []
     p = store.get_program(str(t["program_id"]))
-    handle = str(p["handle"]) if p else target_id
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     if shared is None and t["shared_folder"]:
         shared = Path(str(t["shared_folder"]))
 
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
 
     if forms is None and shared is not None:
         from hackbot.surfaces.web import html_forms
@@ -1029,7 +1029,7 @@ def page_evidence_index(
                     items.append(s)
     elif collection in ("routes", "graphql_ops", "feature_flags", "sinks") and p is not None:
         sidecar_key = "flags" if collection == "feature_flags" else collection
-        items = store.read_twin_sidecar(str(p["handle"]), sidecar_key)
+        items = store.read_twin_sidecar(str(p["program_id"]), sidecar_key)
     elif collection == "objects":
         objs = store.list_actor_objects(target_id)
         items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]

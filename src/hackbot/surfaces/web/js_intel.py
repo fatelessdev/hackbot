@@ -318,13 +318,13 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
 
     prog = handler.store.get_program(str(t["program_id"]))
     if prog is not None:
-        handle = str(prog["handle"])
+        program_id = str(prog["program_id"])
         if api_paths:
-            handler.store.merge_twin_sidecar(handle, "routes", sorted(api_paths))
+            handler.store.merge_twin_sidecar(program_id, "routes", sorted(api_paths))
         if graphql_ops:
-            handler.store.merge_twin_sidecar(handle, "graphql_ops", [f"{o['type']} {o['name']}" for o in graphql_ops])
+            handler.store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in graphql_ops])
         if sinks:
-            handler.store.merge_twin_sidecar(handle, "sinks", [f"{s['sink']}:{s['count']}" for s in sinks])
+            handler.store.merge_twin_sidecar(program_id, "sinks", [f"{s['sink']}:{s['count']}" for s in sinks])
 
     index = {
         "generated_at": new_ulid("idx_"),

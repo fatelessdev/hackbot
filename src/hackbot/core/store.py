@@ -1760,8 +1760,9 @@ class HuntStore:
             cut = len(OPERATOR_NOTE) + OPERATOR_NOTE_MAX if summary.startswith(OPERATOR_NOTE) else 180
             lines.append(f"{r['fact_kind'].upper()}: {summary[:cut]}")
         if p:
-            key = self.twin_key(str(p["handle"]))
-            counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
+            program_id = str(p["program_id"])
+            key = self.twin_key(program_id)
+            counts = [f"{k}={len(self.read_twin_sidecar(program_id, k))}" for k in TWIN_KINDS]
             lines.append(f"TWIN ({key}): {', '.join(counts)} (query via hb evidence-index / hb fact)")
         by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM candidates WHERE target_id=? GROUP BY status", (target_id,))}
         if by_status:
@@ -1780,28 +1781,26 @@ class HuntStore:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
-    def twin_key(self, program_handle: str) -> str:
-        """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
-        row = self._one("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,))
-        key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
-        return re.sub(r"[^A-Za-z0-9._-]", "_", key).lstrip(".") or "_"
+    def twin_key(self, program_id: str) -> str:
+        """Path-safe per-program twin folder derived strictly from `program_id` (no `shared_code_family` sharing)."""
+        return re.sub(r"[^A-Za-z0-9._-]", "_", str(program_id)).lstrip(".") or "_"
 
-    def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+    def write_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:
             raise ValueError(f"invalid twin kind: {kind!r}")
-        pdir = self.config.twins_dir / self.twin_key(program_handle)
+        pdir = self.config.twins_dir / self.twin_key(program_id)
         pdir.mkdir(parents=True, exist_ok=True)
         out = pdir / f"{kind}.txt"
         cleaned = sorted({line.strip() for line in lines if line.strip()})
         out.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
         return out
 
-    def read_twin_sidecar(self, program_handle: str, kind: str) -> list[str]:
-        out = self.config.twins_dir / self.twin_key(program_handle) / f"{kind}.txt"
+    def read_twin_sidecar(self, program_id: str, kind: str) -> list[str]:
+        out = self.config.twins_dir / self.twin_key(program_id) / f"{kind}.txt"
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
 
-    def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+    def merge_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
-        return self.write_twin_sidecar(program_handle, kind, self.read_twin_sidecar(program_handle, kind) + list(lines))
+        return self.write_twin_sidecar(program_id, kind, self.read_twin_sidecar(program_id, kind) + list(lines))

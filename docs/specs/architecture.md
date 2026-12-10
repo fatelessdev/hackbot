@@ -122,7 +122,7 @@ Until Bounty #1 funds a `\$5/mo` Mullvad VPN, all live web traffic flows nativel
 3. **Offline Website Decompilation, JS/WASM/GraphQL Intelligence & Flag Unlocker (`hb js`, `hb jwt`, `hb proto` — 0 extra live traffic!):**
    - `hb js mirror`: downloads discovered in-scope `.js`, `.js.map`, and `.wasm` URLs via host `curl_cffi` / `agent-browser` HAR into `shared/js/`.
    - `hb js decompile`: unpacks exposed `.js.map` source maps (~40 LOC Python) directly into original `.ts`/`.tsx`/`.vue` files, runs **`wakaru` (`@wakaru/cli`)** to unbundle and unminify Webpack/Vite/Next.js/Rollup chunks into readable per-module files, and conditionally runs **`wasm-decompile` (`wabt`)** if `.wasm` binaries are observed.
-   - `hb js extract`: runs **`jsluice`** (tree-sitter AST URL/param/secret extractor), **`ast-grep` (`sg`)** + `rg`, and an **offline GraphQL AST reconstructor** (recovers real queries/mutations/input fields from decompiled JS & HARs even when `__schema` introspection is disabled!) into `var/twins/<program>/{routes,graphql_ops,flags,sinks}.txt`.
+   - `hb js extract`: runs **`jsluice`** (tree-sitter AST URL/param/secret extractor), **`ast-grep` (`sg`)** + `rg`, and an **offline GraphQL AST reconstructor** (recovers real queries/mutations/input fields from decompiled JS & HARs even when `__schema` introspection is disabled!) into `var/twins/<program_id>/{routes,graphql_ops,flags,sinks}.txt`.
    - Dark-launch flag overrides: agents inject flag overrides (`LaunchDarkly`, `Statsig`, `Unleash`, `__NEXT_DATA__`, `localStorage`) directly via `agent-browser --proxy "$HB_PROXY_URL"` (`--init-script` / `eval`) to expose unreleased beta UI/endpoints.
    - `hb jwt inspect|tamper` (`pyjwt` + `cryptography` in `.venv`) & `hb proto decode` (`blackboxprotobuf` in `.venv`): offline JWT/JOSE analysis (`alg:none`, RS256→HS256, `kid` injection, `jku`/`x5u` SSRF) and raw gRPC-Web/Protobuf decoding without `.proto` files.
 4. **Bounded Race Engine (`hb race`):** synchronized concurrent burst (`<= 10` requests, diffing statuses/body hashes/state transitions) for TOCTOU, double-spend, coupon/invite reuse, and role-limit bypasses.
@@ -160,12 +160,12 @@ Designed now inside the same `SurfaceDriver` contract so Phase 2 drops in with *
 - **Onboarding:** `hb hq add-apk --program <id> --apk /path/to/app.apk [--include-api "*.target.com"]` registers a `surface_type = "mobile"` target under the same `program_id` as its companion web/API program.
 - **Stage 0 Deterministic Unpack (`surfaces/mobile/apk_extract.py`):**
   1. Runs sandboxed `jadx` (`heavy_compute` semaphore, `bwrap --unshare-all`) unpacking Java/Kotlin source + resources into `<work>/<target_id>/apk-src/` (read-only for hunters).
-  2. Parses `AndroidManifest.xml` and decompiled sources into `var/twins/<program>/mobile/`:
+  2. Parses `AndroidManifest.xml` and decompiled sources into `var/twins/<program_id>/mobile/`:
      - Exported `Activity`, `Service`, `BroadcastReceiver`, `ContentProvider` components (with permission requirements).
      - Deep-link / App-Link URI schemes (`android:scheme`, `android:host`, `pathPrefix`) and Intent extras.
      - `WebView` configurations (`setJavaScriptEnabled`, `addJavascriptInterface`, `setAllowFileAccess`, `shouldOverrideUrlLoading`).
      - Hardcoded API base URLs, mobile-only REST/GraphQL endpoints, staging/internal hosts, OAuth client secrets/redirect URIs, Firebase/S3 URLs, and certificate-pinning config.
-  3. **Direct Web/API Handoff:** Every in-scope backend API URL discovered inside the APK is merged directly into `var/twins/<program>/routes.txt` and `hosts.txt`, immediately unlocking the full `surfaces/web/` toolkit (auto-proxied `curl`/`python3` through `WebScopeProxy`, `hb sweep fk-graft`, `hb race`, `hb oob`) against mobile-only endpoints (which routinely lack the authz checks enforced on the web frontend!).
+  3. **Direct Web/API Handoff:** Every in-scope backend API URL discovered inside the APK is merged directly into `var/twins/<program_id>/routes.txt` and `hosts.txt`, immediately unlocking the full `surfaces/web/` toolkit (auto-proxied `curl`/`python3` through `WebScopeProxy`, `hb sweep fk-graft`, `hb race`, `hb oob`) against mobile-only endpoints (which routinely lack the authz checks enforced on the web frontend!).
 - **Pipeline:** Reuses the exact **3-stage pipeline** (`Interactive Mobile+API Hunter Workstream` with `bb-mobile-apk` + `bb-web-hunt` → `Opus 4.8 Verifier + Fresh Pass B Chainer` → `Neon Final Gate`).
 - **Dynamic Tier (Phase 2+):** Optional host-mediated `adb` / `frida` hooks for SSL unpinning, Intent fuzzing, and runtime token capture when a physical Android device or emulator is attached.
 

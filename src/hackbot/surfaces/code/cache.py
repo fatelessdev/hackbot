@@ -163,7 +163,7 @@ def run_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, hun
 
         scope = json.loads(str(prog["scope_json"] or "{}"))
         names = _hostnames(list(scope.get("include") or []) + list(scope.get("exclude") or []))
-        names |= _hostnames(store.read_twin_sidecar(str(prog["handle"]), "hosts"))
+        names |= _hostnames(store.read_twin_sidecar(str(prog["program_id"]), "hosts"))
         if names:
             hosts = cfg.var_dir / "hosts" / f"{program_id}.hosts"
             hosts.parent.mkdir(parents=True, exist_ok=True)

@@ -153,8 +153,8 @@ def test_item_a_cli_coverage_hook_dispatches_web_surface_blocks_once_and_allows_
     prog = store.get_program(pid)
     driver_for("web").prepare(tmp_cfg, store, tid)
 
-    store.merge_twin_sidecar(str(prog["handle"]), "hosts", ["api.example.com", "admin.example.com"])
-    store.merge_twin_sidecar(str(prog["handle"]), "routes", ["/api/v1/orders/1", "/api/v1/billing/invoices"])
+    store.merge_twin_sidecar(str(prog["program_id"]), "hosts", ["api.example.com", "admin.example.com"])
+    store.merge_twin_sidecar(str(prog["program_id"]), "routes", ["/api/v1/orders/1", "/api/v1/billing/invoices"])
     store.save_session(tid, "user_a", cookies={"s": "a"}, headers={})
     store.save_session(tid, "user_b", cookies={"s": "b"}, headers={})
     _insert_obs(store, tid, flow_id="flow_a1", ts=utc_now_iso(), host="api.example.com", path="/api/v1/orders/{id}", actor="user_a")

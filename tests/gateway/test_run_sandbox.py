@@ -29,7 +29,7 @@ def test_only_source_hunters_get_the_network(store: HuntStore, tmp_cfg: HackbotC
 
 def test_a_programs_live_hosts_point_nowhere_but_localhost_stays(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _program(store, {"include": ["https://app.example.com/login", "*.api.example.com", "10.0.0.0/8"], "exclude": ["admin.example.com:8443"]}, "code")
-    twins = tmp_cfg.twins_dir / store.twin_key("sb")
+    twins = tmp_cfg.twins_dir / store.twin_key("prg_sb")
     twins.mkdir(parents=True)
     (twins / "hosts.txt").write_text("cdn.example.com\n", encoding="utf-8")
     hosts = Path(run_sandbox(tmp_cfg, store, "tgt_sb", hunter=True)["hostsFile"]).read_text(encoding="utf-8").split("\n")
