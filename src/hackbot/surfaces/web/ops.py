@@ -478,25 +478,27 @@ def extract_response_artifacts(
     for raw_k, raw_v in (headers or {}).items():
         k = str(raw_k)
         low = k.lower()
-        v = str(raw_v or "").strip()
-        if not v:
-            continue
-        if low == "etag":
-            if is_matchable_artifact_value(v, artifact_class="etag_version", explicit_key=True):
-                _add("etag_version", "resp_header", "header:ETag", "ETag", v)
-        elif low in _RESP_CSRF_HEADERS:
-            if is_matchable_artifact_value(v, artifact_class="csrf_token", explicit_key=True):
-                _add("csrf_token", "resp_header", f"header:{k}", k, v)
-        elif low == "location":
-            loc_path = urlparse(v).path or ""
-            for seg in (s for s in loc_path.split("/") if s):
-                if is_matchable_artifact_value(seg, artifact_class="dataflow_id", explicit_key=False):
-                    _add("dataflow_id", "resp_header", "header:Location", "Location", seg)
-        elif low == "set-cookie":
-            for ck_name, ck_val in _parse_set_cookie_pairs(v):
-                cls = "csrf_token" if ("csrf" in ck_name.lower() or "xsrf" in ck_name.lower()) else "cookie_state"
-                if is_matchable_artifact_value(ck_val, artifact_class=cls, explicit_key=True):
-                    _add(cls, "cookie", f"cookie:{ck_name}", ck_name, ck_val)
+        vals = raw_v if isinstance(raw_v, (list, tuple)) else [raw_v]
+        for item_v in vals:
+            v = str(item_v or "").strip()
+            if not v:
+                continue
+            if low == "etag":
+                if is_matchable_artifact_value(v, artifact_class="etag_version", explicit_key=True):
+                    _add("etag_version", "resp_header", "header:ETag", "ETag", v)
+            elif low in _RESP_CSRF_HEADERS:
+                if is_matchable_artifact_value(v, artifact_class="csrf_token", explicit_key=True):
+                    _add("csrf_token", "resp_header", f"header:{k}", k, v)
+            elif low == "location":
+                loc_path = urlparse(v).path or ""
+                for seg in (s for s in loc_path.split("/") if s):
+                    if is_matchable_artifact_value(seg, artifact_class="dataflow_id", explicit_key=False):
+                        _add("dataflow_id", "resp_header", "header:Location", "Location", seg)
+            elif low == "set-cookie":
+                for ck_name, ck_val in _parse_set_cookie_pairs(v):
+                    cls = "csrf_token" if ("csrf" in ck_name.lower() or "xsrf" in ck_name.lower()) else "cookie_state"
+                    if is_matchable_artifact_value(ck_val, artifact_class=cls, explicit_key=True):
+                        _add(cls, "cookie", f"cookie:{ck_name}", ck_name, ck_val)
 
     # 2. Response JSON body (one document), or JSON frames of an SSE stream / WebSocket transcript
     if body:
@@ -603,12 +605,26 @@ def extract_request_artifacts(
     return out
 
 
-def _hdr_lookup(headers: dict[str, Any], name: str) -> str | None:
+def _hdr_lookup_all(headers: dict[str, Any], name: str) -> list[str]:
     low = name.lower()
+    vals: list[str] = []
     for k, v in (headers or {}).items():
         if str(k).lower() == low:
-            return str(v)
-    return None
+            if isinstance(v, (list, tuple)):
+                for item in v:
+                    s = str(item)
+                    if s:
+                        vals.append(s)
+            elif v is not None:
+                s = str(v)
+                if s:
+                    vals.append(s)
+    return vals
+
+
+def _hdr_lookup(headers: dict[str, Any], name: str) -> str | None:
+    vals = _hdr_lookup_all(headers, name)
+    return vals[0] if vals else None
 
 
 def _is_empty_200_noop(method: str, status: int, body: str) -> bool:
@@ -861,13 +877,15 @@ def compute_auto_signals(
     if acao and acac == "true" and ((req_origin and acao == req_origin) or acao == "*"):
         signals.append("CORS_REFLECTS_ORIGIN_WITH_CREDS")
 
-    # 5. COOKIE_MISSING_FLAGS
-    set_cookie = _hdr_lookup(resp_headers, "set-cookie")
-    if set_cookie and _SESSION_COOKIE_RE.search(set_cookie):
-        low_c = set_cookie.lower()
-        missing = [f for f in ("httponly", "secure") if f not in low_c]
-        if missing:
-            signals.append(f"COOKIE_MISSING_FLAGS:{','.join(missing)}")
+    # 5. COOKIE_MISSING_FLAGS (inspect every Set-Cookie value individually)
+    for set_cookie in _hdr_lookup_all(resp_headers, "set-cookie"):
+        if _SESSION_COOKIE_RE.search(set_cookie):
+            low_c = set_cookie.lower()
+            missing = [f for f in ("httponly", "secure") if f not in low_c]
+            if missing:
+                sig = f"COOKIE_MISSING_FLAGS:{','.join(missing)}"
+                if sig not in signals:
+                    signals.append(sig)
 
     # 6. GRAPHQL_INTROSPECTION_OPEN
     if '"__schema"' in resp_body and '"types"' in resp_body:
@@ -915,6 +933,159 @@ def compute_auto_signals(
             signals.append(csig)
 
     return signals
+
+
+def persist_observation(
+    store: "HuntStore",
+    flows_dir: Path,
+    *,
+    target_id: str,
+    actor: str,
+    method: str,
+    url: str,
+    req_headers: dict[str, Any] | None,
+    req_body: str | None,
+    status: int,
+    resp_headers: dict[str, Any] | None,
+    resp_body: str,
+    content_type: str | None = None,
+    raw_resp_bytes: bytes | None = None,
+    flow_payload: dict[str, Any] | None = None,
+    extra_entities: dict[str, Any] | None = None,
+    host: str | None = None,
+    scope_status: str = "in_scope",
+    unreliable: int = 0,
+    stitch_workflow: bool = True,
+    flow_id: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Shared observation persistence across proxy, browser, gateway, and Stage 0.
+
+    Writes `<flows_dir>/<flow_id>.json.gz`, computes full 64-char SHA-256 `body_hash`,
+    extracts `auto_ids`, evaluates all `compute_auto_signals()` + `extract_high_signal_markers()`,
+    inserts the SQLite `Observation`, and optionally stitches multi-step workflows.
+    """
+    import gzip
+
+    from hackbot.core.models import Observation
+    from hackbot.core.util import new_ulid, safe_json_dumps, utc_now_iso
+
+    flow_id = flow_id or new_ulid("flow_")
+    flows_dir.mkdir(parents=True, exist_ok=True)
+    flow_path = flows_dir / f"{flow_id}.json.gz"
+    meth = str(method or "GET").upper()
+    ct = str(content_type if content_type is not None else (_hdr_lookup(resp_headers or {}, "content-type") or ""))
+    req_hdrs_clean: dict[str, str] = {str(k): str(v) for k, v in (req_headers or {}).items()}
+    resp_hdrs_clean: dict[str, Any] = dict(resp_headers or {})
+    body_text = str(resp_body or "")
+    body_bytes = raw_resp_bytes if raw_resp_bytes is not None else body_text.encode("utf-8")
+
+    payload_to_write = (
+        dict(flow_payload)
+        if flow_payload is not None
+        else {
+            "actor": actor,
+            "url": url,
+            "method": meth,
+            "status": int(status),
+            "content_type": ct,
+            "request_headers": req_hdrs_clean,
+            "request_body": req_body,
+            "response_headers": resp_hdrs_clean,
+            "response_body": body_text,
+        }
+    )
+    with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps(payload_to_write, ensure_ascii=True))
+
+    body_hash = sha256_text(body_text)
+    is_binary = is_binary_response(ct, body_bytes)
+    resp_artifacts = [] if is_binary else extract_response_artifacts(int(status), resp_hdrs_clean, body_text, ct)
+    auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]
+    auto_signals = compute_auto_signals(
+        store,
+        target_id=target_id,
+        actor=actor,
+        method=meth,
+        url=url,
+        req_headers=req_hdrs_clean,
+        status=int(status),
+        resp_headers=resp_hdrs_clean,
+        resp_body="" if is_binary else body_text,
+        body_hash=body_hash,
+    )
+    markers = [] if is_binary else (extract_high_signal_markers(body_text) if 200 <= int(status) < 600 else [])
+    signals: list[str] = list(dict.fromkeys([*auto_signals, *markers]))
+
+    entities_obj: dict[str, Any] = {}
+    if extra_entities:
+        entities_obj.update(extra_entities)
+    entities_obj["auto_ids"] = auto_ids
+    if signals:
+        prev_sigs = entities_obj.get("signals")
+        if isinstance(prev_sigs, list):
+            entities_obj["signals"] = list(dict.fromkeys([*(str(s) for s in prev_sigs if s), *signals]))
+        else:
+            entities_obj["signals"] = signals
+    if has_caching_evidence(resp_hdrs_clean):
+        cache_hdrs = extract_cache_headers(resp_hdrs_clean)
+        if cache_hdrs:
+            entities_obj["cache_headers"] = cache_hdrs
+
+    pu = urlparse(url)
+    obs_host = (host if host is not None else (pu.hostname or "")).lower()
+    obs = Observation(
+        flow_id=flow_id,
+        ts=utc_now_iso(),
+        target_id=target_id,
+        actor_profile=actor,
+        host=obs_host,
+        method=meth,
+        path_shape=canonical_path_shape(url),
+        status=int(status),
+        content_type=ct or None,
+        body_hash=body_hash,
+        body_len=len(body_bytes),
+        flow_file_ref=str(flow_path),
+        entities_json=safe_json_dumps(entities_obj),
+        scope_status=scope_status,
+        unreliable=int(unreliable),
+        run_id=run_id,
+    )
+    store.insert_observation(obs)
+
+    if stitch_workflow and meth in ("POST", "PUT", "PATCH", "DELETE") and 200 <= int(status) < 400:
+        try:
+            from hackbot.surfaces.web import workflow as wf_mod
+
+            wf_req_hdrs = payload_to_write.get("request_headers")
+            wf_mod.record_step_and_stitch(
+                store,
+                target_id=target_id,
+                actor=actor,
+                method=meth,
+                status=int(status),
+                url=url,
+                request_body=req_body,
+                flow_id=flow_id,
+                path_shape=obs.path_shape,
+                request_headers=wf_req_hdrs if isinstance(wf_req_hdrs, dict) else req_hdrs_clean,
+                resp_headers=resp_hdrs_clean,
+                auto_ids=resp_artifacts,
+            )
+        except Exception:
+            pass
+
+    return {
+        "flow_id": flow_id,
+        "flow_path": str(flow_path),
+        "body_hash": body_hash,
+        "auto_ids": auto_ids,
+        "resp_artifacts": resp_artifacts,
+        "signals": signals,
+        "observation": obs,
+        "is_binary": is_binary,
+    }
 
 
 CDN_NOISE_HEADERS: frozenset[str] = frozenset(

@@ -99,14 +99,16 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
     finally:
         s2.close()
 
-    # Upgrading a pre-archived DB that already has `hunt_epoch=3` must preserve `hunt_epoch`.
+    # Upgrading a pre-archived DB that already has `hunt_epoch=3` and `paused_from_status='scouting'` must preserve both.
     db_epoch = tmp_path / "legacy_targets_epoch.db"
     se0 = HuntStore(db_epoch, config=tmp_cfg)
     se0.upsert_program(make_program("prg_ep", handle="ep"))
-    se0.upsert_target(make_target("tgt_ep", "prg_ep", status="queued"))
+    se0.upsert_target(make_target("tgt_ep", "prg_ep", status="scouting"))
     se0.begin_hunt_epoch("tgt_ep")
     se0.begin_hunt_epoch("tgt_ep")
+    se0.pause_target("tgt_ep", "testing_pause")
     assert int(se0.get_target("tgt_ep")["hunt_epoch"]) == 3
+    assert se0.get_target("tgt_ep")["paused_from_status"] == "scouting"
     se0.conn.execute("PRAGMA foreign_keys=OFF;")
     se0.conn.executescript(
         """
@@ -125,6 +127,7 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
             apk_path TEXT,
             status TEXT NOT NULL DEFAULT 'queued'
                 CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
+            paused_from_status TEXT,
             scout_ended_at TEXT,
             coverage_gaps_json TEXT,
             hunt_epoch INTEGER NOT NULL DEFAULT 1,
@@ -142,6 +145,7 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
     se1 = HuntStore(db_epoch, config=tmp_cfg)
     try:
         assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
+        assert se1.get_target("tgt_ep")["paused_from_status"] == "scouting"
         se1.archive_target("tgt_ep")
         assert se1.get_target("tgt_ep")["status"] == "archived"
         assert int(se1.get_target("tgt_ep")["hunt_epoch"]) == 3
@@ -303,7 +307,8 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
         ("wf_b1", "wf_g1", "step_skip", "wf_e1", '["user_a"]', f'["{flow_id}"]', "before", "after", now),
     )
 
-    # Seed real `sweep_checkpoints` row (PR #34) plus a dynamically added child table (`target_lockouts`).
+    # Seed real `sweep_checkpoints` row (PR #34), real `target_lockouts` row (PR #70),
+    # plus a dynamically added future child table (`future_surface_notes`).
     store.save_sweep_checkpoint(
         checkpoint_id="cp_1",
         target_id=tid,
@@ -313,16 +318,17 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
         completed_json=json.dumps({"completed": ["item_0", "item_1"], "findings": []}),
         stopped_reason="rate_limit",
     )
+    store.open_lockout(tid, "waf_freeze", scope_key="api.example.com", reason="rate_limit")
     store.conn.executescript(
         """
-        CREATE TABLE IF NOT EXISTS target_lockouts (
-            lockout_id TEXT PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS future_surface_notes (
+            note_id TEXT PRIMARY KEY,
             target_id TEXT NOT NULL REFERENCES targets(target_id),
-            reason TEXT NOT NULL
+            body TEXT NOT NULL
         );
         """
     )
-    store.conn.execute("INSERT INTO target_lockouts(lockout_id, target_id, reason) VALUES (?,?,?)", ("lk_1", tid, "rate_limit"))
+    store.conn.execute("INSERT INTO future_surface_notes(note_id, target_id, body) VALUES (?,?,?)", ("fn_1", tid, "extra"))
     store.conn.commit()
 
     # Verify foreign_keys=ON is active and delete transactionally.
@@ -331,6 +337,7 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
     assert res["program_deleted"] is True
     assert res["deleted_counts"]["target_lockouts"] == 1
     assert res["deleted_counts"]["sweep_checkpoints"] == 1
+    assert res["deleted_counts"]["future_surface_notes"] == 1
     assert res["deleted_counts"]["relay_state"] == 1
     assert res["deleted_counts"]["handoffs"] == 1
     assert store.get_target(tid) is None
@@ -356,6 +363,7 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
         "relay_state",
         "target_lockouts",
         "sweep_checkpoints",
+        "future_surface_notes",
         "runs",
         "targets",
         "programs",
