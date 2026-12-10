@@ -28,17 +28,45 @@ local EVERY, BESIDE = 10, 1040
 local IDLE = 45
 local HUES = { "orange", "violet", "emerald", "sky", "rose", "amber", "indigo", "teal" }
 
--- One hb call: `done(data)`, or `done(nil, why)`. hb prints one JSON object
--- on stdout even when it fails.
+-- One hb call: `done(data)`, or `done(nil, why)`. hb prints JSON responses on
+-- stdout and JSON error payloads on stderr.
+local function decode_err(raw: string): string?
+	if raw == "" then
+		return nil
+	end
+	local ok_all, parsed = pcall(ui.json.decode, raw)
+	if ok_all and type(parsed) == "table" and parsed.error ~= nil then
+		return tostring(parsed.error)
+	end
+	local last_line = string.match(raw, "([^\r\n]+)%s*$")
+	if last_line and last_line ~= raw then
+		local ok_last, parsed_last = pcall(ui.json.decode, last_line)
+		if ok_last and type(parsed_last) == "table" and parsed_last.error ~= nil then
+			return tostring(parsed_last.error)
+		end
+	end
+	return nil
+end
+
 local function hb(args: { string }, done: (data: any, why: string?) -> ())
 	zeron.run("hb", args, { timeout = 60 }):after(function(res: any)
-		local ok, data = pcall(ui.json.decode, res.stdout or "")
+		local stdout = res.stdout or ""
+		local stderr = res.stderr or ""
+		local ok, data: any = false, nil
+		if stdout ~= "" then
+			ok, data = pcall(ui.json.decode, stdout)
+		end
 		if ok and type(data) == "table" and data.ok then
 			done(data)
 		elseif ok and type(data) == "table" then
 			done(nil, tostring(data.error or "Hackbot reported an error"))
 		else
-			done(nil, if res.stderr and res.stderr ~= "" then res.stderr else `hb exited with status {res.status}`)
+			local err_msg = decode_err(stderr)
+			if err_msg then
+				done(nil, err_msg)
+			else
+				done(nil, if stderr ~= "" then stderr else `hb exited with status {res.status}`)
+			end
 		end
 	end, function(why: any)
 		done(nil, tostring(why))
@@ -89,18 +117,48 @@ local function hue_of(name: string): string
 	return HUES[n % #HUES + 1]
 end
 
--- "Scout · 2 × Agent 2 · Agent 3".
+local ROLE_ORDER = {
+	"Scout",
+	"Scout's helper",
+	"Agent 2",
+	"Agent 3",
+	"Agent 4",
+	"Cartographer",
+	"Web Broad",
+	"Web Deep",
+	"Verifier",
+	"Jury",
+	"Chainer",
+	"Final Gate",
+}
+
+-- "Scout · 2 × Agent 2 · Agent 3" (and v8 web roles + any future unlisted role).
 local function mix(agents: { any }): string
 	local n: { [string]: number } = {}
 	for _, a in agents do
-		n[a.role] = (n[a.role] or 0) + 1
+		if a.role and a.role ~= "" then
+			n[a.role] = (n[a.role] or 0) + 1
+		end
 	end
 	local out: { string } = {}
-	for _, k in { "Scout", "Agent 2", "Agent 3", "Agent 4" } do
+	local seen: { [string]: boolean } = {}
+	for _, k in ROLE_ORDER do
 		local c = n[k]
 		if c then
+			seen[k] = true
 			table.insert(out, if c == 1 then k else `{c} × {k}`)
 		end
+	end
+	local extra: { string } = {}
+	for k in n do
+		if not seen[k] then
+			table.insert(extra, k)
+		end
+	end
+	table.sort(extra)
+	for _, k in extra do
+		local c = n[k]
+		table.insert(out, if c == 1 then k else `{c} × {k}`)
 	end
 	return P.join(out)
 end
@@ -713,6 +771,27 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	return ui.column {
 		w_full = true,
 		h_full = true,
+		ui.presence(function(): string
+			if data:get() ~= nil and err:get() ~= nil then
+				return err:get() or ""
+			end
+			return ""
+		end, function(why: string): Node
+			if why == "" then
+				return ui.div {}
+			end
+			return ui.div {
+				w_full = true,
+				px = "$space.4",
+				pt = "$space.3",
+				Banner {
+					tone = "warning",
+					title = "Showing last reading — refresh failed",
+					body = why,
+					action = { label = "Try again", on_click = load },
+				},
+			}
+		end, { w_full = true }),
 		ui.presence(function(): string
 			local v = view:get()
 			if data:get() == nil then
