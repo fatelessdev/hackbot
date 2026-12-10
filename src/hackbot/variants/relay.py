@@ -77,6 +77,32 @@ def _ensure_relay_state(
     return dict(row)
 
 
+def reset_relay_state(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> None:
+    """Remove stale wave handoff files on preparation and reset SQLite `relay_state` for the new epoch."""
+    del cfg
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
+    for handoff in shared.glob("relay-handoff-w*.md"):
+        handoff.unlink(missing_ok=True)
+    store.upsert_relay_state(
+        target_id,
+        started_at=utc_now_iso(),
+        current_wave=0,
+        wave_state="idle",
+        active_run_id=None,
+        wave_started_at=None,
+        wave_budget_m=0.0,
+        wrapup_sent_for_run=None,
+        wrapup_sent_at=None,
+        wrapup_trigger=None,
+        draining_run_id=None,
+        draining_reason=None,
+    )
+
+
 def wave_archive_dir(shared: Path, prev_wave: int) -> Path:
     """External archive directory outside `notes/web_deep/` so Wave N+1 has a clean desk."""
     return shared / "wave-archives" / f"wave-{int(prev_wave)}"
@@ -601,9 +627,11 @@ def _prepare_next_wave_handoff(
 def _previous_wave_model(store: "HuntStore", target_id: str, prev_wave: int) -> tuple[str, str] | None:
     if prev_wave < 1:
         return None
+    t = store.get_target(target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else 1
     row = store.conn.execute(
-        "SELECT harness, model_id FROM runs WHERE target_id=? AND role='web_deep' AND wave=? ORDER BY started_at DESC LIMIT 1",
-        (target_id, int(prev_wave)),
+        "SELECT harness, model_id FROM runs WHERE target_id=? AND role='web_deep' AND wave=? AND hunt_epoch=? ORDER BY started_at DESC LIMIT 1",
+        (target_id, int(prev_wave), hunt_epoch),
     ).fetchone()
     if row is None:
         return None
@@ -615,9 +643,11 @@ def _latest_wave_run(store: "HuntStore", target_id: str, wave: int, active_run_i
         r = store.get_run(active_run_id)
         if r is not None:
             return r
+    t = store.get_target(target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else 1
     return store.conn.execute(
-        "SELECT * FROM runs WHERE target_id=? AND role='web_deep' AND wave=? ORDER BY started_at DESC LIMIT 1",
-        (target_id, int(wave)),
+        "SELECT * FROM runs WHERE target_id=? AND role='web_deep' AND wave=? AND hunt_epoch=? ORDER BY started_at DESC LIMIT 1",
+        (target_id, int(wave), hunt_epoch),
     ).fetchone()
 
 
@@ -734,7 +764,7 @@ def build_relay_first_message(
     if role != "web_deep":
         return None
 
-    shared = Path(str(target["shared_folder"]))
+    shared = Path(str(target["shared_folder"])) if target["shared_folder"] else (cfg.work_dir / str(target["target_id"]) / "shared")
     wave = int(run["wave"] or 0)
     if wave <= 0:
         state = store.get_relay_state(str(target["target_id"]))
@@ -805,18 +835,14 @@ def dispatch_relay_target(
     t = store.get_target(target_id)
     if t is None:
         return
-    shared = Path(str(t["shared_folder"]))
+    shared = Path(str(t["shared_folder"])) if t["shared_folder"] else (cfg.work_dir / target_id / "shared")
     state = _ensure_relay_state(store, target_id, now_ts=now_ts)
 
-    cands = store.list_candidates(target_id)
-    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
-
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
-
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
+    from hackbot.surfaces.web.pipeline import advance_web_verification
 
     analyst_live = store.live_run(target_id, "web_broad")
     if analyst_live is not None:
+        advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
     max_waves = max(1, int(getattr(cfg, "relay_max_waves", 2)))
@@ -909,6 +935,7 @@ def dispatch_relay_target(
             budget_m=budget_m,
             now_ts=now,
         )
+        advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
     # 4. Active wave monitoring: wave-local clock, active-candidate-only stall tracking, watchdog fixation escalation.
@@ -1008,6 +1035,7 @@ def dispatch_relay_target(
                     "fixation_steers": fixation_steers,
                 },
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
 
         # Check timer-based soft wrap-up steer (wave-local elapsed >= wave_budget_m * soft_share AND stalled).
@@ -1068,9 +1096,11 @@ def dispatch_relay_target(
                 budget_m=budget_m,
                 now_ts=now,
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
 
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
     waves_exhausted = current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m)
     if analyst_live is None and deep_live is None and not has_done_deep and waves_exhausted:
@@ -1088,11 +1118,11 @@ def dispatch_relay_target(
         and has_done_deep
         and waves_exhausted
     )
-    if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
-        if str(t["status"]) != "done":
-            store.upsert_relay_state(target_id, wave_state="done")
-            store.set_target_status(target_id, "done")
-            store.append_event(
-                "target_done",
-                {"target_id": target_id, "variant": "var-08-relay", "waves_completed": current_wave},
-            )
+    if advance_web_verification(
+        orch,
+        target_id,
+        producers_done=producers_done,
+        label="relay",
+        meta={"variant": "var-08-relay", "waves_completed": current_wave},
+    ):
+        store.upsert_relay_state(target_id, wave_state="done")

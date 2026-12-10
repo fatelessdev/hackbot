@@ -96,7 +96,7 @@ def restrict_tool_ids_for(
     `search_sessions_cli`, `automation-*`, MCP), while `bwrap` (`allowNetwork=False`) physically
     enforces offline roles. `web_search` is omitted for offline roles.
     """
-    offline = role in ("scout_lead", "scout_sub", "final_gate", "jury") or not allow_live_web_tools
+    offline = role in ("scout_lead", "scout_sub", "final_gate") or not allow_live_web_tools
     tools = list(BASE_CLI_TOOLS)
     if offline:
         tools = [t for t in tools if t != "web_search"]
@@ -298,7 +298,6 @@ class HackbotConfig:
     web_broad: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_BROAD", TEST_FLASH_MODEL))
     web_deep: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_DEEP", PROD_OPUS_MODEL))
     verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", PROD_OPUS_MODEL))
-    jury: tuple[str, str] = field(default_factory=lambda: _web_role_default("JURY", TEST_FLASH_MODEL))
     chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", PROD_OPUS_MODEL))
     final_gate: tuple[str, str] = field(default_factory=lambda: _web_role_default("FINAL_GATE", ("agy", "gemini-4-neon-high")))
     web_variant: str = field(
@@ -375,6 +374,14 @@ class HackbotConfig:
     stall_timeout_seconds: int = 300
     # A running `hb build` counts as its agent's progress for at most this long.
     build_cpu_progress_s: float = 3600.0
+
+    # Gateway RPC executor pool sizing (isolated fast metadata vs. slow network/I/O lanes)
+    gateway_fast_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_FAST_WORKERS", "4")))
+    )
+    gateway_network_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_NETWORK_WORKERS", "8")))
+    )
 
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0

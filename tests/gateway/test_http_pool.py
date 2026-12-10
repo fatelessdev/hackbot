@@ -353,7 +353,7 @@ def test_gateway_handler_close_closes_sessions_and_clears_dns_without_warnings(
             assert len(gw._dns_cache._entries) == 1
             gw.close()
             assert len(gw._http_pool._sessions) == 0
-            assert gw._sync_worker._shutdown  # close() stops the RPC worker threads too
+            assert gw._fast_worker._shutdown and gw._network_worker._shutdown  # close() stops both RPC worker pools too
             assert len(gw._dns_cache._entries) == 0
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         assert resource_warnings == []

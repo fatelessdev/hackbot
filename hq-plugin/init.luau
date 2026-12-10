@@ -109,7 +109,6 @@ local ROLE_ORDER = {
 	"Web Broad",
 	"Web Deep",
 	"Verifier",
-	"Jury",
 	"Chainer",
 	"Final Gate",
 }
