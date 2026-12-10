@@ -1066,6 +1066,13 @@
 
 ---
 
+## Turn 68 — Sync Hackbot HQ Plugin Roles, Held State & Web Runtime Events
+
+- **Decision:** `hq-plugin/` renders every `hq.ROLES` label (v8 web roles included) and the `held` candidate state across `parts.luau` states/segments, target stage color, week card and `running.luau`. `runtime/hq.py` projects the 12 live web events (`web_proxy_dead`, `target_gone_410`, `hunter_steered`, `safety_refusal`, `transient_retry`, `frontier_restarted`, `run_ended_stuck`, `outbox_error`, `orchestrator_error`, `relay_wave_started`, `relay_wrapup_nudge`, `web_coverage_gateway_down`) in `activity()`, exposes `surface` on each `_target_row()` (consumed by `target.luau`'s `is_web`), and names the last reviewer per surface via `_final_reviewer()` (Final Gate on web/mobile, Agent 4 on code/web3) in both `activity()` `final_look` lines and `filing()` words.
+- **External Check — PASS:** `tests/runtime/test_hq.py::test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look` greps the real emitters (`orchestrator.py`, `relay.py`, `cli.py`) so every listed event is both emitted and projected, and asserts `surface == "web"` plus Final Gate wording; `test_hq_plugin_role_and_held_contract_parity` pins the Luau role/held wiring. **FAIL:** any emitted web event missing from HQ activity, or HQ calling a web report's reviewer "Agent 4".
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

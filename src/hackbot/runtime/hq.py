@@ -138,7 +138,7 @@ def model_name(model: Any) -> str:
 
 
 def _split(rep: Any) -> bool:
-    """Agent 4 held it (or the host did, under the target's bar): the person decides."""
+    """The final reviewer held it (or the host did, under the target's bar): the person decides."""
     return str(rep["neon_verdict"] or "") in ("HOLD", "REJECT")
 
 
@@ -147,22 +147,28 @@ def _severity(store: HuntStore, rep: Any) -> str:
     return str(v["severity"] or "") if v else ""
 
 
+def _final_reviewer(t: Any) -> str:
+    """Who takes the last look before filing: Final Gate on web/mobile, Agent 4 (tiebreaker) on code/web3."""
+    return ROLES["final_gate"] if t is not None and str(t["surface_type"]) in ("web", "mobile") else ROLES["tiebreaker"]
+
+
 def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     """What happens to a report if the person says nothing: ``state``, ``in`` (seconds to go), ``words``."""
     def out(state: str, words: str, left: int | None = None) -> dict[str, Any]:
         return {"state": state, "words": words, "in": left}
 
     status = str(rep["operator_status"])
+    cand = store.get_candidate(int(rep["cand_id"]))
+    t = store.get_target(str(cand["target_id"])) if cand else None
+    who = _final_reviewer(t)
     if status == "auto_submitted_neon":
-        return out("filed", "Filed for you after agent 4 cleared it.")
+        return out("filed", f"Filed for you after {who} cleared it.")
     if status == "captcha_paused":
         return out("captcha", "The platform wants a person: finish it in the bounty browser.")
     if status == "approved" and rep["submit_note"]:
         return out("stopped", str(rep["submit_note"]))
     if status != "pending":
         return out("none", "")
-    cand = store.get_candidate(int(rep["cand_id"]))
-    t = store.get_target(str(cand["target_id"])) if cand else None
     prog = store.get_program(str(t["program_id"])) if t else None
     settings = read_settings(cfg)
     if rep["submit_note"]:
@@ -170,7 +176,7 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     if not prog or prog["platform"] not in PLATFORMS:
         return out("yours", "It isn't on a bounty platform, so it won't file itself.")
     if _split(rep):
-        return out("yours", "Agent 4 held it, so it won't file itself.")
+        return out("yours", f"{who} held it, so it won't file itself.")
     if not settings["auto_submit"]:
         return out("yours", "You file this one.")
     if settings["paused"]:
@@ -179,8 +185,8 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     left = max(0, int((parse_iso_ts(str(due)) - parse_iso_ts(utc_now_iso())).total_seconds())) if due else 0
     when = f"in {left // 60 + 1}m" if left else "next"
     if not rep["neon_verdict"]:
-        return out("yours", "Agent 4 gave no word on filing it, so it won't file itself.")
-    return out("due", f"Agent 4 cleared it. It files {when} unless you hold it.", left)
+        return out("yours", f"{who} gave no word on filing it, so it won't file itself.")
+    return out("due", f"{who} cleared it. It files {when} unless you hold it.", left)
 
 
 def _agent(r: Any) -> dict[str, Any]:
@@ -246,6 +252,19 @@ _EVENTS = {
     "filing_retry_requested": ("working", "Retrying filing"),
     "handoff_waiting": ("danger-triangle", "Waiting for human browser action"),
     "handoff_completed": ("check", "Completed browser handoff"),
+    # v8 web failure / steering / relay events (runtime/orchestrator.py, variants/relay.py, cli.py)
+    "web_proxy_dead": ("danger-triangle", "The scope proxy stopped"),
+    "target_gone_410": ("close-circle", "The target is gone (410)"),
+    "hunter_steered": ("working", "Steered a hunter"),
+    "safety_refusal": ("danger-triangle", "A model refused for safety"),
+    "transient_retry": ("clock-circle", "Retrying after a hiccup"),
+    "frontier_restarted": ("working", "Restarted the hunt frontier"),
+    "run_ended_stuck": ("danger-triangle", "An agent ended stuck"),
+    "outbox_error": ("danger-triangle", "Couldn't deliver a message"),
+    "orchestrator_error": ("danger-triangle", "The orchestrator hit an error"),
+    "relay_wave_started": ("working", "Started a relay wave"),
+    "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
+    "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -284,7 +303,8 @@ def activity(store: HuntStore, cfg: HackbotConfig, *, limit: int = 3) -> list[di
             words = {"proved": "proved it", "drop": "dropped it", "unproved": "couldn't prove it"}.get(str(e.get("verdict")), str(e.get("verdict")))
             icon, title = ("shield-check" if e.get("verdict") == "proved" else "close-circle"), f"{ROLES.get(str(e.get('role')), 'An agent')} {words}"
         elif kind == "final_look":
-            icon, title = ("shield-check", "Agent 4 cleared a report") if e.get("verdict") == "SUBMIT_APPROVED" else ("info-circle", "Agent 4 held a report")
+            who = _final_reviewer(store.get_target(_event_target(store, e)))
+            icon, title = ("shield-check", f"{who} cleared a report") if e.get("verdict") == "SUBMIT_APPROVED" else ("info-circle", f"{who} held a report")
         elif kind in _EVENTS:
             icon, title = _EVENTS[kind]
             title = str(e.get("title") or title)
@@ -322,6 +342,7 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "id": tid,
         "name": prog["handle"] if prog else tid,
         "about": SURFACES.get(str(t["surface_type"]), str(t["surface_type"])),
+        "surface": str(t["surface_type"]),
         "status": t["status"],
         "hunting": tid in settings["hunting"],
         "paused": (str(paused.get(tid) or "") or "Paused") if t["status"] == "paused" else "",
