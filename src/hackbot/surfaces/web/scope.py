@@ -5,12 +5,14 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import posixpath
 import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from hackbot.core.models import is_anti_ai_eligible
+from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.util import compute_scope_hash
 
 METADATA_BLOCKED_HOSTS: tuple[str, ...] = (
@@ -165,7 +167,8 @@ def _parse_scope_entry(entry: str) -> _ParsedScopeEntry:
                 port = _DEFAULT_PORTS[scheme]
             host = _validate_host_pattern(host_part, entry)
         path_clean = path_rest.split("#", 1)[0].split("?", 1)[0]
-        e_path = _normal_path(path_clean) if (slash and path_clean) else ""
+        norm_e = _normal_path(path_clean) if (slash and path_clean) else "/"
+        e_path = "" if norm_e == "/" else norm_e
         return _ParsedScopeEntry(raw=raw, scheme=scheme, host=host, port=port, path=e_path)
 
     # Reject malformed scheme-like strings such as "http:/example.com" or "javascript:alert(1)"
@@ -232,7 +235,8 @@ def _parse_scope_entry(entry: str) -> _ParsedScopeEntry:
         host = _validate_host_pattern(host_part, entry)
 
     path_clean = path_rest.split("#", 1)[0].split("?", 1)[0]
-    e_path = _normal_path(path_clean) if (slash and path_clean) else ""
+    norm_e = _normal_path(path_clean) if (slash and path_clean) else "/"
+    e_path = "" if norm_e == "/" else norm_e
     return _ParsedScopeEntry(raw=raw, scheme="", host=host, port=port, path=e_path)
 
 
@@ -277,10 +281,25 @@ def _host_matches(host: str, pattern: str) -> bool:
 
 
 def _normal_path(raw: str) -> str:
-    """Lower case, decoded, one slash at a time: /LOGOUT, //logout and /%6Cogout are all /logout."""
-    p = unquote(raw or "/").lower()
+    """Canonicalize URL paths: bounded percent-decoding, slash/backslash normalization, and dot-segment resolution."""
+    p = raw or "/"
+    for _ in range(3):
+        decoded = unquote(p)
+        if decoded == p:
+            break
+        p = decoded
+    p = p.lower().replace("\\", "/")
     p = re.sub(r"/{2,}", "/", p)
-    return p if p.startswith("/") else "/" + p
+    had_trailing_slash = p.endswith("/") or p.endswith("/.") or p.endswith("/..") or p in (".", "..")
+    if not p.startswith("/"):
+        p = "/" + p
+    p = posixpath.normpath(p)
+    p = re.sub(r"/{2,}", "/", p)
+    if not p.startswith("/"):
+        p = "/" + p
+    if had_trailing_slash and p != "/" and not p.endswith("/"):
+        p += "/"
+    return p
 
 
 def _entry_matches(
@@ -309,19 +328,11 @@ def _entry_matches(
         return False
     if not parsed.path:
         return True
+    norm_path = _normal_path(path)
     if any(c in parsed.path for c in "*?["):
-        return fnmatch.fnmatchcase(path, parsed.path)
-    return path == parsed.path.rstrip("/") or path.startswith(parsed.path.rstrip("/") + "/")
-
-
-def _is_private_or_metadata_ip(host: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(host.strip("[]"))
-        # Anything not on the public internet, CGNAT (100.64/10) and IPv4-mapped forms included.
-        mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
-        return not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global)
-    except ValueError:
-        return False
+        return fnmatch.fnmatchcase(norm_path, parsed.path)
+    e_base = parsed.path.rstrip("/")
+    return norm_path == e_base or norm_path.startswith(e_base + "/")
 
 
 def validate_researcher_alias(
@@ -406,7 +417,7 @@ class ScopeChecker:
         if not h:
             return ScopeDecision(False, "missing hostname")
 
-        if not self.allow_local_fixture and _is_private_or_metadata_ip(h):
+        if not self.allow_local_fixture and is_private_or_metadata_ip(h):
             return ScopeDecision(False, f"private/loopback/metadata IP blocked: {h}")
 
         for pat in METADATA_BLOCKED_HOSTS:
@@ -459,7 +470,7 @@ class ScopeChecker:
         scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme.lower(), parsed.scheme.lower())
         effective_port = _effective_port(scheme, raw_port)
 
-        if not self.allow_local_fixture and _is_private_or_metadata_ip(host):
+        if not self.allow_local_fixture and is_private_or_metadata_ip(host):
             return ScopeDecision(False, f"private/loopback/metadata IP blocked: {host}")
 
         for pat in METADATA_BLOCKED_HOSTS:
@@ -472,13 +483,18 @@ class ScopeChecker:
                     return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
 
         path = _normal_path(parsed.path)
+        path_no_trailing = path.rstrip("/") or "/"
         for ex in self.exclude:
             if _entry_matches(host, path, ex, scheme=scheme, port=effective_port, strip_port=True):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
         for bp in self.blocked_paths:
             norm_bp = _normal_path(bp).rstrip("/") or "/"
-            if fnmatch.fnmatchcase(path, norm_bp) or fnmatch.fnmatchcase(path, bp.lower()):
+            if (
+                fnmatch.fnmatchcase(path, norm_bp)
+                or fnmatch.fnmatchcase(path_no_trailing, norm_bp)
+                or fnmatch.fnmatchcase(path, bp.lower())
+            ):
                 return ScopeDecision(False, f"blocked sensitive/self-lockout path pattern: {bp}", bp)
 
         for inc in self.include:

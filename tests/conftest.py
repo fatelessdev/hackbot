@@ -9,21 +9,37 @@ from hackbot.core.config import HackbotConfig, set_config
 from hackbot.core.models import Program, Target
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_scope_hash, utc_now_iso
+from tests.virtual_pacing import pytest_configure, pytest_terminal_summary  # noqa: F401  (suite hooks)
+
+
+def _cfg_in(root: Path) -> HackbotConfig:
+    return HackbotConfig(
+        repo_root=Path(__file__).resolve().parent.parent,
+        gateway_socket_path=root / "hb.sock",
+        data_dir=root / "data",
+        var_dir=root / "var",
+        work_dir=root / "work",
+        bounty_chrome_dir=root / "bounty-chrome",
+        droid_sessions_dir=root / "droid-sessions",
+        ipc_token_path=root / "ipc-token",
+        discord_webhook_url="",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_default_config(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """The process-default `get_config()` points at a private tmp dir for every test, so code that falls back to it
+    (e.g. `HuntStore(db_path)` without `config=`) can never write the operator's real `var/` (twins, events.jsonl)."""
+    set_config(_cfg_in(tmp_path_factory.mktemp("default-cfg")))
+    try:
+        yield
+    finally:
+        set_config(None)
 
 
 @pytest.fixture()
 def tmp_cfg(tmp_path: Path) -> Iterator[HackbotConfig]:
-    repo_root = Path(__file__).resolve().parent.parent
-    cfg = HackbotConfig(
-        repo_root=repo_root,
-        gateway_socket_path=tmp_path / "hb.sock",
-        data_dir=tmp_path / "data",
-        var_dir=tmp_path / "var",
-        work_dir=tmp_path / "work",
-        bounty_chrome_dir=tmp_path / "bounty-chrome",
-        ipc_token_path=tmp_path / "ipc-token",
-        discord_webhook_url="",
-    )
+    cfg = _cfg_in(tmp_path)
     cfg.ensure_dirs()
     set_config(cfg)
     try:

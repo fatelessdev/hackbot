@@ -47,6 +47,13 @@ _WEB_HUNTER_OPS = _COMMON | {
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
 # `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
+# Synchronous gateway RPC ops that perform rate-limited network requests or heavy I/O and must run on
+# `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
+_NETWORK_SYNC_OPS: frozenset[str] = frozenset({
+    "sweep", "probe", "crawl",
+    "js_mirror", "js_decompile", "js_extract",
+    "oob_new", "oob_poll", "oob_list",
+})
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
 ROLE_OPS: dict[str, frozenset[str]] = {
     "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
@@ -59,9 +66,9 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_broad": _WEB_HUNTER_OPS,
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
+    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
+    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
 }
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
