@@ -561,13 +561,69 @@ class WebSurfaceDriver:
         else:
             restored = "chaining" if any(str(r["role"]) == "chainer" for r in runs) else "scouting"
         orch.store.resume_target_status(target_id, restored, cleared_by="operator")
+
+        # Clear transient 410 watchdog latch and reset prior errored/refused runs to `ended` so
+        # solo (`dispatch_solo_target`) and template-1 (`_can_spawn_web_role`) get a fresh retry budget.
         watchdog_state = getattr(orch, "_web_watchdog_state", None)
-        if isinstance(watchdog_state, dict):
-            for run in runs:
-                rid = str(run["run_id"])
+        retry_after = getattr(orch, "retry_after", None)
+        had_errored_deep = False
+        for run in runs:
+            rid = str(run["run_id"])
+            rstatus = str(run["status"] or "")
+            if rstatus in ("errored", "safety_refusal"):
+                if str(run["role"]) == "web_deep":
+                    had_errored_deep = True
+                orch.store.update_run_status(rid, "ended", ended=True)
+            if isinstance(watchdog_state, dict):
                 st = watchdog_state.get(rid)
                 if isinstance(st, dict) and st.pop("gone_410_paused", None) is not None:
                     orch.store.update_run_sync(rid, watchdog_state_json=json.dumps(st, sort_keys=True, default=str))
+            if isinstance(retry_after, dict) and rid in retry_after:
+                retry_after.pop(rid, None)
+                orch.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
+
+        # Relay variant (`var-08-relay`): restore `relay_state` cleanly so paused/errored waves
+        # relaunch on the next tick instead of immediately re-pausing in `_pause_errored_wave()`.
+        relay_state = orch.store.get_relay_state(target_id)
+        if relay_state is not None:
+            deep_live = orch.store.live_run(target_id, "web_deep")
+            current_wave = int(relay_state["current_wave"] or 0)
+            wave_state = str(relay_state["wave_state"] or "idle")
+            if deep_live is not None:
+                if wave_state == "paused":
+                    orch.store.upsert_relay_state(
+                        target_id,
+                        wave_state="running",
+                        active_run_id=str(deep_live["run_id"]),
+                    )
+            elif current_wave >= 1 and (wave_state == "paused" or had_errored_deep):
+                if current_wave <= 1:
+                    orch.store.upsert_relay_state(
+                        target_id,
+                        current_wave=0,
+                        wave_state="idle",
+                        active_run_id=None,
+                        draining_run_id=None,
+                        draining_reason=None,
+                        wrapup_sent_for_run=None,
+                        wrapup_sent_at=None,
+                        wrapup_trigger=None,
+                    )
+                else:
+                    orch.store.upsert_relay_state(
+                        target_id,
+                        current_wave=current_wave - 1,
+                        wave_state="archived",
+                        active_run_id=None,
+                        draining_run_id=None,
+                        draining_reason="wave_retry",
+                        wrapup_sent_for_run=None,
+                        wrapup_sent_at=None,
+                        wrapup_trigger=None,
+                    )
+            elif current_wave == 0 and wave_state == "paused":
+                orch.store.upsert_relay_state(target_id, wave_state="idle", active_run_id=None)
+
         if restored != "queued":
             for run in orch.store.list_runs(target_id=target_id, status="running"):
                 if run["current_cand_id"] is not None:

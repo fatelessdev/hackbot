@@ -30,7 +30,13 @@ from hackbot.gateway.server import RateAndWafGuard
 from hackbot.runtime import hq
 from hackbot.runtime.orchestrator import Orchestrator
 from hackbot.surfaces.registry import driver_for
-from hackbot.surfaces.web.proxy import WebScopeProxy, proxy_control_socket_path, proxy_control_token_path
+from hackbot.surfaces.web.pipeline import dispatch_web_target
+from hackbot.surfaces.web.proxy import (
+    WebScopeProxy,
+    proxy_control_dir,
+    proxy_control_socket_path,
+    proxy_control_token_path,
+)
 from hackbot.surfaces.web.watchdog import evaluate_web_hunter_steer
 from tests.seed import seed_run, seed_web_target
 
@@ -202,7 +208,7 @@ def test_total_locked_seconds_merges_overlaps_and_session_valid_closes_lockout(
     assert [r["scope_key"] for r in open_sess] == ["user_b"]
 
 
-def test_orchestrator_resume_all_four_surfaces_and_restores_prior_status(
+def test_orchestrator_resume_registered_surfaces_and_targeted_retry(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
     repo = tmp_path / "repo"
@@ -224,7 +230,6 @@ def test_orchestrator_resume_all_four_surfaces_and_restores_prior_status(
         ("tgt_code", "code", "verifying", str(repo)),
         ("tgt_web3", "web3", "scouting", str(repo)),
         ("tgt_web", "web", "chaining", ""),
-        ("tgt_mob", "mobile", "scouting", ""),
     ]
     for tid, surf, init_status, src_path in specs:
         shared = tmp_cfg.work_dir / tid / "shared"
@@ -242,6 +247,10 @@ def test_orchestrator_resume_all_four_surfaces_and_restores_prior_status(
                 updated_at=now,
             )
         )
+
+    # Unregistered Phase-2 mobile surface must not have a shim driver
+    with pytest.raises(KeyError, match="unsupported surface_type"):
+        driver_for("mobile")
 
     ipc = _FakeIpc()
     notified: list[tuple[str, dict[str, Any]]] = []
@@ -265,12 +274,31 @@ def test_orchestrator_resume_all_four_surfaces_and_restores_prior_status(
     assert "paused" not in hb_data
     snap = hq.snapshot(store, tmp_cfg)
     paused_by_id = {row["id"]: row["paused"] for row in snap["targets"]}
+    assert paused_by_id["tgt_code"] == "paused tgt_code"
+    assert paused_by_id["tgt_web3"] == "paused tgt_web3"
     assert paused_by_id["tgt_web"] == "paused tgt_web"
-    assert paused_by_id["tgt_mob"] == "paused tgt_mob"
 
-    # Simulate restart + `hb hq retry`
+    # Simulate restart + targeted `hb hq retry tgt_web` -> resumes ONLY tgt_web
     orch2 = Orchestrator(store, ipc, config=tmp_cfg, follow_hq=True, notifier=lambda *a: None)
-    hq.retry(tmp_cfg)
+    client = hb.HbClient(config=tmp_cfg)
+    client.cap_token = None
+    res_single = hb.dispatch(hb.build_parser().parse_args(["hq", "retry", "tgt_web"]), client, tmp_cfg)
+    assert res_single["ok"] is True and res_single["target"] == "tgt_web"
+    orch2._follow()
+
+    assert store.get_target("tgt_web")["status"] == "chaining"
+    assert store.get_target("tgt_web")["paused_from_status"] is None
+    assert store.list_open_lockouts("tgt_web", kind="paused") == []
+    assert store.get_target("tgt_code")["status"] == "paused"
+    assert store.get_target("tgt_web3")["status"] == "paused"
+
+    # Unknown target_id on `hb hq retry` fails fast
+    with pytest.raises(hb.HbError, match="not found"):
+        hb.dispatch(hb.build_parser().parse_args(["hq", "retry", "tgt_nonexistent"]), client, tmp_cfg)
+
+    # Omitting target_id on `hb hq retry` resumes all remaining paused targets
+    res_all = hb.dispatch(hb.build_parser().parse_args(["hq", "retry"]), client, tmp_cfg)
+    assert res_all["ok"] is True and "retry_target" not in res_all["settings"]
     orch2._follow()
 
     for tid, _surf, expected_status, _src in specs:
@@ -279,6 +307,100 @@ def test_orchestrator_resume_all_four_surfaces_and_restores_prior_status(
         assert t["paused_from_status"] is None
         assert store.list_open_lockouts(tid, kind="paused") == []
         assert tid not in orch2.paused_why
+
+
+def test_web_resume_target_handles_solo_relay_and_template1_cleanly(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    ipc = _FakeIpc()
+
+    # 1. `var-04-solo`: errored web_deep hitting retry cap -> pause -> retry -> fresh web_deep spawned
+    tmp_cfg.web_variant = "var-04-solo"
+    tmp_cfg.max_role_error_retries = 3
+    tid_solo = hq.add_web_target(store, tmp_cfg, handle="solo-resume", urls=["https://solo.example.com"])["target"]
+    store.set_target_status(tid_solo, "scouting")
+    for i in range(3):
+        rid = f"run_solo_err_{i}"
+        seed_run(store, run_id=rid, target_id=tid_solo, role="web_deep")
+        store.update_run_status(rid, "errored", ended=True)
+    orch_solo = Orchestrator(store, ipc, config=tmp_cfg, follow_hq=False, notifier=lambda *a: None)
+    dispatch_web_target(orch_solo, tid_solo)
+    assert store.get_target(tid_solo)["status"] == "paused"
+
+    orch_solo.resume(tid_solo)
+    assert store.get_target(tid_solo)["status"] == "scouting"
+    dispatch_web_target(orch_solo, tid_solo)
+    assert store.get_target(tid_solo)["status"] == "scouting"
+    assert store.live_run(tid_solo, "web_deep") is not None
+
+    # 2. `var-08-relay`: Wave 1 errored -> retry relaunches Wave 1; Wave 2 errored -> retry relaunches Wave 2
+    tmp_cfg.web_variant = "var-08-relay"
+    tmp_cfg.relay_max_waves = 2
+    tid_relay = hq.add_web_target(store, tmp_cfg, handle="relay-resume", urls=["https://relay.example.com"])["target"]
+    store.set_target_status(tid_relay, "scouting")
+    orch_relay = Orchestrator(store, ipc, config=tmp_cfg, follow_hq=False, notifier=lambda *a: None)
+    seed_run(store, run_id="run_w1_err", target_id=tid_relay, role="web_deep")
+    store.update_run_status("run_w1_err", "errored", ended=True)
+    store.upsert_relay_state(
+        tid_relay,
+        current_wave=1,
+        wave_state="paused",
+        active_run_id="run_w1_err",
+    )
+    orch_relay._pause(tid_relay, "relay wave 1 (run_w1_err) ended with status=errored")
+    assert store.get_target(tid_relay)["status"] == "paused"
+
+    orch_relay.resume(tid_relay)
+    assert store.get_target(tid_relay)["status"] == "scouting"
+    dispatch_web_target(orch_relay, tid_relay)
+    w1_live = store.live_run(tid_relay, "web_deep")
+    assert w1_live is not None and int(w1_live["wave"]) == 1
+    assert store.get_target(tid_relay)["status"] == "scouting"
+
+    # Complete Wave 1, fail Wave 2 -> retry relaunches Wave 2 cleanly
+    store.update_run_status(str(w1_live["run_id"]), "done", ended=True)
+    seed_run(store, run_id="run_w2_err", target_id=tid_relay, role="web_deep")
+    store.update_run_status("run_w2_err", "errored", ended=True)
+    store.conn.execute("UPDATE runs SET wave=2 WHERE run_id='run_w2_err'")
+    store.conn.commit()
+    store.upsert_relay_state(
+        tid_relay,
+        current_wave=2,
+        wave_state="paused",
+        active_run_id="run_w2_err",
+    )
+    orch_relay._pause(tid_relay, "relay wave 2 (run_w2_err) ended with status=errored")
+    assert store.get_target(tid_relay)["status"] == "paused"
+
+    orch_relay.resume(tid_relay)
+    assert store.get_target(tid_relay)["status"] == "scouting"
+    dispatch_web_target(orch_relay, tid_relay)
+    w2_live = store.live_run(tid_relay, "web_deep")
+    assert w2_live is not None and int(w2_live["wave"]) == 2
+    assert store.get_target(tid_relay)["status"] == "scouting"
+
+    # 3. `template-1`: errored web_deep hitting retry cap with dossier ready -> retry spawns fresh web_deep
+    tmp_cfg.web_variant = "template-1"
+    tid_t1 = hq.add_web_target(store, tmp_cfg, handle="t1-resume", urls=["https://t1.example.com"])["target"]
+    store.set_target_status(tid_t1, "scouting")
+    shared_t1 = Path(str(store.get_target(tid_t1)["shared_folder"]))
+    shared_t1.mkdir(parents=True, exist_ok=True)
+    (shared_t1 / "surface-dossier.md").write_text("# Surface Dossier\n", encoding="utf-8")
+    seed_run(store, run_id="run_t1_broad", target_id=tid_t1, role="web_broad")
+    store.update_run_status("run_t1_broad", "done", ended=True)
+    for i in range(3):
+        rid = f"run_t1_err_{i}"
+        seed_run(store, run_id=rid, target_id=tid_t1, role="web_deep")
+        store.update_run_status(rid, "errored", ended=True)
+    orch_t1 = Orchestrator(store, ipc, config=tmp_cfg, follow_hq=False, notifier=lambda *a: None)
+    dispatch_web_target(orch_t1, tid_t1)
+    assert store.get_target(tid_t1)["status"] == "paused"
+
+    orch_t1.resume(tid_t1)
+    assert store.get_target(tid_t1)["status"] == "scouting"
+    dispatch_web_target(orch_t1, tid_t1)
+    assert store.get_target(tid_t1)["status"] == "scouting"
+    assert store.live_run(tid_t1, "web_deep") is not None
 
 
 def test_gone_410_breaker_saves_paused_from_status_lockout_and_notifies(
@@ -404,8 +526,10 @@ def test_proxy_control_socket_alerts_and_cli_unfreeze_subsecond(
     store.save_session(tid, "user_a", cookies={"sid": "alice"}, status="valid")
     shared = Path(str(store.get_target(tid)["shared_folder"]))
     shared.mkdir(parents=True, exist_ok=True)
-    # Plant stale socket file to verify stale socket cleanup on start()
-    ctl_path = proxy_control_socket_path(shared)
+    # Plant stale socket file in host-only `cfg.var_dir / "run"` to verify stale socket cleanup on start()
+    ctl_dir = proxy_control_dir(tmp_cfg)
+    ctl_dir.mkdir(parents=True, exist_ok=True)
+    ctl_path = proxy_control_socket_path(tmp_cfg, tid)
     ctl_path.write_text("stale", encoding="utf-8")
 
     alerts: list[tuple[str, dict[str, Any]]] = []
@@ -434,9 +558,13 @@ def test_proxy_control_socket_alerts_and_cli_unfreeze_subsecond(
     try:
         info = holder["info"]
         assert info["control_socket"] == str(ctl_path)
+        assert ctl_path.is_relative_to(tmp_cfg.var_dir / "run")
+        assert stat.S_IMODE(ctl_path.parent.stat().st_mode) == 0o700
         assert ctl_path.is_socket()
         assert stat.S_IMODE(ctl_path.stat().st_mode) == 0o600
+        assert not (shared / "proxy.ctl.sock").exists()
         tok_path = proxy_control_token_path(tmp_cfg, tid)
+        assert tok_path.is_relative_to(tmp_cfg.var_dir / "run")
         assert tok_path.is_file() and stat.S_IMODE(tok_path.stat().st_mode) == 0o600
         # Host-owned proxy state JSON must NOT leak host-only control token (and no proxy.json in shared folder)
         from hackbot.surfaces.web.proxy import proxy_state_path

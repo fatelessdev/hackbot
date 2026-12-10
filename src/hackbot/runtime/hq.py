@@ -84,17 +84,23 @@ def read_settings(cfg: HackbotConfig) -> dict[str, Any]:
         saved = safe_json_loads(settings_path(cfg).read_text(encoding="utf-8"), {})
     if not isinstance(saved, dict):
         saved = {}
-    return {
+    out: dict[str, Any] = {
         "paused": bool(saved.get("paused", True)),  # nothing hunts until the person says so
         "hunting": [str(t) for t in saved.get("hunting", [])],
         "max_parallel": max(1, min(MAX_PARALLEL, int(saved.get("max_parallel", 1)))),
         "auto_submit": bool(saved.get("auto_submit", False)),  # files nothing until the person says so
         "retry": int(saved.get("retry", 0)),  # bumped by "Try again": the loop clears what it paused
     }
+    retry_target = str(saved.get("retry_target") or "").strip()
+    if retry_target:
+        out["retry_target"] = retry_target
+    return out
 
 
 def write_settings(cfg: HackbotConfig, **changes: Any) -> dict[str, Any]:
     now = {**read_settings(cfg), **changes}
+    if not str(now.get("retry_target") or "").strip():
+        now.pop("retry_target", None)
     path = settings_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -667,13 +673,26 @@ def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str,
     return {"ok": True, "settings": write_settings(cfg, auto_submit=on)}
 
 
-def retry(cfg: HackbotConfig) -> dict[str, Any]:
-    """Try again what the loop paused (a target's failed turn) without pausing everything first."""
-    return {"ok": True, "settings": write_settings(cfg, retry=read_settings(cfg)["retry"] + 1)}
+def retry(
+    cfg: HackbotConfig,
+    target_id: str | None = None,
+    *,
+    store: HuntStore | None = None,
+) -> dict[str, Any]:
+    """Resume paused target(s) without pausing everything first. Defaults to all paused targets when `target_id` is omitted."""
+    clean_tid = (target_id or "").strip() or None
+    if clean_tid is not None and store is not None:
+        if store.get_target(clean_tid) is None:
+            raise KeyError(f"target {clean_tid} not found")
+    settings = write_settings(cfg, retry=read_settings(cfg)["retry"] + 1, retry_target=clean_tid)
+    out: dict[str, Any] = {"ok": True, "settings": settings}
+    if clean_tid is not None:
+        out["target"] = clean_tid
+    return out
 
 
 def _proxy_control_call(ctl_socket: Path, payload: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]:
-    """Send a single JSON-line command to `<shared>/proxy.ctl.sock` synchronously and return the parsed reply."""
+    """Send a single JSON-line command to a host-only proxy control socket synchronously and return the parsed reply."""
     import os
 
     if not ctl_socket.exists():
@@ -713,18 +732,15 @@ def _proxy_control_call(ctl_socket: Path, payload: dict[str, Any], *, timeout: f
 
 
 def unfreeze(store: HuntStore, cfg: HackbotConfig, target_id: str, *, host: str | None = None) -> dict[str, Any]:
-    """Synchronously clear WAF freeze(s) on a target's live `WebScopeProxy` via `<shared>/proxy.ctl.sock`."""
+    """Synchronously clear WAF freeze(s) on a target's live `WebScopeProxy` via its host-only control socket."""
+    from hackbot.surfaces.registry import load_surface_module
+
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
-    shared = Path(str(t["shared_folder"]))
-    ctl_path = shared / "proxy.ctl.sock"
-    pjson = cfg.var_dir / "proxies" / f"{target_id}.json"
-    if pjson.is_file():
-        pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
-        if isinstance(pdata, dict) and pdata.get("control_socket"):
-            ctl_path = Path(str(pdata["control_socket"]))
-    tok_path = cfg.var_dir / f"proxy-ctl-{target_id}.token"
+    proxy_mod = load_surface_module("web", "proxy")
+    ctl_path = proxy_mod.proxy_control_socket_path(cfg, target_id)
+    tok_path = proxy_mod.proxy_control_token_path(cfg, target_id)
     if not tok_path.is_file():
         raise ValueError(f"missing host-only proxy control token for {target_id} ({tok_path})")
     token = tok_path.read_text(encoding="utf-8").strip()

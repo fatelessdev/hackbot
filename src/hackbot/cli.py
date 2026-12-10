@@ -307,7 +307,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "log":
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
-            return hq.retry(cfg)
+            return hq.retry(cfg, target_id=args.target, store=store)
         if what == "unfreeze":
             return hq.unfreeze(store, cfg, args.id, host=args.host)
         if what == "retry-filing":
@@ -1179,8 +1179,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start", "retry"):
+    for name in ("show", "log", "pause", "resume", "start"):
         hq_sub.add_parser(name)
+    rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
+    rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
     for name in ("target", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")

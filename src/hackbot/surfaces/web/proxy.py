@@ -645,19 +645,30 @@ def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope
     }
 
 
-def proxy_state_path(cfg: "HackbotConfig", target_id: str) -> Path:
+def _validate_target_id_segment(target_id: str, *, label: str) -> str:
     tid = str(target_id or "").strip()
     if not tid or "/" in tid or "\\" in tid or ".." in tid or tid in (".", ".."):
-        raise ValueError(f"invalid target_id for proxy state: {target_id!r}")
+        raise ValueError(f"invalid target_id for {label}: {target_id!r}")
+    return tid
+
+
+def proxy_state_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    tid = _validate_target_id_segment(target_id, label="proxy state")
     return proxy_state_dir(cfg) / f"{tid}.json"
 
 
-def proxy_control_socket_path(shared_folder: Path) -> Path:
-    return shared_folder / "proxy.ctl.sock"
+def proxy_control_dir(cfg: "HackbotConfig") -> Path:
+    return cfg.var_dir / "run"
+
+
+def proxy_control_socket_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    tid = _validate_target_id_segment(target_id, label="proxy control socket")
+    return proxy_control_dir(cfg) / f"{tid}.proxy.ctl.sock"
 
 
 def proxy_control_token_path(cfg: "HackbotConfig", target_id: str) -> Path:
-    return cfg.var_dir / f"proxy-ctl-{target_id}.token"
+    tid = _validate_target_id_segment(target_id, label="proxy control token")
+    return proxy_control_dir(cfg) / f"{tid}.proxy.ctl.token"
 
 
 # --------------------------------------------------------------------------- WebScopeProxy
@@ -723,7 +734,7 @@ class WebScopeProxy:
         self._server: asyncio.AbstractServer | None = None
         self._ctl_server: asyncio.AbstractServer | None = None
         self._ctl_token: str = ""
-        self.control_socket_path: Path = proxy_control_socket_path(self.shared_folder)
+        self.control_socket_path: Path = proxy_control_socket_path(cfg, target_id)
         self._ctl_token_path: Path = proxy_control_token_path(cfg, target_id)
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
@@ -765,12 +776,14 @@ class WebScopeProxy:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
-        # Bind host-only 0600 Unix control socket at `<shared>/proxy.ctl.sock` with a random token stored
-        # outside sandbox mounts (`cfg.var_dir`) so sandboxed agents cannot unfreeze WAF blocks themselves.
+        # Bind host-only 0600 Unix control socket in 0700 `<var_dir>/run` (outside all bwrap sandbox mounts)
+        # with a host-only 0600 random token so sandboxed agents can neither reach nor unfreeze WAF locks.
+        ctl_dir = proxy_control_dir(self.cfg)
+        ctl_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ctl_dir, 0o700)
         with contextlib.suppress(OSError):
             self.control_socket_path.unlink(missing_ok=True)
         self._ctl_token = secrets.token_hex(24)
-        self._ctl_token_path.parent.mkdir(parents=True, exist_ok=True)
         self._ctl_token_path.write_text(self._ctl_token, encoding="utf-8")
         os.chmod(self._ctl_token_path, 0o600)
         ctl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

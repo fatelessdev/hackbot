@@ -300,7 +300,7 @@ class Orchestrator:
         now = hq.read_settings(self.cfg)
         if now["retry"] != self._retry:
             self._retry = now["retry"]
-            self.resume()
+            self.resume(target_id=now.get("retry_target"))
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
 
@@ -539,9 +539,17 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
-    def resume(self) -> None:
-        """HQ's "Try again": dispatch every paused target through its `SurfaceDriver.resume_target()`."""
-        for t in self.store.list_targets(status="paused"):
+    def resume(self, target_id: str | None = None) -> None:
+        """HQ's "Try again": dispatch paused target(s) through `SurfaceDriver.resume_target()`."""
+        clean_tid = (target_id or "").strip() or None
+        if clean_tid is not None:
+            t = self.store.get_target(clean_tid)
+            if t is None or str(t["status"]) != "paused":
+                return
+            targets = [t]
+        else:
+            targets = self.store.list_targets(status="paused")
+        for t in targets:
             tid = str(t["target_id"])
             surface = str(t["surface_type"])
             driver_for(surface).resume_target(self, tid)
