@@ -174,7 +174,17 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             if not is_silent_noop(method, status, rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
-            handler, target_id, str(run["role"]), actor, method, url, headers, body, resp, burst_meta=burst_meta
+            handler,
+            target_id,
+            str(run["role"]),
+            actor,
+            method,
+            url,
+            headers,
+            body,
+            resp,
+            burst_meta=burst_meta,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
         results.append(
             {
@@ -290,6 +300,7 @@ def _persist_race_flow(
     resp: dict[str, Any],
     *,
     burst_meta: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -329,6 +340,7 @@ def _persist_race_flow(
             entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
             unreliable=0,
+            run_id=run_id,
         )
     )
     return flow_id

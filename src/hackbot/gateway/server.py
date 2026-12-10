@@ -26,7 +26,7 @@ from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
-from hackbot.core.store import HuntStore, validate_actor_profile
+from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.http_pool import (
     CURL_IMPERSONATE,
@@ -481,8 +481,14 @@ class GatewayHandler(V7Ops):
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
         sid = payload.get("session_id")
+        if sid is not None and sid != "":
+            if not isinstance(sid, str) or not is_valid_session_id(sid):
+                log.warning("invalid_session_id op=%s run=%s", op, run["run_id"])
+                return op, None, {"ok": False, "error": "invalid session_id"}
+        else:
+            sid = None
         title = payload.get("session_title")
-        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), str(sid) if sid else None, str(title) if title else None))
+        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), sid, str(title) if title else None))
         if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
             log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
@@ -767,12 +773,12 @@ class GatewayHandler(V7Ops):
         endpoint_429 = False
         if rate_waf == "waf_freeze":
             is_waf = True
-            self._record_waf_freeze(prog, target_id, hop_host, status)
+            self._record_waf_freeze(prog, target_id, hop_host, status, run_id=str(run["run_id"]) if run and run["run_id"] else None)
         elif rate_waf == "endpoint_429":
             ep_outcome, _until = self.guard.trigger_endpoint_429(hop_host, canonical_path_shape(cur_url))
             if ep_outcome == "waf_freeze":
                 is_waf = True
-                self._record_waf_freeze(prog, target_id, hop_host, status)
+                self._record_waf_freeze(prog, target_id, hop_host, status, run_id=str(run["run_id"]) if run and run["run_id"] else None)
             else:
                 endpoint_429 = True
                 self.store.append_event("endpoint_429_cooldown", {"target_id": target_id, "host": hop_host, "path_shape": canonical_path_shape(cur_url)})
@@ -873,6 +879,7 @@ class GatewayHandler(V7Ops):
             entities_json=safe_json_dumps(ent_payload),
             scope_status="in_scope",
             unreliable=1 if is_waf else 0,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
         self.store.insert_observation(obs)
         # Add-On A: passive 0-token cross-actor workflow provenance DAG stitching on qualifying mutations.
@@ -918,7 +925,16 @@ class GatewayHandler(V7Ops):
             receipt.setdefault("signals", []).append(f"SESSION_EXPIRED:{actor}")
         return receipt
 
-    def _record_waf_freeze(self, prog: dict[str, Any], target_id: str, host: str, status: int, *, source: str = "http") -> None:
+    def _record_waf_freeze(
+        self,
+        prog: dict[str, Any],
+        target_id: str,
+        host: str,
+        status: int,
+        *,
+        source: str = "http",
+        run_id: str | None = None,
+    ) -> None:
         self.guard.trigger_waf_freeze(host)
         self.store.insert_fact(
             Fact(
@@ -928,6 +944,7 @@ class GatewayHandler(V7Ops):
                 fact_kind="waf",
                 summary=f"HTTP {status} rate/WAF block on {host} ({source}); host frozen for {self.config.waf_freeze_seconds}s",
                 created_at=utc_now_iso(),
+                run_id=run_id,
             )
         )
         self.store.append_event("waf_freeze", {"host": host, "status": status, "target_id": target_id, "source": source})
@@ -1887,7 +1904,7 @@ class GatewayHandler(V7Ops):
                     "status": r["status"] if "status" in r.keys() else "valid",
                     "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
                     "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-                    "has_jwt": bool(r["jwt_raw"]),
+                    "has_jwt": auth.get("auth_kind") == "jwt",
                     "expires_at": r["expires_at"],
                     "updated_at": r["updated_at"],
                     "auth": auth,
@@ -1938,6 +1955,11 @@ class GatewayHandler(V7Ops):
                 pass
         cookie_names = sorted(cookies.keys())
         header_names = sorted(headers.keys())
+        jp_mod = load_surface_module("web", "jwt_proto")
+        auth_meta = jp_mod.describe_session_auth(
+            {"jwt_raw": jwt_raw, "cookies_json": json.dumps(cookies), "headers_json": json.dumps(headers)}
+        )
+        has_jwt = auth_meta.get("auth_kind") == "jwt"
         self.store.append_event(
             "session_set",
             {
@@ -1946,12 +1968,10 @@ class GatewayHandler(V7Ops):
                 "actor": actor,
                 "cookie_names": cookie_names,
                 "header_names": header_names,
-                "has_jwt": bool(jwt_raw),
+                "has_jwt": has_jwt,
             },
         )
-        jp_mod = load_surface_module("web", "jwt_proto")
-        auth_meta = jp_mod.describe_session_auth({"jwt_raw": jwt_raw, "headers_json": json.dumps(headers)})
-        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, bool(jwt_raw))
+        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, has_jwt)
         return {
             "ok": True,
             "target_id": tid,
@@ -1959,10 +1979,10 @@ class GatewayHandler(V7Ops):
             "status": "valid",
             "cookie_names": cookie_names,
             "header_names": header_names,
-            "has_jwt": bool(jwt_raw),
+            "has_jwt": has_jwt,
             **(
                 {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
-                if auth_meta.get("auth_kind") == "jwt"
+                if has_jwt
                 else {}
             ),
         }

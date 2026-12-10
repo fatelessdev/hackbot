@@ -413,3 +413,141 @@ def test_hq_plugin_paused_banner_offers_resume_all_before_other_holds() -> None:
     resume = banner[banner.index("if hq_paused") :]
     assert 'label = "Resume all"' in resume.split("elseif stopped", 1)[0]
     assert 'act("pause", { "hq", "resume" })' in resume.split("elseif stopped", 1)[0]
+
+
+def test_hq_snapshot_emits_persistent_code_git_readiness_warning_until_commit(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import subprocess
+
+    repo = tmp_path / "plain-code"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+    added = hq.add_target(store, tmp_cfg, repo, "plain-code")
+    assert "warning" in added and "No git repository" in added["warning"]
+
+    snap = hq.snapshot(store, tmp_cfg)
+    (row,) = [t for t in snap["targets"] if t["id"] == added["target"]]
+    assert row["warning"] and "No git repository" in row["warning"]
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    snap_init = hq.snapshot(store, tmp_cfg)
+    (row_init,) = [t for t in snap_init["targets"] if t["id"] == added["target"]]
+    assert row_init["warning"] and "no commits" in row_init["warning"].lower()
+
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
+
+    snap_ready = hq.snapshot(store, tmp_cfg)
+    (row_ready,) = [t for t in snap_ready["targets"] if t["id"] == added["target"]]
+    assert row_ready["warning"] is None
+
+
+def test_hq_snapshot_emits_web_anti_ai_readiness_warnings_and_catalog_flow(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web import intake
+
+    def fake_fetcher(plat: str, _url: str) -> list[dict]:
+        if plat == "yeswehack":
+            return [
+                {
+                    "slug": "acme-allowed",
+                    "name": "Acme Allowed",
+                    "max_bounty": 5000,
+                    "policy": "AI tools are allowed for testing.",
+                    "targets": {"in_scope": ["https://app.acme.example"]},
+                },
+                {
+                    "slug": "acme-restricted",
+                    "name": "Acme Restricted",
+                    "max_bounty": 3000,
+                    "policy": "Researchers must disclose AI usage in reports.",
+                    "targets": {"in_scope": ["https://labs.acme.example"]},
+                },
+                {
+                    "slug": "acme-unknown",
+                    "name": "Acme Unknown",
+                    "max_bounty": 1000,
+                    "policy": "Standard bug bounty scope.",
+                    "targets": {"in_scope": ["https://pay.acme.example"]},
+                },
+                {
+                    "slug": "acme-prohibited",
+                    "name": "Acme Prohibited",
+                    "max_bounty": 2000,
+                    "policy": "AI generated reports are strictly prohibited.",
+                    "targets": {"in_scope": ["https://legacy.acme.example"]},
+                },
+            ]
+        return []
+
+    synced = intake.sync_catalog(tmp_cfg, fetcher=fake_fetcher, platforms=("yeswehack",))
+    assert synced["ok"] is True
+
+    search = intake.search_catalog(tmp_cfg, query="acme", platform="yeswehack", bounty_only=True)
+    assert search["ok"] is True and search["stale"] is False
+    by_handle = {p["handle"]: p for p in search["programs"]}
+    assert by_handle["acme-allowed"]["anti_ai_status"] == "allowed"
+    assert by_handle["acme-restricted"]["anti_ai_status"] == "restricted"
+    assert by_handle["acme-unknown"]["anti_ai_status"] == "unknown"
+    assert by_handle["acme-prohibited"]["anti_ai_status"] == "prohibited"
+
+    res_allowed = hq.add_web_target(store, tmp_cfg, from_catalog="acme-allowed", platform="yeswehack")
+    assert "warnings" not in res_allowed
+
+    res_restricted = hq.add_web_target(store, tmp_cfg, from_catalog="acme-restricted", platform="yeswehack")
+    assert any("anti_ai_status=restricted" in w for w in res_restricted["warnings"])
+
+    res_unknown = hq.add_web_target(store, tmp_cfg, from_catalog="acme-unknown", platform="yeswehack")
+    assert any("anti_ai_status=unknown" in w for w in res_unknown["warnings"])
+
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.add_web_target(store, tmp_cfg, from_catalog="acme-prohibited", platform="yeswehack")
+
+    snap = hq.snapshot(store, tmp_cfg)
+    rows = {t["id"]: t for t in snap["targets"]}
+    assert rows["tgt_acme-allowed"]["warning"] is None
+    assert rows["tgt_acme-restricted"]["warning"] and "restricted" in rows["tgt_acme-restricted"]["warning"]
+    assert rows["tgt_acme-unknown"]["warning"] and "unknown" in rows["tgt_acme-unknown"]["warning"]
+
+    # Host-only enforcement for hb intake search/sync
+    client = hb.HbClient(config=tmp_cfg)
+    client.cap_token = "hb_worker"
+    for argv in (["intake", "sync"], ["intake", "search"]):
+        with pytest.raises(hb.HbError, match="host"):
+            hb.dispatch(hb.build_parser().parse_args(argv), client, tmp_cfg)
+
+
+
+def test_catalog_picker_rows_carry_policy_evidence_and_adds_show_every_warning(tmp_cfg: HackbotConfig) -> None:
+    from hackbot.surfaces.web import intake
+
+    def fetcher(plat: str, _url: str) -> list[dict]:
+        return [
+            {
+                "slug": "acme-restricted",
+                "name": "Acme Restricted",
+                "max_bounty": 3000,
+                "url": "https://yeswehack.com/programs/acme-restricted",
+                "policy": "Researchers must disclose AI usage in reports.",
+                "targets": {"in_scope": ["https://labs.acme.example"]},
+            }
+        ] if plat == "yeswehack" else []
+
+    intake.sync_catalog(tmp_cfg, fetcher=fetcher, platforms=("yeswehack",))
+    (row,) = intake.search_catalog(tmp_cfg, query="acme", platform="yeswehack")["programs"]
+    assert row["anti_ai_status"] == "restricted"
+    assert row["anti_ai_hits"], row
+    assert row["url"] == "https://yeswehack.com/programs/acme-restricted"
+
+    plugin = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin / "init.luau").read_text(encoding="utf-8")
+    on_added = init_luau[init_luau.index("local function on_added(d: any)") :]
+    on_added = on_added[: on_added.index("\n\tend\n")]
+    assert "d.warnings" in on_added and "d.warning" in on_added
+    add_luau = (plugin / "add_target.luau").read_text(encoding="utf-8")
+    assert "p.anti_ai_hits" in add_luau and "p.url" in add_luau
