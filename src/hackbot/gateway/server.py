@@ -898,6 +898,7 @@ class GatewayHandler(V7Ops):
         flow_id = new_ulid("flow_")
         self.config.flows_dir.mkdir(parents=True, exist_ok=True)
         flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
+        sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS}
         with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
             gz.write(
                 json.dumps(
@@ -906,7 +907,7 @@ class GatewayHandler(V7Ops):
                         "method": method.upper(),
                         "actor": actor,
                         "request_body": body,
-                        "request_headers": {k: v for k, v in (extra_headers or {}).items() if k.lower() not in _CREDENTIAL_HEADERS},
+                        "request_headers": sanitized_req_headers,
                         **resp,
                         "elapsed_ms": elapsed_ms,
                         "final_url": cur_url,
@@ -967,6 +968,10 @@ class GatewayHandler(V7Ops):
                 status=status,
                 url=cur_url,
                 request_body=body,
+                flow_id=flow_id,
+                path_shape=obs.path_shape,
+                request_headers=sanitized_req_headers,
+                auto_ids=auto_ids,
             )
         except Exception:
             pass

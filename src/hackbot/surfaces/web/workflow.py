@@ -14,11 +14,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import gzip
 import json
 from pathlib import Path
+import threading
 from typing import Any, Callable
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
 
 from hackbot.core.models import Fact
 from hackbot.core.store import HuntStore
@@ -30,6 +33,58 @@ from hackbot.surfaces.web.sweep import receipt_body
 CallerFn = Callable[[str, str, str, Any], dict[str, Any]]
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _TRIVIAL_ID_VALUES = frozenset({"0", "1", "true", "false", "null", "none", "ok", "yes", "no"})
+
+_STEP_CACHE_MAX_BUCKETS = 128
+_STEP_CACHE_MIN_ENTRIES = 64
+_STEP_CACHE_LOCK = threading.Lock()
+_STEP_CACHE: WeakKeyDictionary[
+    HuntStore,
+    OrderedDict[tuple[str, str], OrderedDict[str, dict[str, Any] | None]],
+] = WeakKeyDictionary()
+
+
+def _cache_get(store: HuntStore, target_id: str, actor: str, flow_id: str) -> tuple[bool, dict[str, Any] | None]:
+    with _STEP_CACHE_LOCK:
+        store_buckets = _STEP_CACHE.get(store)
+        if store_buckets is None:
+            return False, None
+        key = (target_id, actor)
+        bucket = store_buckets.get(key)
+        if bucket is None or flow_id not in bucket:
+            return False, None
+        store_buckets.move_to_end(key)
+        bucket.move_to_end(flow_id)
+        return True, bucket[flow_id]
+
+
+def _cache_put(
+    store: HuntStore,
+    target_id: str,
+    actor: str,
+    flow_id: str,
+    entry: dict[str, Any] | None,
+    *,
+    max_entries: int = _STEP_CACHE_MIN_ENTRIES,
+) -> None:
+    cap = max(max_entries, _STEP_CACHE_MIN_ENTRIES)
+    with _STEP_CACHE_LOCK:
+        store_buckets = _STEP_CACHE.get(store)
+        if store_buckets is None:
+            store_buckets = OrderedDict()
+            _STEP_CACHE[store] = store_buckets
+        key = (target_id, actor)
+        bucket = store_buckets.get(key)
+        if bucket is None:
+            bucket = OrderedDict()
+            store_buckets[key] = bucket
+            while len(store_buckets) > _STEP_CACHE_MAX_BUCKETS:
+                store_buckets.popitem(last=False)
+        else:
+            store_buckets.move_to_end(key)
+        bucket[flow_id] = entry
+        bucket.move_to_end(flow_id)
+        while len(bucket) > cap:
+            bucket.popitem(last=False)
 
 
 def _is_self_lockout_url(url: str) -> bool:
@@ -114,36 +169,60 @@ def _derive_readback_url(step1_url: str, step_last_url: str, resource_id: str) -
 def stitch_from_observations(store: HuntStore, target_id: str, actor: str, *, window: int = 25) -> list[str]:
     """Passively inspect recent 2xx state-changing observations for `(target_id, actor)` and
     stitch any ID-chained multi-step sequence (`len >= 2`) into SQLite `workflows`."""
+    if window <= 0:
+        return []
     rows = store.conn.execute(
         """
-        SELECT * FROM observations
+        SELECT flow_id, host, method, path_shape, status, flow_file_ref, entities_json
+        FROM observations
         WHERE target_id=? AND actor_profile=? AND status >= 200 AND status < 300
-        ORDER BY ts ASC
+          AND UPPER(method) IN ('POST', 'PUT', 'PATCH', 'DELETE')
+        ORDER BY ts DESC, rowid DESC
+        LIMIT ?
         """,
-        (target_id, actor),
+        (target_id, actor, int(window)),
     ).fetchall()
-    recent = rows[-window:]
+    recent = list(reversed(rows))
+    cache_cap = max(int(window) * 2, _STEP_CACHE_MIN_ENTRIES)
     candidates: list[dict[str, Any]] = []
     for r in recent:
-        raw = _load_flow_raw(r["flow_file_ref"])
-        url = str(raw.get("url") or f"https://{r['host']}{r['path_shape']}")
+        flow_id = str(r["flow_id"])
         method = str(r["method"]).upper()
-        req_body = raw.get("request_body")
-        req_headers = raw.get("request_headers") or {}
-        if _is_self_lockout_url(url) or not _is_state_changing(method, req_body if isinstance(req_body, str) else None):
-            continue
-        ent = safe_json_loads(r["entities_json"], {})
-        auto_ids = _meaningful_ids(ent.get("auto_ids") if isinstance(ent, dict) else [])
-        candidates.append(
-            {
-                "flow_id": str(r["flow_id"]),
-                "method": method,
+        hit, cached = _cache_get(store, target_id, actor, flow_id)
+        if not hit:
+            raw = _load_flow_raw(r["flow_file_ref"])
+            url = str(raw.get("url") or f"https://{r['host']}{r['path_shape']}")
+            req_body = raw.get("request_body")
+            req_headers = raw.get("request_headers") or {}
+            if _is_self_lockout_url(url) or not _is_state_changing(method, req_body if isinstance(req_body, str) else None):
+                _cache_put(store, target_id, actor, flow_id, None, max_entries=cache_cap)
+                continue
+            ent = safe_json_loads(r["entities_json"], {})
+            auto_ids = _meaningful_ids(ent.get("auto_ids") if isinstance(ent, dict) else [])
+            cached = {
                 "url": url,
                 "path_shape": str(r["path_shape"]),
                 "request_body": req_body,
-                "request_headers": req_headers,
-                "status": int(r["status"]),
+                "request_headers": dict(req_headers) if isinstance(req_headers, dict) else {},
                 "produced_ids": auto_ids,
+            }
+            _cache_put(store, target_id, actor, flow_id, cached, max_entries=cache_cap)
+        if cached is None:
+            continue
+        produced_ids = cached["produced_ids"]
+        if produced_ids is None:
+            ent = safe_json_loads(r["entities_json"], {})
+            produced_ids = _meaningful_ids(ent.get("auto_ids") if isinstance(ent, dict) else [])
+        candidates.append(
+            {
+                "flow_id": flow_id,
+                "method": method,
+                "url": cached["url"],
+                "path_shape": cached.get("path_shape") or str(r["path_shape"]),
+                "request_body": cached["request_body"],
+                "request_headers": cached["request_headers"],
+                "status": int(r["status"]),
+                "produced_ids": produced_ids,
             }
         )
 
@@ -224,12 +303,32 @@ def record_step_and_stitch(
     status: int,
     url: str,
     request_body: str | None,
+    flow_id: str | None = None,
+    path_shape: str | None = None,
+    request_headers: dict[str, Any] | None = None,
+    auto_ids: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Passive hook invoked after a 2xx state-changing request lands in SQLite observations."""
     if not (200 <= status < 300):
         return []
     if _is_self_lockout_url(url) or not _is_state_changing(method, request_body):
+        if flow_id:
+            _cache_put(store, target_id, actor, flow_id, None)
         return []
+    if flow_id:
+        _cache_put(
+            store,
+            target_id,
+            actor,
+            flow_id,
+            {
+                "url": url,
+                "path_shape": path_shape,
+                "request_body": request_body,
+                "request_headers": dict(request_headers) if isinstance(request_headers, dict) else {},
+                "produced_ids": _meaningful_ids(auto_ids) if auto_ids is not None else None,
+            },
+        )
     return stitch_from_observations(store, target_id, actor)
 
 
