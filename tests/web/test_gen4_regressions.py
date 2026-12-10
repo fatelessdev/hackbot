@@ -2812,7 +2812,8 @@ def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_de
     from hackbot.surfaces.web import watchdog as web_wd
     from hackbot.surfaces.web.proxy import WebScopeProxy
 
-    tid, tok = _seed_target_and_run(store, tmp_cfg, "http://127.0.0.1/", run_id="run_t60")
+    # Host-only scope (any port): the echo server's ephemeral port is bound later in this test.
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "127.0.0.1", run_id="run_t60")
     gw = GatewayHandler(store, config=tmp_cfg)
 
     # 1. Live loopback WebScopeProxy X-HB-Note check when X-HB-Actor: unauth strips manual Cookie

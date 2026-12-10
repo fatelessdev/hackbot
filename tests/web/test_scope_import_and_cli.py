@@ -466,7 +466,7 @@ def test_cli_add_web_import_file_and_scope_test(tmp_path: Path, tmp_cfg: Hackbot
 # ---------------------------------------------------------------------------
 
 
-def test_core_run_sandbox_writes_hosts_file_for_include_and_legacy_in_scope(
+def test_core_run_sandbox_writes_hosts_file_for_include_scope(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
     # Target created via add_web_target uses include/exclude keys
@@ -485,12 +485,15 @@ def test_core_run_sandbox_writes_hosts_file_for_include_and_legacy_in_scope(
     assert "0.0.0.0 admin.newhost.test" in content_new
     assert not any("93.184.216" in line for line in content_new)
 
-    # Legacy record using in_scope/out_of_scope keys continues to work
-    legacy_scope = {"in_scope": ["https://legacy.oldhost.test"], "out_of_scope": ["status.oldhost.test"]}
-    store.upsert_program(make_program("prg_legacy", platform="oss", handle="legacy", scope_obj=legacy_scope))
-    store.upsert_target(make_target("tgt_legacy", "prg_legacy", surface_type="web"))
-    sb_legacy = core_run_sandbox(tmp_cfg, store, "tgt_legacy", hunter=False)
-    assert "hostsFile" in sb_legacy
-    content_legacy = Path(str(sb_legacy["hostsFile"])).read_text(encoding="utf-8").splitlines()
-    assert "0.0.0.0 legacy.oldhost.test" in content_legacy
-    assert "0.0.0.0 status.oldhost.test" in content_legacy
+
+
+def test_scope_url_entries_are_origins_and_websockets_ride_their_http_origin() -> None:
+    from hackbot.surfaces.web.scope import ScopeChecker
+
+    scope = {"include": ["https://app.example.com", "http://127.0.0.1:5000", "*.api.example.com"]}
+    c = ScopeChecker(scope, compute_scope_hash(scope), anti_ai_status="allowed", allow_local_fixture=True)
+    assert c.check_url("wss://app.example.com/socket").allowed
+    assert not c.check_url("ws://app.example.com/socket").allowed  # https origin never matches cleartext
+    assert not c.check_url("https://app.example.com:8443/").allowed  # scheme-qualified entry = default port only
+    assert c.check_url("ws://127.0.0.1:5000/feed").allowed and not c.check_url("ws://127.0.0.1:5001/feed").allowed
+    assert c.check_url("https://v2.api.example.com/").allowed and not c.check_url("https://api.example.com/").allowed

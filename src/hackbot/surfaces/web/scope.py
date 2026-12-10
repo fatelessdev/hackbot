@@ -455,7 +455,8 @@ class ScopeChecker:
             return ScopeDecision(False, f"invalid URL port: {exc}")
         if raw_port is not None and (raw_port < 1 or raw_port > 65535):
             return ScopeDecision(False, f"invalid URL port: {raw_port}")
-        scheme = parsed.scheme.lower()
+        # A WebSocket upgrade rides its HTTP(S) origin: `ws`/`wss` match `http`/`https` scope entries (same default ports).
+        scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme.lower(), parsed.scheme.lower())
         effective_port = _effective_port(scheme, raw_port)
 
         if not self.allow_local_fixture and _is_private_or_metadata_ip(host):
