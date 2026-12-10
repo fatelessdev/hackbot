@@ -379,26 +379,33 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         surface = str(t["surface_type"])
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
+            run_id = str(getattr(args, "run_id", None) or "").strip() or None
             sock_env = os.environ.get("HACKBOT_SOCKET")
-            sock_to_check: Path | None = (
+            sock_to_check: Path = (
                 Path(args.socket)
                 if getattr(args, "socket", None)
-                else (
-                    Path(sock_env)
-                    if sock_env
-                    else (cfg.gateway_socket_path if cfg.gateway_socket_path.exists() else None)
-                )
+                else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
             )
-            if sock_to_check is not None:
-                web_cov = load_surface_module("web", "coverage")
-                if not web_cov.is_gateway_socket_alive(sock_to_check):
-                    store.append_event(
-                        "web_coverage_gateway_down",
-                        {"target_id": args.target, "surface": surface, "role": role, "socket": str(sock_to_check)},
-                    )
-                    return None
+            web_cov = load_surface_module("web", "coverage")
+            if not web_cov.is_gateway_socket_alive(sock_to_check):
+                store.append_event(
+                    "web_coverage_gateway_down",
+                    {
+                        "target_id": args.target,
+                        "surface": surface,
+                        "role": role,
+                        "run_id": run_id,
+                        "socket": str(sock_to_check),
+                    },
+                )
+                return None
             result = driver_for(surface).coverage_check(
-                cfg, store, args.target, role=role, transcript_path=hook.get("transcript_path")
+                cfg,
+                store,
+                args.target,
+                role=role,
+                run_id=run_id,
+                transcript_path=hook.get("transcript_path"),
             )
             if result.get("block"):
                 store.append_event(
@@ -407,6 +414,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                         "target_id": args.target,
                         "surface": surface,
                         "role": role,
+                        "run_id": run_id,
                         "unread": len(result.get("unread") or []),
                         "open_todos": len(result.get("open_todos") or []),
                     },
@@ -421,6 +429,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                     "target_id": args.target,
                     "surface": surface,
                     "role": role,
+                    "run_id": run_id,
                     "unread": len(result.get("unread") or []),
                     "open_todos": len(result.get("open_todos") or []),
                 },
@@ -1402,7 +1411,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     ch = _add("coverage-hook", help="Surface-aware coverage stop hook (host only; reads Droid's hook JSON on stdin)")
     ch.add_argument("--target", required=True)
-    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad) for per-role stop state")
+    ch.add_argument("--role", default=None, help="Optional web hunter role (e.g. web_deep, web_broad)")
+    ch.add_argument("--run-id", dest="run_id", default=None, help="Active run ID for run-scoped stop state and budget lookup")
 
     # static (host-run, sandboxed, serialized)
     sa = _add("static", help="Run a host-sandboxed static analyzer over a workspace subpath")

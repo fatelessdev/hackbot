@@ -946,6 +946,22 @@
 
 ---
 
+## Turn 68 — Budget-Aware, Progress-Gated, Run-Scoped Web Coverage State Machine & Unlimited-Budget Watchdog Fix
+- **Primary Evidence:**
+  1. Web hunters routinely exited 20–35m early on Stop #2 (`surfaces/web/coverage.py`) because the legacy gate unconditionally allowed exit on `stops >= 2`, keyed stop files by `role` (colliding across retries/waves), selected `runs[-1]` (oldest run) in `_remaining_hunt_minutes`, and treated 1 non-recon hit as route-group exhaustion.
+  2. `cli.py:_coverage_hook` skipped `is_gateway_socket_alive` whenever `GatewayServer.stop` unlinked `cfg.gateway_socket_path`; `evaluate_web_coverage` ignored `targets.status in ("paused", "captcha_paused", "done")` (conflicting with 410-gone pauses) and allowed auxiliary roles (`cartographer`, `web_broad`) to stamp target-global `targets.scout_ended_at`.
+  3. `surfaces/web/watchdog.py` coerced `resolve_hunt_budget_minutes(cfg)` with `or 240`, triggering spurious `low_budget_checkpoint` steers on unlimited hunts (`max_hunt_minutes <= 0`).
+- **Changes Applied (Zero Fallbacks, Full-Stack Parity):**
+  1. Propagated `--run-id <run_id>` from `coverage_hook_command()` (`runner.py`) through `hb coverage-hook` (`cli.py`) and `WebSurfaceDriver.coverage_check()` (`surfaces/web/driver.py`) into `evaluate_web_coverage()`.
+  2. Replaced role-keyed `state_path(..., role=...)` with run-keyed `state_path(..., run_id=...)` (`web-coverage-{target_id}-{run_id}.json`), removed obsolete `reset_coverage_for_next_wave()` from `variants/relay.py`, and fixed `_remaining_hunt_minutes()` to resolve `run_id` -> `live_run` -> `runs[0]` (newest-first).
+  3. Replaced binary Stop #1 / Stop #2 logic with a budget-aware (`EXIT_BUDGET_FLOOR_MINUTES = 10.0`), progress-gated (`observations`, `inspected_flows`, `candidates`, `facts`; `MAX_ZERO_PROGRESS_STOPS = 1`) state machine requiring `MIN_ROUTE_GROUP_PROBES = 2` hits above the budget floor, failing open on `paused`/`captcha_paused`/`done` targets without mutating state or `scout_ended_at`, and blocking auxiliary roles from stamping `scout_ended_at` while `web_deep` is incomplete.
+  4. Fixed `cli.py` dead-socket guard to always probe `args.socket` / `HACKBOT_SOCKET` / `cfg.gateway_socket_path` even when unlinked, and removed the `or 240` fallback in `watchdog.py` so `low_budget_checkpoint` is disabled on unlimited hunts.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/web/test_budget_aware_coverage.py`, `tests/web/test_web_coverage_watchdog_actors.py`, `tests/web/test_turn64_bounty_hardening.py`, `tests/web/test_variant_08_relay.py`, `tests/web/test_pipeline_web.py`, `tests/web/test_template0_v8_upgrades.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` all pass with zero regressions.
+  - **FAIL:** Any red test, any legacy role-keyed stop path remaining, any `runs[-1]` budget lookup, any `low_budget_checkpoint` on `max_hunt_minutes == 0`, or any boundary/spec-parity violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

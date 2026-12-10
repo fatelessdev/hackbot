@@ -196,13 +196,6 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
     return moved
 
 
-def reset_coverage_for_next_wave(cfg: "HackbotConfig", target_id: str) -> None:
-    """Give the incoming relay wave its own fresh Stop #1 coverage safety net."""
-    sp = coverage.state_path(cfg.var_dir, target_id, role="web_deep")
-    if sp.is_file():
-        sp.unlink()
-
-
 def compile_unanchored_handoff(
     store: "HuntStore",
     cfg: "HackbotConfig",
@@ -385,7 +378,6 @@ def _launch_wave(
             budget_m=budget_m,
         )
         archive_wave_notes(orch.cfg, target_id, wave - 1)
-        reset_coverage_for_next_wave(orch.cfg, target_id)
 
     state["current_wave"] = wave
     state["wrapup_sent_for_run"] = None

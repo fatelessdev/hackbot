@@ -2084,9 +2084,9 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
         + "\n",
         encoding="utf-8",
     )
-    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", transcript_path=outage_tp)
+    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", run_id="run_t55_hunter", transcript_path=outage_tp)
     assert cov_res["block"] is False and cov_res.get("skipped_provider_error") is True
-    assert not web_cov.state_path(tmp_cfg.var_dir, tid, role="web_deep").exists()
+    assert not web_cov.state_path(tmp_cfg.var_dir, tid, run_id="run_t55_hunter").exists()
     assert store.get_target(tid)["scout_ended_at"] is None
 
     # 4. turn_errors scopes strictly to assistant entries AFTER the last user message
