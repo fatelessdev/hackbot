@@ -447,16 +447,20 @@ def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore,
     for argv in (
         ["hq", "reopen", str(cand)],
         ["hq", "bulk", "hold", str(cand)],
-        ["hq", "edit", str(cand), "--title", "x"],
+        ["hq", "edit-report", str(cand), "--title", "x"],
         ["hq", "resume-captcha", str(cand)],
         ["hq", "export", str(cand), "--format", "sarif"],
     ):
         with pytest.raises(hb.HbError, match="not available to agents"):
             hb.dispatch(parser.parse_args(argv), worker, tmp_cfg)
 
+    # Zero backward-compat shim: `hb hq edit` must stay free for target editing (#10)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["hq", "edit", str(cand), "--title", "x"])
+
     host = hb.HbClient(config=tmp_cfg)
     host.cap_token = None
-    assert hb.dispatch(parser.parse_args(["hq", "edit", str(cand), "--title", "CLI Edited"]), host, tmp_cfg)["title"] == "CLI Edited"
+    assert hb.dispatch(parser.parse_args(["hq", "edit-report", str(cand), "--title", "CLI Edited"]), host, tmp_cfg)["title"] == "CLI Edited"
     assert hb.dispatch(parser.parse_args(["hq", "export", str(cand), "--format", "sarif"]), host, tmp_cfg)["sarif"]["version"] == "2.1.0"
     assert hb.dispatch(parser.parse_args(["hq", "bulk", "dismiss", str(cand), "--reason", "cli bulk"]), host, tmp_cfg)["updated"] == [cand]
     assert hb.dispatch(parser.parse_args(["hq", "reopen", str(cand)]), host, tmp_cfg)["operator_status"] == "pending"
@@ -471,23 +475,17 @@ def test_hq_plugin_luau_wiring_and_minimal_permissions() -> None:
     assert manifest["commands"] == ["hb"]
 
     parts = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
-    assert '{ key = "held", one = "held" }' in parts
-    assert "held = M.STUCK" in parts
-
-    init_src = (plugin_dir / "init.luau").read_text(encoding="utf-8")
-    assert "held = w.held or 0" in init_src
-    assert '{ w.held or 0, "held" }' in init_src
-
-    running_src = (plugin_dir / "running.luau").read_text(encoding="utf-8")
-    assert 'number("Held"' in running_src and 'week("held")' in running_src
+    assert "function M.severity_tone" in parts
 
     target_src = (plugin_dir / "target.luau").read_text(encoding="utf-8")
     for token in ("hackbot-hq-search", "hackbot-hq-bulk-hold", "hackbot-hq-bulk-dismiss", "hackbot-hq-bulk-export", '"bulk"', '"export"', "P.severity_tone"):
         assert token in target_src
 
     finding_src = (plugin_dir / "finding.luau").read_text(encoding="utf-8")
-    for token in ('require("@ds/text_area")', 'require("@ds/text_field")', "hackbot-hq-edit-report", "hackbot-hq-reopen", "hackbot-hq-resume-captcha", '"resume-captcha"', '"reopen"', '"edit"', '"export"'):
+    for token in ('require("@ds/text_area")', 'require("@ds/text_field")', "hackbot-hq-edit-report", "hackbot-hq-reopen", "hackbot-hq-resume-captcha", '"resume-captcha"', '"reopen"', '"edit-report"', '"export"'):
         assert token in finding_src
+    assert '{ "hq", "edit",' not in finding_src
+    assert 'local text = `# {r.title}' not in finding_src
 
 
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

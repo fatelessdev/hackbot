@@ -284,10 +284,10 @@ return function(zeron: any, hb: any, P: any): any
 											id = "hackbot-hq-edit-save",
 											tone = "primary",
 											size = "sm",
-											busy = is_busy("edit"),
+											busy = is_busy("edit-report"),
 											on_click = function()
 												if string.match(edit_title:peek(), "%S") and string.match(edit_md:peek(), "%S") then
-													act({ "hq", "edit", tostring(f.id), "--title", edit_title:peek(), "--markdown", edit_md:peek() }, function()
+													act({ "hq", "edit-report", tostring(f.id), "--title", edit_title:peek(), "--markdown", edit_md:peek() }, function()
 														editing:set(false)
 														zeron.toast("Report saved")
 													end)
@@ -322,7 +322,7 @@ return function(zeron: any, hb: any, P: any): any
 			local is_stopped = r.filing.state == "stopped"
 			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
 			local can_reopen = is_approved or r.operator == "dismissed"
-			local can_retry = not is_filed and r.operator ~= "dismissed" and (is_stopped or r.operator == "captcha_paused")
+			local can_retry = not is_filed and r.operator ~= "dismissed" and r.operator ~= "captcha_paused" and is_stopped
 			local interrupted = is_stopped and string.find(r.filing.words or "", "Filing started and didn't finish", 1, true) ~= nil
 			local function said(): string
 				local now = d:get()
@@ -385,10 +385,12 @@ return function(zeron: any, hb: any, P: any): any
 					id = "hackbot-hq-copy",
 					tone = "secondary",
 					size = "sm",
+					busy = is_busy("export"),
 					on_click = function()
-						local text = `# {r.title}\n\n{r.markdown}\n`
-						local copied = pcall(ui.clipboard.write, text)
-						zeron.toast(if copied then "Report copied." else "The clipboard didn't take it")
+						act({ "hq", "export", tostring(f.id), "--format", "markdown" }, function(data: any)
+							local copied = pcall(ui.clipboard.write, data.content)
+							zeron.toast(if copied then "Redacted report copied." else "The clipboard didn't take it")
+						end)
 					end,
 				})
 			elseif open then

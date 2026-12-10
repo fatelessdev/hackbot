@@ -1393,6 +1393,22 @@
   - **PASS:** (1) `tests/gateway/test_gateway_web.py`, `tests/gateway/test_http_pool.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full sandbox-compatible `pytest` suites pass with zero failures; (2) reproduction benchmark confirms `status` drops from `1771.56 ms` to `1.51 ms` during 4 concurrent 3-actor sweeps and from `1236.09 ms` to `0.95 ms` during 4 concurrent 2-page crawls with `0` leaked `hb-fast`/`hb-network` threads after `close()`; (3) `git grep _sync_worker src/` returns `0` hits.
   - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
 
+## Turn 69 — Hackbot HQ Triage Overhaul (`hb hq edit-report`, Bulk Triage, Reopen, CAPTCHA Resume & Redacted Multi-Format/SARIF Export, PR #23)
+- **Primary Evidence:** `src/hackbot/core/store.py`, `src/hackbot/runtime/gate.py`, `src/hackbot/runtime/hq.py`, `src/hackbot/cli.py`, `hq-plugin/{parts,target,finding}.luau`, `tests/runtime/{test_gate,test_hq}.py`.
+- **Changes Applied (Zero Fallbacks, Clean Deduplication With `latest`):**
+  1. **Host-Only CLI & Runtime (`cli.py`, `runtime/hq.py`, `runtime/gate.py`, `core/store.py`):**
+     - Added `severity` to `_candidate_row` (from report or latest proved verdict).
+     - Added reversible `reopen` (`approved`/`dismissed` → `pending`, clearing `auto_submit_after` and superseding prior `"Not a bug (...): ..."` facts via `HuntStore.supersede_dismissal_facts`, while keeping `auto_submitted_neon` immutable).
+     - Added host-only `hb hq bulk <hold|dismiss|reopen> <ids...> [--reason ...]`, `hb hq edit-report <cand_id> [--title ...] [--markdown ... | --markdown-stdin]` (named `edit-report` with zero `edit` alias so it never collides with `#10`'s `hb hq edit <target_id>`), `hb hq resume-captcha <cand_id> [--retry]`, and `hb hq export <ids...> --format <markdown|sarif|hackerone|bugcrowd|intigriti|yeswehack> [--out ...]`.
+     - Unified secret/`$HOME` redaction (`redact_text`) across `decide(..., "approve")`, `edit_report()`, and `export_reports()` (including SARIF 2.1.0 JSON and all 4 platform templates).
+  2. **Cohesive HQ Plugin UI (`hq-plugin/{parts,target,finding}.luau`):**
+     - Preserved `latest`'s `held` wiring in `parts.luau`/`init.luau`/`running.luau` (`#1`) without redundant diffs; added `M.severity_tone()` in `parts.luau`.
+     - Upgraded `target.luau` with severity badges, search, status + severity filters, sort toggle (`Stage`/`Severity`/`Newest`), per-row selection, and bulk `Hold`/`Dismiss…`/`Export` bar.
+     - Upgraded `finding.luau` with inline `edit-report` editor (`@ds/text_field` + `@ds/text_area`), deduplicated post-approval `"I filed it…"` + redacted `"Copy report"` (via `hb hq export --format markdown`, `#2`/`#5`), `"Reopen"`, deduplicated `captcha_paused` `"Resume in browser"` / `"Retry filing"` CTAs, and multi-format/SARIF 2.1.0 `"Export…"` controls (`#9`). Minimal `zeron-plugin.json` permissions unchanged.
+- **Turn 69 External Check — PASS:**
+  - **PASS:** (1) `pytest` passes `tests/runtime/test_hq.py`, `tests/runtime/test_gate.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full sandbox suite with 0 failures; (2) `hb hq edit-report <cand_id>` dispatches on host, refuses worker `cap_token`, and `hb hq edit` is rejected by `build_parser()` (zero shim); (3) `decide("approve")`, `edit_report()`, `export_reports()` (Markdown, SARIF 2.1.0, HackerOne/Bugcrowd/Intigriti/YesWeHack), and `finding.luau` `"Copy report"` scrub all secrets and `$HOME` paths; (4) `scripts/build-hb-zipapp.sh` builds and self-verifies the `hb` zipapp cleanly.
+  - **FAIL:** Any `hb hq edit` collision/shim, any unredacted clipboard/export leak, any duplicate `captcha_paused` retry button, any architecture boundary or spec-parity violation, or any failing test.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

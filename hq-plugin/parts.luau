@@ -110,19 +110,11 @@ function M.name_text(t: any): Node
 	return ui.text { t, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", wrap = true, min_w = 0 }
 end
 
--- A segment: violet while an agent has it, blue once reported, amber when held,
--- grey once dropped, hollow when nobody could prove it. `h` is its height.
+-- A segment: violet while an agent has it, blue once reported, amber while
+-- held, grey once dropped, hollow when nobody could prove it. `h` is its height.
 local function segment(state: string, h: number, dim: () -> boolean, props: { [string]: any }): Node
 	local hollow = state == "unproved"
-	local fill = ({
-		reported = M.YOU,
-		held = M.STUCK,
-		proving = M.WORKING,
-		checking = M.WORKING,
-		tiebreak = M.WORKING,
-		closed = "$text.disabled",
-		queued = "$zeron.secondary.bg",
-	} :: { [string]: string })[state]
+	local fill = ({ reported = M.YOU, held = M.STUCK, proving = M.WORKING, checking = M.WORKING, tiebreak = M.WORKING, closed = "$text.disabled", queued = "$zeron.secondary.bg" } :: { [string]: string })[state]
 	return ui.column {
 		grow = 1,
 		basis = 0,

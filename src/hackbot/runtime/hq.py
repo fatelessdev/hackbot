@@ -833,7 +833,7 @@ def edit_report(
     if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
         raise ValueError(f"report {rep['report_id']} was already filed; cannot edit")
     if title is None and markdown is None:
-        raise ValueError("edit requires --title and/or --markdown")
+        raise ValueError("edit-report requires --title and/or --markdown")
     clean_title: str | None = None
     if title is not None:
         clean_title = redact_text(title.strip())

@@ -326,7 +326,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
         if what == "bulk":
             return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
-        if what == "edit":
+        if what == "edit-report":
             md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
             return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
         if what == "resume-captcha":
@@ -1201,7 +1201,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
     blk_hq.add_argument("ids", nargs="+", type=int)
     blk_hq.add_argument("--reason", default=None)
-    ed_hq = hq_sub.add_parser("edit", help="Edit a candidate report's title and/or markdown")
+    ed_hq = hq_sub.add_parser("edit-report", help="Edit a candidate report's title and/or markdown")
     ed_hq.add_argument("id", type=int)
     ed_hq.add_argument("--title", default=None)
     ed_hq.add_argument("--markdown", default=None)
