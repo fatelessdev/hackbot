@@ -55,7 +55,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from hackbot.core.models import Observation
+from hackbot.core.models import Fact, Observation
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
@@ -478,8 +478,9 @@ class WebScopeProxy:
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
         upstream_verify_tls: bool = True,
+        notifier: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
-        from hackbot.gateway.server import RateAndWafGuard
+        from hackbot.gateway.server import RateAndWafGuard, send_discord_webhook
 
         self.store = store
         self.cfg = cfg
@@ -507,7 +508,8 @@ class WebScopeProxy:
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
         self.program_max_rps = float(self.program.get("max_rps") or cfg.max_rps_per_host)
-        self.guard = RateAndWafGuard(cfg)
+        self.guard = RateAndWafGuard(cfg, store=self.store)
+        self.notifier = notifier or (lambda title, data: send_discord_webhook(self.cfg.discord_webhook_url, title, data))
         self._auth_fail_streak: dict[str, int] = {}
         self._session_seen_updated: dict[str, str] = {}
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
@@ -526,6 +528,28 @@ class WebScopeProxy:
             and bool(self._server.sockets)
             and self._client is not None
             and not self._client.is_closed
+        )
+
+    def _record_waf_freeze(self, host: str, status: int, *, trigger_guard: bool = True) -> None:
+        if trigger_guard:
+            self.guard.trigger_waf_freeze(host, target_id=self.target_id, status=status, source="proxy")
+        self.store.insert_fact(
+            Fact(
+                fact_id=new_ulid("fact_"),
+                program_id=str(self.program["program_id"]),
+                target_id=self.target_id,
+                fact_kind="waf",
+                summary=f"HTTP {status} rate/WAF block on {host} (proxy); host frozen for {self.cfg.waf_freeze_seconds}s",
+                created_at=utc_now_iso(),
+            )
+        )
+        self.store.append_event(
+            "waf_freeze",
+            {"target_id": self.target_id, "host": host, "status": status, "via": "proxy", "source": "proxy"},
+        )
+        self.notifier(
+            "Hackbot WAF Cooldown Triggered",
+            {"host": host, "status": status, "freeze_s": self.cfg.waf_freeze_seconds, "source": "proxy"},
         )
 
     @property
@@ -1035,16 +1059,22 @@ class WebScopeProxy:
 
         rate_waf = classify_rate_or_waf(status, resp_body.decode("utf-8", errors="replace"), resp_hdrs)
         if rate_waf == "waf_freeze":
-            self.guard.trigger_waf_freeze(host)
-            self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+            self._record_waf_freeze(host, status, trigger_guard=True)
         elif rate_waf == "endpoint_429":
             ra_raw = resp.headers.get("retry-after", "").strip()
             ep_cooldown = 60.0
             if ra_raw.isdigit():
                 ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
-            ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape, cooldown_s=ep_cooldown)
+            ep_outcome, _until = self.guard.trigger_endpoint_429(
+                host,
+                path_shape,
+                cooldown_s=ep_cooldown,
+                target_id=self.target_id,
+                status=status,
+                source="proxy",
+            )
             if ep_outcome == "waf_freeze":
-                self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
+                self._record_waf_freeze(host, status, trigger_guard=False)
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),

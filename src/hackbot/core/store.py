@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS runs (
     queued_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
@@ -266,6 +268,15 @@ CREATE TABLE IF NOT EXISTS drafts (
     markdown TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (cand_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS waf_freezes (
+    host TEXT PRIMARY KEY,
+    frozen_until_epoch REAL NOT NULL,
+    target_id TEXT,
+    status INTEGER,
+    source TEXT NOT NULL DEFAULT 'http',
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS reports (
@@ -473,6 +484,7 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("context_tokens", "INTEGER NOT NULL DEFAULT 0"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -796,12 +808,12 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, context_tokens, status, last_progress_at, started_at, ended_at
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :context_tokens, :status, :last_progress_at, :started_at, :ended_at
             )
             """,
             asdict(r),
@@ -818,6 +830,7 @@ class HuntStore:
         queued_at: str | None = None,
         nudge_count: int | None = None,
         retry_count: int | None = None,
+        context_tokens: int | None = None,
         clear_queued: bool = False,
     ) -> None:
         """Persist orchestrator turn-sync state in SQLite so restarts never trigger false transitions (§3.7 #2)."""
@@ -844,11 +857,66 @@ class HuntStore:
         if retry_count is not None:
             sets.append("retry_count=?")
             vals.append(int(retry_count))
+        if context_tokens is not None:
+            sets.append("context_tokens=?")
+            vals.append(max(0, int(context_tokens)))
         if not sets:
             return
         vals.append(run_id)
         self.conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE run_id=?", vals)
         self.conn.commit()
+
+    # -------------------------------------------------------------- waf_freezes
+    def set_waf_freeze(
+        self,
+        host: str,
+        frozen_until_epoch: float,
+        *,
+        target_id: str | None = None,
+        status: int | None = None,
+        source: str = "http",
+    ) -> None:
+        h = host.strip().lower()
+        if not h:
+            return
+        now_iso = utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO waf_freezes(host, frozen_until_epoch, target_id, status, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host) DO UPDATE SET
+                frozen_until_epoch=MAX(waf_freezes.frozen_until_epoch, excluded.frozen_until_epoch),
+                target_id=COALESCE(excluded.target_id, waf_freezes.target_id),
+                status=COALESCE(excluded.status, waf_freezes.status),
+                source=excluded.source,
+                updated_at=excluded.updated_at
+            """,
+            (h, float(frozen_until_epoch), target_id, status, str(source or "http"), now_iso),
+        )
+        self.conn.commit()
+
+    def get_waf_freeze(self, host: str, *, now_epoch: float | None = None) -> float | None:
+        h = host.strip().lower()
+        if not h:
+            return None
+        now = time.time() if now_epoch is None else float(now_epoch)
+        row = self._one("SELECT frozen_until_epoch FROM waf_freezes WHERE host=?", (h,))
+        if row is None:
+            return None
+        until = float(row["frozen_until_epoch"])
+        if until <= now:
+            self.conn.execute("DELETE FROM waf_freezes WHERE host=? AND frozen_until_epoch <= ?", (h, now))
+            self.conn.commit()
+            return None
+        return until
+
+    def list_active_waf_freezes(self, *, now_epoch: float | None = None) -> dict[str, float]:
+        now = time.time() if now_epoch is None else float(now_epoch)
+        rows = self._all(
+            "SELECT host, frozen_until_epoch FROM waf_freezes WHERE frozen_until_epoch > ? ORDER BY host",
+            (now,),
+        )
+        return {str(r["host"]): round(float(r["frozen_until_epoch"]) - now, 1) for r in rows}
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))

@@ -326,6 +326,9 @@ class HackbotConfig:
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )
+    max_tokens_per_run: int = field(
+        default_factory=lambda: max(0, int(os.environ.get("HACKBOT_MAX_TOKENS_PER_RUN", "0")))
+    )
     # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
     def script_mode_for(self, role: str) -> str:
         if role in ("cartographer", "web_broad"):

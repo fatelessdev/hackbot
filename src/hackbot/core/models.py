@@ -66,6 +66,7 @@ class Run:
     queued_at: str | None = None
     nudge_count: int = 0
     retry_count: int = 0
+    context_tokens: int = 0
     status: str = "running"
     ended_at: str | None = None
 

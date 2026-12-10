@@ -500,3 +500,45 @@ def test_obs_list_filter_scans_beyond_latest_500_observations(store: HuntStore, 
     assert res["ok"] is True
     found_ids = [r["flow_id"] for r in res["observations"]]
     assert found_ids == ["flow_scan_0001", "flow_scan_0000"], f"Filter missed flows older than 500: {found_ids}"
+
+
+def test_shared_sqlite_waf_freeze_and_status_token_budget_telemetry(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from hackbot.gateway.server import RateAndWafGuard
+
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_status_tok", target_id=tid, role="web_deep")
+    store.update_run_sync("run_status_tok", context_tokens=23456)
+
+    # 1. RateAndWafGuard without a store remains purely in-memory
+    mem_clock = [1000.0]
+    mem_guard = RateAndWafGuard(tmp_cfg, clock=lambda: mem_clock[0])
+    mem_guard.trigger_waf_freeze("Solo.Example.Com")
+    assert mem_guard.frozen_remaining("solo.example.com") == float(tmp_cfg.waf_freeze_seconds)
+    assert store.list_active_waf_freezes(now_epoch=mem_clock[0]) == {}
+
+    # 2. Two independent RateAndWafGuard instances sharing SQLite see each other's UTC-epoch freezes
+    shared_epoch = [1_700_000_000.0]
+    g_proxy = RateAndWafGuard(tmp_cfg, store=store, wall_clock=lambda: shared_epoch[0])
+    g_gw = RateAndWafGuard(tmp_cfg, store=store, wall_clock=lambda: shared_epoch[0])
+    g_proxy.trigger_waf_freeze("API.Example.Com", target_id=tid, status=403, source="proxy")
+    assert g_gw.frozen_remaining("api.example.com") == float(tmp_cfg.waf_freeze_seconds)
+    ok, reason, wait_s = g_gw.check_and_consume("api.example.com", 0.8)
+    assert ok is False and reason == "waf_frozen" and wait_s == float(tmp_cfg.waf_freeze_seconds)
+    assert "api.example.com" in g_gw.frozen_hosts()
+
+    # After cooldown elapses, both guards and SQLite release the freeze
+    shared_epoch[0] += tmp_cfg.waf_freeze_seconds + 1.0
+    assert g_gw.frozen_remaining("api.example.com") == 0.0
+    assert g_gw.frozen_hosts() == {}
+    ok2, reason2, _ = g_gw.check_and_consume("api.example.com", 0.8)
+    assert ok2 is True and reason2 == "ok"
+
+    # 3. _op_status exposes context_tokens and budget for authenticated runs
+    gw = GatewayHandler(store, config=tmp_cfg, notifier=lambda *a: None)
+    host_status = gw.handle_rpc({"op": "status"})
+    assert host_status["ok"] is True and "context_tokens" not in host_status and "budget" not in host_status
+    run_status = gw.handle_rpc({"token": tok, "op": "status"})
+    assert run_status["ok"] is True
+    assert run_status["context_tokens"] == 23456
+    assert run_status["budget"] is not None and run_status["budget"]["budget_m"] == float(tmp_cfg.max_hunt_minutes)
+

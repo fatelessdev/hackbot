@@ -303,7 +303,10 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         what = args.sub
         if what == "show":
             counters = _gateway_counters(client)
-            return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
+            frozen = dict(store.list_active_waf_freezes())
+            for host, secs in (counters.get("frozen_hosts") or {}).items():
+                frozen[host] = max(float(frozen.get(host, 0.0)), float(secs))
+            return hq.snapshot(store, cfg, frozen=frozen, gateway=bool(counters))
         if what == "target":
             return hq.target_detail(store, args.id)
         if what == "finding":
@@ -316,6 +319,10 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
             return hq.set_hunting(store, cfg, args.id, what == "hunt")
+        if what == "stop":
+            return hq.stop_target(store, cfg, args.id)
+        if what == "abort":
+            return hq.abort_run(store, cfg, args.id)
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -1065,7 +1072,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     for name in ("show", "log", "pause", "resume", "start", "retry"):
         hq_sub.add_parser(name)
-    for name in ("target", "hunt", "rest", "forget", "open"):
+    for name in ("target", "hunt", "rest", "stop", "abort", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):

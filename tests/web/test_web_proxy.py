@@ -742,3 +742,60 @@ def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path
     finally:
         store.close()
         srv.shutdown()
+
+
+def test_proxy_waf_freeze_persists_to_sqlite_inserts_fact_notifies_discord_and_blocks_gateway(tmp_path: Path) -> None:
+    from hackbot.gateway.server import GatewayHandler
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    alerts: list[tuple[str, dict[str, Any]]] = []
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="waf-share-lab",
+            platform="yeswehack",
+            urls=[up["http_url"]],
+        )["target"]
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            notifier=lambda title, data: alerts.append((title, data)),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            with httpx.Client(proxy=proxy.url, timeout=5.0) as client:
+                r1 = client.get(f"{up['http_url']}/waf-block")
+                assert r1.status_code == 403
+                # Subsequent request is short-circuited with 429 by the proxy guard
+                r2 = client.get(f"{up['http_url']}/api/ping")
+                assert r2.status_code == 429
+
+            # Shared SQLite waf_freezes table, waf fact, and Discord alert are all recorded
+            active = store.list_active_waf_freezes()
+            assert "127.0.0.1" in active and active["127.0.0.1"] > 0
+            prog_id = str(store.get_target(tid)["program_id"])
+            waf_facts = [f for f in store.search_facts("*", program_id=prog_id, limit=50) if f["fact_kind"] == "waf"]
+            assert len(waf_facts) == 1 and "127.0.0.1" in str(waf_facts[0]["summary"])
+            assert len(alerts) == 1
+            assert alerts[0][0] == "Hackbot WAF Cooldown Triggered"
+            assert alerts[0][1]["host"] == "127.0.0.1" and alerts[0][1]["source"] == "proxy"
+
+            # Separate GatewayHandler reading the same SQLite store immediately enforces the proxy's freeze
+            gw = GatewayHandler(store, config=cfg, notifier=lambda *a: None)
+            assert "127.0.0.1" in gw.guard.frozen_hosts()
+            ok, reason, wait_s = gw.guard.check_and_consume("127.0.0.1", 0.8)
+            assert ok is False and reason == "waf_frozen" and wait_s > 0
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+
