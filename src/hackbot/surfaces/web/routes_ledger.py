@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
+from hackbot.core.paths import SafePathError, safe_read_text
 from hackbot.core.util import canonical_path_shape, safe_json_loads
 from hackbot.surfaces.web import html_forms
 
@@ -101,10 +102,16 @@ def compile_routes_ledger(
         return acc
 
     # 1. Stage-0 OpenAPI / Swagger / OIDC / Sitemap / inferred OpenAPI artifacts under <shared>/site-repo/api/
-    if api_dir.is_dir():
+    def _safe_load_api_json(path: Path) -> Any:
+        try:
+            return safe_json_loads(safe_read_text(shared, path, encoding="utf-8", errors="replace"), {})
+        except (SafePathError, OSError):
+            return {}
+
+    if shared.is_dir() and api_dir.is_dir() and not api_dir.is_symlink():
         stage0_oa = api_dir / "openapi-stage0.json"
-        if stage0_oa.is_file():
-            doc = safe_json_loads(stage0_oa.read_text(encoding="utf-8", errors="replace"), {})
+        if stage0_oa.is_file() and not stage0_oa.is_symlink():
+            doc = _safe_load_api_json(stage0_oa)
             if isinstance(doc, dict) and isinstance(doc.get("operations"), list):
                 for op in doc["operations"]:
                     if not isinstance(op, dict):
@@ -117,9 +124,9 @@ def compile_routes_ledger(
 
         # Also inspect any raw OpenAPI/Swagger JSON files (e.g. stage0-*.json, openapi-inferred.json)
         for spec_file in sorted(api_dir.glob("*.json")):
-            if spec_file.name in ("forms.json", "openapi-stage0.json", "oidc-discovery.json", "jwks.json", "sitemap-urls.json"):
+            if spec_file.is_symlink() or spec_file.name in ("forms.json", "openapi-stage0.json", "oidc-discovery.json", "jwks.json", "sitemap-urls.json"):
                 continue
-            doc = safe_json_loads(spec_file.read_text(encoding="utf-8", errors="replace"), {})
+            doc = _safe_load_api_json(spec_file)
             if not isinstance(doc, dict) or not isinstance(doc.get("paths"), dict):
                 continue
             src_label = "openapi_inferred" if spec_file.name == "openapi-inferred.json" else "openapi"
@@ -153,8 +160,8 @@ def compile_routes_ledger(
                                     acc["doc_body_params"].add(str(pk))
 
         oidc_file = api_dir / "oidc-discovery.json"
-        if oidc_file.is_file():
-            oidc = safe_json_loads(oidc_file.read_text(encoding="utf-8", errors="replace"), {})
+        if oidc_file.is_file() and not oidc_file.is_symlink():
+            oidc = _safe_load_api_json(oidc_file)
             if isinstance(oidc, dict) and isinstance(oidc.get("endpoints"), dict):
                 for ep_name, ep_url in oidc["endpoints"].items():
                     if isinstance(ep_url, str):
@@ -163,8 +170,8 @@ def compile_routes_ledger(
                         _ensure(meth, ep_path, "oidc")
 
         sitemap_file = api_dir / "sitemap-urls.json"
-        if sitemap_file.is_file():
-            sm = safe_json_loads(sitemap_file.read_text(encoding="utf-8", errors="replace"), {})
+        if sitemap_file.is_file() and not sitemap_file.is_symlink():
+            sm = _safe_load_api_json(sitemap_file)
             if isinstance(sm, dict) and isinstance(sm.get("urls"), list):
                 for su in sm["urls"]:
                     if isinstance(su, str):

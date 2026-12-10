@@ -946,6 +946,18 @@
 
 ---
 
+## Stitch PR #47 — Symlink-Safe Host Writes Into Agent-Writable `shared/` & `notes/` (P0)
+- **Primary Evidence:** `stitch-loops/harden-application-security/symlink-traversal-in-host-writes-escapes-agent-sandbox/audit.md` (verified on `4c63216`): hunters hold RW bind mounts on `shared/` and `notes/`, and >12 host handlers performed unchecked `Path.mkdir`/`write_text`/`shutil.copy2` into them, so a planted symlink yields arbitrary host file creation/overwrite.
+- **Changes Applied (Zero Fallbacks):**
+  1. **`core/paths.py` Linux-native helpers:** `safe_mkdir`/`safe_write_text`/`safe_write_bytes`/`safe_read_text`/`safe_copy_file`/`safe_check_existing_path` walk every component with `dir_fd` + `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` and raise `SafePathError`. The Stitch PR's non-POSIX `_walk_fallback` path and `getattr(os, "O_NOFOLLOW", 0)` silent-degradation constants were deleted (AGENTS.md §2); flags bind directly to `os.O_*`.
+  2. **Routed host sinks:** web `js_intel`, `site_repo`, `driver`, `crawl`, `html_forms`, `browse`, `ops`, `pipeline`, `proxy`, `stage0`, `gateway/ops.py::_op_prior`, plus audit-tweak sinks `variants/common.py` (Step 0 dirs, `primitives.md`, `auto-signals.json`, dossier truncation), `variants/relay.py::compile_unanchored_handoff`, and `runtime/runner.py` (`program-policy.md` is now rewritten from SQLite `policy_text` on every spawn instead of trusting a pre-existing file).
+  3. **Deferred by design:** `relay-state.json` is retired outright by Stitch PR #71 (SQLite wave state), `archive_wave_notes` by PR #6, and `solo-bounces.json` is decided with PR #36 vs #12 — no interim move is made here to avoid churn.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_safe_paths.py`, `tests/gateway/test_symlink_hardening.py` (incl. `test_variant_step0_and_relay_handoff_refuse_symlinked_shared_files`, which FAILS on the unpatched Stitch commit `3528d62` and PASSES here) and the full `pytest` suite are green; planted file/dir symlinks never create or modify the outside target.
+  - **FAIL:** Any host write into `shared/`/`notes/` that follows a symlink, any reintroduced non-POSIX fallback, or any red test.
+
+---
+
 ## Turn 68 — Unify Signal Capture Across Proxy/Browser/Gateway, Fix Surface Discovery Gaps & Ship On-Demand `hb routes` Contract Ledger (D2)
 - **Primary Evidence (Wire-Signal & Surface-Discovery Audit):**
   1. `WebScopeProxy._persist_flow()` (`proxy.py`) and `BrowserABroker._persist_flow()` (`browse.py`) skipped `compute_auto_signals()`, truncated proxy `body_hash` to 16 chars (breaking `SAME_BODY_AS_OWNER` cross-matching with gateway), flattened multi-valued `Set-Cookie` headers via `resp.headers.items()`, and started HAR capture without `--content text`.

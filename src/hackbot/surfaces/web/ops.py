@@ -1087,10 +1087,10 @@ def filter_security_headers(headers: dict[str, Any]) -> dict[str, str]:
 
 
 def persist_body_file(scratch_dir: Path, flow_id: str, body: str) -> str:
-    bodies = scratch_dir / "bodies"
-    bodies.mkdir(parents=True, exist_ok=True)
-    path = bodies / f"{flow_id}.txt"
-    path.write_text(body, encoding="utf-8", errors="replace")
+    from hackbot.core.paths import safe_write_text
+
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    path = safe_write_text(scratch_dir, scratch_dir / "bodies" / f"{flow_id}.txt", body, encoding="utf-8", errors="replace")
     return str(path)
 
 
