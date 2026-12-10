@@ -1058,6 +1058,14 @@
 
 ---
 
+## Turn 68 — Harden OOB Ingestion, Poll Semantics & Final-Gate Evidence Packs
+
+- **Decision:** `surfaces/web/oob.py` stores per-session interactions (`interactions-<session_id>.jsonl`), matches probes on DNS label boundaries, and classifies every callback source: only globally routable IPs (stdlib `ipaddress.is_global`, gated off by `allow_local_fixture_scope`) are `valid`; loopback/unspecified/link-local/multicast/private/other non-global sources are `invalid` and `validate_proof` refuses them. The NAT-unreliable host-egress-IP heuristic (`HACKBOT_HOST_EGRESS_IPS`, interface enumeration) is deleted outright.
+- **Poll semantics:** after daemon shutdown only offline review roles (`verifier`/`final_gate`/`jury`) read persisted hits as `ok=True, source="store_cache"`; an active hunter always gets `ok=False, oob_daemon_not_running` (stored hits attached), preserving fail-loud listener health. Final-gate evidence packs stage redacted `oob_hits` (Authorization/Cookie/`X-Api-Key`/`X-Auth-Token` scrubbed).
+- **External Check — PASS:** `tests/web/test_oob_hardening.py` + `tests/web/test_web_primitives.py`: loopback/private/link-local/unspecified/TEST-NET hits are `invalid` and fail `validate_proof`; `8.8.4.4` is `valid/external_ip`; hunter post-shutdown poll is `ok=False` while verifier/final_gate/jury get `store_cache`. **FAIL:** any non-global source accepted as proof, or a hunter receiving `ok=True` from a dead daemon.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
