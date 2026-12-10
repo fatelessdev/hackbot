@@ -231,12 +231,19 @@ def _remaining_hunt_minutes(
     run_id: str | None = None,
 ) -> float | None:
     """Return remaining hunt budget in minutes if a live budget is active, else None."""
-    from hackbot.core.util import compute_run_budget
+    from hackbot.core.util import compute_run_budget, parse_iso_ts
 
     run = _resolve_active_run(store, target_id, role=role, run_id=run_id)
     if run is None or not run["started_at"]:
         return None
-    budget = compute_run_budget(cfg, str(run["started_at"]))
+    lockout_s = 0.0
+    try:
+        lockout_s = store.sum_target_lockout_seconds(
+            target_id, since_epoch=parse_iso_ts(str(run["started_at"])).timestamp()
+        )
+    except ValueError:
+        lockout_s = 0.0
+    budget = compute_run_budget(cfg, str(run["started_at"]), excluded_seconds=lockout_s)
     return float(budget["remaining_m"]) if budget is not None else None
 
 

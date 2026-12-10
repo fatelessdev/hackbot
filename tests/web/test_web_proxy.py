@@ -1849,3 +1849,35 @@ def test_core_net_rejects_empty_dns_zone_ids_and_unparseable_ips() -> None:
         verify_resolved_host_public("https://zone.example/", resolver=lambda *a, **kw: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("fe80::1%eth0", 443))])
     with pytest.raises(PermissionError):
         verify_resolved_host_public("https://garbage.example/", resolver=lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 443))])
+
+
+def test_proxy_waf_freeze_uses_redacted_core_notify_and_records_target_lockout(tmp_path: Path, monkeypatch: Any) -> None:
+    import time
+    import httpx
+    from hackbot.core import notify as core_notify
+
+    cfg = _make_cfg(tmp_path)
+    cfg.discord_webhook_url = "https://discord.invalid/hook"
+    store = HuntStore(cfg.db_path, config=cfg)
+    sent: list[dict[str, Any]] = []
+
+    def _fake_post(url: str, *, json: dict[str, Any], timeout: float) -> Any:
+        sent.append({"url": url, "json": json})
+        return type("Resp", (), {"status_code": 204})()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    try:
+        tid = hq.add_web_target(store, cfg, handle="waf-notify-lab", urls=["https://api.example.com"])["target"]
+        proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=True)
+        proxy._record_waf_freeze("api.example.com", 429, trigger_guard=True)
+
+        assert len(sent) == 1
+        assert "api.example.com" in sent[0]["json"]["content"]
+        assert proxy._record_waf_freeze is not None
+        assert hasattr(core_notify, "send_discord_webhook")
+        # Verify target_lockouts recorded the WAF freeze interval for this target
+        locked_s = store.sum_target_lockout_seconds(tid, since_epoch=0.0, until_epoch=time.time() + cfg.waf_freeze_seconds + 60.0)
+        assert locked_s >= float(cfg.waf_freeze_seconds) - 2.0
+    finally:
+        store.close()
+

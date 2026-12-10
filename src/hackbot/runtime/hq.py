@@ -191,10 +191,18 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
     return out("due", f"{who} cleared it. It files {when} unless you hold it.", left)
 
 
-def _agent(r: Any, cfg: HackbotConfig | None = None) -> dict[str, Any]:
+def _agent(r: Any, cfg: HackbotConfig | None = None, store: HuntStore | None = None) -> dict[str, Any]:
     role = str(r["role"])
     keys = r.keys() if hasattr(r, "keys") else ()
     context_tokens = int(r["context_tokens"] or 0) if "context_tokens" in keys else 0
+    lockout_s = 0.0
+    if store is not None and r["target_id"] and r["started_at"]:
+        try:
+            lockout_s = store.sum_target_lockout_seconds(
+                str(r["target_id"]), since_epoch=parse_iso_ts(str(r["started_at"])).timestamp()
+            )
+        except ValueError:
+            lockout_s = 0.0
     return {
         "run_id": r["run_id"],
         "target": r["target_id"],
@@ -206,7 +214,7 @@ def _agent(r: Any, cfg: HackbotConfig | None = None) -> dict[str, Any]:
         "for": _age(r["started_at"]),
         "quiet": _age(r["last_progress_at"]),
         "context_tokens": context_tokens,
-        "budget": compute_run_budget(cfg, r["started_at"]) if cfg is not None else None,
+        "budget": compute_run_budget(cfg, r["started_at"], excluded_seconds=lockout_s) if cfg is not None else None,
     }
 
 
@@ -253,6 +261,7 @@ _EVENTS = {
     "run_replaced": ("danger-triangle", "Replaced a stuck agent"),
     "run_aborted": ("close-circle", "Aborted a run"),
     "budget_exceeded": ("clock-circle", "Budget reached"),
+    "budget_grace_checkpoint": ("clock-circle", "Wrapping up before budget limit"),
     "waf_freeze": ("clock-circle", "Cooling down"),
     "filed": ("check", "Filed a report"),
     "not_filed": ("danger-triangle", "Couldn't file a report"),
@@ -449,7 +458,7 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         "loop": {"alive": beat is not None and beat < 60, "beat": beat},
         "gateway": gateway,
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
-        "agents": [_agent(r, cfg) for r in running],
+        "agents": [_agent(r, cfg, store) for r in running],
         "waiting": waiting,
         "targets": [_target_row(store, t, running, settings, hb) for t in store.list_targets()],
         "week": week(store),
@@ -484,7 +493,7 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
             "reasons": (gaps.get("reasons") or "") if isinstance(gaps, dict) else "",
         },
         "candidates": cands,
-        "agents": [{**_agent(r, store.config), "status": r["status"]} for r in runs],
+        "agents": [{**_agent(r, store.config, store), "status": r["status"]} for r in runs],
         "notes": notes,
         "learned": learned,
     }

@@ -21,10 +21,10 @@ from typing import Any
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import is_anti_ai_eligible
+from hackbot.core.notify import send_discord_webhook
 from hackbot.core.paths import notes_path, safe_write_text, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_run_budget, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
-from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
 from hackbot.runtime.runner import Launcher
@@ -37,6 +37,13 @@ WEB_SURFACES = ("web", "mobile")
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 # §3.7 #5: Frontier no-downgrade lock — never silently downgrade these to replacement_models.
 FRONTIER_LOCKED_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate", "tiebreaker"})
+# Active verification/chaining/gating frontier roles get a clean grace checkpoint instead of immediate hard-kill on wall-clock budget hit.
+BUDGET_GRACE_ROLES = FRONTIER_LOCKED_ROLES - {"web_deep"}
+BUDGET_GRACE_SECONDS = 300.0
+BUDGET_GRACE_PROMPT = (
+    "[BUDGET GRACE CHECKPOINT] The hunt wall-clock budget has been reached. "
+    "Do not start new exploration; finish and submit your current verdict, chain, or report cleanly now."
+)
 TRANSIENT_PROVIDER_ERRORS = (
     "429",
     "502",
@@ -226,6 +233,7 @@ class Orchestrator:
         self._retry = hq.read_settings(self.cfg)["retry"]
         self._pending_stop_targets: list[str] = []
         self._pending_abort_runs: list[str] = []
+        self._budget_grace_sent: dict[str, float] = {}
 
     def _hydrate_sync_state(self) -> None:
         for run in self.store.list_runs(status="running"):
@@ -595,6 +603,7 @@ class Orchestrator:
         self.store.append_event("run_started", {"run_id": run_id, "role": run["role"], "model": run["model_id"]})
 
     async def _end(self, run_id: str) -> None:
+        self._budget_grace_sent.pop(run_id, None)
         run = self.store.get_run(run_id)
         if run is None:
             return
@@ -792,13 +801,56 @@ class Orchestrator:
                 self.store.update_run_sync(rid, context_tokens=sampled_tokens)
                 run = self.store.get_run(rid)
             effective_tokens = sampled_tokens if sampled_tokens > 0 else prev_tokens
-            budget = compute_run_budget(self.cfg, run["started_at"])
+            lockout_s = 0.0
+            if run["started_at"]:
+                try:
+                    lockout_s = self.store.sum_target_lockout_seconds(
+                        str(run["target_id"]),
+                        since_epoch=_ts(str(run["started_at"])),
+                        until_epoch=now,
+                    )
+                except ValueError:
+                    lockout_s = 0.0
+            budget = compute_run_budget(
+                self.cfg,
+                run["started_at"],
+                now=datetime.fromtimestamp(now, tz=timezone.utc),
+                excluded_seconds=lockout_s,
+            )
             max_tokens = int(getattr(self.cfg, "max_tokens_per_run", 0) or 0)
+            wall_exceeded = budget is not None and budget["remaining_m"] <= 0.0
+            token_exceeded = max_tokens > 0 and effective_tokens >= max_tokens
             budget_reason: str | None = None
-            if budget is not None and budget["remaining_m"] <= 0.0:
-                budget_reason = f"{run['role']} exceeded hunt time budget ({budget['elapsed_m']}m / {budget['budget_m']}m)"
-            elif max_tokens > 0 and effective_tokens >= max_tokens:
+            if token_exceeded:
                 budget_reason = f"{run['role']} exceeded token budget ({effective_tokens} / {max_tokens} tokens)"
+            elif wall_exceeded:
+                role = str(run["role"])
+                if role in BUDGET_GRACE_ROLES:
+                    grace_sent_at = self._budget_grace_sent.get(rid)
+                    if grace_sent_at is None:
+                        self._budget_grace_sent[rid] = now
+                        with contextlib.suppress(Exception):
+                            await self.ipc.command(
+                                str(run["chat_id"]),
+                                {"kind": "steer", "prompt": BUDGET_GRACE_PROMPT},
+                            )
+                        self.store.append_event(
+                            "budget_grace_checkpoint",
+                            {
+                                "run_id": rid,
+                                "target_id": str(run["target_id"]),
+                                "role": role,
+                                "grace_s": BUDGET_GRACE_SECONDS,
+                                "budget": budget,
+                            },
+                        )
+                    elif (now - grace_sent_at) >= BUDGET_GRACE_SECONDS:
+                        budget_reason = (
+                            f"{role} exceeded hunt time budget + grace window "
+                            f"({budget['elapsed_m']}m / {budget['budget_m']}m)"
+                        )
+                else:
+                    budget_reason = f"{role} exceeded hunt time budget ({budget['elapsed_m']}m / {budget['budget_m']}m)"
             if budget_reason is not None:
                 self.outbox = [item for item in self.outbox if item[1] != rid]
                 self.tokens.pop(rid, None)

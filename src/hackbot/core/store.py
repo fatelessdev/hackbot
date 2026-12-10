@@ -345,6 +345,19 @@ CREATE TABLE IF NOT EXISTS waf_freezes (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS target_lockouts (
+    lockout_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    host TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT 'waf_freeze',
+    source TEXT NOT NULL DEFAULT 'http',
+    started_at_epoch REAL NOT NULL,
+    until_epoch REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_target_lockouts_target_window
+    ON target_lockouts(target_id, started_at_epoch, until_epoch);
+
 CREATE TABLE IF NOT EXISTS reports (
     report_id TEXT PRIMARY KEY,
     cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
@@ -1357,11 +1370,15 @@ class HuntStore:
         target_id: str | None = None,
         status: int | None = None,
         source: str = "http",
+        started_at_epoch: float | None = None,
     ) -> None:
         h = host.strip().lower()
         if not h:
             return
         now_iso = utc_now_iso()
+        start_e = time.time() if started_at_epoch is None else float(started_at_epoch)
+        until_e = float(frozen_until_epoch)
+        src = str(source or "http")
         self.conn.execute(
             """
             INSERT INTO waf_freezes(host, frozen_until_epoch, target_id, status, source, updated_at)
@@ -1373,9 +1390,88 @@ class HuntStore:
                 source=excluded.source,
                 updated_at=excluded.updated_at
             """,
-            (h, float(frozen_until_epoch), target_id, status, str(source or "http"), now_iso),
+            (h, until_e, target_id, status, src, now_iso),
+        )
+        tid = str(target_id or "").strip()
+        if tid and until_e > start_e:
+            self.conn.execute(
+                """
+                INSERT INTO target_lockouts(target_id, host, reason, source, started_at_epoch, until_epoch, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (tid, h, "waf_freeze", src, start_e, until_e, now_iso),
+            )
+        self.conn.commit()
+
+    def record_target_lockout(
+        self,
+        target_id: str,
+        *,
+        started_at_epoch: float,
+        until_epoch: float,
+        host: str = "",
+        reason: str = "waf_freeze",
+        source: str = "http",
+    ) -> None:
+        """Persist a target lockout/cooldown interval so wall-clock hunt budgets exclude locked time."""
+        tid = str(target_id or "").strip()
+        start_e = float(started_at_epoch)
+        end_e = float(until_epoch)
+        if not tid or end_e <= start_e:
+            return
+        self.conn.execute(
+            """
+            INSERT INTO target_lockouts(target_id, host, reason, source, started_at_epoch, until_epoch, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tid, host.strip().lower(), str(reason or "waf_freeze"), str(source or "http"), start_e, end_e, utc_now_iso()),
         )
         self.conn.commit()
+
+    def sum_target_lockout_seconds(
+        self,
+        target_id: str,
+        *,
+        since_epoch: float,
+        until_epoch: float | None = None,
+    ) -> float:
+        """Return total merged (non-overlapping) lockout seconds for `target_id` in `[since_epoch, until_epoch]`."""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return 0.0
+        start_bound = float(since_epoch)
+        end_bound = time.time() if until_epoch is None else float(until_epoch)
+        if end_bound <= start_bound:
+            return 0.0
+        rows = self._all(
+            """
+            SELECT started_at_epoch, until_epoch
+            FROM target_lockouts
+            WHERE target_id = ? AND until_epoch > ? AND started_at_epoch < ?
+            ORDER BY started_at_epoch ASC, until_epoch ASC
+            """,
+            (tid, start_bound, end_bound),
+        )
+        if not rows:
+            return 0.0
+        merged_s = 0.0
+        cur_start: float | None = None
+        cur_end = 0.0
+        for r in rows:
+            s = max(start_bound, float(r["started_at_epoch"]))
+            e = min(end_bound, float(r["until_epoch"]))
+            if e <= s:
+                continue
+            if cur_start is None:
+                cur_start, cur_end = s, e
+            elif s <= cur_end:
+                cur_end = max(cur_end, e)
+            else:
+                merged_s += cur_end - cur_start
+                cur_start, cur_end = s, e
+        if cur_start is not None:
+            merged_s += cur_end - cur_start
+        return merged_s
 
     def get_waf_freeze(self, host: str, *, now_epoch: float | None = None) -> float | None:
         h = host.strip().lower()
@@ -2103,7 +2199,12 @@ class HuntStore:
             if earliest_iso:
                 from hackbot.core.util import compute_run_budget
 
-                b = compute_run_budget(self.config, earliest_iso)
+                lockout_s = (
+                    self.sum_target_lockout_seconds(target_id, since_epoch=earliest_ts)
+                    if earliest_ts is not None
+                    else 0.0
+                )
+                b = compute_run_budget(self.config, earliest_iso, excluded_seconds=lockout_s)
                 if b is not None:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"

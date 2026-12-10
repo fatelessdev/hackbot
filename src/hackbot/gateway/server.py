@@ -26,6 +26,7 @@ from curl_cffi.requests import AsyncSession as CurlAsyncSession
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.notify import send_discord_webhook
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
 from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
@@ -286,8 +287,16 @@ class RateAndWafGuard:
             until = self.clock() + self.config.waf_freeze_seconds
             self._frozen_until[h] = until
             if self.store is not None:
-                until_epoch = self.wall_clock() + self.config.waf_freeze_seconds
-                self.store.set_waf_freeze(h, until_epoch, target_id=target_id, status=status, source=source)
+                now_epoch = self.wall_clock()
+                until_epoch = now_epoch + self.config.waf_freeze_seconds
+                self.store.set_waf_freeze(
+                    h,
+                    until_epoch,
+                    target_id=target_id,
+                    status=status,
+                    source=source,
+                    started_at_epoch=now_epoch,
+                )
             return until
 
     def trigger_endpoint_429(
@@ -347,19 +356,6 @@ async def resolve_for_pin(host: str, port: int) -> list[str]:
     """The addresses a request will be pinned to (tests replace this)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return [str(i[4][0]).split("%", 1)[0] for i in infos]
-
-
-def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
-    if not webhook_url:
-        return False
-    body = {
-        "content": f"**{title}**\n```json\n{json.dumps(payload, indent=2, default=str)[:1800]}\n```"
-    }
-    try:
-        httpx.post(webhook_url, json=body, timeout=5.0)
-        return True
-    except Exception:
-        return False
 
 
 def verify_resolved_host_public(

@@ -668,7 +668,8 @@ class WebScopeProxy:
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
     ) -> None:
-        from hackbot.gateway.server import RateAndWafGuard, send_discord_webhook
+        from hackbot.core.notify import send_discord_webhook
+        from hackbot.gateway.server import RateAndWafGuard
 
         self.store = store
         self.cfg = cfg

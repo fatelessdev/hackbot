@@ -277,3 +277,81 @@ def test_scope_checker_and_workflow_canonicalize_dot_segments_and_encodings() ->
     assert not _is_self_lockout_url("/api/v1/status")
 
 
+def test_add_columns_migrates_legacy_runs_table_with_context_tokens(tmp_path: Path) -> None:
+    """Opening an existing SQLite DB whose `runs` table lacks `context_tokens` adds the column additively."""
+    from tests.seed import seed_run, seed_web_target
+
+    db_path = tmp_path / "legacy_runs.sqlite"
+    s0 = HuntStore(db_path)
+    seed_web_target(s0)
+    seed_run(s0, run_id="r1", role="web_deep")
+    # Simulate a pre-PR database whose `runs` table predates `context_tokens`
+    s0.conn.execute("ALTER TABLE runs DROP COLUMN context_tokens")
+    s0.conn.commit()
+    cols_before = {r[1] for r in s0.conn.execute("PRAGMA table_info(runs)").fetchall()}
+    assert "context_tokens" not in cols_before
+    s0.close()
+
+    migrated = HuntStore(db_path)
+    try:
+        cols = {r[1] for r in migrated.conn.execute("PRAGMA table_info(runs)").fetchall()}
+        assert "context_tokens" in cols
+        row = migrated.get_run("r1")
+        assert row is not None and int(row["context_tokens"]) == 0
+        migrated.update_run_sync("r1", context_tokens=4200)
+        assert int(migrated.get_run("r1")["context_tokens"]) == 4200
+    finally:
+        migrated.close()
+
+
+def test_target_lockouts_merges_overlapping_intervals_and_excludes_from_budget(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from datetime import datetime, timezone
+    from hackbot.core.util import compute_run_budget
+    from tests.seed import seed_web_target
+
+    seed_web_target(store)
+    start_epoch = 1_700_000_000.0
+    # Two overlapping WAF freezes ([+60, +660] and [+300, +900] -> merged 840s) + disjoint [+1000, +1120] (120s) = 960s (16.0m)
+    store.set_waf_freeze("a.example.com", start_epoch + 660.0, target_id="tgt_gw", status=429, source="proxy", started_at_epoch=start_epoch + 60.0)
+    store.set_waf_freeze("b.example.com", start_epoch + 900.0, target_id="tgt_gw", status=403, source="gateway", started_at_epoch=start_epoch + 300.0)
+    store.record_target_lockout("tgt_gw", started_at_epoch=start_epoch + 1000.0, until_epoch=start_epoch + 1120.0, host="a.example.com")
+
+    total_s = store.sum_target_lockout_seconds("tgt_gw", since_epoch=start_epoch, until_epoch=start_epoch + 1200.0)
+    assert total_s == 960.0
+
+    tmp_cfg.max_hunt_minutes = 10
+    started_iso = datetime.fromtimestamp(start_epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    now_dt = datetime.fromtimestamp(start_epoch + 1200.0, tz=timezone.utc)
+    # 20m raw elapsed minus 16m locked = 4m active elapsed -> 6m remaining
+    budget = compute_run_budget(tmp_cfg, started_iso, now=now_dt, excluded_seconds=total_s)
+    assert budget == {"elapsed_m": 4.0, "budget_m": 10.0, "remaining_m": 6.0, "excluded_m": 16.0}
+
+
+def test_core_notify_redacts_secrets_and_operator_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+    import httpx
+    from hackbot.core.notify import send_discord_webhook
+
+    sent: list[dict[str, Any]] = []
+
+    def _fake_post(url: str, *, json: dict[str, Any], timeout: float) -> Any:
+        sent.append({"url": url, "json": json, "timeout": timeout})
+        return type("Resp", (), {"status_code": 204})()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    tok = "hb_" + "s" * 24
+    ok = send_discord_webhook(
+        "https://discord.invalid/webhook",
+        f"Alert for {Path.home()}/secret Authorization: Bearer mySecretTok123",
+        {"host": "api.example.com", "password": "super_secret_password", "note": f"token={tok}"},
+    )
+    assert ok is True and len(sent) == 1
+    content = str(sent[0]["json"]["content"])
+    assert "super_secret_password" not in content
+    assert "mySecretTok123" not in content
+    assert tok not in content
+    assert str(Path.home()) not in content
+    assert "[REDACTED]" in content
+
+
+

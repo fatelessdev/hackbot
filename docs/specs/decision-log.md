@@ -1394,6 +1394,22 @@
   - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
 
 ---
+
+## Turn 68 — Run Abort/Stop, Lockout-Adjusted Budgets, Frontier Grace Checkpoint, Shared SQLite WAF Freezes & Redacted `core/notify.py` (PR #13)
+- **Changes Applied (Zero Fallbacks, No Backward-Compat Shims):**
+  1. **Operator Stop & Abort (`runtime/hq.py`, `cli.py`, `runtime/orchestrator.py`):** Added `hb hq stop <target>` and `hb hq abort <run_id>` draining via `hq.json`, marking runs `aborted`, releasing held non-final `current_cand_id` to `queued`, interrupting active chats, stopping web proxies, and atomically clearing processed entries.
+  2. **Lockout-Adjusted Wall-Clock & Token Budgets (`core/config.py`, `core/models.py`, `core/store.py`, `core/util.py`, `gateway/ops.py`, `runtime/hq.py`, `runtime/orchestrator.py`, `surfaces/web/coverage.py`):**
+     - Added `max_tokens_per_run` (`HACKBOT_MAX_TOKENS_PER_RUN`) and `runs.context_tokens` (migrated additively via `HuntStore._add_columns`).
+     - Added `target_lockouts` table + `record_target_lockout()` + `sum_target_lockout_seconds()` (merging overlapping lockout/WAF-freeze intervals without double-counting) and `excluded_seconds` in `compute_run_budget()`, wired across `Orchestrator.sync_runs`, `V7Ops._run_budget_info`, `hq._agent`, `HuntStore.brief`, and `coverage._remaining_hunt_minutes` so long WAF cooldowns never cause false wall-clock budget exhaustion on resume.
+     - Protected active `BUDGET_GRACE_ROLES = FRONTIER_LOCKED_ROLES - {"web_deep"}` (`verifier`, `chainer`, `final_gate`, `tiebreaker`) with a clean `BUDGET_GRACE_PROMPT` steer + `budget_grace_checkpoint` event and `BUDGET_GRACE_SECONDS` (`300s`) wrap-up window instead of hard-killing mid-verdict/mid-report when wall budget hits.
+  3. **Shared SQLite WAF Freezes & Redacted `core/notify.py` (`core/notify.py`, `core/store.py`, `gateway/server.py`, `surfaces/web/proxy.py`, `runtime/orchestrator.py`, `cli.py`):**
+     - Added `waf_freezes` table keyed by lowercase host with UTC-epoch expiration shared across `WebScopeProxy`, `GatewayHandler`, and `hb hq show`, recording each target WAF freeze into `target_lockouts`.
+     - Replaced the unredacted `gateway/server.py:send_discord_webhook` outright with redacted `src/hackbot/core/notify.py:send_discord_webhook` (scrubbing secrets and operator `$HOME` via `core/redact.py`) and routed `gateway/server.py`, `runtime/orchestrator.py`, and `surfaces/web/proxy.py` through it.
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/core/test_store_and_scope.py`, `tests/runtime/test_hq.py`, `tests/runtime/test_orchestrator.py`, `tests/web/test_web_proxy.py`, `tests/gateway/test_gateway_web.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with zero regressions; (2) legacy `runs` DBs migrate `context_tokens` additively via `_add_columns`; (3) overlapping `target_lockouts` merge accurately and prevent false wall-clock exhaustion; (4) active `verifier`/`chainer`/`final_gate`/`tiebreaker` runs receive a grace checkpoint steer before termination; (5) `core/notify.py` strips secrets/`$HOME` before posting; (6) `scripts/build-hb-zipapp.sh` builds and self-verifies cleanly.
+  - **FAIL:** Any red test, any unredacted secret in webhook payload, any false wall-clock kill after a WAF freeze, any immediate hard-kill of an active frontier verification/gating role on wall budget hit, or any surviving `send_discord_webhook` definition in `gateway/server.py`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
