@@ -571,7 +571,7 @@ def dispatch_relay_target(
 
     from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
 
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="relay")
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
 
     analyst_live = store.live_run(target_id, "web_broad")
     if analyst_live is not None:

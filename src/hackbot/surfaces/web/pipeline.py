@@ -281,10 +281,41 @@ def _build_final_gate_evidence_pack(
         low = val.lower()
         return bool(val) and not low.startswith(_INTERNAL_ID_PREFIXES)
 
+    _obs_cache: dict[str, sqlite3.Row | None] = {}
+    _raw_flow_cache: dict[str, dict[str, Any] | None] = {}
+
+    def _get_obs(fid: str) -> sqlite3.Row | None:
+        if fid not in _obs_cache:
+            _obs_cache[fid] = store.get_observation(fid)
+        return _obs_cache[fid]
+
+    def _read_raw_flow(fid: str, flow_file_ref: str | None = None) -> dict[str, Any] | None:
+        if fid in _raw_flow_cache:
+            return _raw_flow_cache[fid]
+        ref = flow_file_ref
+        if ref is None:
+            obs = _get_obs(fid)
+            if not obs:
+                _raw_flow_cache[fid] = None
+                return None
+            ref = str(obs["flow_file_ref"] or "")
+        fpath = Path(str(ref or ""))
+        raw: dict[str, Any] | None = None
+        if fpath.is_file():
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    parsed = json.loads(gz.read())
+                if isinstance(parsed, dict):
+                    raw = parsed
+            except (OSError, ValueError):
+                raw = None
+        _raw_flow_cache[fid] = raw
+        return raw
+
     def _extract_flow_object_ids(flow_ids: set[str]) -> set[str]:
         found: set[str] = set()
         for fid in flow_ids:
-            obs = store.get_observation(fid)
+            obs = _get_obs(fid)
             if not obs:
                 continue
             for m in _OBJ_ID_RE.findall(str(obs["path_shape"] or "")):
@@ -297,26 +328,20 @@ def _build_final_gate_evidence_pack(
                         val = str(item.get("value") or "").strip()
                         if val and (_OBJ_ID_RE.fullmatch(val) or val in _known_actor_vals) and _is_target_obj_id(val):
                             found.add(val)
-            fpath = Path(str(obs["flow_file_ref"] or ""))
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        url_s = str(raw.get("url") or "")
-                        req_b = raw.get("request_body")
-                        req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
-                        rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                        blob = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
-                        for m in _OBJ_ID_RE.findall(blob):
-                            if _is_target_obj_id(m):
-                                found.add(m)
-                        for av in _known_actor_vals:
-                            if av in blob:
-                                found.add(av)
-                except (OSError, ValueError):
-                    pass
+            raw = _read_raw_flow(fid, str(obs["flow_file_ref"] or ""))
+            if raw is not None:
+                url_s = str(raw.get("url") or "")
+                req_b = raw.get("request_body")
+                req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
+                rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                blob = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
+                for m in _OBJ_ID_RE.findall(blob):
+                    if _is_target_obj_id(m):
+                        found.add(m)
+                for av in _known_actor_vals:
+                    if av in blob:
+                        found.add(av)
         return found
 
     cid = int(cand["cand_id"])
@@ -331,8 +356,9 @@ def _build_final_gate_evidence_pack(
             continue
         olocs = {str(x).strip().lower() for x in safe_json_loads(other["locations_json"], []) if str(x).strip()}
         shared_locs = sorted(cand_locs & olocs)
+        other_verdicts = store.list_verdicts(ocid)
         oflows: set[str] = set()
-        for ov in store.list_verdicts(ocid):
+        for ov in other_verdicts:
             opa = safe_json_loads(ov["proof_artifacts_json"], {})
             if isinstance(opa, dict):
                 for fk in ("proof_flows", "control_flows"):
@@ -346,7 +372,6 @@ def _build_final_gate_evidence_pack(
             "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
         )
         if shared_locs or shared_flows or shared_objs or chain_relation:
-            other_verdicts = store.list_verdicts(ocid)
             latest_ov = other_verdicts[-1] if other_verdicts else None
             story_prev = " ".join(str(other["attacker_story"] or "").split())[:240]
             overlaps.append(
@@ -404,31 +429,25 @@ def _build_final_gate_evidence_pack(
         return out
 
     def _load_flow(fid: str) -> dict[str, Any]:
-        obs = store.get_observation(fid)
+        obs = _get_obs(fid)
         if not obs or str(obs["target_id"]) != target_id:
             return {"flow_id": fid, "error": "not_found"}
-        fpath = Path(str(obs["flow_file_ref"] or ""))
         req_body = None
         resp_body = ""
         req_hdrs: dict[str, Any] = {}
         resp_hdrs: dict[str, Any] = {}
         url = f"https://{obs['host']}{obs['path_shape']}"
-        if fpath.is_file():
-            try:
-                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                    raw = json.loads(gz.read())
-                if isinstance(raw, dict):
-                    url = str(raw.get("url") or url)
-                    rb = raw.get("request_body")
-                    sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                    req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
-                    resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                    req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
-                    resp_hdrs = _redact_evidence_headers(
-                        web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
-                    )
-            except (OSError, ValueError):
-                pass
+        raw = _read_raw_flow(fid, str(obs["flow_file_ref"] or ""))
+        if raw is not None:
+            url = str(raw.get("url") or url)
+            rb = raw.get("request_body")
+            sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+            req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
+            resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
+            req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
+            resp_hdrs = _redact_evidence_headers(
+                web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+            )
         ent = safe_json_loads(obs["entities_json"], {})
         clean_req = redact_body_text(req_body)
         clean_resp = redact_body_text(resp_body) or ""
@@ -445,6 +464,8 @@ def _build_final_gate_evidence_pack(
             "request_body": clean_req[:16_384] if clean_req is not None else None,
             "response_headers": resp_hdrs,
             "response_body": clean_resp[:16_384],
+            # The SQLite row survived but its gzip flow file is gone/unreadable: say so instead of an empty-body pack.
+            **({"flow_file_missing": True} if raw is None else {}),
         }
 
     draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
@@ -470,23 +491,19 @@ def _build_final_gate_evidence_pack(
             (target_id,),
         ).fetchall()
         for row in all_obs:
+            if len(related_entity_flows) >= 25 and all(len(value_lineage.get(oid, ())) >= 12 for oid in tracked_objs):
+                break
             rfid = str(row["flow_id"])
-            fpath = Path(str(row["flow_file_ref"] or ""))
             url_s = f"https://{row['host']}{row['path_shape']}"
             req_s = ""
             resp_s = ""
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        url_s = str(raw.get("url") or url_s)
-                        rb = raw.get("request_body")
-                        sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        req_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                        resp_s = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                except (OSError, ValueError):
-                    pass
+            raw = _read_raw_flow(rfid, str(row["flow_file_ref"] or ""))
+            if raw is not None:
+                url_s = str(raw.get("url") or url_s)
+                rb = raw.get("request_body")
+                sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                req_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                resp_s = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
             hay = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
             matched = [oid for oid in tracked_objs if oid in hay]
             if not matched:
@@ -532,8 +549,32 @@ def _build_final_gate_evidence_pack(
     t_row = store.get_target(target_id)
     shared_dir = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
     jwt_inspections: list[dict[str, Any]] = []
+    resolved_pubkeys: list[tuple[str, bytes, Any]] | None = None
     for fid in list(dict.fromkeys([*proof_flows, *control_flows]))[:12]:
-        jres = jwt_proto.inspect_flow_jwts(store, target_id, fid, shared_folder=shared_dir)
+        obs = _get_obs(fid)
+        if not obs or str(obs["target_id"]) != target_id:
+            continue
+        raw = _read_raw_flow(fid, str(obs["flow_file_ref"] or ""))
+        if raw is None:
+            continue
+        if not jwt_proto._collect_flow_jwts(raw):
+            continue
+        if resolved_pubkeys is None:
+            resolved_pubkeys = jwt_proto.resolve_target_pubkeys(
+                store,
+                target_id,
+                shared_folder=shared_dir,
+                flow_loader=_read_raw_flow,
+            )
+        jres = jwt_proto.inspect_flow_jwts(
+            store,
+            target_id,
+            fid,
+            shared_folder=shared_dir,
+            raw_flow=raw,
+            obs_row=obs,
+            pubkeys=resolved_pubkeys,
+        )
         if jres.get("ok") and int(jres.get("jwt_count") or 0) > 0:
             jwt_inspections.append(jres)
 
@@ -608,8 +649,6 @@ def prepare_final_gate_candidate(
     target_id: str,
     cand: sqlite3.Row,
     fg_run: sqlite3.Row,
-    *,
-    label: str = "",
 ) -> str:
     """Assign a `tiebreak` candidate to `final_gate`, materialize `notes/final_gate/report-<N>.md`,
     pre-assemble `evidence-<N>.json`, and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
@@ -617,24 +656,23 @@ def prepare_final_gate_candidate(
 
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
-    fg_notes = notes_path(cfg, target_id, "final_gate")
+    fg_notes = notes_path(cfg, target_id, "final_gate", run_id=str(fg_run["run_id"]))
     fg_notes.mkdir(parents=True, exist_ok=True)
     rep_file = fg_notes / f"report-{cid}.md"
     if rep_file.is_symlink():
         raise SafePathError(f"refusing to write through symlink: {rep_file}")
-    if not rep_file.is_file():
-        draft = store.get_draft(cid)
-        if draft is not None and str(draft["markdown"] or "").strip():
-            safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
-        else:
-            locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-            safe_write_text(
-                fg_notes,
-                rep_file,
-                f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
-                f"{cand['attacker_story']}\n",
-                encoding="utf-8",
-            )
+    draft = store.get_draft(cid)
+    if draft is not None and str(draft["markdown"] or "").strip():
+        safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
+    else:
+        locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+        safe_write_text(
+            fg_notes,
+            rep_file,
+            f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
+            f"{cand['attacker_story']}\n",
+            encoding="utf-8",
+        )
     staged_artifacts, proof_flows, control_flows, oob_hits = _stage_final_gate_artifacts(
         store, cfg, target_id, cid, fg_notes
     )
@@ -665,6 +703,7 @@ def prepare_final_gate_candidate(
             f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model family `{fg_fam}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
         )
     extra_str = (" " + " ".join(extras)) if extras else ""
+    label = final_gate_variant_label(cfg)
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
@@ -677,12 +716,22 @@ def prepare_final_gate_candidate(
     )
 
 
+def final_gate_variant_label(cfg: "HackbotConfig") -> str:
+    """Return the prompt label (`solo`, `relay`, or ``) for the active web variant."""
+    from hackbot.variants import normalize_variant_name
+
+    variant = normalize_variant_name(getattr(cfg, "web_variant", None))
+    if variant == "var-04-solo":
+        return "solo"
+    if variant == "var-08-relay":
+        return "relay"
+    return ""
+
+
 def dispatch_fresh_final_gate(
     orch: Any,
     target_id: str,
     tiebreaks: list[Any],
-    *,
-    label: str = "",
 ) -> None:
     """Enforce Fresh Judge Per Finding: close any drained `final_gate` session and spawn a fresh session per candidate."""
     store: HuntStore = orch.store
@@ -698,7 +747,7 @@ def dispatch_fresh_final_gate(
     if tiebreaks and fg_live is None:
         fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
         if fg_run is not None:
-            prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_run, label=label)
+            store.set_current_cand(str(fg_run["run_id"]), int(tiebreaks[0]["cand_id"]))
 
 
 def close_idle_final_gate_if_drained(
@@ -781,6 +830,7 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
 
@@ -790,9 +840,9 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     parked = _read_parked_primitives(shared)
     guard_holds = [e for e in real_failed if e.get("drop_rule") == "guard-holds"]
 
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     objs = store.list_actor_objects(target_id)
     workflows = store.list_workflows(target_id)
 

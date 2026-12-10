@@ -531,7 +531,7 @@ def set_paused(cfg: HackbotConfig, paused: bool) -> dict[str, Any]:
     return {"ok": True, "settings": write_settings(cfg, paused=paused)}
 
 
-def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) -> dict[str, Any]:
+def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, *, force: bool = False) -> dict[str, Any]:
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
@@ -553,6 +553,11 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
                 f"anti_ai_denied: target {target_id!r} has anti_ai_status={anti_ai!r}; "
                 f"run `hb hq verify-policy {target_id} --status allowed|restricted [--policy-file <path>]` before starting hunt"
             )
+    if on and force:
+        if str(t["surface_type"]) not in ("code", "web3"):
+            raise ValueError("--force re-audits unchanged commits; it only applies to code/web3 targets")
+        store.force_full_reaudit(target_id)
+        _mark(store, "You forced a full re-audit", target_id=target_id)
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.set_target_status(target_id, "queued")
     now = [x for x in read_settings(cfg)["hunting"] if x != target_id]
@@ -839,6 +844,8 @@ def add_web_target(
     handle: str | None = None,
     urls: list[str] | None = None,
     excludes: list[str] | None = None,
+    import_files: list[str | Path] | None = None,
+    import_format: str = "auto",
     headers: dict[str, str] | None = None,
     name: str = "",
     policy_text: str = "",
@@ -847,16 +854,32 @@ def add_web_target(
     allow_self_lockout: bool = False,
     program_id: str | None = None,
 ) -> dict[str, Any]:
-    """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
+    """Register a live web target (from catalog, scope import files, or manual scope)."""
     from hackbot.surfaces.registry import load_surface_module
 
     intake = load_surface_module("web", "intake")
+    scope_mod = load_surface_module("web", "scope")
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
     operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
     out_scope = list(dict.fromkeys(operator_excludes))
     operator_policy = (policy_text or "").strip()
     stale_warning: str | None = None
     classifications: list[tuple[str, list[str]]] = []
+    imported_meta: dict[str, Any] | None = None
+
+    if import_files:
+        scope_import = load_surface_module("web", "scope_import")
+        imported = scope_import.import_scope_files(import_files, fmt=import_format)
+        in_scope = list(dict.fromkeys([*in_scope, *imported.include]))
+        out_scope = list(dict.fromkeys([*out_scope, *imported.exclude]))
+        imported_meta = {
+            "files": [str(p) for p in import_files],
+            "format": imported.format,
+            "formats": list(imported.formats),
+            "include_count": len(imported.include),
+            "exclude_count": len(imported.exclude),
+            "warnings": list(imported.warnings),
+        }
 
     linked_pid = (program_id or "").strip()
     existing_prog = None
@@ -876,7 +899,7 @@ def add_web_target(
         handle = str(entry["handle"])
         in_scope = in_scope or list(entry.get("in_scope") or [])
         catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
-        out_scope = list(dict.fromkeys([*catalog_out_scope, *operator_excludes]))
+        out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
         catalog_policy = str(entry.get("policy_text") or "")
         policy_text = policy_text or catalog_policy
         classifications.append(
@@ -898,7 +921,10 @@ def add_web_target(
     if not clean_handle:
         raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
     if not merged_in_scope:
-        raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
+        raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
+
+    merged_in_scope = scope_mod.validate_scope_entries(merged_in_scope, kind="include")
+    merged_out_scope = scope_mod.validate_scope_entries(merged_out_scope, kind="exclude")
 
     effective_policy = policy_text or (str(existing_prog["policy_text"] or "") if existing_prog is not None else "")
     if existing_prog is not None:
@@ -993,8 +1019,12 @@ def add_web_target(
         "platform": db_plat,
         "anti_ai_status": anti_ai,
         "in_scope_count": len(merged_in_scope),
+        "out_of_scope_count": len(merged_out_scope),
     }
     warnings: list[str] = []
+    if imported_meta is not None:
+        out["imported"] = imported_meta
+        warnings.extend(imported_meta["warnings"])
     if stale_warning:
         warnings.append(stale_warning)
     if anti_ai in ("unknown", "restricted"):

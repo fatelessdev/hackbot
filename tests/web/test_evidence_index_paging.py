@@ -34,10 +34,10 @@ def _seed_target_with_evidence(
     store.upsert_target(tgt)
 
     # Seed twin sidecars
-    store.write_twin_sidecar(prog.handle, "routes", ["/api/v1/users", "/api/v1/coupon/apply", "/api/v1/orders"])
-    store.write_twin_sidecar(prog.handle, "graphql_ops", ["query GetWallet", "mutation RedeemCoupon"])
-    store.write_twin_sidecar(prog.handle, "flags", ["beta_checkout", "coupon_v2"])
-    store.write_twin_sidecar(prog.handle, "sinks", ["innerHTML@app.js:10", "eval@legacy.js:42"])
+    store.write_twin_sidecar(prog.program_id, "routes", ["/api/v1/users", "/api/v1/coupon/apply", "/api/v1/orders"])
+    store.write_twin_sidecar(prog.program_id, "graphql_ops", ["query GetWallet", "mutation RedeemCoupon"])
+    store.write_twin_sidecar(prog.program_id, "flags", ["beta_checkout", "coupon_v2"])
+    store.write_twin_sidecar(prog.program_id, "sinks", ["innerHTML@app.js:10", "eval@legacy.js:42"])
 
     # Seed forms artifact
     html_forms.write_forms_artifact(
@@ -158,6 +158,7 @@ def _seed_target_with_evidence(
         obj_rows.append(
             (
                 f"obj_{i:04d}",
+                prog.program_id,
                 tgt.target_id,
                 "user_a" if i % 2 == 0 else "user_b",
                 "wallet" if i % 3 == 0 else "order",
@@ -172,9 +173,9 @@ def _seed_target_with_evidence(
     store.conn.executemany(
         """
         INSERT INTO actor_objects(
-            obj_id, target_id, actor, entity_type, field_name, value,
+            obj_id, program_id, target_id, actor, entity_type, field_name, value,
             parent_org_id, read_verify_flow_id, canary_token, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         obj_rows,
     )

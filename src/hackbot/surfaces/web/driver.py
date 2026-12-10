@@ -66,6 +66,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     platform = str(p["platform"]) if p else "unknown"
     anti_ai = str(p["anti_ai_status"]) if (p and "anti_ai_status" in p.keys()) else "unknown"
@@ -74,16 +75,16 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     in_scope = [str(x) for x in (scope.get("include") or [])]
     out_scope = [str(x) for x in (scope.get("exclude") or [])]
-    hosts = store.read_twin_sidecar(handle, "hosts")
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    hosts = store.read_twin_sidecar(program_id, "hosts")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     sessions = store.list_sessions(target_id)
     auth_facts = [
         str(row["summary"]).strip()
         for row in store.conn.execute(
             "SELECT summary FROM facts WHERE program_id=? AND fact_kind='auth' AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 10",
-            (t["program_id"],),
+            (program_id,),
         ).fetchall()
         if str(row["summary"]).strip()
     ]
@@ -278,13 +279,20 @@ class WebSurfaceDriver:
                 if h and "*" not in h and h not in seed_hosts:
                     seed_hosts.append(h)
             if seed_hosts:
-                store.merge_twin_sidecar(str(p["handle"]), "hosts", seed_hosts)
+                store.merge_twin_sidecar(str(p["program_id"]), "hosts", seed_hosts)
 
         dossier = compile_surface_dossier(store, target_id, shared)
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
@@ -346,15 +354,19 @@ class WebSurfaceDriver:
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
-        notes = str(notes_path(cfg, target_id, role))
+        notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
             out["writableRoots"] = [shared, notes]
         elif role == "chainer":
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
+        elif role == "final_gate":
+            # Stage 3 final_gate: strictly isolated per-run notes folder, zero access to hunter shared/.
+            out["readOnlyRoots"] = []
+            out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
+            # Verifier / Jury: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out

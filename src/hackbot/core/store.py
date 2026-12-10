@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -22,7 +23,6 @@ ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
-VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS targets (
     surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
     source_path TEXT NOT NULL,
     commit_shas_json TEXT NOT NULL DEFAULT '{}',
+    last_audited_shas_json TEXT NOT NULL DEFAULT '{}',
     shared_folder TEXT NOT NULL,
     apk_path TEXT,
     status TEXT NOT NULL DEFAULT 'queued'
@@ -518,6 +519,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -906,11 +908,11 @@ class HuntStore:
             """
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
-                source_path, commit_shas_json, shared_folder, apk_path, status, scout_ended_at,
+                source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, scout_ended_at,
                 coverage_gaps_json, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
-                :source_path, :commit_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
+                :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
                 :coverage_gaps_json, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
@@ -920,6 +922,7 @@ class HuntStore:
                 surface_type=excluded.surface_type,
                 source_path=excluded.source_path,
                 commit_shas_json=excluded.commit_shas_json,
+                last_audited_shas_json=excluded.last_audited_shas_json,
                 shared_folder=excluded.shared_folder,
                 apk_path=excluded.apk_path,
                 status=excluded.status,
@@ -955,22 +958,52 @@ class HuntStore:
     def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
         now = utc_now_iso()
         self.conn.execute(
-            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), coverage_gaps_json=?, updated_at=? WHERE target_id=?",
+            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), last_audited_shas_json=commit_shas_json, coverage_gaps_json=?, updated_at=? WHERE target_id=?",
             (now, safe_json_dumps(coverage_gaps), now, target_id),
         )
         self.conn.commit()
 
     def begin_scout(self, target_id: str, commit_shas: dict[str, str]) -> None:
         """A new run over the target (the first or a rerun): the commits it hunts, and no scout end or gaps yet."""
-        self.conn.execute(
-            "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
-            (safe_json_dumps(commit_shas), utc_now_iso(), target_id),
-        )
+        t = self.get_target(target_id)
+        now = utc_now_iso()
+        if t is not None and t["scout_ended_at"]:
+            prior = dict(safe_json_loads(t["commit_shas_json"], {}))
+            if not prior:
+                prior = dict(safe_json_loads(t["last_audited_shas_json"], {}))
+            self.conn.execute(
+                "UPDATE targets SET last_audited_shas_json=?, commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(prior), safe_json_dumps(commit_shas), now, target_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE targets SET commit_shas_json=?, scout_ended_at=NULL, coverage_gaps_json=NULL, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(commit_shas), now, target_id),
+            )
         self.conn.commit()
 
     def commit_shas(self, target_id: str) -> dict[str, str]:
         t = self.get_target(target_id)
         return dict(safe_json_loads(t["commit_shas_json"], {})) if t else {}
+
+    def last_audited_shas(self, target_id: str) -> dict[str, str]:
+        t = self.get_target(target_id)
+        if not t:
+            return {}
+        audited = dict(safe_json_loads(t["last_audited_shas_json"], {}))
+        if audited:
+            return audited
+        if t["scout_ended_at"]:
+            return dict(safe_json_loads(t["commit_shas_json"], {}))
+        return {}
+
+    def force_full_reaudit(self, target_id: str) -> None:
+        """Operator `hb hq hunt <id> --force`: forget audited commits so the next prepare runs a fresh full scout."""
+        self.conn.execute(
+            "UPDATE targets SET last_audited_shas_json='{}', scout_ended_at=NULL, updated_at=? WHERE target_id=?",
+            (utc_now_iso(), target_id),
+        )
+        self.conn.commit()
 
     def count_triaged_bootstrap_vdps(self) -> int:
         row = self._one(
@@ -1292,9 +1325,6 @@ class HuntStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def next_queued(self, target_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
-
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
             "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','held','unproved')",
@@ -1389,15 +1419,6 @@ class HuntStore:
     def get_draft(self, cand_id: int) -> sqlite3.Row | None:
         return self._one(
             "SELECT * FROM drafts WHERE cand_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (int(cand_id),),
-        )
-
-    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
-        return self._all(
-            """
-            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
-            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
-            """,
             (int(cand_id),),
         )
 
@@ -1794,6 +1815,8 @@ class HuntStore:
         if steer_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
             for ar in steer_runs:
+                if str(ar["role"] or "") == "final_gate":
+                    continue
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
@@ -2102,15 +2125,23 @@ class HuntStore:
             )
         return self._all("SELECT * FROM actor_objects WHERE program_id=? ORDER BY created_at ASC", (pid,))
 
-    def count_actor_objects(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+    def count_actor_objects(self, target_id: str, *, program_id: str | None = None) -> int:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
-    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+    def page_actor_object_summaries(
+        self, target_id: str, *, offset: int = 0, limit: int = 25, program_id: str | None = None
+    ) -> list[sqlite3.Row]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return []
         return self._all(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
-            (target_id, int(limit), int(offset)),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (pid, int(limit), int(offset)),
         )
 
     def filter_actor_object_summaries(
@@ -2122,11 +2153,15 @@ class HuntStore:
         offset: int = 0,
         limit: int = 25,
         count_only: bool = False,
+        program_id: str | None = None,
     ) -> tuple[int, list[str]]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0, []
         return self._filter_projected_rows(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
-            (target_id,),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC",
+            (pid,),
             formatter,
             matcher,
             offset=offset,
@@ -2148,11 +2183,6 @@ class HuntStore:
             """,
             asdict(fact),
         )
-        self.conn.commit()
-
-    def supersede_fact(self, old_fact_id: str, new_fact: Fact) -> None:
-        self.insert_fact(new_fact)
-        self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
         self.conn.commit()
 
     def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
@@ -2252,8 +2282,9 @@ class HuntStore:
             cut = len(OPERATOR_NOTE) + OPERATOR_NOTE_MAX if summary.startswith(OPERATOR_NOTE) else 180
             lines.append(self._format_fact_brief_line(r, summary_limit=cut))
         if p:
-            key = self.twin_key(str(p["handle"]))
-            counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]
+            program_id = str(p["program_id"])
+            key = self.twin_key(program_id)
+            counts = [f"{k}={len(self.read_twin_sidecar(program_id, k))}" for k in TWIN_KINDS]
             lines.append(f"TWIN ({key}): {', '.join(counts)} (query via hb evidence-index / hb fact)")
         by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM candidates WHERE target_id=? GROUP BY status", (target_id,))}
         if by_status:
@@ -2365,44 +2396,72 @@ class HuntStore:
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 
+    def count_frontier_restarts(self, target_id: str, role: str, cand_id: int | None = None) -> int:
+        """Count prior `frontier_restarted` events matching `(target_id, role)` and optional `cand_id`."""
+        path = self.config.events_log_path
+        if not path.is_file():
+            return 0
+        count = 0
+        want_cand = int(cand_id) if cand_id is not None else None
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            ev = safe_json_loads(line, None)
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("kind") != "frontier_restarted":
+                continue
+            if str(ev.get("target_id") or "") != target_id or str(ev.get("role") or "") != role:
+                continue
+            if want_cand is not None:
+                raw_cid = ev.get("cand_id")
+                if raw_cid is None:
+                    continue
+                try:
+                    if int(raw_cid) != want_cand:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            count += 1
+        return count
+
     def candidate_dir(self, cand_id: int) -> Path:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
     @staticmethod
-    def normalize_twin_key(raw_key: str) -> str:
-        return re.sub(r"[^A-Za-z0-9._-]", "_", raw_key).lstrip(".") or "_"
+    def twin_key(program_id: str) -> str:
+        """Path-safe per-program twin folder derived strictly from `program_id` (no `shared_code_family` sharing).
+
+        The readable sanitized prefix is lossy (`a/b` and `a_b` both become `a_b`), so a sha256[:8] of the raw
+        `program_id` keeps distinct programs in distinct folders."""
+        raw = str(program_id)
+        readable = re.sub(r"[^A-Za-z0-9._-]", "_", raw).lstrip(".")[:64] or "_"
+        return f"{readable}-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
 
     def twin_key_for_program(self, program: sqlite3.Row | dict[str, Any]) -> str:
-        """Compute the sanitized twin directory key from an already-loaded `programs` row without querying SQLite."""
-        key = str(program["shared_code_family"]) if program["shared_code_family"] else str(program["handle"])
-        return self.normalize_twin_key(key)
+        return self.twin_key(str(program["program_id"]))
 
-    def twin_key(self, program_handle: str) -> str:
-        """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
-        row = self._one("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,))
-        key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
-        return self.normalize_twin_key(key)
-
-    def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+    def write_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:
             raise ValueError(f"invalid twin kind: {kind!r}")
-        pdir = self.config.twins_dir / self.twin_key(program_handle)
+        pdir = self.config.twins_dir / self.twin_key(program_id)
         pdir.mkdir(parents=True, exist_ok=True)
         out = pdir / f"{kind}.txt"
         cleaned = sorted({line.strip() for line in lines if line.strip()})
         out.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
         return out
 
-    def read_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> list[str]:
-        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+    def read_twin_sidecar(self, program_id: str, kind: str, *, twin_key: str | None = None) -> list[str]:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_id)
         out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
 
-    def count_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> int:
-        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+    def count_twin_sidecar(self, program_id: str, kind: str, *, twin_key: str | None = None) -> int:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_id)
         out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return 0
@@ -2411,7 +2470,7 @@ class HuntStore:
 
     def page_twin_sidecar(
         self,
-        program_handle: str,
+        program_id: str,
         kind: str,
         *,
         offset: int = 0,
@@ -2420,7 +2479,7 @@ class HuntStore:
         matcher: Callable[[str], bool] | None = None,
         count_only: bool = False,
     ) -> tuple[int, list[str]]:
-        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        tkey = twin_key if twin_key is not None else self.twin_key(program_id)
         out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return 0, []
@@ -2439,6 +2498,6 @@ class HuntStore:
                 total += 1
         return total, page
 
-    def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
+    def merge_twin_sidecar(self, program_id: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
-        return self.write_twin_sidecar(program_handle, kind, self.read_twin_sidecar(program_handle, kind) + list(lines))
+        return self.write_twin_sidecar(program_id, kind, self.read_twin_sidecar(program_id, kind) + list(lines))

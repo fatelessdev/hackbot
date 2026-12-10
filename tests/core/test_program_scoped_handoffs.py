@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from hackbot import cli
-from hackbot.core.config import HackbotConfig
+from hackbot.core.config import HackbotConfig, set_config
 from hackbot.core.models import ActorObject
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, utc_now_iso
@@ -45,42 +45,45 @@ def test_hq_and_cli_program_linking_registers_distinct_targets_under_one_program
     monkeypatch.setenv("HACKBOT_DATA_DIR", str(cfg.data_dir))
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(cfg.var_dir))
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(cfg.work_dir))
+    set_config(cfg)
+    try:
+        repo = tmp_path / "acme"
+        _init_git_repo(repo)
 
-    repo = tmp_path / "acme"
-    _init_git_repo(repo)
+        # 1. Create web target via CLI `hb hq add-web`
+        rc1 = cli.main(["hq", "add-web", "--handle", "acme", "--url", "https://api.acme.test"])
+        assert rc1 == 0
+        out1 = json.loads(capsys.readouterr().out)
+        assert out1["ok"] is True
+        assert out1["program"] == "prg_acme"
+        assert out1["target"] == "tgt_acme"
 
-    # 1. Create web target via CLI `hb hq add-web`
-    rc1 = cli.main(["hq", "add-web", "--handle", "acme", "--url", "https://api.acme.test"])
-    assert rc1 == 0
-    out1 = json.loads(capsys.readouterr().out)
-    assert out1["ok"] is True
-    assert out1["program"] == "prg_acme"
-    assert out1["target"] == "tgt_acme"
+        # 2. Link code repo to existing program via CLI `hb hq add <repo> --program prg_acme`
+        rc2 = cli.main(["hq", "add", str(repo), "--program", "prg_acme"])
+        assert rc2 == 0
+        out2 = json.loads(capsys.readouterr().out)
+        assert out2["ok"] is True
+        assert out2["program"] == "prg_acme"
+        assert out2["target"] == "tgt_acme_code"
+        assert out2["target"] != out1["target"]
 
-    # 2. Link code repo to existing program via CLI `hb hq add <repo> --program prg_acme`
-    rc2 = cli.main(["hq", "add", str(repo), "--program", "prg_acme"])
-    assert rc2 == 0
-    out2 = json.loads(capsys.readouterr().out)
-    assert out2["ok"] is True
-    assert out2["program"] == "prg_acme"
-    assert out2["target"] == "tgt_acme_code"
-    assert out2["target"] != out1["target"]
+        # 3. Link a second web target to the same program via `hb hq add-web --program prg_acme`
+        rc3 = cli.main(["hq", "add-web", "--program", "prg_acme", "--url", "https://admin.acme.test"])
+        assert rc3 == 0
+        out3 = json.loads(capsys.readouterr().out)
+        assert out3["ok"] is True
+        assert out3["program"] == "prg_acme"
+        assert out3["target"] == "tgt_acme_web"
+        assert out3["in_scope_count"] == 2
 
-    # 3. Link a second web target to the same program via `hb hq add-web --program prg_acme`
-    rc3 = cli.main(["hq", "add-web", "--program", "prg_acme", "--url", "https://admin.acme.test"])
-    assert rc3 == 0
-    out3 = json.loads(capsys.readouterr().out)
-    assert out3["ok"] is True
-    assert out3["program"] == "prg_acme"
-    assert out3["target"] == "tgt_acme_web"
-    assert out3["in_scope_count"] == 2
-
-    # 4. Missing program fails closed
-    rc_bad = cli.main(["hq", "add", str(repo), "--program", "prg_missing"])
-    assert rc_bad == 1
-    out_bad = json.loads(capsys.readouterr().out)
-    assert out_bad["ok"] is False
-    assert "not found" in out_bad["error"]
+        # 4. Missing program fails closed
+        rc_bad = cli.main(["hq", "add", str(repo), "--program", "prg_missing"])
+        assert rc_bad == 1
+        out_bad = json.loads(capsys.readouterr().out)
+        assert out_bad["ok"] is False
+        assert "not found" in out_bad["error"]
+    finally:
+        set_config(None)
 
     # Verify DB has exactly ONE program row and three distinct targets under prg_acme
     store = HuntStore(cfg.db_path, config=cfg)
@@ -159,17 +162,17 @@ type Mutation {
         assert prep_code["static_surface"]["graphql_ops"] >= 2
         assert prep_code["static_surface"]["auth_hints"] >= 1
 
-        routes_file = cfg.twins_dir / "acme" / "routes.txt"
+        routes_file = cfg.twins_dir / store.twin_key(web_res["program"]) / "routes.txt"
         assert routes_file.is_file()
-        routes = store.read_twin_sidecar("acme", "routes")
+        routes = store.read_twin_sidecar(web_res["program"], "routes")
         assert "/api/v1/orders/{order_id}" in routes
         assert "/api/v1/invoices/{invoice_id}/export" in routes
         assert "/api/billing/{customerId}" in routes
 
-        hosts = store.read_twin_sidecar("acme", "hosts")
+        hosts = store.read_twin_sidecar(web_res["program"], "hosts")
         assert "api.acme.test" in hosts
 
-        gql = store.read_twin_sidecar("acme", "graphql_ops")
+        gql = store.read_twin_sidecar(web_res["program"], "graphql_ops")
         assert "query currentAccount" in gql
         assert "mutation transferFunds" in gql
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +18,7 @@ from hackbot.core.paths import (
     work_path,
 )
 from hackbot.core.util import new_ulid, utc_now_iso
-from hackbot.surfaces.code import coverage, route_extract, seeds, submodules, workcopy
+from hackbot.surfaces.code import coverage, route_extract, seeds, workcopy
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -33,27 +34,46 @@ class CodeSurfaceDriver:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
-        source_path = Path(str(t["source_path"]))
-        shas = workcopy.head_shas(str(source_path))
+        source_path = str(t["source_path"])
+        shared = Path(str(t["shared_folder"]))
+        manifest_path = shared / workcopy.DELTA_MANIFEST_NAME
+        shas = workcopy.head_shas(source_path)
+        is_rerun = bool(t["scout_ended_at"])
+        prior_shas: dict[str, str] = {}
+        delta: dict[str, Any] | None = None
+
+        if is_rerun:
+            raw_prior = store.last_audited_shas(target_id)
+            prior_shas = {workcopy._norm_repo(k): str(v).strip() for k, v in raw_prior.items() if str(v).strip()}
+            if prior_shas and shas == prior_shas:
+                return {
+                    "skipped": True,
+                    "reason": "unchanged",
+                    "commit_shas": shas,
+                    "prior_commit_shas": prior_shas,
+                }
+            delta = workcopy.diff_commits(source_path, prior_shas, shas)
         store.begin_scout(target_id, shas)
         coverage.state_path(cfg.var_dir, target_id).unlink(missing_ok=True)
-        Path(str(t["shared_folder"])).mkdir(parents=True, exist_ok=True)
-        (Path(str(t["shared_folder"])) / "scratch").mkdir(exist_ok=True)
+        shared.mkdir(parents=True, exist_ok=True)
+        (shared / "scratch").mkdir(exist_ok=True)
+        if delta is not None:
+            manifest_path.write_text(json.dumps(delta, indent=2) + "\n", encoding="utf-8")
+        else:
+            manifest_path.unlink(missing_ok=True)
         for role in CODE_AGENT_ROLES:
             work_path(cfg, target_id, role).mkdir(parents=True, exist_ok=True)
             (notes_path(cfg, target_id, role) / "scratch").mkdir(parents=True, exist_ok=True)
-
-        extracted = route_extract.extract_static_surface(source_path)
+        extracted = route_extract.extract_static_surface(Path(source_path))
         pid = str(t["program_id"])
         prog = store.get_program(pid)
         if prog is not None:
-            handle = str(prog["handle"])
             if extracted["routes"]:
-                store.merge_twin_sidecar(handle, "routes", extracted["routes"])
+                store.merge_twin_sidecar(pid, "routes", extracted["routes"])
             if extracted["hosts"]:
-                store.merge_twin_sidecar(handle, "hosts", extracted["hosts"])
+                store.merge_twin_sidecar(pid, "hosts", extracted["hosts"])
             if extracted["graphql_ops"]:
-                store.merge_twin_sidecar(handle, "graphql_ops", extracted["graphql_ops"])
+                store.merge_twin_sidecar(pid, "graphql_ops", extracted["graphql_ops"])
 
             existing_summaries = {
                 (str(r["fact_kind"]), str(r["summary"]))
@@ -96,7 +116,8 @@ class CodeSurfaceDriver:
                         )
                     )
 
-        return {
+        result: dict[str, Any] = {
+            "skipped": False,
             "commit_shas": shas,
             "static_surface": {
                 "routes": len(extracted["routes"]),
@@ -105,8 +126,20 @@ class CodeSurfaceDriver:
                 "auth_hints": len(extracted["auth_hints"]),
             },
         }
+        if delta is not None:
+            result["prior_commit_shas"] = prior_shas
+            result["delta_manifest_path"] = str(manifest_path)
+            result["delta"] = delta
+        return result
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         tgt = store.get_target(target_id)
         if tgt is None:
             raise KeyError(f"target {target_id} not found")
@@ -114,7 +147,9 @@ class CodeSurfaceDriver:
         out = run_sandbox(cfg, store, target_id, hunter=agent)
         out["readOnlyRoots"] = [str(tgt["source_path"])] + ([str(tgt["shared_folder"])] if role == "prover" else [])
         out["writableRoots"] = (
-            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role))] if agent else [str(tgt["shared_folder"])]
+            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role, run_id=run_id))]
+            if agent
+            else [str(tgt["shared_folder"])]
         )
         if agent:
             program_id = program_of(store, target_id)
@@ -158,9 +193,6 @@ class CodeSurfaceDriver:
         for role in CODE_AGENT_ROLES:
             folder = work_path(cfg, target_id, role).parent
             workcopy.remove(folder, work_root=cfg.work_dir)
-
-    def submodule_status(self, source_path: Path) -> list[dict[str, Any]]:
-        return submodules.status(source_path)
 
     def head_shas(self, source_path: str | Path) -> dict[str, str]:
         return workcopy.head_shas(str(source_path))

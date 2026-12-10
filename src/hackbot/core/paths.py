@@ -389,7 +389,9 @@ def work_path(cfg: "HackbotConfig", target_id: str, role: str) -> Path:
     return cfg.work_dir / f"{target_id}-{role}" / "target"
 
 
-def notes_path(cfg: "HackbotConfig", target_id: str, role: str) -> Path:
+def notes_path(cfg: "HackbotConfig", target_id: str, role: str, run_id: str | None = None) -> Path:
+    if run_id and role == "final_gate":
+        return cfg.work_dir / target_id / "notes" / role / run_id
     return cfg.work_dir / target_id / "notes" / role
 
 
@@ -446,7 +448,7 @@ def run_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, hun
         if not isinstance(scope, dict):
             scope = {}
         names = _hostnames(list(scope.get("include") or []) + list(scope.get("exclude") or []))
-        names |= _hostnames(store.read_twin_sidecar(str(prog["handle"]), "hosts"))
+        names |= _hostnames(store.read_twin_sidecar(str(prog["program_id"]), "hosts"))
         if names:
             hosts_dir = cfg.var_dir / "hosts"
             hosts_dir.mkdir(parents=True, exist_ok=True)
