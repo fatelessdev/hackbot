@@ -463,6 +463,109 @@ def proxy_state_path(shared_folder: Path) -> Path:
     return shared_folder / "proxy.json"
 
 
+def read_proxy_state(shared_folder: Path) -> dict[str, Any] | None:
+    """Read `<shared>/proxy.json` if present; returns a dict (empty on corrupt JSON) or None if absent."""
+    pjson = proxy_state_path(shared_folder)
+    if not pjson.is_file():
+        return None
+    data = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+    return data if isinstance(data, dict) else {}
+
+
+class EphemeralWebScopeProxy:
+    """Runs a `WebScopeProxy` on a dedicated daemon thread with its own asyncio event loop.
+
+    Used by standalone `collect_live_stage0` / `hb stage0` when no orchestrator-managed proxy exists.
+    """
+
+    def __init__(
+        self,
+        store: "HuntStore",
+        cfg: "HackbotConfig",
+        target_id: str,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        allow_local_fixture_scope: bool = False,
+        dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        upstream_verify_tls: bool = True,
+    ) -> None:
+        self._proxy = WebScopeProxy(
+            store,
+            cfg,
+            target_id,
+            host=host,
+            port=port,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            dns_resolver=dns_resolver,
+            upstream_verify_tls=upstream_verify_tls,
+        )
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self.info: dict[str, Any] = {}
+
+    @property
+    def url(self) -> str:
+        return self._proxy.url
+
+    @property
+    def ca_bundle(self) -> Path:
+        raw = str(self.info.get("ca_bundle") or "").strip()
+        return Path(raw) if raw else self._proxy.ca_bundle
+
+    def start(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        ready = threading.Event()
+        err_box: list[BaseException] = []
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            try:
+                self.info = loop.run_until_complete(self._proxy.start())
+            except BaseException as exc:
+                err_box.append(exc)
+                ready.set()
+                loop.close()
+                return
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(self._proxy.stop())
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        thread = threading.Thread(
+            target=_runner,
+            name=f"hb-stage0-proxy-{self._proxy.target_id}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        if not ready.wait(timeout=timeout_s):
+            self.stop()
+            raise RuntimeError(f"web_proxy_dead: timed out starting ephemeral scope proxy for {self._proxy.target_id}")
+        if err_box:
+            raise RuntimeError(
+                f"web_proxy_dead: ephemeral scope proxy failed to start for {self._proxy.target_id}: {err_box[0]}"
+            ) from err_box[0]
+        return self.info
+
+    def stop(self, *, timeout_s: float = 5.0) -> None:
+        loop = self._loop
+        thread = self._thread
+        self._loop = None
+        self._thread = None
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout_s)
+
+
 # --------------------------------------------------------------------------- WebScopeProxy
 class WebScopeProxy:
     """Async local HTTP/HTTPS MITM forward proxy enforcing scope, SSRF, RPS/WAF, headers, and immutable flows."""

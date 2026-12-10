@@ -305,7 +305,7 @@ class Orchestrator:
                 self.store.set_target_status(tid, "scouting")
                 web_pipe = load_surface_module("web", "pipeline")
                 if hasattr(web_pipe, "start_web_target"):
-                    web_pipe.start_web_target(self, tid)
+                    await asyncio.to_thread(web_pipe.start_web_target, self, tid)
                 else:
                     # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
                     self.new_run(tid, "cartographer")

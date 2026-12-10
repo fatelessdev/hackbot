@@ -106,6 +106,7 @@ def start_step0_and_optional_decompile(
             orch.cfg,
             target_id,
             allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
+            require_existing_proxy=bool(getattr(orch.cfg, "web_proxy_enabled", False)),
         )
     run_deterministic_step0(orch.store, orch.cfg, target_id, variant_name=variant_name)
     from hackbot.surfaces.web import site_repo

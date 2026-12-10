@@ -946,6 +946,21 @@
 
 ---
 
+## Turn 68 — Mandatory `WebScopeProxy` Enforcement for Stage 0 and Host Browser A
+- **Primary Evidence (Direct-Egress Audit):**
+  1. `Orchestrator.start_targets()` (`runtime/orchestrator.py:303-308`) started `WebScopeProxy` on the asyncio event loop and then synchronously called `web_pipe.start_web_target(self, tid)`, blocking the event loop while Stage 0 ran.
+  2. `collect_live_stage0()` (`surfaces/web/stage0.py:226-370, 506-545`) ran `katana` without `-proxy`, `pd-httpx` without `-http-proxy`, and `_safe_http_get` via direct `default_http_transport` / `urllib.request`, bypassing `WebScopeProxy` scope exclusions, `DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS`, `RateAndWafGuard`, and immutable flow logging.
+  3. `BrowserABroker` and `AgentBrowserDriver` (`surfaces/web/browse.py:334-438, 762-804`) omitted `--proxy`, `--proxy-bypass`, `proxy_env_vars`, and pre-proxy `network route --abort` rules for `ScopeChecker.exclude`, `ScopeChecker.blocked_paths`, and `DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS`.
+- **Changes Applied (Fail-Closed, Zero Direct-Egress Fallback):**
+  1. **Non-Blocking Stage 0 Startup (`runtime/orchestrator.py`):** Runs `web_pipe.start_web_target(self, tid)` via `await asyncio.to_thread(...)` so `WebScopeProxy` serves Stage 0 traffic without deadlocking the event loop, while preserving dynamic `load_surface_module("web", "pipeline")`.
+  2. **Stage 0 Proxy Enforcement & Ephemeral Standalone Proxy (`surfaces/web/proxy.py`, `surfaces/web/stage0.py`, `variants/common.py`, `surfaces/web/pipeline.py`):** Added `read_proxy_state` + `EphemeralWebScopeProxy` (background event-loop thread with clean `finally` shutdown). `collect_live_stage0` reuses live `<shared>/proxy.json` (failing closed with `web_proxy_dead` if dead or missing during orchestrator runs via `require_existing_proxy=True`) or starts an ephemeral `WebScopeProxy` for standalone `hb stage0`; routes `pd-httpx` (`-http-proxy` + `proxy_env_vars`), `katana` (`-proxy` + `proxy_env_vars`), `_safe_http_get` (`httpx.Client` with proxy CA bundle, reusing `X-HB-Flow-Id` to avoid duplicate flow writes), and `BrowserABroker` through `WebScopeProxy`.
+  3. **Browser A Proxy & Pre-Proxy Abort Routes (`surfaces/web/browse.py`, `docs/specs/implementation.md`):** `BrowserABroker.run_action` resolves and probes `<shared>/proxy.json` (failing closed with `web_proxy_dead` if dead/missing under `web_proxy_enabled`) and passes `proxy_url`, `proxy_bypass`, `ca_bundle`, and `scope_abort_patterns(scope_checker)` to `AgentBrowserDriver`. `AgentBrowserDriver._base_argv` adds `--proxy`, `--proxy-bypass`, and local-loopback-only `--ignore-https-errors`; `_env()` merges `proxy_env_vars`; `_bootstrap_session` registers `network route <pattern> --abort` for exclusions, blocked paths, and `DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_stage0_browser_proxy_enforcement.py` proves wildcard include (`*.example.test`) + excluded subdomain (`admin.example.test`) + `/logout` return HTTP `403` from `WebScopeProxy` with `0` upstream hits for `katana` and `BrowserABroker`, `Orchestrator.start_targets` completes Stage 0 off-loop without deadlocking for both `var-04-solo` and `template-1`, standalone `hb stage0` starts/stops an ephemeral proxy cleanly, and dead/missing `proxy.json` fails closed with `web_proxy_dead` and `0` direct requests; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with `0` violations.
+  - **FAIL:** Any direct unproxied egress in live network mode, any upstream hit on excluded/self-lockout targets, any asyncio deadlock during `start_targets`, or any architecture boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
