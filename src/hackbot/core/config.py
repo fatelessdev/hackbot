@@ -379,6 +379,14 @@ class HackbotConfig:
     # A running `hb build` counts as its agent's progress for at most this long.
     build_cpu_progress_s: float = 3600.0
 
+    # Gateway RPC executor pool sizing (isolated fast metadata vs. slow network/I/O lanes)
+    gateway_fast_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_FAST_WORKERS", "4")))
+    )
+    gateway_network_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_NETWORK_WORKERS", "8")))
+    )
+
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0
     max_redirect_hops: int = 5

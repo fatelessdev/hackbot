@@ -1380,6 +1380,20 @@
 
 ---
 
+
+## Turn 68 — Separate Fast Metadata and Network Workflow Gateway Executor Pools
+- **Primary Evidence (Worker-Pool Starvation Benchmark):**
+  - `GatewayHandler.handle_rpc_async` (`src/hackbot/gateway/server.py`) previously dispatched all non-`_ASYNC_OPS` RPCs onto a single 4-thread `_sync_worker` `ThreadPoolExecutor`. During 4 concurrent 3-actor sweeps or 4 concurrent 2-page crawls, synchronous `time.sleep` pacing stalled authenticated `status` from `1.57 ms` to `1771.56 ms` (sweeps) and `1236.09 ms` (crawls).
+- **Changes Applied (Zero Fallbacks, Exact RPC Schema Preservation):**
+  1. **`src/hackbot/core/config.py`:** Added `gateway_fast_workers` (default `4`, env `HACKBOT_GATEWAY_FAST_WORKERS`) and `gateway_network_workers` (default `8`, env `HACKBOT_GATEWAY_NETWORK_WORKERS`) to `HackbotConfig` (clamped `>= 1`), keeping `max_rps_per_host` (`0.8`) and `max_rps_global` (`2.5`) unchanged.
+  2. **`src/hackbot/gateway/ops.py`:** Defined `_NETWORK_SYNC_OPS = frozenset({"sweep", "probe", "crawl", "js_mirror", "js_decompile", "js_extract", "oob_new", "oob_poll", "oob_list"})` alongside `LIVE_NETWORK_OPS`.
+  3. **`src/hackbot/gateway/server.py`:** Replaced `_sync_worker` with `_fast_worker` (`hb-fast`) and `_network_worker` (`hb-network`) in `GatewayHandler.__init__`, routed `_NETWORK_SYNC_OPS` to `_network_worker` and all other sync RPCs to `_fast_worker` in `handle_rpc_async`, and shut down both pools (`shutdown(wait=True, cancel_futures=True)`) alongside `_http_pool.close()` and `_dns_cache.clear()` in `GatewayHandler.close`.
+  4. **`tests/gateway/test_gateway_web.py` & `tests/gateway/test_http_pool.py`:** Added regression tests covering pool sizing/env overrides, thread-lane routing, full `_network_worker` saturation immunity, 4x concurrent 3-actor sweeps + 4x 2-page crawls keeping `status`/`fact_list` `< 10 ms`, and zero leaked worker threads after `close()`, and updated `test_http_pool.py` to assert both executor pools shut down on `close()`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/gateway/test_gateway_web.py`, `tests/gateway/test_http_pool.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full sandbox-compatible `pytest` suites pass with zero failures; (2) reproduction benchmark confirms `status` drops from `1771.56 ms` to `1.51 ms` during 4 concurrent 3-actor sweeps and from `1236.09 ms` to `0.95 ms` during 4 concurrent 2-page crawls with `0` leaked `hb-fast`/`hb-network` threads after `close()`; (3) `git grep _sync_worker src/` returns `0` hits.
+  - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

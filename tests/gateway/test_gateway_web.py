@@ -477,6 +477,239 @@ def test_shared_sqlite_waf_freeze_and_status_token_budget_telemetry(store: HuntS
     assert run_status["budget"] is not None and run_status["budget"]["budget_m"] == float(tmp_cfg.max_hunt_minutes)
 
 
+def test_gateway_executor_pool_sizing_and_routing(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GatewayHandler sizes `_fast_worker` (default 4) and `_network_worker` (default 8) from HackbotConfig
+    and routes `_NETWORK_SYNC_OPS` separately from fast metadata RPCs."""
+    import threading
+    from hackbot.gateway.ops import _NETWORK_SYNC_OPS
+
+    assert tmp_cfg.gateway_fast_workers == 4
+    assert tmp_cfg.gateway_network_workers == 8
+    assert _NETWORK_SYNC_OPS == frozenset({
+        "sweep", "probe", "crawl",
+        "js_mirror", "js_decompile", "js_extract",
+        "oob_new", "oob_poll", "oob_list",
+    })
+
+    monkeypatch.setenv("HACKBOT_GATEWAY_FAST_WORKERS", "3")
+    monkeypatch.setenv("HACKBOT_GATEWAY_NETWORK_WORKERS", "6")
+    env_cfg = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir)
+    assert env_cfg.gateway_fast_workers == 3
+    assert env_cfg.gateway_network_workers == 6
+
+    seed_web_target(store)
+    tok = seed_run(store, run_id="run_pool_route", role="web_deep")
+    gw = GatewayHandler(
+        store,
+        config=env_cfg,
+        http_transport=lambda *a: {"status": 200, "headers": {"content-type": "application/json"}, "body": "{}"},
+        notifier=lambda *a: None,
+        dns_resolver=_public,
+    )
+    assert not hasattr(gw, "_sync_worker")
+    assert gw._fast_worker._max_workers == 3
+    assert gw._network_worker._max_workers == 6
+
+    seen_threads: dict[str, str] = {}
+    orig_dispatch = gw._dispatch_sync
+
+    def spy_dispatch(run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        seen_threads[op] = threading.current_thread().name
+        return orig_dispatch(run, op, payload)
+
+    gw._dispatch_sync = spy_dispatch  # type: ignore[method-assign]
+
+    async def _exercise() -> None:
+        r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        r_facts = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_oob = await gw.handle_rpc_async({"token": tok, "op": "oob_list"})
+        r_sweep = await gw.handle_rpc_async({
+            "token": tok, "op": "sweep", "mode": "matrix",
+            "url": "https://api.example.com/v1/item", "actors": ["user_a"],
+        })
+        assert r_status["ok"] and r_facts["ok"] and r_oob["ok"] and r_sweep["ok"]
+
+    try:
+        asyncio.run(_exercise())
+    finally:
+        gw.close()
+
+    assert seen_threads["status"].startswith("hb-fast")
+    assert seen_threads["fact_list"].startswith("hb-fast")
+    assert seen_threads["oob_list"].startswith("hb-network")
+    assert seen_threads["sweep"].startswith("hb-network")
+
+    # Zero leaked executor threads after close()
+    leaked = [t.name for t in threading.enumerate() if t.name.startswith(("hb-fast", "hb-network"))]
+    assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
+
+
+def test_saturated_network_worker_pool_does_not_stall_fast_metadata_rpcs(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Blocking every `_network_worker` thread with rate-limited/slow sweeps must never stall fast metadata
+    RPCs (`status`, `fact_list`) on `_fast_worker`, and `close()` leaves zero leaked threads."""
+    import threading
+    import time
+
+    seed_web_target(store)
+    tok = seed_run(store, run_id="run_starve", role="web_deep")
+    tmp_cfg.gateway_fast_workers = 4
+    tmp_cfg.gateway_network_workers = 2
+
+    all_blocked = threading.Event()
+    release_sweeps = threading.Event()
+    in_flight = 0
+    in_flight_lock = threading.Lock()
+
+    def blocking_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight += 1
+            if in_flight >= tmp_cfg.gateway_network_workers:
+                all_blocked.set()
+        release_sweeps.wait(timeout=5.0)
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok": true}'}
+
+    clock_lock = threading.Lock()
+    now_clock = [100.0]
+
+    def advancing_clock() -> float:
+        with clock_lock:
+            now_clock[0] += 5.0
+            return now_clock[0]
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=blocking_http,
+        notifier=lambda *a: None,
+        clock=advancing_clock,
+        dns_resolver=_public,
+    )
+
+    async def _run() -> tuple[float, float]:
+        # Warm up fast pool
+        assert (await gw.handle_rpc_async({"token": tok, "op": "status"}))["ok"] is True
+
+        # Saturate every thread in `_network_worker`
+        sweeps = [
+            asyncio.create_task(gw.handle_rpc_async({
+                "token": tok, "op": "sweep", "mode": "matrix",
+                "url": f"https://api.example.com/v1/orders/{i}",
+                "actors": ["user_a"],
+            }))
+            for i in range(tmp_cfg.gateway_network_workers)
+        ]
+        assert await asyncio.to_thread(all_blocked.wait, 2.0), "network worker threads failed to saturate"
+
+        t0 = time.perf_counter()
+        r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        status_ms = (time.perf_counter() - t0) * 1000.0
+
+        t1 = time.perf_counter()
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        fact_ms = (time.perf_counter() - t1) * 1000.0
+
+        assert r_status["ok"] is True and r_fact["ok"] is True
+        release_sweeps.set()
+        results = await asyncio.gather(*sweeps)
+        assert all(r["ok"] for r in results), results
+        return status_ms, fact_ms
+
+    try:
+        status_ms, fact_ms = asyncio.run(_run())
+    finally:
+        release_sweeps.set()
+        gw.close()
+
+    assert status_ms < 50.0, f"status RPC stalled while network pool saturated: {status_ms:.2f}ms"
+    assert fact_ms < 50.0, f"fact_list RPC stalled while network pool saturated: {fact_ms:.2f}ms"
+    leaked = [t.name for t in threading.enumerate() if t.name.startswith(("hb-fast", "hb-network"))]
+    assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
+
+
+def test_concurrent_rate_limited_sweeps_and_crawls_keep_metadata_under_10ms(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Repro benchmark regression: 4 concurrent 3-actor sweeps and 4 concurrent 2-page crawls keep
+    authenticated `status` and `fact_list` latency under 10 ms."""
+    import threading
+    import time
+
+    seed_web_target(store)
+    tok = seed_run(store, run_id="run_bench_reg", role="web_deep")
+
+    def fake_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        # Real sleep simulates live network/pacing wait even when tests/virtual_pacing.py virtualizes
+        # server.time.sleep, ensuring all 4 sweeps/crawls actively occupy `_network_worker` threads.
+        time.sleep(0.15)
+        if url.endswith("/page1"):
+            return {"status": 200, "headers": {"content-type": "text/html"}, "body": '<a href="/page2">next</a>'}
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok": true}'}
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=fake_http,
+        notifier=lambda *a: None,
+        dns_resolver=_public,
+    )
+
+    async def _run() -> tuple[float, float, float]:
+        # Warm up SQLite + fast pool
+        assert (await gw.handle_rpc_async({"token": tok, "op": "status"}))["ok"] is True
+
+        # 4 concurrent 3-actor sweeps (sleeping on host_rate_limit in `_network_worker`)
+        sweeps = [
+            asyncio.create_task(gw.handle_rpc_async({
+                "token": tok, "op": "sweep", "mode": "matrix",
+                "url": f"https://api.example.com/v1/orders/{i}",
+                "actors": ["user_a", "user_b", "admin"],
+            }))
+            for i in range(4)
+        ]
+        await asyncio.sleep(0.05)
+        t0 = time.perf_counter()
+        r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        sweep_status_ms = (time.perf_counter() - t0) * 1000.0
+        t1 = time.perf_counter()
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        sweep_fact_ms = (time.perf_counter() - t1) * 1000.0
+        assert r_status["ok"] is True and r_fact["ok"] is True
+        await asyncio.gather(*sweeps)
+
+        # 4 concurrent 2-page crawls (sleeping on host_rate_limit in `_network_worker`)
+        crawls = [
+            asyncio.create_task(gw.handle_rpc_async({
+                "token": tok, "op": "crawl",
+                "url": "https://api.example.com/page1",
+                "max_pages": 2,
+            }))
+            for _ in range(4)
+        ]
+        await asyncio.sleep(0.05)
+        t2 = time.perf_counter()
+        r_status2 = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        crawl_status_ms = (time.perf_counter() - t2) * 1000.0
+        assert r_status2["ok"] is True
+        await asyncio.gather(*crawls)
+        return sweep_status_ms, sweep_fact_ms, crawl_status_ms
+
+    try:
+        sweep_status_ms, sweep_fact_ms, crawl_status_ms = asyncio.run(_run())
+    finally:
+        gw.close()
+
+    assert sweep_status_ms < 10.0, f"status during 4 sweeps took {sweep_status_ms:.2f}ms (>= 10ms)"
+    assert sweep_fact_ms < 10.0, f"fact_list during 4 sweeps took {sweep_fact_ms:.2f}ms (>= 10ms)"
+    assert crawl_status_ms < 10.0, f"status during 4 crawls took {crawl_status_ms:.2f}ms (>= 10ms)"
+    leaked = [t.name for t in threading.enumerate() if t.name.startswith(("hb-fast", "hb-network"))]
+    assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
+
+
 def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:

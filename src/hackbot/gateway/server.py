@@ -36,7 +36,7 @@ from hackbot.gateway.http_pool import (
     format_curl_resolve_pin,
     resolve_and_verify_ips,
 )
-from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
+from hackbot.gateway.ops import _NETWORK_SYNC_OPS, LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
 _web_scope = load_surface_module("web", "scope")
@@ -394,9 +394,17 @@ class GatewayHandler(V7Ops):
     ) -> None:
         self.store = store
         self.config = config or store.config
-        # A few at once: one slow target never holds up another agent's call. Each store write is one statement and its
-        # commit (SQLite is serialized), and the rate guard takes its own lock.
-        self._sync_worker = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hb-sync")
+        # Separate fast SQLite metadata RPCs from slow rate-limited network/I/O workflows so sleeping sweeps,
+        # probes, or crawls never starve `status`, `fact_list`, `obs_*`, `candidate*`, or `verdict` calls.
+        # Each store write is serialized by HuntStore's RLock, and RateAndWafGuard takes its own lock.
+        fast_workers = max(1, int(self.config.gateway_fast_workers))
+        network_workers = max(1, int(self.config.gateway_network_workers))
+        self._fast_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=fast_workers, thread_name_prefix="hb-fast"
+        )
+        self._network_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=network_workers, thread_name_prefix="hb-network"
+        )
         self.sweeper = ParameterSweeper(store)
         self.guard = RateAndWafGuard(self.config, clock=clock, store=self.store)
         self.http_transport = http_transport or self._default_http_transport
@@ -425,12 +433,21 @@ class GatewayHandler(V7Ops):
         self.init_v7()
 
     def close(self) -> None:
-        self._sync_worker.shutdown(wait=False, cancel_futures=True)
-        self._http_pool.close()
-        self._dns_cache.clear()
-        if self._oob_manager is not None:
-            self._oob_manager.stop()
-            self._oob_manager = None
+        try:
+            if self._oob_manager is not None:
+                self._oob_manager.stop()
+                self._oob_manager = None
+        finally:
+            try:
+                self._fast_worker.shutdown(wait=True, cancel_futures=True)
+            finally:
+                try:
+                    self._network_worker.shutdown(wait=True, cancel_futures=True)
+                finally:
+                    try:
+                        self._http_pool.close()
+                    finally:
+                        self._dns_cache.clear()
 
     def _default_http_transport(
         self,
@@ -610,8 +627,9 @@ class GatewayHandler(V7Ops):
             return early or {"ok": False, "error": "unauthorized"}
         if op in _ASYNC_OPS:
             return await self._dispatch_async(run, op, payload, conn)
-        # Off the event loop: a slow fetch never stalls another agent's call or a running scan.
-        return await asyncio.get_running_loop().run_in_executor(self._sync_worker, self._dispatch_sync, run, op, payload)
+        # Route slow network/I/O workflows to `_network_worker` and fast metadata RPCs to `_fast_worker`.
+        executor = self._network_worker if op in _NETWORK_SYNC_OPS else self._fast_worker
+        return await asyncio.get_running_loop().run_in_executor(executor, self._dispatch_sync, run, op, payload)
 
     async def _dispatch_async(
         self, run: dict[str, Any], op: str, payload: dict[str, Any], conn: dict[str, Any] | None = None
