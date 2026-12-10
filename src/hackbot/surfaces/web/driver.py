@@ -698,7 +698,7 @@ class WebSurfaceDriver:
         now = parse_iso_ts(utc_now_iso()).timestamp()
         wrapup_s = float(getattr(orch.cfg, "paused_proxy_wrapup_seconds", 300.0))
         t = orch.store.get_target(target_id)
-        if t is None or t["status"] == "done":
+        if t is None or t["status"] in ("done", "archived"):
             orch._proxy_wrapup_deadlines.pop(target_id, None)
             proxy = orch._web_proxies.pop(target_id, None)
             if proxy is not None:
@@ -1066,6 +1066,56 @@ class WebSurfaceDriver:
         if warnings:
             out["warnings"] = warnings
         return out
+
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        """Validate updated web scope via `ScopeChecker` and re-run `intake.classify_anti_ai` (fail-closed on `prohibited`)."""
+        del target
+        from hackbot.surfaces.web import intake, scope as scope_mod
+
+        validated = dict(scope)
+        in_scope = [str(u).strip() for u in (validated.get("include") or []) if str(u).strip()]
+        if not in_scope:
+            raise ValueError("web target requires at least one in-scope --url")
+        validated["include"] = scope_mod.validate_scope_entries(in_scope, kind="include")
+        validated["exclude"] = scope_mod.validate_scope_entries(
+            [str(e).strip() for e in (validated.get("exclude") or []) if str(e).strip()],
+            kind="exclude",
+        )
+        validated.setdefault("blocked_paths", [])
+
+        if policy_text is not None:
+            new_policy_text = policy_text
+            new_anti_ai, anti_ai_hits = intake.classify_anti_ai(new_policy_text)
+        else:
+            new_policy_text = str(program["policy_text"] or "")
+            classified_status, classified_hits = intake.classify_anti_ai(new_policy_text)
+            new_anti_ai, anti_ai_hits = intake.merge_anti_ai_status(
+                (str(program["anti_ai_status"] or "unknown").strip().lower(), []),
+                (classified_status, classified_hits),
+            )
+        if new_anti_ai == "prohibited":
+            raise ValueError(
+                f"program {program['handle']!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
+            )
+
+        scope_json = json.dumps(validated, sort_keys=True)
+        approved_scope_hash = compute_scope_hash(validated)
+        # Validate full ScopeChecker construction before persisting any change.
+        scope_mod.ScopeChecker(
+            scope_json,
+            approved_scope_hash,
+            anti_ai_status=new_anti_ai,
+            allow_local_fixture=bool(getattr(cfg, "allow_local_fixture_scope", False)),
+        )
+        return validated, new_policy_text, new_anti_ai
 
     def make_submitter(self, cfg: "HackbotConfig") -> Any:
         from hackbot.surfaces.web.browse import BountyChromeSubmitter

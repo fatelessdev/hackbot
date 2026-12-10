@@ -345,7 +345,13 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             frozen = dict(store.list_active_waf_freezes())
             for host, secs in (counters.get("frozen_hosts") or {}).items():
                 frozen[host] = max(float(frozen.get(host, 0.0)), float(secs))
-            return hq.snapshot(store, cfg, frozen=frozen, gateway=bool(counters))
+            return hq.snapshot(
+                store,
+                cfg,
+                frozen=frozen,
+                gateway=bool(counters),
+                include_archived=bool(getattr(args, "include_archived", False)),
+            )
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
         if what == "finding":
@@ -497,6 +503,33 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 status=args.status,
                 policy_text=args.policy_text,
                 policy_file=Path(args.policy_file) if args.policy_file else None,
+            )
+        if what == "edit":
+            return hq.update_target(
+                store,
+                cfg,
+                args.id,
+                urls=list(args.url) if args.url is not None else None,
+                excludes=list(args.exclude) if args.exclude is not None else None,
+                clear_excludes=bool(args.clear_excludes),
+                headers=_parse_headers(args.header) if args.header is not None else None,
+                clear_headers=bool(args.clear_headers),
+                max_rps=args.max_rps,
+                policy_text=args.policy_text,
+                allow_self_lockout=args.allow_self_lockout,
+                campaign_mode=args.campaign_mode,
+            )
+        if what == "archive":
+            return hq.archive_target(store, cfg, args.id)
+        if what == "unarchive":
+            return hq.unarchive_target(store, cfg, args.id)
+        if what == "delete":
+            return hq.delete_target(
+                store,
+                cfg,
+                args.id,
+                force=bool(args.force),
+                purge_files=bool(args.purge_files),
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -1387,11 +1420,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start"):
+    shw = hq_sub.add_parser("show")
+    shw.add_argument("--include-archived", action="store_true", help="Include archived targets in the snapshot")
+    for name in ("log", "pause", "resume", "start"):
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
-    for name in ("target", "rest", "stop", "abort", "forget", "open"):
+    for name in ("target", "rest", "stop", "abort", "forget", "open", "archive", "unarchive"):
         hq_sub.add_parser(name).add_argument("id")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
     uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
@@ -1494,6 +1529,23 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
     vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
     vp.add_argument("--policy-text", default=None, help="Inline program policy text")
+
+    edw = hq_sub.add_parser("edit", help="Live-edit target scope, rate limit, required headers, or policy")
+    edw.add_argument("id", help="Target id (e.g. tgt_acme)")
+    edw.add_argument("--url", action="append", default=None, help="Replace in-scope base URLs/domains (repeatable)")
+    edw.add_argument("--exclude", action="append", default=None, help="Replace out-of-scope host/path patterns (repeatable)")
+    edw.add_argument("--clear-excludes", action="store_true", help="Clear all out-of-scope exclusions")
+    edw.add_argument("-H", "--header", action="append", default=None, help="Replace required safe-harbor headers 'Key: Value' (repeatable)")
+    edw.add_argument("--clear-headers", action="store_true", help="Clear all required safe-harbor headers")
+    edw.add_argument("--max-rps", type=float, default=None, help="Per-host RPS ceiling (0.05..10.0)")
+    edw.add_argument("--policy-text", default=None, help="Updated program policy text (re-runs anti-AI check)")
+    edw.add_argument("--allow-self-lockout", action=argparse.BooleanOptionalAction, default=None, help="Permit or block /logout* and account-switch paths in ScopeChecker")
+    edw.add_argument("--campaign-mode", default=None, choices=("vdp", "bounty"), help="Campaign mode")
+
+    dl = hq_sub.add_parser("delete", help="Permanently delete a target and all dependent rows")
+    dl.add_argument("id", help="Target id (e.g. tgt_acme)")
+    dl.add_argument("--force", action="store_true", help="End any running agents before deleting")
+    dl.add_argument("--purge-files", action="store_true", help="Also delete the target's work_dir artifacts")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
