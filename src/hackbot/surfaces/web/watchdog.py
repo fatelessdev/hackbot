@@ -171,16 +171,17 @@ def _format_steer_prompt(
     *,
     headline: str,
     elapsed_min: float,
-    budget_min: int,
+    budget_min: int | None,
     total_obs: int,
     cands_total: int,
     facts_total: int,
     ok_eps: list[str],
     untouched: list[str],
 ) -> str:
+    budget_str = f"{budget_min}m" if budget_min is not None else "unlimited"
     lines = [
         f"[Progress & Pivot Advisory] {headline}",
-        f"Status: elapsed={elapsed_min:.1f}m/{budget_min}m | observations={total_obs} | candidates_filed={cands_total} | facts_logged={facts_total}.",
+        f"Status: elapsed={elapsed_min:.1f}m/{budget_str} | observations={total_obs} | candidates_filed={cands_total} | facts_logged={facts_total}.",
     ]
     if ok_eps:
         lines.append("Under-explored 2xx endpoints already observed: " + ", ".join(ok_eps) + ".")
@@ -322,7 +323,8 @@ def evaluate_web_hunter_steer(
     elapsed_s = now - run_start_ts
     from hackbot.core.util import resolve_hunt_budget_minutes
 
-    budget_min = max(1, int(round(resolve_hunt_budget_minutes(cfg) or 240)))
+    resolved_budget = resolve_hunt_budget_minutes(cfg)
+    budget_min: int | None = max(1, int(round(resolved_budget))) if resolved_budget is not None else None
 
     total_obs_row = store.conn.execute(
         "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ?",
@@ -555,22 +557,23 @@ def evaluate_web_hunter_steer(
                 )
 
     # ------------------------------------------------------------------ 4. Low-budget 0-candidate warning (once per run)
-    remaining_s = (budget_min * 60.0) - elapsed_s
-    if (
-        budget_min >= 30
-        and 0.0 < remaining_s <= 900.0
-        and cands_total == 0
-        and total_obs >= 20
-        and not state.get("low_budget_steered")
-    ):
-        return _emit_steer(
-            "low_budget_checkpoint",
-            (
-                f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
-                f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
-                f"and file any proved finding immediately."
-            ),
-            mark_low_budget=True,
-        )
+    if budget_min is not None:
+        remaining_s = (budget_min * 60.0) - elapsed_s
+        if (
+            budget_min >= 30
+            and 0.0 < remaining_s <= 900.0
+            and cands_total == 0
+            and total_obs >= 20
+            and not state.get("low_budget_steered")
+        ):
+            return _emit_steer(
+                "low_budget_checkpoint",
+                (
+                    f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
+                    f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
+                    f"and file any proved finding immediately."
+                ),
+                mark_low_budget=True,
+            )
 
     return None
