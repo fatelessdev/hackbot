@@ -400,6 +400,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 headers=_parse_headers(args.header) or None,
                 name=args.name or "",
                 policy_text=args.policy_text or "",
+                policy_file=args.policy_file,
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
@@ -831,13 +832,22 @@ def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
     if args.sub == "sync":
         return intake.sync_catalog(cfg)
     if args.sub == "search":
-        return intake.search_catalog(
-            cfg,
-            platform=args.platform,
-            bounty_only=args.bounty_only,
-            query=args.query,
-            limit=args.limit,
-        )
+        try:
+            return intake.search_catalog(
+                cfg,
+                platform=args.platform,
+                bounty_only=args.bounty_only,
+                query=args.query,
+                anti_ai=args.anti_ai,
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+    if args.sub == "show":
+        try:
+            return intake.show_catalog_program(cfg, args.handle, platform=args.platform)
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
@@ -1315,6 +1325,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
+    adw.add_argument("--policy-file", default=None, help="Path to local file containing full live program policy text")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
@@ -1539,7 +1550,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     itk_s.add_argument("--platform", default=None)
     itk_s.add_argument("--bounty-only", action="store_true")
     itk_s.add_argument("--query", default=None)
+    itk_s.add_argument("--anti-ai", default=None, choices=("allowed", "restricted", "unknown", "prohibited"), help="Filter by Anti-AI policy status")
     itk_s.add_argument("--limit", type=int, default=25)
+    itk_show = itk_sub.add_parser("show", help="Show full catalog entry and untruncated policy text for a program")
+    itk_show.add_argument("handle", help="Program handle or name from synced catalog")
+    itk_show.add_argument("--platform", default=None, choices=("yeswehack", "intigriti", "hackerone", "bugcrowd"))
 
     ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
