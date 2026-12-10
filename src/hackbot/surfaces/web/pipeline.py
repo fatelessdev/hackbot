@@ -1109,6 +1109,13 @@ def variant_role_options(
     )
 
 
+def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
+    """Delegate per-hunt variant state reset to the active in-repo web variant."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(cfg, "web_variant", None)).reset_state(cfg, store, target_id)
+
+
 def dispatch_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
     from hackbot.variants import resolve_web_variant
@@ -1144,7 +1151,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
     # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
     # cleanly respawns on resume instead of closing the target early.
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     carto_live = store.live_run(target_id, "cartographer")
     has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
@@ -1187,7 +1195,10 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # then advance unified verification & target completion via `advance_web_verification`.
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
+    has_chainer = any(
+        r["role"] == "chainer" and str(r["status"]) in ("running", "done")
+        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    )
     producers_done = False
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")

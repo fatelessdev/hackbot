@@ -588,6 +588,7 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
         store.force_full_reaudit(target_id)
         _mark(store, "You forced a full re-audit", target_id=target_id)
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
+        store.begin_hunt_epoch(target_id)
         store.set_target_status(target_id, "queued")
     settings = read_settings(cfg)
     now = [x for x in settings["hunting"] if x != target_id]

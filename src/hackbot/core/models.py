@@ -52,6 +52,7 @@ class Target:
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
+    hunt_epoch: int = 1
 
 
 @dataclass(slots=True)
@@ -87,6 +88,7 @@ class Run:
     watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
+    hunt_epoch: int = 1
     wave: int = 1
 
 
