@@ -199,7 +199,7 @@ Found preparing Eval #2 on Arc (pinned by `tests/test_slicer_reach.py`): Stage 0
 | Low/Med chain escalation (optional) | Not built |
 | Discord alerts | The code works; no webhook is set |
 | Memory cap | The gateway and loop are in `hackbot-heavy.slice`; agents and their builds run under Daemon, outside it |
-| DNS pinning | Only on the `curl_cffi` transport; the `httpx` fallback (used only when `curl_cffi` is missing) resolves twice |
+| DNS pinning | Every gateway transport (the sync `GatewayHttpPool` and the `hb race` burst) is `curl_cffi` with `CURLOPT_RESOLVE` pinned to the SSRF-checked IPs; there is no unpinned `httpx` path (2026-12-10) |
 
 ## ADR-0011: Source Hunters Get the Network; One Cache per Program; How Brake 1 Runs (2026-11-25)
 

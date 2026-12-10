@@ -5,12 +5,15 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from hackbot.core.store import HuntStore
 from hackbot.core.util import sha256_text
+from hackbot.surfaces.web.discovery import discover_2xx_get_endpoints
 
 HttpCallFn = Callable[[str, str, str, dict[str, Any] | str | None], dict[str, Any]]
 
@@ -132,6 +135,84 @@ class SweepFinding:
     suspicious: bool = False
     flow_id: str | None = None
     error: str | None = None
+
+
+_STOP_ERROR_TOKENS: tuple[str, ...] = ("waf_frozen", "rate_limit", "budget", "session_expired")
+_CACHE_DECEPTION_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("/hb.css", "slash_css"),
+    (";hb.css", "semicolon_css"),
+    ("%2fhb.css", "encoded_slash_css"),
+    ("/%2e%2e/static/hb.css", "encoded_dotdot_static_css"),
+)
+
+
+def _with_cache_buster(url: str, token: str) -> str:
+    """Attach a unique `hbcb=<token>` query parameter without clobbering existing query params."""
+    parts = urlsplit(url)
+    params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "hbcb"]
+    params.append(("hbcb", token))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+
+
+def _append_deception_suffix(url: str, suffix: str) -> str:
+    """Append a static/delimiter suffix to the URL path while preserving query/fragment."""
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    if suffix.startswith("/"):
+        new_path = path.rstrip("/") + suffix
+    else:
+        new_path = path + suffix
+    return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
+
+def _is_hard_stop_error(reply: dict[str, Any]) -> str | None:
+    if reply.get("ok") is False:
+        err = str(reply.get("error") or "")
+        if any(tok in err for tok in _STOP_ERROR_TOKENS):
+            return err
+    return None
+
+
+def _resp_header(reply: dict[str, Any], name: str) -> str:
+    hdrs = reply.get("headers")
+    if not isinstance(hdrs, dict):
+        return ""
+    low = name.lower()
+    for k, v in hdrs.items():
+        if str(k).lower() == low:
+            return str(v)
+    return ""
+
+
+def _resp_cache_headers(reply: dict[str, Any]) -> dict[str, str]:
+    from hackbot.surfaces.web import ops as web_ops
+
+    hdrs = reply.get("headers")
+    return web_ops.extract_cache_headers(hdrs) if isinstance(hdrs, dict) else {}
+
+
+def _resp_is_cache_hit(reply: dict[str, Any]) -> bool:
+    from hackbot.surfaces.web import ops as web_ops
+
+    hdrs = reply.get("headers")
+    return web_ops.is_cache_hit(hdrs) if isinstance(hdrs, dict) else False
+
+
+def _is_2xx(status: int) -> bool:
+    return 200 <= status < 300
+
+
+def _call_with_headers(
+    http_caller: Callable[..., dict[str, Any]],
+    actor: str,
+    method: str,
+    url: str,
+    body: Any,
+    headers: dict[str, str] | None,
+) -> dict[str, Any]:
+    if headers is None:
+        return http_caller(actor, method, url, body)
+    return http_caller(actor, method, url, body, headers)
 
 
 class ParameterSweeper:
@@ -437,88 +518,16 @@ class ParameterSweeper:
         observed 2xx endpoint as `probe_actors` (default: `unauth`, `user_b`), diffs masked
         `body_signature` against `owner_actor`'s baseline, and returns suspicious authz findings.
         """
-        import gzip
-
-        skip_ext = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
-        lim = max(1, min(int(limit), 50))
-        flt_rx = re.compile(path_filter, re.I) if path_filter else None
-
-        # Identify SPA catch-all HTML hashes so we never flag catch-all shells
-        catchall_hashes = {
-            str(r["body_hash"])
-            for r in self.store.conn.execute(
-                """
-                SELECT body_hash FROM observations
-                WHERE target_id = ? AND status BETWEEN 200 AND 299
-                  AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
-                  AND body_hash IS NOT NULL AND body_hash != ''
-                GROUP BY body_hash
-                HAVING COUNT(DISTINCT path_shape) >= 3
-                """,
-                (target_id,),
-            ).fetchall()
-        }
-
-        rows = self.store.conn.execute(
-            """
-            SELECT flow_id, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref
-            FROM observations
-            WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?)
-              AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
-            ORDER BY ts DESC
-            LIMIT 400
-            """,
-            (target_id, owner_actor),
-        ).fetchall()
-
-        # Collapse prefixed resource IDs (e.g. Stripe `cus_9f8a7b6c`, `inv_01`, `client_5a61469b`, `quote_00`)
-        # strictly for endpoint deduplication so Autorize replays 1 concrete URL per unique route shape
-        # instead of burning `limit` on 20 instances of the same resource path.
-        prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
-
-        seen_eps: set[tuple[str, str]] = set()
-        candidates: list[dict[str, Any]] = []
-        for r in rows:
-            ps = str(r["path_shape"] or "/")
-            if ps.lower().endswith(skip_ext):
-                continue
-            if str(r["body_hash"] or "") in catchall_hashes and ps != "/":
-                continue
-            if flt_rx and not flt_rx.search(ps):
-                continue
-            dedup_ps = prefixed_id_re.sub("{id}", ps)
-            ekey = (str(r["host"]), dedup_ps)
-            if ekey in seen_eps:
-                continue
-            seen_eps.add(ekey)
-            raw_url = f"https://{r['host']}{ps}"
-            owner_sig = ""
-            fpath = Path(str(r["flow_file_ref"] or ""))
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        raw_url = str(raw.get("url") or raw_url)
-                        rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        if isinstance(rb, str):
-                            owner_sig = body_signature(rb)
-                except (OSError, ValueError):
-                    pass
-            candidates.append(
-                {
-                    "url": raw_url,
-                    "path_shape": ps,
-                    "dedup_path_shape": dedup_ps,
-                    "content_type": str(r["content_type"] or ""),
-                    "owner_flow_id": str(r["flow_id"]),
-                    "owner_status": int(r["status"]),
-                    "owner_body_len": int(r["body_len"] or 0),
-                    "owner_sig": owner_sig,
-                }
-            )
-            if len(candidates) >= lim:
-                break
+        candidates = discover_2xx_get_endpoints(
+            self.store,
+            target_id,
+            owner_actor=owner_actor,
+            limit=limit,
+            max_limit=50,
+            path_filter=path_filter,
+            fallback_non_unauth=False,
+            body_sig_fn=body_signature,
+        )
 
         suspicious: list[dict[str, Any]] = []
         public_count = 0
@@ -616,80 +625,17 @@ class ParameterSweeper:
         path_filter: str | None = None,
     ) -> dict[str, Any]:
         """Auto-target top observed authenticated 2xx endpoints from SQLite when `--url`/`--flow` is omitted."""
-        import gzip
-
-        skip_ext = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
-        lim = max(1, min(int(limit), 25))
-        flt_rx = re.compile(path_filter, re.I) if path_filter else None
-        prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
-
-        catchall_hashes = {
-            str(r["body_hash"])
-            for r in self.store.conn.execute(
-                """
-                SELECT body_hash FROM observations
-                WHERE target_id = ? AND status BETWEEN 200 AND 299
-                  AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
-                  AND body_hash IS NOT NULL AND body_hash != ''
-                GROUP BY body_hash
-                HAVING COUNT(DISTINCT path_shape) >= 3
-                """,
-                (target_id,),
-            ).fetchall()
-        }
-
-        rows = self.store.conn.execute(
-            """
-            SELECT flow_id, host, method, path_shape, status, content_type, body_hash, flow_file_ref
-            FROM observations
-            WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?)
-              AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
-            ORDER BY ts DESC
-            LIMIT 400
-            """,
-            (target_id, owner_actor),
-        ).fetchall()
-        if not rows:
-            # Fallback to any non-unauth authenticated 2xx GETs if owner_actor hasn't recorded flows yet
-            rows = self.store.conn.execute(
-                """
-                SELECT flow_id, host, method, path_shape, status, content_type, body_hash, flow_file_ref
-                FROM observations
-                WHERE target_id = ? AND LOWER(actor_profile) != 'unauth'
-                  AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
-                ORDER BY ts DESC
-                LIMIT 400
-                """,
-                (target_id,),
-            ).fetchall()
-
-        seen_eps: set[tuple[str, str]] = set()
-        urls: list[str] = []
-        for r in rows:
-            ps = str(r["path_shape"] or "/")
-            if ps.lower().endswith(skip_ext):
-                continue
-            if str(r["body_hash"] or "") in catchall_hashes and ps != "/":
-                continue
-            if flt_rx and not flt_rx.search(ps):
-                continue
-            ekey = (str(r["host"]), prefixed_id_re.sub("{id}", ps))
-            if ekey in seen_eps:
-                continue
-            seen_eps.add(ekey)
-            raw_url = f"https://{r['host']}{ps}"
-            fpath = Path(str(r["flow_file_ref"] or ""))
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict) and raw.get("url"):
-                        raw_url = str(raw["url"])
-                except (OSError, ValueError):
-                    pass
-            urls.append(raw_url)
-            if len(urls) >= lim:
-                break
+        candidates = discover_2xx_get_endpoints(
+            self.store,
+            target_id,
+            owner_actor=owner_actor,
+            limit=limit,
+            max_limit=25,
+            path_filter=path_filter,
+            fallback_non_unauth=True,
+            body_sig_fn=None,
+        )
+        urls = [ep["url"] for ep in candidates]
 
         if not urls:
             return {
@@ -751,8 +697,6 @@ class ParameterSweeper:
         path_filter: str | None = None,
     ) -> dict[str, Any]:
         """Auto-target observed state-changing JSON flows whose bodies match `from_actor`'s registered `actor_objects`."""
-        import gzip
-
         owner_objs = self.store.list_actor_objects(target_id, actor=from_actor)
         if not owner_objs:
             return {
@@ -861,6 +805,369 @@ class ParameterSweeper:
             ),
         }
 
+    # ----------------------------------------------------- v8 cache probes
+    def cache_poison_probe(
+        self,
+        url: str,
+        http_caller: Callable[..., dict[str, Any]],
+        *,
+        actor: str = "unauth",
+        method: str = "GET",
+        max_requests: int = 20,
+    ) -> dict[str, Any]:
+        """Bounded, cache-buster-isolated unkeyed-header cache probe (<= 20 requests)."""
+        eff_method = method.upper()
+        cap = max(4, min(int(max_requests), 20))
+        requests_sent = 0
+        stopped_reason: str | None = None
+
+        def _abort(
+            reason: str,
+            warning: str,
+            *,
+            baseline: dict[str, Any] | None = None,
+            candidates: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            cands = candidates or []
+            return {
+                "ok": True,
+                "mode": "cache-poison",
+                "url": url,
+                "method": eff_method,
+                "actor": actor,
+                "requests_sent": requests_sent,
+                "baseline": baseline or {},
+                "headers_tested": len(cands),
+                "candidates": cands,
+                "confirmed": [c for c in cands if c.get("persisted")],
+                "incomplete": True,
+                "stopped_reason": reason,
+                "warning": warning,
+            }
+
+        # 1. Two-request baseline stability check on a unique cache-buster URL
+        base_tok = secrets.token_hex(4)
+        base_url = _with_cache_buster(url, base_tok)
+        b1 = _call_with_headers(http_caller, actor, eff_method, base_url, None, {})
+        requests_sent += 1
+        stop = _is_hard_stop_error(b1)
+        if stop:
+            return _abort(stop, f"INCOMPLETE: cache-poison stopped early during baseline 1 due to {stop}")
+        if b1.get("ok") is False and b1.get("flow_id") is None:
+            err = str(b1.get("error") or "baseline_1_failed")
+            return _abort(err, f"INCOMPLETE: cache-poison baseline 1 failed ({err})")
+
+        b2 = _call_with_headers(http_caller, actor, eff_method, base_url, None, {})
+        requests_sent += 1
+        stop = _is_hard_stop_error(b2)
+        if stop:
+            return _abort(stop, f"INCOMPLETE: cache-poison stopped early during baseline 2 due to {stop}")
+        if b2.get("ok") is False and b2.get("flow_id") is None:
+            err = str(b2.get("error") or "baseline_2_failed")
+            return _abort(err, f"INCOMPLETE: cache-poison baseline 2 failed ({err})")
+
+        base_status_1 = int(b1.get("status") or 0)
+        base_status_2 = int(b2.get("status") or 0)
+        base_body_1 = receipt_body(b1)
+        base_body_2 = receipt_body(b2)
+        base_loc_1 = _resp_header(b1, "location")
+        base_sig_1 = body_signature(base_body_1)
+        base_sig_2 = body_signature(base_body_2)
+        baseline_info: dict[str, Any] = {
+            "url": base_url,
+            "cache_buster": base_tok,
+            "status": base_status_1,
+            "flow_id_1": b1.get("flow_id"),
+            "flow_id_2": b2.get("flow_id"),
+            "stable_body": base_sig_1 == base_sig_2,
+            "cache_headers": _resp_cache_headers(b2),
+        }
+        if base_status_1 != base_status_2:
+            reason = f"non_idempotent_baseline_{base_status_1}_to_{base_status_2}"
+            return _abort(
+                reason,
+                f"INCOMPLETE: identical baseline requests changed status ({base_status_1} -> {base_status_2}) on {base_url}",
+                baseline=baseline_info,
+            )
+
+        req_scheme = (urlsplit(url).scheme or "https").lower()
+        alt_scheme = "http" if req_scheme == "https" else "https"
+        header_specs: tuple[tuple[str, Callable[[str], tuple[str, str]]], ...] = (
+            ("X-Forwarded-Host", lambda t: (f"hb-{t}.invalid", f"hb-{t}.invalid")),
+            ("X-Forwarded-Scheme", lambda _t: (alt_scheme, f"{alt_scheme}://")),
+            ("X-Original-URL", lambda t: (f"/hb-orig-{t}", f"/hb-orig-{t}")),
+            ("X-Rewrite-URL", lambda t: (f"/hb-rewrite-{t}", f"/hb-rewrite-{t}")),
+            ("X-Host", lambda t: (f"hb-{t}.invalid", f"hb-{t}.invalid")),
+            ("Forwarded", lambda t: (f"host=hb-{t}.invalid;proto={alt_scheme}", f"hb-{t}.invalid")),
+            ("X-Forwarded-Port", lambda _t: ("13379", "13379")),
+        )
+
+        candidates: list[dict[str, Any]] = []
+        headers_tested = 0
+        for hdr_name, builder in header_specs:
+            if requests_sent >= cap:
+                stopped_reason = "request_cap_reached"
+                break
+            tok = secrets.token_hex(4)
+            hdr_val, canary = builder(tok)
+            probe_url = _with_cache_buster(url, tok)
+            pres = _call_with_headers(http_caller, actor, eff_method, probe_url, None, {hdr_name: hdr_val})
+            requests_sent += 1
+            stop = _is_hard_stop_error(pres)
+            if stop:
+                stopped_reason = stop
+                break
+            headers_tested += 1
+            if pres.get("ok") is False and pres.get("flow_id") is None:
+                continue
+
+            p_status = int(pres.get("status") or 0)
+            p_body = receipt_body(pres)
+            p_loc = _resp_header(pres, "location")
+            vary_raw = _resp_header(pres, "vary")
+            vary_tokens = {v.strip().lower() for v in vary_raw.split(",") if v.strip()}
+            is_keyed = "*" in vary_tokens or hdr_name.lower() in vary_tokens
+
+            if hdr_name == "X-Forwarded-Scheme":
+                reflected_body = False
+                reflected_loc = p_loc.lower().startswith(canary) and not base_loc_1.lower().startswith(canary)
+            else:
+                reflected_body = bool(canary and canary in p_body and canary not in base_body_1)
+                reflected_loc = bool(canary and canary in p_loc and canary not in base_loc_1)
+            status_changed = p_status != base_status_1
+
+            if not (reflected_body or reflected_loc or status_changed):
+                continue
+
+            entry: dict[str, Any] = {
+                "header": hdr_name,
+                "payload": hdr_val,
+                "probe_url": probe_url,
+                "cache_buster": tok,
+                "status": p_status,
+                "keyed_in_vary": is_keyed,
+                "vary": vary_raw,
+                "reflected_in_body": reflected_body,
+                "reflected_in_location": reflected_loc,
+                "status_changed": status_changed,
+                "poison_flow_id": pres.get("flow_id"),
+                "verify_flow_id": None,
+                "persisted": False,
+                "cache_headers": _resp_cache_headers(pres),
+            }
+
+            # 3. Clean-header follow-up on the exact same busted URL to confirm cache storage
+            if not is_keyed and requests_sent < cap:
+                vres = _call_with_headers(http_caller, actor, eff_method, probe_url, None, {})
+                requests_sent += 1
+                stop = _is_hard_stop_error(vres)
+                if stop:
+                    candidates.append(entry)
+                    stopped_reason = stop
+                    break
+                if not (vres.get("ok") is False and vres.get("flow_id") is None):
+                    v_status = int(vres.get("status") or 0)
+                    v_body = receipt_body(vres)
+                    v_loc = _resp_header(vres, "location")
+                    # Storage proof on the CLEAN follow-up: the canary itself comes back (only a cache can replay it),
+                    # or the poisoned status repeats on a response the cache marks as a HIT. A bare status repeat
+                    # without a HIT is origin behaviour, not a stored reflection.
+                    v_hit = _resp_is_cache_hit(vres)
+                    status_stored = status_changed and v_status == p_status and v_hit
+                    if hdr_name == "X-Forwarded-Scheme":
+                        v_ref_loc = v_loc.lower().startswith(canary) and not base_loc_1.lower().startswith(canary)
+                        persisted = v_ref_loc or status_stored
+                    else:
+                        persisted = (reflected_body and canary in v_body) or (reflected_loc and canary in v_loc) or status_stored
+                    entry["verify_flow_id"] = vres.get("flow_id")
+                    entry["verify_status"] = v_status
+                    entry["persisted"] = bool(persisted)
+                    entry["verify_cache_headers"] = _resp_cache_headers(vres)
+
+            candidates.append(entry)
+
+        confirmed = [c for c in candidates if c.get("persisted")]
+        out: dict[str, Any] = {
+            "ok": True,
+            "mode": "cache-poison",
+            "url": url,
+            "method": eff_method,
+            "actor": actor,
+            "requests_sent": requests_sent,
+            "baseline": baseline_info,
+            "headers_tested": headers_tested,
+            "candidates": candidates,
+            "confirmed": confirmed,
+        }
+        if stopped_reason:
+            out["incomplete"] = True
+            out["stopped_reason"] = stopped_reason
+            out["warning"] = (
+                f"INCOMPLETE: cache-poison probe stopped early due to {stopped_reason} "
+                f"after {headers_tested}/{len(header_specs)} headers"
+            )
+        return out
+
+    def cache_deception_probe(
+        self,
+        target_id: str,
+        url: str,
+        http_caller: Callable[..., dict[str, Any]],
+        *,
+        actor_owner: str = "user_a",
+        actor_unauth: str = "unauth",
+        method: str = "GET",
+        max_requests: int = 20,
+    ) -> dict[str, Any]:
+        """Bounded, cache-buster-isolated path-normalization cache deception probe (<= 20 requests)."""
+        eff_method = method.upper()
+        cap = max(4, min(int(max_requests), 20))
+        requests_sent = 0
+        stopped_reason: str | None = None
+
+        owner_canaries = [
+            str(o["canary_token"]).strip()
+            for o in self.store.list_actor_objects(target_id, actor=actor_owner)
+            if str(o["canary_token"] or "").strip()
+        ]
+
+        def _abort(
+            reason: str,
+            warning: str,
+            *,
+            baseline: dict[str, Any] | None = None,
+            variants: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            vlist = variants or []
+            return {
+                "ok": True,
+                "mode": "cache-deception",
+                "url": url,
+                "method": eff_method,
+                "actor_owner": actor_owner,
+                "actor_unauth": actor_unauth,
+                "requests_sent": requests_sent,
+                "baseline": baseline or {},
+                "variants": vlist,
+                "confirmed": [v for v in vlist if v.get("confirmed")],
+                "incomplete": True,
+                "stopped_reason": reason,
+                "warning": warning,
+            }
+
+        # 1. Baseline authenticated vs unauthenticated on unique cache-buster URLs
+        base_tok = secrets.token_hex(4)
+        base_url = _with_cache_buster(url, base_tok)
+        owner_base = http_caller(actor_owner, eff_method, base_url, None)
+        requests_sent += 1
+        stop = _is_hard_stop_error(owner_base)
+        if stop:
+            return _abort(stop, f"INCOMPLETE: cache-deception stopped early during owner baseline due to {stop}")
+
+        unauth_tok = secrets.token_hex(4)
+        unauth_base_url = _with_cache_buster(url, unauth_tok)
+        unauth_base = http_caller(actor_unauth, eff_method, unauth_base_url, None)
+        requests_sent += 1
+        stop = _is_hard_stop_error(unauth_base)
+        if stop:
+            return _abort(stop, f"INCOMPLETE: cache-deception stopped early during unauth baseline due to {stop}")
+
+        unauth_base_body = receipt_body(unauth_base)
+        unauth_base_sig = body_signature(unauth_base_body)
+        baseline_info: dict[str, Any] = {
+            "owner_url": base_url,
+            "owner_status": int(owner_base.get("status") or 0),
+            "owner_flow_id": owner_base.get("flow_id"),
+            "unauth_url": unauth_base_url,
+            "unauth_status": int(unauth_base.get("status") or 0),
+            "unauth_flow_id": unauth_base.get("flow_id"),
+        }
+
+        variants_out: list[dict[str, Any]] = []
+        for suffix, label in _CACHE_DECEPTION_VARIANTS:
+            if requests_sent >= cap:
+                stopped_reason = "request_cap_reached"
+                break
+            tok = secrets.token_hex(4)
+            variant_url = _with_cache_buster(_append_deception_suffix(url, suffix), tok)
+
+            ores = http_caller(actor_owner, eff_method, variant_url, None)
+            requests_sent += 1
+            stop = _is_hard_stop_error(ores)
+            if stop:
+                stopped_reason = stop
+                break
+            if ores.get("ok") is False and ores.get("flow_id") is None:
+                continue
+
+            o_status = int(ores.get("status") or 0)
+            o_body = receipt_body(ores)
+            o_sig = body_signature(o_body)
+            entry: dict[str, Any] = {
+                "variant": suffix,
+                "label": label,
+                "url": variant_url,
+                "cache_buster": tok,
+                "owner_status": o_status,
+                "owner_flow_id": ores.get("flow_id"),
+                "unauth_status": None,
+                "unauth_flow_id": None,
+                "canary_leaked": [],
+                "body_matched_owner": False,
+                "confirmed": False,
+                "owner_cache_headers": _resp_cache_headers(ores),
+            }
+
+            if _is_2xx(o_status) and o_body.strip() and requests_sent < cap:
+                ures = http_caller(actor_unauth, eff_method, variant_url, None)
+                requests_sent += 1
+                stop = _is_hard_stop_error(ures)
+                if stop:
+                    variants_out.append(entry)
+                    stopped_reason = stop
+                    break
+                if not (ures.get("ok") is False and ures.get("flow_id") is None):
+                    u_status = int(ures.get("status") or 0)
+                    u_body = receipt_body(ures)
+                    u_sig = body_signature(u_body)
+                    leaked_canaries = [c for c in owner_canaries if c in u_body and c not in unauth_base_body]
+                    body_matched = (
+                        _is_2xx(u_status)
+                        and len(u_body.strip()) >= 32
+                        and u_sig == o_sig
+                        and u_sig != unauth_base_sig
+                    )
+                    entry["unauth_status"] = u_status
+                    entry["unauth_flow_id"] = ures.get("flow_id")
+                    entry["canary_leaked"] = leaked_canaries
+                    entry["body_matched_owner"] = bool(body_matched)
+                    entry["unauth_cache_headers"] = _resp_cache_headers(ures)
+                    entry["confirmed"] = bool(_is_2xx(u_status) and (leaked_canaries or body_matched))
+
+            variants_out.append(entry)
+
+        confirmed = [v for v in variants_out if v.get("confirmed")]
+        out: dict[str, Any] = {
+            "ok": True,
+            "mode": "cache-deception",
+            "url": url,
+            "method": eff_method,
+            "actor_owner": actor_owner,
+            "actor_unauth": actor_unauth,
+            "requests_sent": requests_sent,
+            "baseline": baseline_info,
+            "variants": variants_out,
+            "confirmed": confirmed,
+        }
+        if stopped_reason:
+            out["incomplete"] = True
+            out["stopped_reason"] = stopped_reason
+            out["warning"] = (
+                f"INCOMPLETE: cache-deception probe stopped early due to {stopped_reason} "
+                f"after {len(variants_out)}/{len(_CACHE_DECEPTION_VARIANTS)} variants"
+            )
+        return out
+
 
 # Curated high-signal general web parameter wordlist for Arjun-style batched parameter mining.
 CURATED_PARAM_NAMES: tuple[str, ...] = (
@@ -921,12 +1228,15 @@ def harvest_target_param_names(
 
     # 1. Observed entity field names in SQLite actor_objects
     try:
-        rows = store.conn.execute(
-            "SELECT DISTINCT field_name FROM actor_objects WHERE target_id=? ORDER BY created_at DESC LIMIT 80",
-            (target_id,),
-        ).fetchall()
+        rows = list(reversed(store.list_actor_objects(target_id)))
+        seen_fields: set[str] = set()
         for r in rows:
-            raw_candidates.append(str(r["field_name"] or "").strip())
+            fn = str(r["field_name"] or "").strip()
+            if fn and fn not in seen_fields:
+                seen_fields.add(fn)
+                raw_candidates.append(fn)
+                if len(seen_fields) >= 80:
+                    break
     except Exception:
         pass
 
