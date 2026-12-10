@@ -312,9 +312,11 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
             assert not (shared_dir / "proxy-ca-bundle.pem").exists()
             assert not (shared_dir / "proxy.env").exists()
             assert "hostsFile" not in sb_deep
-            sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate")
+            sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate", run_id="run_fg_proxy")
             assert sb_fg["allowNetwork"] is False
             assert "proxyUrl" not in sb_fg
+            assert sb_fg["readOnlyRoots"] == []
+            assert sb_fg["writableRoots"] == [str(cfg.work_dir / tid / "notes" / "final_gate" / "run_fg_proxy")]
         finally:
             _stop_proxy_thread(loop, th, holder)
     finally:

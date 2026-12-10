@@ -193,7 +193,7 @@ class Launcher:
                 allow_subagents=False,  # its subagents are workstream agents (spawn-agent), not Task
                 allowed_skills=prompts.skills_for(role),
                 hb_cap_token=token,
-                hb_sandbox=drv.role_sandbox(self.cfg, self.store, tid, role),
+                hb_sandbox=drv.role_sandbox(self.cfg, self.store, tid, role, run_id=str(run["run_id"])),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
             opts["droidSession"]["hbPreCompactHook"] = {
@@ -220,7 +220,7 @@ class Launcher:
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=str(res.get("sessionId") or "") or None, session_title=title)
         elif on_host(str(run["harness"])):
             work = work_path(self.cfg, tid, role) if drv.uses_workcopy else None
-            notes = notes_path(self.cfg, tid, role)
+            notes = notes_path(self.cfg, tid, role, run_id=str(run["run_id"]))
             if work is not None:
                 work.mkdir(parents=True, exist_ok=True)
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
@@ -240,7 +240,7 @@ class Launcher:
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=session_id, session_title=title)
         else:
             work = work_path(self.cfg, tid, role) if drv.uses_workcopy else None
-            notes = notes_path(self.cfg, tid, role)
+            notes = notes_path(self.cfg, tid, role, run_id=str(run["run_id"]))
             if work is not None:
                 work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
@@ -272,10 +272,14 @@ class Launcher:
                 hb_cap_token=token,
                 hb_sandbox=dict(sandbox),
                 hb_stop_hook=hb_stop_hook,
-                hb_pre_compact_hook={
-                    "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
-                    "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
-                },
+                hb_pre_compact_hook=(
+                    None
+                    if role == "final_gate"
+                    else {
+                        "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])),
+                        "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+                    }
+                ),
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.

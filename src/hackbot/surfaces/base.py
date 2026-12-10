@@ -94,7 +94,14 @@ class SurfaceDriver(Protocol):
         """Return a human-handoff browser broker if this surface provides one, else None."""
         ...
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         """Return Droid `hbSandbox` dictionary for `(target_id, role)`."""
         ...
 

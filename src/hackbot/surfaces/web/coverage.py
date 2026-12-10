@@ -37,7 +37,6 @@ _SPA_UI_SHELL_GROUP_RE = re.compile(
     r"^/(?:app|login|signin|sign-in|signup|sign-up|register|logout|signout|sign-out|home|index|about|privacy|terms|help|contact|faq|forgot-password|reset-password)$",
     re.I,
 )
-_CORE_ACTORS = ("unauth", "user_a", "user_b")
 
 
 def state_path(var_dir: Path, target_id: str, *, role: str | None = None) -> Path:

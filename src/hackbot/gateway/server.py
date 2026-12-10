@@ -206,7 +206,6 @@ class RateAndWafGuard:
         self._frozen_until: dict[str, float] = {}
         self._endpoint_cooldown: dict[tuple[str, str], float] = {}
         self._recent_429_paths: dict[str, list[tuple[float, str]]] = {}
-        self._leases: dict[str, int] = {}
         self._lock = threading.RLock()
 
     def frozen_remaining(self, host: str) -> float:
@@ -214,19 +213,6 @@ class RateAndWafGuard:
         if until is None:
             return 0.0
         return max(0.0, round(until - self.clock(), 2))
-
-    def lease(self, hosts: list[str]) -> None:
-        """Reserve *hosts* for a rate-capped recon subprocess; direct requests wait until release."""
-        for h in hosts:
-            self._leases[h.lower()] = self._leases.get(h.lower(), 0) + 1
-
-    def release(self, hosts: list[str]) -> None:
-        for h in hosts:
-            left = self._leases.get(h.lower(), 0) - 1
-            if left > 0:
-                self._leases[h.lower()] = left
-            else:
-                self._leases.pop(h.lower(), None)
 
     def check_and_consume(self, host: str, program_max_rps: float, *, path_shape: str | None = None) -> tuple[bool, str, float]:
         with self._lock:
@@ -247,8 +233,6 @@ class RateAndWafGuard:
                 return False, "endpoint_rate_limited", round(ep_until - now, 2)
             if ep_until is not None and now >= ep_until:
                 del self._endpoint_cooldown[ep_key]
-        if self._leases.get(h):
-            return False, "recon_in_progress", 1.0
 
         eff_rps = self.config.effective_host_rps(program_max_rps)
         bucket = self._hosts.get(h)
@@ -933,7 +917,9 @@ class GatewayHandler(V7Ops):
             resp_body=resp_body,
             body_hash=body_hash,
         )
-        body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
+        body_file = web_ops.persist_body_file(
+            self.notes_path(target_id, str(run["role"]), run_id=str(run["run_id"])) / "scratch", flow_id, resp_body
+        )
 
         ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
         if has_auth_override:

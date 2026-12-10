@@ -157,7 +157,7 @@ def test_orchestrator_tick_offloads_1200_gzip_flow_scan_without_stalling_event_l
     # Verify a fresh final_gate run was assigned and the 1,200-flow evidence pack was materialized.
     fg = store.live_run(tid, "final_gate")
     assert fg is not None and int(fg["current_cand_id"] or 0) == cid
-    pack_path = notes_path(tmp_cfg, tid, "final_gate") / f"evidence-{cid}.json"
+    pack_path = notes_path(tmp_cfg, tid, "final_gate", run_id=str(fg["run_id"])) / f"evidence-{cid}.json"
     assert pack_path.is_file()
     pack = json.loads(pack_path.read_text(encoding="utf-8"))
     assert tracked_uuid in (pack.get("value_lineage") or {})

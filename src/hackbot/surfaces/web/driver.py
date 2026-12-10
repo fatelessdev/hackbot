@@ -373,13 +373,14 @@ class WebSurfaceDriver:
         work_path: Path | None,
         notes_path: Path,
     ) -> dict[str, Any]:
-        del work_path, notes_path
         from hackbot.surfaces.web import pipeline as web_pipe
 
         tid = str(run["target_id"])
         role = str(run["role"])
         text = base_text
-        custom = web_pipe.variant_first_message(cfg, store, run=run, target=target, base_text=text)
+        custom = web_pipe.variant_first_message(
+            cfg, store, run=run, target=target, base_text=text, work_path=work_path, notes_path=notes_path
+        )
         if custom:
             text = custom
         role_opts = dict(web_pipe.variant_role_options(cfg, store, run=run, target=target) or {})
@@ -387,13 +388,18 @@ class WebSurfaceDriver:
         prog = store.get_program(str(target["program_id"]))
         pol = str(prog["policy_text"] or "").strip() if prog else ""
         if pol and "## Program Rules & Engagement Policy" not in text:
-            shared_dir = self._shared_dir(cfg, target, tid)
-            shared_dir.mkdir(parents=True, exist_ok=True)
-            policy_file = shared_dir / "program-policy.md"
+            if role == "final_gate":
+                policy_root = notes_path
+                policy_root.mkdir(parents=True, exist_ok=True)
+                policy_file = notes_path / "program-policy.md"
+            else:
+                policy_root = self._shared_dir(cfg, target, tid)
+                policy_root.mkdir(parents=True, exist_ok=True)
+                policy_file = policy_root / "program-policy.md"
             policy_ok = False
-            if shared_dir.is_dir():
+            if policy_root.is_dir():
                 try:
-                    safe_write_text(shared_dir, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
+                    safe_write_text(policy_root, policy_file, pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
                     policy_ok = True
                 except SafePathError:
                     policy_ok = False
@@ -401,7 +407,7 @@ class WebSurfaceDriver:
                 pol, policy_file=policy_file if policy_ok else None
             )
 
-        sandbox = self.role_sandbox(cfg, store, tid, role)
+        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
         if role_opts.get("allow_live_web_tools") is False:
             # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
             sandbox["allowNetwork"] = False
@@ -632,14 +638,16 @@ class WebSurfaceDriver:
         return "docs/specs/prompts-web.md" if role in WEB_PROMPT_ROLES else "docs/specs/prompts.md"
 
     def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
-        """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
-        from hackbot.surfaces.web import intake
+        """Register a live web target (from catalog, scope import files, or manual scope)."""
+        from hackbot.surfaces.web import intake, scope as scope_mod
 
         from_catalog: str | None = kwargs.get("from_catalog")
         platform: str = str(kwargs.get("platform") or "yeswehack")
         handle: str | None = kwargs.get("handle")
         urls: list[str] | None = kwargs.get("urls")
         excludes: list[str] | None = kwargs.get("excludes")
+        import_files: list[str | Path] | None = kwargs.get("import_files")
+        import_format: str = str(kwargs.get("import_format") or "auto")
         headers: dict[str, str] | None = kwargs.get("headers")
         name: str = str(kwargs.get("name") or "")
         policy_text: str = str(kwargs.get("policy_text") or "")
@@ -654,6 +662,22 @@ class WebSurfaceDriver:
         operator_policy = (policy_text or "").strip()
         stale_warning: str | None = None
         classifications: list[tuple[str, list[str]]] = []
+        imported_meta: dict[str, Any] | None = None
+
+        if import_files:
+            from hackbot.surfaces.web import scope_import
+
+            imported = scope_import.import_scope_files(import_files, fmt=import_format)
+            in_scope = list(dict.fromkeys([*in_scope, *imported.include]))
+            out_scope = list(dict.fromkeys([*out_scope, *imported.exclude]))
+            imported_meta = {
+                "files": [str(p) for p in import_files],
+                "format": imported.format,
+                "formats": list(imported.formats),
+                "include_count": len(imported.include),
+                "exclude_count": len(imported.exclude),
+                "warnings": list(imported.warnings),
+            }
 
         if from_catalog:
             stale, age_h = intake.catalog_staleness(cfg)
@@ -666,7 +690,7 @@ class WebSurfaceDriver:
             handle = str(entry["handle"])
             in_scope = in_scope or list(entry.get("in_scope") or [])
             catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
-            out_scope = list(dict.fromkeys([*catalog_out_scope, *operator_excludes]))
+            out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
             catalog_policy = str(entry.get("policy_text") or "")
             policy_text = policy_text or catalog_policy
             classifications.append(
@@ -682,7 +706,10 @@ class WebSurfaceDriver:
         if not clean_handle:
             raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
         if not in_scope:
-            raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
+            raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
+
+        in_scope = scope_mod.validate_scope_entries(in_scope, kind="include")
+        out_scope = scope_mod.validate_scope_entries(out_scope, kind="exclude")
 
         anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
         if anti_ai == "prohibited":
@@ -739,8 +766,12 @@ class WebSurfaceDriver:
             "platform": db_plat,
             "anti_ai_status": anti_ai,
             "in_scope_count": len(in_scope),
+            "out_of_scope_count": len(out_scope),
         }
         warnings: list[str] = []
+        if imported_meta is not None:
+            out["imported"] = imported_meta
+            warnings.extend(imported_meta["warnings"])
         if stale_warning:
             warnings.append(stale_warning)
         if anti_ai in ("unknown", "restricted"):
@@ -761,7 +792,14 @@ class WebSurfaceDriver:
 
         return BrowserABroker(store, config=cfg)
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
@@ -825,15 +863,19 @@ class WebSurfaceDriver:
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
-        notes = str(notes_path(cfg, target_id, role))
+        notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
             out["writableRoots"] = [shared, notes]
         elif role == "chainer":
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
+        elif role == "final_gate":
+            # Stage 3 final_gate: strictly isolated per-run notes folder, zero access to hunter shared/.
+            out["readOnlyRoots"] = []
+            out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
+            # Verifier / Jury: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out

@@ -454,7 +454,7 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
     )
     store.set_candidate_status(cid, "tiebreak")
     store.set_current_cand("run_fg_cov", cid)
-    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate"
+    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_fg_cov"
     fg_notes.mkdir(parents=True, exist_ok=True)
     (fg_notes / f"report-{cid}.md").write_text("# IDOR\n\nConfirmed cross-tenant read.\n", encoding="utf-8")
     (fg_notes / f"verdict-{cid}.md").write_text(

@@ -797,6 +797,8 @@ def add_web_target(
     handle: str | None = None,
     urls: list[str] | None = None,
     excludes: list[str] | None = None,
+    import_files: list[str | Path] | None = None,
+    import_format: str = "auto",
     headers: dict[str, str] | None = None,
     name: str = "",
     policy_text: str = "",
@@ -804,7 +806,7 @@ def add_web_target(
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
 ) -> dict[str, Any]:
-    """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
+    """Register a live web target (from catalog, scope import files, or manual scope)."""
     from hackbot.surfaces.registry import driver_for
 
     return driver_for("web").register_target(
@@ -815,6 +817,8 @@ def add_web_target(
         handle=handle,
         urls=urls,
         excludes=excludes,
+        import_files=import_files,
+        import_format=import_format,
         headers=headers,
         name=name,
         policy_text=policy_text,

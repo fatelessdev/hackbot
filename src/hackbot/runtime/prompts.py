@@ -198,8 +198,8 @@ def first_message(
         "surface_type": target["surface_type"],
         **({"target_path": src_path} if src_path and drv.uses_workcopy else {}),
         **({"work_path": str(work_path)} if work_path else {}),
-        # Agents 3 and 4 get no shared folder: the scout's notes there can carry agent 2's verdicts.
-        **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker") else {}),
+        # Agents 3, 4, and final_gate get no shared folder: hunter notes there can leak verdicts or anchor judgment.
+        **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker", "final_gate") else {}),
         **({"notes_folder": str(notes_path)} if notes_path else {}),
         "script_mode": script_mode,
         "target_brief_lines": brief,

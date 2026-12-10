@@ -139,7 +139,7 @@ class CodeSurfaceDriver:
         del target, work_path, notes_path
         tid = str(run["target_id"])
         role = str(run["role"])
-        sandbox = self.role_sandbox(cfg, store, tid, role)
+        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
         cache_dir = Path(str(sandbox["cacheDir"])) if sandbox.get("cacheDir") else None
         return {
             "text": base_text,
@@ -237,7 +237,14 @@ class CodeSurfaceDriver:
         del store, cfg
         return None
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         tgt = store.get_target(target_id)
         if tgt is None:
             raise KeyError(f"target {target_id} not found")
@@ -245,7 +252,9 @@ class CodeSurfaceDriver:
         out = run_sandbox(cfg, store, target_id, hunter=agent)
         out["readOnlyRoots"] = [str(tgt["source_path"])] + ([str(tgt["shared_folder"])] if role == "prover" else [])
         out["writableRoots"] = (
-            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role))] if agent else [str(tgt["shared_folder"])]
+            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role, run_id=run_id))]
+            if agent
+            else [str(tgt["shared_folder"])]
         )
         if agent:
             program_id = program_of(store, target_id)
@@ -289,9 +298,6 @@ class CodeSurfaceDriver:
         for role in CODE_AGENT_ROLES:
             folder = work_path(cfg, target_id, role).parent
             workcopy.remove(folder, work_root=cfg.work_dir)
-
-    def submodule_status(self, source_path: Path) -> list[dict[str, Any]]:
-        return submodules.status(source_path)
 
     def head_shas(self, source_path: str | Path) -> dict[str, str]:
         return workcopy.head_shas(str(source_path))
