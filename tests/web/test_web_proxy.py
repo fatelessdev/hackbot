@@ -272,8 +272,8 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
             # 9. Real Headless Chromium (`agent-browser --proxy`) loads in-scope page through WebScopeProxy!
             ab = Path(cfg.agent_browser_bin)
             if ab.is_file():
-                # Clear WAF freeze on 127.0.0.1 first so browser test runs cleanly
-                proxy.guard._frozen_until.clear()
+                # Clear WAF freeze on 127.0.0.1 (in-memory + SQLite) first so browser test runs cleanly
+                proxy.guard.unfreeze("127.0.0.1")
                 obs_before = len(store.list_observations(tid, limit=500))
                 ab_proc = subprocess.run(
                     [

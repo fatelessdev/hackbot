@@ -266,7 +266,7 @@ def test_hq_stop_abort_telemetry_and_offline_sqlite_waf_freezes(store: HuntStore
     store.update_run_sync("run_prover", context_tokens=42500)
     hq.set_hunting(store, tmp_cfg, TID, True)
 
-    client = hb.HbClient(config=tmp_cfg)
+    client = hb.HbClient(socket_path=tmp_cfg.gateway_socket_path, config=tmp_cfg)
     stop_res = hb.dispatch(hb.build_parser().parse_args(["hq", "stop", TID]), client, tmp_cfg)
     assert stop_res["ok"] is True and stop_res["target"] == TID
     assert TID not in stop_res["settings"]["hunting"]
