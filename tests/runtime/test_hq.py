@@ -354,12 +354,18 @@ def test_edit_report_and_approve_redact_secrets_and_home_paths(store: HuntStore,
     assert blocked["ok"] is False
     assert any(i["kind"] == "local_path" for i in blocked["issues"])
 
-    # Non-lint-blocked secret patterns in DB are still scrubbed by decide("approve") before returning
+    # Unredacted secret patterns in DB are blocked fail-closed by decide("approve") until scrubbed
     store.conn.execute(
         "UPDATE reports SET polished_markdown=? WHERE report_id=?",
         ("Cookie: sid=topsecret\nProof verified.", rid),
     )
     store.conn.commit()
+    blocked_secret = hq.decide(store, tmp_cfg, cand, "approve")
+    assert blocked_secret["ok"] is False
+    assert blocked_secret["secret_audit"]["clean"] is False
+    scrubbed = hq.scrub_report(store, tmp_cfg, cand)
+    assert scrubbed["ok"] is True
+    assert scrubbed["clean"] is True
     approved = hq.decide(store, tmp_cfg, cand, "approve")
     assert approved["ok"] is True
     assert "topsecret" not in approved["report"]
