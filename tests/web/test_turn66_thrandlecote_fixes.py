@@ -492,6 +492,24 @@ def test_compact_brief_scopes_steering_per_run_and_fixes_primitive_filtering(
     gw_no_sess = gw.handle_rpc({"token": tok_no_sess, "op": "compact_brief"})
     assert gw_no_sess["ok"] and "OPERATOR_STEER:" not in gw_no_sess["brief"]
 
+    # PreCompact hook `transcript_path`: read exactly that run's transcript, not every same-sid file under sessions/.
+    stale_dir = tmp_cfg.droid_sessions_dir / "proj-stale-fork"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / f"{sid_deep}.jsonl").write_text(
+        "\n".join(
+            json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": t}]}})
+            for t in ("Initial hunter prompt", "STALE fork steer: go test the admin panel.")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hooked = store.compact_brief(tid, run_id=rid_deep, transcript_path=str(sess_dir / f"{sid_deep}.jsonl"))
+    assert "OPERATOR_STEER: Focus on tenant B billing workflow only." in hooked
+    assert "STALE fork steer" not in hooked
+    # A transcript_path for another session never substitutes for this run's own transcript.
+    foreign = store.compact_brief(tid, run_id=rid_deep, transcript_path=str(sess_dir / f"{sid_fg}.jsonl"))
+    assert "Verify candidate 7" not in foreign
+
 
 # --------------------------------------------------------------------------- 5. Final Gate same-family, overlap pack & idle close
 def test_final_gate_same_family_flag_enriched_overlap_and_idle_close(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

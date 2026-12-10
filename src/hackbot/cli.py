@@ -663,10 +663,18 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
     if not cl.cap_token and getattr(args, "target", None):
         from hackbot.core.store import HuntStore
 
+        try:  # Droid's PreCompact hook passes its input (incl. this session's `transcript_path`) on stdin
+            hook = json.loads(sys.stdin.read() or "{}") if not sys.stdin.isatty() else {}
+        except (ValueError, OSError):
+            hook = {}
         cfg.ensure_dirs()
         store = HuntStore(cfg.db_path, config=cfg)
         try:
-            return store.compact_brief(str(args.target), run_id=getattr(args, "run_id", None))
+            return store.compact_brief(
+                str(args.target),
+                run_id=getattr(args, "run_id", None),
+                transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
+            )
         finally:
             store.close()
     res = cl.call("compact_brief")

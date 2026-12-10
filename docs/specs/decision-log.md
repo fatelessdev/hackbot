@@ -1109,6 +1109,13 @@
 
 ---
 
+## Turn 68 — Run-Scoped `compact_brief` Steering via PreCompact `--run-id` + Hook `transcript_path`
+
+- **Decision (PR #43):** `precompact_hook_command(cfg, tid, run_id=...)` appends `--run-id`, `hb compact-brief --target T --run-id R` scopes `OPERATOR_STEER` lines to that run's own session (no cross-role bleed; a run without `session_id` emits none) and `primitives.md` lines are filtered by heading/tag/`flow_id` against `ruled_out` facts. On the host hook path `_compact_brief` reads Droid's PreCompact stdin JSON and passes `transcript_path` to `store.compact_brief`, which reads exactly that file when it belongs to the run's `session_id` (non-symlink); only the hook-less gateway RPC still resolves the transcript by `session_id` under `droid_sessions_dir`.
+- **External Check — PASS:** `tests/web/test_turn66_thrandlecote_fixes.py::test_compact_brief_scopes_steering_per_run_and_fixes_primitive_filtering` plants a stale same-`session_id` fork transcript elsewhere under `sessions/` and asserts the hook-scoped brief keeps the real steer and never the stale one, and that a foreign session's `transcript_path` is ignored. **FAIL:** a steer from another run/session in a scoped brief.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -1543,7 +1543,7 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55, run_id: str | None = None) -> str:
+    def compact_brief(self, target_id: str, *, max_lines: int = 55, run_id: str | None = None, transcript_path: str = "") -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
@@ -1714,7 +1714,13 @@ class HuntStore:
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
-                for jpath in Path(sess_root).rglob(f"*{sid}*.jsonl"):
+                hook_tp = Path(transcript_path) if transcript_path else None
+                jpaths = (
+                    [hook_tp]  # the PreCompact hook named this run's own transcript: read just that file
+                    if hook_tp is not None and sid in hook_tp.name and hook_tp.is_file() and not hook_tp.is_symlink()
+                    else Path(sess_root).rglob(f"*{sid}*.jsonl")
+                )
+                for jpath in jpaths:
                     try:
                         raw_lines = jpath.read_text(encoding="utf-8", errors="replace").splitlines()
                     except OSError:
