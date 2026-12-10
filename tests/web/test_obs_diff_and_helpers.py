@@ -238,12 +238,11 @@ def test_obs_diff_gateway_and_cli_json_arrays_html_and_headers(
     assert called == [{"op": "obs", "action": "diff", "flow_a": "flow_a1", "flow_b": "flow_b1", "raw_headers": False}]
 
 
-def test_obs_diff_enforces_secret_redaction_for_final_gate_and_jury(
+def test_obs_diff_enforces_secret_redaction_for_final_gate(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
     _pid, tid = seed_web_target(store)
     tok_fg = seed_run(store, run_id="run_fg_diff", target_id=tid, role="final_gate")
-    tok_jury = seed_run(store, run_id="run_jury_diff", target_id=tid, role="jury")
     fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
 
     _insert_flow(
@@ -264,17 +263,16 @@ def test_obs_diff_enforces_secret_redaction_for_final_gate_and_jury(
     )
 
     gw = GatewayHandler(store, config=tmp_cfg)
-    for tok in (tok_fg, tok_jury):
-        res = gw.handle_rpc({"token": tok, "op": "obs", "action": "diff", "flow_a": "flow_sec_a", "flow_b": "flow_sec_b"})
-        assert res["ok"] is True
-        dumped = json.dumps(res)
-        assert "supersecretA" not in dumped
-        assert "supersecretB" not in dumped
-        assert "secret_hdr_999" not in dumped
-        assert "sk_live_secretAAAA11112222" not in dumped
-        assert "sk_live_secretBBBB33334444" not in dumped
-        assert fake_jwt not in dumped
-        assert res["changed_values"]["role"] == {"before": "user", "after": "admin"}
+    res = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "diff", "flow_a": "flow_sec_a", "flow_b": "flow_sec_b"})
+    assert res["ok"] is True
+    dumped = json.dumps(res)
+    assert "supersecretA" not in dumped
+    assert "supersecretB" not in dumped
+    assert "secret_hdr_999" not in dumped
+    assert "sk_live_secretAAAA11112222" not in dumped
+    assert "sk_live_secretBBBB33334444" not in dumped
+    assert fake_jwt not in dumped
+    assert res["changed_values"]["role"] == {"before": "user", "after": "admin"}
 
 
 def test_op_sweep_forwards_req_body_to_authz_matrix_and_error_precedence(

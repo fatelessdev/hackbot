@@ -15,7 +15,9 @@ from hackbot.core.redact import (
     JWT_RE,
     OPENAI_API_KEY_RE,
     PRIVATE_KEY_HEADER_RE,
+    SLACK_TOKEN_RE,
     STRIPE_LIVE_KEY_RE,
+    URL_CREDENTIALS_RE,
 )
 
 FLOW_ID_REF_RE = re.compile(r"\bflow_[0-9A-Za-z]{10,}\b")
@@ -49,7 +51,9 @@ _LINT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw_secret_token", GITHUB_TOKEN_RE),
     ("raw_secret_token", STRIPE_LIVE_KEY_RE),
     ("raw_secret_token", OPENAI_API_KEY_RE),
+    ("raw_secret_token", SLACK_TOKEN_RE),
     ("raw_secret_token", GOOGLE_API_KEY_RE),
+    ("url_credentials", URL_CREDENTIALS_RE),
     (
         "truncated_hex",
         re.compile(

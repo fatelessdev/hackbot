@@ -23,11 +23,14 @@ API_KEY_HEADER_RE = re.compile(r"(?i)((?:x-api-key|x-auth-token)\s*[:=]\s*)(?!\[
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}")
 HB_TOKEN_RE = re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b")
 AWS_ACCESS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
-GITHUB_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b")
+GITHUB_TOKEN_RE = re.compile(r"\b(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 STRIPE_LIVE_KEY_RE = re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b")
 OPENAI_API_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+SLACK_TOKEN_RE = re.compile(r"\bxox[bp]-[A-Za-z0-9-]{10,}\b")
 GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")
+PRIVATE_KEY_BLOCK_RE = re.compile(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+URL_CREDENTIALS_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]{1,15}://)([^:@/\s\"'<>]+):([^@/\s\"'<>]+)@")
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (AUTH_SCHEME_SECRET_RE, r"\1[REDACTED]"),
@@ -35,12 +38,16 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (COOKIE_HEADER_RE, r"\1[REDACTED]"),
     (API_KEY_HEADER_RE, r"\1[REDACTED]"),
     (JWT_RE, "[REDACTED_JWT]"),
+    (PRIVATE_KEY_BLOCK_RE, "[REDACTED_PRIVATE_KEY]"),
+    (PRIVATE_KEY_HEADER_RE, "[REDACTED_PRIVATE_KEY]"),
     (HB_TOKEN_RE, "[REDACTED_HB_TOKEN]"),
     (AWS_ACCESS_KEY_RE, "[REDACTED_AWS_KEY]"),
     (GITHUB_TOKEN_RE, "[REDACTED_GH_TOKEN]"),
-    (STRIPE_LIVE_KEY_RE, "[REDACTED_API_KEY]"),
+    (STRIPE_LIVE_KEY_RE, "[REDACTED_STRIPE_KEY]"),
     (OPENAI_API_KEY_RE, "[REDACTED_API_KEY]"),
-    (GOOGLE_API_KEY_RE, "[REDACTED_API_KEY]"),
+    (SLACK_TOKEN_RE, "[REDACTED_SLACK_TOKEN]"),
+    (GOOGLE_API_KEY_RE, "[REDACTED_GOOGLE_KEY]"),
+    (URL_CREDENTIALS_RE, r"\1[REDACTED]@"),
     (
         re.compile(
             r"""(?i)(<input\b[^>]*\bname\s*=\s*["']?_csrf["']?[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'])"""

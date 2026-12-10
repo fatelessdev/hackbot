@@ -9,7 +9,7 @@ Host-managed live `interactsh-client` integration:
   sub-subdomain exfil (`<data>.<canary_host>`) strictly on DNS label boundaries via `full-id`.
 - Zero fake fallback on `oob_new`: if `interactsh-client` is missing, exits, or cannot register,
   `oob_new` fails loudly (`ok=False, daemon_alive=False`). On `oob_poll` after daemon shutdown, only
-  offline review roles `verifier`/`final_gate`/`jury` read persisted SQLite hits as `ok=True,
+  offline review roles `verifier`/`final_gate` read persisted SQLite hits as `ok=True,
   daemon_alive=False, source="store_cache"`; an active hunter always fails loudly (`ok=False`, stored hits
   attached). Callback sources count only when globally routable (stdlib `ipaddress.is_global`).
 """
@@ -40,7 +40,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 _PROTOCOLS = ("dns", "http", "https", "smtp", "ldap")
 _DEFAULT_START_TIMEOUT_S = 15.0
-_OFFLINE_REVIEW_ROLES = frozenset({"verifier", "final_gate", "jury"})
+_OFFLINE_REVIEW_ROLES = frozenset({"verifier", "final_gate"})
 _FRAC_SEC_RE = re.compile(r"(\.\d{6})\d+")
 
 

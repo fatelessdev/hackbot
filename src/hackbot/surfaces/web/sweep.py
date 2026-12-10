@@ -6,7 +6,7 @@ import gzip
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -35,6 +35,44 @@ def _strip_credential_headers(headers: dict[str, str] | None) -> dict[str, str] 
 
 # Deterministic bogus path tokens so soft404 calibration is reproducible (no live randomness).
 _SOFT404_TOKENS = ("hb-nonexistent-9c3f1a", "hb-not-here-71d20e")
+_CHECKPOINT_STOP_TOKENS = ("waf_frozen", "rate_limit", "budget", "session_expired")
+
+
+def _is_checkpoint_stop(error: Any) -> bool:
+    err = str(error or "")
+    return any(tok in err for tok in _CHECKPOINT_STOP_TOKENS)
+
+
+def compute_sweep_params_hash(op_kind: str, **params: Any) -> str:
+    """Deterministic hash of sweep parameters to reject stale or mismatched `--resume` calls."""
+    canonical = json.dumps({"op_kind": op_kind, **params}, sort_keys=True, ensure_ascii=True, default=str)
+    return sha256_text(canonical)
+
+
+def _load_resume_checkpoint(
+    store: HuntStore,
+    checkpoint_id: str,
+    *,
+    target_id: str,
+    op_kind: str,
+    params_hash: str,
+) -> tuple[int, Any]:
+    row = store.get_sweep_checkpoint(checkpoint_id)
+    if row is None:
+        raise ValueError(f"checkpoint {checkpoint_id!r} not found")
+    if str(row["target_id"]) != target_id:
+        raise ValueError(f"checkpoint {checkpoint_id!r} belongs to target {row['target_id']!r}, not {target_id!r}")
+    if str(row["op_kind"]) != op_kind:
+        raise ValueError(f"checkpoint {checkpoint_id!r} is for {row['op_kind']!r}, not {op_kind!r}")
+    if str(row["params_hash"]) != params_hash:
+        raise ValueError(
+            f"checkpoint {checkpoint_id!r} params_hash mismatch: endpoint, method, or actor configuration changed"
+        )
+    try:
+        completed = json.loads(str(row["completed_json"] or "[]"))
+    except ValueError:
+        completed = []
+    return int(row["cursor_index"]), completed
 
 
 def receipt_body(reply: dict[str, Any]) -> str:
@@ -226,6 +264,7 @@ class ParameterSweeper:
 
     def __init__(self, store: HuntStore) -> None:
         self.store = store
+        self.last_checkpoint: dict[str, Any] = {}
 
     def sweep_id_swap(
         self,
@@ -238,11 +277,37 @@ class ParameterSweeper:
         actor_probe: str = "user_b",
         body: Any = None,
         headers: dict[str, str] | None = None,
+        resume_checkpoint_id: str | None = None,
+        checkpoint_out: dict[str, Any] | None = None,
     ) -> list[SweepFinding]:
         """Hits are only reported: the scout decides whether one is worth `hb candidate add`."""
+        op_kind = "sweep_id_swap"
+        params_hash = compute_sweep_params_hash(
+            op_kind,
+            url=endpoint_template,
+            method=method.upper(),
+            actor_owner=actor_owner,
+            actor_probe=actor_probe,
+        )
         objs = self.store.list_actor_objects(target_id, actor=actor_owner)
+        start_idx = 0
         results: list[SweepFinding] = []
-        for row in objs:
+        if resume_checkpoint_id:
+            start_idx, saved = _load_resume_checkpoint(
+                self.store,
+                resume_checkpoint_id,
+                target_id=target_id,
+                op_kind=op_kind,
+                params_hash=params_hash,
+            )
+            if isinstance(saved, list):
+                results = [SweepFinding(**item) for item in saved if isinstance(item, dict)]
+
+        ckpt_meta: dict[str, Any] = {}
+        stopped = False
+        for idx, row in enumerate(objs):
+            if idx < start_idx:
+                continue
             val = str(row["value"])
             field_name = str(row["field_name"])
             if f"{{{field_name}}}" not in endpoint_template and "{id}" not in endpoint_template:
@@ -253,15 +318,33 @@ class ParameterSweeper:
             reply = _call_with_headers(http_caller, actor_probe, method, url, body, headers)
             if reply.get("ok") is False:
                 stop = str(reply.get("error", ""))
+                if _is_checkpoint_stop(stop):
+                    ckpt_id = self.store.save_sweep_checkpoint(
+                        target_id=target_id,
+                        op_kind=op_kind,
+                        params_hash=params_hash,
+                        cursor_index=idx,
+                        completed_json=json.dumps([asdict(f) for f in results], ensure_ascii=True),
+                        stopped_reason=stop,
+                        status="incomplete",
+                        checkpoint_id=resume_checkpoint_id,
+                    )
+                    ckpt_meta = {
+                        "incomplete": True,
+                        "stopped_reason": stop,
+                        "checkpoint_id": ckpt_id,
+                        "cursor_index": idx,
+                    }
+                    results.append(SweepFinding(target_id=target_id, obj_id=str(row["obj_id"]), url=url, actor_owner=actor_owner, actor_probe=actor_probe, status=0, canary_hit=False, error=stop))
+                    stopped = True
+                    break  # the gateway said stop: persist checkpoint and stop knocking
                 results.append(SweepFinding(target_id=target_id, obj_id=str(row["obj_id"]), url=url, actor_owner=actor_owner, actor_probe=actor_probe, status=0, canary_hit=False, error=stop))
-                if any(k in stop for k in ("waf_frozen", "rate_limit", "budget")):
-                    break  # the gateway said stop: a sweep doesn't keep knocking
                 continue
             status = int(reply.get("status", 0))
-            body = receipt_body(reply)
+            rbody = receipt_body(reply)
             canary = str(row["canary_token"] or "")
-            canary_hit = bool(canary and canary in body)
-            suspicious = (200 <= status < 300) and (canary_hit or len(body.strip()) > 2)
+            canary_hit = bool(canary and canary in rbody)
+            suspicious = (200 <= status < 300) and (canary_hit or len(rbody.strip()) > 2)
             results.append(
                 SweepFinding(
                     target_id=target_id,
@@ -275,6 +358,16 @@ class ParameterSweeper:
                     flow_id=reply.get("flow_id"),
                 )
             )
+        if not stopped and resume_checkpoint_id:
+            self.store.complete_sweep_checkpoint(
+                resume_checkpoint_id,
+                cursor_index=len(objs),
+                completed_json=json.dumps([asdict(f) for f in results], ensure_ascii=True),
+            )
+            ckpt_meta = {"resumed_from": resume_checkpoint_id, "checkpoint_completed": True}
+        self.last_checkpoint = ckpt_meta
+        if checkpoint_out is not None:
+            checkpoint_out.update(ckpt_meta)
         return results
 
     def replay_set(
@@ -286,17 +379,73 @@ class ParameterSweeper:
         http_caller: HttpCallFn,
         *,
         base_body: dict[str, Any] | None = None,
+        target_id: str | None = None,
+        resume_checkpoint_id: str | None = None,
+        checkpoint_out: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Replay a batch of parameterized field mutations deterministically."""
+        op_kind = "replay_set"
+        params_hash = compute_sweep_params_hash(
+            op_kind,
+            url=base_url,
+            method=method.upper(),
+            actor=actor,
+            base_body=base_body,
+            mutations=mutations,
+        )
+        start_idx = 0
         outcomes: list[dict[str, Any]] = []
+        if resume_checkpoint_id:
+            if not target_id:
+                raise ValueError("target_id is required to resume a replay_set checkpoint")
+            start_idx, saved = _load_resume_checkpoint(
+                self.store,
+                resume_checkpoint_id,
+                target_id=target_id,
+                op_kind=op_kind,
+                params_hash=params_hash,
+            )
+            if isinstance(saved, list):
+                outcomes = list(saved)
+
+        ckpt_meta: dict[str, Any] = {}
+        stopped = False
         for idx, mut in enumerate(mutations):
+            if idx < start_idx:
+                continue
             payload = dict(base_body or {})
             payload.update(mut)
             res = http_caller(actor, method, base_url, payload)
             if res.get("ok") is False:
-                outcomes.append({"index": idx, "actor": actor, "mutation": mut, "error": res.get("error")})
-                if any(k in str(res.get("error", "")) for k in ("waf_frozen", "rate_limit", "budget")):
+                err = str(res.get("error", ""))
+                if _is_checkpoint_stop(err):
+                    if target_id:
+                        ckpt_id = self.store.save_sweep_checkpoint(
+                            target_id=target_id,
+                            op_kind=op_kind,
+                            params_hash=params_hash,
+                            cursor_index=idx,
+                            completed_json=json.dumps(outcomes, ensure_ascii=True),
+                            stopped_reason=err,
+                            status="incomplete",
+                            checkpoint_id=resume_checkpoint_id,
+                        )
+                        ckpt_meta = {
+                            "incomplete": True,
+                            "stopped_reason": err,
+                            "checkpoint_id": ckpt_id,
+                            "cursor_index": idx,
+                        }
+                    else:
+                        ckpt_meta = {
+                            "incomplete": True,
+                            "stopped_reason": err,
+                            "cursor_index": idx,
+                        }
+                    outcomes.append({"index": idx, "actor": actor, "mutation": mut, "error": res.get("error")})
+                    stopped = True
                     break
+                outcomes.append({"index": idx, "actor": actor, "mutation": mut, "error": res.get("error")})
                 continue
             rbody = receipt_body(res)
             outcomes.append(
@@ -311,6 +460,16 @@ class ParameterSweeper:
                     "signals": res.get("signals", []),
                 }
             )
+        if not stopped and resume_checkpoint_id and target_id:
+            self.store.complete_sweep_checkpoint(
+                resume_checkpoint_id,
+                cursor_index=len(mutations),
+                completed_json=json.dumps(outcomes, ensure_ascii=True),
+            )
+            ckpt_meta = {"resumed_from": resume_checkpoint_id, "checkpoint_completed": True}
+        self.last_checkpoint = ckpt_meta
+        if checkpoint_out is not None:
+            checkpoint_out.update(ckpt_meta)
         return outcomes
 
     def diff_status_matrix(
@@ -350,6 +509,7 @@ class ParameterSweeper:
         body: Any = None,
         headers: dict[str, str] | None = None,
         actors: tuple[str, ...] = ("unauth", "user_a", "user_b", "admin"),
+        resume_checkpoint_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-actor response diff with volatile-field masking + HTTP-200 silent-noop detection.
 
@@ -357,14 +517,54 @@ class ParameterSweeper:
         2xx body whose masked signature matches the owner's is flagged `same_as_owner` (candidate BOLA/BFLA).
         Admin/higher-privilege actors and `silent_noop` rows are excluded from `same_as_owner`.
         """
+        op_kind = "authz_matrix"
+        params_hash = compute_sweep_params_hash(
+            op_kind,
+            url=url,
+            method=method.upper(),
+            body=body,
+            actors=list(actors),
+        )
+        start_idx = 0
         rows: dict[str, dict[str, Any]] = {}
         sigs: dict[str, str] = {}
-        for act in actors:
+        if resume_checkpoint_id:
+            start_idx, saved = _load_resume_checkpoint(
+                self.store,
+                resume_checkpoint_id,
+                target_id=target_id,
+                op_kind=op_kind,
+                params_hash=params_hash,
+            )
+            if isinstance(saved, dict):
+                rows = dict(saved.get("rows") or {})
+                sigs = dict(saved.get("sigs") or {})
+
+        stopped_reason: str | None = None
+        stopped_idx: int | None = None
+        checkpoint_id: str | None = None
+        for idx, act in enumerate(actors):
+            if idx < start_idx:
+                continue
             reply = _call_with_headers(http_caller, act, method, url, body, headers)
             if reply.get("ok") is False and reply.get("flow_id") is None:
-                rows[act] = {"error": reply.get("error")}
-                if any(k in str(reply.get("error", "")) for k in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+                err = str(reply.get("error", ""))
+                if _is_checkpoint_stop(err):
+                    checkpoint_id = self.store.save_sweep_checkpoint(
+                        target_id=target_id,
+                        op_kind=op_kind,
+                        params_hash=params_hash,
+                        cursor_index=idx,
+                        completed_json=json.dumps({"rows": rows, "sigs": sigs}, ensure_ascii=True),
+                        stopped_reason=err,
+                        status="incomplete",
+                        checkpoint_id=resume_checkpoint_id,
+                    )
+                    rows[act] = {"error": reply.get("error")}
+                    stopped_reason = err
+                    stopped_idx = idx
                     break
+                rows[act] = {"error": reply.get("error")}
                 continue
             status = int(reply.get("status", 0))
             rbody = receipt_body(reply)
@@ -391,7 +591,30 @@ class ParameterSweeper:
                 continue
             if owner_sig and row.get("body_sig") == owner_sig and 200 <= int(row.get("status", 0)) < 300:
                 row["same_as_owner"] = True
-        return {"url": url, "method": method, "matrix": rows}
+        out: dict[str, Any] = {"url": url, "method": method, "matrix": rows}
+        if stopped_reason:
+            out["incomplete"] = True
+            out["stopped_reason"] = stopped_reason
+            out["checkpoint_id"] = checkpoint_id
+            out["cursor_index"] = stopped_idx
+            self.last_checkpoint = {
+                "incomplete": True,
+                "stopped_reason": stopped_reason,
+                "checkpoint_id": checkpoint_id,
+                "cursor_index": stopped_idx,
+            }
+        elif resume_checkpoint_id:
+            self.store.complete_sweep_checkpoint(
+                resume_checkpoint_id,
+                cursor_index=len(actors),
+                completed_json=json.dumps({"rows": rows, "sigs": sigs}, ensure_ascii=True),
+            )
+            out["resumed_from"] = resume_checkpoint_id
+            out["checkpoint_completed"] = True
+            self.last_checkpoint = {"resumed_from": resume_checkpoint_id, "checkpoint_completed": True}
+        else:
+            self.last_checkpoint = {}
+        return out
 
     def _resolve_readback_url_from_objects(
         self,
@@ -1466,6 +1689,9 @@ def mine_parameters(
     vocab_names: list[str] | None = None,
     base_body: dict[str, Any] | None = None,
     chunk_size: int = 15,
+    store: HuntStore | None = None,
+    target_id: str | None = None,
+    resume_checkpoint_id: str | None = None,
 ) -> dict[str, Any]:
     """Arjun-style binary-search batched parameter discovery (O(k log N) requests).
 
@@ -1504,6 +1730,35 @@ def mine_parameters(
     eff_method = method.upper()
     if location in ("json", "form") and eff_method == "GET":
         eff_method = "POST"
+
+    step = max(4, min(int(chunk_size), 20))
+    op_kind = "mine_parameters"
+    params_hash = compute_sweep_params_hash(
+        op_kind,
+        url=url,
+        method=eff_method,
+        actor=actor,
+        location=location,
+        base_body=base_body,
+        names=names,
+        step=step,
+    )
+    start_idx = 0
+    saved_discovered: list[dict[str, Any]] = []
+    if resume_checkpoint_id:
+        if store is None or not target_id:
+            raise ValueError("store and target_id are required to resume a parameter mining checkpoint")
+        start_idx, saved = _load_resume_checkpoint(
+            store,
+            resume_checkpoint_id,
+            target_id=target_id,
+            op_kind=op_kind,
+            params_hash=params_hash,
+        )
+        if isinstance(saved, dict):
+            saved_discovered = [d for d in (saved.get("discovered") or []) if isinstance(d, dict)]
+        elif isinstance(saved, list):
+            saved_discovered = [d for d in saved if isinstance(d, dict)]
 
     def _call_with(batch: dict[str, str]) -> dict[str, Any]:
         if location == "query":
@@ -1626,9 +1881,12 @@ def mine_parameters(
                 pass
         return body_signature(raw_body)
 
-    discovered: list[dict[str, Any]] = []
+    discovered: list[dict[str, Any]] = list(saved_discovered)
+    seen_discovered: set[tuple[str, str]] = {
+        (str(d.get("param") or ""), str(d.get("location") or location)) for d in discovered
+    }
     stopped_reason: str | None = None
-    params_attempted = 0
+    params_attempted = start_idx
 
     def _probe_chunk(chunk: list[str], depth: int = 0) -> None:
         nonlocal requests_sent, stopped_reason
@@ -1639,7 +1897,7 @@ def mine_parameters(
         requests_sent += 1
         if res.get("ok") is False and res.get("flow_id") is None:
             err = str(res.get("error") or "")
-            if any(tok in err for tok in ("waf_frozen", "rate_limit", "budget", "session_expired")):
+            if _is_checkpoint_stop(err):
                 stopped_reason = err
             return
         st = int(res.get("status") or 0)
@@ -1653,31 +1911,36 @@ def mine_parameters(
         if not changed:
             return
         if len(chunk) == 1:
-            discovered.append(
-                {
-                    "param": chunk[0],
-                    "location": location,
-                    "status": st,
-                    "baseline_status": base_status,
-                    "reflected": bool(reflected),
-                    "body_len": len(rbody),
-                    "flow_id": res.get("flow_id"),
-                    "preview": " ".join(rbody[:200].split()),
-                }
-            )
+            key = (chunk[0], location)
+            if key not in seen_discovered:
+                seen_discovered.add(key)
+                discovered.append(
+                    {
+                        "param": chunk[0],
+                        "location": location,
+                        "status": st,
+                        "baseline_status": base_status,
+                        "reflected": bool(reflected),
+                        "body_len": len(rbody),
+                        "flow_id": res.get("flow_id"),
+                        "preview": " ".join(rbody[:200].split()),
+                    }
+                )
             return
         mid = len(chunk) // 2
         _probe_chunk(chunk[:mid], depth + 1)
         _probe_chunk(chunk[mid:], depth + 1)
 
-    step = max(4, min(int(chunk_size), 20))
-    for i in range(0, len(names), step):
+    stopped_at_idx: int | None = None
+    for i in range(start_idx, len(names), step):
         if stopped_reason:
             break
         chunk = names[i : i + step]
         _probe_chunk(chunk)
-        if not stopped_reason:
-            params_attempted += len(chunk)
+        if stopped_reason:
+            stopped_at_idx = i
+            break
+        params_attempted += len(chunk)
 
     incomplete = bool(stopped_reason)
     out: dict[str, Any] = {
@@ -1705,4 +1968,26 @@ def mine_parameters(
             f"INCOMPLETE: parameter mining stopped early due to {stopped_reason} "
             f"after {params_attempted}/{len(names)} {location} params — do NOT treat empty discovered[] as negative proof"
         )
+        if store is not None and target_id and _is_checkpoint_stop(stopped_reason):
+            cursor_idx = stopped_at_idx if stopped_at_idx is not None else params_attempted
+            ckpt_id = store.save_sweep_checkpoint(
+                target_id=target_id,
+                op_kind=op_kind,
+                params_hash=params_hash,
+                cursor_index=cursor_idx,
+                completed_json=json.dumps({"discovered": discovered}, ensure_ascii=True),
+                stopped_reason=stopped_reason,
+                status="incomplete",
+                checkpoint_id=resume_checkpoint_id,
+            )
+            out["checkpoint_id"] = ckpt_id
+            out["cursor_index"] = cursor_idx
+    elif resume_checkpoint_id and store is not None:
+        store.complete_sweep_checkpoint(
+            resume_checkpoint_id,
+            cursor_index=len(names),
+            completed_json=json.dumps({"discovered": discovered}, ensure_ascii=True),
+        )
+        out["resumed_from"] = resume_checkpoint_id
+        out["checkpoint_completed"] = True
     return out
