@@ -363,6 +363,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
+        if what == "scrub":
+            return hq.scrub_report(store, cfg, args.id)
         if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
         if what == "bulk":
@@ -1287,7 +1289,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold", "reopen"):
+    for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
     blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
     blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
