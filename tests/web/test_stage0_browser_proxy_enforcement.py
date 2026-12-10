@@ -265,7 +265,7 @@ print("http://app.example.test:{upstream_port}/logout")
         assert kdata["results"]["blocked_path"] == 403
 
         # Verify BrowserABroker + AgentBrowserDriver route through WebScopeProxy and register abort rules
-        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), allow_local_fixture=True)
+        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed", allow_local_fixture=True)
         browser_calls: list[tuple[list[str], dict[str, str]]] = []
         browser_proxy_statuses: dict[str, int] = {}
 
@@ -313,7 +313,7 @@ print("http://app.example.test:{upstream_port}/logout")
         assert open_env["HTTPS_PROXY"] == proxy.url
         assert open_env["AGENT_BROWSER_PROXY"] == proxy.url
         assert open_env["AGENT_BROWSER_PROXY_BYPASS"] == "<-loopback>"
-        assert open_env["SSL_CERT_FILE"] == str(shared / "proxy-ca-bundle.pem")
+        assert open_env["SSL_CERT_FILE"] == str(cfg.data_dir / "proxy-ca" / "ca-bundle.pem")
 
         # Check pre-proxy network route --abort rules registered in _bootstrap_session
         flat_cmds = [" ".join(a) for a, _ in browser_calls]
@@ -361,7 +361,7 @@ def test_agent_browser_driver_ignore_https_errors_only_for_local_loopback_proxy(
 
     # Verify scope_abort_patterns helper directly
     sc_obj = {"include": ["*.example.test"], "exclude": ["https://billing.example.test/pay"], "blocked_paths": ["/internal/reset"]}
-    sc = ScopeChecker(sc_obj, compute_scope_hash(sc_obj))
+    sc = ScopeChecker(sc_obj, compute_scope_hash(sc_obj), anti_ai_status="allowed")
     pats = scope_abort_patterns(sc)
     assert "*billing.example.test/pay*" in pats
     assert "*/internal/reset*" in pats
@@ -424,7 +424,8 @@ async def test_orchestrator_start_targets_stage0_through_proxy_without_deadlock(
             # Must complete well within timeout without deadlocking the event loop!
             await asyncio.wait_for(orch.start_targets(), timeout=15.0)
             assert tid in orch._web_proxies
-            assert (shared / "proxy.json").is_file()
+            assert proxy_state_path(cfg, tid).is_file()
+            assert not (shared / "proxy.json").exists()
             assert (shared / "evidence-index.json").is_file()
             assert (shared / "surface-dossier.md").is_file()
             # Upstream saw safe-harbor header injected via WebScopeProxy
@@ -539,7 +540,8 @@ print(u.rstrip("/") + "/static/app.js")
         assert captured_browser_proxy[0]["ca_bundle"]
 
         # Verify ephemeral proxy was cleanly stopped in finally block!
-        assert not proxy_state_path(shared).exists()
+        assert not proxy_state_path(cfg, "tgt_cli").exists()
+        assert not (shared / "proxy.json").exists()
         alive, _reason = probe_proxy_url_sync(pd_data["proxy"], timeout_s=0.5)
         assert alive is False
         assert any(h.get("x-yeswehack") == "cli-ephemeral" for _, _, h in upstream_hits)
@@ -562,7 +564,9 @@ def test_dead_proxy_json_fails_closed_for_stage0_and_browser_a_with_zero_direct_
     try:
         scope_obj = {"include": [base_url], "exclude": []}
         shared = _seed_target(store, cfg, target_id="tgt_dead", scope_obj=scope_obj, status="scouting")
-        proxy_state_path(shared).write_text(
+        pstate_file = proxy_state_path(cfg, "tgt_dead")
+        pstate_file.parent.mkdir(parents=True, exist_ok=True)
+        pstate_file.write_text(
             json.dumps({"ok": True, "target_id": "tgt_dead", "proxy_url": dead_proxy_url}),
             encoding="utf-8",
         )
@@ -588,7 +592,7 @@ def test_dead_proxy_json_fails_closed_for_stage0_and_browser_a_with_zero_direct_
 
         drv = AgentBrowserDriver(binary="/opt/hb-tools/bin/agent-browser", cmd_runner=fail_if_called)
         broker = BrowserABroker(store, config=cfg, driver=drv)
-        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), allow_local_fixture=True)
+        checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed", allow_local_fixture=True)
         b_res = broker.run_action(
             "tgt_dead",
             "user_a",
@@ -602,8 +606,13 @@ def test_dead_proxy_json_fails_closed_for_stage0_and_browser_a_with_zero_direct_
         assert driver_invoked[0] is False
         assert upstream_hits == []
 
-        # 3. Missing proxy.json during orchestrator run (require_existing_proxy=True / web_proxy_enabled=True) also fails closed
-        proxy_state_path(shared).unlink()
+        # 3. Missing host proxy state during orchestrator run (require_existing_proxy=True / web_proxy_enabled=True) also fails closed
+        # Even if an agent plants a forged `<shared>/proxy.json`, it MUST be ignored!
+        pstate_file.unlink()
+        (shared / "proxy.json").write_text(
+            json.dumps({"ok": True, "target_id": "tgt_dead", "proxy_url": base_url}),
+            encoding="utf-8",
+        )
         with pytest.raises(RuntimeError, match="web_proxy_dead"):
             collect_live_stage0(
                 store,
@@ -625,6 +634,174 @@ def test_dead_proxy_json_fails_closed_for_stage0_and_browser_a_with_zero_direct_
         assert "web_proxy_dead" in str(b_res_missing.get("error") or "")
         assert driver_invoked[0] is False
         assert upstream_hits == []
+    finally:
+        store.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+# --------------------------------------------------------------------------- 6. Browser A zero double-persistence for proxied flows
+@pytest.mark.asyncio
+async def test_browser_a_reuses_proxy_flow_id_without_double_persisting_sqlite_observations(
+    tmp_path: Path,
+) -> None:
+    srv, port, _upstream_hits = _start_recording_server()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = _make_cfg(tmp_path, web_proxy_enabled=True, allow_local_fixture_scope=True)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        scope_obj = {"include": [base_url], "exclude": []}
+        _seed_target(store, cfg, target_id="tgt_dedup", scope_obj=scope_obj, status="scouting")
+        proxy = WebScopeProxy(store, cfg, "tgt_dedup", port=0, allow_local_fixture_scope=True)
+        await proxy.start()
+        try:
+            # Issue a real request through WebScopeProxy so SQLite records it and stamps X-HB-Flow-Id
+            def _fetch_via_proxy() -> tuple[int, str, str]:
+                with httpx.Client(proxy=proxy.url, trust_env=False, follow_redirects=False) as c:
+                    r = c.get(f"{base_url}/openapi.json")
+                    return r.status_code, r.text, str(r.headers.get("x-hb-flow-id") or "")
+
+            status, body, proxy_fid = await asyncio.to_thread(_fetch_via_proxy)
+            assert status == 200
+            assert proxy_fid.startswith("flow_")
+            obs_before = store.list_observations("tgt_dedup", limit=100)
+            assert len(obs_before) == 1
+            assert str(obs_before[0]["flow_id"]) == proxy_fid
+
+            # Fake driver returns both a HAR entry and a captured_flow carrying the proxy-stamped X-HB-Flow-Id
+            class _HarDriver:
+                def execute_action(
+                    self,
+                    actor: str,
+                    action: str,
+                    args: dict[str, Any],
+                    cookies: dict[str, str],
+                    headers: dict[str, str],
+                ) -> dict[str, Any]:
+                    return {
+                        "ok": True,
+                        "dom_text": "<html>ok</html>",
+                        "captured_flows": [
+                            {
+                                "url": f"{base_url}/openapi.json",
+                                "method": "GET",
+                                "status": 200,
+                                "content_type": "application/json",
+                                "response_headers": {"X-HB-Flow-Id": proxy_fid},
+                                "response_body": body,
+                            }
+                        ],
+                        "har_data": {
+                            "log": {
+                                "entries": [
+                                    {
+                                        "request": {"url": f"{base_url}/openapi.json", "method": "GET", "headers": []},
+                                        "response": {
+                                            "status": 200,
+                                            "headers": [
+                                                {"name": "Content-Type", "value": "application/json"},
+                                                {"name": "X-HB-Flow-Id", "value": proxy_fid},
+                                            ],
+                                            "content": {"mimeType": "application/json", "text": body},
+                                        },
+                                    }
+                                ]
+                            }
+                        },
+                    }
+
+            checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed", allow_local_fixture=True)
+            broker = BrowserABroker(store, config=cfg, driver=_HarDriver())
+            res = await asyncio.to_thread(
+                broker.run_action,
+                "tgt_dedup",
+                "unauth",
+                "goto",
+                {"url": f"{base_url}/openapi.json"},
+                checker,
+                allow_local_fixture_scope=True,
+            )
+            assert res["ok"] is True
+            assert proxy_fid in res["flow_ids"]
+
+            # Still EXACTLY 1 observation in SQLite — zero double-persistence!
+            obs_after = store.list_observations("tgt_dedup", limit=100)
+            assert len(obs_after) == 1
+            assert str(obs_after[0]["flow_id"]) == proxy_fid
+        finally:
+            await proxy.stop()
+    finally:
+        store.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+# --------------------------------------------------------------------------- 7. SurfaceDriver.start_target + concurrent thread-safe HuntStore
+@pytest.mark.asyncio
+async def test_orchestrator_dispatches_start_target_via_surface_driver_with_thread_safe_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hackbot.surfaces.registry import driver_for
+
+    srv, port, _hits = _start_recording_server()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = _make_cfg(
+        tmp_path,
+        stage0_live_collect=True,
+        web_proxy_enabled=True,
+        allow_local_fixture_scope=True,
+        web_variant="var-04-solo",
+        katana_bin="",
+        pd_httpx_bin="",
+        subfinder_bin="",
+        gau_bin="",
+    )
+    store = HuntStore(cfg.db_path, config=cfg)
+
+    class _DummyIPC:
+        async def queue_message(self, *a: Any, **kw: Any) -> dict[str, Any]:
+            return {"id": "1"}
+
+        async def command(self, *a: Any, **kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    try:
+        tid = "tgt_driver_threadsafe"
+        _seed_target(
+            store,
+            cfg,
+            target_id=tid,
+            scope_obj={"include": [base_url], "exclude": []},
+            status="queued",
+        )
+        web_drv = driver_for("web")
+        orig_start_target = web_drv.start_target
+        called_threads: list[int] = []
+        main_thread_id = threading.get_ident()
+
+        def _spy_start_target(orch_arg: Any, target_id: str) -> None:
+            called_threads.append(threading.get_ident())
+            # Exercise concurrent SQLite reads/writes from the worker thread alongside WebScopeProxy on loop thread
+            for idx in range(10):
+                orch_arg.store.append_event("stage0_worker_probe", {"target_id": target_id, "idx": idx})
+                assert orch_arg.store.get_target(target_id) is not None
+            orig_start_target(orch_arg, target_id)
+
+        monkeypatch.setattr(web_drv, "start_target", _spy_start_target)
+
+        async def _fake_launch(run: Any, token: str) -> None:
+            return None
+
+        orch = Orchestrator(store, _DummyIPC(), config=cfg, target_ids=[tid], follow_hq=False)
+        orch.launcher.launch = _fake_launch  # type: ignore[method-assign]
+        try:
+            await asyncio.wait_for(orch.start_targets(), timeout=15.0)
+            assert len(called_threads) == 1
+            assert called_threads[0] != main_thread_id
+        finally:
+            for p in list(orch._web_proxies.values()):
+                await p.stop()
     finally:
         store.close()
         srv.shutdown()

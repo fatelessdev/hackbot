@@ -20,7 +20,18 @@ class SurfaceDriver(Protocol):
         """Prepare target folders, initial metadata, or Stage 0 artifacts before agents start."""
         ...
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def start_target(self, orch: Any, target_id: str) -> None:
+        """Start initial target scouting/stage-0 work for `target_id`."""
+        ...
+
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         """Return Droid `hbSandbox` dictionary for `(target_id, role)`."""
         ...
 

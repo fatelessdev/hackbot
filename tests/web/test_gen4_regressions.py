@@ -16,6 +16,7 @@ import pytest
 from hackbot.cli import _req_cmd, build_parser, main as cli_main
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import Observation, Program, Run, Target
+from hackbot.core.report_lint import lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_scope_hash, hash_cap_token, utc_now_iso
 from hackbot.gateway.server import GatewayHandler
@@ -815,7 +816,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
             verdict="proved",
             reason="Proved",
             proof_artifacts_json=json.dumps({"proof_flows": ["flow_proof_1"], "control_flows": ["flow_ctrl_1"]}),
-            severity="high",
+            severity="medium",
             cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
             cwe="CWE-639",
         )
@@ -842,7 +843,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
     assert cand2_row is not None and fg_run_row is not None
 
     msg = prepare_final_gate_candidate(store, tmp_cfg, tid, cand2_row, fg_run_row)
-    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json"
+    ev_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t47_fg_gate" / f"evidence-{cid2}.json"
     assert ev_path.is_file()
     ev = json.loads(ev_path.read_text(encoding="utf-8"))
     assert len(ev["proof_flows"]) == 1
@@ -855,7 +856,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
     assert f"evidence-{cid2}.json" in msg and "do NOT anchor on hunter `shared/attack-targets.md`" in msg
 
     # lint_report_text catches CVSS/Severity mismatch and warns on missing §8 sections
-    mismatch = web_ops.lint_report_text(
+    mismatch = lint_report_text(
         "# Finding\n\nSeverity: Low\nCVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N\n\nSummary line.\nDetail line.\n"
     )
     assert mismatch["ok"] is False
@@ -1229,7 +1230,7 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
         )
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(c1["cand_id"]), store.get_run("run_t48_fg"))
-    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"report-{c1['cand_id']}.md"
+    fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_fg" / f"report-{c1['cand_id']}.md"
     assert "## Steps to Reproduce" in fg_rep.read_text(encoding="utf-8")
 
     fg_v = gw.handle_rpc({
@@ -1274,19 +1275,19 @@ def test_turn48_cvss_score_mismatch_lint_and_evidence_pack_flow_overlap_cookie_r
     from hackbot.surfaces.web.pipeline import prepare_final_gate_candidate
 
     # 1. lint_report_text catches wrong prose CVSS scores (4.6 vs 5.0 and 5.9 vs 6.4)
-    bad_c3 = web_ops.lint_report_text(
+    bad_c3 = lint_report_text(
         "# Finding\n\n- **Severity:** Medium\n- **CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N` = 4.6\n"
     )
     assert bad_c3["ok"] is False
     assert any(i["kind"] == "cvss_score_mismatch" and "4.6" in i["match"] and "5.0" in i["match"] for i in bad_c3["issues"])
 
-    bad_c4 = web_ops.lint_report_text(
+    bad_c4 = lint_report_text(
         "# Finding\n\n- **Severity:** Medium\n- **CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N` (5.9)\n"
     )
     assert bad_c4["ok"] is False
     assert any(i["kind"] == "cvss_score_mismatch" and "5.9" in i["match"] and "6.4" in i["match"] for i in bad_c4["issues"])
 
-    good_c3 = web_ops.lint_report_text(
+    good_c3 = lint_report_text(
         "# Finding\n\n- **Severity:** Medium\n- **CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:N/A:N` = 5.0\n"
     )
     assert good_c3["ok"] is True
@@ -1340,7 +1341,7 @@ def test_turn48_cvss_score_mismatch_lint_and_evidence_pack_flow_overlap_cookie_r
         )
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid2), store.get_run("run_t48_pk_fg"))
-    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
+    ev = json.loads((tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_pk_fg" / f"evidence-{cid2}.json").read_text(encoding="utf-8"))
     assert any(o["cand_id"] == cid1 and "flow_shared_1" in o.get("shared_flows", []) for o in ev["overlapping_candidates"])
     pf = ev["proof_flows"][0]
     assert "supersecretcookie123456" not in json.dumps(pf)
@@ -1677,7 +1678,7 @@ def test_turn50_monotonic_delta_active_alert_delivery_and_high_precision_microsk
         {"token": tok_ms, "op": "session_set", "actor": "user_a", "jwt_raw": "opaque_random_token_not_jwt_12345"}
     )
     assert s_opaque["ok"] is True and "recommended_skill" not in s_opaque
-    store.merge_twin_sidecar(str(store.get_program(str(store.get_target(tid_ms)["program_id"]))["handle"]), "routes", ["/api/csrf-token"])
+    store.merge_twin_sidecar(str(store.get_target(tid_ms)["program_id"]), "routes", ["/api/csrf-token"])
     assert web_ops.recommend_micro_skills(store, tid_ms) == []
 
     s_jwt = gw_ms.handle_rpc(
@@ -1717,7 +1718,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
     assert canonical_path_shape("/v1-beta/items") == "/v1-beta/items"
 
     # 2. Unicode ellipsis `…` caught by lint_report_text & cleanly redacted by redact_text (no mangled `[REDACTED]…6c95`)
-    u_lint = web_ops.lint_report_text("# T\nDigest: 7a4b\u20266c95\n")
+    u_lint = lint_report_text("# T\nDigest: 7a4b\u20266c95\n")
     assert u_lint["ok"] is False and any(i["kind"] == "truncated_hex" for i in u_lint["issues"])
     red = redact_text("Authorization: Bearer 7a4b\u20266c95\n")
     assert "Authorization: Bearer [REDACTED]" in red and "\u20266c95" not in red
@@ -1825,7 +1826,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
     store.set_draft(cand_id=cid1, run_id="run_t52_main", title="Hunter Draft", markdown="# Hunter\nbody")
     store.set_draft(cand_id=cid1, run_id="run_t52_fg", title="Final Gate Draft", markdown="# Gate\nbody")
     assert store.get_draft(cid1)["title"] == "Final Gate Draft"
-    assert len(store.list_drafts(cid1)) == 2
+    assert store.conn.execute("SELECT COUNT(*) FROM drafts WHERE cand_id=?", (cid1,)).fetchone()[0] == 2
 
     # 6. dispatch_fresh_final_gate closes completed idle final_gate and spawns a brand-new run for cand 2
     store.set_candidate_status(cid2, "tiebreak")
@@ -1853,7 +1854,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
             return store.get_run(rid)
 
     orch = _FakeOrch()
-    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid2)], label="solo")
+    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid2)])
     assert store.get_run("run_t52_fg")["status"] == "done"
     assert len(spawned) == 1 and store.get_run(spawned[0])["current_cand_id"] == cid2
 
@@ -1937,7 +1938,7 @@ def test_turn53_coverage_full_distinct_no_auth_ephemeral_redact_placeholder_craw
 
     # 3. lint_report_text catches nonexistent prose flow_id when existing_flow_ids is provided
     bad_md = "# Finding\n\nProof: flow_01T53EARLY0000000000001\nControl: flow_01NONEXISTENT000000000\n"
-    lres = web_ops.lint_report_text(bad_md, existing_flow_ids={"flow_01T53EARLY0000000000001"})
+    lres = lint_report_text(bad_md, existing_flow_ids={"flow_01T53EARLY0000000000001"})
     assert lres["ok"] is False
     assert any(i["kind"] == "nonexistent_flow_id" and i["match"] == "flow_01NONEXISTENT000000000" for i in lres["issues"])
     assert not any(i["match"] == "flow_01T53EARLY0000000000001" for i in lres["issues"])
@@ -2048,7 +2049,7 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
         store, fg_run, cid1, "proved", "verified proof",
         report=("Cand 1", "# Cand 1\n\nBody text long enough to pass report_body check.\n"),
         filing=("approve", None),
-        severity="high", cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe="CWE-200",
+        severity="medium", cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", cwe="CWE-200",
     )
     assert route.status == "reported" and "reported" in msg
     assert store.get_candidate(cid1)["status"] == "reported"
@@ -2084,9 +2085,9 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
         + "\n",
         encoding="utf-8",
     )
-    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", transcript_path=outage_tp)
+    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", run_id="run_t55_hunter", transcript_path=outage_tp)
     assert cov_res["block"] is False and cov_res.get("skipped_provider_error") is True
-    assert not web_cov.state_path(tmp_cfg.var_dir, tid, role="web_deep").exists()
+    assert not web_cov.state_path(tmp_cfg.var_dir, tid, run_id="run_t55_hunter").exists()
     assert store.get_target(tid)["scout_ended_at"] is None
 
     # 4. turn_errors scopes strictly to assistant entries AFTER the last user message
@@ -2169,7 +2170,7 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
     assert overlaps and "br_99887766ccdd" in overlaps[0]["shared_objects"]
 
     # 6. lint_report_text catches prefix-only truncated hex (`84a7a26...`) without false-positiving English (`decade...`)
-    l_trunc = web_ops.lint_report_text("Digest moved `84a7a26...` -> `5e15d9d…` over a decade... cleanly.")
+    l_trunc = lint_report_text("Digest moved `84a7a26...` -> `5e15d9d…` over a decade... cleanly.")
     trunc_matches = [i["match"] for i in l_trunc["issues"] if i["kind"] == "truncated_hex"]
     assert "84a7a26..." in trunc_matches and "5e15d9d…" in trunc_matches
     assert not any("decade" in m for m in trunc_matches)
@@ -2413,7 +2414,7 @@ def test_turn56_unified_redaction_post_verdict_isolation_alerts_lint_bodygrep_an
     assert "CANARY_LEAK:user_b:canary_99" in brief
 
     # 4. Suffix-only truncated hex caught by lint_report_text without English false positives
-    l_suffix = web_ops.lint_report_text("Token ends with `...a1b2c3d4` and `…9f8e7d6c`, unlike ...decade or ...facade or ...foo1234.")
+    l_suffix = lint_report_text("Token ends with `...a1b2c3d4` and `…9f8e7d6c`, unlike ...decade or ...facade or ...foo1234.")
     s_matches = [i["match"] for i in l_suffix["issues"] if i["kind"] == "truncated_hex"]
     assert "...a1b2c3d4" in s_matches and "…9f8e7d6c" in s_matches
     assert not any(w in m for m in s_matches for w in ("decade", "facade", "foo1234"))
@@ -2666,13 +2667,13 @@ def test_turn58_duplicate_json_key_redaction_chain_overlap_clean_hold_report_tab
     assert "Root cause overlaps candidate 1" in str(stored_rep["neon_note"] or "")
 
     # 4. lint_report_text catches score-before-vector AND markdown-table Severity/CVSS mismatches (no false positive on `CVSS 3.1`)
-    bad_before = web_ops.lint_report_text("**Severity:** High\n**CVSS 3.1:** 9.8, `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    bad_before = lint_report_text("**Severity:** High\n**CVSS 3.1:** 9.8, `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
     assert any(i["kind"] == "cvss_score_mismatch" for i in bad_before["issues"])
-    good_before = web_ops.lint_report_text("**Severity:** High\n**CVSS 3.1:** 7.5, `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    good_before = lint_report_text("**Severity:** High\n**CVSS 3.1:** 7.5, `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
     assert not any(i["kind"] in ("cvss_score_mismatch", "cvss_severity_mismatch") for i in good_before["issues"])
-    no_fp_ver = web_ops.lint_report_text("**Severity:** High\n**CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    no_fp_ver = lint_report_text("**Severity:** High\n**CVSS 3.1:** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
     assert not any(i["kind"] == "cvss_score_mismatch" for i in no_fp_ver["issues"])
-    bad_table = web_ops.lint_report_text("| Field | Value |\n|---|---|\n| **Severity** | Critical |\n| **CVSS 3.1** | 9.1 (`CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`) |\n")
+    bad_table = lint_report_text("| Field | Value |\n|---|---|\n| **Severity** | Critical |\n| **CVSS 3.1** | 9.1 (`CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`) |\n")
     table_kinds = {i["kind"] for i in bad_table["issues"]}
     assert "cvss_score_mismatch" in table_kinds and "cvss_severity_mismatch" in table_kinds
 
@@ -2771,11 +2772,11 @@ def test_turn59_per_role_reasoning_structural_redaction_hs256_stripped_header_cv
     assert sig_strip == expected_strip
 
     # 5. lint_report_text catches `**High — CVSS X**` header score & severity mismatches cleanly
-    bad_hdr = web_ops.lint_report_text("- **High — CVSS 9.8** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    bad_hdr = lint_report_text("- **High — CVSS 9.8** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
     assert any(i["kind"] == "cvss_score_mismatch" for i in bad_hdr["issues"])
-    bad_sev_hdr = web_ops.lint_report_text("- **Low — CVSS 7.5** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    bad_sev_hdr = lint_report_text("- **Low — CVSS 7.5** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
     assert any(i["kind"] == "cvss_severity_mismatch" for i in bad_sev_hdr["issues"])
-    good_hdr = web_ops.lint_report_text("- **High — CVSS 7.5** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
+    good_hdr = lint_report_text("- **High — CVSS 7.5** `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`\n")
     assert not any(i["kind"] in ("cvss_score_mismatch", "cvss_severity_mismatch") for i in good_hdr["issues"])
 
     # 6. Anti-overfitting invariant: zero lab-specific strings anywhere in src/ or skills/
@@ -2811,7 +2812,8 @@ def test_turn60_proxy_unauth_strip_note_ruled_out_flow_gate_watchdog_bodyhash_de
     from hackbot.surfaces.web import watchdog as web_wd
     from hackbot.surfaces.web.proxy import WebScopeProxy
 
-    tid, tok = _seed_target_and_run(store, tmp_cfg, "http://127.0.0.1/", run_id="run_t60")
+    # Host-only scope (any port): the echo server's ephemeral port is bound later in this test.
+    tid, tok = _seed_target_and_run(store, tmp_cfg, "127.0.0.1", run_id="run_t60")
     gw = GatewayHandler(store, config=tmp_cfg)
 
     # 1. Live loopback WebScopeProxy X-HB-Note check when X-HB-Actor: unauth strips manual Cookie
