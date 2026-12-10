@@ -31,10 +31,11 @@ def test_scope_checker_scheme_and_port_enforcement() -> None:
             "https://portal.example.com",
             "legacy.example.com:8080",
             "anyport.example.com",
+            "excluded.example.com",
         ],
         "exclude": [
             "https://portal.example.com/admin",
-            "anyport.example.com:9000",
+            "excluded.example.com:9000",
         ],
         "blocked_paths": [],
     }
@@ -63,9 +64,11 @@ def test_scope_checker_scheme_and_port_enforcement() -> None:
     assert checker.check_url("https://legacy.example.com:8080/status").allowed is True
     assert checker.check_url("http://legacy.example.com/status").allowed is False
 
-    # Scheme-less, port-less host allows any port except explicitly excluded port
+    # Scheme-less, port-less host allows any port; port-qualified exclusions fail closed on every port
     assert checker.check_url("https://anyport.example.com:8443/ok").allowed is True
-    assert checker.check_url("https://anyport.example.com:9000/blocked").allowed is False
+    assert checker.check_url("http://anyport.example.com:9000/ok").allowed is True
+    assert checker.check_url("https://excluded.example.com:9000/blocked").allowed is False
+    assert checker.check_url("https://excluded.example.com:8443/blocked").allowed is False
 
     # Invalid URL port fails closed instead of crashing
     bad_port = checker.check_url("https://anyport.example.com:99999/ok")
