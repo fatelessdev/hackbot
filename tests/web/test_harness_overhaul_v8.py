@@ -405,7 +405,7 @@ def test_cli_exit_code_1_sandbox_hidden_choices_report_lint_and_final_gate_sync(
         "Confirmed cross-tenant read",
         report=("Tightened Final Gate Title", "# Tightened Final Gate Title\n\nFull redacted PoC body."),
         filing=("approve", None),
-        severity="high",
+        severity="medium",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
         cwe="CWE-639",
         proof_artifacts_json=json.dumps({"proof_flows": ["flow_proof_1"], "control_flows": ["flow_ctrl_1"]}),

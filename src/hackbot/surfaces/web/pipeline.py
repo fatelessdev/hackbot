@@ -148,7 +148,11 @@ def record_web_verdict(
             cwe=str(fields.get("cwe") or "").strip(),
         )
         final_title, final_markdown = redact_text(report[0]), redact_text(synced_md)
-        lint_res = lint_report_text(final_markdown)
+        target_flow_ids = {
+            str(r["flow_id"])
+            for r in store.conn.execute("SELECT flow_id FROM observations WHERE target_id=?", (str(run["target_id"]),)).fetchall()
+        }
+        lint_res = lint_report_text(final_markdown, existing_flow_ids=target_flow_ids)
         if not lint_res["ok"]:
             raise pipeline.VerdictRefused(format_lint_errors(lint_res))
 

@@ -313,3 +313,49 @@ def test_hq_decide_blocks_approve_on_lint_failure_but_allows_hold_and_dismiss(st
     dismissed = hq.decide(store, tmp_cfg, cand_id, "dismiss", reason="Not a bug")
     assert dismissed["ok"] is True
     assert store.get_report(rid)["operator_status"] == "dismissed"
+
+
+def test_record_web_verdict_refuses_report_citing_nonexistent_flow_id(store: HuntStore) -> None:
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_deep_nf", target_id=tid, role="web_deep")
+    seed_run(store, run_id="run_fg_nf", target_id=tid, role="final_gate")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_deep_nf"),
+        title="IDOR on invoices",
+        locations=["GET /api/v1/invoices/{id}"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a invoice",
+    )
+    store.set_current_cand("run_fg_nf", cid)
+    md = f"# IDOR\n\n**Severity:** High\n**CVSS 3.1:** 7.5 (`{VALID_HIGH_VEC}`)\n\nProof: flow_deadbeef01 returns user_a data.\n"
+    with pytest.raises(pipeline.VerdictRefused, match="nonexistent_flow_id"):
+        record_web_verdict(
+            store,
+            store.get_run("run_fg_nf"),
+            cid,
+            "proved",
+            "Verified",
+            report=("IDOR on invoices", md),
+            filing=("approve", None),
+            severity="high",
+            cvss_vector=VALID_HIGH_VEC,
+            cwe="CWE-639",
+        )
+    assert store.report_for(cid) is None
+
+
+def test_record_filing_lint_hold_syncs_candidate_status_to_held(store: HuntStore) -> None:
+    store.upsert_program(make_program("prg_h", platform="hackerone", handle="acme-held"))
+    store.upsert_target(make_target(TID, "prg_h", status="verifying"))
+    seed_run(store, run_id="run_scout_h", target_id=TID, role="scout_lead")
+    cid = store.add_candidate(
+        target_id=TID, reporter=store.get_run("run_scout_h"), title="Leak", locations=["src/a.rs:1"], shipped_version="v1", attacker_story="s"
+    )
+    store.set_candidate_status(cid, "reported")
+    rid = store.add_report(
+        cand_id=cid, written_by="tiebreaker", title="Leak",
+        markdown="# Finding\n\nAuthorization: Basic dXNlcjpwYXNzMTIzNA==\n", self_proved=False, auto_submit_after=utc_now_iso(600),
+    )
+    pipeline.record_filing(store, rid, "approve", None, "high")
+    assert store.get_candidate(cid)["status"] == "held"

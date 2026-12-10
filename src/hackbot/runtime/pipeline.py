@@ -252,6 +252,9 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         if not lint_res["ok"]:
             verdict, note = "HOLD", f"Not cleared to file: {format_lint_errors(lint_res)}"
     platform = str(prog["platform"]) if prog is not None else ""
+    if decision == "approve" and verdict == "HOLD":
+        # An approve downgraded by an egress gate (empty / below bar / lint) is a hold: keep candidates.status in sync.
+        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict == "SUBMIT_APPROVED":
         store.set_final_look(
             report_id, verdict=verdict, note=None,
