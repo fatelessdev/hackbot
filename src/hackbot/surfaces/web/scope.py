@@ -49,6 +49,15 @@ PLATFORM_ALIAS_DOMAINS: dict[str, str] = {
     "intigriti": "intigriti.me",
 }
 
+ELIGIBLE_ANTI_AI_STATUSES: frozenset[str] = frozenset({"allowed", "restricted"})
+
+
+def is_anti_ai_eligible(status: str | None, *, allow_local_fixture: bool = False) -> bool:
+    """Return True only when local fixture mode is enabled or program anti_ai_status is explicitly eligible."""
+    if allow_local_fixture:
+        return True
+    return str(status or "unknown").strip().lower() in ELIGIBLE_ANTI_AI_STATUSES
+
 
 @dataclass(slots=True)
 class ScopeDecision:
@@ -127,13 +136,14 @@ def validate_researcher_alias(
 
 
 class ScopeChecker:
-    """Enforces immutable approved_scope_hash, inclusions, exclusions, self-lockout paths, and blocklists."""
+    """Enforces immutable approved_scope_hash, Anti-AI eligibility, inclusions, exclusions, self-lockout paths, and blocklists."""
 
     def __init__(
         self,
         scope_json: str | dict[str, Any],
         approved_scope_hash: str,
         *,
+        anti_ai_status: str,
         allow_local_fixture: bool = False,
     ) -> None:
         self.scope_obj: dict[str, Any] = (
@@ -145,6 +155,7 @@ class ScopeChecker:
                 f"approved_scope_hash mismatch: expected={approved_scope_hash} computed={computed}"
             )
         self.approved_scope_hash = approved_scope_hash
+        self.anti_ai_status = str(anti_ai_status or "unknown").strip().lower()
         self.allow_local_fixture = allow_local_fixture
         self.include: list[str] = [str(x) for x in self.scope_obj.get("include", [])]
         self.exclude: list[str] = [str(x) for x in self.scope_obj.get("exclude", [])]
@@ -157,6 +168,12 @@ class ScopeChecker:
         )
 
     def check_url(self, url: str) -> ScopeDecision:
+        if not is_anti_ai_eligible(self.anti_ai_status, allow_local_fixture=self.allow_local_fixture):
+            return ScopeDecision(
+                False,
+                f"anti_ai_denied: program anti_ai_status={self.anti_ai_status!r} is not eligible for active testing (run `hb hq verify-policy`)",
+                self.anti_ai_status,
+            )
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return ScopeDecision(False, f"unsupported URL scheme: {parsed.scheme!r}")

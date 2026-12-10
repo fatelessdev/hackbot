@@ -83,9 +83,9 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
     }
     good_hash = compute_scope_hash(scope_obj)
     with pytest.raises(ValueError, match="approved_scope_hash mismatch"):
-        ScopeChecker(json.dumps(scope_obj), "deadbeef")
+        ScopeChecker(json.dumps(scope_obj), "deadbeef", anti_ai_status="allowed")
 
-    checker = ScopeChecker(scope_obj, good_hash)
+    checker = ScopeChecker(scope_obj, good_hash, anti_ai_status="allowed")
     assert checker.check_url("https://app.example.com/v1/orders").allowed
     assert checker.check_url("https://example.com/root").allowed
     assert not checker.check_url("https://billing.example.com/invoices").allowed

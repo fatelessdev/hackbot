@@ -503,6 +503,7 @@ class WebScopeProxy:
         self.checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"]),
             allow_local_fixture=allow_local_fixture_scope,
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
@@ -588,6 +589,24 @@ class WebScopeProxy:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
     def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
+        if not self.allow_local_fixture_scope:
+            prog = self.store.get_program(str(self.target["program_id"]))
+            cur_status = str(prog["anti_ai_status"]).strip().lower() if prog else "unknown"
+            self.checker.anti_ai_status = cur_status
+            if cur_status not in ("allowed", "restricted"):
+                self.store.append_event(
+                    "anti_ai_denied",
+                    {
+                        "target_id": self.target_id,
+                        "url": url,
+                        "anti_ai_status": cur_status,
+                        "via": "proxy",
+                    },
+                )
+                return (
+                    False,
+                    f"anti_ai_denied: program anti_ai_status={cur_status!r} blocks active traffic (run `hb hq verify-policy {self.target_id} --status allowed|restricted`)",
+                )
         dec = self.checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})

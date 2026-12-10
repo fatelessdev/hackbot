@@ -946,6 +946,19 @@
 
 ---
 
+## Turn 68 — Enforce Fail-Closed Anti-AI Eligibility in `ScopeChecker`, Runtime Gateways & Target Startup
+- **Problem & Primary Evidence:** Runtime packet paths (`ScopeChecker`, `stage0.py`, `WebScopeProxy`, `GatewayHandler._preflight`) and target startup (`hq.set_hunting`, `Orchestrator.start_targets`, `start_web_target`) ignored `programs.anti_ai_status`, allowing active HTTP/browser packets to reach `unknown` or `prohibited` non-fixture web targets. Additionally, `add_web_target` retained an `allow_prohibited` bypass and mutually exclusive single-string `warning` overwrite, `intake.py` truncated `policy_text` at 4000 chars and ranked `unknown` ahead of `restricted`, and `gateway/ops.py::_op_scope` omitted `anti_ai_status`.
+- **Changes Applied (Zero Fallbacks, Zero Cross-Layer Imports):**
+  1. **`surfaces/web/scope.py`:** Added `ELIGIBLE_ANTI_AI_STATUSES`, `is_anti_ai_eligible()`, required keyword-only `anti_ai_status: str` on `ScopeChecker.__init__`, and fail-closed rejection in `check_url()` whenever `not allow_local_fixture` and `anti_ai_status not in ("allowed", "restricted")`.
+  2. **`surfaces/web/stage0.py`, `surfaces/web/proxy.py`, `gateway/server.py`, `gateway/ops.py`:** Wired `anti_ai_status=str(p["anti_ai_status"])` into all `ScopeChecker` instantiations; added live SQLite `anti_ai_status` checks in `WebScopeProxy._check_scope_and_ssrf` (HTTP 403) and `GatewayHandler._preflight` for `LIVE_NETWORK_OPS` (RPC denial) plus `collect_live_stage0` short-circuiting — all emitting `anti_ai_denied` audit events before any upstream packet leaves the host. Exposed `anti_ai_status` in `_op_scope`.
+  3. **`runtime/hq.py`, `runtime/orchestrator.py`, `surfaces/web/pipeline.py`, `cli.py`:** Gated `set_hunting`, `Orchestrator.start_targets`, and `start_web_target` to pause/refuse `prohibited` or `unknown` non-fixture web targets before starting proxies or spawning agents; attached an idempotent mandatory `policy` Fact in `start_web_target` for `restricted` targets; added `hq.verify_web_policy` + `hb hq verify-policy <target_id> --status ... [--policy-file ...]`; deleted `allow_prohibited` and replaced single `warning` with `warnings: list[str]`.
+  4. **`surfaces/web/intake.py`:** Removed 4000-char `policy_text` truncation and ranked `search_catalog` as `allowed` → `restricted` → `unknown` → `prohibited`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/web/test_anti_ai_fail_closed.py` + `tests/test_architecture_boundaries.py` + `tests/test_spec_parity.py` + full sandbox-compatible `pytest` suite pass with `0` failures, `0` AST boundary violations, `0` upstream packets on `unknown`/`prohibited` targets (including mid-run SQLite downgrades), and `0` lingering `allow_prohibited` references.
+  - **FAIL:** Any active packet sent for `unknown`/`prohibited` non-fixture targets, any static cross-layer import in `gateway/` or `runtime/`, any missing `anti_ai_denied` audit event, or any failing test.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -307,8 +307,14 @@ def collect_live_stage0(
         raise KeyError(f"program for {target_id} not found")
 
     handle = str(p["handle"])
+    anti_ai_status = str(p["anti_ai_status"]).strip().lower() if p["anti_ai_status"] is not None else "unknown"
     scope = safe_json_loads(p["scope_json"], {})
-    checker = ScopeChecker(scope, str(p["approved_scope_hash"]), allow_local_fixture=allow_local_fixture_scope)
+    checker = ScopeChecker(
+        scope,
+        str(p["approved_scope_hash"]),
+        anti_ai_status=anti_ai_status,
+        allow_local_fixture=allow_local_fixture_scope,
+    )
     req_headers = dict(safe_json_loads(p["required_headers_json"], {}) or {})
     shared = Path(str(t["shared_folder"]))
     js_dir = shared / "js"
@@ -329,6 +335,21 @@ def collect_live_stage0(
     mirrored_js: list[dict[str, Any]] = []
 
     if os.environ.get("HACKBOT_STAGE0_OFFLINE") == "1":
+        enable_network = False
+
+    if enable_network and not allow_local_fixture_scope and anti_ai_status not in ("allowed", "restricted"):
+        store.append_event(
+            "anti_ai_denied",
+            {
+                "target_id": target_id,
+                "program_id": str(p["program_id"]),
+                "anti_ai_status": anti_ai_status,
+                "via": "stage0",
+            },
+        )
+        unknowns.append(
+            f"anti_ai_denied: program anti_ai_status={anti_ai_status!r} blocks live Stage-0 collection"
+        )
         enable_network = False
 
     def _safe_http_get(url: str) -> dict[str, Any] | None:

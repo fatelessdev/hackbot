@@ -34,7 +34,7 @@ from tests.seed import seed_web_target
 
 def _scope(include: list[str], exclude: list[str] | None = None, *, allow_local: bool = False) -> ScopeChecker:
     sc = {"include": include, "exclude": exclude or [], "blocked_paths": []}
-    return ScopeChecker(sc, compute_scope_hash(sc), allow_local_fixture=allow_local)
+    return ScopeChecker(sc, compute_scope_hash(sc), anti_ai_status="allowed", allow_local_fixture=allow_local)
 
 
 # --------------------------------------------------------------------------- Browser A unit & containment

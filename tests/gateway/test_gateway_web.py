@@ -216,7 +216,7 @@ def test_scope_reads_exclusions_paths_and_disguised_paths(scope: dict[str, Any],
     from hackbot.core.util import compute_scope_hash
 
     full = {"include": [], "exclude": [], "blocked_paths": [], **scope}
-    assert ScopeChecker(json.dumps(full), compute_scope_hash(full)).check_url(url).allowed is allowed
+    assert ScopeChecker(json.dumps(full), compute_scope_hash(full), anti_ai_status="allowed").check_url(url).allowed is allowed
 
 
 @pytest.mark.parametrize("ip", ["100.64.0.1", "::ffff:10.0.0.1", "169.254.169.254", "192.0.2.1"])
