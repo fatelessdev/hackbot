@@ -13,6 +13,7 @@ local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
 local Switch = require("@ds/switch")
 local Tabs = require("@ds/tabs")
+local TextArea = require("@ds/text_area")
 local TextField = require("@ds/text_field")
 local Tile = require("@ds/tile")
 local status = require("@ds/status")
@@ -59,15 +60,49 @@ return function(zeron: any, hb: any, P: any): any
 		local busy = ui.use_state(false)
 		local exporting = ui.use_state(false)
 		local over = ui.use_state(nil :: any)
+		local urls_text = ui.use_state("")
+		local excludes_text = ui.use_state("")
+		local headers_text = ui.use_state("")
+		local max_rps_text = ui.use_state("0.8")
+		local policy_text = ui.use_state("")
+		local settings_synced = ui.use_state(false)
+		local confirm_delete = ui.use_state(false)
 		local expanded_actor = ui.use_state(nil :: string?)
 		local cookies_in = ui.use_state("")
 		local header_in = ui.use_state("")
 		local merge_in = ui.use_state(true)
 		local auto_opened_sessions = false
+
+		local function format_headers(hdrs: any): string
+			if type(hdrs) ~= "table" then
+				return ""
+			end
+			local lines: { string } = {}
+			for k, v in hdrs do
+				table.insert(lines, `{tostring(k)}: {tostring(v)}`)
+			end
+			table.sort(lines)
+			return table.concat(lines, "\n")
+		end
+
+		local function sync_settings_from(data: any)
+			local scope = if type(data.scope) == "table" then data.scope else {}
+			local inc = if type(scope.include) == "table" then scope.include else {}
+			local exc = if type(scope.exclude) == "table" then scope.exclude else {}
+			urls_text:set(table.concat(inc, "\n"))
+			excludes_text:set(table.concat(exc, "\n"))
+			headers_text:set(format_headers(data.required_headers))
+			max_rps_text:set(tostring(data.max_rps or 0.8))
+			policy_text:set(tostring(data.policy_text or ""))
+			settings_synced:set(true)
+		end
 		local function load()
 			hb({ "hq", "target", props.id }, function(data: any, why: string?)
 				if data then
 					d:set(data)
+					if not settings_synced:peek() then
+						sync_settings_from(data)
+					end
 					if not auto_opened_sessions and type(data.sessions) == "table" then
 						for _, s in data.sessions do
 							if s.status == "expired" or s.jwt_expired == true then
@@ -942,6 +977,222 @@ return function(zeron: any, hb: any, P: any): any
 			}
 		end
 
+		local function split_lines(raw: string): { string }
+			local out: { string } = {}
+			for line in string.gmatch(raw, "[^\r\n]+") do
+				local trimmed = string.match(line, "^%s*(.-)%s*$") or ""
+				if trimmed ~= "" then
+					table.insert(out, trimmed)
+				end
+			end
+			return out
+		end
+
+		local function save_settings()
+			if busy:peek() then
+				return
+			end
+			local args: { string } = { "hq", "edit", props.id }
+			local x = d:peek()
+			local urls = split_lines(urls_text:peek())
+			if x and x.surface == "web" and #urls == 0 then
+				zeron.toast("Web targets need at least one in-scope URL")
+				return
+			end
+			for _, u in urls do
+				table.insert(args, "--url")
+				table.insert(args, u)
+			end
+			local excludes = split_lines(excludes_text:peek())
+			if #excludes == 0 then
+				table.insert(args, "--clear-excludes")
+			else
+				for _, e in excludes do
+					table.insert(args, "--exclude")
+					table.insert(args, e)
+				end
+			end
+			local hdrs = split_lines(headers_text:peek())
+			if #hdrs == 0 then
+				table.insert(args, "--clear-headers")
+			else
+				for _, h in hdrs do
+					table.insert(args, "-H")
+					table.insert(args, h)
+				end
+			end
+			local rps = string.match(max_rps_text:peek(), "^%s*(.-)%s*$") or ""
+			if rps ~= "" then
+				table.insert(args, "--max-rps")
+				table.insert(args, rps)
+			end
+			table.insert(args, "--policy-text")
+			table.insert(args, policy_text:peek())
+			busy:set(true)
+			hb(args, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					settings_synced:set(false)
+					zeron.toast("Target settings saved")
+					load()
+					props.changed()
+				else
+					zeron.toast(why or "Couldn't save settings")
+				end
+			end)
+		end
+
+		local function delete_target_now()
+			if busy:peek() then
+				return
+			end
+			busy:set(true)
+			hb({ "hq", "delete", props.id }, function(data: any, why: string?)
+				busy:set(false)
+				if data then
+					confirm_delete:set(false)
+					zeron.toast("Target deleted")
+					props.changed()
+					props.back()
+				else
+					zeron.toast(why or "Couldn't delete target")
+				end
+			end)
+		end
+
+		local function settings_tab(): Node
+			return ui.column {
+				w_full = true,
+				gap = "$space.6",
+				Settings.Section {
+					title = "Scope & rate limits",
+					description = "Changes apply live to any running web proxy within 2 seconds.",
+					Settings.Group {
+						Settings.Row {
+							label = "In-scope URLs",
+							description = "One base URL or domain per line",
+							stacked = true,
+							control = TextArea { value = urls_text, placeholder = "https://app.example.com", rows = 3, w_full = true },
+						},
+						Settings.Row {
+							label = "Excluded hosts or paths",
+							description = "One out-of-scope pattern per line",
+							stacked = true,
+							control = TextArea { value = excludes_text, placeholder = "https://app.example.com/logout", rows = 2, w_full = true },
+						},
+						Settings.Row {
+							label = "Required safe-harbor headers",
+							description = "One 'Header: Value' pair per line",
+							stacked = true,
+							control = TextArea { value = headers_text, placeholder = "X-Bug-Bounty: researcher", rows = 2, w_full = true },
+						},
+						Settings.Row {
+							label = "Max RPS",
+							description = "Per-host rate ceiling (0.05 to 10.0)",
+							control = TextField { value = max_rps_text, placeholder = "0.8", w = 100 },
+						},
+						Settings.Row {
+							label = "Policy text",
+							description = "Program rules checked for AI/automation restrictions",
+							stacked = true,
+							control = TextArea { value = policy_text, placeholder = "Program scope and rules", rows = 3, w_full = true },
+						},
+						Settings.Row {
+							label = "Save configuration",
+							description = "Updates scope hash and hot-reloads the web proxy",
+							control = Button {
+								"Save changes",
+								id = "hackbot-hq-target-save",
+								tone = "primary",
+								size = "sm",
+								busy = is_busy,
+								on_click = save_settings,
+							},
+						},
+					},
+				},
+				Settings.Section {
+					title = "Lifecycle",
+					Settings.Group {
+						Settings.Row {
+							label = function(): string
+								local x = d:get()
+								return if x and x.status == "archived" then "Unarchive target" else "Archive target"
+							end,
+							description = function(): string
+								local x = d:get()
+								return if x and x.status == "archived"
+									then "Restore this target to the active Targets list"
+									else "Stop hunting, close any active proxy, and hide from the default target list"
+							end,
+							control = ui.switch(function(): string
+								local x = d:get()
+								return if x and x.status == "archived" then "archived" else "active"
+							end, {
+								archived = Button {
+									"Unarchive",
+									id = "hackbot-hq-target-unarchive",
+									tone = "secondary",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										act({ "hq", "unarchive", props.id }, "Target restored")
+									end,
+								},
+								active = Button {
+									"Archive",
+									id = "hackbot-hq-target-archive",
+									tone = "secondary",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										act({ "hq", "archive", props.id }, "Target archived")
+									end,
+								},
+							}),
+						},
+						Settings.Row {
+							label = "Delete target",
+							description = "Permanently removes this target and all candidates, verdicts, sessions, and observations",
+							control = ui.switch(function(): string
+								return if confirm_delete:get() then "confirm" else "idle"
+							end, {
+								idle = Button {
+									"Delete",
+									id = "hackbot-hq-target-delete",
+									tone = "secondary",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										confirm_delete:set(true)
+									end,
+								},
+								confirm = ui.row {
+									gap = "$space.2",
+									Button {
+										"Confirm delete",
+										id = "hackbot-hq-target-delete-confirm",
+										tone = "danger",
+										size = "sm",
+										busy = is_busy,
+										on_click = delete_target_now,
+									},
+									Button {
+										"Cancel",
+										tone = "ghost",
+										size = "sm",
+										on_click = function()
+											confirm_delete:set(false)
+										end,
+									},
+								},
+							}),
+						},
+					},
+				},
+			}
+		end
+
 		return P.page(
 			props.width,
 			ui.column {
@@ -984,13 +1235,28 @@ return function(zeron: any, hb: any, P: any): any
 						end,
 					},
 					ui.switch(function(): string
+						local r = row()
 						local x = d:get()
-						if (x and x.status == "paused") or row().status == "paused" then
+						local st = if x then x.status else r.status
+						if st == "archived" then
+							return "archived"
+						end
+						if st == "paused" then
 							return "paused"
 						end
-						local hunting = if x and x.hunting ~= nil then x.hunting else row().hunting
+						local hunting = if x and x.hunting ~= nil then x.hunting else r.hunting
 						return if hunting then "on" else "off"
 					end, {
+						archived = Button {
+							"Unarchive",
+							id = "hackbot-hq-target-header-unarchive",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy,
+							on_click = function()
+								act({ "hq", "unarchive", props.id }, "Target restored")
+							end,
+						},
 						paused = Button {
 							"Resume",
 							id = "hackbot-hq-target-resume",
@@ -1114,6 +1380,7 @@ return function(zeron: any, hb: any, P: any): any
 						{ value = "sessions", label = "Sessions", count = function(): number
 							return #sessions:get()
 						end },
+						{ value = "settings", label = "Settings" },
 					},
 					rule = true,
 				},
@@ -1126,6 +1393,8 @@ return function(zeron: any, hb: any, P: any): any
 						return EmptyState { icon = "danger-triangle", title = "Can't read this target", body = err:peek() or "", size = "sm", action = { label = "Try again", on_click = load } }
 					elseif kind == "sessions" then
 						return sessions_tab()
+					elseif kind == "settings" then
+						return settings_tab()
 					elseif kind == "learned" then
 						return learned_tab()
 					elseif kind == "agents" then

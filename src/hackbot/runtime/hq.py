@@ -17,11 +17,11 @@ from typing import Any
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.export import export_reports as _core_export_reports
-from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
+from hackbot.core.models import ANTI_AI_STATUSES, Fact, Program, is_anti_ai_eligible
 from hackbot.core.redact import redact_text, scan_secret_leaks
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
-from hackbot.core.util import compute_run_budget, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import compute_run_budget, compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
 from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.surfaces.registry import all_drivers
 
@@ -420,7 +420,14 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
     }
 
 
-def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] | None = None, gateway: bool = False) -> dict[str, Any]:
+def snapshot(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    *,
+    frozen: dict[str, float] | None = None,
+    gateway: bool = False,
+    include_archived: bool = False,
+) -> dict[str, Any]:
     settings = read_settings(cfg)
     hb = read_heartbeat(cfg)
     running = [r for r in store.list_runs(status="running") if r["role"] != "scout_sub"]
@@ -490,6 +497,9 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
     beat = _age(hb.get("at"))
+    all_targets = store.list_targets()
+    archived_count = sum(1 for t in all_targets if t["status"] == "archived")
+    visible_targets = all_targets if include_archived else [t for t in all_targets if t["status"] != "archived"]
     return {
         "ok": True,
         "settings": settings,
@@ -498,7 +508,8 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
         "cooling": [{"host": h, "for": int(s)} for h, s in sorted((frozen or {}).items())],
         "agents": [_agent(r, cfg, store) for r in running],
         "waiting": waiting,
-        "targets": [_target_row(store, t, running, settings) for t in store.list_targets()],
+        "targets": [_target_row(store, t, running, settings) for t in visible_targets],
+        "archived_count": archived_count,
         "week": week(store),
         "activity": activity(store, cfg),
     }
@@ -508,8 +519,8 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    p = store.get_program(str(t["program_id"]))
     from hackbot.runtime import sessions as session_svc
-
     settings = read_settings(cfg or store.config)
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
     order = {"tiebreak": 0, "checking": 1, "proving": 2, "queued": 3, "held": 4, "reported": 5, "unproved": 6, "closed": 7}
@@ -520,6 +531,12 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
         text = str(f["summary"])
         item = {"id": f["fact_id"], "text": text.removeprefix(NOTE), "age": _age(f["created_at"])}
         (notes if text.startswith(NOTE) else learned).append(item)
+    scope = safe_json_loads(p["scope_json"], {"include": [], "exclude": [], "blocked_paths": []}) if p else {"include": [], "exclude": [], "blocked_paths": []}
+    if not isinstance(scope, dict):
+        scope = {"include": [], "exclude": [], "blocked_paths": []}
+    req_headers = safe_json_loads(p["required_headers_json"], {}) if p else {}
+    if not isinstance(req_headers, dict):
+        req_headers = {}
     paused_reason = (store.latest_pause_reason(target_id) or "Paused") if t["status"] == "paused" else ""
     sess_items = [
         {**s, "age": _age(s.get("updated_at"))}
@@ -528,8 +545,19 @@ def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = 
     return {
         "ok": True,
         "id": target_id,
+        "program_id": str(t["program_id"]),
         "surface": str(t["surface_type"]),
         "status": t["status"],
+        "campaign_mode": str(t["campaign_mode"]),
+        "source_path": str(t["source_path"]),
+        "platform": str(p["platform"]) if p else "",
+        "handle": str(p["handle"]) if p else "",
+        "scope": scope,
+        "max_rps": float(p["max_rps"]) if p else 0.8,
+        "required_headers": req_headers,
+        "policy_text": str(p["policy_text"]) if p else "",
+        "anti_ai_status": str(p["anti_ai_status"]) if p else "unknown",
+        "approved_scope_hash": str(p["approved_scope_hash"]) if p else "",
         "paused": paused_reason,
         "hunting": target_id in settings["hunting"],
         "hq_paused": settings["paused"],
@@ -682,6 +710,8 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    if on and t["status"] == "archived":
+        raise ValueError(f"target {target_id} is archived; unarchive it before starting")
     surface = str(t["surface_type"])
     uses_workcopy = has_driver(surface) and driver_for(surface).uses_workcopy
     if on and not uses_workcopy and not getattr(cfg, "allow_local_fixture_scope", False):
@@ -1476,3 +1506,201 @@ def add_web_target(
         operator_ev=OPERATOR_EV,
         program_id=program_id,
     )
+
+
+def update_target(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    urls: list[str] | None = None,
+    excludes: list[str] | None = None,
+    clear_excludes: bool = False,
+    headers: dict[str, str] | None = None,
+    clear_headers: bool = False,
+    max_rps: float | None = None,
+    policy_text: str | None = None,
+    allow_self_lockout: bool | None = None,
+    campaign_mode: str | None = None,
+) -> dict[str, Any]:
+    """Live-edit target/program configuration via `SurfaceDriver.validate_target_update`."""
+    from hackbot.surfaces.registry import driver_for, has_driver
+
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    p = store.get_program(str(t["program_id"]))
+    if not p:
+        raise KeyError(f"program {t['program_id']} not found")
+
+    surface = str(t["surface_type"])
+    if not has_driver(surface):
+        raise ValueError(f"unsupported surface {surface!r}")
+    driver = driver_for(surface)
+
+    scope = safe_json_loads(p["scope_json"], {})
+    if not isinstance(scope, dict):
+        scope = {}
+    scope = dict(scope)
+    scope.setdefault("include", [])
+    scope.setdefault("exclude", [])
+    scope.setdefault("blocked_paths", [])
+
+    if urls is not None:
+        scope["include"] = [u.strip() for u in urls if u.strip()]
+    if clear_excludes:
+        scope["exclude"] = []
+    elif excludes is not None:
+        scope["exclude"] = [e.strip() for e in excludes if e.strip()]
+    if allow_self_lockout is not None:
+        if allow_self_lockout:
+            scope["allow_self_lockout_paths"] = True
+        else:
+            scope.pop("allow_self_lockout_paths", None)
+
+    new_headers: dict[str, str]
+    if clear_headers:
+        new_headers = {}
+    elif headers is not None:
+        new_headers = dict(headers)
+    else:
+        raw_hdrs = safe_json_loads(p["required_headers_json"], {})
+        new_headers = dict(raw_hdrs) if isinstance(raw_hdrs, dict) else {}
+
+    new_max_rps = float(p["max_rps"])
+    if max_rps is not None:
+        val = float(max_rps)
+        if val <= 0 or val > 10.0:
+            raise ValueError(f"max_rps must be > 0 and <= 10.0 (got {val})")
+        new_max_rps = max(0.05, min(10.0, val))
+
+    new_campaign_mode = str(t["campaign_mode"])
+    if campaign_mode is not None:
+        mode_map = {
+            "vdp": "signal_bootstrap",
+            "signal_bootstrap": "signal_bootstrap",
+            "bounty": "bounty_ev",
+            "bounty_ev": "bounty_ev",
+        }
+        if campaign_mode not in mode_map:
+            raise ValueError(f"invalid campaign_mode {campaign_mode!r}")
+        new_campaign_mode = mode_map[campaign_mode]
+
+    scope, new_policy_text, new_anti_ai = driver.validate_target_update(
+        cfg,
+        t,
+        p,
+        scope,
+        policy_text=policy_text,
+    )
+
+    now = utc_now_iso()
+    scope_json = json.dumps(scope, sort_keys=True)
+    approved_scope_hash = compute_scope_hash(scope)
+
+    store.upsert_program(
+        Program(
+            program_id=str(p["program_id"]),
+            platform=str(p["platform"]),
+            handle=str(p["handle"]),
+            signal_gated=int(p["signal_gated"]),
+            auto_signup_allowed=int(p["auto_signup_allowed"]),
+            max_rps=new_max_rps,
+            shared_code_family=p["shared_code_family"],
+            required_headers_json=json.dumps(new_headers, sort_keys=True),
+            scope_json=scope_json,
+            approved_scope_hash=approved_scope_hash,
+            approved_by=str(p["approved_by"]),
+            anti_ai_status=new_anti_ai,
+            policy_text=new_policy_text,
+            status=str(p["status"]),
+            updated_at=now,
+        )
+    )
+    if new_campaign_mode != str(t["campaign_mode"]):
+        store.conn.execute(
+            "UPDATE targets SET campaign_mode=?, updated_at=? WHERE target_id=?",
+            (new_campaign_mode, now, target_id),
+        )
+        store.conn.commit()
+    _mark(store, "You updated a target", target_id=target_id, max_rps=new_max_rps)
+    return {
+        "ok": True,
+        "target": target_id,
+        "program": str(p["program_id"]),
+        "scope": scope,
+        "approved_scope_hash": approved_scope_hash,
+        "max_rps": new_max_rps,
+        "required_headers": new_headers,
+        "policy_text": new_policy_text,
+        "anti_ai_status": new_anti_ai,
+        "campaign_mode": new_campaign_mode,
+        "updated_at": now,
+    }
+
+
+def archive_target(store: HuntStore, cfg: HackbotConfig, target_id: str) -> dict[str, Any]:
+    """Archive a target, removing it from `hq.json` hunting so the orchestrator stops hunting and closes its proxy."""
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    store.archive_target(target_id)
+    now_hunting = [x for x in read_settings(cfg)["hunting"] if x != target_id]
+    settings = write_settings(cfg, hunting=now_hunting)
+    _mark(store, "You archived a target", target_id=target_id)
+    return {"ok": True, "target": target_id, "status": "archived", "settings": settings}
+
+
+def unarchive_target(store: HuntStore, cfg: HackbotConfig, target_id: str) -> dict[str, Any]:
+    """Restore an archived target to `queued` status (not hunted until started)."""
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    store.unarchive_target(target_id, status="queued")
+    _mark(store, "You unarchived a target", target_id=target_id)
+    return {"ok": True, "target": target_id, "status": "queued"}
+
+
+def delete_target(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    force: bool = False,
+    purge_files: bool = False,
+) -> dict[str, Any]:
+    """Permanently delete a target and all dependent rows; refuses while agents are running unless `force=True`."""
+    t = store.get_target(target_id)
+    if not t:
+        raise KeyError(f"target {target_id} not found")
+    running = store.list_runs(target_id=target_id, status="running")
+    if running and not force:
+        raise ValueError(f"target {target_id} has {len(running)} running agent(s); pass --force to end them and delete")
+    for r in running:
+        store.update_run_status(str(r["run_id"]), "ended", ended=True)
+
+    now_hunting = [x for x in read_settings(cfg)["hunting"] if x != target_id]
+    settings = write_settings(cfg, hunting=now_hunting)
+    deleted = store.delete_target(target_id)
+
+    purged_path: str | None = None
+    if purge_files:
+        work_root = cfg.work_dir.resolve()
+        raw_target_work = cfg.work_dir / target_id
+        if not raw_target_work.is_symlink():
+            target_work = raw_target_work.resolve()
+            if target_work != work_root and work_root in target_work.parents and target_work.exists():
+                shutil.rmtree(target_work)
+                purged_path = str(target_work)
+
+    _mark(store, "You deleted a target", target_id=target_id, program_deleted=deleted["program_deleted"])
+    return {
+        "ok": True,
+        "target": target_id,
+        "program": deleted["program_id"],
+        "program_deleted": deleted["program_deleted"],
+        "deleted_counts": deleted["deleted_counts"],
+        "ended_runs": len(running),
+        "purged_files": purged_path,
+        "settings": settings,
+    }
