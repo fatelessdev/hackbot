@@ -364,27 +364,29 @@ def test_stage0_reuses_and_closes_scoped_http_pool(
     tmp_cfg: HackbotConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import httpx
     from hackbot.surfaces.web import stage0
 
-    created_pools: list[Any] = []
-    real_pool_cls = GatewayHttpPool
+    created_clients: list[Any] = []
+    real_client_cls = httpx.Client
 
-    class SpyPool(real_pool_cls):
+    class SpyClient(real_client_cls):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
+            self.proxy_arg = kwargs.get("proxy")
             self.close_calls = 0
-            self.request_calls = 0
-            created_pools.append(self)
+            self.get_calls = 0
+            super().__init__(*args, **kwargs)
+            created_clients.append(self)
 
-        def request(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            self.request_calls += 1
-            return super().request(*args, **kwargs)
+        def get(self, *args: Any, **kwargs: Any) -> httpx.Response:
+            self.get_calls += 1
+            return super().get(*args, **kwargs)
 
         def close(self) -> None:
             self.close_calls += 1
             super().close()
 
-    monkeypatch.setattr(hp_mod, "GatewayHttpPool", SpyPool)
+    monkeypatch.setattr(httpx, "Client", SpyClient)
     # Skip external binaries & browser so the test exercises pure Stage-0 HTTP discovery deterministically.
     monkeypatch.setattr(stage0, "_resolve_bin", lambda _b: None)
 
@@ -409,7 +411,8 @@ def test_stage0_reuses_and_closes_scoped_http_pool(
             max_seed_pages=1,
         )
         assert res["ok"] is True
-        assert len(created_pools) == 1
-        assert created_pools[0].request_calls >= 4
-        assert created_pools[0].close_calls == 1
+        assert len(created_clients) == 1
+        assert str(created_clients[0].proxy_arg or "").startswith("http://127.0.0.1:")
+        assert created_clients[0].get_calls >= 4
+        assert created_clients[0].close_calls == 1
         assert srv.tcp_connections == 1
