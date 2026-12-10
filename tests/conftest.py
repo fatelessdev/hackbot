@@ -50,6 +50,8 @@ def make_program(
     signal_gated: int = 0,
     auto_signup_allowed: int = 1,
     max_rps: float = 0.8,
+    anti_ai_status: str = "unknown",
+    policy_text: str = "",
 ) -> Program:
     import json
 
@@ -65,6 +67,8 @@ def make_program(
         signal_gated=signal_gated,
         auto_signup_allowed=auto_signup_allowed,
         max_rps=max_rps,
+        anti_ai_status=anti_ai_status,
+        policy_text=policy_text,
     )
 
 

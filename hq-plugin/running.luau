@@ -119,6 +119,7 @@ return function(zeron: any, hb: any, P: any): any
 					number("Being worked on", fixed("Waiting, or with agent 2, 3 or 4"), week("open")),
 					number("Dropped", fixed("Agents 2 and 3 agreed, or agent 4 decided, it isn't a bug here"), week("dropped")),
 					number("Unproved", fixed("Agent 4 thought it real but nobody could prove it"), week("unproved")),
+					number("Held", fixed("Held for operator review"), week("held")),
 					number("Reported", fixed("Proved, checked, and written up for you"), week("reported")),
 				},
 			},
