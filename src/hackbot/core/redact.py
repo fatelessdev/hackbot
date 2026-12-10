@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+CREDENTIAL_HEADERS: frozenset[str] = frozenset({"authorization", "cookie", "proxy-authorization"})
+
 AUTH_SCHEME_SECRET_RE = re.compile(
     r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)"
     r"(?!\[REDACTED\]|<[^>]+>)[A-Za-z0-9\-._~+/\u2026]+=*"

@@ -315,7 +315,7 @@ def test_dispatch_then_launch_prepares_evidence_pack_and_same_family_event_once(
             return run
 
     orch = _DispatchOrch()
-    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid)], label="solo")
+    web_pipe.dispatch_fresh_final_gate(orch, tid, [store.get_candidate(cid)])
     assert build_calls == 0
 
     fg_live = store.live_run(tid, "final_gate")
