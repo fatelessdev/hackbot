@@ -17,7 +17,13 @@ from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.surfaces.registry import driver_for
 
 PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
-OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "submitted"}
+OPERATOR_ACTIONS = {
+    "approve": "approved",
+    "hold": "held",
+    "dismiss": "dismissed",
+    "submitted": "submitted",
+    "reopen": "pending",
+}
 
 
 def _context(store: HuntStore, report_id: str) -> tuple[Any, Any, Any, Any, Any]:
@@ -42,7 +48,7 @@ class Filer:
         *,
         submitter: Any | None = None,
         submitter_factory: Callable[[HackbotConfig], Any] | None = None,
-        notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        notifier: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.store = store
         self.cfg = cfg
@@ -198,7 +204,7 @@ class Filer:
         return {"report_id": rid, "operator_status": "auto_submitted_neon", **sub}
 
     def operator_action(self, report_id: str, action: str, *, note: str | None = None, url: str | None = None) -> dict[str, Any]:
-        """HQ's decision buttons (spec §5): Approve, Hold, Not a bug, Submitted (with URL). Any of them stops the timer."""
+        """HQ's decision buttons (spec §5): Approve, Hold, Not a bug, Submitted (with URL), Reopen. Any of them stops the timer."""
         rep = self.store.get_report(report_id)
         if rep is None:
             raise KeyError(f"report {report_id} not found")
@@ -210,7 +216,13 @@ class Filer:
         clean_url = url.strip() if isinstance(url, str) else url
         if action == "submitted" and not clean_url:
             raise ValueError("Submitted needs the report's URL")
-        self.store.set_operator_status(report_id, status, note=note, submission_url=clean_url)
+        if action == "reopen":
+            if rep["operator_status"] not in ("approved", "dismissed"):
+                raise ValueError(f"report {report_id} cannot be reopened from status {rep['operator_status']!r}")
+            self.store.set_operator_status(report_id, status, note=note)
+            self.store.clear_auto_submit_after(report_id)
+        else:
+            self.store.set_operator_status(report_id, status, note=note, submission_url=clean_url)
         resolved_status = "completed" if action in ("submitted", "approve") else "cancelled"
         for hoff in self.store.list_handoffs(status="waiting_human", report_id=report_id):
             self.store.resolve_handoff(str(hoff["handoff_id"]), status=resolved_status)

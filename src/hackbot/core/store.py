@@ -1969,23 +1969,40 @@ class HuntStore:
         self,
         report_id: str,
         *,
-        title: str,
-        markdown: str,
+        title: str | None = None,
+        markdown: str | None = None,
         polished_title: str | None = None,
         polished_markdown: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             UPDATE reports
-            SET title=?, markdown=?,
-                polished_title=CASE WHEN ? IS NOT NULL THEN ? ELSE polished_title END,
-                polished_markdown=CASE WHEN ? IS NOT NULL THEN ? ELSE polished_markdown END
+            SET title=COALESCE(?, title),
+                markdown=COALESCE(?, markdown),
+                polished_title=COALESCE(?, polished_title),
+                polished_markdown=COALESCE(?, polished_markdown)
             WHERE report_id=?
             """,
-            (title, markdown, polished_title, polished_title, polished_markdown, polished_markdown, report_id),
+            (title, markdown, polished_title, polished_markdown, report_id),
         )
         self.conn.commit()
 
+    def supersede_dismissal_facts(self, target_id: str, candidate_title: str) -> int:
+        """Mark active operator dismissal facts for a candidate as superseded."""
+        prefix = f"Not a bug ({candidate_title}): "
+        rows = self._all(
+            "SELECT fact_id, summary FROM facts WHERE target_id=? AND fact_kind='architecture' AND superseded_by IS NULL",
+            (target_id,),
+        )
+        matched = [str(r["fact_id"]) for r in rows if str(r["summary"]).startswith(prefix)]
+        for fid in matched:
+            self.conn.execute(
+                "UPDATE facts SET superseded_by=fact_id WHERE fact_id=? AND superseded_by IS NULL",
+                (fid,),
+            )
+        if matched:
+            self.conn.commit()
+        return len(matched)
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:
         pid = probe_id or new_ulid("oob_")

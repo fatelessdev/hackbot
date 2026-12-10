@@ -809,6 +809,7 @@ class WebSurfaceDriver:
         headers: dict[str, str] | None = kwargs.get("headers")
         name: str = str(kwargs.get("name") or "")
         policy_text: str = str(kwargs.get("policy_text") or "")
+        policy_file: str | Path | None = kwargs.get("policy_file")
         campaign_mode: str = str(kwargs.get("campaign_mode") or "bounty")
         max_rps: float = float(kwargs.get("max_rps", 0.8))
         allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
@@ -820,8 +821,21 @@ class WebSurfaceDriver:
         out_scope = list(dict.fromkeys(operator_excludes))
         operator_policy = (policy_text or "").strip()
         stale_warning: str | None = None
+        program_url = ""
         classifications: list[tuple[str, list[str]]] = []
         imported_meta: dict[str, Any] | None = None
+
+        if policy_file is not None:
+            if policy_text:
+                raise ValueError("specify either --policy-text or --policy-file, not both")
+            policy_path = Path(policy_file)
+            if not policy_path.is_file():
+                raise ValueError(f"policy file not found: {policy_file}")
+            try:
+                policy_text = policy_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ValueError(f"failed to read policy file {policy_file}: {exc}") from exc
+            operator_policy = policy_text.strip()
 
         if import_files:
             from hackbot.surfaces.web import scope_import
@@ -854,6 +868,7 @@ class WebSurfaceDriver:
                 raise ValueError(f"program {from_catalog!r} not found in local catalog (run `hb intake sync`)")
             platform = str(entry["platform"])
             handle = str(entry["handle"])
+            program_url = str(entry.get("url") or "")
             in_scope = in_scope or list(entry.get("in_scope") or [])
             catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
             out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
@@ -892,8 +907,9 @@ class WebSurfaceDriver:
                 classifications.append(intake.classify_anti_ai(existing_policy))
         anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
         if anti_ai == "prohibited":
+            url_hint = f" ({program_url})" if program_url else ""
             raise ValueError(
-                f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
+                f"program {clean_handle!r}{url_hint} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
             )
 
         now = utc_now_iso()
@@ -977,7 +993,9 @@ class WebSurfaceDriver:
             "target": tid,
             "program": pid,
             "platform": db_plat,
+            "url": program_url,
             "anti_ai_status": anti_ai,
+            "anti_ai_hits": anti_ai_hits,
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
         }
@@ -988,8 +1006,9 @@ class WebSurfaceDriver:
         if stale_warning:
             warnings.append(stale_warning)
         if anti_ai in ("unknown", "restricted"):
+            url_suffix = f" ({program_url})" if program_url else ""
             warnings.append(
-                f"anti_ai_status={anti_ai}: verify program AI policy manually with `hb hq verify-policy {tid} --status allowed|restricted` before starting hunt"
+                f"anti_ai_status={anti_ai}: verify program AI policy manually with `hb hq verify-policy {tid} --status allowed|restricted` before starting hunt{url_suffix}"
             )
         if warnings:
             out["warnings"] = warnings

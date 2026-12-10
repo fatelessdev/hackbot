@@ -25,8 +25,9 @@ import httpx
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.net import is_private_or_metadata_ip
+from hackbot.core.notify import dispatch_webhooks_async
 from hackbot.core.redact import (
     CREDENTIAL_HEADERS,
     redact_body_text,
@@ -82,7 +83,7 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
+_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "js_extract"})
 
 log = logging.getLogger("hackbot.gateway")
 
@@ -310,7 +311,7 @@ class RateAndWafGuard:
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
 AsyncHttpTransportFn = Callable[[str, str, dict[str, str], str | None], Awaitable[dict[str, Any]]]
-NotifierFn = Callable[[str, dict[str, Any]], None]
+NotifierFn = Callable[[str, dict[str, Any]], Any]
 
 
 def _headers_to_dict(headers: Any) -> dict[str, str]:
@@ -332,19 +333,6 @@ async def resolve_for_pin(host: str, port: int) -> list[str]:
     """The addresses a request will be pinned to (tests replace this)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return [str(i[4][0]).split("%", 1)[0] for i in infos]
-
-
-def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
-    if not webhook_url:
-        return False
-    body = {
-        "content": f"**{title}**\n```json\n{json.dumps(payload, indent=2, default=str)[:1800]}\n```"
-    }
-    try:
-        httpx.post(webhook_url, json=body, timeout=5.0)
-        return True
-    except Exception:
-        return False
 
 
 def verify_resolved_host_public(
@@ -397,7 +385,14 @@ class GatewayHandler(V7Ops):
         self.async_http_transport = async_http_transport
         # Per-host >= 15s cooldown so a race burst can't be hammered back-to-back (core-foundation.md §3.3).
         self._race_cooldown: dict[str, float] = {}
-        self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
+        self._notify_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="hb-notify"
+        )
+        self.notifier = notifier or (
+            lambda title, data: dispatch_webhooks_async(
+                self.config, title, data, store=self.store, executor=self._notify_worker
+            )
+        )
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self._dns_cache = DnsPinCache(
@@ -430,9 +425,12 @@ class GatewayHandler(V7Ops):
                     self._network_worker.shutdown(wait=True, cancel_futures=True)
                 finally:
                     try:
-                        self._http_pool.close()
+                        self._notify_worker.shutdown(wait=True, cancel_futures=False)
                     finally:
-                        self._dns_cache.clear()
+                        try:
+                            self._http_pool.close()
+                        finally:
+                            self._dns_cache.clear()
 
     def _default_http_transport(
         self,
@@ -628,6 +626,8 @@ class GatewayHandler(V7Ops):
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
                 return await self._op_build_poll(run, payload)
+            if op == "js_extract":
+                return await self._op_js_extract(run, payload)
             return {"ok": False, "error": f"unknown async op {op!r}"}
         except Exception as exc:
             log.error("gateway_error (async) op=%s run=%s: %s", op, run["run_id"], exc)
@@ -676,7 +676,7 @@ class GatewayHandler(V7Ops):
                 return self._op_session_check(run, payload)
             if op in ("oob_new", "oob_poll", "oob_list"):
                 return self._op_oob(run, op, payload)
-            if op in ("js_mirror", "js_decompile", "js_extract"):
+            if op in ("js_mirror", "js_decompile"):
                 return self._op_js(run, op, payload)
             if op == "jwt":
                 return self._op_jwt(run, payload)
@@ -2282,6 +2282,10 @@ class GatewayHandler(V7Ops):
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         js_mod = _surface_module("web", "js_intel")
         return js_mod.handle_js_op(self, run, op, payload)
+
+    async def _op_js_extract(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        js_mod = _surface_module("web", "js_intel")
+        return await js_mod.extract_async(self, run, payload)
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "inspect").strip().lower()

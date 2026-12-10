@@ -365,8 +365,15 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.forget(store, args.id)
         if what == "scrub":
             return hq.scrub_report(store, cfg, args.id)
-        if what in ("approve", "hold", "dismiss", "submitted"):
+        if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
+        if what == "bulk":
+            return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
+        if what == "edit-report":
+            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
+            return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
+        if what == "resume-captcha":
+            return hq.resume_captcha(store, cfg, args.id, retry_filing=bool(getattr(args, "retry", False)))
         if what == "complete-handoff":
             return hq.complete_handoff(store, cfg, str(args.id), url=getattr(args, "url", None))
         if what == "open":
@@ -374,6 +381,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "start":
             return hq.start_loop()
         if what == "export":
+            raw_cids = args.cand_id or []
             return hq.export_reports(
                 store,
                 cfg,
@@ -381,7 +389,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 output=args.output,
                 save=bool(getattr(args, "save", False)),
                 target_id=args.target,
-                cand_id=args.cand_id,
+                cand_id=raw_cids[0] if len(raw_cids) == 1 else None,
+                cand_ids=raw_cids if len(raw_cids) > 1 else None,
                 operator_status=args.status,
                 neon_verdict=args.verdict,
                 min_severity=args.min_severity,
@@ -402,6 +411,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 headers=_parse_headers(args.header) or None,
                 name=args.name or "",
                 policy_text=args.policy_text or "",
+                policy_file=args.policy_file,
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
@@ -833,13 +843,22 @@ def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
     if args.sub == "sync":
         return intake.sync_catalog(cfg)
     if args.sub == "search":
-        return intake.search_catalog(
-            cfg,
-            platform=args.platform,
-            bounty_only=args.bounty_only,
-            query=args.query,
-            limit=args.limit,
-        )
+        try:
+            return intake.search_catalog(
+                cfg,
+                platform=args.platform,
+                bounty_only=args.bounty_only,
+                query=args.query,
+                anti_ai=args.anti_ai,
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+    if args.sub == "show":
+        try:
+            return intake.show_catalog_program(cfg, args.handle, platform=args.platform)
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
     raise HbError(f"unknown intake subcommand {args.sub!r}")
 
 
@@ -1270,8 +1289,20 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold", "scrub"):
+    for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
+    blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
+    blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
+    blk_hq.add_argument("ids", nargs="+", type=int)
+    blk_hq.add_argument("--reason", default=None)
+    ed_hq = hq_sub.add_parser("edit-report", help="Edit a candidate report's title and/or markdown")
+    ed_hq.add_argument("id", type=int)
+    ed_hq.add_argument("--title", default=None)
+    ed_hq.add_argument("--markdown", default=None)
+    ed_hq.add_argument("--markdown-stdin", action="store_true", help="Read markdown body from stdin")
+    rc_hq = hq_sub.add_parser("resume-captcha", help="Focus/open bounty browser for a CAPTCHA-paused report or retry filing")
+    rc_hq.add_argument("id", type=int)
+    rc_hq.add_argument("--retry", action="store_true", help="Retry automated filing after solving CAPTCHA")
     hq_sub.add_parser("retry-filing", help="Clear a stopped auto-submit and retry filing").add_argument("id", type=int)
     q = hq_sub.add_parser("note")
     q.add_argument("id")
@@ -1292,7 +1323,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ex_hq.add_argument("-o", "--output", default=None, help="Output file or directory path (omit for JSON content payload)")
     ex_hq.add_argument("--save", action="store_true", help="Write export to default path under ~/.local/share/hackbot/exports/")
     ex_hq.add_argument("--target", default=None, help="Filter by target_id")
-    ex_hq.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    ex_hq.add_argument("--cand-id", type=int, action="append", default=None, help="Filter by candidate id (repeatable)")
     ex_hq.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
     ex_hq.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
     ex_hq.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
@@ -1317,6 +1348,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
     adw.add_argument("--name", default=None)
     adw.add_argument("--policy-text", default="")
+    adw.add_argument("--policy-file", default=None, help="Path to local file containing full live program policy text")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
@@ -1541,7 +1573,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     itk_s.add_argument("--platform", default=None)
     itk_s.add_argument("--bounty-only", action="store_true")
     itk_s.add_argument("--query", default=None)
+    itk_s.add_argument("--anti-ai", default=None, choices=("allowed", "restricted", "unknown", "prohibited"), help="Filter by Anti-AI policy status")
     itk_s.add_argument("--limit", type=int, default=25)
+    itk_show = itk_sub.add_parser("show", help="Show full catalog entry and untruncated policy text for a program")
+    itk_show.add_argument("handle", help="Program handle or name from synced catalog")
+    itk_show.add_argument("--platform", default=None, choices=("yeswehack", "intigriti", "hackerone", "bugcrowd"))
 
     ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
@@ -1727,7 +1763,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         store = HuntStore(config.db_path, config=config)
 
         async def _serve_proxy() -> dict[str, Any]:
-            from hackbot.gateway.server import send_discord_webhook
+            from hackbot.core.notify import dispatch_webhooks
 
             proxy = proxy_mod.WebScopeProxy(
                 store,
@@ -1736,7 +1772,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 host=str(args.host),
                 port=int(args.port),
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
-                notifier=lambda title, detail: send_discord_webhook(config.discord_webhook_url, title, detail),
+                notifier=lambda title, detail: dispatch_webhooks(config, title, detail, store=store),
             )
             info = await proxy.start()
             print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)
