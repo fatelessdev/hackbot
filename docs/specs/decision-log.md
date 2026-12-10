@@ -1279,6 +1279,13 @@
 
 ---
 
+## Turn 68 — `hb proto encode` + gRPC-Web / gRPC-Web-Text Framing (PR #20)
+
+- **Decision:** `hb proto` gains `encode` (blackboxprotobuf typedef + message → raw, gRPC-Web or gRPC-Web-Text body, optional gzip frame) next to `decode`, which now unwraps gRPC-Web(-Text) frames and trailers. Gzip frames decompress in 64 KiB chunks under a 4 MiB cap (`_bounded_gzip_decompress`). `verifier`/`jury`/`final_gate` get `proto` for `decode` only. Merge follow-ups: `jury` keeps #35's `oob_poll`; `blackboxprotobuf` is a declared dependency (it ran only because it happened to be in the gateway `.venv`) and its `ImportError` branch is deleted. All proto work runs in the host gateway, so `/opt/hb-tools/venv` does not need it.
+- **External Check — PASS:** `tests/web/test_web_primitives.py` proto encode/decode/framing/gzip-bomb tests and `tests/test_spec_parity.py` (SKILL budgets) pass. **FAIL:** an unbounded gzip read, or proto `encode` allowed for a reviewing role.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
