@@ -173,18 +173,34 @@ def parse_markdown_submission(file_path: str | Path) -> dict[str, Any]:
 
 
 def extract_auto_ids(status: int, body: str, content_type: str | None = None) -> list[dict[str, str]]:
-    """Passively extract created/returned entity IDs from 200/201 JSON/GraphQL responses."""
-    if status not in (200, 201) or not body:
+    """Passively extract created/returned entity IDs from 200/201 JSON/GraphQL, SSE, and 101 WebSocket payloads."""
+    if status not in (101, 200, 201) or not body:
         return []
     ct = (content_type or "").lower()
     stripped = body.lstrip()
-    if ct and "json" not in ct and not stripped.startswith(("{", "[")):
-        return []
-    if not stripped.startswith(("{", "[")):
-        return []
-    try:
-        parsed = json.loads(body)
-    except (ValueError, TypeError):
+    parsed_roots: list[Any] = []
+    if "text/event-stream" in ct or status == 101:
+        for raw_ln in body.splitlines():
+            ln = raw_ln.strip()
+            if ln.startswith("data:"):
+                ln = ln[5:].strip()
+            if ln.startswith(("{", "[")):
+                try:
+                    parsed_roots.append(json.loads(ln))
+                except (ValueError, TypeError):
+                    continue
+            if len(parsed_roots) >= 20:
+                break
+    else:
+        if ct and "json" not in ct and not stripped.startswith(("{", "[")):
+            return []
+        if not stripped.startswith(("{", "[")):
+            return []
+        try:
+            parsed_roots.append(json.loads(body))
+        except (ValueError, TypeError):
+            return []
+    if not parsed_roots:
         return []
 
     found: list[dict[str, str]] = []
@@ -210,7 +226,10 @@ def extract_auto_ids(status: int, body: str, content_type: str | None = None) ->
             for idx, item in enumerate(node[:5]):
                 _walk(item, f"{prefix}[{idx}]", depth + 1)
 
-    _walk(parsed)
+    for root in parsed_roots:
+        _walk(root)
+        if len(found) >= 12:
+            break
     return found
 
 
@@ -317,6 +336,25 @@ def compute_auto_signals(
             req_host = (urlparse(url).hostname or "").lower()
             if loc_host and req_host and loc_host != req_host and not loc_host.endswith(f".{req_host}"):
                 signals.append(f"OPEN_REDIRECT_EXTERNAL:{loc_host}")
+
+    # 8. CSWSH_ORIGIN_ACCEPTED (cross-origin authenticated WebSocket 101 handshake)
+    if status == 101 and req_origin:
+        has_auth = bool(_hdr_lookup(req_headers, "cookie") or _hdr_lookup(req_headers, "authorization"))
+        if has_auth:
+            orig_clean = req_origin.strip().lower()
+            is_cross_origin = orig_clean == "null"
+            if not is_cross_origin:
+                op = urlparse(orig_clean)
+                tp = urlparse(url)
+                o_scheme = op.scheme
+                t_scheme = {"ws": "http", "wss": "https"}.get(tp.scheme.lower(), tp.scheme.lower())
+                o_port = op.port or (443 if o_scheme == "https" else 80)
+                t_port = tp.port or (443 if t_scheme == "https" else 80)
+                o_host = (op.hostname or "").lower()
+                t_host = (tp.hostname or "").lower()
+                is_cross_origin = bool(o_host and t_host) and (o_scheme, o_host, o_port) != (t_scheme, t_host, t_port)
+            if is_cross_origin:
+                signals.append("CSWSH_ORIGIN_ACCEPTED")
 
     return signals
 
@@ -838,6 +876,17 @@ def recommend_micro_skills(
         race_ssrf_reasons.append(f"stateful/import/export route ({', '.join(rs_routes[:2])})")
     if race_ssrf_reasons:
         recs.append({"skill": "bb-web-races-ssrf", "reason": "; ".join(race_ssrf_reasons[:2])})
+
+    # Skill 6: bb-web-realtime (HTTP 101 WebSocket upgrades, text/event-stream SSE, or ws:// / wss:// routes)
+    rt_reasons: list[str] = []
+    if any(int(r["status"] or 0) == 101 for r in obs_rows):
+        rt_reasons.append("WebSocket upgrade (HTTP 101)")
+    if any("text/event-stream" in ct for ct in obs_cts):
+        rt_reasons.append("SSE stream (text/event-stream)")
+    if any(rp.lower().startswith(("ws://", "wss://")) for rp in all_paths_with_pages):
+        rt_reasons.append("ws:// or wss:// route")
+    if rt_reasons:
+        recs.append({"skill": "bb-web-realtime", "reason": "; ".join(rt_reasons[:2])})
 
     return recs
 
