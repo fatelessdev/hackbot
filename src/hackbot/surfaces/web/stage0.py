@@ -42,6 +42,7 @@ from hackbot.surfaces.web import html_forms, js_intel
 from hackbot.surfaces.web import ops as web_ops
 from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
 from hackbot.surfaces.web.driver import compile_surface_dossier
+from hackbot.surfaces.web.evidence_index import merge_evidence_index
 from hackbot.surfaces.web.proxy import (
     WebScopeProxy,
     probe_proxy_url_sync,
@@ -1076,7 +1077,7 @@ def _collect_live_stage0_impl(
             try:
                 res = broker.run_action(
                     target_id,
-                    "user_a",
+                    "unauth",
                     "goto",
                     {"url": seed},
                     checker,
@@ -1194,12 +1195,24 @@ def _collect_live_stage0_impl(
                 fname += ".js"
             dest = safe_write_text(shared, js_dir / fname, body, encoding="utf-8", errors="replace")
             entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
-            map_resp = _safe_http_get(js_u + ".map")
-            if map_resp and int(map_resp.get("status") or 0) == 200:
-                map_body = str(map_resp.get("body") or "")
-                if map_body.strip().startswith("{"):
-                    safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
+            resolved_map = js_intel.resolve_sourcemap(
+                js_u,
+                body,
+                resp.get("headers") if isinstance(resp.get("headers"), dict) else {},
+                checker=checker,
+                verify_public=None if allow_local_fixture_scope else _verify_host_public,
+            )
+            if resolved_map is not None:
+                if resolved_map["kind"] == "inline":
+                    safe_write_text(shared, js_dir / (fname + ".map"), resolved_map["map_body"], encoding="utf-8", errors="replace")
                     entry["source_map"] = True
+                elif resolved_map["kind"] == "url":
+                    map_resp = _safe_http_get(resolved_map["url"])
+                    if map_resp and int(map_resp.get("status") or 0) == 200:
+                        map_body = str(map_resp.get("body") or "")
+                        if map_body.strip().startswith("{"):
+                            safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
+                            entry["source_map"] = True
             mirrored_js.append(entry)
 
     # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
@@ -1221,7 +1234,11 @@ def _collect_live_stage0_impl(
             unknowns.append(f"source map {sm.name} unpack failed: {exc}")
 
     wakaru = _resolve_bin(cfg.wakaru_bin)
-    raw_js_files = [f for f in sorted(js_dir.glob("*.js")) if f.is_file()]
+    raw_js_files = [
+        f
+        for f in sorted(js_dir.glob("*.js"))
+        if f.is_file() and not (js_dir / (f.name + ".map")).is_file()
+    ]
     if wakaru and raw_js_files:
         wakaru_out = decompiled_dir / "wakaru"
         wakaru_out.mkdir(parents=True, exist_ok=True)
@@ -1315,32 +1332,34 @@ def _collect_live_stage0_impl(
         store.merge_twin_sidecar(program_id, "sinks", sinks)
 
     idx_path = shared / "evidence-index.json"
-    idx_payload = {
-        "generated_at": utc_now_iso(),
-        "target_id": target_id,
-        "llm_tokens_used": 0,
-        "network_enabled": enable_network,
-        "hosts": discovered_hosts[:100],
-        "live_hosts": live_hosts[:50],
-        "tech_stack": tech_stack,
-        "routes": discovered_routes[:200],
-        "forms_count": len(merged_forms),
-        "forms_path": str(forms_path),
-        "meta_csrf": merged_meta_csrf,
-        "openapi_specs_count": len(parsed_openapi_specs),
-        **({"oidc_discovery": oidc_discovery} if oidc_discovery else {}),
-        **({"jwks": jwks_metadata} if jwks_metadata else {}),
-        **({"sitemap_urls_count": len(sitemap_urls)} if sitemap_urls else {}),
-        "graphql_ops": gql_ops[:100],
-        "sinks": sinks[:100],
-        "well_known_hits": well_known_hits,
-        "browser_pages": browser_pages,
-        "mirrored_js": mirrored_js,
-        "sourcemaps_unpacked": sourcemaps_unpacked,
-        "jsluice_urls": jsluice_urls[:100],
-        "unknowns": unknowns[:40],
-    }
-    safe_write_text(shared, idx_path, json.dumps(idx_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+    merge_evidence_index(
+        idx_path,
+        {
+            "target_id": target_id,
+            "llm_tokens_used": 0,
+            "network_enabled": enable_network,
+            "hosts": discovered_hosts[:100],
+            "live_hosts": live_hosts[:50],
+            "tech_stack": tech_stack,
+            "routes": discovered_routes[:200],
+            "forms_count": len(merged_forms),
+            "forms_path": str(forms_path),
+            "meta_csrf": merged_meta_csrf,
+            "openapi_specs_count": len(parsed_openapi_specs),
+            **({"oidc_discovery": oidc_discovery} if oidc_discovery else {}),
+            **({"jwks": jwks_metadata} if jwks_metadata else {}),
+            **({"sitemap_urls_count": len(sitemap_urls)} if sitemap_urls else {}),
+            "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
+            "sinks": sinks[:100],
+            "well_known_hits": well_known_hits,
+            "browser_pages": browser_pages,
+            "mirrored_js": mirrored_js,
+            "sourcemaps_unpacked": sourcemaps_unpacked,
+            "jsluice_urls": jsluice_urls[:100],
+            "unknowns": unknowns[:40],
+        },
+        root=shared,
+    )
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
     store.append_event(

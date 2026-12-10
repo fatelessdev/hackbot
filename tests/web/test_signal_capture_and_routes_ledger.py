@@ -500,7 +500,7 @@ def test_schema_unifies_canonical_path_shapes_and_has_no_1000_obs_cutoff(
             actor_profile="user_a",
             host="api.example.test",
             method="POST",
-            path_shape="/api/beyond-1000",
+            path_shape="/api/beyond-limit",
             status=201,
             content_type="application/json",
             body_hash=sha256_text("beyond"),
@@ -519,7 +519,7 @@ def test_schema_unifies_canonical_path_shapes_and_has_no_1000_obs_cutoff(
         forms=[{"action_path": "/api/orders/ord_deadbeef01/items/42", "method": "POST", "fields": [{"name": "qty"}]}],
     )
     paths = doc["paths"]
-    assert "/api/beyond-1000" in paths
+    assert "/api/beyond-limit" in paths
     assert "/api/orders/:id/items/:num" in paths
     assert not any("{id}" in p for p in paths)
 

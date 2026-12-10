@@ -121,6 +121,7 @@ class Observation:
     content_type: str | None = None
     entities_json: str = "{}"
     unreliable: int = 0
+    run_id: str | None = None
 
 
 @dataclass(slots=True)

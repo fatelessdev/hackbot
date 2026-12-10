@@ -957,6 +957,7 @@ def persist_observation(
     unreliable: int = 0,
     stitch_workflow: bool = True,
     flow_id: str | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Shared observation persistence across proxy, browser, gateway, and Stage 0.
 
@@ -1049,6 +1050,7 @@ def persist_observation(
         entities_json=safe_json_dumps(entities_obj),
         scope_status=scope_status,
         unreliable=int(unreliable),
+        run_id=run_id,
     )
     store.insert_observation(obs)
 

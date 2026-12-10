@@ -19,7 +19,7 @@ _SKIP_EXT = (
     ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".pdf", ".zip", ".gz", ".mp4", ".webm",
 )
-_PLACEHOLDER_SEGMENTS = frozenset({":num", ":uuid", ":hex", ":id"})
+_PLACEHOLDER_SEGMENTS = frozenset({":num", ":uuid", ":ulid", ":hex", ":id", ":token", ":slug"})
 _MAX_QUERY_VARIANTS_PER_SHAPE = 2
 
 
