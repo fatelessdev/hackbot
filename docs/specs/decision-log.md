@@ -1139,6 +1139,7 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** `tests/web/test_web_cache.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and gateway/web/core/code/runtime suites pass cleanly; `skills/bb-web-cache/SKILL.md` stays `< 1.8 KB` and `15–20` lines.
   - **FAIL:** Any red test, any probe request lacking `hbcb=`, any cache probe exceeding 20 requests, or `bb-web-cache` firing on uncached targets.
+- **Merge follow-ups:** cache-poison `persisted` requires storage proof on the clean follow-up: the canary is replayed (body/`Location`) or the poisoned status repeats on a response `ops.is_cache_hit()` marks as a HIT (status header HIT / `X-Cache-Hits > 0` / `Age > 0`); a bare status repeat on a MISS is origin state, not a stored reflection (`tests/web/test_web_cache.py::test_cache_poison_status_repeat_without_clean_followup_hit_is_not_persisted` fails without the HIT requirement). `bb-web-cache` is registered in `prompts.WEB_SKILLS["web_deep"]`, `docs/specs/prompts-web.md` and `templates/tool-and-skill-delivery.md`.
 
 ---
 

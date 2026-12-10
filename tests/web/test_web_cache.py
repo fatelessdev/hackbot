@@ -522,3 +522,24 @@ def test_cli_sweep_accepts_cache_modes_and_skill_budgets_hold() -> None:
     assert "bb-web-cache" in hunt_skill
     assert "cache-poison" in hunt_skill and "cache-deception" in hunt_skill
     assert "hbcb=" in hunt_skill
+
+
+def test_cache_poison_status_repeat_without_clean_followup_hit_is_not_persisted(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Origin flips to 403 once any probe header arrives and stays 403 (rate/WAF state, MISS): a bare status repeat
+    on the clean follow-up is origin behaviour, not cache storage."""
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_cp_nohit", target_id=tid, role="web_deep")
+    state = {"tripped": False}
+
+    def http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        if any(k.lower().startswith("x-forwarded") or k.lower().startswith("x-original") for k in headers):
+            state["tripped"] = True
+        status = 403 if state["tripped"] else 200
+        return {"status": status, "headers": {"Content-Type": "text/html", "CF-Cache-Status": "MISS"}, "body": "<html>x</html>"}
+
+    gw = _mkgw(store, tmp_cfg, http=http)
+    res = gw.handle_rpc({"token": tok, "op": "sweep", "mode": "cache-poison", "url": "https://api.example.com/home", "actor_owner": "unauth"})
+    assert res["ok"] is True
+    assert res["confirmed"] == []

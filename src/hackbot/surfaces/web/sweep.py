@@ -190,6 +190,13 @@ def _resp_cache_headers(reply: dict[str, Any]) -> dict[str, str]:
     return web_ops.extract_cache_headers(hdrs) if isinstance(hdrs, dict) else {}
 
 
+def _resp_is_cache_hit(reply: dict[str, Any]) -> bool:
+    from hackbot.surfaces.web import ops as web_ops
+
+    hdrs = reply.get("headers")
+    return web_ops.is_cache_hit(hdrs) if isinstance(hdrs, dict) else False
+
+
 def _is_2xx(status: int) -> bool:
     return 200 <= status < 300
 
@@ -1098,15 +1105,16 @@ class ParameterSweeper:
                     v_status = int(vres.get("status") or 0)
                     v_body = receipt_body(vres)
                     v_loc = _resp_header(vres, "location")
+                    # Storage proof on the CLEAN follow-up: the canary itself comes back (only a cache can replay it),
+                    # or the poisoned status repeats on a response the cache marks as a HIT. A bare status repeat
+                    # without a HIT is origin behaviour, not a stored reflection.
+                    v_hit = _resp_is_cache_hit(vres)
+                    status_stored = status_changed and v_status == p_status and v_hit
                     if hdr_name == "X-Forwarded-Scheme":
                         v_ref_loc = v_loc.lower().startswith(canary) and not base_loc_1.lower().startswith(canary)
-                        persisted = v_ref_loc or (status_changed and v_status == p_status)
+                        persisted = v_ref_loc or status_stored
                     else:
-                        persisted = (
-                            (reflected_body and canary in v_body)
-                            or (reflected_loc and canary in v_loc)
-                            or (status_changed and v_status == p_status)
-                        )
+                        persisted = (reflected_body and canary in v_body) or (reflected_loc and canary in v_loc) or status_stored
                     entry["verify_flow_id"] = vres.get("flow_id")
                     entry["verify_status"] = v_status
                     entry["persisted"] = bool(persisted)

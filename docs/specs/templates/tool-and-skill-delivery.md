@@ -72,6 +72,7 @@ Droid renders allowed skills as 1-line `name: <trigger>` entries in `<system-rem
 | **`bb-web-spa-xss`** *(Micro)* | `<= 30` lines | Decompiled JS/React bundles, `postMessage`, DOM sinks, feature flags | `web_broad`, `web_deep`, `chainer` | `ast-grep` on `site-repo/`, `agent-browser --proxy "$HB_PROXY_URL"`, `postMessage` origin bypass, client-only gates |
 | **`bb-web-races-ssrf`** *(Micro)* | `<= 30` lines | Coupons/credits/invites/quotas or webhooks/URL-fetchers/PDF-exports | `web_deep`, `chainer` | `hb race` (`<= 10` HTTP/2 burst) and `hb oob` (`interactsh` allocate/poll) + impact-gating bare DNS pings |
 | **`bb-web-jwt-proto`** *(Micro)* | `<= 30` lines | JWT/JWE tokens, gRPC-Web/Protobuf bodies, `.wasm` client crypto | `web_broad`, `web_deep`, `chainer` | `hb jwt inspect\|tamper` (`alg:none`, RS256→HS256, `kid`, `jku`), `hb proto decode`, `wasm-decompile` |
+| **`bb-web-cache`** *(Micro)* | `<= 30` lines | Headers confirm a caching layer (`CF-Cache-Status`, `X-Cache`, `Age`, `Surrogate-Control`) | `web_deep` | `hb sweep --mode cache-poison` (clean follow-up must replay the canary or HIT), cache-deception path probes, `X-HB-Signals` cache signals |
 
 ---
 

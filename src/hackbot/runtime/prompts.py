@@ -32,7 +32,7 @@ SKILLS = {
 WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "cartographer": ("bb-web-hunt",),
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
-    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto"),
+    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache"),
     "verifier": ("bb-web-verify",),
     "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),

@@ -405,6 +405,11 @@ def has_caching_evidence(resp_headers: dict[str, Any]) -> bool:
     return False
 
 
+def is_cache_hit(resp_headers: dict[str, Any]) -> bool:
+    """True when the response says it was served from a cache (HIT-style status header, X-Cache-Hits > 0, or Age > 0)."""
+    return _is_cacheable_response(resp_headers)[1]
+
+
 def _is_cacheable_response(resp_headers: dict[str, Any]) -> tuple[bool, bool]:
     """Return (is_cacheable, is_cache_hit) from response headers."""
     cc = _parse_cc_directives(_hdr_lookup(resp_headers, "cache-control"))
