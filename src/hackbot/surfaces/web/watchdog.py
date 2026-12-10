@@ -34,6 +34,13 @@ FIXATION_WINDOW_SECONDS = 600.0
 FIXATION_MIN_REPEAT = 20
 FIXATION_AGNOSTIC_MIN_REPEAT = 50
 FIXATION_STATUSES = (401, 403, 405, 422)
+FIXATION_STEER_TRIGGERS: frozenset[str] = frozenset({
+    "static_gate_fixation",
+    "gate_status_fixation",
+    "blind_403_spray",
+    "blind_404_spray",
+    "stalled_progress_checkpoint",
+})
 
 SPRAY_WINDOW_SECONDS = 180.0
 SPRAY_MIN_404S = 60
@@ -360,6 +367,7 @@ def evaluate_web_hunter_steer(
         steered_gates[base_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
+        state.setdefault("fixation_steer_timestamps", []).append(now)
         state["last_checkpoint_obs"] = total_obs
         state["last_checkpoint_ts"] = now
         return "static_gate_fixation", prompt
@@ -444,6 +452,7 @@ def evaluate_web_hunter_steer(
         steered_gates[base_gate_key] = now
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
+        state.setdefault("fixation_steer_timestamps", []).append(now)
         state["last_checkpoint_obs"] = total_obs
         state["last_checkpoint_ts"] = now
         return "gate_status_fixation", prompt
@@ -491,6 +500,7 @@ def evaluate_web_hunter_steer(
             steered_gates[f403_key] = now
             state["last_steer_ts"] = now
             state["steer_count"] = steer_count + 1
+            state.setdefault("fixation_steer_timestamps", []).append(now)
             state["last_checkpoint_obs"] = total_obs
             state["last_checkpoint_ts"] = now
             return "blind_403_spray", prompt
@@ -533,6 +543,7 @@ def evaluate_web_hunter_steer(
         )
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
+        state.setdefault("fixation_steer_timestamps", []).append(now)
         state["last_checkpoint_obs"] = total_obs
         state["last_checkpoint_ts"] = now
         return "blind_404_spray", prompt
@@ -574,6 +585,7 @@ def evaluate_web_hunter_steer(
                 )
                 state["last_steer_ts"] = now
                 state["steer_count"] = steer_count + 1
+                state.setdefault("fixation_steer_timestamps", []).append(now)
                 state["last_checkpoint_obs"] = total_obs
                 state["last_checkpoint_ts"] = now
                 return "stalled_progress_checkpoint", prompt

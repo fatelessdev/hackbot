@@ -47,9 +47,12 @@ WEB_COVERAGE_HOOK_TIMEOUT_S = 30  # soft web coverage reads SQLite + shared/js/
 PRECOMPACT_HOOK_TIMEOUT_S = 15
 
 
-def precompact_hook_command(cfg: HackbotConfig, target_id: str) -> str:
+def precompact_hook_command(cfg: HackbotConfig, target_id: str, *, run_id: str | None = None) -> str:
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
-    return shlex.join(["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id])
+    cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
+    if run_id:
+        cmd.extend(["--run", str(run_id)])
+    return shlex.join(cmd)
 
 
 def infer_model_family(model_id: str) -> str:
@@ -143,7 +146,7 @@ class Launcher:
             raise KeyError(f"target {target_id} not found")
         driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
 
-    def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
+    def new_run(self, target_id: str, role: str, harness: str, model: str, *, wave: int = 1) -> tuple[Any, str]:
         token, token_hash = generate_cap_token()
         now = utc_now_iso()
         run = Run(
@@ -157,6 +160,7 @@ class Launcher:
             last_progress_at=now,
             started_at=now,
             cap_token_hash=token_hash,
+            wave=max(1, int(wave)),
         )
         self.store.insert_run(run)
         return self.store.get_run(run.run_id), token
@@ -165,7 +169,7 @@ class Launcher:
         """Starts the run's session with its first message; returns the chat id."""
         t = self.store.get_target(str(run["target_id"]))
         role, tid = str(run["role"]), str(run["target_id"])
-        brief = self.store.compile_target_brief(tid)
+        brief = self.store.compile_target_brief(tid, run_id=str(run["run_id"]))
         shared = Path(str(t["shared_folder"]))
         title = f"[Hackbot] {TITLES[role]} {tid}"
         reasoning = self.cfg.reasoning_for(role)
@@ -185,7 +189,7 @@ class Launcher:
                 hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
-            opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
+            opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
             res = await self.ipc.launch_workstream(
                 project_id=None,
                 cwd=str(t["source_path"]),
@@ -317,7 +321,7 @@ class Launcher:
                     if attach_web_stop_hook
                     else None
                 ),
-                hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
+                hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"])), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.

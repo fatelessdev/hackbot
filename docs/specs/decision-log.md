@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — SQLite Wave State Machine & Run-Scoped Fact Isolation for Variant 08 Relay
+- **Primary Evidence:**
+  1. `src/hackbot/core/store.py` (`compact_brief`, `compile_target_brief`, `search_facts`) and `src/hackbot/gateway/server.py` (`_op_fact`) returned unfiltered Wave 1 `ruled_out`, `gate`, and `unknown` facts to Wave 2 callers, breaking Variant 08's fresh-eyes invariant.
+  2. `src/hackbot/variants/relay.py` relied on `relay-state.json` with target-wide clocks, async hard-kill races against `archive_wave_notes`, in-workspace `.wave1-archive/`, uncleaned `primitives.md`, SQL `LIMIT` before static extension filtering, single-actor `actor_objects` truncation, queued `post` nudges, and broken `errored` wave transitions.
+  3. `src/hackbot/runtime/orchestrator.py:replace()` dropped `model_override` when restarting stuck `FRONTIER_LOCKED_ROLES` (`web_deep`), reverting replaced Wave 2 runs to Wave 1's model family.
+- **Changes Applied (Zero Fallbacks, Full-Stack Ripple):**
+  1. **Schema v9 & Run-Scoped Fact Isolation (`core/models.py`, `core/store.py`, `gateway/server.py`, `gateway/ops.py`, `runtime/runner.py`, `cli.py`):** Added `runs.wave`, `facts.run_id`, `facts.wave`, and `relay_state` table (`SCHEMA_VERSION = 9`); tagged new facts with caller `run_id`/`wave`; filtered prior-wave `ruled_out`/`gate`/`unknown` facts for Wave 2+ callers across `search_facts`, `compile_target_brief`, `compact_brief`, `_op_fact`, `_op_compact_brief`, and `hb compact-brief --run <run_id>` while keeping `policy`/`waf` visible.
+  2. **SQLite Wave State Machine & Handoff Hardening (`variants/relay.py`, `surfaces/web/watchdog.py`, `runtime/orchestrator.py`, `core/config.py`):** Replaced `relay-state.json` outright with SQLite `relay_state`; switched to wave-local clocks, scaled wave budgets (`max_waves >= 3`), and active-candidate-only timestamps; reset `wrapup_sent_for_run` on late active candidates; added `("steer", rid, text)` outbox action for mid-turn wrap-up delivery (including watchdog fixation escalation); split hard rotation into `draining` -> `archived` -> `running` across ticks with `_end()` `own_interrupt` tracking; moved archives to `<shared>/wave-archives/wave-<N>/` and rewrote `<shared>/primitives.md` to `VERIFIED(flow_...)` lines only; filtered static extensions in SQL before `LIMIT 80` and sampled `actor_objects` via per-actor `ROW_NUMBER()` window quotas; paused errored waves explicitly; preserved `(harness, model_id)` and `wave` in `Orchestrator.replace`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_variant_08_relay.py` proves schema v9, zero Wave 1 `ruled_out`/`gate`/`unknown` leakage across all fact/brief endpoints, `policy`/`waf` preservation, external archival + `primitives.md` rewrite, `draining` -> `archived` -> `running` sequencing, late-candidate wrapup reset, dropped-candidate stall immunity, `max_waves=3` wave-local clocks, watchdog-fixation mid-turn `steer`, explicit errored-wave pausing, `Orchestrator.replace` cross-family model preservation, and SQL static/actor_objects fixes; (2) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with 0 violations; (3) `scripts/build-hb-zipapp.sh` builds and verifies the `hb` zipapp cleanly.
+  - **FAIL:** Any Wave 1 `ruled_out`/`gate`/`unknown` fact leaking to Wave 2, any `.wave1-archive/` or `relay-state.json` created, any race during `draining`, any silent advance/close/deadlock on errored waves, or any failing test.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

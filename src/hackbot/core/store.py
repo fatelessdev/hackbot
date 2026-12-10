@@ -12,11 +12,20 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
+from hackbot.core.models import (
+    WAVE_ISOLATED_FACT_KINDS,
+    ActorObject,
+    Fact,
+    Observation,
+    Program,
+    Run,
+    SessionRecord,
+    Target,
+)
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
@@ -107,7 +116,25 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    wave INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS relay_state (
+    target_id TEXT PRIMARY KEY REFERENCES targets(target_id),
+    started_at TEXT NOT NULL,
+    current_wave INTEGER NOT NULL DEFAULT 0,
+    wave_state TEXT NOT NULL DEFAULT 'idle'
+        CHECK (wave_state IN ('idle','running','draining','archived','paused','done')),
+    active_run_id TEXT REFERENCES runs(run_id),
+    wave_started_at TEXT,
+    wave_budget_m REAL NOT NULL DEFAULT 0.0,
+    wrapup_sent_for_run TEXT,
+    wrapup_sent_at TEXT,
+    wrapup_trigger TEXT,
+    draining_run_id TEXT,
+    draining_reason TEXT,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -166,7 +193,9 @@ CREATE TABLE IF NOT EXISTS facts (
     summary TEXT NOT NULL,
     proof_flow_id TEXT REFERENCES observations(flow_id),
     superseded_by TEXT REFERENCES facts(fact_id),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    run_id TEXT REFERENCES runs(run_id),
+    wave INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -448,11 +477,11 @@ class HuntStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
-        self._add_columns()
         self._upgrade_sessions_constraint()
         self._upgrade_candidates_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
+        self._add_columns()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -473,6 +502,11 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("wave", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+            "facts": [
+                ("run_id", "TEXT REFERENCES runs(run_id)"),
+                ("wave", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -796,17 +830,108 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, status, last_progress_at, started_at, ended_at, wave
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at, :wave
             )
             """,
             asdict(r),
         )
         self.conn.commit()
+
+    def get_relay_state(self, target_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM relay_state WHERE target_id=?", (target_id,))
+
+    def upsert_relay_state(
+        self,
+        target_id: str,
+        *,
+        started_at: str | None = None,
+        current_wave: int | None = None,
+        wave_state: str | None = None,
+        active_run_id: str | None = ...,  # type: ignore[assignment]
+        wave_started_at: str | None = ...,  # type: ignore[assignment]
+        wave_budget_m: float | None = None,
+        wrapup_sent_for_run: str | None = ...,  # type: ignore[assignment]
+        wrapup_sent_at: str | None = ...,  # type: ignore[assignment]
+        wrapup_trigger: str | None = ...,  # type: ignore[assignment]
+        draining_run_id: str | None = ...,  # type: ignore[assignment]
+        draining_reason: str | None = ...,  # type: ignore[assignment]
+    ) -> sqlite3.Row:
+        existing = self.get_relay_state(target_id)
+        now = utc_now_iso()
+        cur = dict(existing) if existing is not None else {
+            "target_id": target_id,
+            "started_at": started_at or now,
+            "current_wave": 0,
+            "wave_state": "idle",
+            "active_run_id": None,
+            "wave_started_at": None,
+            "wave_budget_m": 0.0,
+            "wrapup_sent_for_run": None,
+            "wrapup_sent_at": None,
+            "wrapup_trigger": None,
+            "draining_run_id": None,
+            "draining_reason": None,
+            "updated_at": now,
+        }
+        if started_at is not None:
+            cur["started_at"] = started_at
+        if current_wave is not None:
+            cur["current_wave"] = int(current_wave)
+        if wave_state is not None:
+            cur["wave_state"] = str(wave_state)
+        if active_run_id is not ...:
+            cur["active_run_id"] = active_run_id
+        if wave_started_at is not ...:
+            cur["wave_started_at"] = wave_started_at
+        if wave_budget_m is not None:
+            cur["wave_budget_m"] = float(wave_budget_m)
+        if wrapup_sent_for_run is not ...:
+            cur["wrapup_sent_for_run"] = wrapup_sent_for_run
+        if wrapup_sent_at is not ...:
+            cur["wrapup_sent_at"] = wrapup_sent_at
+        if wrapup_trigger is not ...:
+            cur["wrapup_trigger"] = wrapup_trigger
+        if draining_run_id is not ...:
+            cur["draining_run_id"] = draining_run_id
+        if draining_reason is not ...:
+            cur["draining_reason"] = draining_reason
+        cur["updated_at"] = now
+        self.conn.execute(
+            """
+            INSERT INTO relay_state(
+                target_id, started_at, current_wave, wave_state, active_run_id,
+                wave_started_at, wave_budget_m, wrapup_sent_for_run, wrapup_sent_at,
+                wrapup_trigger, draining_run_id, draining_reason, updated_at
+            ) VALUES (
+                :target_id, :started_at, :current_wave, :wave_state, :active_run_id,
+                :wave_started_at, :wave_budget_m, :wrapup_sent_for_run, :wrapup_sent_at,
+                :wrapup_trigger, :draining_run_id, :draining_reason, :updated_at
+            )
+            ON CONFLICT(target_id) DO UPDATE SET
+                started_at=excluded.started_at,
+                current_wave=excluded.current_wave,
+                wave_state=excluded.wave_state,
+                active_run_id=excluded.active_run_id,
+                wave_started_at=excluded.wave_started_at,
+                wave_budget_m=excluded.wave_budget_m,
+                wrapup_sent_for_run=excluded.wrapup_sent_for_run,
+                wrapup_sent_at=excluded.wrapup_sent_at,
+                wrapup_trigger=excluded.wrapup_trigger,
+                draining_run_id=excluded.draining_run_id,
+                draining_reason=excluded.draining_reason,
+                updated_at=excluded.updated_at
+            """,
+            cur,
+        )
+        self.conn.commit()
+        row = self.get_relay_state(target_id)
+        assert row is not None
+        return row
 
     def update_run_sync(
         self,
@@ -1321,7 +1446,34 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55) -> str:
+    def _resolve_caller_wave(self, *, run_id: str | None = None, caller_wave: int | None = None) -> int | None:
+        if caller_wave is not None:
+            return int(caller_wave)
+        if run_id:
+            row = self.get_run(str(run_id))
+            if row is not None:
+                return int(row["wave"] or 1)
+        return None
+
+    @staticmethod
+    def _wave_fact_filter_sql(caller_wave: int | None, *, alias: str = "") -> tuple[str, list[Any]]:
+        if caller_wave is None or int(caller_wave) < 2:
+            return "", []
+        prefix = f"{alias}." if alias else ""
+        placeholders = ",".join("?" for _ in WAVE_ISOLATED_FACT_KINDS)
+        return (
+            f" AND NOT ({prefix}fact_kind IN ({placeholders}) AND COALESCE({prefix}wave, 1) < ?)",
+            [*WAVE_ISOLATED_FACT_KINDS, int(caller_wave)],
+        )
+
+    def compact_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 55,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
         t = self.get_target(target_id)
         if t is None:
@@ -1452,16 +1604,18 @@ class HuntStore:
                 + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
             )
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave)
         facts = self._all(
-            """
+            f"""
             SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
+            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL{wave_clause}
             ORDER BY CASE fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
                                     WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
                      created_at DESC
             LIMIT 18
             """,
-            (t["program_id"], target_id),
+            (t["program_id"], target_id, *wave_args),
         )
         ruled_out_blob = "\n".join(
             str(f["summary"] or "").upper() for f in facts if str(f["fact_kind"]) == "ruled_out"
@@ -1671,10 +1825,10 @@ class HuntStore:
             """
             INSERT INTO facts(
                 fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                proof_flow_id, superseded_by, created_at
+                proof_flow_id, superseded_by, created_at, run_id, wave
             ) VALUES (
                 :fact_id, :program_id, :target_id, :commit_sha, :fact_kind, :summary,
-                :proof_flow_id, :superseded_by, :created_at
+                :proof_flow_id, :superseded_by, :created_at, :run_id, :wave
             )
             """,
             asdict(fact),
@@ -1686,11 +1840,21 @@ class HuntStore:
         self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
         self.conn.commit()
 
-    def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
+    def search_facts(
+        self,
+        query: str,
+        *,
+        program_id: str | None = None,
+        limit: int = 20,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> list[sqlite3.Row]:
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
         q = (query or "").strip()
         if not q or q == "*":
-            sql = "SELECT * FROM facts WHERE superseded_by IS NULL"
-            args: list[Any] = []
+            wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave)
+            sql = f"SELECT * FROM facts WHERE superseded_by IS NULL{wave_clause}"
+            args: list[Any] = list(wave_args)
             if program_id is not None:
                 sql += " AND program_id=?"
                 args.append(program_id)
@@ -1709,12 +1873,13 @@ class HuntStore:
                 tokens.append(tok)
         fts_q = " ".join(tokens)
 
-        sql = """
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave, alias="f")
+        sql = f"""
             SELECT f.* FROM facts_fts fts
             JOIN facts f ON f.fact_id = fts.fact_id
-            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL
+            WHERE facts_fts MATCH ? AND f.superseded_by IS NULL{wave_clause}
         """
-        args = [fts_q]
+        args = [fts_q, *wave_args]
         if program_id is not None:
             sql += " AND f.program_id=?"
             args.append(program_id)
@@ -1726,7 +1891,14 @@ class HuntStore:
             fallback_args = ['"' + q.replace('"', '""') + '"', *args[1:]]
             return self._all(sql, fallback_args)
 
-    def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
+    def compile_target_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 50,
+        run_id: str | None = None,
+        caller_wave: int | None = None,
+    ) -> list[str]:
         """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
         if not t:
@@ -1741,16 +1913,18 @@ class HuntStore:
         shas = safe_json_loads(t["commit_shas_json"], {})
         if shas:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
+        eff_wave = self._resolve_caller_wave(run_id=run_id, caller_wave=caller_wave)
+        wave_clause, wave_args = self._wave_fact_filter_sql(eff_wave)
         rows = self._all(
-            """
+            f"""
             SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
+            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL{wave_clause}
             ORDER BY CASE fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
                                     WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
                      created_at DESC
             LIMIT 30
             """,
-            (t["program_id"], target_id),
+            (t["program_id"], target_id, *wave_args),
         )
         for r in rows:
             if len(lines) >= max_lines - 4:

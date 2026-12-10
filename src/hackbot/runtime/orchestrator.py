@@ -345,9 +345,10 @@ class Orchestrator:
         *,
         replacing: Any = None,
         model_override: tuple[str, str] | None = None,
+        wave: int = 1,
     ) -> Any:
         harness, model = model_override if model_override is not None else self.model_for(target_id, role, replacing=replacing)
-        run, token = self.launcher.new_run(target_id, role, harness, model)
+        run, token = self.launcher.new_run(target_id, role, harness, model, wave=wave)
         self.tokens[str(run["run_id"])] = token
         self.outbox.append(("start", str(run["run_id"]), ""))
         return run
@@ -374,6 +375,11 @@ class Orchestrator:
         self.sent_after[rid] = val
         if val is not None:
             self.store.update_run_sync(rid, sent_after_ts=val)
+
+    def steer(self, run: Any, text: str) -> None:
+        """Enqueue a non-blocking mid-turn steer command for a busy run."""
+        rid = str(run["run_id"])
+        self.outbox.append(("steer", rid, text))
 
     async def flush(self) -> None:
         """§3.7 #3: Non-blocking flush — defer failed outbox items to `retry_next_tick` so one flaky chat never stalls others."""
@@ -403,6 +409,10 @@ class Orchestrator:
                             queued_at=now_iso,
                         )
                         self.send_failures.pop(key, None)
+                elif kind == "steer":
+                    run = self.store.get_run(key)
+                    if run is not None and run["chat_id"]:
+                        await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": text})
                 elif kind == "end":
                     await self._end(key)
             except Exception as exc:
@@ -436,6 +446,7 @@ class Orchestrator:
             return
         self.launcher.forget_token(run)
         if run["chat_id"] and busy(self.sessions.get(str(run["chat_id"]))):
+            self.own_interrupt.add(run_id)
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
@@ -993,7 +1004,13 @@ class Orchestrator:
             # §3.7 #5: Frontier no-downgrade lock — restart AT MOST ONCE on own model, then pause with alert!
             restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
             if restarts <= 1 and role != "tiebreaker":
-                new = self.new_run(tid, role, replacing=None)
+                new = self.new_run(
+                    tid,
+                    role,
+                    replacing=None,
+                    model_override=(str(run["harness"]), str(run["model_id"])),
+                    wave=int(run["wave"] or 1),
+                )
                 if role == "final_gate" and cand is not None:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
