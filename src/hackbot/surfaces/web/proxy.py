@@ -671,6 +671,109 @@ def proxy_control_token_path(cfg: "HackbotConfig", target_id: str) -> Path:
     return proxy_control_dir(cfg) / f"{tid}.proxy.ctl.token"
 
 
+def read_proxy_state(cfg: "HackbotConfig", target_id: str) -> dict[str, Any] | None:
+    """Read host-owned `<var_dir>/proxies/<target_id>.json` if present; returns a dict (empty on corrupt JSON) or None if absent."""
+    pjson = proxy_state_path(cfg, target_id)
+    if not pjson.is_file():
+        return None
+    data = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+    return data if isinstance(data, dict) else {}
+
+
+class EphemeralWebScopeProxy:
+    """Runs a `WebScopeProxy` on a dedicated daemon thread with its own asyncio event loop.
+
+    Used by standalone `collect_live_stage0` / `hb stage0` when no orchestrator-managed proxy exists.
+    """
+
+    def __init__(
+        self,
+        store: "HuntStore",
+        cfg: "HackbotConfig",
+        target_id: str,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        allow_local_fixture_scope: bool = False,
+        dns_resolver: Callable[..., list[Any]] | None = None,
+        upstream_verify_tls: bool = True,
+    ) -> None:
+        self._proxy = WebScopeProxy(
+            store,
+            cfg,
+            target_id,
+            host=host,
+            port=port,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            dns_resolver=dns_resolver,
+            upstream_verify_tls=upstream_verify_tls,
+        )
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self.info: dict[str, Any] = {}
+
+    @property
+    def url(self) -> str:
+        return self._proxy.url
+
+    @property
+    def ca_bundle(self) -> Path:
+        raw = str(self.info.get("ca_bundle") or "").strip()
+        return Path(raw) if raw else self._proxy.ca_bundle
+
+    def start(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        ready = threading.Event()
+        err_box: list[BaseException] = []
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            try:
+                self.info = loop.run_until_complete(self._proxy.start())
+            except BaseException as exc:
+                err_box.append(exc)
+                ready.set()
+                loop.close()
+                return
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(self._proxy.stop())
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        thread = threading.Thread(
+            target=_runner,
+            name=f"hb-stage0-proxy-{self._proxy.target_id}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        if not ready.wait(timeout=timeout_s):
+            self.stop()
+            raise RuntimeError(f"web_proxy_dead: timed out starting ephemeral scope proxy for {self._proxy.target_id}")
+        if err_box:
+            raise RuntimeError(
+                f"web_proxy_dead: ephemeral scope proxy failed to start for {self._proxy.target_id}: {err_box[0]}"
+            ) from err_box[0]
+        return self.info
+
+    def stop(self, *, timeout_s: float = 5.0) -> None:
+        loop = self._loop
+        thread = self._thread
+        self._loop = None
+        self._thread = None
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout_s)
+
+
 # --------------------------------------------------------------------------- WebScopeProxy
 class WebScopeProxy:
     """Async local HTTP/HTTPS MITM forward proxy enforcing scope, SSRF, RPS/WAF, headers, and immutable flows."""
@@ -736,6 +839,7 @@ class WebScopeProxy:
         self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
         self._ctl_server: asyncio.AbstractServer | None = None
         self._ctl_token: str = ""
         self.control_socket_path: Path = proxy_control_socket_path(cfg, target_id)
@@ -847,6 +951,9 @@ class WebScopeProxy:
             self._ctl_server = None
         if self._server is not None:
             self._server.close()
+            for w in list(self._active_writers):
+                with contextlib.suppress(Exception):
+                    w.close()
             await self._server.wait_closed()
             self._server = None
         if self._client is not None:
@@ -1548,7 +1655,9 @@ class WebScopeProxy:
                         flow_id = new_ulid("flow_")
                         sse_out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
                         resp_hdrs: dict[str, str] = {}
-                        for k, v in resp.headers.multi_items():
+                        for raw_k, raw_v in resp.headers.raw:
+                            k = raw_k.decode("iso-8859-1", errors="replace")
+                            v = raw_v.decode("iso-8859-1", errors="replace")
                             low = k.lower()
                             if low in _HOP_BY_HOP or low in ("content-length", "content-encoding"):
                                 continue
@@ -1809,7 +1918,9 @@ class WebScopeProxy:
                 extra_out.append(("X-HB-Redirect-Out-Of-Scope", next_url))
 
         out_lines = [f"HTTP/1.1 {status} {reason_phrase}"]
-        for k, v in resp_headers_obj.multi_items():
+        for raw_k, raw_v in resp_headers_obj.raw:
+            k = raw_k.decode("iso-8859-1", errors="replace")
+            v = raw_v.decode("iso-8859-1", errors="replace")
             low = k.lower()
             if low in _HOP_BY_HOP or low == "content-length":
                 continue
@@ -1822,11 +1933,15 @@ class WebScopeProxy:
             safe_v = web_ops.sanitize_http_header_value(str(v), max_len=512)
             if safe_v:
                 out_lines.append(f"{k}: {safe_v}")
+        client_wants_close = any(
+            k.lower() in ("connection", "proxy-connection") and "close" in v.lower()
+            for k, v in headers
+        )
         out_lines.append(f"Content-Length: {len(resp_body)}")
-        out_lines.append("Connection: keep-alive")
+        out_lines.append("Connection: close" if client_wants_close else "Connection: keep-alive")
         writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + resp_body)
         await writer.drain()
-        return True
+        return not client_wants_close
 
     async def _forward_websocket(
         self,
@@ -2175,6 +2290,11 @@ class WebScopeProxy:
 
         is_tls = first_byte == b"\x16"
         if is_tls:
+            # If the target's approved scope only allows explicit `http://` for this host:port
+            # (never `https://`), abort before MITM TLS handshake so probing tools (e.g. `pd-httpx`)
+            # observe a clean TLS failure rather than a false-positive HTTP 403 over HTTPS.
+            if not self.checker.allows_scheme_host_port("https", host, port):
+                return
             # Upgrade client connection to TLS with our dynamically minted leaf cert for `host`
             ssl_ctx = self.ca.ssl_context_for_host(host)
             loop = asyncio.get_running_loop()
@@ -2222,6 +2342,7 @@ class WebScopeProxy:
                 break
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._active_writers.add(writer)
         try:
             while True:
                 req = await _read_http_request(reader)
@@ -2252,6 +2373,7 @@ class WebScopeProxy:
         except Exception as exc:
             log.warning("proxy_client_error target=%s error=%s", self.target_id, exc)
         finally:
+            self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()
