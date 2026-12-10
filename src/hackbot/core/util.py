@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,9 +17,40 @@ from urllib.parse import urlparse
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_ULID_RE = re.compile(r"^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$")
+_PREFIX_ULID_RE = re.compile(r"^[a-zA-Z]{1,16}[_-][0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
 _PREFIX_HEX_ID_RE = re.compile(r"^[a-zA-Z]{1,16}[_-][0-9a-fA-F]{8,}$")
+_PREFIX_ALNUM_ID_RE = re.compile(r"^[a-zA-Z]{1,16}[_-](?=[a-zA-Z0-9]*\d)(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]{8,}$")
+_JWT_RE = re.compile(r"^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$")
+_B64URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,}$")
+_DYNAMIC_SLUG_NUM_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*[-_]\d+$")
+_DYNAMIC_SLUG_RAND_RE = re.compile(
+    r"^[a-zA-Z][a-zA-Z0-9_-]*[-_](?=[a-zA-Z0-9]*\d)(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]{6,}$"
+)
 _INT_RE = re.compile(r"^\d+$")
+
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    n = len(s)
+    counts = Counter(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _is_high_entropy_token(seg: str) -> bool:
+    if _JWT_RE.match(seg):
+        return True
+    if not _B64URL_TOKEN_RE.match(seg):
+        return False
+    has_digit = any(ch.isdigit() for ch in seg)
+    has_upper = any(ch.isupper() for ch in seg)
+    has_lower = any(ch.islower() for ch in seg)
+    # Require mixed character classes (digits + letters, or upper + lower + non-word/digit) so plain kebab-case words stay intact.
+    if not ((has_digit and (has_upper or has_lower)) or (has_upper and has_lower)):
+        return False
+    return _shannon_entropy(seg) >= 3.5
 
 
 def utc_now_iso(offset_seconds: int = 0) -> str:
@@ -66,6 +99,18 @@ def hash_cap_token(token: str) -> str:
     return sha256_text(token.strip())
 
 
+PATH_PLACEHOLDER_NUM = ":num"
+PATH_PLACEHOLDER_UUID = ":uuid"
+PATH_PLACEHOLDER_HEX = ":hex"
+PATH_PLACEHOLDER_ID = ":id"
+PATH_PLACEHOLDERS: tuple[str, ...] = (
+    PATH_PLACEHOLDER_NUM,
+    PATH_PLACEHOLDER_UUID,
+    PATH_PLACEHOLDER_HEX,
+    PATH_PLACEHOLDER_ID,
+)
+
+
 def canonical_path_shape(url_or_path: str) -> str:
     parsed = urlparse(url_or_path)
     path = parsed.path if (parsed.scheme or parsed.netloc) else url_or_path.split("?", 1)[0]
@@ -74,13 +119,19 @@ def canonical_path_shape(url_or_path: str) -> str:
         if not seg:
             continue
         if _INT_RE.match(seg):
-            segs.append(":num")
+            segs.append(PATH_PLACEHOLDER_NUM)
         elif _UUID_RE.match(seg):
-            segs.append(":uuid")
+            segs.append(PATH_PLACEHOLDER_UUID)
+        elif _ULID_RE.match(seg):
+            segs.append(":ulid")
         elif _HEX_RE.match(seg):
-            segs.append(":hex")
-        elif _PREFIX_HEX_ID_RE.match(seg):
-            segs.append(":id")
+            segs.append(PATH_PLACEHOLDER_HEX)
+        elif _PREFIX_ULID_RE.match(seg) or _PREFIX_HEX_ID_RE.match(seg) or _PREFIX_ALNUM_ID_RE.match(seg):
+            segs.append(PATH_PLACEHOLDER_ID)
+        elif _is_high_entropy_token(seg):
+            segs.append(":token")
+        elif "." not in seg and (_DYNAMIC_SLUG_NUM_RE.match(seg) or _DYNAMIC_SLUG_RAND_RE.match(seg)):
+            segs.append(":slug")
         else:
             segs.append(seg)
     return "/" + "/".join(segs)
