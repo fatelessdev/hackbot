@@ -3,16 +3,14 @@
 Zero multi-agent hunting coordination tax:
 1. Step 0 — 0-Token Deterministic Host Recon Engine + conditional 0-RPS `site-repo/` offline decompile.
 2. Step 1 — ONE Unbroken Hunter (`web_deep`, CodeMode + `PreCompact` + transparent `WebScopeProxy` + `hb` CLI).
-3. Step 2 — Independent Fresh `final_gate` with at most ONE (`max_bounces=1`) `needs_repro` bounce.
+3. Step 2 — Independent Fresh `final_gate` per candidate.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core.util import safe_json_loads
 from hackbot.variants.common import (
     load_dossier_brief_parts,
     run_deterministic_step0 as _shared_step0,
@@ -24,28 +22,6 @@ if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
 
-def _bounces_path(shared: Path) -> Path:
-    return shared / "solo-bounces.json"
-
-
-def read_bounces(shared: Path) -> dict[str, int]:
-    p = _bounces_path(shared)
-    if not p.is_file():
-        return {}
-    data = safe_json_loads(p.read_text(encoding="utf-8"), {})
-    return {str(k): int(v) for k, v in data.items()} if isinstance(data, dict) else {}
-
-
-def record_bounce(shared: Path, cand_id: int) -> int:
-    bounces = read_bounces(shared)
-    key = str(cand_id)
-    bounces[key] = bounces.get(key, 0) + 1
-    p = _bounces_path(shared)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(bounces, indent=2, sort_keys=True), encoding="utf-8")
-    return bounces[key]
-
-
 def run_deterministic_step0(
     store: "HuntStore",
     cfg: "HackbotConfig",
@@ -54,40 +30,6 @@ def run_deterministic_step0(
     extra_signals: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return _shared_step0(store, cfg, target_id, variant_name="var-04-solo", extra_signals=extra_signals)
-
-
-def request_needs_repro_bounce(
-    orch: Any,
-    target_id: str,
-    cand_id: int,
-    question: str,
-) -> dict[str, Any]:
-    """Allow `final_gate` to bounce a candidate back to the unbroken `web_deep` session at most ONCE (`solo_max_bounces`)."""
-    store: HuntStore = orch.store
-    cfg = orch.cfg
-    t = store.get_target(target_id)
-    if t is None:
-        raise KeyError(f"target {target_id} not found")
-    shared = Path(str(t["shared_folder"]))
-    used = read_bounces(shared).get(str(cand_id), 0)
-    limit = int(getattr(cfg, "solo_max_bounces", 1))
-    if used >= limit:
-        return {"bounced": False, "reason": f"max {limit} bounce(s) already exhausted for candidate {cand_id}", "bounces": used}
-    deep_live = store.live_run(target_id, "web_deep")
-    if deep_live is None:
-        return {"bounced": False, "reason": "no live web_deep session to bounce to", "bounces": used}
-    count = record_bounce(shared, cand_id)
-    store.set_candidate_status(cand_id, "queued")
-    fg_live = store.live_run(target_id, "final_gate")
-    if fg_live is not None and fg_live["current_cand_id"] is not None and int(fg_live["current_cand_id"]) == int(cand_id):
-        store.set_current_cand(str(fg_live["run_id"]), None)
-    orch.post(
-        deep_live,
-        f"Final Gate requested ONE targeted proof clarification for candidate {cand_id} (bounce {count}/{limit}): "
-        f"{question.strip()}. Provide verified gateway flow_id / negative control and re-submit `hb verdict {cand_id}`.",
-    )
-    store.append_event("solo_needs_repro_bounce", {"target_id": target_id, "cand_id": cand_id, "bounce": count})
-    return {"bounced": True, "bounces": count, "limit": limit}
 
 
 def start_solo_target(orch: Any, target_id: str) -> None:
@@ -140,6 +82,16 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
     runs = store.list_runs(target_id=target_id)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
     if analyst_live is None and deep_live is None and not has_done_deep:
+        max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
+        errored_deep = sum(1 for r in runs if str(r["role"]) == "web_deep" and str(r["status"]) == "errored")
+        if errored_deep >= max_retries:
+            why = f"web_deep errored {errored_deep} times (limit {max_retries}); pausing target"
+            if hasattr(orch, "_pause"):
+                orch._pause(target_id, why)
+            else:
+                store.set_target_status(target_id, "paused")
+                store.append_event("target_paused", {"target_id": target_id, "why": why})
+            return
         orch.new_run(target_id, "web_deep")
         deep_live = store.live_run(target_id, "web_deep")
 

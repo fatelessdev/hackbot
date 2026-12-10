@@ -15,7 +15,7 @@ from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.surfaces.registry import driver_for
 
 PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
-OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "approved"}
+OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "submitted"}
 
 
 def _context(store: HuntStore, report_id: str) -> tuple[Any, Any, Any, Any, Any]:
@@ -145,13 +145,28 @@ class Filer:
         rep = self.store.get_report(report_id)
         if rep is None:
             raise KeyError(f"report {report_id} not found")
-        if rep["operator_status"] == "auto_submitted_neon":
+        if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
             raise ValueError(f"report {report_id} was already filed; nothing more to decide")
         status = OPERATOR_ACTIONS.get(action)
         if status is None:
             raise ValueError(f"unknown action {action!r}: {', '.join(OPERATOR_ACTIONS)}")
-        if action == "submitted" and not url:
+        clean_url = url.strip() if isinstance(url, str) else url
+        if action == "submitted" and not clean_url:
             raise ValueError("Submitted needs the report's URL")
-        self.store.set_operator_status(report_id, status, note=note, submission_url=url)
+        self.store.set_operator_status(report_id, status, note=note, submission_url=clean_url)
         self.store.append_event("operator_action", {"report_id": report_id, "action": action})
         return {"report_id": report_id, "operator_status": status}
+
+    def retry_filing(self, report_id: str) -> dict[str, Any]:
+        """Clear a stopped or CAPTCHA-paused filing state and re-queue for the next auto-submit tick."""
+        rep = self.store.get_report(report_id)
+        if rep is None:
+            raise KeyError(f"report {report_id} not found")
+        if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
+            raise ValueError(f"report {report_id} was already filed; nothing to retry")
+        if rep["neon_verdict"] != "SUBMIT_APPROVED":
+            raise ValueError(f"report {report_id} was not cleared for auto-submit")
+        now = utc_now_iso()
+        self.store.reset_for_retry(report_id, auto_submit_after=now)
+        self.store.append_event("filing_retry_requested", {"report_id": report_id})
+        return {"report_id": report_id, "operator_status": "pending", "auto_submit_after": now}

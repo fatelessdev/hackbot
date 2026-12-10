@@ -15,13 +15,14 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
-from hackbot.core.util import parse_iso_ts, utc_now_iso
+from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
 from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
@@ -62,6 +63,10 @@ UNATTENDED_RETRY_SECONDS = 120
 NUDGE_SILENT = (
     "You have gone quiet. If a command hangs, stop it, then take the next step on your candidate; "
     "finish it with `hb verdict`."
+)
+NUDGE_SILENT_WEB = (
+    "You have gone quiet. If a command hangs, stop it, then continue your hunt and file any proved findings "
+    "or finish your turn cleanly."
 )
 NUDGE_UNATTENDED = "Hackbot runs unattended: nobody can answer questions or permission requests. Decide yourself and go on."
 WAKE_LEAD = (
@@ -119,6 +124,10 @@ def turn_end(session: dict[str, Any] | None) -> tuple[str, str] | None:
 
 def _ts(value: str | None) -> float:
     return parse_iso_ts(value).timestamp() if value else 0.0
+
+
+def _ts_to_iso(value: float) -> str:
+    return datetime.fromtimestamp(value, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 # ------------------------------------------------------------------ the pipeline's two ports
@@ -214,6 +223,7 @@ class Orchestrator:
         self._hydrate_sync_state()
         self._recovered = False
         self._web_proxies: dict[str, Any] = {}
+        self._proxy_wrapup_deadlines: dict[str, float] = {}
         self.paused_why: dict[str, str] = dict(hq.read_heartbeat(self.cfg).get("paused") or {})  # kept over a restart
         self._retry = hq.read_settings(self.cfg)["retry"]
 
@@ -226,6 +236,20 @@ class Orchestrator:
                 self.turn_seen[rid] = str(run["last_seen_turn_ts"])
             if run["chat_id"] and run["queued_row_id"] is not None and run["queued_at"]:
                 self.queued[rid] = (str(run["chat_id"]), str(run["queued_row_id"]), _ts(str(run["queued_at"])))
+            if run["retry_after_at"] is not None:
+                self.retry_after[rid] = _ts(str(run["retry_after_at"]))
+            if run["silent_nudge_at"] is not None:
+                cand_id = int(run["silent_nudge_cand_id"]) if run["silent_nudge_cand_id"] is not None else None
+                self.nudged_silent[rid] = (_ts(str(run["silent_nudge_at"])), cand_id)
+            if run["unattended_count"] is not None or run["unattended_at"] is not None:
+                self.told_unattended[rid] = (
+                    int(run["unattended_count"] or 0),
+                    _ts(str(run["unattended_at"])) if run["unattended_at"] else 0.0,
+                )
+            if run["watchdog_state_json"]:
+                parsed = safe_json_loads(str(run["watchdog_state_json"]), {})
+                if isinstance(parsed, dict):
+                    self._web_watchdog_state[rid] = parsed
 
     # ------------------------------------------------------------ loop
     async def run_forever(self, interval_s: float = 10.0) -> None:
@@ -276,17 +300,49 @@ class Orchestrator:
         self.hunting, self.max_parallel, self.auto_submit = not now["paused"], now["max_parallel"], now["auto_submit"]
         self.target_ids = list(now["hunting"])
 
+    def _requeue_held_candidate(self, role: str, cand_id: Any) -> None:
+        """Revert a candidate held by a crashed/rotated/proxy-failed run back to `queued`."""
+        if cand_id is None:
+            return
+        cid = int(cand_id)
+        if role == "prover":
+            self.store.set_candidate_status(cid, "queued")
+        elif role in ("verifier", "jury"):
+            cand = self.store.get_candidate(cid)
+            if cand is not None and str(cand["status"]) == "checking":
+                self.store.set_candidate_status(cid, "queued")
+
     def _recover_starts(self) -> None:
         """A run is stored before its session starts, and its token lives only in memory until then: one that has
-        no chat after a restart can never start, and would hold its role on the target forever."""
+        no chat after a restart can never start, and would hold its role on the target forever. Also sweep any
+        orphaned `proving` (all surfaces) or `checking` (web/mobile) candidates with no live run back to `queued`."""
         for run in self.store.list_runs(status="running"):
             if run["chat_id"] or run["role"] == "scout_sub" or str(run["run_id"]) in self.tokens:
                 continue
             self.store.update_run_status(str(run["run_id"]), "errored", ended=True)
             self.store.set_current_cand(str(run["run_id"]), None)
-            if run["role"] == "prover" and run["current_cand_id"] is not None:
-                self.store.set_candidate_status(int(run["current_cand_id"]), "queued")
+            self._requeue_held_candidate(str(run["role"]), run["current_cand_id"])
             self._pause(str(run["target_id"]), f"{run['role']} was starting when Hackbot stopped")
+        live_held = {
+            int(r["current_cand_id"])
+            for r in self.store.list_runs(status="running")
+            if r["current_cand_id"] is not None
+        }
+        for t in self.store.list_targets():
+            tid = str(t["target_id"])
+            surface = str(t["surface_type"])
+            requeue_checking = not (has_driver(surface) and driver_for(surface).uses_workcopy)
+            for cand in self.store.list_candidates(tid):
+                cid = int(cand["cand_id"])
+                cstatus = str(cand["status"])
+                if cid in live_held:
+                    continue
+                if cstatus == "proving" or (cstatus == "checking" and requeue_checking):
+                    self.store.set_candidate_status(cid, "queued")
+                    self.store.append_event(
+                        "candidate_requeued",
+                        {"target_id": tid, "cand_id": cid, "from_status": cstatus, "reason": "orphaned_on_startup"},
+                    )
 
     # ------------------------------------------------------------ starting
     async def start_targets(self) -> None:
@@ -352,10 +408,7 @@ class Orchestrator:
         rid = str(run["run_id"])
         self.outbox.append(("send", rid, text))
         end = turn_end(self.sessions.get(str(run["chat_id"]))) if run["chat_id"] else None
-        val = end[0] if end else None
-        self.sent_after[rid] = val
-        if val is not None:
-            self.store.update_run_sync(rid, sent_after_ts=val)
+        self.sent_after[rid] = end[0] if end else None
 
     async def flush(self) -> None:
         """§3.7 #3: Non-blocking flush — defer failed outbox items to `retry_next_tick` so one flaky chat never stalls others."""
@@ -369,6 +422,7 @@ class Orchestrator:
                     retry_next_tick.append(item)
                     continue
                 self.retry_after.pop(key, None)
+                self.store.update_run_sync(key, clear_retry_after=True)
             try:
                 if kind == "start":
                     await self._start(key)
@@ -379,8 +433,11 @@ class Orchestrator:
                         row = str((res or {}).get("id") or "") if isinstance(res, dict) else ""
                         now_iso = utc_now_iso()
                         self.queued[key] = (str(run["chat_id"]), row, parse_iso_ts(now_iso).timestamp())
+                        sent_after_val = self.sent_after.get(key)
                         self.store.update_run_sync(
                             key,
+                            sent_after_ts=sent_after_val,
+                            clear_sent_after=(sent_after_val is None),
                             queued_row_id=int(row) if row.isdigit() else 0,
                             queued_at=now_iso,
                         )
@@ -400,8 +457,11 @@ class Orchestrator:
                         retry_next_tick.append(item)
                         continue
                     self.send_failures.pop(key, None)
+                    self.sent_after.pop(key, None)
+                    self.store.update_run_sync(key, clear_sent_after=True)
                     run = self.store.get_run(key)
-                    self._pause(str(run["target_id"]), f"{run['role']}'s message couldn't be sent {tries} times: {exc}")
+                    if run is not None:
+                        self._pause(str(run["target_id"]), f"{run['role']}'s message couldn't be sent {tries} times: {exc}")
         if retry_next_tick:
             self.outbox = [*retry_next_tick, *self.outbox]
 
@@ -442,10 +502,9 @@ class Orchestrator:
     async def _cleanup_finished_targets(self) -> None:
         for tid in list(self._web_proxies):
             t = self.store.get_target(tid)
-            if t is None or t["status"] in ("done", "paused"):
-                surface = str(t["surface_type"]) if t is not None else "web"
-                if has_driver(surface):
-                    await driver_for(surface).cleanup_target(self, tid)
+            surface = str(t["surface_type"]) if t is not None else "web"
+            if has_driver(surface):
+                await driver_for(surface).cleanup_target(self, tid)
 
     def _pause(self, target_id: str, why: str) -> None:
         """Never switch models quietly after a failure (a quota, a provider error): stop the target and say so."""
@@ -493,6 +552,7 @@ class Orchestrator:
             return  # Daemon's list may not show the steered turn yet
         told += 1
         self.told_unattended[rid] = (told, now)
+        self.store.update_run_sync(rid, unattended_count=told, unattended_at=_ts_to_iso(now))
         if told > MAX_UNATTENDED_TOLD:
             if run["role"] == "scout_lead":
                 self._pause(tid, f"the scout kept asking for input ({told - 1} times)")
@@ -591,8 +651,9 @@ class Orchestrator:
             retries = int(run["retry_count"] or 0)
             if retries < len(TRANSIENT_BACKOFF_SECONDS):
                 delay = TRANSIENT_BACKOFF_SECONDS[retries]
-                self.store.update_run_sync(rid, retry_count=retries + 1)
-                self.retry_after[rid] = now + delay
+                retry_at = now + delay
+                self.retry_after[rid] = retry_at
+                self.store.update_run_sync(rid, retry_count=retries + 1, retry_after_at=_ts_to_iso(retry_at))
                 self.store.append_event("transient_retry", {"run_id": rid, "retry": retries + 1, "delay_s": delay, "why": why})
                 self.post(run, "Your last turn hit a transient provider error. Retry your last step and continue.")
                 return
@@ -605,10 +666,12 @@ class Orchestrator:
             if busy(session) and now - _ts(str(run["last_progress_at"])) > self.cfg.stall_timeout_seconds * 4 and not self._children_working(run, now):
                 if rid not in self.nudged_silent:
                     self.nudged_silent[rid] = (now, None)
+                    self.store.update_run_sync(rid, silent_nudge_at=_ts_to_iso(now), silent_nudge_cand_id=None)
                     with contextlib.suppress(Exception):
                         await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": WAKE_LEAD})
                 elif now - self.nudged_silent[rid][0] > self.cfg.stall_timeout_seconds * 4:
                     self.nudged_silent[rid] = (now, None)
+                    self.store.update_run_sync(rid, silent_nudge_at=_ts_to_iso(now), silent_nudge_cand_id=None)
                     self.notifier("Hackbot's scout has gone quiet", {"target_id": tid, "chat_id": run["chat_id"]})
             return
         if self.turn_seen.get(rid) != end[0] and not self._own_interrupt(rid, end):
@@ -618,8 +681,9 @@ class Orchestrator:
             if why:
                 await self._handle_turn_failure(run, why, kind, now)
                 return
-            if int(run["retry_count"] or 0) > 0:
-                self.store.update_run_sync(rid, retry_count=0)
+            if int(run["retry_count"] or 0) > 0 or rid in self.retry_after:
+                self.retry_after.pop(rid, None)
+                self.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
         # Idle but not ended: the hook let it stop because subagents were working. Once they go quiet, wake it.
         if self._children_working(run, now) or now - _ts(end[0]) < self.cfg.lead_quiet_seconds:
             return
@@ -725,6 +789,18 @@ class Orchestrator:
             if end is None:
                 if busy(session):
                     await drv.maybe_steer_run(self, run, now)
+                    t_now = self.store.get_target(str(run["target_id"]))
+                    if t_now is None or str(t_now["status"]) in ("paused", "done"):
+                        return
+                    if now - _ts(str(run["last_progress_at"])) >= self.cfg.stall_timeout_seconds:
+                        nudged = self.nudged_silent.get(rid)
+                        if nudged is None or nudged[1] is not None:
+                            self.nudged_silent[rid] = (now, None)
+                            self.store.update_run_sync(rid, silent_nudge_at=_ts_to_iso(now), silent_nudge_cand_id=None)
+                            with contextlib.suppress(Exception):
+                                await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": NUDGE_SILENT_WEB})
+                        elif now - nudged[0] >= self.cfg.stall_timeout_seconds:
+                            await self.replace(run, "it stayed silent after a nudge")
                     return
                 if (
                     asking(session)
@@ -758,8 +834,9 @@ class Orchestrator:
             if why:
                 await self._handle_turn_failure(run, why, kind, now)
                 return
-            if int(run["retry_count"] or 0) > 0:
-                self.store.update_run_sync(rid, retry_count=0)
+            if int(run["retry_count"] or 0) > 0 or rid in self.retry_after:
+                self.retry_after.pop(rid, None)
+                self.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
             frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
             drv.on_run_turn_end(self, run, assistant_text(frame))
             return
@@ -774,9 +851,10 @@ class Orchestrator:
             if why:
                 await self._handle_turn_failure(run, why, kind, now)
                 return
-            if int(run["retry_count"] or 0) > 0:
-                self.store.update_run_sync(rid, retry_count=0)
-            if (rid, int(run["current_cand_id"])) in self.pipeline._nudged:
+            if int(run["retry_count"] or 0) > 0 or rid in self.retry_after:
+                self.retry_after.pop(rid, None)
+                self.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
+            if self.pipeline.was_nudged(run):
                 await self.replace(run, "it ended its turn twice without a verdict")
             elif self.pipeline.turn_ended(run):
                 self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
@@ -793,7 +871,7 @@ class Orchestrator:
             ):
                 return
             # Session went idle / reaped (`session_inactivity`) still holding a candidate with no active turn: nudge once, then replace.
-            if (rid, int(run["current_cand_id"])) in self.pipeline._nudged:
+            if self.pipeline.was_nudged(run):
                 await self.replace(run, "its session went idle without a verdict")
             elif self.pipeline.turn_ended(run):
                 self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
@@ -805,7 +883,9 @@ class Orchestrator:
             return
         nudged = self.nudged_silent.get(rid)
         if nudged is None or nudged[1] != run["current_cand_id"]:  # each candidate gets its own nudge
-            self.nudged_silent[rid] = (now, run["current_cand_id"])
+            cand_id = int(run["current_cand_id"])
+            self.nudged_silent[rid] = (now, cand_id)
+            self.store.update_run_sync(rid, silent_nudge_at=_ts_to_iso(now), silent_nudge_cand_id=cand_id)
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": NUDGE_SILENT})
         elif now - nudged[0] > self.cfg.stall_timeout_seconds:
@@ -820,8 +900,7 @@ class Orchestrator:
         cand = run["current_cand_id"]
         self.store.update_run_status(rid, "rotated", ended=True)
         self.store.set_current_cand(rid, None)
-        if cand is not None and role == "prover":
-            self.store.set_candidate_status(int(cand), "queued")
+        self._requeue_held_candidate(role, cand)
         await self._end(rid)
         if role in FRONTIER_LOCKED_ROLES:
             # §3.7 #5: Frontier no-downgrade lock — restart AT MOST ONCE on own model, then pause with alert!

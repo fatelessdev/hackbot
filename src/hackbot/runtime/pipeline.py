@@ -387,7 +387,6 @@ class Pipeline:
         self.agents = agents
         self.folders = folders
         self.log = log or (lambda _msg: None)
-        self._nudged: set[tuple[str, int]] = set()
 
     def dispatch(self, target_id: str) -> None:
         t = self.store.get_target(target_id)
@@ -446,15 +445,24 @@ class Pipeline:
         lines.append(f"Finish with `hb verdict {n} drop|proved|unproved ...`.")
         return "\n".join(lines)
 
+    def was_nudged(self, run: sqlite3.Row, cand_id: int | None = None) -> bool:
+        """True if *run* was already nudged for *cand_id* (persisted in SQLite `runs.nudged_cand_id`)."""
+        cid = run["current_cand_id"] if cand_id is None else cand_id
+        if cid is None:
+            return False
+        fresh = self.store.get_run(str(run["run_id"]))
+        row = fresh if fresh is not None else run
+        return row["nudged_cand_id"] is not None and int(row["nudged_cand_id"]) == int(cid)
+
     def turn_ended(self, run: sqlite3.Row) -> bool:
         """An agent's turn ended still holding a candidate without a verdict: send one concrete nudge."""
         role = str(run["role"])
         if (role not in ROLE_STATUS and role not in WEB_TURN_END_ROLES) or run["current_cand_id"] is None:
             return False
         n = int(run["current_cand_id"])
-        if (run["run_id"], n) in self._nudged:
+        if self.was_nudged(run, n):
             return False
-        self._nudged.add((run["run_id"], n))
+        self.store.update_run_sync(str(run["run_id"]), nudged_cand_id=n)
         if role == "final_gate":
             self.agents.send(
                 run,

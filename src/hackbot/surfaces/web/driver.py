@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from hackbot.core import cvss
 from hackbot.core.models import Program, Target
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
-from hackbot.core.util import compute_scope_hash, safe_json_loads, utc_now_iso
+from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_loads, utc_now_iso
 
 log = logging.getLogger("hackbot.surfaces.web.driver")
 
@@ -310,8 +310,27 @@ class WebSurfaceDriver:
         resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
 
     def resume_target(self, orch: Any, target_id: str) -> bool:
-        del orch, target_id
-        return False
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        orch.paused_why.pop(target_id, None)
+        orch._proxy_wrapup_deadlines.pop(target_id, None)
+        runs = orch.store.list_runs(target_id=target_id)
+        next_status = "chaining" if any(str(r["role"]) == "chainer" for r in runs) else "scouting"
+        orch.store.set_target_status(target_id, next_status)
+        for run in orch.store.list_runs(target_id=target_id, status="running"):
+            rid = str(run["run_id"])
+            ws = orch._web_watchdog_state.get(rid)
+            if isinstance(ws, dict) and ws.pop("gone_410_paused", None) is not None:
+                orch.store.update_run_sync(rid, watchdog_state_json=json.dumps(ws, sort_keys=True, default=str))
+            if run["current_cand_id"] is not None:
+                n = run["current_cand_id"]
+                orch.post(
+                    run,
+                    f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.",
+                )
+        orch.store.append_event("target_resumed", {"target_id": target_id})
+        return True
 
     def on_run_turn_end(self, orch: Any, run: Any, assistant_output: str) -> None:
         from hackbot.surfaces.web import pipeline as web_pipe
@@ -435,15 +454,17 @@ class WebSurfaceDriver:
             failed_runs.append(rid)
             orch.store.update_run_status(rid, "errored", ended=True)
             orch.store.set_current_cand(rid, None)
+            if hasattr(orch, "_requeue_held_candidate"):
+                orch._requeue_held_candidate(str(run["role"]), run["current_cand_id"])
             await orch._end(rid)
         proxy = orch._web_proxies.pop(target_id, None)
         if proxy is not None:
             with contextlib.suppress(Exception):
                 await proxy.stop()
-        t = orch.store.get_target(target_id)
-        if t is not None and t["shared_folder"]:
-            with contextlib.suppress(OSError):
-                (Path(str(t["shared_folder"])) / "proxy.json").unlink(missing_ok=True)
+        from hackbot.surfaces.web import proxy as proxy_mod
+
+        with contextlib.suppress(OSError, ValueError):
+            proxy_mod.proxy_state_path(orch.cfg, target_id).unlink(missing_ok=True)
         orch.store.append_event(
             "web_proxy_dead",
             {"target_id": target_id, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},
@@ -475,17 +496,17 @@ class WebSurfaceDriver:
             for r in orch.store.list_runs(target_id=target_id, status="running")
             if str(r["role"]) in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         ]
-        pjson = Path(str(t["shared_folder"])) / "proxy.json" if t["shared_folder"] else None
+        pjson = proxy_mod.proxy_state_path(orch.cfg, target_id)
         stale_url = "(missing)"
-        if pjson is not None and pjson.is_file():
+        if pjson.is_file() and not pjson.is_symlink():
             try:
                 pdata = json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
                 if isinstance(pdata, dict) and pdata.get("proxy_url"):
                     stale_url = str(pdata["proxy_url"])
             except Exception:
-                stale_url = "(corrupt proxy.json)"
+                stale_url = "(corrupt proxy state)"
         if live_net_runs:
-            ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy.json")
+            ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
             if not ok:
                 await self._hard_fail_dead_proxy(
                     orch, target_id, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}"
@@ -501,10 +522,29 @@ class WebSurfaceDriver:
             return False
 
     async def cleanup_target(self, orch: Any, target_id: str) -> None:
-        proxy = orch._web_proxies.pop(target_id, None)
-        if proxy is not None:
-            with contextlib.suppress(Exception):
-                await proxy.stop()
+        now = parse_iso_ts(utc_now_iso()).timestamp()
+        wrapup_s = float(getattr(orch.cfg, "paused_proxy_wrapup_seconds", 300.0))
+        t = orch.store.get_target(target_id)
+        if t is None or t["status"] == "done":
+            orch._proxy_wrapup_deadlines.pop(target_id, None)
+            proxy = orch._web_proxies.pop(target_id, None)
+            if proxy is not None:
+                with contextlib.suppress(Exception):
+                    await proxy.stop()
+            return
+        if t["status"] == "paused":
+            live_runs = orch.store.list_runs(target_id=target_id, status="running")
+            if live_runs:
+                deadline = orch._proxy_wrapup_deadlines.setdefault(target_id, now + wrapup_s)
+                if now < deadline:
+                    return
+            orch._proxy_wrapup_deadlines.pop(target_id, None)
+            proxy = orch._web_proxies.pop(target_id, None)
+            if proxy is not None:
+                with contextlib.suppress(Exception):
+                    await proxy.stop()
+        else:
+            orch._proxy_wrapup_deadlines.pop(target_id, None)
 
     async def maybe_steer_run(self, orch: Any, run: Any, now: float) -> None:
         """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
@@ -518,17 +558,20 @@ class WebSurfaceDriver:
             from hackbot.surfaces.web import watchdog
 
             state = orch._web_watchdog_state.setdefault(rid, {})
+            before_json = json.dumps(state, sort_keys=True, default=str)
             await orch._ensure_run_session_id(run)
 
             gone = watchdog.is_target_gone_410(orch.store, tid, now=now)
             if gone is not None and not state.get("gone_410_paused"):
                 state["gone_410_paused"] = True
-                orch.store.update_target_status(tid, "paused")
+                orch.store.update_run_sync(rid, watchdog_state_json=json.dumps(state, sort_keys=True, default=str))
+                paths_str = ", ".join(gone["distinct_paths"][:4])
+                orch._pause(tid, f"target_gone_410: {gone['consecutive_410']} consecutive HTTP 410 Gone across {paths_str}")
                 orch.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
                 log.warning("target_gone_410 target=%s run=%s paths=%s", tid, rid, gone["distinct_paths"])
                 stop_prompt = (
                     f"[Target Unavailable — 410 Gone] {gone['consecutive_410']} consecutive requests across "
-                    f"multiple paths ({', '.join(gone['distinct_paths'][:4])}) returned HTTP 410 Gone. "
+                    f"multiple paths ({paths_str}) returned HTTP 410 Gone. "
                     "Target has been paused so you do not waste turns against an unavailable host. "
                     "File any already-proved findings now and wrap up."
                 )
@@ -536,6 +579,9 @@ class WebSurfaceDriver:
                 return
 
             decision = watchdog.evaluate_web_hunter_steer(orch.store, orch.cfg, run, now=now, state=state)
+            after_json = json.dumps(state, sort_keys=True, default=str)
+            if after_json != before_json:
+                orch.store.update_run_sync(rid, watchdog_state_json=after_json)
             if decision is None:
                 return
             trigger, prompt = decision
@@ -576,8 +622,11 @@ class WebSurfaceDriver:
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
-        out_scope = [e.strip() for e in (excludes or []) if e.strip()]
+        operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
+        out_scope = list(dict.fromkeys(operator_excludes))
+        operator_policy = (policy_text or "").strip()
         stale_warning: str | None = None
+        classifications: list[tuple[str, list[str]]] = []
 
         if from_catalog:
             stale, age_h = intake.catalog_staleness(cfg)
@@ -589,8 +638,18 @@ class WebSurfaceDriver:
             platform = str(entry["platform"])
             handle = str(entry["handle"])
             in_scope = in_scope or list(entry.get("in_scope") or [])
-            out_scope = out_scope or list(entry.get("out_of_scope") or [])
-            policy_text = policy_text or str(entry.get("policy_text") or "")
+            catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
+            out_scope = list(dict.fromkeys([*catalog_out_scope, *operator_excludes]))
+            catalog_policy = str(entry.get("policy_text") or "")
+            policy_text = policy_text or catalog_policy
+            classifications.append(
+                (str(entry.get("anti_ai_status") or "unknown"), list(entry.get("anti_ai_hits") or []))
+            )
+            if catalog_policy:
+                classifications.append(intake.classify_anti_ai(catalog_policy))
+
+        if operator_policy:
+            classifications.append(intake.classify_anti_ai(operator_policy))
 
         clean_handle = "-".join((name or handle or "").split()).strip()
         if not clean_handle:
@@ -598,7 +657,7 @@ class WebSurfaceDriver:
         if not in_scope:
             raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
 
-        anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
+        anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
         if anti_ai == "prohibited" and not allow_prohibited:
             raise ValueError(
                 f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
@@ -672,7 +731,7 @@ class WebSurfaceDriver:
         out = run_sandbox(cfg, store, target_id, hunter=False)
         # Web proxy architecture: retire `--unshare-net` airgap for live web roles so agents can run native
         # curl/python3/httpx/websockets/agent-browser while bwrap still hides operator $HOME secrets and routes
-        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (`proxy.json`).
+        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (host-owned `<var_dir>/proxies/<target_id>.json`).
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
@@ -688,26 +747,44 @@ class WebSurfaceDriver:
         out["socketPath"] = str(cfg.gateway_socket_path)
         shared_dir = self._shared_dir(cfg, t, target_id)
         shared = str(shared_dir)
-        pjson = shared_dir / "proxy.json"
-        if live_web_role and shared_dir.is_dir():
-            try:
-                pdata = safe_json_loads(safe_read_text(shared_dir, pjson, encoding="utf-8", errors="replace"), {})
-            except (SafePathError, OSError):
-                pdata = {}
-            if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                out["proxyUrl"] = str(pdata["proxy_url"])
-                if pdata.get("ca_bundle"):
-                    out["proxyCaFile"] = str(pdata["ca_bundle"])
-                if pdata.get("allow_local_fixture_scope"):
-                    out["proxyNoProxy"] = ""
+        proxy_invalid_reason = ""
+        if live_web_role:
+            from hackbot.surfaces.web.proxy import (
+                probe_proxy_url_sync,
+                proxy_state_path,
+                validate_proxy_ca_bundle,
+                validate_proxy_url,
+            )
+
+            pjson = proxy_state_path(cfg, target_id)
+            if pjson.is_symlink():
+                proxy_invalid_reason = f"proxy state file must not be a symlink: {pjson}"
+            elif pjson.is_file():
+                pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+                if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                    raw_url = str(pdata["proxy_url"]).strip()
+                    try:
+                        validate_proxy_url(raw_url)
+                        validated_ca: Path | None = None
+                        if pdata.get("ca_bundle"):
+                            validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
+                    except ValueError as exc:
+                        proxy_invalid_reason = str(exc)
+                    else:
+                        out["proxyUrl"] = raw_url
+                        if validated_ca is not None:
+                            out["proxyCaFile"] = str(validated_ca)
+                        if pdata.get("allow_local_fixture_scope"):
+                            out["proxyNoProxy"] = ""
+                else:
+                    proxy_invalid_reason = f"corrupt or empty proxy state file: {pjson}"
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
             # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress fallback).
             proxy_url = str(out.get("proxyUrl") or "").strip()
             if not proxy_url:
-                raise RuntimeError(f"web_proxy_dead: missing live proxy.json for target {target_id} (refusing direct egress)")
-            from hackbot.surfaces.web.proxy import probe_proxy_url_sync
-
+                detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
+                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
