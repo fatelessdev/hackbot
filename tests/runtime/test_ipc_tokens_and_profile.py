@@ -124,6 +124,64 @@ def test_send_message_attaches_token_to_run_only(tmp_cfg: HackbotConfig) -> None
     assert "hbCapToken" not in config["modelOptions"]["droidSession"]
 
 
+def test_send_message_fails_closed_on_lookup_errors_and_incomplete_chat(tmp_cfg: HackbotConfig) -> None:
+    from hackbot.runtime.ipc import IpcError, M_QUEUE_MESSAGE
+
+    class ErrorGetChatIpc(RecordingIpc):
+        def __init__(self, cfg: HackbotConfig, exc: Exception) -> None:
+            super().__init__(cfg, chats=[], sessions=[])
+            self._exc = exc
+            self.get_chat_calls = 0
+
+        async def get_chat(self, chat_id: str) -> dict[str, Any]:
+            self.get_chat_calls += 1
+            raise self._exc
+
+    # 1. IpcError from get_chat must propagate without dispatching QueueCommand.
+    ipc_err = ErrorGetChatIpc(tmp_cfg, IpcError("chat missing", code="not_found"))
+    with pytest.raises(IpcError, match="chat missing"):
+        asyncio.run(ipc_err.send_message("c1", "next", hb_cap_token="hb_secret"))
+    assert ipc_err.sent == []
+
+    # 2. TimeoutError from get_chat must propagate without dispatching QueueCommand.
+    ipc_timeout = ErrorGetChatIpc(tmp_cfg, asyncio.TimeoutError())
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(ipc_timeout.send_message("c1", "next", hb_cap_token="hb_secret"))
+    assert ipc_timeout.sent == []
+
+    # 3. hold_for_turn_end=True routes directly to QueueMessage without calling get_chat.
+    ipc_hold = ErrorGetChatIpc(tmp_cfg, IpcError("should not be called"))
+    res_hold = asyncio.run(ipc_hold.send_message("c1", "queued", hold_for_turn_end=True))
+    assert ipc_hold.get_chat_calls == 0
+    assert res_hold["method"] == M_QUEUE_MESSAGE
+    assert ipc_hold.sent == [(M_QUEUE_MESSAGE, {"chatId": "c1", "text": "queued", "holdForTurnEnd": True})]
+
+    # 4. awaitingInput routes to QueueMessage even when chat metadata is minimal.
+    ipc_await = RecordingIpc(
+        tmp_cfg,
+        chats=[{"id": "c1", "cwd": "/w", "config": {"harness": "acp.daemon-droid"}}],
+        sessions=[{"chatId": "c1", "status": "awaitingInput"}],
+    )
+    res_await = asyncio.run(ipc_await.send_message("c1", "later"))
+    assert res_await["method"] == M_QUEUE_MESSAGE
+    assert [m for m, _ in ipc_await.sent] == [M_QUEUE_MESSAGE]
+
+    # 5. Missing/empty config or missing/empty cwd must fail closed with IpcError.
+    bad_chats = [
+        {"id": "c1", "cwd": "/w"},
+        {"id": "c1", "cwd": "/w", "config": {}},
+        {"id": "c1", "cwd": "/w", "config": None},
+        {"id": "c1", "config": {"harness": "acp.daemon-droid"}},
+        {"id": "c1", "cwd": "", "config": {"harness": "acp.daemon-droid"}},
+        {"id": "c1", "cwd": "   ", "config": {"harness": "acp.daemon-droid"}},
+    ]
+    for bad_chat in bad_chats:
+        ipc_bad = RecordingIpc(tmp_cfg, chats=[bad_chat], sessions=[{"chatId": "c1", "status": "idle"}])
+        with pytest.raises(IpcError):
+            asyncio.run(ipc_bad.send_message("c1", "next", hb_cap_token="hb_secret"))
+        assert ipc_bad.sent == []
+
+
 def test_airgap_profile_fields_and_tool_allowlists() -> None:
     ds = build_airgap_droid_session(role="conveyor")
     assert ds["workstreamProfile"] == "hackbot-hq"

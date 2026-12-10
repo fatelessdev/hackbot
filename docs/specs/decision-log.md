@@ -1083,6 +1083,21 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** `tests/web/test_anti_ai_fail_closed.py` + `tests/test_architecture_boundaries.py` + `tests/test_spec_parity.py` + full sandbox-compatible `pytest` suite pass with `0` failures, `0` AST boundary violations, `0` upstream packets on `unknown`/`prohibited` targets (including mid-run SQLite downgrades), and `0` lingering `allow_prohibited` references.
   - **FAIL:** Any active packet sent for `unknown`/`prohibited` non-fixture targets, any static cross-layer import in `gateway/` or `runtime/`, any missing `anti_ai_denied` audit event, or any failing test.
+## Turn 68 — Harden `DaemonIpcClient` Transport Lifecycle & Fail-Closed `send_message`
+- **Primary Evidence (`src/hackbot/runtime/ipc.py`):**
+  1. `_read_loop` only failed `_pending` futures inside `except Exception`, leaving callers hanging until `request_timeout_s` on a clean WebSocket EOF (close code `1000`).
+  2. `connect()` lacked lock serialization and stale socket/reader cleanup, while `_read_loop` cleared `self._ws = None` unconditionally in `finally`, clobbering live replacement sockets.
+  3. `request()` and `snapshot()` called `ws.send()` outside `try/finally`, leaking `_pending` and `_stream_first` entries on send errors and sending a cancel frame even when subscribe failed.
+  4. `send_message()` suppressed `IpcError` and `asyncio.TimeoutError` from `get_chat()`, allowing `build_run_command_params` + `with_run_cap_token` to dispatch `QueueCommand` with `cwd="~"`, stripped `hackbot-airgap` guardrails, and a live `hbCapToken`.
+- **Changes Applied (Zero Fallbacks, Fail-Closed Guardrails):**
+  1. **Clean EOF & Socket Identity Guard (`src/hackbot/runtime/ipc.py`):** Passed `ws` explicitly into `_read_loop(self, ws)`, extracted `_fail_pending(self, exc)`, recorded `IpcError("IPC connection closed")` on clean EOF, and gated `self._ws`/`self._reader` reset and `_fail_pending()` on `self._ws is ws`.
+  2. **Serialized Lifecycle (`src/hackbot/runtime/ipc.py`):** Added `self._connect_lock` in `DaemonIpcClient.__init__`, serialized `connect()` and `close()`, reused live connections when `self._ws` is active and `self._reader` is running, and cancelled/closed stale reader/socket handles before reconnecting or failing pending futures on `close()`.
+  3. **Send-Error Map Cleanup (`src/hackbot/runtime/ipc.py`):** Captured local `ws` in `request()` and `snapshot()`, moved `ws.send()` inside `try/finally` so `_pending`/`_stream_first` never leak on send failures, and sent the `snapshot()` cancel frame only after subscribe succeeds.
+  4. **Fail-Closed `send_message` (`src/hackbot/runtime/ipc.py`):** Routed `hold_for_turn_end=True` directly to `M_QUEUE_MESSAGE` without calling `get_chat()`, removed `contextlib.suppress(IpcError, asyncio.TimeoutError)`, and validated non-empty `chat["config"]` dict and `chat["cwd"]` string before `QueueCommand` dispatch.
+  5. **Offline Verification (`tests/runtime/test_ipc_wire.py`, `tests/runtime/test_ipc_tokens_and_profile.py`):** Added loopback WebSocket tests for clean EOF `IpcError`, concurrent `connect()` serialization, socket identity cleanup, `ws.send()` map cleanup, and fail-closed `send_message()` error/validation paths.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/runtime/test_ipc_wire.py`, `tests/runtime/test_ipc_tokens_and_profile.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with zero timeouts, zero `_pending`/`_stream_first` leaks, single-socket concurrent `connect()`, and zero fail-open `QueueCommand` dispatches.
+  - **FAIL:** Any clean EOF hang, socket clobbering, pending-map leak, or fail-open `send_message` dispatch with missing `config`/`cwd`.
 
 ---
 
