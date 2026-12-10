@@ -10,12 +10,13 @@ from collections.abc import Callable
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.surfaces.registry import load_surface_module
 
 PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
-OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "approved"}
+OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "submitted"}
 
 
 def _context(store: HuntStore, report_id: str) -> tuple[Any, Any, Any, Any, Any]:
@@ -103,6 +104,22 @@ class Filer:
 
     def _file(self, rep: Any, prog: Any, v: Any) -> dict[str, Any]:
         rid = str(rep["report_id"])
+        lint_res = lint_report_text(str(rep["polished_markdown"] or ""))
+        if not lint_res["ok"]:
+            note = f"Blocked before submission: {format_lint_errors(lint_res)}"
+            self.store.set_submit_note(rid, note)
+            self.store.append_event("not_filed", {"report_id": rid, "reason": note, "issues": lint_res["issues"]})
+            self.notifier(
+                "Hackbot blocked a report from auto-submit (lint failed)",
+                {"report_id": rid, "reason": note, "issues": lint_res["issues"]},
+            )
+            return {
+                "report_id": rid,
+                "operator_status": "pending",
+                "status": "lint_blocked",
+                "reason": note,
+                "issues": lint_res["issues"],
+            }
         # Said first: if this process dies after the click, the note stops a second report. Claimed in one statement,
         # so a hold from Hackbot HQ, or another filer, between `due` and here wins.
         if not self.store.claim_for_filing(rid, "Filing started and didn't finish. Check the platform before filing it again."):
@@ -114,16 +131,35 @@ class Filer:
             click_submit=True,
         )
         if sub["status"] == "captcha_paused":
-            self.store.set_operator_status(rid, "captcha_paused", note=str(sub.get("reason") or ""))
-            self.store.set_submit_note(rid, "Stopped at a CAPTCHA, anti-bot check, 2FA or login: the draft is open for you.")
-            self.notifier("Hackbot paused filing at a CAPTCHA or login", {"report_id": rid, "reason": sub.get("reason")})
-            return {"report_id": rid, "operator_status": "captcha_paused", **sub}
-        if sub["status"] != "auto_submitted_neon":
-            note = (
-                "The bounty browser isn't connected yet, so nothing was sent."
-                if sub["status"] == "draft_staged_pending_cdp"
-                else "Nothing was sent: " + str(sub.get("reason") or sub["status"])
+            cand = self.store.get_candidate(int(rep["cand_id"]))
+            target_id = str(cand["target_id"]) if cand is not None else None
+            reason = str(sub.get("reason") or "CAPTCHA, anti-bot check, 2FA, or login wall detected")
+            handoff = self.store.create_handoff(
+                browser="browser_b",
+                target_id=target_id,
+                report_id=rid,
+                url=str(sub.get("target_url") or sub.get("submission_url") or ""),
+                message=reason,
             )
+            self.store.set_operator_status(rid, "captcha_paused", note=reason)
+            self.store.set_submit_note(rid, "Stopped at a CAPTCHA, anti-bot check, 2FA or login: the draft is open for you.")
+            self.store.append_event(
+                "handoff_waiting",
+                {
+                    "handoff_id": handoff["handoff_id"],
+                    "browser": "browser_b",
+                    "target_id": target_id,
+                    "report_id": rid,
+                    "reason": reason,
+                },
+            )
+            self.notifier(
+                "Hackbot paused filing at a CAPTCHA or login",
+                {"report_id": rid, "handoff_id": handoff["handoff_id"], "reason": reason},
+            )
+            return {"report_id": rid, "operator_status": "captcha_paused", "handoff_id": handoff["handoff_id"], **sub}
+        if sub["status"] != "auto_submitted_neon":
+            note = "Nothing was sent: " + str(sub.get("reason") or sub["status"])
             self.store.set_submit_note(rid, note)
             self.store.append_event("not_filed", {"report_id": rid, "reason": note})
             self.notifier("Hackbot couldn't file a report", {"report_id": rid, "reason": note})
@@ -139,13 +175,31 @@ class Filer:
         rep = self.store.get_report(report_id)
         if rep is None:
             raise KeyError(f"report {report_id} not found")
-        if rep["operator_status"] == "auto_submitted_neon":
+        if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
             raise ValueError(f"report {report_id} was already filed; nothing more to decide")
         status = OPERATOR_ACTIONS.get(action)
         if status is None:
             raise ValueError(f"unknown action {action!r}: {', '.join(OPERATOR_ACTIONS)}")
-        if action == "submitted" and not url:
+        clean_url = url.strip() if isinstance(url, str) else url
+        if action == "submitted" and not clean_url:
             raise ValueError("Submitted needs the report's URL")
-        self.store.set_operator_status(report_id, status, note=note, submission_url=url)
+        self.store.set_operator_status(report_id, status, note=note, submission_url=clean_url)
+        resolved_status = "completed" if action in ("submitted", "approve") else "cancelled"
+        for hoff in self.store.list_handoffs(status="waiting_human", report_id=report_id):
+            self.store.resolve_handoff(str(hoff["handoff_id"]), status=resolved_status)
         self.store.append_event("operator_action", {"report_id": report_id, "action": action})
         return {"report_id": report_id, "operator_status": status}
+
+    def retry_filing(self, report_id: str) -> dict[str, Any]:
+        """Clear a stopped or CAPTCHA-paused filing state and re-queue for the next auto-submit tick."""
+        rep = self.store.get_report(report_id)
+        if rep is None:
+            raise KeyError(f"report {report_id} not found")
+        if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
+            raise ValueError(f"report {report_id} was already filed; nothing to retry")
+        if rep["neon_verdict"] != "SUBMIT_APPROVED":
+            raise ValueError(f"report {report_id} was not cleared for auto-submit")
+        now = utc_now_iso()
+        self.store.reset_for_retry(report_id, auto_submit_after=now)
+        self.store.append_event("filing_retry_requested", {"report_id": report_id})
+        return {"report_id": report_id, "operator_status": "pending", "auto_submit_after": now}

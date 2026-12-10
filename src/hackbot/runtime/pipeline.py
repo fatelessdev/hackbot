@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from hackbot.core.models import severity_floor
-from hackbot.core.notify import dispatch_webhooks, meets_severity_threshold
+from hackbot.core.notify import collect_session_secrets, dispatch_webhooks_async, meets_severity_threshold
 from hackbot.core.redact import redact_data, redact_text
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import FINAL_STATUSES, HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
@@ -68,6 +69,7 @@ class Route:
             "tiebreak": "it goes to agent 4",
             "closed": "closed",
             "reported": "reported",
+            "held": "held for the Operator's review",
             "unproved": "goes to the Operator marked UNPROVED",
         }[self.status]
 
@@ -203,14 +205,22 @@ def record_verdict(
     if verdict == "proved" and role != "prover" and "proof_author" not in fields:
         fields["proof_author"] = role
 
+    redacted_report: tuple[str, str] | None = None
+    if nxt.status == "reported" and report is not None and filing is not None:
+        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
+        lint_res = lint_report_text(markdown)
+        if not lint_res["ok"]:
+            raise VerdictRefused(format_lint_errors(lint_res))
+        redacted_report = (title, markdown)
+
     store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason, **fields)
     store.set_candidate_status(cand_id, nxt.status, final_by=nxt.final_by)
     store.set_current_cand(run["run_id"], None)
     if nxt.needs_draft and report is not None:
         store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
     filed = ""
-    if nxt.status == "reported" and report is not None and filing is not None:
-        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
+    if redacted_report is not None and filing is not None:
+        title, markdown = redacted_report
         rid = store.add_report(
             cand_id=cand_id,
             written_by=str(nxt.final_by),
@@ -248,7 +258,14 @@ def record_filing(
         verdict, note = "HOLD", "Not cleared to file: the report is empty."
     if verdict == "SUBMIT_APPROVED" and severity not in allowed:
         verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
+    if verdict == "SUBMIT_APPROVED":
+        lint_res = lint_report_text(str(rep["markdown"] or ""))
+        if not lint_res["ok"]:
+            verdict, note = "HOLD", f"Not cleared to file: {format_lint_errors(lint_res)}"
     platform = str(prog["platform"]) if prog is not None else ""
+    if decision == "approve" and verdict == "HOLD":
+        # An approve downgraded by an egress gate (empty / below bar / lint) is a hold: keep candidates.status in sync.
+        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict == "SUBMIT_APPROVED":
         store.set_final_look(
             report_id, verdict=verdict, note=None,
@@ -269,8 +286,19 @@ def record_filing(
     eff_severity = str(severity or (latest_v["severity"] if latest_v is not None else "") or "").strip().lower()
     cwe = str(latest_v["cwe"] or "") if latest_v is not None else ""
     cvss_vector = str(latest_v["cvss_vector"] or "") if latest_v is not None else ""
-    rep_title = redact_text(str(rep["title"] or "").strip())
-    summary_excerpt = redact_text(report_body(str(rep["markdown"] or ""))[:400])
+    target_id = str(cand["target_id"]) if cand is not None else ""
+    session_secrets = collect_session_secrets(store, target_id=target_id or None)
+    extra_secrets = [
+        s
+        for s in (
+            getattr(store.config, "otp_imap_app_password", ""),
+            getattr(store.config, "generic_webhook_secret", ""),
+            *session_secrets,
+        )
+        if s
+    ]
+    rep_title = redact_text(str(rep["title"] or "").strip(), extra_secrets=extra_secrets)
+    summary_excerpt = redact_text(report_body(str(rep["markdown"] or ""))[:400], extra_secrets=extra_secrets)
     sev_label = eff_severity.upper() if eff_severity else "UNRATED"
     notify_title = (
         f"Finding ready for review [{sev_label}]: {rep_title}"
@@ -282,7 +310,7 @@ def record_filing(
         "verdict": verdict,
         "report_id": str(report_id),
         "cand_id": int(rep["cand_id"]),
-        "target_id": str(cand["target_id"]) if cand is not None else "",
+        "target_id": target_id,
         "surface": str(tgt["surface_type"]) if tgt is not None else "",
         "program": str(prog["handle"]) if prog is not None else "",
         "platform": platform,
@@ -291,13 +319,23 @@ def record_filing(
         "cvss_vector": cvss_vector,
         "report_title": rep_title,
         "summary": summary_excerpt,
-        **({"hold_reason": redact_text(note)} if note else {}),
+        **({"hold_reason": redact_text(note, extra_secrets=extra_secrets)} if note else {}),
     }
     if notifier is not None:
         if meets_severity_threshold(eff_severity, store.config.notify_min_severity):
-            notifier(redact_text(notify_title), redact_data(notify_payload))
+            notifier(
+                redact_text(notify_title, extra_secrets=extra_secrets),
+                redact_data(notify_payload, extra_secrets=extra_secrets),
+            )
     else:
-        dispatch_webhooks(store.config, notify_title, notify_payload, store=store, severity=eff_severity)
+        dispatch_webhooks_async(
+            store.config,
+            notify_title,
+            notify_payload,
+            store=store,
+            severity=eff_severity,
+            extra_secrets=extra_secrets,
+        )
     if verdict == "SUBMIT_APPROVED":
         if platform in PLATFORMS and rep["auto_submit_after"]:
             return f"; cleared to file (auto-submit after {rep['auto_submit_after']})"
@@ -402,7 +440,6 @@ class Pipeline:
         self.agents = agents
         self.folders = folders
         self.log = log or (lambda _msg: None)
-        self._nudged: set[tuple[str, int]] = set()
 
     def dispatch(self, target_id: str) -> None:
         t = self.store.get_target(target_id)
@@ -461,15 +498,24 @@ class Pipeline:
         lines.append(f"Finish with `hb verdict {n} drop|proved|unproved ...`.")
         return "\n".join(lines)
 
+    def was_nudged(self, run: sqlite3.Row, cand_id: int | None = None) -> bool:
+        """True if *run* was already nudged for *cand_id* (persisted in SQLite `runs.nudged_cand_id`)."""
+        cid = run["current_cand_id"] if cand_id is None else cand_id
+        if cid is None:
+            return False
+        fresh = self.store.get_run(str(run["run_id"]))
+        row = fresh if fresh is not None else run
+        return row["nudged_cand_id"] is not None and int(row["nudged_cand_id"]) == int(cid)
+
     def turn_ended(self, run: sqlite3.Row) -> bool:
         """An agent's turn ended still holding a candidate without a verdict: send one concrete nudge."""
         role = str(run["role"])
         if (role not in ROLE_STATUS and role not in WEB_TURN_END_ROLES) or run["current_cand_id"] is None:
             return False
         n = int(run["current_cand_id"])
-        if (run["run_id"], n) in self._nudged:
+        if self.was_nudged(run, n):
             return False
-        self._nudged.add((run["run_id"], n))
+        self.store.update_run_sync(str(run["run_id"]), nudged_cand_id=n)
         if role == "final_gate":
             self.agents.send(
                 run,

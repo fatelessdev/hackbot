@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +15,16 @@ import pytest
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import Run
-from hackbot.core.notify import WEBHOOK_TIMEOUT_SECONDS, dispatch_webhooks, meets_severity_threshold
+from hackbot.core.notify import (
+    GENERIC_SIGNATURE_HEADER,
+    WEBHOOK_TIMEOUT_SECONDS,
+    collect_session_secrets,
+    dispatch_webhooks,
+    dispatch_webhooks_async,
+    meets_severity_threshold,
+    shutdown_notify_executor,
+    sign_generic_payload,
+)
 from hackbot.core.store import HuntStore
 from hackbot.core.util import utc_now_iso
 from hackbot.gateway.server import GatewayHandler
@@ -273,6 +286,7 @@ def test_record_verdict_emits_notifications_under_auto_submit_false(
         cwe="CWE-200",
     )
 
+    shutdown_notify_executor(wait=True)
     assert len(posted) == 2
     assert posted[0]["event"] == "finding.submit_approved"
     assert posted[0]["payload"]["verdict"] == "SUBMIT_APPROVED"
@@ -325,10 +339,11 @@ def test_record_web_verdict_emits_notifications_under_auto_submit_false(
         report=("Cross-tenant IDOR on /api/v1/orders", "# Cross-tenant IDOR\nuser_b reads user_a invoice.\n"),
         filing=("approve", None),
         severity="high",
-        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
         cwe="CWE-639",
     )
 
+    shutdown_notify_executor(wait=True)
     # Both Slack and generic webhooks fired even on non-bounty platform with auto_submit=False
     assert len(posted) == 2
     urls = {u for u, _ in posted}
@@ -366,6 +381,7 @@ def test_record_web_verdict_emits_notifications_under_auto_submit_false(
         cwe="CWE-79",
     )
 
+    shutdown_notify_executor(wait=True)
     assert len(posted) == 2
     generic_hold = next(b for u, b in posted if u == tmp_cfg.generic_webhook_url)
     assert generic_hold["event"] == "finding.held"
@@ -386,14 +402,207 @@ def test_gateway_and_orchestrator_default_notifiers_use_dispatch_webhooks(
     monkeypatch.setattr(httpx, "post", fake_post)
 
     gw = GatewayHandler(store, config=tmp_cfg)
-    gw.notifier("Gateway WAF alert", {"host": "api.example.com", "token": "secret-val"})
+    try:
+        fut_gw = gw.notifier("Gateway WAF alert", {"host": "api.example.com", "token": "secret-val"})
+        assert fut_gw is not None
+        assert fut_gw.result(timeout=5.0) == {"slack": True}
 
-    orch = Orchestrator(store, ipc=object(), config=tmp_cfg)
-    orch.notifier("Orchestrator pause alert", {"target_id": "tgt_1", "password": "pw"})
+        orch = Orchestrator(store, ipc=object(), config=tmp_cfg)
+        fut_orch = orch.notifier("Orchestrator pause alert", {"target_id": "tgt_1", "password": "pw"})
+        assert fut_orch is not None
+        assert fut_orch.result(timeout=5.0) == {"slack": True}
+    finally:
+        gw.close()
+        shutdown_notify_executor(wait=True)
 
     assert len(seen) == 2
     assert "secret-val" not in json.dumps(seen[0][1])
     assert "pw" not in json.dumps(seen[1][1])
+
+
+def test_dispatch_webhooks_redacts_live_session_extra_secrets(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
+    store.upsert_program(make_program())
+    store.upsert_target(make_target(target_id="tgt_sess", status="scouting", surface_type="web"))
+    store.save_session(
+        "tgt_sess",
+        "auth_user_a",
+        cookies={"sid": "opaque_cookie_9f8e7d6c5b4a", "prefs": {"value": "nested_cookie_secret_778899"}},
+        headers={
+            "Authorization": "Bearer opaque_bearer_token_abc123xyz",
+            "X-Api-Key": "custom_api_key_value_998877",
+            "Accept": "application/json",
+        },
+        jwt_raw="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX2EifQ.livejwt987654321",
+    )
+
+    extracted = collect_session_secrets(store, target_id="tgt_sess")
+    assert "opaque_cookie_9f8e7d6c5b4a" in extracted
+    assert "nested_cookie_secret_778899" in extracted
+    assert "opaque_bearer_token_abc123xyz" in extracted
+    assert "custom_api_key_value_998877" in extracted
+    assert "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX2EifQ.livejwt987654321" in extracted
+    assert "application/json" not in extracted
+
+    tmp_cfg.generic_webhook_url = "https://relay.example/hook"
+    tmp_cfg.discord_webhook_url = "https://discord.example/api/webhooks/1/tok-secret"
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_post(url: str, *, json: dict[str, Any], timeout: float) -> _FakeResponse:
+        if "discord" in url:
+            return _FakeResponse(500, "Upstream rejected opaque_cookie_9f8e7d6c5b4a")
+        sent.append((url, json))
+        return _FakeResponse(200)
+
+    results = dispatch_webhooks(
+        tmp_cfg,
+        "Session leak opaque_bearer_token_abc123xyz in title",
+        {
+            "target_id": "tgt_sess",
+            "summary": (
+                "Replayed with opaque_cookie_9f8e7d6c5b4a, nested_cookie_secret_778899, "
+                "custom_api_key_value_998877 and Accept application/json"
+            ),
+        },
+        store=store,
+        post=fake_post,
+    )
+
+    assert results == {"discord": False, "generic": True}
+    assert len(sent) == 1
+    wire = json.dumps(sent[0][1])
+    assert "opaque_cookie_9f8e7d6c5b4a" not in wire
+    assert "nested_cookie_secret_778899" not in wire
+    assert "opaque_bearer_token_abc123xyz" not in wire
+    assert "custom_api_key_value_998877" not in wire
+    # Benign non-credential header value remains intact
+    assert "application/json" in wire
+
+    # notification_failed error log must also scrub live session secrets
+    failed_events = [e for e in _read_events(store) if e["kind"] == "notification_failed"]
+    assert len(failed_events) == 1
+    assert "opaque_cookie_9f8e7d6c5b4a" not in json.dumps(failed_events[0])
+
+
+def test_generic_webhook_hmac_sha256_signature_header(tmp_cfg: HackbotConfig, store: HuntStore) -> None:
+    tmp_cfg.generic_webhook_url = "https://relay.example/hook"
+    tmp_cfg.generic_webhook_secret = "whsec_test_signing_key_123456"
+    tmp_cfg.slack_webhook_url = "https://hooks.slack.example/services/T1/B1/tok"
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+        captured.append({"url": url, **kwargs})
+        return _FakeResponse(200)
+
+    results = dispatch_webhooks(
+        tmp_cfg,
+        "Signed alert mentioning whsec_test_signing_key_123456",
+        {"event": "finding.submit_approved", "severity": "high", "note": "whsec_test_signing_key_123456"},
+        store=store,
+        post=fake_post,
+    )
+    assert results == {"slack": True, "generic": True}
+    assert len(captured) == 2
+
+    slack_call = next(c for c in captured if c["url"] == tmp_cfg.slack_webhook_url)
+    assert "json" in slack_call
+    assert "headers" not in slack_call
+
+    generic_call = next(c for c in captured if c["url"] == tmp_cfg.generic_webhook_url)
+    raw_bytes = generic_call["content"]
+    assert isinstance(raw_bytes, bytes)
+    headers = generic_call["headers"]
+    assert headers["Content-Type"] == "application/json"
+    expected_sig = "sha256=" + hmac.new(
+        tmp_cfg.generic_webhook_secret.encode("utf-8"), raw_bytes, hashlib.sha256
+    ).hexdigest()
+    assert headers[GENERIC_SIGNATURE_HEADER] == expected_sig
+    assert sign_generic_payload(raw_bytes, tmp_cfg.generic_webhook_secret) == expected_sig
+
+    # Signing secret itself must never leak into the JSON body
+    decoded = json.loads(raw_bytes.decode("utf-8"))
+    assert decoded["event"] == "finding.submit_approved"
+    assert "whsec_test_signing_key_123456" not in raw_bytes.decode("utf-8")
+
+
+def test_non_blocking_webhook_dispatch_never_stalls_verdicts_or_gateway(
+    tmp_cfg: HackbotConfig, store: HuntStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_cfg.generic_webhook_url = "https://relay.example/slow-hook"
+    started = threading.Event()
+    release = threading.Event()
+    worker_threads: list[str] = []
+
+    def slow_post(url: str, **kwargs: Any) -> _FakeResponse:
+        worker_threads.append(threading.current_thread().name)
+        started.set()
+        assert release.wait(timeout=5.0), "test failed to release slow webhook"
+        return _FakeResponse(200)
+
+    monkeypatch.setattr(httpx, "post", slow_post)
+
+    # 1. GatewayHandler default notifier returns immediately while slow webhook blocks off-thread
+    gw = GatewayHandler(store, config=tmp_cfg)
+    try:
+        t0 = time.monotonic()
+        fut = gw.notifier("Slow alert", {"host": "api.example.com"})
+        elapsed_gw = time.monotonic() - t0
+        assert fut is not None
+        assert elapsed_gw < 0.5, f"Gateway notifier stalled caller for {elapsed_gw:.3f}s"
+        assert started.wait(timeout=2.0), "Background webhook worker did not start"
+        assert not fut.done(), "Future should still be blocked on slow_post"
+        release.set()
+        assert fut.result(timeout=5.0) == {"generic": True}
+    finally:
+        gw.close()
+
+    # Zero leaked hb-notify threads from GatewayHandler after close()
+    leaked_gw = [t.name for t in threading.enumerate() if t.name.startswith("hb-notify")]
+    assert leaked_gw == [], f"Leaked notify threads after GatewayHandler.close(): {leaked_gw}"
+    assert any(name.startswith("hb-notify") for name in worker_threads)
+
+    # 2. record_verdict() returns immediately while slow webhook blocks off-thread
+    started.clear()
+    release.clear()
+    store.upsert_program(make_program())
+    store.upsert_target(make_target(status="scouting", surface_type="code"))
+    _add_run(store, "tgt_acme_1", "scout_lead", "run_lead_nb")
+    _add_run(store, "tgt_acme_1", "tiebreaker", "run_tb_nb")
+    cid = store.add_candidate(
+        target_id="tgt_acme_1",
+        reporter=store.get_run("run_lead_nb"),
+        title="Non-blocking verdict test",
+        locations=["src/app.rs:10"],
+        shipped_version="v1",
+        attacker_story="attacker triggers alert",
+    )
+    store.set_candidate_status(cid, "tiebreak")
+    store.set_current_cand("run_tb_nb", cid)
+    store.add_prior(cand_id=cid, run=store.get_run("run_tb_nb"), stance="real", severity="high", view="real")
+
+    t1 = time.monotonic()
+    record_verdict(
+        store,
+        store.get_run("run_tb_nb"),
+        cid,
+        "proved",
+        "reproduced",
+        report=("Non-blocking verdict", "# Non-blocking verdict\nVerified cleanly.\n"),
+        filing=("approve", None),
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-287",
+    )
+    elapsed_verdict = time.monotonic() - t1
+    assert elapsed_verdict < 0.5, f"record_verdict stalled on slow webhook for {elapsed_verdict:.3f}s"
+    assert started.wait(timeout=2.0), "Background webhook worker did not start for record_verdict"
+    release.set()
+    shutdown_notify_executor(wait=True)
+
+    # Zero threads spawned when no webhook is configured
+    tmp_cfg.generic_webhook_url = ""
+    assert dispatch_webhooks_async(tmp_cfg, "No-op", {"a": 1}, store=store) is None
+    assert [t.name for t in threading.enumerate() if t.name.startswith("hb-notify")] == []
 
 
 def test_no_send_discord_webhook_references_remain_in_src() -> None:

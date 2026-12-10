@@ -49,7 +49,7 @@ def test_an_agents_work_copy_of_a_git_target_keeps_its_filled_submodules(tmp_pat
     from hackbot.runtime import hq
     from hackbot.surfaces.code import submodules
     from hackbot.surfaces.code import workcopy
-    from hackbot.surfaces.code.cache import work_path
+    from hackbot.core.paths import work_path
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 

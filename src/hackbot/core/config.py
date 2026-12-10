@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,15 +44,6 @@ WORKSTREAM_LEAD_TOOLS: tuple[str, ...] = (
 
 WORKSTREAM_CHILD_TOOLS: tuple[str, ...] = ("send-message",)
 
-BLOCKED_TOOLS: tuple[str, ...] = (
-    "search_sessions_cli",
-    "automation-create-cli",
-    "automation-edit-cli",
-    "automation-delete-cli",
-    "propose-workstream",
-    "ask-user",
-)
-
 HACKBOT_SANDBOX_PROFILE = "hackbot-airgap"
 HACKBOT_WORKSTREAM_PROFILE = "hackbot-hq"
 DEFAULT_DROID_HARNESS = "acp.daemon-droid"
@@ -88,25 +80,6 @@ SEMGREP_RULESETS: dict[str, tuple[str, ...]] = {
     "solidity": ("solidity",),
     "secrets": ("generic/secrets",),
 }
-
-BWRAP_DENY_READ_PATHS: tuple[str, ...] = (
-    "~/.daemon",
-    "~/.local/share/hackbot",
-    "~/hackbot/var",
-    "~/.factory",
-    "~/.ssh",
-    "~/.aws",
-    "~/.gnupg",
-    "~/.config",
-)
-
-NEUTRAL_CACHE_MOUNTS: tuple[tuple[str, str, str], ...] = (
-    ("~/.rustup", "/opt/hb-cache/rustup", "RUSTUP_HOME"),
-    ("~/.cargo", "/opt/hb-cache/cargo", "CARGO_HOME"),
-    ("~/go/pkg/mod", "/opt/hb-cache/gomod", "GOMODCACHE"),
-    ("~/.foundry", "/opt/hb-cache/foundry", "FOUNDRY_DIR"),
-    ("~/go/bin", "/opt/hb-cache/gobin", "GOBIN"),
-)
 
 
 def restrict_tool_ids_for(
@@ -172,6 +145,50 @@ def _role_from_env(role: str, default: tuple[str, str]) -> tuple[str, str]:
 
 TEST_FLASH_MODEL: tuple[str, str] = (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")
 TEST_CROSS_MODEL: tuple[str, str] = (DEFAULT_DROID_HARNESS, "custom:claude-plan-haiku-5-5")
+PROD_OPUS_MODEL: tuple[str, str] = (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")
+PROD_GLM_MODEL: tuple[str, str] = (DEFAULT_DROID_HARNESS, "custom:opencode-go-glm-5.3")
+
+_MODEL_FAMILY_RULES: tuple[tuple[str, str], ...] = (
+    ("claude", "anthropic"),
+    ("opus", "anthropic"),
+    ("sonnet", "anthropic"),
+    ("haiku", "anthropic"),
+    ("gemini", "google"),
+    ("neon", "google"),
+    ("glm", "zhipu"),
+    ("deepseek", "deepseek"),
+    ("gpt", "openai"),
+    ("muse", "muse"),
+    ("mimo", "xiaomi"),
+)
+
+
+# OpenAI reasoning models are bare `o1`/`o3` tokens; a substring test would also match e.g. `mimo1`.
+_OPENAI_O_SERIES_RE = re.compile(r"(?<![a-z0-9])o[13](?![a-z0-9])")
+
+
+def infer_model_family(model_id: str, *, fallback_to_id: bool = False) -> str:
+    """Classify a model ID into its provider family."""
+    low = model_id.strip().lower()
+    for needle, family in _MODEL_FAMILY_RULES:
+        if needle in low:
+            return family
+    if _OPENAI_O_SERIES_RE.search(low):
+        return "openai"
+    return (low or "unknown") if fallback_to_id else "unknown"
+
+
+def prod_models_enabled() -> bool:
+    """Return True when `HACKBOT_PROD_MODELS=1` unlocks production model defaults."""
+    return os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
+
+
+def _default_relay_fallback_models() -> tuple[tuple[str, str], ...]:
+    return (
+        TEST_FLASH_MODEL,
+        PROD_OPUS_MODEL if prod_models_enabled() else TEST_CROSS_MODEL,
+        PROD_GLM_MODEL,
+    )
 DEFAULT_WEB_VARIANT: str = "var-04-solo"
 WEB_VARIANT_ALIASES: dict[str, str] = {
     "solo": "var-04-solo",
@@ -205,11 +222,7 @@ def _web_role_default(
     test_default: tuple[str, str] = TEST_FLASH_MODEL,
 ) -> tuple[str, str]:
     """Testing mode defaults web roles to cheap models until `HACKBOT_PROD_MODELS=1`."""
-    use_prod = os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
-    return _role_from_env(role, prod_default if use_prod else test_default)
-
-
-V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
+    return _role_from_env(role, prod_default if prod_models_enabled() else test_default)
 
 
 @dataclass(slots=True)
@@ -278,25 +291,28 @@ class HackbotConfig:
     # v7 code roles + v8 web roles (implementation.md §1, §3.7)
     scout_lead: tuple[str, str] = field(default_factory=lambda: _role_from_env("SCOUT_LEAD", (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor")))
     scout_sub: tuple[str, str] = field(default_factory=lambda: _role_from_env("SCOUT_SUB", (DEFAULT_DROID_HARNESS, "custom:opencode-go-mimo-v2.6-flash")))
-    prover: tuple[str, str] = field(default_factory=lambda: _role_from_env("PROVER", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
-    checker: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHECKER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    prover: tuple[str, str] = field(default_factory=lambda: _role_from_env("PROVER", TEST_FLASH_MODEL))
+    checker: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHECKER", PROD_OPUS_MODEL))
     tiebreaker: tuple[str, str] = field(default_factory=lambda: _role_from_env("TIEBREAKER", ("agy", "gemini-4-neon-high")))
     cartographer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CARTOGRAPHER", TEST_FLASH_MODEL))
     web_broad: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_BROAD", TEST_FLASH_MODEL))
-    web_deep: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_DEEP", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
-    verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    web_deep: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_DEEP", PROD_OPUS_MODEL))
+    verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", PROD_OPUS_MODEL))
     jury: tuple[str, str] = field(default_factory=lambda: _web_role_default("JURY", TEST_FLASH_MODEL))
-    chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", PROD_OPUS_MODEL))
     final_gate: tuple[str, str] = field(default_factory=lambda: _web_role_default("FINAL_GATE", ("agy", "gemini-4-neon-high")))
     web_variant: str = field(
         default_factory=lambda: normalize_web_variant(os.environ.get("HACKBOT_WEB_VARIANT", DEFAULT_WEB_VARIANT))
     )
-    solo_max_bounces: int = 1
+    max_role_error_retries: int = 3
+    paused_proxy_wrapup_seconds: float = 300.0
     relay_max_waves: int = field(default_factory=lambda: max(1, int(os.environ.get("HACKBOT_RELAY_MAX_WAVES", "2"))))
     relay_min_wave2_minutes: float = field(default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_RELAY_MIN_WAVE2_MINUTES", "12"))))
     relay_wave1_soft_share: float = 0.60
     relay_wave1_hard_share: float = 0.68
     relay_stall_window_minutes: float = 20.0
+    relay_fixation_steer_threshold: int = 2
+    relay_wrapup_grace_minutes: float = 5.0
     relay_wave1_model: tuple[str, str] = field(
         default_factory=lambda: _role_from_env(
             "RELAY_WAVE1",
@@ -306,7 +322,7 @@ class HackbotConfig:
     relay_wave2_model: tuple[str, str] = field(
         default_factory=lambda: _web_role_default(
             "RELAY_WAVE2",
-            (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8"),
+            PROD_OPUS_MODEL,
             test_default=TEST_CROSS_MODEL,
         )
     )
@@ -315,14 +331,14 @@ class HackbotConfig:
     )
     # A silent agent is replaced by the first of these no live role on its target uses (never downgrades Frontier roles).
     replacement_models: tuple[tuple[str, str], ...] = (
-        (DEFAULT_DROID_HARNESS, "custom:opencode-go-glm-5.3"),
-        (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8"),
-        (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash"),
+        PROD_GLM_MODEL,
+        PROD_OPUS_MODEL,
+        TEST_FLASH_MODEL,
         (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor"),
     )
+    relay_fallback_models: tuple[tuple[str, str], ...] = field(default_factory=_default_relay_fallback_models)
     # §3.7 #9: cut from 900s to 180s; §3.7 #7: 4-hour wall-clock budget (shared across all variants).
     lead_quiet_seconds: int = 180
-    max_candidates_per_target: int = 25
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )
@@ -355,6 +371,7 @@ class HackbotConfig:
     discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
     slack_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_SLACK_WEBHOOK", ""))
     generic_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK", ""))
+    generic_webhook_secret: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK_SECRET", ""))
     notify_min_severity: str = field(
         default_factory=lambda: os.environ.get("HACKBOT_NOTIFY_MIN_SEVERITY", "low").strip().lower() or "low"
     )
@@ -364,6 +381,14 @@ class HackbotConfig:
     stall_timeout_seconds: int = 300
     # A running `hb build` counts as its agent's progress for at most this long.
     build_cpu_progress_s: float = 3600.0
+
+    # Gateway RPC executor pool sizing (isolated fast metadata vs. slow network/I/O lanes)
+    gateway_fast_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_FAST_WORKERS", "4")))
+    )
+    gateway_network_workers: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("HACKBOT_GATEWAY_NETWORK_WORKERS", "8")))
+    )
 
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0
