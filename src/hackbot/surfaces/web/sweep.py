@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from hackbot.core.store import HuntStore
 from hackbot.core.util import sha256_text
+from hackbot.surfaces.web.discovery import discover_2xx_get_endpoints
 
 HttpCallFn = Callable[[str, str, str, dict[str, Any] | str | None], dict[str, Any]]
 
@@ -437,88 +438,16 @@ class ParameterSweeper:
         observed 2xx endpoint as `probe_actors` (default: `unauth`, `user_b`), diffs masked
         `body_signature` against `owner_actor`'s baseline, and returns suspicious authz findings.
         """
-        import gzip
-
-        skip_ext = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
-        lim = max(1, min(int(limit), 50))
-        flt_rx = re.compile(path_filter, re.I) if path_filter else None
-
-        # Identify SPA catch-all HTML hashes so we never flag catch-all shells
-        catchall_hashes = {
-            str(r["body_hash"])
-            for r in self.store.conn.execute(
-                """
-                SELECT body_hash FROM observations
-                WHERE target_id = ? AND status BETWEEN 200 AND 299
-                  AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
-                  AND body_hash IS NOT NULL AND body_hash != ''
-                GROUP BY body_hash
-                HAVING COUNT(DISTINCT path_shape) >= 3
-                """,
-                (target_id,),
-            ).fetchall()
-        }
-
-        rows = self.store.conn.execute(
-            """
-            SELECT flow_id, host, method, path_shape, status, content_type, body_hash, body_len, flow_file_ref
-            FROM observations
-            WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?)
-              AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
-            ORDER BY ts DESC
-            LIMIT 400
-            """,
-            (target_id, owner_actor),
-        ).fetchall()
-
-        # Collapse prefixed resource IDs (e.g. Stripe `cus_9f8a7b6c`, `inv_01`, `client_5a61469b`, `quote_00`)
-        # strictly for endpoint deduplication so Autorize replays 1 concrete URL per unique route shape
-        # instead of burning `limit` on 20 instances of the same resource path.
-        prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
-
-        seen_eps: set[tuple[str, str]] = set()
-        candidates: list[dict[str, Any]] = []
-        for r in rows:
-            ps = str(r["path_shape"] or "/")
-            if ps.lower().endswith(skip_ext):
-                continue
-            if str(r["body_hash"] or "") in catchall_hashes and ps != "/":
-                continue
-            if flt_rx and not flt_rx.search(ps):
-                continue
-            dedup_ps = prefixed_id_re.sub("{id}", ps)
-            ekey = (str(r["host"]), dedup_ps)
-            if ekey in seen_eps:
-                continue
-            seen_eps.add(ekey)
-            raw_url = f"https://{r['host']}{ps}"
-            owner_sig = ""
-            fpath = Path(str(r["flow_file_ref"] or ""))
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        raw_url = str(raw.get("url") or raw_url)
-                        rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        if isinstance(rb, str):
-                            owner_sig = body_signature(rb)
-                except (OSError, ValueError):
-                    pass
-            candidates.append(
-                {
-                    "url": raw_url,
-                    "path_shape": ps,
-                    "dedup_path_shape": dedup_ps,
-                    "content_type": str(r["content_type"] or ""),
-                    "owner_flow_id": str(r["flow_id"]),
-                    "owner_status": int(r["status"]),
-                    "owner_body_len": int(r["body_len"] or 0),
-                    "owner_sig": owner_sig,
-                }
-            )
-            if len(candidates) >= lim:
-                break
+        candidates = discover_2xx_get_endpoints(
+            self.store,
+            target_id,
+            owner_actor=owner_actor,
+            limit=limit,
+            max_limit=50,
+            path_filter=path_filter,
+            fallback_non_unauth=False,
+            body_sig_fn=body_signature,
+        )
 
         suspicious: list[dict[str, Any]] = []
         public_count = 0
@@ -616,80 +545,17 @@ class ParameterSweeper:
         path_filter: str | None = None,
     ) -> dict[str, Any]:
         """Auto-target top observed authenticated 2xx endpoints from SQLite when `--url`/`--flow` is omitted."""
-        import gzip
-
-        skip_ext = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
-        lim = max(1, min(int(limit), 25))
-        flt_rx = re.compile(path_filter, re.I) if path_filter else None
-        prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
-
-        catchall_hashes = {
-            str(r["body_hash"])
-            for r in self.store.conn.execute(
-                """
-                SELECT body_hash FROM observations
-                WHERE target_id = ? AND status BETWEEN 200 AND 299
-                  AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
-                  AND body_hash IS NOT NULL AND body_hash != ''
-                GROUP BY body_hash
-                HAVING COUNT(DISTINCT path_shape) >= 3
-                """,
-                (target_id,),
-            ).fetchall()
-        }
-
-        rows = self.store.conn.execute(
-            """
-            SELECT flow_id, host, method, path_shape, status, content_type, body_hash, flow_file_ref
-            FROM observations
-            WHERE target_id = ? AND LOWER(actor_profile) = LOWER(?)
-              AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
-            ORDER BY ts DESC
-            LIMIT 400
-            """,
-            (target_id, owner_actor),
-        ).fetchall()
-        if not rows:
-            # Fallback to any non-unauth authenticated 2xx GETs if owner_actor hasn't recorded flows yet
-            rows = self.store.conn.execute(
-                """
-                SELECT flow_id, host, method, path_shape, status, content_type, body_hash, flow_file_ref
-                FROM observations
-                WHERE target_id = ? AND LOWER(actor_profile) != 'unauth'
-                  AND status BETWEEN 200 AND 299 AND UPPER(method) = 'GET'
-                ORDER BY ts DESC
-                LIMIT 400
-                """,
-                (target_id,),
-            ).fetchall()
-
-        seen_eps: set[tuple[str, str]] = set()
-        urls: list[str] = []
-        for r in rows:
-            ps = str(r["path_shape"] or "/")
-            if ps.lower().endswith(skip_ext):
-                continue
-            if str(r["body_hash"] or "") in catchall_hashes and ps != "/":
-                continue
-            if flt_rx and not flt_rx.search(ps):
-                continue
-            ekey = (str(r["host"]), prefixed_id_re.sub("{id}", ps))
-            if ekey in seen_eps:
-                continue
-            seen_eps.add(ekey)
-            raw_url = f"https://{r['host']}{ps}"
-            fpath = Path(str(r["flow_file_ref"] or ""))
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict) and raw.get("url"):
-                        raw_url = str(raw["url"])
-                except (OSError, ValueError):
-                    pass
-            urls.append(raw_url)
-            if len(urls) >= lim:
-                break
+        candidates = discover_2xx_get_endpoints(
+            self.store,
+            target_id,
+            owner_actor=owner_actor,
+            limit=limit,
+            max_limit=25,
+            path_filter=path_filter,
+            fallback_non_unauth=True,
+            body_sig_fn=None,
+        )
+        urls = [ep["url"] for ep in candidates]
 
         if not urls:
             return {
@@ -751,8 +617,6 @@ class ParameterSweeper:
         path_filter: str | None = None,
     ) -> dict[str, Any]:
         """Auto-target observed state-changing JSON flows whose bodies match `from_actor`'s registered `actor_objects`."""
-        import gzip
-
         owner_objs = self.store.list_actor_objects(target_id, actor=from_actor)
         if not owner_objs:
             return {
