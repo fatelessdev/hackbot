@@ -22,9 +22,10 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
     expected = {
         "programs", "targets", "runs", "sessions", "observations", "actor_objects",
         "facts", "candidates", "verdicts", "reports",
-        "oob_probes", "oob_hits", "workflows",
+        "oob_probes", "oob_hits",
+        "workflow_graphs", "workflow_nodes", "workflow_edges", "workflow_breaks",
     }
-    assert expected <= tables and not {"hypotheses", "claims", "asks", "ag_hypotheses", "ag_primitives"} & tables
+    assert expected <= tables and not {"hypotheses", "claims", "asks", "ag_hypotheses", "ag_primitives", "workflows"} & tables
     assert "facts_fts" in tables
 
     # Seed program and target directly in HuntStore
@@ -204,3 +205,75 @@ def test_port_qualified_exclusions_fail_closed_on_every_port() -> None:
     assert sc.check_host("admin.example.com").allowed is False
     assert sc.check_url("https://[2001:db8::1]/x").allowed is False
     assert sc.check_url("https://app.example.com/x").allowed is True
+
+def test_scope_checker_and_workflow_canonicalize_dot_segments_and_encodings() -> None:
+    from hackbot.surfaces.web.workflow import _is_self_lockout_url
+
+    scope_obj = {
+        "include": ["target.example.com"],
+        "exclude": ["target.example.com/admin"],
+    }
+    checker = ScopeChecker(scope_obj, compute_scope_hash(scope_obj), anti_ai_status="allowed")
+
+    blocked_urls = [
+        "https://target.example.com/./admin",
+        "https://target.example.com/public/../admin",
+        "https://target.example.com/%2e/admin",
+        "https://target.example.com/public/%2e%2e/admin",
+        "https://target.example.com/%252e/admin",
+        "https://target.example.com/public\\..\\admin",
+        "https://target.example.com/./logout",
+        "https://target.example.com//logout",
+        "https://target.example.com/%6cogout",
+        "https://target.example.com/%2e/logout",
+        "https://target.example.com/public/%2e%2e/logout",
+        "https://target.example.com/%252e/logout",
+        "https://target.example.com/public/../logout",
+    ]
+    for url in blocked_urls:
+        dec = checker.check_url(url)
+        assert not dec.allowed, f"expected scope denial for {url}, got {dec}"
+
+    # Valid in-scope paths remain allowed
+    assert checker.check_url("https://target.example.com/").allowed
+    assert checker.check_url("https://target.example.com/public/profile").allowed
+    assert checker.check_url("https://target.example.com/public/../public/items").allowed
+
+    # Wildcard globs in include/exclude and allow_self_lockout_paths=True preserved
+    glob_scope = {
+        "include": ["target.example.com/api/*"],
+        "exclude": ["target.example.com/api/internal/*"],
+        "allow_self_lockout_paths": True,
+    }
+    glob_checker = ScopeChecker(glob_scope, compute_scope_hash(glob_scope), anti_ai_status="allowed")
+    assert glob_checker.check_url("https://target.example.com/api/v1/orders").allowed
+    assert not glob_checker.check_url("https://target.example.com/api/v1/../internal/secret").allowed
+    assert not glob_checker.check_url("https://target.example.com/api/../outside").allowed
+
+    allow_lockout_scope = {
+        "include": ["target.example.com"],
+        "allow_self_lockout_paths": True,
+    }
+    allow_lockout_checker = ScopeChecker(allow_lockout_scope, compute_scope_hash(allow_lockout_scope), anti_ai_status="allowed")
+    assert allow_lockout_checker.check_url("https://target.example.com/logout").allowed
+
+    # workflow._is_self_lockout_url canonicalizes dot-segments, repeated slashes, and percent-encoding
+    for lockout_target in [
+        "/./logout",
+        "//logout",
+        "/%6cogout",
+        "/public/../logout",
+        "https://target.example.com/./logout",
+        "https://target.example.com//logout",
+        "https://target.example.com/%6cogout",
+        "https://target.example.com/%2e/logout",
+        "https://target.example.com/public/%2e%2e/logout",
+        "https://target.example.com/%252e/logout",
+        "https://target.example.com/public/../logout",
+    ]:
+        assert _is_self_lockout_url(lockout_target), f"expected self-lockout detection for {lockout_target}"
+
+    assert not _is_self_lockout_url("https://target.example.com/public/orders")
+    assert not _is_self_lockout_url("/api/v1/status")
+
+

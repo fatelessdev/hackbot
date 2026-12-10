@@ -93,11 +93,11 @@ def test_stage0_blocks_ineligible_targets_without_sending_packets(
     _pid, tid = seed_web_target(store, anti_ai_status=status)
     sent_requests: list[str] = []
 
-    def _forbid_http(method: str, url: str, headers: dict[str, str], body: Any, **kw: Any) -> dict[str, Any]:
+    def _forbid_http(self: Any, method: str, url: str, headers: dict[str, str], body: Any, **kw: Any) -> dict[str, Any]:
         sent_requests.append(url)
         raise AssertionError(f"upstream HTTP request must not fire for anti_ai_status={status}: {url}")
 
-    monkeypatch.setattr("hackbot.gateway.server.default_http_transport", _forbid_http)
+    monkeypatch.setattr("hackbot.gateway.http_pool.GatewayHttpPool.request", _forbid_http)
 
     res = collect_live_stage0(
         store,

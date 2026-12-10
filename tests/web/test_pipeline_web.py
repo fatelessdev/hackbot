@@ -95,7 +95,7 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
             {
                 "proof_flows": ["flow_fabricated_999"],
                 "control_flows": ["flow_ctrl_1"],
-                "severity": "high",
+                "severity": "medium",
                 "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
                 "cwe": "CWE-639",
             },
@@ -108,7 +108,7 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
             store,
             run_deep,
             cand,
-            {"control_flows": ["flow_ctrl_1"], "severity": "high", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
+            {"control_flows": ["flow_ctrl_1"], "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
         )
 
     # 3. Missing negative control AND no_control_reason is rejected!
@@ -118,7 +118,7 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
             store,
             run_deep,
             cand,
-            {"proof_flows": ["flow_proof_1"], "severity": "high", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
+            {"proof_flows": ["flow_proof_1"], "severity": "medium", "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", "cwe": "CWE-639"},
         )
 
     # 4. Valid gateway-backed proof passes and serializes proof_artifacts_json!
@@ -202,7 +202,7 @@ def test_web_pipeline_routing_settled_ledger_filtering_lazy_dispatch_and_neon_id
         c_deep,
         "proved",
         "Verified cross-tenant canary read-back",
-        severity="high",
+        severity="medium",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
         cwe="CWE-639",
         proof_artifacts_json=json.dumps({"proof_flows": ["flow_1"], "control_flows": ["flow_2"]}),

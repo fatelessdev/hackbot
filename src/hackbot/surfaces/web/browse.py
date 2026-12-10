@@ -36,23 +36,9 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
+from hackbot.core.net import verify_resolved_host_public
 from hackbot.surfaces.web.scope import ScopeChecker
 
-
-def _verify_host_public(url: str, *, resolver: Any = None) -> None:
-    """Reject URLs whose resolved IPs include private, loopback, link-local, or reserved addresses."""
-    host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
-    if not host:
-        raise OSError("missing hostname")
-    getaddr = resolver or socket.getaddrinfo
-    infos = getaddr(host, urlparse(url).port or 443, type=socket.SOCK_STREAM)
-    if not infos:
-        raise OSError(f"DNS returned no addresses for {host}")
-    for info in infos:
-        ip_str = str(info[4][0])
-        ip = ipaddress.ip_address(ip_str)
-        if not ip.is_global:
-            raise OSError(f"non-public IP {ip_str} for host {host}")
 
 _CAPTCHA_MARKERS = (
     "g-recaptcha",
@@ -758,7 +744,15 @@ class BrowserABroker:
         self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
         self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (lambda _title, _payload: None)
 
-    def _persist_flow(self, target_id: str, actor: str, flow: dict[str, Any], scope_checker: ScopeChecker) -> str | None:
+    def _persist_flow(
+        self,
+        target_id: str,
+        actor: str,
+        flow: dict[str, Any],
+        scope_checker: ScopeChecker,
+        *,
+        run_id: str | None = None,
+    ) -> str | None:
         f_url = str(flow.get("url") or "").strip()
         if not f_url or _is_metadata_or_link_local(f_url):
             return None
@@ -787,6 +781,7 @@ class BrowserABroker:
             entities_json=safe_json_dumps(flow.get("entities", {})),
             scope_status="in_scope",
             unreliable=0,
+            run_id=run_id,
         )
         self.store.insert_observation(obs)
         return flow_id
@@ -803,6 +798,7 @@ class BrowserABroker:
         required_headers: dict[str, str] | None = None,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Any = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         if args.get("url"):
             url_str = str(args["url"])
@@ -814,12 +810,15 @@ class BrowserABroker:
                 return {"ok": False, "error": f"scope denied: {dec.reason}"}
             if not allow_local_fixture_scope:
                 try:
-                    _verify_host_public(url_str, resolver=dns_resolver)
+                    verify_resolved_host_public(url_str, resolver=dns_resolver)
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
                     return {"ok": False, "error": f"ssrf denied: {exc}"}
 
-        sess = self.store.get_session(target_id, actor)
+        from hackbot.core.store import RESERVED_ACTOR_PROFILES
+
+        is_reserved_actor = (actor or "").strip().lower() in RESERVED_ACTOR_PROFILES
+        sess = None if is_reserved_actor else self.store.get_session(target_id, actor)
         cookies = json.loads(sess["cookies_json"]) if sess else {}
         headers: dict[str, str] = dict(required_headers or {})
         if sess:
@@ -840,14 +839,14 @@ class BrowserABroker:
         if isinstance(raw.get("har_data"), dict):
             raw_flows.extend(parse_har_entries(raw["har_data"], scope_checker))
         for flow in raw_flows:
-            fid = self._persist_flow(target_id, actor, flow, scope_checker)
+            fid = self._persist_flow(target_id, actor, flow, scope_checker, run_id=run_id)
             if fid:
                 flow_ids.append(fid)
 
         is_handoff = action.strip().lower() == "handoff"
         # Sync live cookies (including HttpOnly cookies from `agent-browser cookies get --json`) into SQLite `sessions`.
         # Never persist stale pre-login cookies during `handoff`; cookies are synced only in `complete_handoff`.
-        synced_cookies = None if is_handoff else raw.get("synced_cookies")
+        synced_cookies = None if (is_handoff or is_reserved_actor) else raw.get("synced_cookies")
         if isinstance(synced_cookies, dict) and synced_cookies:
             merged_cookies = {**cookies, **{str(k): str(v) for k, v in synced_cookies.items()}}
             merged_headers = json.loads(sess["headers_json"]) if sess else {}
