@@ -6,9 +6,9 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from hackbot.core.util import safe_json_loads
+from hackbot.core.util import canonical_path_shape, safe_json_loads
 from hackbot.surfaces.web import driver as web_driver
 from hackbot.surfaces.web import html_forms, schema
 
@@ -19,6 +19,15 @@ _SKIP_EXT = (
     ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".pdf", ".zip", ".gz", ".mp4", ".webm",
 )
+_PLACEHOLDER_SEGMENTS = frozenset({":num", ":uuid", ":ulid", ":hex", ":id", ":token", ":slug"})
+_MAX_QUERY_VARIANTS_PER_SHAPE = 2
+
+
+def _has_canonical_placeholder(route: str) -> bool:
+    for seg in (route or "").split("?", 1)[0].split("/"):
+        if seg in _PLACEHOLDER_SEGMENTS or (seg.startswith("{") and seg.endswith("}")):
+            return True
+    return False
 
 
 def _seed_url_for_target(store: Any, target_id: str) -> str | None:
@@ -66,19 +75,26 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
 
     base_host = (urlparse(start_url).hostname or "").lower()
     queue: deque[tuple[str, int]] = deque([(start_url, 0)])
-    # Also seed any known unvisited routes on the same origin
+    # Also seed any known unvisited concrete routes on the same origin (never literal placeholder shapes)
     for rt in handler.store.read_twin_sidecar(program_id, "routes")[:15]:
-        if rt.startswith("/") and not rt.lower().endswith(_SKIP_EXT) and not rt.startswith("/api/"):
+        if (
+            rt.startswith("/")
+            and not rt.lower().endswith(_SKIP_EXT)
+            and not rt.startswith("/api/")
+            and not _has_canonical_placeholder(rt)
+        ):
             parsed_s = urlparse(start_url)
             cand = f"{parsed_s.scheme}://{parsed_s.netloc}{rt}"
             if cand != start_url:
                 queue.append((cand, 1))
 
     visited: set[str] = set()
+    visited_shape_counts: dict[tuple[str, tuple[str, ...]], int] = {}
     crawled_pages: list[dict[str, Any]] = []
     discovered_routes: list[str] = []
     discovered_js: list[str] = []
     discovered_forms: list[dict[str, Any]] = []
+    discovered_meta_csrf: list[dict[str, str]] = []
     flow_ids: list[str] = []
     stopped_reason: str | None = None
 
@@ -92,7 +108,14 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
             continue
         if (pu.path or "/").lower().endswith(_SKIP_EXT):
             continue
+        canon_path = canonical_path_shape(pu.path or "/")
+        qkeys = tuple(sorted(parse_qs(pu.query, keep_blank_values=True).keys()))
+        shape_key = (canon_path, qkeys)
+        if qkeys and visited_shape_counts.get(shape_key, 0) >= _MAX_QUERY_VARIANTS_PER_SHAPE:
+            continue
         visited.add(norm_url)
+        if qkeys:
+            visited_shape_counts[shape_key] = visited_shape_counts.get(shape_key, 0) + 1
 
         res = handler._execute_scoped_http(run, tid, actor, "GET", norm_url, None, follow_redirects=True)
         if res.get("ok") is False and res.get("error") == "host_rate_limit":
@@ -140,6 +163,8 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
                     ap = str(frm.get("action_path") or "")
                     if ap and ap not in discovered_routes:
                         discovered_routes.append(ap)
+            if parsed.get("meta_csrf"):
+                discovered_meta_csrf = html_forms.merge_meta_csrf(discovered_meta_csrf, parsed["meta_csrf"])
             for js_u in parsed["scripts"]:
                 if js_u not in discovered_js:
                     discovered_js.append(js_u)
@@ -160,9 +185,10 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
             }
         )
 
-    # Persist discovered forms, routes, refreshed OpenAPI schema, and surface dossier
-    forms_path = html_forms.write_forms_artifact(shared, discovered_forms)
+    # Persist discovered forms, meta_csrf, routes, refreshed OpenAPI schema, and surface dossier
+    forms_path = html_forms.write_forms_artifact(shared, discovered_forms, meta_csrf=discovered_meta_csrf)
     all_forms = html_forms.read_forms_artifact(shared)
+    all_meta_csrf = html_forms.read_meta_csrf_artifact(shared)
     if discovered_routes:
         handler.store.merge_twin_sidecar(program_id, "routes", discovered_routes)
     openapi_doc = schema.learn_openapi_from_observations(
@@ -207,6 +233,7 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
         **({"recommended_skills": rec_skills} if rec_skills else {}),
         "pages_crawled": len(crawled_pages),
         "pages": crawled_pages,
+        **({"meta_csrf": all_meta_csrf} if all_meta_csrf else {}),
         "routes_discovered": discovered_routes,
         "forms_found": len(all_forms),
         "forms_preview": forms_preview,

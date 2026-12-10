@@ -61,14 +61,15 @@ def test_hq_shows_the_queue_reports_and_what_waits_for_you(store: HuntStore, tmp
 
 def test_a_paused_target_says_why(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _report(store)
-    store.set_target_status(TID, "paused")
-    hq.write_heartbeat(tmp_cfg, paused={TID: "agent 2's turn failed: 429"})
+    store.pause_target(TID, "agent 2's turn failed: 429")
+    hq.write_heartbeat(tmp_cfg)
     s = hq.snapshot(store, tmp_cfg)
     assert s["targets"][0]["paused"] == "agent 2's turn failed: 429"
     assert ("paused", "agent 2's turn failed: 429") in [(w["kind"], w["title"]) for w in s["waiting"]]
 
-    # Without a specific heartbeat reason, error-stopped targets fall back to "Stopped" (not "Paused").
-    hq.write_heartbeat(tmp_cfg, paused={})
+    # Without a specific pause lockout reason, error-stopped targets fall back to "Stopped" (not "Paused").
+    store.close_lockouts(TID, kind="paused")
+    hq.write_heartbeat(tmp_cfg)
     store.append_event("target_paused", {"target_id": TID})
     s_fallback = hq.snapshot(store, tmp_cfg)
     assert s_fallback["targets"][0]["paused"] == "Stopped"
@@ -250,6 +251,205 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
 
 
+def test_candidate_row_exposes_severity_from_report_or_proved_verdict(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, severity="high")
+    rep_cid = int(store.get_report(rid)["cand_id"])
+    scout = store.get_run("run_scout")
+    cid_no_rep = store.add_candidate(
+        target_id=TID,
+        reporter=scout,
+        title="Proved without report yet",
+        locations=["src/b.rs:10"],
+        shipped_version="v1",
+        attacker_story="s",
+    )
+    store.add_verdict(
+        cand_id=cid_no_rep,
+        run=store.get_run("run_prover"),
+        verdict="proved",
+        reason="proved",
+        severity="critical",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        cwe="CWE-89",
+    )
+    cid_unproved = store.add_candidate(
+        target_id=TID,
+        reporter=scout,
+        title="No verdict yet",
+        locations=["src/c.rs:2"],
+        shipped_version="v1",
+        attacker_story="s",
+    )
+    td = hq.target_detail(store, TID)
+    by_id = {c["id"]: c for c in td["candidates"]}
+    assert by_id[rep_cid]["severity"] == "high"
+    assert by_id[cid_no_rep]["severity"] == "critical"
+    assert by_id[cid_unproved]["severity"] == ""
+
+
+def test_reopen_supersedes_dismissal_fact_and_clears_auto_submit(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, minutes=10)
+    cand = int(store.get_report(rid)["cand_id"])
+    hq.decide(store, tmp_cfg, cand, "dismiss", "False alarm on staging")
+    assert "False alarm on staging" in "\n".join(store.compile_target_brief(TID))
+
+    reopened = hq.decide(store, tmp_cfg, cand, "reopen")
+    assert reopened["ok"] is True
+    assert reopened["operator_status"] == "pending"
+    assert reopened["superseded_facts"] == 1
+    assert store.get_report(rid)["auto_submit_after"] is None
+    assert "False alarm on staging" not in "\n".join(store.compile_target_brief(TID))
+
+
+def test_bulk_decide_updates_reported_and_unreported_and_skips_auto_submitted(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    rid = _report(store)
+    rep_cid = int(store.get_report(rid)["cand_id"])
+    ids = _more_candidates(store)
+    res_hold = hq.bulk_decide(store, tmp_cfg, [rep_cid, ids["waiting"]], "hold")
+    assert res_hold["ok"] is True
+    assert set(res_hold["updated"]) == {rep_cid, ids["waiting"]}
+    assert res_hold["skipped"] == []
+    assert store.get_report(rid)["operator_status"] == "held"
+    assert store.get_candidate(ids["waiting"])["status"] == "held"
+
+    # Bulk dismiss with shared reason
+    res_dis = hq.bulk_decide(store, tmp_cfg, [rep_cid, ids["unproved"]], "dismiss", reason="Out of scope in v2")
+    assert set(res_dis["updated"]) == {rep_cid, ids["unproved"]}
+    brief = "\n".join(store.compile_target_brief(TID))
+    assert "Out of scope in v2" in brief
+
+    # auto_submitted_neon stays immutable and is reported in skipped
+    store.set_operator_status(rid, "auto_submitted_neon")
+    res_imm = hq.bulk_decide(store, tmp_cfg, [rep_cid, 999999], "hold")
+    assert res_imm["updated"] == []
+    assert len(res_imm["skipped"]) == 2
+
+
+def test_edit_report_and_approve_redact_secrets_and_home_paths(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    secret_home = f"{Path.home()}/secrets.txt"
+    edited = hq.edit_report(
+        store,
+        cand,
+        title="Edited title Authorization: Bearer supersecret999",
+        markdown=f"Proof at {secret_home} with key sk-abcdef1234567890abcd",
+    )
+    assert edited["ok"] is True
+    assert "supersecret999" not in edited["title"]
+    assert "sk-abcdef1234567890abcd" not in edited["markdown"]
+    assert str(Path.home()) not in edited["markdown"]
+    assert "[REDACTED]" in edited["title"]
+    assert "[REDACTED_API_KEY]" in edited["markdown"]
+
+    # Raw unredacted local path in DB is blocked by the approve lint gate
+    store.conn.execute(
+        "UPDATE reports SET polished_markdown=? WHERE report_id=?",
+        ("Path: /home/alice/secrets.txt", rid),
+    )
+    store.conn.commit()
+    blocked = hq.decide(store, tmp_cfg, cand, "approve")
+    assert blocked["ok"] is False
+    assert any(i["kind"] == "local_path" for i in blocked["issues"])
+
+    # Non-lint-blocked secret patterns in DB are still scrubbed by decide("approve") before returning
+    store.conn.execute(
+        "UPDATE reports SET polished_markdown=? WHERE report_id=?",
+        ("Cookie: sid=topsecret\nProof verified.", rid),
+    )
+    store.conn.commit()
+    approved = hq.decide(store, tmp_cfg, cand, "approve")
+    assert approved["ok"] is True
+    assert "topsecret" not in approved["report"]
+    assert "[REDACTED]" in approved["report"]
+
+    # submitted and auto_submitted_neon refuse edit
+    store.set_operator_status(rid, "submitted")
+    with pytest.raises(ValueError, match="already filed"):
+        hq.edit_report(store, cand, title="Nope")
+    store.set_operator_status(rid, "auto_submitted_neon")
+    with pytest.raises(ValueError, match="already filed"):
+        hq.edit_report(store, cand, title="Nope")
+
+
+def test_resume_captcha_updates_filing_and_supports_retry(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.runtime.test_gate import FakeSubmitter
+
+    rid = _report(store, platform="hackerone")
+    cand = int(store.get_report(rid)["cand_id"])
+    store.set_operator_status(rid, "captcha_paused", note="turnstile")
+    store.set_submit_note(rid, "Stopped at a CAPTCHA")
+
+    f0 = hq.filing(store, tmp_cfg, store.get_report(rid))
+    assert f0["state"] == "captcha" and f0["can_resume"] is True and "CAPTCHA" in f0["words"]
+
+    resumed = hq.resume_captcha(store, tmp_cfg, cand)
+    assert resumed["ok"] is True
+    assert resumed["url"] == "https://hackerone.com/acme-sec/reports/new"
+    f1 = hq.filing(store, tmp_cfg, store.get_report(rid))
+    assert f1["state"] == "captcha" and "hackerone.com/acme-sec/reports/new" in f1["words"]
+
+    retried = hq.resume_captcha(store, tmp_cfg, cand, retry_filing=True, submitter=FakeSubmitter("auto_submitted_neon"))
+    assert retried["ok"] is True and retried["retried"] is True
+    assert store.get_report(rid)["operator_status"] == "auto_submitted_neon"
+
+
+def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    parser = hb.build_parser()
+
+    worker = hb.HbClient(config=tmp_cfg)
+    worker.cap_token = "hb_worker_token"
+    for argv in (
+        ["hq", "reopen", str(cand)],
+        ["hq", "bulk", "hold", str(cand)],
+        ["hq", "edit-report", str(cand), "--title", "x"],
+        ["hq", "resume-captcha", str(cand)],
+        ["hq", "export", "--cand-id", str(cand), "--format", "sarif"],
+    ):
+        with pytest.raises(hb.HbError, match="not available to agents"):
+            hb.dispatch(parser.parse_args(argv), worker, tmp_cfg)
+
+    # Zero backward-compat shim: `hb hq edit` must stay free for target editing (#10)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["hq", "edit", str(cand), "--title", "x"])
+
+    host = hb.HbClient(config=tmp_cfg)
+    host.cap_token = None
+    assert hb.dispatch(parser.parse_args(["hq", "edit-report", str(cand), "--title", "CLI Edited"]), host, tmp_cfg)["title"] == "CLI Edited"
+    sarif_res = hb.dispatch(parser.parse_args(["hq", "export", "--cand-id", str(cand), "--format", "sarif"]), host, tmp_cfg)
+    assert json.loads(sarif_res["content"])["version"] == "2.1.0"
+    assert hb.dispatch(parser.parse_args(["hq", "bulk", "dismiss", str(cand), "--reason", "cli bulk"]), host, tmp_cfg)["updated"] == [cand]
+    assert hb.dispatch(parser.parse_args(["hq", "reopen", str(cand)]), host, tmp_cfg)["operator_status"] == "pending"
+
+
+def test_hq_plugin_luau_wiring_and_minimal_permissions() -> None:
+    import json
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    manifest = json.loads((plugin_dir / "zeron-plugin.json").read_text(encoding="utf-8"))
+    assert manifest["permissions"] == ["pages.add", "panel.tabs", "navigate", "sessions.read", "clipboard", "commands"]
+    assert manifest["commands"] == ["hb"]
+
+    parts = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+    assert "function M.severity_tone" in parts
+
+    target_src = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    for token in ("hackbot-hq-search", "hackbot-hq-bulk-hold", "hackbot-hq-bulk-dismiss", "hackbot-hq-bulk-export", '"bulk"', '"export"', "P.severity_tone"):
+        assert token in target_src
+
+    finding_src = (plugin_dir / "finding.luau").read_text(encoding="utf-8")
+    for token in ('require("@ds/text_area")', 'require("@ds/text_field")', "hackbot-hq-edit-report", "hackbot-hq-reopen", "hackbot-hq-resume-captcha", '"resume-captcha"', '"reopen"', '"edit-report"', '"export"'):
+        assert token in finding_src
+    assert '{ "hq", "edit",' not in finding_src
+    assert 'local text = `# {r.title}' not in finding_src
+
+
 def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     rid = _report(store)
     cand = int(store.get_report(rid)["cand_id"])
@@ -260,6 +460,11 @@ def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: Hu
     assert copied["ok"] is True and copied["count"] == 1
     assert copied["content"].startswith("# Owner check missing in transfer\n")
     # operator_status must remain untouched
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Multi-candidate selection via cand_ids
+    copied_multi = hq.export_reports(store, tmp_cfg, fmt="markdown", cand_ids=[cand])
+    assert copied_multi["ok"] is True and copied_multi["count"] == 1
     assert store.get_report(rid)["operator_status"] == "pending"
 
     # Saved target export writes to var_dir/exports without mutating status
@@ -280,6 +485,19 @@ def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: Hu
     assert '"hq", "export"' in finding_luau
     assert '"Export reports"' in target_luau
     assert '"hq", "export"' in target_luau
+
+
+def test_hq_plugin_renders_stale_poll_error_banner_and_reads_stdout_json() -> None:
+    plugin_path = Path(__file__).resolve().parents[2] / "hq-plugin" / "init.luau"
+    src = plugin_path.read_text(encoding="utf-8")
+
+    # Root view renders a Banner when both data and err are non-nil (stale reading on background poll failure)
+    assert "data:get() ~= nil and err:get() ~= nil" in src
+    assert "Showing last reading" in src
+
+    # hb() decodes machine-readable JSON error payloads from stdout (zero stderr JSON fallback shims)
+    assert 'pcall(ui.json.decode, res.stdout or "")' in src
+    assert "decode_err" not in src
 
 
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -462,7 +680,8 @@ def test_hq_snapshot_emits_persistent_code_git_readiness_warning_until_commit(
     (repo / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
 
     added = hq.add_target(store, tmp_cfg, repo, "plain-code")
-    assert "warning" in added and "No git repository" in added["warning"]
+    assert "warning" not in added
+    assert any("No git repository" in w for w in added["warnings"])
 
     snap = hq.snapshot(store, tmp_cfg)
     (row,) = [t for t in snap["targets"] if t["id"] == added["target"]]
@@ -581,10 +800,12 @@ def test_catalog_picker_rows_carry_policy_evidence_and_adds_show_every_warning(t
     assert row["anti_ai_hits"], row
     assert row["url"] == "https://yeswehack.com/programs/acme-restricted"
 
+    import re
+
     plugin = Path(__file__).resolve().parents[2] / "hq-plugin"
     init_luau = (plugin / "init.luau").read_text(encoding="utf-8")
     on_added = init_luau[init_luau.index("local function on_added(d: any)") :]
     on_added = on_added[: on_added.index("\n\tend\n")]
-    assert "d.warnings" in on_added and "d.warning" in on_added
+    assert "d.warnings" in on_added and not re.search(r"\bd\.warning\b", on_added)
     add_luau = (plugin / "add_target.luau").read_text(encoding="utf-8")
     assert "p.anti_ai_hits" in add_luau and "p.url" in add_luau
