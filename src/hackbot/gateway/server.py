@@ -1876,7 +1876,7 @@ class GatewayHandler(V7Ops):
                     "status": r["status"] if "status" in r.keys() else "valid",
                     "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
                     "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-                    "has_jwt": bool(r["jwt_raw"]),
+                    "has_jwt": auth.get("auth_kind") == "jwt",
                     "expires_at": r["expires_at"],
                     "updated_at": r["updated_at"],
                     "auth": auth,
@@ -1927,6 +1927,11 @@ class GatewayHandler(V7Ops):
                 pass
         cookie_names = sorted(cookies.keys())
         header_names = sorted(headers.keys())
+        jp_mod = load_surface_module("web", "jwt_proto")
+        auth_meta = jp_mod.describe_session_auth(
+            {"jwt_raw": jwt_raw, "cookies_json": json.dumps(cookies), "headers_json": json.dumps(headers)}
+        )
+        has_jwt = auth_meta.get("auth_kind") == "jwt"
         self.store.append_event(
             "session_set",
             {
@@ -1935,12 +1940,10 @@ class GatewayHandler(V7Ops):
                 "actor": actor,
                 "cookie_names": cookie_names,
                 "header_names": header_names,
-                "has_jwt": bool(jwt_raw),
+                "has_jwt": has_jwt,
             },
         )
-        jp_mod = load_surface_module("web", "jwt_proto")
-        auth_meta = jp_mod.describe_session_auth({"jwt_raw": jwt_raw, "headers_json": json.dumps(headers)})
-        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, bool(jwt_raw))
+        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, has_jwt)
         return {
             "ok": True,
             "target_id": tid,
@@ -1948,10 +1951,10 @@ class GatewayHandler(V7Ops):
             "status": "valid",
             "cookie_names": cookie_names,
             "header_names": header_names,
-            "has_jwt": bool(jwt_raw),
+            "has_jwt": has_jwt,
             **(
                 {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
-                if auth_meta.get("auth_kind") == "jwt"
+                if has_jwt
                 else {}
             ),
         }

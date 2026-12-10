@@ -77,9 +77,6 @@ def run_deterministic_step0(
     safe_write_text(shared, sig_path, json.dumps(sig_payload, indent=2, ensure_ascii=True), encoding="utf-8")
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
-    lines = safe_read_text(shared, dossier_path, encoding="utf-8").splitlines()
-    if len(lines) > 200:
-        safe_write_text(shared, dossier_path, "\n".join(lines[:200]) + "\n", encoding="utf-8")
 
     return {
         "ok": True,
@@ -109,10 +106,10 @@ def start_step0_and_optional_decompile(
             target_id,
             allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
         )
-    run_deterministic_step0(orch.store, orch.cfg, target_id, variant_name=variant_name)
     from hackbot.surfaces.web import site_repo
 
     repo_meta = site_repo.materialize_site_repo(orch.store, orch.cfg, target_id)
+    run_deterministic_step0(orch.store, orch.cfg, target_id, variant_name=variant_name)
     if site_repo.should_run_offline_decompile(repo_meta):
         orch.new_run(target_id, "web_broad")
         return True

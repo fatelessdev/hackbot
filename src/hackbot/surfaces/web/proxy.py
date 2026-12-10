@@ -1005,9 +1005,25 @@ class WebScopeProxy:
         flow_id = flow_id or new_ulid("flow_")
         self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
         fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
+        from hackbot.surfaces.web import ops as web_ops
+
+        def _maybe_b64(raw: bytes, content_type: str) -> str | None:
+            if not raw:
+                return None
+            if b"\x00" in raw or web_ops.is_binary_response(content_type, raw):
+                return base64.b64encode(raw).decode("ascii")
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return base64.b64encode(raw).decode("ascii")
+            return None
+
         body_text = resp_body.decode("utf-8", errors="replace")
         req_text = req_body.decode("utf-8", errors="replace") if req_body else None
+        req_ct = str(req_headers.get("content-type") or req_headers.get("Content-Type") or "")
         ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        req_b64 = _maybe_b64(req_body, req_ct)
+        resp_b64 = _maybe_b64(resp_body, ct)
         flow_doc: dict[str, Any] = {
             "actor": actor,
             "via": "web_proxy",
@@ -1020,13 +1036,15 @@ class WebScopeProxy:
             "response_headers": resp_headers,
             "response_body": body_text,
         }
+        if req_b64 is not None:
+            flow_doc["request_body_b64"] = req_b64
+        if resp_b64 is not None:
+            flow_doc["response_body_b64"] = resp_b64
         if extra_flow_fields:
             flow_doc.update(extra_flow_fields)
         with gzip.open(fpath, "wt", encoding="utf-8") as gz:
             gz.write(json.dumps(flow_doc, ensure_ascii=True))
         pu = urlparse(url)
-        from hackbot.surfaces.web import ops as web_ops
-
         is_binary = web_ops.is_binary_response(ct, resp_body)
         resp_artifacts = [] if is_binary else web_ops.extract_response_artifacts(status, resp_headers, body_text, ct)
         auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]

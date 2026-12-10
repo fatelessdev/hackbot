@@ -819,7 +819,10 @@ class BrowserABroker:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
                     return {"ok": False, "error": f"ssrf denied: {exc}"}
 
-        sess = self.store.get_session(target_id, actor)
+        from hackbot.core.store import RESERVED_ACTOR_PROFILES
+
+        is_reserved_actor = (actor or "").strip().lower() in RESERVED_ACTOR_PROFILES
+        sess = None if is_reserved_actor else self.store.get_session(target_id, actor)
         cookies = json.loads(sess["cookies_json"]) if sess else {}
         headers: dict[str, str] = dict(required_headers or {})
         if sess:
@@ -847,7 +850,7 @@ class BrowserABroker:
         is_handoff = action.strip().lower() == "handoff"
         # Sync live cookies (including HttpOnly cookies from `agent-browser cookies get --json`) into SQLite `sessions`.
         # Never persist stale pre-login cookies during `handoff`; cookies are synced only in `complete_handoff`.
-        synced_cookies = None if is_handoff else raw.get("synced_cookies")
+        synced_cookies = None if (is_handoff or is_reserved_actor) else raw.get("synced_cookies")
         if isinstance(synced_cookies, dict) and synced_cookies:
             merged_cookies = {**cookies, **{str(k): str(v) for k, v in synced_cookies.items()}}
             merged_headers = json.loads(sess["headers_json"]) if sess else {}
