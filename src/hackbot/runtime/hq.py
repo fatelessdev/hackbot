@@ -21,11 +21,14 @@ from hackbot.core.config import (
     web_variant_aliases,
     web_variant_label,
 )
+from hackbot.core.export import export_reports as _core_export_reports
+from hackbot.core.redact import redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.runtime.gate import PLATFORMS, Filer
-from hackbot.core.models import ANTI_AI_STATUSES, Fact, Program, Target, is_anti_ai_eligible
+from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
-from hackbot.core.util import compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.surfaces.registry import all_drivers
 
 NOTE = OPERATOR_NOTE
 ROLES = {
@@ -39,7 +42,6 @@ ROLES = {
     "web_broad": "Web Broad",
     "web_deep": "Web Deep",
     "verifier": "Verifier",
-    "jury": "Jury",
     "chainer": "Chainer",
     "final_gate": "Final Gate",
 }
@@ -52,7 +54,6 @@ DOING = {
     "web_broad": "auditing JS & endpoints",
     "web_deep": "hunting deep logic bugs",
     "verifier": "verifying evidence",
-    "jury": "triaging evidence",
     "chainer": "chaining primitives",
     "final_gate": "final filing review",
 }
@@ -65,7 +66,10 @@ RULES = {  # why a candidate was dropped (`hb verdict drop --rule`)
     "policy": "against the program's rules", "fixed": "already fixed", "intended": "works as intended",
     "guard-holds": "a check stops it", "duplicate": "a duplicate",
 }
-SURFACES = {"code": "source code", "web3": "smart contracts", "web": "live web", "mobile": "mobile app"}
+SURFACES: dict[str, str] = {
+    surface: driver.surface_labels.get(surface, surface)
+    for surface, driver in all_drivers().items()
+}
 MAX_PARALLEL = 8
 OPERATOR_EV = 5.0  # the person picked it: ranked with the best of what intake finds
 KINDS = {  # the common weaknesses, in words
@@ -175,8 +179,15 @@ def _severity(store: HuntStore, rep: Any) -> str:
 
 
 def _final_reviewer(t: Any) -> str:
-    """Who takes the last look before filing: Final Gate on web/mobile, Agent 4 (tiebreaker) on code/web3."""
-    return ROLES["final_gate"] if t is not None and str(t["surface_type"]) in ("web", "mobile") else ROLES["tiebreaker"]
+    """Who takes the last look before filing: Final Gate on non-workcopy surfaces, Agent 4 (tiebreaker) on workcopy surfaces."""
+    if t is None:
+        return ROLES["tiebreaker"]
+    from hackbot.surfaces.registry import driver_for, has_driver
+
+    surface = str(t["surface_type"])
+    if has_driver(surface) and driver_for(surface).uses_workcopy:
+        return ROLES["tiebreaker"]
+    return ROLES["final_gate"]
 
 
 def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
@@ -380,8 +391,10 @@ def _relay_summary(store: HuntStore, target_id: str, cfg: HackbotConfig) -> dict
     state = store.get_relay_state(target_id)
     if state is None:
         return None
+    t = store.get_target(target_id)
+    epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else None
     deep_runs = [
-        r for r in store.list_runs(target_id=target_id, role="web_deep")
+        r for r in store.list_runs(target_id=target_id, role="web_deep", hunt_epoch=epoch)
     ]
     deep_runs.sort(key=lambda r: (int(r["wave"] or 0), str(r["started_at"] or ""), str(r["run_id"])))
     waves: list[dict[str, Any]] = []
@@ -428,25 +441,12 @@ def _relay_summary(store: HuntStore, target_id: str, cfg: HackbotConfig) -> dict
 
 def _target_warning(t: Any, prog: Any) -> str | None:
     """Persistent readiness warning for a target shown in Hackbot HQ."""
-    surface = str(t["surface_type"])
-    if surface in ("code", "web3"):
-        source = str(t["source_path"] or "").strip()
-        if source:
-            repo = Path(source)
-            if repo.is_dir():
-                from hackbot.surfaces.registry import load_surface_module
+    from hackbot.surfaces.registry import driver_for, has_driver
 
-                workcopy = load_surface_module("code", "workcopy")
-                if not workcopy.head_shas(repo):
-                    if not workcopy.repos(repo):
-                        return "No git repository in it: agents can't prove anything here until it has a commit."
-                    return "Git repository has no commits yet: agents can't prove anything here until it has a commit."
+    surface = str(t["surface_type"])
+    if not has_driver(surface):
         return None
-    if surface == "web" and prog is not None:
-        anti_ai = str(prog["anti_ai_status"] or "unknown")
-        if anti_ai in ("unknown", "restricted"):
-            return f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
-    return None
+    return driver_for(surface).target_warning(t, prog)
 
 
 def _target_row(
@@ -641,8 +641,8 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             "id": rep["report_id"],
             "by": ROLES.get(str(rep["written_by"]), ""),
             "self_proved": bool(rep["self_proved"]),
-            "title": rep["polished_title"] or rep["title"],
-            "markdown": rep["polished_markdown"] or rep["markdown"],
+            "title": redact_text(str(rep["polished_title"] or rep["title"])),
+            "markdown": redact_text(str(rep["polished_markdown"] or rep["markdown"])),
             "neon": {"verdict": rep["neon_verdict"], "note": rep["neon_note"] or ""} if rep["neon_verdict"] else None,
             "split": _split(rep),
             "severity": _severity(store, rep),
@@ -675,10 +675,14 @@ def set_paused(cfg: HackbotConfig, paused: bool) -> dict[str, Any]:
 
 
 def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, *, force: bool = False) -> dict[str, Any]:
+    from hackbot.surfaces.registry import driver_for, has_driver
+
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
-    if on and str(t["surface_type"]) in ("web", "mobile") and not getattr(cfg, "allow_local_fixture_scope", False):
+    surface = str(t["surface_type"])
+    uses_workcopy = has_driver(surface) and driver_for(surface).uses_workcopy
+    if on and not uses_workcopy and not getattr(cfg, "allow_local_fixture_scope", False):
         p = store.get_program(str(t["program_id"]))
         anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
         if not is_anti_ai_eligible(anti_ai):
@@ -697,11 +701,12 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool, 
                 f"run `hb hq verify-policy {target_id} --status allowed|restricted [--policy-file <path>]` before starting hunt"
             )
     if on and force:
-        if str(t["surface_type"]) not in ("code", "web3"):
+        if not uses_workcopy:
             raise ValueError("--force re-audits unchanged commits; it only applies to code/web3 targets")
         store.force_full_reaudit(target_id)
         _mark(store, "You forced a full re-audit", target_id=target_id)
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
+        store.begin_hunt_epoch(target_id)
         store.set_target_status(target_id, "queued")
     settings = read_settings(cfg)
     now = [x for x in settings["hunting"] if x != target_id]
@@ -721,7 +726,7 @@ def verify_web_policy(
     policy_text: str | None = None,
     policy_file: Path | None = None,
 ) -> dict[str, Any]:
-    """Record operator-verified Anti-AI status (and optional policy text) for a registered web/mobile target."""
+    """Record operator-verified Anti-AI status (and optional policy text) for a registered web target."""
     t = store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")
@@ -856,7 +861,7 @@ def forget(store: HuntStore, fact_id: str) -> dict[str, Any]:
 
 
 def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reason: str | None = None, url: str | None = None) -> dict[str, Any]:
-    """A report's buttons: ``approve`` (the report is copied; nothing is submitted), ``hold``, ``dismiss`` (not a bug)
+    """A report's decision buttons: ``approve`` (marks approved without submitting), ``hold``, ``dismiss`` (not a bug)
     or ``submitted`` (the person filed it, with its URL). Any of them stops the auto-submit timer."""
     rep = store.report_for(int(cand_id))
     if rep is None:
@@ -882,9 +887,50 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     _mark(store, {"approve": "You approved a report", "hold": "You held a report", "dismiss": "You said it's not a bug",
                   "submitted": "You filed a report"}[action], cand_id=int(cand_id))
     if action == "approve":
-        title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
+        title = redact_text(str(rep["polished_title"] or rep["title"]))
+        md = redact_text(str(rep["polished_markdown"] or rep["markdown"]))
         return {**done, "ok": True, "report": f"# {title}\n\n{md}\n"}
     return {**done, "ok": True}
+
+
+def export_reports(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    *,
+    fmt: str = "markdown",
+    output: str | Path | None = None,
+    save: bool = False,
+    target_id: str | None = None,
+    cand_id: int | None = None,
+    operator_status: str | None = None,
+    neon_verdict: str | None = None,
+    min_severity: str | None = None,
+) -> dict[str, Any]:
+    """Read-only export for Hackbot HQ. Never mutates ``operator_status``."""
+    out_target: str | Path | None = output
+    if save and (out_target is None or not str(out_target).strip() or str(out_target).strip() == "-"):
+        norm_fmt = str(fmt or "markdown").strip().lower()
+        exports_dir = cfg.var_dir / "exports"
+        if cand_id is not None:
+            stem = f"cand-{int(cand_id)}"
+        elif target_id:
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(target_id)).strip("-") or "target"
+        else:
+            stem = "all-reports"
+        ext_map = {"sarif": ".sarif", "jsonl": ".jsonl", "html": ".html", "markdown": "-markdown"}
+        out_target = exports_dir / f"{stem}{ext_map.get(norm_fmt, f'.{norm_fmt}')}"
+    title = f"Hackbot Security Report — {target_id}" if target_id else "Hackbot Security Report"
+    return _core_export_reports(
+        store,
+        fmt=fmt,
+        output=out_target,
+        target_id=target_id,
+        cand_id=cand_id,
+        operator_status=operator_status,
+        neon_verdict=neon_verdict,
+        min_severity=min_severity,
+        title=title,
+    )
 
 
 def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:
@@ -913,9 +959,9 @@ def complete_handoff(
         raise ValueError(f"handoff {handoff_id} is already {hoff['status']}")
     if str(hoff["browser"]) == "browser_a":
         if broker is None:
-            from hackbot.surfaces.registry import load_surface_module
+            from hackbot.surfaces.registry import driver_for
 
-            broker = load_surface_module("web", "browse").BrowserABroker(store, config=cfg)
+            broker = driver_for("web").make_browser_broker(store, cfg)
         res = broker.complete_handoff(handoff_id)
         if res.get("ok"):
             _mark(store, "You completed a browser handoff", handoff_id=handoff_id, target_id=hoff["target_id"])
@@ -964,17 +1010,6 @@ def start_loop() -> dict[str, Any]:
     return {"ok": True}
 
 
-def _mint_surface_target_id(store: HuntStore, slug: str, surface: str) -> str:
-    """Mint a unique surface-qualified target_id (e.g. `tgt_acme_code`, `tgt_acme_web`)."""
-    base = f"tgt_{slug}_{surface}"
-    if store.get_target(base) is None:
-        return base
-    idx = 2
-    while store.get_target(f"{base}_{idx}") is not None:
-        idx += 1
-    return f"{base}_{idx}"
-
-
 def add_target(
     store: HuntStore,
     cfg: HackbotConfig,
@@ -984,52 +1019,16 @@ def add_target(
     program_id: str | None = None,
 ) -> dict[str, Any]:
     """A local source folder (one repository or several) as a target, not hunted until the person starts it."""
-    repo = repo.expanduser().resolve()
-    name = "-".join(name.split()) or repo.name
-    if not repo.is_dir():
-        raise ValueError(f"{repo} isn't a folder")
-    now = utc_now_iso()
-    web3 = (repo / "foundry.toml").is_file()
-    surface = "web3" if web3 else "code"
-    linked_pid = (program_id or "").strip()
-    if linked_pid:
-        existing_prog = store.get_program(linked_pid)
-        if existing_prog is None:
-            raise ValueError(f"program {linked_pid!r} not found")
-        pid = str(existing_prog["program_id"])
-        tid = _mint_surface_target_id(store, name, surface)
-    else:
-        tid, pid = f"tgt_{name}", f"prg_{name}"
-        if store.get_target(tid):
-            raise ValueError(f"{name} is already a target")
-        scope = {"include": [], "exclude": [], "blocked_paths": []}
-        store.upsert_program(
-            Program(
-                program_id=pid,
-                platform="oss",
-                handle=name,
-                scope_json=json.dumps(scope, sort_keys=True),
-                approved_scope_hash=compute_scope_hash(scope),
-                approved_by="operator",
-                updated_at=now,
-            )
-        )
-    store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type=surface, source_path=str(repo),
-                               shared_folder=str(cfg.work_dir / tid / "shared"), ev_score=OPERATOR_EV, updated_at=now))
-    from hackbot.surfaces.registry import load_surface_module
-    submodules = load_surface_module("code", "submodules")
-    workcopy = load_surface_module("code", "workcopy")
+    from hackbot.surfaces.registry import driver_for
 
-    # Work folders are copies of this folder, so its submodules are filled here, once.
-    filled = submodules.init_submodules(repo)
-    _mark(store, "You added a target", target_id=tid, program_id=pid, submodules=filled)
-    out: dict[str, Any] = {"ok": True, "target": tid, "program": pid, "submodules": filled}
-    if not workcopy.head_shas(repo):
-        if not workcopy.repos(repo):
-            out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
-        else:
-            out["warning"] = "Git repository has no commits yet: agents can't prove anything here until it has a commit."
-    return out
+    return driver_for("code").register_target(
+        store,
+        cfg,
+        repo=repo,
+        name=name,
+        operator_ev=OPERATOR_EV,
+        program_id=program_id,
+    )
 
 
 def add_web_target(
@@ -1053,195 +1052,25 @@ def add_web_target(
     program_id: str | None = None,
 ) -> dict[str, Any]:
     """Register a live web target (from catalog, scope import files, or manual scope)."""
-    explicit_variant = normalize_web_variant(variant) if variant is not None and str(variant).strip() else None
-    from hackbot.surfaces.registry import load_surface_module
+    from hackbot.surfaces.registry import driver_for
 
-    intake = load_surface_module("web", "intake")
-    scope_mod = load_surface_module("web", "scope")
-    in_scope = [u.strip() for u in (urls or []) if u.strip()]
-    operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
-    out_scope = list(dict.fromkeys(operator_excludes))
-    operator_policy = (policy_text or "").strip()
-    stale_warning: str | None = None
-    classifications: list[tuple[str, list[str]]] = []
-    imported_meta: dict[str, Any] | None = None
-
-    if import_files:
-        scope_import = load_surface_module("web", "scope_import")
-        imported = scope_import.import_scope_files(import_files, fmt=import_format)
-        in_scope = list(dict.fromkeys([*in_scope, *imported.include]))
-        out_scope = list(dict.fromkeys([*out_scope, *imported.exclude]))
-        imported_meta = {
-            "files": [str(p) for p in import_files],
-            "format": imported.format,
-            "formats": list(imported.formats),
-            "include_count": len(imported.include),
-            "exclude_count": len(imported.exclude),
-            "warnings": list(imported.warnings),
-        }
-
-    linked_pid = (program_id or "").strip()
-    existing_prog = None
-    if linked_pid:
-        existing_prog = store.get_program(linked_pid)
-        if existing_prog is None:
-            raise ValueError(f"program {linked_pid!r} not found")
-
-    if from_catalog:
-        stale, age_h = intake.catalog_staleness(cfg)
-        if stale:
-            stale_warning = f"catalog is stale ({age_h}h old; run `hb intake sync`)"
-        entry = intake.find_catalog_program(cfg, from_catalog, platform=platform if platform != "other" else None)
-        if entry is None:
-            raise ValueError(f"program {from_catalog!r} not found in local catalog (run `hb intake sync`)")
-        platform = str(entry["platform"])
-        handle = str(entry["handle"])
-        in_scope = in_scope or list(entry.get("in_scope") or [])
-        catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
-        out_scope = list(dict.fromkeys([*catalog_out_scope, *out_scope]))
-        catalog_policy = str(entry.get("policy_text") or "")
-        policy_text = policy_text or catalog_policy
-        classifications.append(
-            (str(entry.get("anti_ai_status") or "unknown"), list(entry.get("anti_ai_hits") or []))
-        )
-        if catalog_policy:
-            classifications.append(intake.classify_anti_ai(catalog_policy))
-
-    if operator_policy:
-        classifications.append(intake.classify_anti_ai(operator_policy))
-
-    existing_scope: dict[str, Any] = safe_json_loads(existing_prog["scope_json"], {}) if existing_prog is not None else {}
-    existing_in_scope = [str(u).strip() for u in (existing_scope.get("include") or []) if str(u).strip()]
-    existing_out_scope = [str(e).strip() for e in (existing_scope.get("exclude") or []) if str(e).strip()]
-    merged_in_scope = list(dict.fromkeys([*existing_in_scope, *in_scope])) if existing_prog is not None else in_scope
-    merged_out_scope = list(dict.fromkeys([*existing_out_scope, *out_scope])) if existing_prog is not None else out_scope
-
-    clean_handle = "-".join((name or handle or (str(existing_prog["handle"]) if existing_prog is not None else "")).split()).strip()
-    if not clean_handle:
-        raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
-    if not merged_in_scope:
-        raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
-
-    merged_in_scope = scope_mod.validate_scope_entries(merged_in_scope, kind="include")
-    merged_out_scope = scope_mod.validate_scope_entries(merged_out_scope, kind="exclude")
-
-    effective_policy = policy_text or (str(existing_prog["policy_text"] or "") if existing_prog is not None else "")
-    if existing_prog is not None:
-        existing_status = str(existing_prog["anti_ai_status"] or "unknown").strip().lower()
-        classifications.append((existing_status, []))
-        existing_policy = str(existing_prog["policy_text"] or "").strip()
-        if existing_policy:
-            classifications.append(intake.classify_anti_ai(existing_policy))
-    anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
-    if anti_ai == "prohibited":
-        raise ValueError(
-            f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
-        )
-
-    now = utc_now_iso()
-    db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
-    db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
-    clean_rps = max(0.05, min(10.0, float(max_rps)))
-
-    if existing_prog is not None:
-        pid = str(existing_prog["program_id"])
-        tid = _mint_surface_target_id(store, clean_handle, "web")
-        scope: dict[str, Any] = dict(existing_scope)
-        scope["include"] = merged_in_scope
-        scope["exclude"] = merged_out_scope
-        scope.setdefault("blocked_paths", [])
-        if allow_self_lockout:
-            scope["allow_self_lockout_paths"] = True
-        merged_headers = dict(safe_json_loads(existing_prog["required_headers_json"], {}) or {})
-        merged_headers.update(headers or {})
-        prog_plat = str(existing_prog["platform"]) if (platform == "yeswehack" and not from_catalog and str(existing_prog["platform"]) != "oss") else db_plat
-        store.upsert_program(
-            Program(
-                program_id=pid,
-                platform=prog_plat,  # type: ignore[arg-type]
-                handle=str(existing_prog["handle"]),
-                signal_gated=int(existing_prog["signal_gated"]),
-                auto_signup_allowed=int(existing_prog["auto_signup_allowed"]),
-                max_rps=clean_rps,
-                shared_code_family=existing_prog["shared_code_family"],
-                scope_json=json.dumps(scope, sort_keys=True),
-                approved_scope_hash=compute_scope_hash(scope),
-                approved_by=str(existing_prog["approved_by"] or "operator"),
-                required_headers_json=json.dumps(merged_headers, sort_keys=True),
-                anti_ai_status=anti_ai,
-                policy_text=effective_policy,
-                status=str(existing_prog["status"] or "active"),
-                updated_at=now,
-            )
-        )
-        db_plat = prog_plat
-    else:
-        tid = f"tgt_{clean_handle}"
-        pid = f"prg_{clean_handle}"
-        if store.get_target(tid):
-            raise ValueError(f"{clean_handle} is already a target")
-        scope = {"include": merged_in_scope, "exclude": merged_out_scope, "blocked_paths": []}
-        if allow_self_lockout:
-            scope["allow_self_lockout_paths"] = True
-        store.upsert_program(
-            Program(
-                program_id=pid,
-                platform=db_plat,  # type: ignore[arg-type]
-                handle=clean_handle,
-                max_rps=clean_rps,
-                scope_json=json.dumps(scope, sort_keys=True),
-                approved_scope_hash=compute_scope_hash(scope),
-                approved_by="operator",
-                required_headers_json=json.dumps(headers or {}, sort_keys=True),
-                anti_ai_status=anti_ai,
-                policy_text=effective_policy,
-                updated_at=now,
-            )
-        )
-    store.upsert_target(
-        Target(
-            target_id=tid,
-            program_id=pid,
-            campaign_mode=db_mode,
-            surface_type="web",
-            source_path="",
-            shared_folder=str(cfg.work_dir / tid / "shared"),
-            ev_score=OPERATOR_EV,
-            web_variant=explicit_variant,
-            updated_at=now,
-        )
-    )
-    resolved_variant = explicit_variant or resolve_target_web_variant(None, cfg)
-    _mark(
+    return driver_for("web").register_target(
         store,
-        "You added a web target",
-        target_id=tid,
-        program_id=pid,
-        platform=db_plat,
-        anti_ai_status=anti_ai,
-        web_variant=resolved_variant,
+        cfg,
+        from_catalog=from_catalog,
+        platform=platform,
+        handle=handle,
+        urls=urls,
+        excludes=excludes,
+        import_files=import_files,
+        import_format=import_format,
+        headers=headers,
+        name=name,
+        policy_text=policy_text,
+        campaign_mode=campaign_mode,
+        max_rps=max_rps,
+        allow_self_lockout=allow_self_lockout,
+        operator_ev=OPERATOR_EV,
+        program_id=program_id,
+        variant=variant,
     )
-    out: dict[str, Any] = {
-        "ok": True,
-        "target": tid,
-        "program": pid,
-        "platform": db_plat,
-        "anti_ai_status": anti_ai,
-        "in_scope_count": len(merged_in_scope),
-        "out_of_scope_count": len(merged_out_scope),
-        "web_variant": resolved_variant,
-        "web_variant_label": web_variant_label(resolved_variant),
-    }
-    warnings: list[str] = []
-    if imported_meta is not None:
-        out["imported"] = imported_meta
-        warnings.extend(imported_meta["warnings"])
-    if stale_warning:
-        warnings.append(stale_warning)
-    if anti_ai in ("unknown", "restricted"):
-        warnings.append(
-            f"anti_ai_status={anti_ai}: verify program AI policy manually with `hb hq verify-policy {tid} --status allowed|restricted` before starting hunt"
-        )
-    if warnings:
-        out["warnings"] = warnings
-    return out

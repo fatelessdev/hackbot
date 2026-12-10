@@ -210,7 +210,7 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     from tests.seed import seed_run, seed_web_target
 
     _prog, tid = seed_web_target(store)
-    for idx, role in enumerate(("cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate")):
+    for idx, role in enumerate(("cartographer", "web_broad", "web_deep", "verifier", "chainer", "final_gate")):
         seed_run(store, run_id=f"run_w_{idx}", target_id=tid, role=role)
 
     cid = store.add_candidate(
@@ -223,7 +223,7 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     )
     store.add_verdict(
         cand_id=cid,
-        run=store.get_run("run_w_6"),
+        run=store.get_run("run_w_5"),
         verdict="proved",
         reason="Verified via CANARY_LEAK read-back",
         severity="high",
@@ -243,7 +243,7 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     snap = hq.snapshot(store, tmp_cfg)
     assert snap["ok"] is True
     role_labels = {a["role"] for a in snap["agents"]}
-    assert {"Cartographer", "Web Broad", "Web Deep", "Verifier", "Jury", "Chainer", "Final Gate"} <= role_labels
+    assert {"Cartographer", "Web Broad", "Web Deep", "Verifier", "Chainer", "Final Gate"} <= role_labels
 
     td = hq.target_detail(store, tid)
     assert td["surface"] == "web" and td["ok"] is True
@@ -255,6 +255,38 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["proof_flows"] == ["flow_p1"]
     assert v["web_proof"]["oob_hits"] == ["hit_1"]
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
+
+
+def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Read-only clipboard copy via `hb hq export --cand-id <id> --format markdown`
+    copied = hq.export_reports(store, tmp_cfg, fmt="markdown", cand_id=cand)
+    assert copied["ok"] is True and copied["count"] == 1
+    assert copied["content"].startswith("# Owner check missing in transfer\n")
+    # operator_status must remain untouched
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Saved target export writes to var_dir/exports without mutating status
+    saved = hq.export_reports(store, tmp_cfg, fmt="sarif", target_id=TID, save=True)
+    assert saved["ok"] is True and saved["count"] == 1 and Path(saved["output"]).is_file()
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Verify HQ Luau plugins replaced Approve & copy cleanly with one unified footer
+    repo_root = Path(__file__).resolve().parents[2]
+    finding_luau = (repo_root / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    target_luau = (repo_root / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
+    assert "Approve & copy" not in finding_luau
+    assert '"Copy report"' in finding_luau
+    assert '"Export…"' in finding_luau
+    assert '"Approve"' in finding_luau
+    assert '"I filed it…"' in finding_luau
+    assert '"Retry auto-submit"' in finding_luau
+    assert '"hq", "export"' in finding_luau
+    assert '"Export reports"' in target_luau
+    assert '"hq", "export"' in target_luau
 
 
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -318,7 +350,12 @@ def test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look(sto
 
     src = Path(__file__).resolve().parents[2] / "src" / "hackbot"
     emitted = set()
-    for f in (src / "runtime" / "orchestrator.py", src / "variants" / "relay.py", src / "cli.py"):
+    for f in (
+        src / "runtime" / "orchestrator.py",
+        src / "surfaces" / "web" / "driver.py",
+        src / "variants" / "relay.py",
+        src / "cli.py",
+    ):
         emitted |= set(re.findall(r'append_event\(\s*"([a-z0-9_]+)"', f.read_text(encoding="utf-8")))
     web_events = {
         "web_proxy_dead", "target_gone_410", "hunter_steered", "safety_refusal", "transient_retry", "frontier_restarted",

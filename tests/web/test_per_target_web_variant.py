@@ -21,6 +21,7 @@ from hackbot.runtime import hq
 from hackbot.runtime.runner import Launcher
 from hackbot.surfaces.web.pipeline import (
     dispatch_web_target,
+    reset_web_variant_state,
     start_web_target,
     variant_first_message,
     variant_role_options,
@@ -364,5 +365,55 @@ def test_hq_target_and_snapshot_expose_variant_and_relay_state_from_sqlite(tmp_p
         assert row["web_variant_label"] == "Cross-Model Relay"
         assert row["relay"]["current_wave"] == 2
         assert len(snap["web_variants"]) == 3
+
+        # Advancing hunt_epoch scopes _relay_summary waves strictly to the active epoch.
+        new_epoch = store.begin_hunt_epoch(tid)
+        assert new_epoch == 2
+        detail_e2 = hq.target_detail(store, tid, cfg)
+        assert detail_e2["relay"] is not None
+        assert detail_e2["relay"]["waves"] == []
+        assert detail_e2["relay"]["completed_waves"] == 0
+
+        # reset_web_variant_state resolves per-target web_variant (relay), not cfg.web_variant (solo).
+        reset_web_variant_state(cfg, store, tid)
+        reset_state = store.get_relay_state(tid)
+        assert reset_state is not None
+        assert int(reset_state["current_wave"]) == 0
+        assert str(reset_state["wave_state"]) == "idle"
+        assert reset_state["active_run_id"] is None
+    finally:
+        store.close()
+
+
+def test_web_surface_driver_dispatches_per_target_variant(tmp_path: Path) -> None:
+    """WebSurfaceDriver.start_target and dispatch_target resolve per-target web_variant."""
+    from hackbot.surfaces.registry import driver_for
+
+    cfg = _make_cfg(tmp_path, web_variant="var-04-solo", allow_local_fixture_scope=True)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        added = hq.add_web_target(store, cfg, handle="drv-t1", urls=["https://drv-t1.test"], variant="template-1")
+        tid = added["target"]
+        drv = driver_for("web")
+
+        spawned: list[tuple[str, str]] = []
+
+        class _FakeLauncher:
+            def prepare(self, target_id: str) -> dict[str, Any]:
+                return {}
+
+        class _FakeOrch:
+            def __init__(self) -> None:
+                self.cfg = cfg
+                self.store = store
+                self.launcher = _FakeLauncher()
+
+            def new_run(self, target_id: str, role: str, **_: Any) -> Any:
+                spawned.append((target_id, role))
+                return None
+
+        orch = _FakeOrch()
+        assert drv.start_target(orch, tid) is True
+        assert spawned == [(tid, "cartographer")]
     finally:
         store.close()

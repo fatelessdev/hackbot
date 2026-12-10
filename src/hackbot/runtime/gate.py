@@ -13,7 +13,7 @@ from hackbot.core.config import HackbotConfig
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
-from hackbot.surfaces.registry import load_surface_module
+from hackbot.surfaces.registry import driver_for
 
 PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
 OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "submitted"}
@@ -40,11 +40,17 @@ class Filer:
         cfg: HackbotConfig,
         *,
         submitter: Any | None = None,
+        submitter_factory: Callable[[HackbotConfig], Any] | None = None,
         notifier: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.cfg = cfg
-        self.submitter = submitter or load_surface_module("web", "browse").BountyChromeSubmitter(cfg)
+        if submitter is not None:
+            self.submitter = submitter
+        elif submitter_factory is not None:
+            self.submitter = submitter_factory(cfg)
+        else:
+            self.submitter = driver_for("web").make_submitter(cfg)
         self.notifier = notifier or (lambda _t, _d: None)
 
     def due(self, rep: Any) -> bool:
@@ -171,7 +177,7 @@ class Filer:
         return {"report_id": rid, "operator_status": "auto_submitted_neon", **sub}
 
     def operator_action(self, report_id: str, action: str, *, note: str | None = None, url: str | None = None) -> dict[str, Any]:
-        """HQ's buttons (spec §5): Approve & copy, Hold, Not a bug, Submitted (with URL). Any of them stops the timer."""
+        """HQ's decision buttons (spec §5): Approve, Hold, Not a bug, Submitted (with URL). Any of them stops the timer."""
         rep = self.store.get_report(report_id)
         if rep is None:
             raise KeyError(f"report {report_id} not found")
