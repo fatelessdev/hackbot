@@ -29,6 +29,7 @@ import httpx
 
 from hackbot.core.config import HackbotConfig
 from hackbot.core.store import HuntStore
+from hackbot.core.transport import UpstreamTransportConfig
 from hackbot.runtime import hq
 from hackbot.surfaces.registry import driver_for
 from hackbot.surfaces.web.proxy import ProxyCA, WebScopeProxy
@@ -186,7 +187,7 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
             tid,
             port=0,
             allow_local_fixture_scope=True,
-            upstream_verify_tls=False,  # upstream test server uses a self-signed cert
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),  # upstream test server uses a self-signed cert
         )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
@@ -541,7 +542,14 @@ def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
     asyncio_log.addHandler(cap_handler)
     try:
         tid_tls = hq.add_web_target(store, cfg, handle="tls-eof-lab", urls=[up["https_url"]])["target"]
-        proxy = WebScopeProxy(store, cfg, tid_tls, port=0, allow_local_fixture_scope=True, upstream_verify_tls=False)
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid_tls,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
         loop, th, holder = _run_proxy_in_thread(proxy)
         try:
             tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))

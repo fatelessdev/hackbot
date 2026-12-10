@@ -35,6 +35,13 @@ from urllib.parse import urlparse
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
 from hackbot.core.store import HuntStore
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_agent_browser_env,
+    build_agent_browser_flags,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
 from hackbot.surfaces.web.scope import ScopeChecker
 
@@ -290,6 +297,7 @@ class AgentBrowserDriver:
         cmd_runner: CmdRunner | None = None,
         abort_patterns: tuple[str, ...] = DEFAULT_ABORT_PATTERNS,
         abort_resource_types: str = DEFAULT_ABORT_RESOURCE_TYPES,
+        upstream_transport: UpstreamTransportConfig | None = None,
     ) -> None:
         self.binary = binary or get_config().agent_browser_bin
         self.executable_path = executable_path or shutil.which("chromium") or shutil.which("chromium-browser")
@@ -298,6 +306,9 @@ class AgentBrowserDriver:
         self.cmd_runner: CmdRunner = cmd_runner or self._default_run
         self.abort_patterns = abort_patterns
         self.abort_resource_types = abort_resource_types
+        self.upstream_transport: UpstreamTransportConfig = (
+            upstream_transport if upstream_transport is not None else UpstreamTransportConfig()
+        )
         self._bootstrapped_sessions: set[str] = set()
 
     @staticmethod
@@ -354,6 +365,7 @@ class AgentBrowserDriver:
         ]
         if self.executable_path:
             argv.extend(["--executable-path", self.executable_path])
+        argv.extend(build_agent_browser_flags(self.upstream_transport))
         if headed:
             argv.append("--headed")
         for feat in enable_features or ():
@@ -368,6 +380,7 @@ class AgentBrowserDriver:
         env = dict(os.environ)
         # Keep Browser A isolated from any accidental Browser B env variables
         env.pop("HACKBOT_BOUNTY_CHROME_DIR", None)
+        env.update(build_agent_browser_env(self.upstream_transport))
         return env
 
     def _run(
@@ -724,7 +737,14 @@ class BrowserABroker:
     ) -> None:
         self.store = store
         self.config = config or store.config
-        self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
+        self.driver: BrowserDriverProtocol = (
+            driver
+            if driver is not None
+            else AgentBrowserDriver(
+                binary=self.config.agent_browser_bin,
+                upstream_transport=self.config.upstream_transport(),
+            )
+        )
 
     def _persist_flow(self, target_id: str, actor: str, flow: dict[str, Any], scope_checker: ScopeChecker) -> str | None:
         f_url = str(flow.get("url") or "").strip()
@@ -781,11 +801,35 @@ class BrowserABroker:
             if not dec.allowed:
                 return {"ok": False, "error": f"scope denied: {dec.reason}"}
             if not allow_local_fixture_scope:
-                try:
-                    _verify_host_public(url_str, resolver=dns_resolver)
-                except OSError as exc:
-                    self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
-                    return {"ok": False, "error": f"ssrf denied: {exc}"}
+                transport_cfg = self.config.upstream_transport()
+                if transport_cfg.uses_remote_proxy_dns:
+                    target_host = (urlparse(url_str).hostname or "").strip().strip("[]")
+                    if is_literal_private_or_metadata_host(target_host):
+                        self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": f"literal private host {target_host}", "via": "browse"})
+                        return {"ok": False, "error": f"ssrf denied: literal private/metadata host blocked ({target_host})"}
+                    proxy_hp = transport_cfg.proxy_host_port()
+                    if proxy_hp is not None:
+                        proxy_host, proxy_port = proxy_hp
+                        try:
+                            if is_metadata_or_link_local_host(proxy_host):
+                                raise OSError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+                            getaddr = dns_resolver or socket.getaddrinfo
+                            infos = getaddr(proxy_host, proxy_port, type=socket.SOCK_STREAM)
+                            if not infos:
+                                raise OSError(f"DNS returned no addresses for upstream proxy host {proxy_host}")
+                            for info in infos:
+                                ip_str = str(info[4][0]).split("%", 1)[0]
+                                if is_metadata_or_link_local_host(ip_str):
+                                    raise OSError(f"upstream proxy resolved to link-local/metadata IP {ip_str}")
+                        except OSError as exc:
+                            self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
+                            return {"ok": False, "error": f"ssrf denied: {exc}"}
+                else:
+                    try:
+                        _verify_host_public(url_str, resolver=dns_resolver)
+                    except OSError as exc:
+                        self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
+                        return {"ok": False, "error": f"ssrf denied: {exc}"}
 
         sess = self.store.get_session(target_id, actor)
         cookies = json.loads(sess["cookies_json"]) if sess else {}

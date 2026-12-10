@@ -30,6 +30,13 @@ except ImportError:  # pragma: no cover - depends on the host install
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
 from hackbot.core.store import HuntStore, validate_actor_profile
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_curl_cffi_kwargs,
+    build_httpx_kwargs,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
@@ -340,47 +347,79 @@ async def async_http_request(
     *,
     timeout_s: float = 15.0,
     allow_local_fixture_scope: bool = False,
+    upstream_transport: UpstreamTransportConfig | None = None,
 ) -> dict[str, Any]:
     """Send exactly one request (never follows redirects).
 
     Uses ``curl_cffi`` with a Chrome TLS/HTTP2 fingerprint when installed and
     falls back to ``httpx.AsyncClient`` otherwise. Proxy environment variables
-    are ignored by both.
+    are ignored by both (``trust_env=False``); explicit ``upstream_transport``
+    controls upstream proxy, custom CA bundle, mTLS client certs, and TLS verification.
 
     ``allow_local_fixture_scope`` is a test-mode-only exemption (off in production,
     set only by ``--allow-local-scope`` / ``HACKBOT_ALLOW_LOCAL_SCOPE=1``) that permits
     pinning to loopback/private addresses so local benchmark fixtures are reachable.
     """
+    transport_cfg = upstream_transport or UpstreamTransportConfig()
     data = body.encode("utf-8") if body is not None else None
+    parsed = urlparse(url)
+    hostname = str(parsed.hostname or "")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if is_metadata_or_link_local_host(hostname):
+        raise PermissionError(f"blocked link-local/metadata host: {hostname}")
+
+    if transport_cfg.uses_remote_proxy_dns:
+        if not allow_local_fixture_scope and is_literal_private_or_metadata_host(hostname):
+            raise PermissionError(f"literal private/metadata host blocked: {hostname}")
+        proxy_hp = transport_cfg.proxy_host_port()
+        if proxy_hp is not None:
+            proxy_host, proxy_port = proxy_hp
+            if is_metadata_or_link_local_host(proxy_host):
+                raise PermissionError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+            proxy_ips = await resolve_for_pin(proxy_host, proxy_port)
+            if not proxy_ips or any(is_metadata_or_link_local_host(ip) for ip in proxy_ips):
+                raise PermissionError(f"upstream proxy DNS resolved to a blocked address: {proxy_ips}")
+
     if CurlAsyncSession is not None:
-        # Resolved once, checked, then pinned: no second lookup can answer with another address (DNS rebinding).
-        parsed = urlparse(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        ips = await resolve_for_pin(str(parsed.hostname), port)
-        if not ips or (not allow_local_fixture_scope and any(_is_private_or_metadata_ip(ip) for ip in ips)):
-            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-        pin = format_curl_resolve_pin(str(parsed.hostname), port, ips)
-        async with CurlAsyncSession(
-            impersonate=CURL_IMPERSONATE,
-            verify=True,
-            allow_redirects=False,
-            timeout=timeout_s,
-            trust_env=False,
-            curl_options={CurlOpt.RESOLVE: [pin]},
-        ) as session:
+        curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
+        curl_options: dict[Any, Any] = {}
+        if not transport_cfg.uses_remote_proxy_dns:
+            # Resolved once, checked, then pinned: no second lookup can answer with another address (DNS rebinding).
+            ips = await resolve_for_pin(hostname, port)
+            if not ips or (not allow_local_fixture_scope and any(_is_private_or_metadata_ip(ip) for ip in ips)):
+                raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+            pin = format_curl_resolve_pin(hostname, port, ips)
+            curl_options[CurlOpt.RESOLVE] = [pin]
+        if transport_cfg.client_key_password is not None:
+            curl_options[CurlOpt.KEYPASSWD] = transport_cfg.client_key_password
+        session_kwargs: dict[str, Any] = {
+            "impersonate": CURL_IMPERSONATE,
+            "allow_redirects": False,
+            "timeout": timeout_s,
+            **curl_kwargs,
+        }
+        if curl_options:
+            session_kwargs["curl_options"] = curl_options
+        async with CurlAsyncSession(**session_kwargs) as session:
             resp = await session.request(
                 method,
                 url,
                 headers=headers,
                 data=data,
                 allow_redirects=False,
-                verify=True,
+                verify=curl_kwargs["verify"],
                 impersonate=CURL_IMPERSONATE,
                 timeout=timeout_s,
             )
         transport = "curl_cffi"
     else:
-        async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+        httpx_kwargs = build_httpx_kwargs(transport_cfg)
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=timeout_s,
+            **httpx_kwargs,
+        ) as client:
             resp = await client.request(method, url, headers=headers, content=data)
         transport = "httpx"
     hdrs = _headers_to_dict(resp.headers)
@@ -401,9 +440,18 @@ def default_http_transport(
     *,
     timeout_s: float = 15.0,
     allow_local_fixture_scope: bool = False,
+    upstream_transport: UpstreamTransportConfig | None = None,
 ) -> dict[str, Any]:
     return run_coro_blocking(
-        async_http_request(method, url, headers, body, timeout_s=timeout_s, allow_local_fixture_scope=allow_local_fixture_scope)
+        async_http_request(
+            method,
+            url,
+            headers,
+            body,
+            timeout_s=timeout_s,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            upstream_transport=upstream_transport,
+        )
     )
 
 
@@ -509,6 +557,7 @@ class GatewayHandler(V7Ops):
             method, url, headers, body,
             timeout_s=self.config.http_timeout_seconds,
             allow_local_fixture_scope=self.allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
         )
 
     def _authenticate(self, raw_token: str | None) -> tuple[dict[str, Any] | None, str | None]:

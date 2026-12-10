@@ -946,6 +946,19 @@
 
 ---
 
+## Turn 68 — Shared Upstream Transport Config Across All Web Transports (`core/transport.py`)
+- **Primary Evidence (Upstream Proxy, Custom CA & mTLS Gap Audit):**
+  1. `WebScopeProxy` (`src/hackbot/surfaces/web/proxy.py`), `async_http_request` (`src/hackbot/gateway/server.py`), `_shared_session_burst` (`src/hackbot/surfaces/web/race.py`), `_probe_hosts_pd_httpx` / `_safe_http_get` (`src/hackbot/surfaces/web/stage0.py`), and `AgentBrowserDriver` / `BrowserABroker` (`src/hackbot/surfaces/web/browse.py`) hardcoded `trust_env=False` and strict default TLS verification with no shared upstream proxy, private CA bundle, or mTLS client certificate configuration.
+- **Changes Applied (Zero Fallbacks, Full-Stack Ripple):**
+  1. **Core Transport Module (`src/hackbot/core/transport.py`, `pyproject.toml`):** Added immutable `UpstreamTransportConfig` (`upstream_proxy`, `upstream_ca_bundle`, `client_cert`, `client_key`, `client_key_password`, `upstream_verify_tls`, `upstream_proxy_dns`) with fail-fast URL/PEM/cert-key validation, credential redaction (`redact_proxy_url`, `safe_summary`), SSRF/remote-DNS host helpers, and pure builders (`build_ssl_context`, `build_httpx_kwargs`, `build_curl_cffi_kwargs`, `build_pd_httpx_flags`, `build_agent_browser_flags`, `build_agent_browser_env`). Added `socksio>=1.0` to `pyproject.toml` for native `httpx` `socks5://` and `socks5h://` support.
+  2. **Config, CLI & Orchestrator (`src/hackbot/core/config.py`, `src/hackbot/cli.py`, `src/hackbot/runtime/orchestrator.py`):** Exposed `HACKBOT_UPSTREAM_PROXY`, `HACKBOT_UPSTREAM_CA_BUNDLE`, `HACKBOT_CLIENT_CERT`, `HACKBOT_CLIENT_KEY`, `HACKBOT_CLIENT_KEY_PASSWORD`, `HACKBOT_UPSTREAM_INSECURE_TLS`, and `HACKBOT_UPSTREAM_PROXY_DNS` on `HackbotConfig` via `cfg.upstream_transport()`; added `--upstream-proxy`, `--upstream-ca-bundle`, `--client-cert`, `--client-key`, and `--upstream-insecure-tls` to `hb proxy`; wired `self.cfg.upstream_transport()` in `Orchestrator._start_web_proxy`.
+  3. **All Five Web Transports (`proxy.py`, `gateway/server.py`, `race.py`, `stage0.py`, `browse.py`):** Removed standalone `upstream_verify_tls` from `WebScopeProxy` (zero legacy fallback); wired shared proxy, custom CA, and mTLS kwargs into `WebScopeProxy`, `async_http_request`, `_shared_session_burst`, `_probe_hosts_pd_httpx`/`_safe_http_get`, and `AgentBrowserDriver`/`BrowserABroker` while keeping `trust_env=False`, `ScopeChecker`, link-local/metadata IP blocking, remote proxy DNS (`socks5h://` / `upstream_proxy_dns=True`) handling, and credential redaction in `proxy.json` and `events.jsonl`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/test_architecture_boundaries.py` and `tests/test_spec_parity.py` pass with zero violations; (2) `tests/core/test_transport.py` validates fail-fast URL/PEM/cert-key checks, redaction, builders, env vars, and `hb proxy` CLI flags; (3) `tests/web/test_upstream_transport_integration.py` proves live HTTP/SOCKS5/SOCKS5H upstream proxying, private-CA mTLS success vs omission failure, credential redaction in `proxy.json`/`events.jsonl`, and remote proxy DNS + SSRF/scope guards across all five web transport paths.
+  - **FAIL:** Any red test, any credential leak into `proxy.json` or `events.jsonl`, any AST boundary violation, or any bypass of `ScopeChecker` or metadata IP checks.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

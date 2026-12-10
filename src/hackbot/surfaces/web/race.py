@@ -16,6 +16,13 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core.models import Observation
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_curl_cffi_kwargs,
+    build_httpx_kwargs,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.core.util import (
     canonical_path_shape,
     new_ulid,
@@ -252,31 +259,63 @@ async def _shared_session_burst(
 
     data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
     timeout_s = float(handler.config.http_timeout_seconds)
+    upstream_fn = getattr(handler.config, "upstream_transport", None)
+    transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
+    parsed = urlparse(url)
+    hostname = str(parsed.hostname or "")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    if is_metadata_or_link_local_host(hostname):
+        raise PermissionError(f"blocked link-local/metadata host: {hostname}")
+
+    if transport_cfg.uses_remote_proxy_dns:
+        if not handler.allow_local_fixture_scope and is_literal_private_or_metadata_host(hostname):
+            raise PermissionError(f"literal private/metadata host blocked: {hostname}")
+        proxy_hp = transport_cfg.proxy_host_port()
+        if proxy_hp is not None:
+            proxy_host, proxy_port = proxy_hp
+            if is_metadata_or_link_local_host(proxy_host):
+                raise PermissionError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+            proxy_ips = await _srv.resolve_for_pin(proxy_host, proxy_port)
+            if not proxy_ips or any(is_metadata_or_link_local_host(ip) for ip in proxy_ips):
+                raise PermissionError(f"upstream proxy DNS resolved to a blocked address: {proxy_ips}")
 
     if _srv.CurlAsyncSession is not None:
         from curl_cffi import CurlOpt
 
-        parsed = urlparse(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        ips = await _srv.resolve_for_pin(str(parsed.hostname), port)
-        # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
-        # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
-        if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
-            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-        pin = _srv.format_curl_resolve_pin(str(parsed.hostname), port, ips)
-        async with _srv.CurlAsyncSession(
-            impersonate=_srv.CURL_IMPERSONATE,
-            verify=True,
-            allow_redirects=False,
-            timeout=timeout_s,
-            trust_env=False,
-            curl_options={CurlOpt.RESOLVE: [pin]},
-        ) as session:
+        curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
+        curl_options: dict[Any, Any] = {}
+        if not transport_cfg.uses_remote_proxy_dns:
+            ips = await _srv.resolve_for_pin(hostname, port)
+            # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
+            # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
+            if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
+                raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+            pin = _srv.format_curl_resolve_pin(hostname, port, ips)
+            curl_options[CurlOpt.RESOLVE] = [pin]
+        if transport_cfg.client_key_password is not None:
+            curl_options[CurlOpt.KEYPASSWD] = transport_cfg.client_key_password
+        session_kwargs: dict[str, Any] = {
+            "impersonate": _srv.CURL_IMPERSONATE,
+            "allow_redirects": False,
+            "timeout": timeout_s,
+            **curl_kwargs,
+        }
+        if curl_options:
+            session_kwargs["curl_options"] = curl_options
+        async with _srv.CurlAsyncSession(**session_kwargs) as session:
 
             async def _one(_i: int) -> dict[str, Any]:
                 starts.append(time.perf_counter())
                 resp = await session.request(
-                    method, url, headers=headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
+                    method,
+                    url,
+                    headers=headers,
+                    data=data,
+                    allow_redirects=False,
+                    verify=curl_kwargs["verify"],
+                    impersonate=_srv.CURL_IMPERSONATE,
+                    timeout=timeout_s,
                 )
                 hdrs = _srv._headers_to_dict(resp.headers)
                 return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
@@ -285,7 +324,8 @@ async def _shared_session_burst(
 
     import httpx
 
-    async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+    httpx_kwargs = build_httpx_kwargs(transport_cfg)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout_s, **httpx_kwargs) as client:
 
         async def _one(_i: int) -> dict[str, Any]:
             starts.append(time.perf_counter())

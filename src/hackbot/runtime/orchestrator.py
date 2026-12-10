@@ -469,6 +469,7 @@ class Orchestrator:
             tid,
             port=0,
             allow_local_fixture_scope=bool(getattr(self.cfg, "allow_local_fixture_scope", False)),
+            upstream_transport=self.cfg.upstream_transport(),
         )
         await proxy.start()
         self._web_proxies[tid] = proxy

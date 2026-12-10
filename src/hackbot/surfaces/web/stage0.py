@@ -37,6 +37,13 @@ from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
 from hackbot.surfaces.web.driver import compile_surface_dossier
 from hackbot.surfaces.web.scope import ScopeChecker
 
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_pd_httpx_flags,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
+
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
@@ -230,6 +237,7 @@ def _probe_hosts_pd_httpx(
     req_headers: dict[str, str],
     rate_limit: int,
     timeout_s: float = 25.0,
+    upstream_transport: UpstreamTransportConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
     to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
@@ -252,6 +260,8 @@ def _probe_hosts_pd_httpx(
         "-timeout",
         "8",
     ]
+    if upstream_transport is not None:
+        argv.extend(build_pd_httpx_flags(upstream_transport))
     for hk, hv in req_headers.items():
         argv.extend(["-H", f"{hk}: {hv}"])
     proc = subprocess.run(
@@ -328,21 +338,31 @@ def collect_live_stage0(
     browser_pages: list[dict[str, Any]] = []
     mirrored_js: list[dict[str, Any]] = []
 
+    transport_cfg = cfg.upstream_transport()
     if os.environ.get("HACKBOT_STAGE0_OFFLINE") == "1":
         enable_network = False
 
     def _safe_http_get(url: str) -> dict[str, Any] | None:
         if not checker.check_url(url).allowed:
             return None
+        target_host = (urlparse(url).hostname or "").strip().strip("[]")
+        if is_metadata_or_link_local_host(target_host):
+            unknowns.append(f"blocked link-local/metadata host for {url}")
+            return None
         if not allow_local_fixture_scope:
-            try:
-                _verify_host_public(url)
-            except Exception as exc:
-                unknowns.append(f"blocked non-public host for {url}: {exc}")
-                return None
+            if transport_cfg.uses_remote_proxy_dns:
+                if is_literal_private_or_metadata_host(target_host):
+                    unknowns.append(f"blocked literal private host for {url}")
+                    return None
+            else:
+                try:
+                    _verify_host_public(url)
+                except Exception as exc:
+                    unknowns.append(f"blocked non-public host for {url}: {exc}")
+                    return None
         try:
             headers = {"User-Agent": cfg.recon_user_agent, **req_headers}
-            if allow_local_fixture_scope:
+            if allow_local_fixture_scope and not transport_cfg.is_configured:
                 import urllib.error
                 import urllib.request
 
@@ -364,7 +384,15 @@ def collect_live_stage0(
                         "content_type": str(err.headers.get("Content-Type") or "") if err.headers else "",
                         "body": raw,
                     }
-            return default_http_transport("GET", url, headers, None, timeout_s=min(cfg.http_timeout_seconds, 12.0))
+            return default_http_transport(
+                "GET",
+                url,
+                headers,
+                None,
+                timeout_s=min(cfg.http_timeout_seconds, 12.0),
+                allow_local_fixture_scope=allow_local_fixture_scope,
+                upstream_transport=transport_cfg,
+            )
         except Exception as exc:
             unknowns.append(f"http GET {url} failed: {exc}")
             return None
@@ -415,17 +443,30 @@ def collect_live_stage0(
         for pu in probe_candidates:
             if not checker.check_url(pu).allowed:
                 continue
+            pu_host = (urlparse(pu).hostname or "").strip().strip("[]")
+            if is_metadata_or_link_local_host(pu_host):
+                continue
             if not allow_local_fixture_scope:
-                try:
-                    _verify_host_public(pu)
-                except Exception:
-                    continue
+                if transport_cfg.uses_remote_proxy_dns:
+                    if is_literal_private_or_metadata_host(pu_host):
+                        continue
+                else:
+                    try:
+                        _verify_host_public(pu)
+                    except Exception:
+                        continue
             safe_probe_urls.append(pu)
         if pd_httpx and safe_probe_urls:
             is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
             rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
             try:
-                live_hosts = _probe_hosts_pd_httpx(pd_httpx, safe_probe_urls, req_headers=req_headers, rate_limit=rl)
+                live_hosts = _probe_hosts_pd_httpx(
+                    pd_httpx,
+                    safe_probe_urls,
+                    req_headers=req_headers,
+                    rate_limit=rl,
+                    upstream_transport=transport_cfg,
+                )
                 tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
                 tech_stack = sorted(tech_set)[:40]
                 for row in live_hosts:

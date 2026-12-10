@@ -57,6 +57,12 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from hackbot.core.models import Observation
 from hackbot.core.store import validate_actor_profile
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_httpx_kwargs,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
 from hackbot.surfaces.web.scope import ScopeChecker
@@ -477,7 +483,7 @@ class WebScopeProxy:
         port: int = 0,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
-        upstream_verify_tls: bool = True,
+        upstream_transport: UpstreamTransportConfig | None = None,
     ) -> None:
         from hackbot.gateway.server import RateAndWafGuard
 
@@ -488,7 +494,9 @@ class WebScopeProxy:
         self.requested_port = port
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
-        self.upstream_verify_tls = upstream_verify_tls
+        self.upstream_transport: UpstreamTransportConfig = (
+            upstream_transport if upstream_transport is not None else cfg.upstream_transport()
+        )
 
         t = store.get_target(target_id)
         if t is None:
@@ -542,12 +550,12 @@ class WebScopeProxy:
     async def start(self) -> dict[str, Any]:
         import shutil
 
+        httpx_kwargs = build_httpx_kwargs(self.upstream_transport, always_ssl_context=True)
         self._client = httpx.AsyncClient(
-            verify=self.upstream_verify_tls,
             follow_redirects=False,
             timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
             cookies=_NoOpCookieJar(),
-            trust_env=False,
+            **httpx_kwargs,
         )
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
@@ -557,6 +565,7 @@ class WebScopeProxy:
         shared_ca = self.shared_folder / "proxy-ca-bundle.pem"
         shutil.copyfile(self.ca_bundle, shared_ca)
         os.chmod(shared_ca, 0o644)
+        upstream_summary = self.upstream_transport.safe_summary()
         info = {
             "ok": True,
             "target_id": self.target_id,
@@ -565,11 +574,32 @@ class WebScopeProxy:
             "ca_cert": str(self.ca.cert_path),
             "ca_bundle": str(shared_ca),
             "allow_local_fixture_scope": self.allow_local_fixture_scope,
+            "upstream_transport": upstream_summary,
             "started_at": utc_now_iso(),
         }
         proxy_state_path(self.shared_folder).write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
-        self.store.append_event("web_proxy_started", {"target_id": self.target_id, "proxy_url": self.url, "pid": os.getpid()})
-        log.info("web_proxy_started target=%s url=%s pid=%d", self.target_id, self.url, os.getpid())
+        self.store.append_event(
+            "web_proxy_started",
+            {
+                "target_id": self.target_id,
+                "proxy_url": self.url,
+                "pid": os.getpid(),
+                "upstream_transport": upstream_summary,
+            },
+        )
+        if not self.upstream_transport.upstream_verify_tls:
+            log.warning("web_proxy_insecure_tls target=%s upstream_verify_tls=False", self.target_id)
+            self.store.append_event(
+                "web_proxy_insecure_tls",
+                {"target_id": self.target_id, "upstream_transport": upstream_summary},
+            )
+        log.info(
+            "web_proxy_started target=%s url=%s pid=%d upstream_proxy=%s",
+            self.target_id,
+            self.url,
+            os.getpid(),
+            upstream_summary["upstream_proxy"],
+        )
         return info
 
     async def stop(self) -> None:
@@ -592,12 +622,39 @@ class WebScopeProxy:
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
             return False, f"scope_denied: {dec.reason}"
+        target_host = (urlparse(url).hostname or "").strip().strip("[]")
+        if is_metadata_or_link_local_host(target_host):
+            reason = f"link-local/metadata host blocked: {target_host}"
+            self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": reason, "via": "proxy"})
+            return False, f"ssrf_denied: {reason}"
         if not self.allow_local_fixture_scope:
-            try:
-                _verify_host_public(url, resolver=self.dns_resolver)
-            except Exception as exc:
-                self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
-                return False, f"ssrf_denied: {exc}"
+            if self.upstream_transport.uses_remote_proxy_dns:
+                if is_literal_private_or_metadata_host(target_host):
+                    reason = f"literal private/metadata host blocked: {target_host}"
+                    self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": reason, "via": "proxy"})
+                    return False, f"ssrf_denied: {reason}"
+                proxy_hp = self.upstream_transport.proxy_host_port()
+                if proxy_hp is not None:
+                    proxy_host, proxy_port = proxy_hp
+                    try:
+                        if is_metadata_or_link_local_host(proxy_host):
+                            raise OSError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+                        infos = self.dns_resolver(proxy_host, proxy_port, type=socket.SOCK_STREAM)
+                        if not infos:
+                            raise OSError(f"DNS returned no addresses for upstream proxy host {proxy_host}")
+                        for info in infos:
+                            ip_str = str(info[4][0]).split("%", 1)[0]
+                            if is_metadata_or_link_local_host(ip_str):
+                                raise OSError(f"upstream proxy resolved to link-local/metadata IP {ip_str}")
+                    except Exception as exc:
+                        self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
+                        return False, f"ssrf_denied: {exc}"
+            else:
+                try:
+                    _verify_host_public(url, resolver=self.dns_resolver)
+                except Exception as exc:
+                    self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
+                    return False, f"ssrf_denied: {exc}"
         return True, "ok"
 
     def _merge_actor_and_required_headers(

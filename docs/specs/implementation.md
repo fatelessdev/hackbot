@@ -150,6 +150,14 @@ Host Stage 0 (`stage0.py`) drives Droid's bundled `agent-browser` binary (staged
 ### 3.3 Web Offensive & Offline Decompilation Commands (`surfaces/web/proxy.py`, `stage0.py`, `cli.py`)
 
 ```bash
+# Host Scope Proxy (`hb proxy`) with optional upstream HTTP/SOCKS5 proxy, custom CA bundle, and mTLS
+hb proxy --target <tid> [--upstream-proxy http://127.0.0.1:8080|socks5h://127.0.0.1:1080] \
+  [--upstream-ca-bundle /path/ca.pem] [--client-cert /path/client.crt --client-key /path/client.key] \
+  [--upstream-insecure-tls]
+# Matching env vars (shared across WebScopeProxy, gateway/server.py, race.py, stage0.py, browse.py):
+# HACKBOT_UPSTREAM_PROXY, HACKBOT_UPSTREAM_CA_BUNDLE, HACKBOT_CLIENT_CERT, HACKBOT_CLIENT_KEY,
+# HACKBOT_CLIENT_KEY_PASSWORD, HACKBOT_UPSTREAM_INSECURE_TLS, HACKBOT_UPSTREAM_PROXY_DNS
+
 # Native HTTP & Browser (auto-proxied via Droid HbSandbox HTTP_PROXY/SSL_CERT_FILE/HB_PROXY_URL)
 # Pass -H "X-HB-Actor: user_a" to inject stored session credentials; every response returns X-HB-Flow-Id
 curl -si -H "X-HB-Actor: user_a" https://target.example/api/me
