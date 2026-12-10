@@ -3,7 +3,7 @@
 -- A scout reads a target and lists candidates; agent 2 proves each, agent 3
 -- checks, agent 4 checks last and decides filing; a report then goes to you.
 -- It reads `hb hq` and sends your few actions back through it; it holds
--- nothing but the last reading. Architecture: docs/specs/architecture.md. Views: home, a target (target.luau), a finding (finding.luau,
+-- nothing but the last reading. Architecture: docs/specs/architecture.md. Views: home, adding a target (add_target.luau), a target (target.luau), a finding (finding.luau,
 -- in the panel beside the page where there's room), how it's running
 -- (running.luau), the log. parts.luau has what they're drawn with.
 
@@ -17,7 +17,6 @@ local Button = require("@ds/button")
 local EmptyState = require("@ds/empty_state")
 local ListRow = require("@ds/list_row").ListRow
 local Settings = require("@ds/settings")
-local TextField = require("@ds/text_field")
 local Tile = require("@ds/tile")
 local status = require("@ds/status")
 
@@ -36,7 +35,18 @@ local function hb(args: { string }, done: (data: any, why: string?) -> ())
 		if ok and type(data) == "table" and data.ok then
 			done(data)
 		elseif ok and type(data) == "table" then
-			done(nil, tostring(data.error or "Hackbot reported an error"))
+			local msg = data.error
+			if msg == nil and type(data.errors) == "table" then
+				local parts: { string } = {}
+				for k, v in data.errors do
+					table.insert(parts, `{k}: {v}`)
+				end
+				table.sort(parts)
+				if #parts > 0 then
+					msg = table.concat(parts, "; ")
+				end
+			end
+			done(nil, tostring(msg or "Hackbot reported an error"))
 		else
 			done(nil, if res.stderr and res.stderr ~= "" then res.stderr else `hb exited with status {res.status}`)
 		end
@@ -45,6 +55,7 @@ local function hb(args: { string }, done: (data: any, why: string?) -> ())
 	end)
 end
 
+local AddTarget = require("./add_target")(zeron, hb, P)
 local Finding = require("./finding")(zeron, hb, P)
 local Target = require("./target")(zeron, hb, P)
 local Running = require("./running")(zeron, hb, P)
@@ -169,8 +180,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	local view = ui.use_state({ kind = "home" } :: any)
 	local width = ui.use_state(960)
 	local busy = ui.use_state(nil :: string?)
-	local adding = ui.use_state(false)
-	local repo, name = ui.use_state(""), ui.use_state("")
+	local last_warning = ui.use_state(nil :: string?)
 	-- (Read where the page is built: a component has no place of its own.)
 	local panel = props.panel
 
@@ -210,6 +220,25 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	end
 	local function home()
 		view:set({ kind = "home" })
+	end
+	local function open_add()
+		view:set({ kind = "add" })
+	end
+	local function on_added(d: any)
+		-- Catalog adds return `warnings` (stale catalog, AI policy, import notes); a local folder returns one `warning`.
+		local notes: { string } = {}
+		if type(d.warnings) == "table" then
+			for _, w in d.warnings do
+				table.insert(notes, tostring(w))
+			end
+		end
+		if type(d.warning) == "string" and d.warning ~= "" then
+			table.insert(notes, d.warning)
+		end
+		last_warning:set(if #notes > 0 then table.concat(notes, "\n") else nil)
+		zeron.toast(if #(d.submodules or {}) > 0 then `Added, with {P.count(#d.submodules, "submodule")} filled` else "Added. Press Start when you're ready.")
+		home()
+		load()
 	end
 	local function open_finding(candidate: any)
 		local id = tostring(candidate)
@@ -321,7 +350,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		if #out > 0 then
 			return P.join(out)
 		end
-		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "Paused" else "Waiting its turn"
+		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "HQ paused" else "Waiting its turn"
 	end
 
 	local function target_row(t0: any, _i: number, now: any): Node
@@ -356,12 +385,33 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 						end),
 					},
 					ui.presence(function(): string
+						local w = now:get().warning
+						return if type(w) == "string" and w ~= "" then "warn" else ""
+					end, function(flag: string): Node
+						return if flag ~= "" then Badge { "Check readiness", tone = "warning" } else ui.div {}
+					end),
+					ui.presence(function(): string
 						local n = now:get().for_you
 						return if n > 0 then `{n} for you` else ""
 					end, function(words: string): Node
 						return if words ~= "" then Badge { words, tone = "info" } else ui.div {}
 					end),
 				},
+				ui.presence(function(): string
+					local w = now:get().warning
+					return if type(w) == "string" then w else ""
+				end, function(w: string): Node
+					if w == "" then
+						return ui.div {}
+					end
+					return ui.row {
+						w_full = true,
+						items = "center",
+						gap = "$zeron.space.tight",
+						P.glyph("danger-triangle", P.STUCK, 12),
+						ui.text { w, text_size = "$font.size.sm", line_height = "$font.line.sm", color = P.STUCK, wrap = true, grow = 1, min_w = 0 },
+					}
+				end, { w_full = true }),
 				P.Strip {
 					items = function(): { any }
 						return P.queue_items(now:get().queue)
@@ -432,53 +482,6 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		}
 	end
 
-	local function add_form(): Node
-		return ui.show(function(): boolean
-			return adding:get()
-		end, Settings.Group {
-			ui.column {
-				w_full = true,
-				gap = "$space.3",
-				p = "$space.4",
-				Text { "A folder with source code you're allowed to test, one repository or several. Nothing starts until you press Start.", style = "caption", tone = "tertiary", wrap = true },
-				TextField { value = repo, placeholder = "/home/you/code/project", label = "Folder", w_full = true },
-				TextField { value = name, placeholder = "project", label = "Name", w_full = true },
-				ui.row {
-					gap = "$space.2",
-					Button {
-						"Add",
-						tone = "secondary",
-						size = "sm",
-						busy = is_busy("add"),
-						on_click = function()
-							if string.match(repo:peek(), "%S") then
-								local args = { "hq", "add", repo:peek() }
-								if string.match(name:peek(), "%S") then
-									table.insert(args, "--name")
-									table.insert(args, name:peek())
-								end
-								act("add", args, function(d: any)
-									adding:set(false)
-									repo:set("")
-									name:set("")
-									zeron.toast(if #(d.submodules or {}) > 0 then `Added, with {P.count(#d.submodules, "submodule")} filled` else "Added. Press Start when you're ready.")
-								end)
-							end
-						end,
-					},
-					Button {
-						"Cancel",
-						tone = "ghost",
-						size = "sm",
-						on_click = function()
-							adding:set(false)
-						end,
-					},
-				},
-			},
-		})
-	end
-
 	local function head(): Node
 		local function need(): string
 			local n = #read().waiting
@@ -501,7 +504,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					return if read().settings.paused then "paused" else "hunting"
 				end, {
 					hunting = Button {
-						"Pause",
+						"Pause all",
 						id = "hackbot-hq-pause",
 						tone = "ghost",
 						size = "sm",
@@ -511,7 +514,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 						end,
 					},
 					paused = Button {
-						"Resume",
+						"Resume all",
 						id = "hackbot-hq-resume",
 						tone = "secondary",
 						size = "sm",
@@ -525,9 +528,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					id = "hackbot-hq-add",
 					tone = "secondary",
 					size = "sm",
-					on_click = function()
-						adding:set(not adding:peek())
-					end,
+					on_click = open_add,
 					ui.div { shrink = 0, require("@ds/icon") { name = "plus", size = 14 } },
 					"Target",
 				},
@@ -551,7 +552,9 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	-- One slim line over everything else when something holds the hunt up.
 	local function held(): string
 		local d = read()
-		if #d.cooling > 0 then
+		if d.settings.paused and #d.settings.hunting > 0 then
+			return `All hunting is paused|{P.count(#d.settings.hunting, "target")} set to hunt. Nothing starts until you resume.`
+		elseif #d.cooling > 0 then
 			local c = d.cooling[1]
 			return `{c.host} is cooling down|It asked us to slow down. Back in {math.ceil(c["for"] / 60)} min.`
 		elseif not d.settings.paused and #d.settings.hunting > 0 and not d.loop.alive then
@@ -580,22 +583,23 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 			Text { "Hackbot HQ", style = "title", heading = 1 },
 			ui.column {
 				w_full = true,
-				EmptyState { size = "sm", icon = "shield-check", title = "No targets yet", body = "Point Hackbot at source code you're allowed to test. It only wakes you when a bug holds up." },
-				ui.show(function(): boolean
-					return not adding:get()
-				end, ui.row {
+				EmptyState {
+					size = "sm",
+					icon = "shield-check",
+					title = "No targets yet",
+					body = "Pick a live bounty program from the catalog, enter custom web URLs, or point Hackbot at a local source folder. It only wakes you when a bug holds up.",
+				},
+				ui.row {
 					w_full = true,
 					justify = "center",
 					Button {
 						"Add your first target",
+						id = "hackbot-hq-add-first",
 						tone = "primary",
-						on_click = function()
-							adding:set(true)
-						end,
+						on_click = open_add,
 					},
-				}),
+				},
 			},
-			add_form(),
 			Settings.Section {
 				title = "How Hackbot works",
 				Settings.Group {
@@ -607,6 +611,25 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		}
 	end
 
+	local function readiness_notice(): string
+		local lw = last_warning:get()
+		if type(lw) == "string" and lw ~= "" then
+			return `added||Target needs attention|{lw}`
+		end
+		local warned: { any } = {}
+		for _, t in targets:get() do
+			if type(t.warning) == "string" and t.warning ~= "" then
+				table.insert(warned, t)
+			end
+		end
+		if #warned == 0 then
+			return ""
+		end
+		local first = warned[1]
+		local title = if #warned == 1 then `{first.name} needs attention` else `{#warned} targets need attention`
+		return `target|{first.id}|{title}|{first.warning}`
+	end
+
 	local function home_view(): Node
 		return P.page(
 			width,
@@ -614,18 +637,53 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				w_full = true,
 				gap = "$space.4",
 				head(),
-				add_form(),
+				ui.presence(readiness_notice, function(raw: string): Node
+					if raw == "" then
+						return ui.div {}
+					end
+					local kind, tid, title, body = string.match(raw, "^([^|]+)|([^|]*)|([^|]+)|(.*)$")
+					if not title then
+						return ui.div {}
+					end
+					return Banner {
+						tone = "warning",
+						title = title,
+						body = body or "",
+						action = if kind == "added"
+							then {
+								label = "Dismiss",
+								on_click = function()
+									last_warning:set(nil)
+								end,
+							}
+							elseif tid and tid ~= "" then {
+								label = "View target",
+								on_click = function()
+									open_target(tid)
+								end,
+							}
+							else nil,
+					}
+				end, { w_full = true }),
 				ui.presence(held, function(h: string): Node
 					local title, body = string.match(h, "^(.-)|(.*)$")
 					local stopped = string.sub(h, 1, 9) == "Hackbot's"
 					local cooling = string.find(h, "is cooling down", 1, true) ~= nil
+					local hq_paused = title == "All hunting is paused"
 					return if title
 						then Banner {
 							tone = "warning",
 							title = title,
 							body = body,
-							-- The loop off: start it. A pause it made: try again. A host cooling down: wait.
-							action = if stopped
+							-- HQ paused: resume all. The loop off: start it. A pause it made: try again. A host cooling down: wait.
+							action = if hq_paused
+								then {
+									label = "Resume all",
+									on_click = function()
+										act("pause", { "hq", "resume" })
+									end,
+								}
+								elseif stopped
 								then {
 									label = "Start it",
 									on_click = function()
@@ -761,6 +819,12 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				end, fill = true, action = { label = "Try again", on_click = load } }
 			elseif kind == "first" then
 				return P.page(width, first_run())
+			elseif kind == "add" then
+				return AddTarget {
+					width = width,
+					back = home,
+					added = on_added,
+				}
 			elseif kind == "target" then
 				return Target {
 					id = id :: string,

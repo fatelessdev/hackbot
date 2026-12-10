@@ -47,3 +47,22 @@ def test_web_skills_satisfy_droid_line_and_description_budgets() -> None:
         assert 0 < len(desc) <= 200, f"{p.parent.name}: description length {len(desc)} > 200"
         cap = 55 if p.parent.name in _CORE_WEB_SKILLS else 30
         assert len(lines) <= cap, f"{p.parent.name}: {len(lines)} lines > {cap}"
+
+
+def test_web_skill_registry_matches_specs_and_turn1_reminder_budget() -> None:
+    """Every skill a web role auto-lists is a real budgeted SKILL.md, appears in both delivery specs, and the
+    Turn-1 `name: description` reminder per role stays < 1,000 tokens (~4 chars/token)."""
+    from hackbot.runtime.prompts import WEB_SKILLS
+
+    delivery = (REPO_ROOT / "docs" / "specs" / "templates" / "tool-and-skill-delivery.md").read_text(encoding="utf-8")
+    prompts_web = (REPO_ROOT / "docs" / "specs" / "prompts-web.md").read_text(encoding="utf-8")
+    for role, skills in WEB_SKILLS.items():
+        chars = 0
+        for name in skills:
+            path = REPO_ROOT / "skills" / name / "SKILL.md"
+            assert path.is_file(), f"{role}: {name} has no SKILL.md"
+            fm = yaml.safe_load(path.read_text(encoding="utf-8").split("---", 2)[1]) or {}
+            chars += len(f"{name}: {fm.get('description') or ''}\n")
+            assert f"| **`{name}`**" in delivery, f"{name} missing from tool-and-skill-delivery.md skill table"
+            assert f"`{name}`" in prompts_web, f"{name} missing from prompts-web.md"
+        assert chars < 4000, f"{role}: Turn-1 skill reminder {chars} chars (~{chars // 4} tokens) >= 1,000-token cap"

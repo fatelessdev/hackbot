@@ -37,23 +37,9 @@ from hackbot.core.models import Observation
 from hackbot.core.redact import scan_secret_leaks
 from hackbot.core.store import HuntStore
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
+from hackbot.core.net import verify_resolved_host_public
 from hackbot.surfaces.web.scope import ScopeChecker
 
-
-def _verify_host_public(url: str, *, resolver: Any = None) -> None:
-    """Reject URLs whose resolved IPs include private, loopback, link-local, or reserved addresses."""
-    host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
-    if not host:
-        raise OSError("missing hostname")
-    getaddr = resolver or socket.getaddrinfo
-    infos = getaddr(host, urlparse(url).port or 443, type=socket.SOCK_STREAM)
-    if not infos:
-        raise OSError(f"DNS returned no addresses for {host}")
-    for info in infos:
-        ip_str = str(info[4][0])
-        ip = ipaddress.ip_address(ip_str)
-        if not ip.is_global:
-            raise OSError(f"non-public IP {ip_str} for host {host}")
 
 _CAPTCHA_MARKERS = (
     "g-recaptcha",
@@ -223,19 +209,51 @@ def parse_har_entries(har_data: dict[str, Any], scope_checker: ScopeChecker) -> 
             except Exception:
                 pass
         req_body = (req.get("postData") or {}).get("text") if isinstance(req.get("postData"), dict) else None
-        flows.append(
-            {
-                "url": url,
-                "method": str(req.get("method", "GET")).upper(),
-                "status": int(resp.get("status", 0)),
-                "content_type": str(content.get("mimeType") or resp_headers.get("content-type") or resp_headers.get("Content-Type") or ""),
-                "request_headers": req_headers,
-                "request_body": req_body,
-                "response_headers": resp_headers,
-                "response_body": body,
-                "elapsed_ms": int(round(float(entry.get("time") or 0))),
-            }
-        )
+        status = int(resp.get("status", 0))
+        ct = str(content.get("mimeType") or resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        raw_ws_msgs = entry.get("_webSocketMessages")
+        ws_messages: list[dict[str, Any]] = []
+        if isinstance(raw_ws_msgs, list) and raw_ws_msgs:
+            captured_bytes = 0
+            max_ws_bytes = 8 * 1024 * 1024
+            transcript_lines: list[str] = []
+            for msg in raw_ws_msgs:
+                if not isinstance(msg, dict):
+                    continue
+                data_str = str(msg.get("data") or "")
+                data_len = len(data_str.encode("utf-8", errors="replace"))
+                if captured_bytes + data_len > max_ws_bytes:
+                    break
+                captured_bytes += data_len
+                m_type = str(msg.get("type") or "")
+                ws_messages.append(
+                    {
+                        "type": m_type,
+                        "time": msg.get("time"),
+                        "opcode": msg.get("opcode"),
+                        "data": data_str,
+                    }
+                )
+                if data_str:
+                    transcript_lines.append(data_str)
+            if not body and transcript_lines:
+                body = "\n".join(transcript_lines)
+            if not ct and status == 101:
+                ct = "application/websocket"
+        flow_rec: dict[str, Any] = {
+            "url": url,
+            "method": str(req.get("method", "GET")).upper(),
+            "status": status,
+            "content_type": ct,
+            "request_headers": req_headers,
+            "request_body": req_body,
+            "response_headers": resp_headers,
+            "response_body": body,
+            "elapsed_ms": int(round(float(entry.get("time") or 0))),
+        }
+        if ws_messages:
+            flow_rec["ws_messages"] = ws_messages
+        flows.append(flow_rec)
     return flows
 
 
@@ -727,7 +745,15 @@ class BrowserABroker:
         self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
         self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (lambda _title, _payload: None)
 
-    def _persist_flow(self, target_id: str, actor: str, flow: dict[str, Any], scope_checker: ScopeChecker) -> str | None:
+    def _persist_flow(
+        self,
+        target_id: str,
+        actor: str,
+        flow: dict[str, Any],
+        scope_checker: ScopeChecker,
+        *,
+        run_id: str | None = None,
+    ) -> str | None:
         f_url = str(flow.get("url") or "").strip()
         if not f_url or _is_metadata_or_link_local(f_url):
             return None
@@ -756,6 +782,7 @@ class BrowserABroker:
             entities_json=safe_json_dumps(flow.get("entities", {})),
             scope_status="in_scope",
             unreliable=0,
+            run_id=run_id,
         )
         self.store.insert_observation(obs)
         return flow_id
@@ -772,6 +799,7 @@ class BrowserABroker:
         required_headers: dict[str, str] | None = None,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Any = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         if args.get("url"):
             url_str = str(args["url"])
@@ -783,12 +811,15 @@ class BrowserABroker:
                 return {"ok": False, "error": f"scope denied: {dec.reason}"}
             if not allow_local_fixture_scope:
                 try:
-                    _verify_host_public(url_str, resolver=dns_resolver)
+                    verify_resolved_host_public(url_str, resolver=dns_resolver)
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
                     return {"ok": False, "error": f"ssrf denied: {exc}"}
 
-        sess = self.store.get_session(target_id, actor)
+        from hackbot.core.store import RESERVED_ACTOR_PROFILES
+
+        is_reserved_actor = (actor or "").strip().lower() in RESERVED_ACTOR_PROFILES
+        sess = None if is_reserved_actor else self.store.get_session(target_id, actor)
         cookies = json.loads(sess["cookies_json"]) if sess else {}
         headers: dict[str, str] = dict(required_headers or {})
         if sess:
@@ -809,14 +840,14 @@ class BrowserABroker:
         if isinstance(raw.get("har_data"), dict):
             raw_flows.extend(parse_har_entries(raw["har_data"], scope_checker))
         for flow in raw_flows:
-            fid = self._persist_flow(target_id, actor, flow, scope_checker)
+            fid = self._persist_flow(target_id, actor, flow, scope_checker, run_id=run_id)
             if fid:
                 flow_ids.append(fid)
 
         is_handoff = action.strip().lower() == "handoff"
         # Sync live cookies (including HttpOnly cookies from `agent-browser cookies get --json`) into SQLite `sessions`.
         # Never persist stale pre-login cookies during `handoff`; cookies are synced only in `complete_handoff`.
-        synced_cookies = None if is_handoff else raw.get("synced_cookies")
+        synced_cookies = None if (is_handoff or is_reserved_actor) else raw.get("synced_cookies")
         if isinstance(synced_cookies, dict) and synced_cookies:
             merged_cookies = {**cookies, **{str(k): str(v) for k, v in synced_cookies.items()}}
             merged_headers = json.loads(sess["headers_json"]) if sess else {}

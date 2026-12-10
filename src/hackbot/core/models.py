@@ -47,6 +47,7 @@ class Target:
     freshness_tier: str = "normal"
     ev_score: float = 0.0
     commit_shas_json: str = "{}"
+    last_audited_shas_json: str = "{}"
     apk_path: str | None = None
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
     scout_ended_at: str | None = None
@@ -86,6 +87,7 @@ class Run:
     watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
+    wave: int = 1
 
 
 @dataclass(slots=True)
@@ -94,6 +96,7 @@ class SessionRecord:
     target_id: str
     actor_profile: str  # validated named principal slug (e.g. user_a, user_b, user_c, staff, admin)
     updated_at: str
+    program_id: str = ""  # resolved from target_id if omitted
     cookies_json: str = "{}"
     headers_json: str = "{}"
     jwt_raw: str | None = None
@@ -118,6 +121,7 @@ class Observation:
     content_type: str | None = None
     entities_json: str = "{}"
     unreliable: int = 0
+    run_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -129,6 +133,7 @@ class ActorObject:
     field_name: str
     value: str
     created_at: str
+    program_id: str = ""  # resolved from target_id if omitted
     parent_org_id: str | None = None
     read_verify_flow_id: str | None = None
     canary_token: str | None = None
@@ -145,6 +150,8 @@ class Fact:
     commit_sha: str | None = None
     proof_flow_id: str | None = None
     superseded_by: str | None = None
+    run_id: str | None = None
+    wave: int = 1
 
 
 import re
@@ -173,6 +180,8 @@ FACT_KINDS: tuple[str, ...] = (
     "unknown",
     "primitive",
 )
+# Prior-wave facts of these kinds are hidden from Wave 2+ callers to prevent cognitive anchoring.
+WAVE_ISOLATED_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "unknown")
 CLOSURE_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "patched")
 FACT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
