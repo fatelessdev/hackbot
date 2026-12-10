@@ -28,10 +28,10 @@ except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
+from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, ProjectionContext, normalize_fact_kind
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
-from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
+from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, ROLE_PROJECTIONS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
 _web_browse = load_surface_module("web", "browse")
@@ -46,6 +46,7 @@ from hackbot.core.util import (
     canonical_path_shape,
     hash_cap_token,
     new_ulid,
+    parse_cap_token_claims,
     safe_json_dumps,
     safe_json_loads,
     sha256_text,
@@ -519,7 +520,35 @@ class GatewayHandler(V7Ops):
             return None, "invalid capability token"
         if str(row["status"]) not in ("queued", "running"):
             return None, f"inactive run status={row['status']}"
-        return dict(row), None
+        run_dict = dict(row)
+        role = str(run_dict["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        base_ops = proj.allowed_ops if proj is not None else frozenset()
+        claims = parse_cap_token_claims(raw_token)
+        wave_epoch = max(1, int(run_dict.get("wave_epoch") or 1))
+        cand_id = int(run_dict["current_cand_id"]) if run_dict.get("current_cand_id") is not None else None
+        allowed_ops = base_ops
+        if claims is not None:
+            c_rid = claims.get("run_id")
+            if c_rid and str(c_rid) != str(run_dict["run_id"]):
+                return None, "capability token run_id mismatch"
+            c_role = claims.get("role")
+            if c_role and str(c_role) != role:
+                return None, "capability token role mismatch"
+            if claims.get("wave_epoch") is not None:
+                wave_epoch = max(1, int(claims["wave_epoch"]))
+            if claims.get("cand_id") is not None and cand_id is None:
+                cand_id = int(claims["cand_id"])
+            if isinstance(claims.get("allowed_ops"), list):
+                allowed_ops = base_ops & frozenset(str(o) for o in claims["allowed_ops"])
+        run_dict["_cap"] = ProjectionContext(
+            run_id=str(run_dict["run_id"]),
+            role=role,
+            wave_epoch=wave_epoch,
+            cand_id=cand_id,
+            allowed_ops=allowed_ops,
+        )
+        return run_dict, None
 
     def _scope_checker_for_target(self, target_id: str) -> tuple[dict[str, Any], dict[str, Any], ScopeChecker]:
         t = self.store.get_target(target_id)
@@ -581,10 +610,24 @@ class GatewayHandler(V7Ops):
             self.store.append_event("auth_denied", {"op": op, "error": auth_err})
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
+        cap = run.get("_cap")
         sid = payload.get("session_id")
         title = payload.get("session_title")
         run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), str(sid) if sid else None, str(title) if title else None))
-        if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
+        role = str(run["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        if isinstance(cap, ProjectionContext) and cap.role == role:
+            run["_cap"] = cap
+        else:
+            run["_cap"] = ProjectionContext(
+                run_id=str(run["run_id"]),
+                role=role,
+                wave_epoch=max(1, int(run.get("wave_epoch") or 1)),
+                cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
+                allowed_ops=proj.allowed_ops if proj is not None else frozenset(),
+            )
+        eff_cap: ProjectionContext = run["_cap"]
+        if op not in eff_cap.allowed_ops:
             log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
             return op, run, {"ok": False, "error": f"op {op!r} isn't open to the {run['role']} role"}
@@ -697,6 +740,8 @@ class GatewayHandler(V7Ops):
                 return self._op_jwt(run, payload)
             if op == "proto":
                 return self._op_proto(run, payload)
+            if op == "oracle_replay":
+                return self._op_oracle_replay(run, payload)
             return {"ok": False, "error": f"unknown op {op!r}"}
         except Exception as exc:
             log.error("gateway_error op=%s run=%s: %s", op, run["run_id"], exc)
@@ -1586,13 +1631,72 @@ class GatewayHandler(V7Ops):
                 return True
         return False
 
+    def _allowed_judge_flow_ids(self, run: dict[str, Any]) -> set[str]:
+        """Return flow_ids visible to an assigned-candidate judge (`final_gate` / `jury`):
+        flows cited by its assigned/verdicted candidate(s) or produced by its `oracle_replay` calls."""
+        tid = str(run["target_id"])
+        rid = str(run["run_id"])
+        cand_ids: set[int] = set()
+        if run.get("current_cand_id") is not None:
+            cand_ids.add(int(run["current_cand_id"]))
+        cap = self._run_cap(run)
+        if cap.cand_id is not None:
+            cand_ids.add(int(cap.cand_id))
+        for vr in self.store.conn.execute("SELECT DISTINCT cand_id FROM verdicts WHERE run_id = ?", (rid,)).fetchall():
+            cand_ids.add(int(vr[0]))
+
+        allowed: set[str] = set()
+        flow_rx = re.compile(r"\bflow_[A-Za-z0-9_-]{4,}\b")
+        for cid in cand_ids:
+            cand = self.store.get_candidate(cid)
+            if cand is None or str(cand["target_id"]) != tid:
+                continue
+            for v in self.store.list_verdicts_with_models(cid):
+                pa = safe_json_loads(v["proof_artifacts_json"], {})
+                if isinstance(pa, dict):
+                    for key in ("proof_flows", "control_flows"):
+                        for fid in pa.get(key) or []:
+                            s = str(fid).strip()
+                            if s:
+                                allowed.add(s)
+            for txt in (cand["attacker_story"], cand["new_evidence"]):
+                if txt:
+                    allowed.update(flow_rx.findall(str(txt)))
+            draft = self.store.get_draft(cid)
+            if draft is not None and draft["markdown"]:
+                allowed.update(flow_rx.findall(str(draft["markdown"])))
+            for rep in self.store.list_oracle_replays(tid, cand_id=cid):
+                allowed.add(str(rep["parent_flow_id"]))
+                allowed.add(str(rep["replay_flow_id"]))
+        for rep in self.store.list_oracle_replays(tid, run_id=rid):
+            allowed.add(str(rep["parent_flow_id"]))
+            allowed.add(str(rep["replay_flow_id"]))
+        for obs in self.store.conn.execute(
+            "SELECT flow_id FROM observations WHERE target_id = ? AND run_id = ?",
+            (tid, rid),
+        ).fetchall():
+            allowed.add(str(obs["flow_id"]))
+        return allowed
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        role = str(run["role"])
+        proj = ROLE_PROJECTIONS.get(role)
+        scoped_flows: set[str] | None = (
+            self._allowed_judge_flow_ids(run)
+            if (proj is not None and proj.obs_scope == "assigned_candidate")
+            else None
+        )
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
                 return {"ok": False, "error": "obs jwt requires flow_id"}
+            if scoped_flows is not None and fid not in scoped_flows:
+                return {
+                    "ok": False,
+                    "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                }
             t_row = self.store.get_target(tid)
             shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
             jwt_mod = load_surface_module("web", "jwt_proto")
@@ -1607,23 +1711,45 @@ class GatewayHandler(V7Ops):
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))
             raw_headers = bool(payload.get("raw_headers"))
-            redact_secrets = str(run["role"]) in ("final_gate", "jury")
+            redact_secrets = role in ("final_gate", "jury")
             flow_ids = payload.get("flow_ids")
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
                 missing: list[str] = []
+                denied: list[str] = []
                 for fid in flow_ids[:25]:
+                    sfid = str(fid)
+                    if scoped_flows is not None and sfid not in scoped_flows:
+                        denied.append(sfid)
+                        continue
                     got = self._read_obs_flow(
-                        tid, str(fid), brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
+                        tid, sfid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
                     )
                     if got is None:
-                        missing.append(str(fid))
+                        missing.append(sfid)
                     else:
                         items.append(got)
-                return {"ok": len(items) > 0, "flows": items, "missing": missing, **({"error": f"flows not found: {missing}"} if not items else {})}
+                if denied and not items:
+                    return {
+                        "ok": False,
+                        "error": f"{role} isolation: flows {denied} are outside your assigned candidate's cited flows or oracle replays",
+                        "denied": denied,
+                    }
+                return {
+                    "ok": len(items) > 0,
+                    "flows": items,
+                    "missing": missing,
+                    **({"denied": denied} if denied else {}),
+                    **({"error": f"flows not found: {missing}"} if not items else {}),
+                }
             fid = str(flow_ids[0]) if (isinstance(flow_ids, list) and flow_ids) else str(payload.get("flow_id") or "")
             if not fid:
                 return {"ok": False, "error": "obs get requires flow_id"}
+            if scoped_flows is not None and fid not in scoped_flows:
+                return {
+                    "ok": False,
+                    "error": f"{role} isolation: flow {fid!r} is outside your assigned candidate's cited flows or oracle replays",
+                }
             got = self._read_obs_flow(
                 tid, fid, brief=brief, body_only=body_only, raw_headers=raw_headers, redact_secrets=redact_secrets
             )
@@ -1655,7 +1781,7 @@ class GatewayHandler(V7Ops):
         body_fn = _compile(body_grep) if body_grep else None
 
         has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
-        if not has_any_filter:
+        if not has_any_filter and scoped_flows is None:
             rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=limit)]
             return {"ok": True, "observations": rows}
 
@@ -1665,6 +1791,8 @@ class GatewayHandler(V7Ops):
         scanned_truncated = False
         for r in self.store.iter_observations(tid):
             d_full = dict(r)
+            if scoped_flows is not None and str(d_full.get("flow_id") or "") not in scoped_flows:
+                continue
             if method_flt and str(d_full.get("method") or "").upper() != method_flt:
                 continue
             if actor_flt and str(d_full.get("actor_profile") or "").lower() != actor_flt:
@@ -1757,11 +1885,12 @@ class GatewayHandler(V7Ops):
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
         tid = str(run["target_id"])
+        cap = self._run_cap(run)
         t = self.store.get_target(tid)
         if not t:
             return {"ok": False, "error": "target not found"}
         if action == "brief":
-            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid)}
+            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, cap=cap)}
         if action == "add":
             try:
                 kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
@@ -1789,13 +1918,73 @@ class GatewayHandler(V7Ops):
                 commit_sha=payload.get("commit_sha"),
                 fact_kind=kind,
                 summary=summary_text,
-                proof_flow_id=payload.get("proof_flow_id"),
+                proof_flow_id=flow,
                 created_at=utc_now_iso(),
+                wave_epoch=cap.wave_epoch,
             )
             self.store.insert_fact(fact)
-            return {"ok": True, "fact_id": fact.fact_id}
-        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]))
+            out_fact: dict[str, Any] = {"ok": True, "fact_id": fact.fact_id}
+            # Automatic host oracle control check on `ruled_out` web closures when a live WebScopeProxy is available.
+            if kind == "ruled_out" and str(t["surface_type"]) in ("web", "mobile") and flow:
+                shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+                if shared is not None and (shared / "proxy.json").is_file():
+                    oracle_mod = load_surface_module("web", "oracle")
+                    obs = self.store.get_observation(flow)
+                    parent_actor = str(obs["actor_profile"]) if obs is not None else "direct"
+                    swap_actor = "unauth" if parent_actor not in ("unauth", "direct") else None
+                    verifier = oracle_mod.OracleVerifier(
+                        self.store,
+                        self.config,
+                        allow_local_fixture_scope=self.allow_local_fixture_scope,
+                    )
+                    spec: dict[str, Any] = {"flow_id": flow}
+                    if swap_actor:
+                        spec["actor"] = swap_actor
+                    else:
+                        spec["idempotency"] = True
+                    check = verifier.replay(
+                        tid,
+                        spec,
+                        run_id=str(run["run_id"]),
+                        fact_id=fact.fact_id,
+                        closure_check=True,
+                    )
+                    out_fact["oracle_check"] = check
+            return out_fact
+        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), cap=cap)
         return {"ok": True, "facts": [dict(r) for r in rows]}
+
+    def _op_oracle_replay(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Host-executed deterministic replay anchored to an existing `flow_id` via `WebScopeProxy`."""
+        tid = str(run["target_id"])
+        t = self.store.get_target(tid)
+        if t is None or str(t["surface_type"]) not in ("web", "mobile"):
+            return {"ok": False, "error": "oracle_replay is only available on web/mobile targets"}
+        oracle_mod = load_surface_module("web", "oracle")
+        cand_raw = payload.get("cand_id")
+        cand_id = int(cand_raw) if cand_raw is not None else (int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None)
+        fact_id = str(payload.get("fact_id") or "").strip() or None
+        verifier = oracle_mod.OracleVerifier(
+            self.store,
+            self.config,
+            allow_local_fixture_scope=self.allow_local_fixture_scope,
+        )
+        spec = {
+            "flow_id": payload.get("flow_id"),
+            "url": payload.get("url") or payload.get("target_url"),
+            "actor": payload.get("actor"),
+            "header_override": payload.get("header_override"),
+            "param_override": payload.get("param_override"),
+            "idempotency": bool(payload.get("idempotency", False)),
+        }
+        return verifier.replay(
+            tid,
+            spec,
+            run_id=str(run["run_id"]),
+            cand_id=cand_id,
+            fact_id=fact_id,
+            closure_check=bool(payload.get("closure_check", False)),
+        )
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
@@ -1846,6 +2035,13 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": f"invalid session credentials: {exc}"}
         if not cookies and not headers and not jwt_raw:
             return {"ok": False, "error": "session_set requires at least one cookie (--cookies-json), header (-H), or jwt_raw"}
+        lease = self.store.acquire_actor_lease(tid, actor, str(run["run_id"]))
+        if not lease.get("ok"):
+            self.store.append_event(
+                "actor_lease_denied",
+                {"target_id": tid, "run_id": run["run_id"], "actor": actor, "owner_run_id": lease.get("owner_run_id")},
+            )
+            return {"ok": False, "error": str(lease.get("error") or "actor_lease_denied"), "owner_run_id": lease.get("owner_run_id")}
         self.store.save_session(
             tid,
             actor,
@@ -1887,6 +2083,8 @@ class GatewayHandler(V7Ops):
             "cookie_names": cookie_names,
             "header_names": header_names,
             "has_jwt": bool(jwt_raw),
+            "fencing_token": lease.get("fencing_token"),
+            "lease_expires_at": lease.get("expires_at"),
             **(
                 {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
                 if auth_meta.get("auth_kind") == "jwt"

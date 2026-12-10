@@ -5,6 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectionContext:
+    """Zero-trust capability context carried from verified capability tokens into store/gateway projections."""
+
+    run_id: str | None = None
+    role: str | None = None
+    wave_epoch: int = 1
+    cand_id: int | None = None
+    allowed_ops: frozenset[str] = frozenset()
+
+
 @dataclass(slots=True)
 class Program:
     program_id: str
@@ -68,6 +79,7 @@ class Run:
     retry_count: int = 0
     status: str = "running"
     ended_at: str | None = None
+    wave_epoch: int = 1
 
 
 @dataclass(slots=True)
@@ -100,6 +112,7 @@ class Observation:
     content_type: str | None = None
     entities_json: str = "{}"
     unreliable: int = 0
+    run_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -127,6 +140,7 @@ class Fact:
     commit_sha: str | None = None
     proof_flow_id: str | None = None
     superseded_by: str | None = None
+    wave_epoch: int = 1
 
 
 import re

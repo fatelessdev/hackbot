@@ -946,6 +946,24 @@
 
 ---
 
+## Turn 68 — Zero-Trust Projection Gateway, Per-Run Actor Leases, `X-HB-Run-Id` Proxy Isolation & Host-Executed `OracleVerifier`
+- **Primary Evidence (Gen 4 `final_gate` Cross-Run Audit & Variant 08 Unanchored Relay Spec):**
+  1. Flat `_COMMON` in `gateway/ops.py` and unfiltered `compile_target_brief` / `compact_brief` / `_op_fact` leaked prior-wave `ruled_out`/`gate` beliefs into Wave 2 hunters and hunter narratives into `final_gate`.
+  2. `final_gate` mounted `shared/` read-only, launched on host with `access="full-access"`, and lacked blind `hb prior` gating and scoped `_op_obs` isolation.
+  3. Shared `sessions` lacked per-run ownership leases and `WebScopeProxy` keyed `_auth_fail_streak`/`_path_baselines` solely by `actor_profile`, risking cross-worker session overwrites and false `SESSION_EXPIRED` trips.
+  4. Offline `final_gate` could not execute bounded negative-control or borderline replays, and hunter `ruled_out` closures were never challenged deterministically on the host.
+- **Changes Applied (Zero Fallbacks, Full-Stack Ripple):**
+  1. **Zero-Trust `ROLE_PROJECTIONS` & `hb_v2` Capability Tokens (`core/models.py`, `core/util.py`, `gateway/ops.py`, `gateway/server.py`, `runtime/orchestrator.py`, `runtime/runner.py`, `variants/relay.py`):** Replaced flat `_COMMON` with `RoleProjection` / `ROLE_PROJECTIONS` bound to `runs.cap_token_hash` encoding `run_id`, `role`, `wave_epoch`, `cand_id`, and `allowed_ops`.
+  2. **Role/Epoch Projections & Blind Prior (`core/store.py`, `runtime/pipeline.py`, `gateway/ops.py`, `gateway/server.py`, `cli.py`):** Bumped `SCHEMA_VERSION = 9` (`runs.wave_epoch`, `facts.wave_epoch`, `observations.run_id`, `actor_leases`, `oracle_replays`). Enforced `_fact_projection_sql` across `_op_fact`, `compile_target_brief`, `compact_brief`, and `hb compact-brief --role --wave-epoch` (`PreCompact` hook); scoped `_op_obs` for `final_gate`/`jury` to assigned `cand_id` cited flows + its `oracle_replay` flows; added `final_gate` and `verifier` to `BLIND_ROLES` and `BLIND_UNTIL_PRIOR` so `_candidate_view` hides `attacker_story`, `draft_report`, and earlier verdicts until `hb prior` is recorded.
+  3. **Filesystem & Host-Launch Leak Closure (`surfaces/web/driver.py`, `runtime/prompts.py`, `runtime/runner.py`):** Removed `shared` from `readOnlyRoots` for `verifier`/`jury`/`final_gate`, omitted `shared_folder` from web verification Pointer Envelopes, and disabled host `access="full-access"` execution for all web roles so every web judge runs inside `bwrap`.
+  4. **Per-Run Actor Leases & `WebScopeProxy` Isolation (`core/store.py`, `gateway/server.py`, `surfaces/web/proxy.py`, `surfaces/web/driver.py`):** Added `actor_leases` with `fencing_token` + `expires_at` guarding `_op_session_set`; bound sandbox `proxyUrl` credentials and verified `Proxy-Authorization` / `X-HB-Run-Id` in `WebScopeProxy`, keying `_auth_fail_streak`, `_session_seen_updated`, and `_path_baselines` by `(run_id, actor_profile)` while keeping global host RPS/WAF guards intact.
+  5. **Host-Executed Deterministic `OracleVerifier` (`surfaces/web/oracle.py`, `gateway/server.py`, `cli.py`, `surfaces/web/pipeline.py`):** Added `OracleVerifier` routing strictly through `WebScopeProxy` with `MAX_REPLAYS_PER_DOCKET = 10`, immutable `X-HB-Flow-Id` persistence linked to parent `flow_id` and `run_id`, `oracle_replay` RPC + `hb oracle replay` CLI, automatic `ruled_out` closure check in `_op_fact`, and `run_borderline_oracle_check` in `surfaces/web/pipeline.py`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_zero_trust_gateway_oracle.py` verifies blind `final_gate` prior gating + scoped `_op_obs`, Wave 2 zero prior-epoch `ruled_out`/`gate` projection across `_op_fact`/`compile_target_brief`/`compact_brief`/`PreCompact`, zero `shared/` mounts & zero host `full-access` for web judges, actor lease enforcement & live loopback `WebScopeProxy` `(run_id, actor_profile)` isolation, and live loopback `OracleVerifier` replay cap + out-of-scope rejection + refuted `ruled_out` closure detection; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the full `tests/{core,code,gateway,runtime,web}/` suite pass cleanly.
+  - **FAIL:** Any red test, any AST architecture boundary violation, any leaked `ruled_out`/`gate` row in Wave 2, any unblinded `final_gate` narrative pre-`hb prior`, any web `full-access` launch, or any oracle replay bypassing `WebScopeProxy`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

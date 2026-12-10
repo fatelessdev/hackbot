@@ -472,7 +472,8 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
     assert len(seen_ds) == 1
     sb = seen_ds[0]["hbSandbox"]
     assert sb["allowNetwork"] is True
-    assert sb["proxyUrl"] == "http://127.0.0.1:18080"
+    assert sb["proxyUrl"].startswith(f"http://{run['run_id']}:")
+    assert sb["proxyUrl"].endswith("@127.0.0.1:18080")
     assert sb["proxyCaFile"] == str(shared / "proxy-ca-bundle.pem")
     assert sb["proxyNoProxy"] == ""
     assert sb["surface"] == "web"

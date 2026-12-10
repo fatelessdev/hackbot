@@ -10,14 +10,15 @@ import os
 import re
 import shlex
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hackbot.core import cvss
-from hackbot.core.models import severity_floor
+from hackbot.core.models import ProjectionContext, severity_floor
 from hackbot.core.paths import notes_path
 from hackbot.core.paths import work_path as _work_path
-from hackbot.core.redact import redact_text
+from hackbot.core.redact import redact_body_text, redact_data, redact_text
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
 from hackbot.surfaces.registry import driver_for, load_surface_module
@@ -32,37 +33,140 @@ if TYPE_CHECKING:
 
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 HUNTER_ROLES = frozenset({"scout_lead", "scout_sub", "cartographer", "web_broad", "web_deep"})
-_COMMON = frozenset({
-    "status", "scope", "fact", "fact_add", "fact_list", "obs", "obs_get", "obs_list",
-    "evidence_index", "compact_brief", "session_list", "session_check",
-    "oob_list",
-})
-_WEB_HUNTER_OPS = _COMMON | {
-    "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
-    "sweep", "probe", "crawl", "race", "oob_new", "oob_poll",
-    "js_mirror", "js_decompile", "js_extract",
-    "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import",
-}
+
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
 # `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
+# Note: `oracle_replay` is intentionally NOT in `LIVE_NETWORK_OPS` because it executes bounded,
+# host-verified replays anchored to existing `flow_id` records strictly through `WebScopeProxy`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
-_CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
-ROLE_OPS: dict[str, frozenset[str]] = {
-    "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
-    "scout_sub": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
-    "prover": _COMMON | {"static", "candidate", "candidate_list", "candidate_show", "verdict", "build_start", "build_poll"},
-    "checker": _COMMON | _CHECKING,
-    "tiebreaker": _COMMON | _CHECKING,
+
+
+@dataclass(frozen=True, slots=True)
+class RoleProjection:
+    """Zero-trust per-role capability and data projection policy."""
+
+    role: str
+    allowed_ops: frozenset[str]
+    fact_projection: str = "all"  # "all" | "epoch_unanchored" | "policy_only"
+    obs_scope: str = "target"  # "target" | "assigned_candidate"
+    blind_until_prior: bool = False
+    oracle_replay_allowed: bool = False
+
+
+_BASE_READ_OPS = frozenset({"status", "scope", "compact_brief"})
+_FACT_READ_OPS = frozenset({"fact", "fact_list"})
+_FACT_WRITE_OPS = _FACT_READ_OPS | {"fact_add"}
+_OBS_READ_OPS = frozenset({"obs", "obs_get", "obs_list", "obs_jwt"})
+_SESSION_READ_OPS = frozenset({"session_list", "session_check"})
+_CODE_CHECKING_OPS = frozenset({
+    "candidate", "candidate_list", "candidate_show", "verdict", "prior",
+    "build_start", "build_poll", "sandbox_spec", "static",
+})
+_WEB_HUNTER_OPS = (
+    _BASE_READ_OPS
+    | _FACT_WRITE_OPS
+    | _OBS_READ_OPS
+    | _SESSION_READ_OPS
+    | {
+        "evidence_index", "oob_list",
+        "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
+        "sweep", "probe", "crawl", "race", "oob_new", "oob_poll",
+        "js_mirror", "js_decompile", "js_extract",
+        "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import",
+    }
+)
+_CODE_SCOUT_OPS = (
+    _BASE_READ_OPS
+    | _FACT_WRITE_OPS
+    | _OBS_READ_OPS
+    | _SESSION_READ_OPS
+    | {
+        "evidence_index", "oob_list", "static",
+        "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
+        "sweep", "obj", "obj_add", "obj_list",
+    }
+)
+_CODE_PROVER_OPS = (
+    _BASE_READ_OPS
+    | _FACT_WRITE_OPS
+    | _OBS_READ_OPS
+    | _SESSION_READ_OPS
+    | {
+        "evidence_index", "oob_list", "static",
+        "candidate", "candidate_list", "candidate_show", "verdict", "build_start", "build_poll",
+    }
+)
+_CODE_CHECKER_OPS = _BASE_READ_OPS | _FACT_READ_OPS | _OBS_READ_OPS | _SESSION_READ_OPS | {"evidence_index", "oob_list"} | _CODE_CHECKING_OPS
+_WEB_VERIFIER_OPS = (
+    _BASE_READ_OPS
+    | _FACT_READ_OPS
+    | _OBS_READ_OPS
+    | _SESSION_READ_OPS
+    | {
+        "evidence_index", "oob_list", "oob_poll",
+        "candidate", "candidate_list", "candidate_show", "prior", "verdict",
+        "obj", "obj_list", "jwt", "oracle_replay",
+    }
+)
+_WEB_JURY_OPS = (
+    _BASE_READ_OPS
+    | _FACT_READ_OPS
+    | _OBS_READ_OPS
+    | {
+        "evidence_index",
+        "candidate", "candidate_list", "candidate_show", "verdict",
+        "obj", "obj_list", "jwt", "oracle_replay",
+    }
+)
+_WEB_FINAL_GATE_OPS = (
+    _BASE_READ_OPS
+    | _FACT_READ_OPS
+    | _OBS_READ_OPS
+    | {
+        "evidence_index", "oob_list", "oob_poll",
+        "candidate", "candidate_list", "candidate_show", "prior", "verdict",
+        "obj", "obj_list", "jwt", "oracle_replay",
+    }
+)
+
+ROLE_PROJECTIONS: dict[str, RoleProjection] = {
+    "scout_lead": RoleProjection("scout_lead", _CODE_SCOUT_OPS, fact_projection="all"),
+    "scout_sub": RoleProjection("scout_sub", _CODE_SCOUT_OPS, fact_projection="all"),
+    "prover": RoleProjection("prover", _CODE_PROVER_OPS, fact_projection="all"),
+    "checker": RoleProjection("checker", _CODE_CHECKER_OPS, fact_projection="all", blind_until_prior=True),
+    "tiebreaker": RoleProjection("tiebreaker", _CODE_CHECKER_OPS, fact_projection="all", blind_until_prior=True),
     # v8 Web roles (native HTTP/browser runs via local transparent WebScopeProxy)
-    "cartographer": _WEB_HUNTER_OPS,
-    "web_broad": _WEB_HUNTER_OPS,
-    "web_deep": _WEB_HUNTER_OPS | {"verdict"},
-    "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
-    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
+    "cartographer": RoleProjection("cartographer", _WEB_HUNTER_OPS, fact_projection="epoch_unanchored"),
+    "web_broad": RoleProjection("web_broad", _WEB_HUNTER_OPS, fact_projection="epoch_unanchored"),
+    "web_deep": RoleProjection("web_deep", _WEB_HUNTER_OPS | {"verdict"}, fact_projection="epoch_unanchored"),
+    "chainer": RoleProjection("chainer", _WEB_HUNTER_OPS | {"verdict"}, fact_projection="epoch_unanchored"),
+    "verifier": RoleProjection(
+        "verifier",
+        _WEB_VERIFIER_OPS,
+        fact_projection="policy_only",
+        obs_scope="target",
+        blind_until_prior=True,
+        oracle_replay_allowed=True,
+    ),
+    "jury": RoleProjection(
+        "jury",
+        _WEB_JURY_OPS,
+        fact_projection="policy_only",
+        obs_scope="assigned_candidate",
+        blind_until_prior=False,
+        oracle_replay_allowed=True,
+    ),
+    "final_gate": RoleProjection(
+        "final_gate",
+        _WEB_FINAL_GATE_OPS,
+        fact_projection="policy_only",
+        obs_scope="assigned_candidate",
+        blind_until_prior=True,
+        oracle_replay_allowed=True,
+    ),
 }
+ROLE_OPS: dict[str, frozenset[str]] = {role: proj.allowed_ops for role, proj in ROLE_PROJECTIONS.items()}
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
 YES_NO = {"yes": True, "no": False}
@@ -262,21 +366,60 @@ class V7Ops:
         steps.sort(key=lambda s: str(s["at"]))
         out: dict[str, Any] = {"history": steps}
         draft = self.store.get_draft(cid)
-        if draft is not None and run["role"] == "tiebreaker":
+        if draft is not None and run["role"] in ("tiebreaker", "final_gate"):
             out["agent_3_draft_report"] = {"title": draft["title"], "markdown": draft["markdown"]}
+            if run["role"] == "final_gate":
+                out["draft_report"] = {"title": draft["title"], "markdown": draft["markdown"]}
         return out
 
+    def _candidate_raw_flow_ids(self, cand_id: int) -> tuple[list[str], list[str]]:
+        """Return `(proof_flows, control_flows)` cited by earlier verdicts on *cand_id*."""
+        proof_flows: list[str] = []
+        control_flows: list[str] = []
+        seen_p: set[str] = set()
+        seen_c: set[str] = set()
+        for v in self.store.list_verdicts_with_models(cand_id):
+            pa = safe_json_loads(v["proof_artifacts_json"], {})
+            if not isinstance(pa, dict):
+                continue
+            for fid in pa.get("proof_flows") or []:
+                s = str(fid).strip()
+                if s and s not in seen_p:
+                    seen_p.add(s)
+                    proof_flows.append(s)
+            for fid in pa.get("control_flows") or []:
+                s = str(fid).strip()
+                if s and s not in seen_c:
+                    seen_c.add(s)
+                    control_flows.append(s)
+        return proof_flows, control_flows
+
     def _candidate_view(self, cand: sqlite3.Row, *, full: bool, run: dict[str, Any] | None = None) -> dict[str, Any]:
-        out = {
+        is_blind = run is not None and self._blind(run, cand)
+        out: dict[str, Any] = {
             "cand_id": cand["cand_id"],
             "title": cand["title"],
             "status": cand["status"],
             "reported_by": cand["reporter_title"],
             "locations": safe_json_loads(cand["locations_json"], []),
         }
-        if run is not None and self._blind(run, cand):
+        if is_blind:
             n = int(cand["cand_id"])
             out["earlier_work"] = f"hidden until you record your own reading with `hb prior {n}`"
+            if str(run["role"]) in ("final_gate", "verifier"):
+                proof_ids, control_ids = self._candidate_raw_flow_ids(n)
+                out["proof_flows"] = proof_ids
+                out["control_flows"] = control_ids
+                if full and hasattr(self, "_read_obs_flow"):
+                    tid = str(cand["target_id"])
+                    out["proof_flow_records"] = [
+                        rec for fid in proof_ids
+                        if (rec := self._read_obs_flow(tid, fid, brief=True, redact_secrets=True)) is not None
+                    ]
+                    out["control_flow_records"] = [
+                        rec for fid in control_ids
+                        if (rec := self._read_obs_flow(tid, fid, brief=True, redact_secrets=True)) is not None
+                    ]
         elif run is not None and str(run["role"]) in HUNTER_ROLES and str(cand["status"]) not in ("closed", "reported", "held", "unproved"):
             # after-r1 §1–§2: hide mid-run drops/verdicts from hunters until finalized.
             out["status"] = "being judged"
@@ -311,22 +454,30 @@ class V7Ops:
                 for v in self.store.list_verdicts_with_models(int(cand["cand_id"]))
             ]
         if full:
-            out.update(
-                version=cand["shipped_version"],
-                repo_commits=safe_json_loads(cand["repo_commits_json"], {}),
-                story=cand["attacker_story"],
-                checked=cand["already_checked"],
-                new_evidence=cand["new_evidence"],
-                chain_of=safe_json_loads(cand["chain_of_json"], []),
-                created_at=cand["created_at"],
-            )
-            rep = self.store.report_for(int(cand["cand_id"]))
-            if rep is not None:
-                out["report"] = {"title": rep["title"], "neon_verdict": rep["neon_verdict"], "operator_status": rep["operator_status"]}
-            if run is not None and str(run["role"]) == "final_gate":
-                draft = self.store.get_draft(int(cand["cand_id"]))
-                if draft is not None:
-                    out["draft_report"] = {"title": draft["title"], "markdown": draft["markdown"]}
+            if is_blind and run is not None and str(run["role"]) in ("final_gate", "verifier"):
+                # Zero-trust blind prior: hide hunter attacker_story, checked notes, and draft_report until `hb prior`.
+                out.update(
+                    version=cand["shipped_version"],
+                    chain_of=safe_json_loads(cand["chain_of_json"], []),
+                    created_at=cand["created_at"],
+                )
+            else:
+                out.update(
+                    version=cand["shipped_version"],
+                    repo_commits=safe_json_loads(cand["repo_commits_json"], {}),
+                    story=cand["attacker_story"],
+                    checked=cand["already_checked"],
+                    new_evidence=cand["new_evidence"],
+                    chain_of=safe_json_loads(cand["chain_of_json"], []),
+                    created_at=cand["created_at"],
+                )
+                rep = self.store.report_for(int(cand["cand_id"]))
+                if rep is not None:
+                    out["report"] = {"title": rep["title"], "neon_verdict": rep["neon_verdict"], "operator_status": rep["operator_status"]}
+                if run is not None and str(run["role"]) == "final_gate":
+                    draft = self.store.get_draft(int(cand["cand_id"]))
+                    if draft is not None:
+                        out["draft_report"] = {"title": draft["title"], "markdown": draft["markdown"]}
         return out
 
     @staticmethod
@@ -347,8 +498,21 @@ class V7Ops:
     def _op_candidate_show(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         return self._op_candidate(run, {**payload, "action": "show"})
 
+    def _run_cap(self, run: dict[str, Any]) -> ProjectionContext:
+        cap = run.get("_cap")
+        if isinstance(cap, ProjectionContext):
+            return cap
+        role = str(run.get("role") or "")
+        return ProjectionContext(
+            run_id=str(run.get("run_id") or "") or None,
+            role=role or None,
+            wave_epoch=max(1, int(run.get("wave_epoch") or 1)),
+            cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
+            allowed_ops=ROLE_OPS.get(role, frozenset()),
+        )
+
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
+        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), cap=self._run_cap(run))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         web_ops = load_surface_module("web", "ops")
@@ -527,9 +691,11 @@ class V7Ops:
 
     # -------------------------------------------------------------------- prior
     def _op_prior(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        """Agent 3 or 4 records its own reading of the candidate it holds; only then does it see the earlier agents'
-        work, and the earlier proof is applied to its copy."""
-        workcopy = load_surface_module("code", "workcopy")
+        """Agent 3/4 (code) or verifier/final_gate (web) records its own reading of the candidate it holds;
+        only then does it see the earlier work (and for code roles, the earlier proof is applied to its copy)."""
+        t = self._target(run)
+        is_web = str(t["surface_type"]) in ("web", "mobile")
+        workcopy = None if is_web else load_surface_module("code", "workcopy")
 
         cand = self._own_candidate(run, payload.get("cand_id"))
         if cand is None:
@@ -549,21 +715,26 @@ class V7Ops:
             if stance == "real" and severity == "none":
                 return {"ok": False, "error": "--stance real needs a severity: if you can't name one, say --stance unsure"}
             if len(view) < 40 or len({w.lower() for w in re.findall(r"[\w./:-]{2,}", view)}) < 8:
-                return {"ok": False, "error": "--view: say what you found in the code (reachability, the shipped version, the impact) in a few sentences"}
+                return {"ok": False, "error": "--view: say what you found in the proof/code (reachability, impact, controls) in a few sentences"}
             self.store.add_prior(cand_id=cid, run=self.store.get_run(rid), stance=stance, severity=severity, view=view)
-            applied = self._apply_earlier_proof(run, cid, workcopy)
+            applied = (
+                "Your blind reading is recorded; hunter story, verdicts, and draft report are now unlocked."
+                if is_web
+                else self._apply_earlier_proof(run, cid, workcopy)
+            )
             self.store.append_event("prior", {"cand_id": cid, "role": role, "stance": stance, "severity": severity})
         else:
             applied = "Your reading was already recorded; the earlier work is below."
         out: dict[str, Any] = {"ok": True, "applied": applied, "candidate": self._candidate_view(cand, full=True, run=run)}
         draft = self.store.get_draft(cid)
-        if role == "tiebreaker" and draft is not None:
+        if role in ("tiebreaker", "final_gate") and draft is not None:
             path = self.notes_path(str(run["target_id"]), role) / f"report-{cid}.md"
             path.parent.mkdir(parents=True, exist_ok=True)
-            if first or not path.exists():  # later calls keep agent 4's edits
+            if first or not path.exists():  # later calls keep judge's edits
                 path.write_text(draft["markdown"], encoding="utf-8")
+            who = "Agent 3's" if role == "tiebreaker" else "The draft"
             out["draft"] = (
-                f"Agent 3's report is in {path}. Check it against your own reading and the code, edit it (wording, "
+                f"{who} report is in {path}. Check it against your own reading and raw evidence, edit it (wording, "
                 "severity, CVSS, CWE, anything wrong), and pass it with --report when you prove the candidate."
             )
         return out

@@ -391,7 +391,10 @@ def _launch_wave(
     state["wrapup_sent_for_run"] = None
     save_relay_state(shared, state)
 
-    run = orch.new_run(target_id, "web_deep", model_override=wave_model)
+    try:
+        run = orch.new_run(target_id, "web_deep", model_override=wave_model, wave_epoch=wave)
+    except TypeError:
+        run = orch.new_run(target_id, "web_deep", model_override=wave_model)
     state["waves"].append(
         {
             "wave": wave,

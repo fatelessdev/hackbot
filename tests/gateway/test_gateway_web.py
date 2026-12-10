@@ -433,6 +433,11 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
         )
     tok_deep = seed_run(store, run_id="run_d_cov", target_id=tid, role="web_deep")
     tok_fg = seed_run(store, run_id="run_fg_cov", target_id=tid, role="final_gate")
+    cid_obs = store.add_candidate(
+        target_id=tid, reporter=store.get_run("run_d_cov"), title="Obs strip check",
+        locations=["GET /v1/item"], shipped_version="live", attacker_story="flow_strip_1 and flow_strip_ctrl",
+    )
+    store.set_current_cand("run_fg_cov", cid_obs)
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
     obs_g = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_strip_1"})
     assert obs_g["ok"] is True and "flow_file_ref" not in obs_g["observation"]

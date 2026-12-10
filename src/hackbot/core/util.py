@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import secrets
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -57,9 +59,48 @@ def compute_scope_hash(scope_obj: Any) -> str:
     return sha256_text(canonical)
 
 
-def generate_cap_token() -> tuple[str, str]:
-    raw = "hb_" + secrets.token_urlsafe(32)
+def generate_cap_token(
+    *,
+    run_id: str | None = None,
+    role: str | None = None,
+    wave_epoch: int = 1,
+    cand_id: int | None = None,
+    allowed_ops: Iterable[str] | None = None,
+) -> tuple[str, str]:
+    """Mint a structured capability token (`hb_v2.<b64url(claims)>.<nonce>`) and its SHA-256 hash.
+
+    Tokens are always verified against `runs.cap_token_hash` in SQLite so claims cannot be forged
+    or altered without invalidating the hash lookup.
+    """
+    claims: dict[str, Any] = {
+        "run_id": run_id,
+        "role": role,
+        "wave_epoch": max(1, int(wave_epoch or 1)),
+        "cand_id": int(cand_id) if cand_id is not None else None,
+        "allowed_ops": sorted({str(op) for op in allowed_ops}) if allowed_ops is not None else None,
+    }
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(claims, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    nonce = secrets.token_urlsafe(24)
+    raw = f"hb_v2.{encoded}.{nonce}"
     return raw, hash_cap_token(raw)
+
+
+def parse_cap_token_claims(token: str | None) -> dict[str, Any] | None:
+    """Decode embedded claims from a structured `hb_v2.<b64url(claims)>.<nonce>` token, or None if plain."""
+    raw = (token or "").strip()
+    if not raw.startswith("hb_v2."):
+        return None
+    parts = raw.split(".", 2)
+    if len(parts) != 3 or not parts[1]:
+        return None
+    pad = "=" * (-len(parts[1]) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode((parts[1] + pad).encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def hash_cap_token(token: str) -> str:

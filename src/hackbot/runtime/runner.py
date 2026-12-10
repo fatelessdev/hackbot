@@ -47,9 +47,20 @@ WEB_COVERAGE_HOOK_TIMEOUT_S = 30  # soft web coverage reads SQLite + shared/js/
 PRECOMPACT_HOOK_TIMEOUT_S = 15
 
 
-def precompact_hook_command(cfg: HackbotConfig, target_id: str) -> str:
+def precompact_hook_command(
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    role: str | None = None,
+    wave_epoch: int = 1,
+) -> str:
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
-    return shlex.join(["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id])
+    cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
+    if role:
+        cmd.extend(["--role", role])
+    if int(wave_epoch or 1) > 1:
+        cmd.extend(["--wave-epoch", str(int(wave_epoch))])
+    return shlex.join(cmd)
 
 
 def infer_model_family(model_id: str) -> str:
@@ -143,11 +154,30 @@ class Launcher:
             raise KeyError(f"target {target_id} not found")
         driver_for(str(t["surface_type"])).prepare(self.cfg, self.store, target_id)
 
-    def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
-        token, token_hash = generate_cap_token()
+    def new_run(
+        self,
+        target_id: str,
+        role: str,
+        harness: str,
+        model: str,
+        *,
+        wave_epoch: int = 1,
+        cand_id: int | None = None,
+    ) -> tuple[Any, str]:
+        from hackbot.gateway.ops import ROLE_OPS
+
+        rid = new_ulid("run_")
+        epoch = max(1, int(wave_epoch or 1))
+        token, token_hash = generate_cap_token(
+            run_id=rid,
+            role=role,
+            wave_epoch=epoch,
+            cand_id=cand_id,
+            allowed_ops=ROLE_OPS.get(role),
+        )
         now = utc_now_iso()
         run = Run(
-            run_id=new_ulid("run_"),
+            run_id=rid,
             target_id=target_id,
             role=role,
             harness=harness,
@@ -157,6 +187,8 @@ class Launcher:
             last_progress_at=now,
             started_at=now,
             cap_token_hash=token_hash,
+            current_cand_id=cand_id,
+            wave_epoch=epoch,
         )
         self.store.insert_run(run)
         return self.store.get_run(run.run_id), token
@@ -165,10 +197,12 @@ class Launcher:
         """Starts the run's session with its first message; returns the chat id."""
         t = self.store.get_target(str(run["target_id"]))
         role, tid = str(run["role"]), str(run["target_id"])
-        brief = self.store.compile_target_brief(tid)
+        wave_epoch = max(1, int(run["wave_epoch"] or 1)) if "wave_epoch" in run.keys() else 1
+        brief = self.store.compile_target_brief(tid, role=role, wave_epoch=wave_epoch)
         shared = Path(str(t["shared_folder"]))
         title = f"[Hackbot] {TITLES[role]} {tid}"
         reasoning = self.cfg.reasoning_for(role)
+        is_web_surface = str(t["surface_type"]) in ("web", "mobile")
         if role == "scout_lead":
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief,
@@ -185,7 +219,10 @@ class Launcher:
                 hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
-            opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
+            opts["droidSession"]["hbPreCompactHook"] = {
+                "command": precompact_hook_command(self.cfg, tid, role=role, wave_epoch=wave_epoch),
+                "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+            }
             res = await self.ipc.launch_workstream(
                 project_id=None,
                 cwd=str(t["source_path"]),
@@ -204,25 +241,16 @@ class Launcher:
             chat_id = str(res.get("chatId") or "")
             # The gateway tells the lead from its subagents by this id, so it must be known before the lead's first call.
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=str(res.get("sessionId") or "") or None, session_title=title)
-        elif on_host(str(run["harness"])):
-            is_web = str(t["surface_type"]) in ("web", "mobile")
-            work = None if is_web else work_path(self.cfg, tid, role)
+        elif on_host(str(run["harness"])) and not is_web_surface:
+            work = work_path(self.cfg, tid, role)
             notes = notes_path(self.cfg, tid, role)
-            if work is not None:
-                work.mkdir(parents=True, exist_ok=True)
+            work.mkdir(parents=True, exist_ok=True)
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
             write_token_file(token_file(self.cfg, tid, role, str(run["run_id"])), token)
             text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 inline_skills=True,
             )
-            if role == "final_gate" and is_web and run["current_cand_id"] is not None:
-                cand = self.store.get_candidate(int(run["current_cand_id"]))
-                if cand is not None:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                        self.store, self.cfg, tid, cand, run
-                    )
             host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
             res = await self.ipc.create_chat(
                 None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,
@@ -272,7 +300,17 @@ class Launcher:
                         pol, policy_file=policy_file if policy_file.is_file() else None
                     )
             drv = driver_for(str(t["surface_type"]))
-            sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
+            if is_web_surface:
+                sandbox = drv.role_sandbox(
+                    self.cfg,
+                    self.store,
+                    tid,
+                    role,
+                    run_id=str(run["run_id"]),
+                    cap_token=token,
+                )
+            else:
+                sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
             if role_opts.get("allow_live_web_tools") is False:
                 # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
                 sandbox["allowNetwork"] = False
@@ -317,7 +355,10 @@ class Launcher:
                     if attach_web_stop_hook
                     else None
                 ),
-                hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
+                hb_pre_compact_hook={
+                    "command": precompact_hook_command(self.cfg, tid, role=role, wave_epoch=wave_epoch),
+                    "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
+                },
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )
             # The notes folder always exists and is writable; the work folder is replaced before each candidate.

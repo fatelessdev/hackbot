@@ -12,11 +12,21 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
-from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
+from hackbot.core.models import (
+    ActorObject,
+    Fact,
+    Observation,
+    Program,
+    ProjectionContext,
+    Run,
+    SessionRecord,
+    Target,
+)
+from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
+POLICY_ONLY_FACT_ROLES: frozenset[str] = frozenset({"final_gate", "jury", "verifier"})
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
@@ -107,7 +117,8 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    wave_epoch INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -141,7 +152,17 @@ CREATE TABLE IF NOT EXISTS observations (
     flow_file_ref TEXT NOT NULL,
     entities_json TEXT NOT NULL DEFAULT '{}',
     scope_status TEXT NOT NULL,
-    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
+    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1)),
+    run_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS actor_leases (
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    actor_profile TEXT NOT NULL,
+    owner_run_id TEXT NOT NULL REFERENCES runs(run_id),
+    fencing_token INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (target_id, actor_profile)
 );
 
 CREATE TABLE IF NOT EXISTS actor_objects (
@@ -166,7 +187,8 @@ CREATE TABLE IF NOT EXISTS facts (
     summary TEXT NOT NULL,
     proof_flow_id TEXT REFERENCES observations(flow_id),
     superseded_by TEXT REFERENCES facts(fact_id),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    wave_epoch INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -318,6 +340,22 @@ CREATE TABLE IF NOT EXISTS workflows (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS oracle_replays (
+    replay_id TEXT PRIMARY KEY,
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    run_id TEXT REFERENCES runs(run_id),
+    cand_id INTEGER REFERENCES candidates(cand_id),
+    fact_id TEXT REFERENCES facts(fact_id),
+    parent_flow_id TEXT NOT NULL REFERENCES observations(flow_id),
+    replay_flow_id TEXT NOT NULL REFERENCES observations(flow_id),
+    spec_json TEXT NOT NULL,
+    parent_status INTEGER NOT NULL,
+    replay_status INTEGER NOT NULL,
+    body_diff_json TEXT NOT NULL DEFAULT '{}',
+    refuted INTEGER NOT NULL DEFAULT 0 CHECK (refuted IN (0,1)),
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
@@ -327,6 +365,7 @@ CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_probe ON oob_hits(probe_id);
 CREATE INDEX IF NOT EXISTS idx_workflows_target ON workflows(target_id);
+CREATE INDEX IF NOT EXISTS idx_oracle_replays_target ON oracle_replays(target_id, cand_id, fact_id);
 """
 
 
@@ -473,6 +512,13 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+            "observations": [
+                ("run_id", "TEXT"),
+            ],
+            "facts": [
+                ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -796,12 +842,12 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, status, last_progress_at, started_at, ended_at, wave_epoch
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at, :wave_epoch
             )
             """,
             asdict(r),
@@ -1321,8 +1367,46 @@ class HuntStore:
     def list_workflows(self, target_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM workflows WHERE target_id=? ORDER BY updated_at DESC", (target_id,))
 
-    def compact_brief(self, target_id: str, *, max_lines: int = 55) -> str:
+    @staticmethod
+    def _resolve_projection(
+        cap: ProjectionContext | None = None,
+        *,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+    ) -> tuple[str | None, int]:
+        eff_role = str(role if role is not None else (cap.role if cap is not None else "") or "").strip() or None
+        raw_epoch = wave_epoch if wave_epoch is not None else (cap.wave_epoch if cap is not None else 1)
+        eff_epoch = max(1, int(raw_epoch or 1))
+        return eff_role, eff_epoch
+
+    @classmethod
+    def _fact_projection_sql(
+        cls,
+        alias: str = "",
+        *,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+    ) -> tuple[str, list[Any]]:
+        eff_role, eff_epoch = cls._resolve_projection(cap, role=role, wave_epoch=wave_epoch)
+        prefix = f"{alias}." if alias else ""
+        if eff_role in POLICY_ONLY_FACT_ROLES:
+            return f" AND {prefix}fact_kind = 'policy'", []
+        if eff_epoch >= 2:
+            return f" AND NOT ({prefix}fact_kind IN ('ruled_out', 'gate') AND COALESCE({prefix}wave_epoch, 1) < ?)", [eff_epoch]
+        return "", []
+
+    def compact_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 55,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+    ) -> str:
         """<= 55-line durable SQLite state snapshot for Droid `PreCompact` hook (`hb compact-brief`)."""
+        eff_role, eff_epoch = self._resolve_projection(cap, role=role, wave_epoch=wave_epoch)
         t = self.get_target(target_id)
         if t is None:
             return f"TARGET: {target_id} (not found)"
@@ -1452,16 +1536,17 @@ class HuntStore:
                 + ", ".join(f"{r['method']} {r['path_shape']}->{r['status']}({r['c']}x)" for r in rep_err)
             )
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+        fact_proj_sql, fact_proj_args = self._fact_projection_sql(cap=cap, role=eff_role, wave_epoch=eff_epoch)
         facts = self._all(
-            """
+            f"""
             SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
+            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL{fact_proj_sql}
             ORDER BY CASE fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
                                     WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
                      created_at DESC
             LIMIT 18
             """,
-            (t["program_id"], target_id),
+            [t["program_id"], target_id, *fact_proj_args],
         )
         ruled_out_blob = "\n".join(
             str(f["summary"] or "").upper() for f in facts if str(f["fact_kind"]) == "ruled_out"
@@ -1518,7 +1603,7 @@ class HuntStore:
         for sm in steer_msgs[-3:]:
             if len(lines) < max_lines - 1:
                 lines.append("OPERATOR_STEER: " + sm)
-        if shared_dir is not None:
+        if shared_dir is not None and eff_role not in POLICY_ONLY_FACT_ROLES:
             prim_file = shared_dir / "primitives.md"
             if prim_file.is_file():
                 _invalid_markers = ("INVALIDATED", "SUPERSEDED", "DECOY", "RETRACTED", "FALSE_POSITIVE")
@@ -1611,17 +1696,205 @@ class HuntStore:
         row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
         return int(row["cnt"]) if row else 0
 
+    # ------------------------------------------------- actor leases
+    def get_actor_lease(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
+        norm = validate_actor_profile(actor_profile)
+        return self._one(
+            "SELECT * FROM actor_leases WHERE target_id=? AND lower(actor_profile)=?",
+            (target_id, norm),
+        )
+
+    def acquire_actor_lease(
+        self,
+        target_id: str,
+        actor_profile: str,
+        owner_run_id: str,
+        *,
+        ttl_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        """Acquire or renew a per-run exclusive lease on `(target_id, actor_profile)`.
+
+        Succeeds if unleased, expired, owned by *owner_run_id*, or previously held by an inactive run.
+        Refuses with `ok=False` if another active run holds an unexpired lease.
+        """
+        norm = validate_actor_profile(actor_profile)
+        now = utc_now_iso()
+        now_dt = parse_iso_ts(now)
+        expires_at = utc_now_iso(max(1, int(ttl_seconds)))
+        with self.conn:
+            cur = self._one(
+                "SELECT * FROM actor_leases WHERE target_id=? AND lower(actor_profile)=?",
+                (target_id, norm),
+            )
+            if cur is not None:
+                cur_owner = str(cur["owner_run_id"])
+                cur_exp = str(cur["expires_at"])
+                cur_token = int(cur["fencing_token"] or 1)
+                if cur_owner == owner_run_id:
+                    new_token = cur_token + 1
+                    self.conn.execute(
+                        "UPDATE actor_leases SET fencing_token=?, expires_at=? WHERE target_id=? AND lower(actor_profile)=?",
+                        (new_token, expires_at, target_id, norm),
+                    )
+                    return {
+                        "ok": True,
+                        "target_id": target_id,
+                        "actor_profile": norm,
+                        "owner_run_id": owner_run_id,
+                        "fencing_token": new_token,
+                        "expires_at": expires_at,
+                    }
+                owner_row = self.get_run(cur_owner)
+                owner_active = owner_row is not None and str(owner_row["status"]) in ("queued", "running")
+                try:
+                    expired = parse_iso_ts(cur_exp) <= now_dt
+                except ValueError:
+                    expired = True
+                if owner_active and not expired:
+                    return {
+                        "ok": False,
+                        "error": f"actor_lease_denied: actor {norm!r} is leased by {cur_owner} until {cur_exp}",
+                        "owner_run_id": cur_owner,
+                        "fencing_token": cur_token,
+                        "expires_at": cur_exp,
+                    }
+                new_token = cur_token + 1
+                self.conn.execute(
+                    "UPDATE actor_leases SET owner_run_id=?, fencing_token=?, expires_at=? WHERE target_id=? AND lower(actor_profile)=?",
+                    (owner_run_id, new_token, expires_at, target_id, norm),
+                )
+                return {
+                    "ok": True,
+                    "target_id": target_id,
+                    "actor_profile": norm,
+                    "owner_run_id": owner_run_id,
+                    "fencing_token": new_token,
+                    "expires_at": expires_at,
+                }
+            self.conn.execute(
+                "INSERT INTO actor_leases(target_id, actor_profile, owner_run_id, fencing_token, expires_at) VALUES (?,?,?,?,?)",
+                (target_id, norm, owner_run_id, 1, expires_at),
+            )
+            return {
+                "ok": True,
+                "target_id": target_id,
+                "actor_profile": norm,
+                "owner_run_id": owner_run_id,
+                "fencing_token": 1,
+                "expires_at": expires_at,
+            }
+
+    def release_actor_lease(self, target_id: str, actor_profile: str, owner_run_id: str) -> bool:
+        norm = validate_actor_profile(actor_profile)
+        cur = self.conn.execute(
+            "DELETE FROM actor_leases WHERE target_id=? AND lower(actor_profile)=? AND owner_run_id=?",
+            (target_id, norm, owner_run_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def release_run_leases(self, owner_run_id: str) -> int:
+        cur = self.conn.execute("DELETE FROM actor_leases WHERE owner_run_id=?", (owner_run_id,))
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    # ------------------------------------------------- oracle replays
+    def insert_oracle_replay(
+        self,
+        *,
+        replay_id: str,
+        target_id: str,
+        run_id: str | None,
+        cand_id: int | None,
+        fact_id: str | None,
+        parent_flow_id: str,
+        replay_flow_id: str,
+        spec_json: str,
+        parent_status: int,
+        replay_status: int,
+        body_diff_json: str,
+        refuted: bool = False,
+        created_at: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO oracle_replays(
+                replay_id, target_id, run_id, cand_id, fact_id, parent_flow_id, replay_flow_id,
+                spec_json, parent_status, replay_status, body_diff_json, refuted, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                replay_id,
+                target_id,
+                run_id,
+                cand_id,
+                fact_id,
+                parent_flow_id,
+                replay_flow_id,
+                spec_json,
+                int(parent_status),
+                int(replay_status),
+                body_diff_json,
+                1 if refuted else 0,
+                created_at or utc_now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def count_oracle_replays(
+        self,
+        target_id: str,
+        *,
+        cand_id: int | None = None,
+        fact_id: str | None = None,
+        run_id: str | None = None,
+    ) -> int:
+        sql = "SELECT COUNT(*) AS cnt FROM oracle_replays WHERE target_id=?"
+        args: list[Any] = [target_id]
+        if cand_id is not None:
+            sql += " AND cand_id=?"
+            args.append(int(cand_id))
+        elif fact_id is not None:
+            sql += " AND fact_id=?"
+            args.append(fact_id)
+        elif run_id is not None:
+            sql += " AND run_id=?"
+            args.append(run_id)
+        row = self._one(sql, args)
+        return int(row["cnt"]) if row else 0
+
+    def list_oracle_replays(
+        self,
+        target_id: str,
+        *,
+        cand_id: int | None = None,
+        fact_id: str | None = None,
+        run_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM oracle_replays WHERE target_id=?"
+        args: list[Any] = [target_id]
+        if cand_id is not None:
+            sql += " AND cand_id=?"
+            args.append(int(cand_id))
+        if fact_id is not None:
+            sql += " AND fact_id=?"
+            args.append(fact_id)
+        if run_id is not None:
+            sql += " AND run_id=?"
+            args.append(run_id)
+        return self._all(sql + " ORDER BY created_at ASC", args)
+
     def insert_observation(self, obs: Observation) -> None:
         self.conn.execute(
             """
             INSERT INTO observations(
                 flow_id, ts, target_id, actor_profile, host, method, path_shape,
                 status, content_type, body_hash, body_len, flow_file_ref,
-                entities_json, scope_status, unreliable
+                entities_json, scope_status, unreliable, run_id
             ) VALUES (
                 :flow_id, :ts, :target_id, :actor_profile, :host, :method, :path_shape,
                 :status, :content_type, :body_hash, :body_len, :flow_file_ref,
-                :entities_json, :scope_status, :unreliable
+                :entities_json, :scope_status, :unreliable, :run_id
             )
             """,
             asdict(obs),
@@ -1671,10 +1944,10 @@ class HuntStore:
             """
             INSERT INTO facts(
                 fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                proof_flow_id, superseded_by, created_at
+                proof_flow_id, superseded_by, created_at, wave_epoch
             ) VALUES (
                 :fact_id, :program_id, :target_id, :commit_sha, :fact_kind, :summary,
-                :proof_flow_id, :superseded_by, :created_at
+                :proof_flow_id, :superseded_by, :created_at, :wave_epoch
             )
             """,
             asdict(fact),
@@ -1686,14 +1959,26 @@ class HuntStore:
         self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
         self.conn.commit()
 
-    def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
+    def search_facts(
+        self,
+        query: str,
+        *,
+        program_id: str | None = None,
+        limit: int = 20,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+    ) -> list[sqlite3.Row]:
         q = (query or "").strip()
         if not q or q == "*":
+            proj_sql, proj_args = self._fact_projection_sql(cap=cap, role=role, wave_epoch=wave_epoch)
             sql = "SELECT * FROM facts WHERE superseded_by IS NULL"
             args: list[Any] = []
             if program_id is not None:
                 sql += " AND program_id=?"
                 args.append(program_id)
+            sql += proj_sql
+            args.extend(proj_args)
             sql += " ORDER BY created_at DESC LIMIT ?"
             args.append(limit)
             return self._all(sql, args)
@@ -1709,6 +1994,7 @@ class HuntStore:
                 tokens.append(tok)
         fts_q = " ".join(tokens)
 
+        proj_sql, proj_args = self._fact_projection_sql("f", cap=cap, role=role, wave_epoch=wave_epoch)
         sql = """
             SELECT f.* FROM facts_fts fts
             JOIN facts f ON f.fact_id = fts.fact_id
@@ -1718,6 +2004,8 @@ class HuntStore:
         if program_id is not None:
             sql += " AND f.program_id=?"
             args.append(program_id)
+        sql += proj_sql
+        args.extend(proj_args)
         sql += " ORDER BY bm25(facts_fts), f.created_at DESC LIMIT ?"
         args.append(limit)
         try:
@@ -1726,7 +2014,15 @@ class HuntStore:
             fallback_args = ['"' + q.replace('"', '""') + '"', *args[1:]]
             return self._all(sql, fallback_args)
 
-    def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
+    def compile_target_brief(
+        self,
+        target_id: str,
+        *,
+        max_lines: int = 50,
+        cap: ProjectionContext | None = None,
+        role: str | None = None,
+        wave_epoch: int | None = None,
+    ) -> list[str]:
         """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
         if not t:
@@ -1741,16 +2037,17 @@ class HuntStore:
         shas = safe_json_loads(t["commit_shas_json"], {})
         if shas:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
+        proj_sql, proj_args = self._fact_projection_sql(cap=cap, role=role, wave_epoch=wave_epoch)
         rows = self._all(
-            """
+            f"""
             SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
+            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL{proj_sql}
             ORDER BY CASE fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
                                     WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
                      created_at DESC
             LIMIT 30
             """,
-            (t["program_id"], target_id),
+            [t["program_id"], target_id, *proj_args],
         )
         for r in rows:
             if len(lines) >= max_lines - 4:

@@ -345,9 +345,10 @@ class Orchestrator:
         *,
         replacing: Any = None,
         model_override: tuple[str, str] | None = None,
+        wave_epoch: int = 1,
     ) -> Any:
         harness, model = model_override if model_override is not None else self.model_for(target_id, role, replacing=replacing)
-        run, token = self.launcher.new_run(target_id, role, harness, model)
+        run, token = self.launcher.new_run(target_id, role, harness, model, wave_epoch=wave_epoch)
         self.tokens[str(run["run_id"])] = token
         self.outbox.append(("start", str(run["run_id"]), ""))
         return run

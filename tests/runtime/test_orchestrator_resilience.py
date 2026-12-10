@@ -163,13 +163,17 @@ def test_5_per_run_id_final_gate_token_isolation_and_airgap_droid_shield_false(s
     r2, tok2 = launcher.new_run("tgt_web_fg", "final_gate", "agy", "gemini-4-neon-high")
     asyncio.run(launcher.launch(r1, tok1))
     asyncio.run(launcher.launch(r2, tok2))
-    # Each final_gate run gets its own run-isolated `.hb-token` directory (no cross-target/cross-run clobber!)
-    d1 = tmp_cfg.work_dir / "tgt_web_fg" / "final_gate" / str(r1["run_id"]) / ".hb-token"
-    d2 = tmp_cfg.work_dir / "tgt_web_fg" / "final_gate" / str(r2["run_id"]) / ".hb-token"
-    assert d1.is_file() and d2.is_file() and d1 != d2
-    assert stat.S_IMODE(d1.stat().st_mode) == 0o600
-    assert hash_cap_token(d1.read_text()) == r1["cap_token_hash"]
-    assert hash_cap_token(d2.read_text()) == r2["cap_token_hash"]
+    # Web final_gate launches inside bwrap (never host full-access) with per-run isolated capability tokens
+    chats = list(daemon.chats.values())
+    assert len(chats) == 2
+    for call, run_row, tok in zip(chats, (r1, r2), (tok1, tok2)):
+        assert call.get("access") != "full-access"
+        ds_call = call.get("droid_session") or {}
+        sb = ds_call.get("hbSandbox") or {}
+        assert sb.get("allowNetwork") is False
+        assert hash_cap_token(str(ds_call.get("hbCapToken") or "")) == run_row["cap_token_hash"]
+        assert str(shared) not in list(sb.get("readOnlyRoots") or [])
+    assert not (tmp_cfg.work_dir / "tgt_web_fg" / "final_gate" / str(r1["run_id"]) / ".hb-token").exists()
 
 
 def test_6_paused_with_zero_active_runs_skips_list_sessions_and_lazy_web_spawn(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:

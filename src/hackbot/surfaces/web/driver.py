@@ -269,7 +269,16 @@ class WebSurfaceDriver:
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        *,
+        run_id: str | None = None,
+        cap_token: str | None = None,
+    ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
@@ -294,7 +303,13 @@ class WebSurfaceDriver:
         if live_web_role and pjson.is_file():
             pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
             if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                out["proxyUrl"] = str(pdata["proxy_url"])
+                raw_proxy_url = str(pdata["proxy_url"])
+                if run_id and "://" in raw_proxy_url and "@" not in raw_proxy_url:
+                    scheme, rest = raw_proxy_url.split("://", 1)
+                    cred = f"{run_id}:{cap_token}" if cap_token else run_id
+                    out["proxyUrl"] = f"{scheme}://{cred}@{rest}"
+                else:
+                    out["proxyUrl"] = raw_proxy_url
                 if pdata.get("ca_bundle"):
                     out["proxyCaFile"] = str(pdata["ca_bundle"])
                 if pdata.get("allow_local_fixture_scope"):
@@ -318,8 +333,8 @@ class WebSurfaceDriver:
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
-            out["readOnlyRoots"] = [shared]
+            # Verifier / Jury / Final Gate: zero-trust isolation — NO shared/ mount.
+            out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         return out
 
