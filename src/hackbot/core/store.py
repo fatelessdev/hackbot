@@ -194,7 +194,8 @@ CREATE TABLE IF NOT EXISTS observations (
     flow_file_ref TEXT NOT NULL,
     entities_json TEXT NOT NULL DEFAULT '{}',
     scope_status TEXT NOT NULL,
-    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
+    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1)),
+    run_id TEXT REFERENCES runs(run_id)
 );
 
 CREATE TABLE IF NOT EXISTS actor_objects (
@@ -573,7 +574,8 @@ class HuntStore:
         self._upgrade_reports_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
-        self._add_columns()  # after every table rebuild: the facts rebuild copies a fixed column list via SELECT *
+        self._add_columns()  # after every table rebuild
+        self._ensure_migration_indexes()
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_program_actor ON sessions(program_id, actor_profile)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_objects_program_actor ON actor_objects(program_id, actor)")
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -605,6 +607,9 @@ class HuntStore:
                 ("nudged_cand_id", "INTEGER"),
                 ("watchdog_state_json", "TEXT"),
                 ("wave", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+            "observations": [
+                ("run_id", "TEXT REFERENCES runs(run_id)"),
             ],
             "facts": [
                 ("run_id", "TEXT REFERENCES runs(run_id)"),
@@ -639,10 +644,13 @@ class HuntStore:
         ddl = str(row[0] or "")
         if "fact_kind IN (" not in ddl:
             return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(facts)")}
+        run_id_expr = "run_id" if "run_id" in cols else "NULL"
+        wave_expr = "wave" if "wave" in cols else "1"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             self.conn.executescript(
-                """
+                f"""
                 BEGIN IMMEDIATE;
                 DROP TRIGGER IF EXISTS facts_ai;
                 DROP TRIGGER IF EXISTS facts_ad;
@@ -656,9 +664,17 @@ class HuntStore:
                     summary TEXT NOT NULL,
                     proof_flow_id TEXT REFERENCES observations(flow_id),
                     superseded_by TEXT REFERENCES facts(fact_id),
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    run_id TEXT REFERENCES runs(run_id),
+                    wave INTEGER NOT NULL DEFAULT 1
                 );
-                INSERT INTO facts__v8_kinds SELECT * FROM facts;
+                INSERT INTO facts__v8_kinds(
+                    fact_id, program_id, target_id, commit_sha, fact_kind, summary,
+                    proof_flow_id, superseded_by, created_at, run_id, wave
+                )
+                SELECT fact_id, program_id, target_id, commit_sha, fact_kind, summary,
+                       proof_flow_id, superseded_by, created_at, {run_id_expr}, {wave_expr}
+                FROM facts;
                 DROP TABLE facts;
                 ALTER TABLE facts__v8_kinds RENAME TO facts;
                 INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
@@ -681,6 +697,11 @@ class HuntStore:
             )
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _ensure_migration_indexes(self) -> None:
+        """Create indexes on migrated columns after `_add_columns` and table rebuilds."""
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_target_run_ts ON observations(target_id, run_id, ts)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_target_run_ts ON facts(target_id, run_id, created_at)")
 
     def _upgrade_candidates_status_constraint(self) -> None:
         """Rebuild legacy `candidates` tables missing `'held'` in the status CHECK constraint."""
@@ -1295,6 +1316,12 @@ class HuntStore:
         vals.append(run_id)
         self.conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE run_id=?", vals)
         self.conn.commit()
+
+    def set_run_watchdog_state(self, run_id: str, state: dict[str, Any]) -> None:
+        """Atomically persist the run-scoped watchdog state machine JSON into `runs.watchdog_state_json`."""
+        payload = safe_json_dumps(state)
+        with self.conn:
+            self.conn.execute("UPDATE runs SET watchdog_state_json=? WHERE run_id=?", (payload, run_id))
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
@@ -2318,11 +2345,11 @@ class HuntStore:
             INSERT INTO observations(
                 flow_id, ts, target_id, actor_profile, host, method, path_shape,
                 status, content_type, body_hash, body_len, flow_file_ref,
-                entities_json, scope_status, unreliable
+                entities_json, scope_status, unreliable, run_id
             ) VALUES (
                 :flow_id, :ts, :target_id, :actor_profile, :host, :method, :path_shape,
                 :status, :content_type, :body_hash, :body_len, :flow_file_ref,
-                :entities_json, :scope_status, :unreliable
+                :entities_json, :scope_status, :unreliable, :run_id
             )
             """,
             {**asdict(obs), "method": str(obs.method or "").upper()},

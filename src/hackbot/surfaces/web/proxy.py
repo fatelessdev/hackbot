@@ -663,6 +663,7 @@ class WebScopeProxy:
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
         upstream_verify_tls: bool = True,
+        run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
     ) -> None:
         from hackbot.gateway.server import RateAndWafGuard
@@ -670,6 +671,7 @@ class WebScopeProxy:
         self.store = store
         self.cfg = cfg
         self.target_id = target_id
+        self.run_id = run_id
         self.host = host
         self.requested_port = port
         self.allow_local_fixture_scope = allow_local_fixture_scope
@@ -831,6 +833,8 @@ class WebScopeProxy:
             if low == "x-hb-actor":
                 actor = v.strip() or "direct"
                 continue
+            if low == "x-hb-run-id":
+                continue
             if low == "accept-encoding":
                 if not preserve_ws_headers:
                     out["Accept-Encoding"] = _normalize_accept_encoding(v)
@@ -987,6 +991,26 @@ class WebScopeProxy:
         except Exception:
             pass
 
+    def _resolve_request_run_id(self, incoming: list[tuple[str, str]]) -> str | None:
+        for k, v in incoming:
+            if k.lower() == "x-hb-run-id":
+                cand = v.strip()
+                if cand:
+                    return cand
+        if self.run_id:
+            return self.run_id
+        try:
+            rows = self.store.conn.execute(
+                "SELECT run_id FROM runs WHERE target_id = ? AND status = 'running' "
+                "AND role IN ('cartographer', 'web_broad', 'web_deep', 'chainer')",
+                (self.target_id,),
+            ).fetchall()
+            if len(rows) == 1:
+                return str(rows[0]["run_id"])
+        except Exception:
+            pass
+        return None
+
     def _persist_flow(
         self,
         *,
@@ -999,6 +1023,7 @@ class WebScopeProxy:
         resp_headers: dict[str, str],
         resp_body: bytes,
         auth_override: bool = False,
+        run_id: str | None = None,
         flow_id: str | None = None,
         extra_flow_fields: dict[str, Any] | None = None,
     ) -> tuple[str, list[str], dict[str, list[str]] | None]:
@@ -1117,6 +1142,7 @@ class WebScopeProxy:
             entities_json=json.dumps(entities_obj, ensure_ascii=True),
             flow_file_ref=str(fpath),
             scope_status="in_scope",
+            run_id=run_id,
         )
         self.store.insert_observation(obs)
         # Passively harvest resource IDs returned in named authenticated 2xx JSON responses into `actor_objects`
@@ -1416,6 +1442,7 @@ class WebScopeProxy:
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
+        req_run_id = self._resolve_request_run_id(headers)
         flow_id, markers, delta = self._persist_flow(
             actor=actor,
             method=method,
@@ -1426,6 +1453,7 @@ class WebScopeProxy:
             resp_headers=resp_hdrs,
             resp_body=resp_body,
             auth_override=has_auth_override,
+            run_id=req_run_id,
         )
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!
