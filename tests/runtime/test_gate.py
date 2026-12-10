@@ -151,6 +151,35 @@ def test_the_operators_buttons(store: HuntStore, tmp_cfg: HackbotConfig) -> None
     store.set_operator_status(rid, "auto_submitted_neon")
     with pytest.raises(ValueError, match="already filed"):
         filer.operator_action(rid, "dismiss")
+    with pytest.raises(ValueError, match="already filed"):
+        filer.operator_action(rid, "reopen")
+
+
+def test_reopen_restores_pending_clears_auto_submit_after_and_blocks_invalid_states(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    rid = _report(store, minutes=10)
+    filer = gate.Filer(store, tmp_cfg, submitter=FakeSubmitter())  # type: ignore[arg-type]
+    assert store.get_report(rid)["auto_submit_after"] is not None
+
+    with pytest.raises(ValueError, match="cannot be reopened"):
+        filer.operator_action(rid, "reopen")
+
+    filer.operator_action(rid, "approve")
+    assert store.get_report(rid)["operator_status"] == "approved"
+    res = filer.operator_action(rid, "reopen")
+    assert res == {"report_id": rid, "operator_status": "pending"}
+    rep = store.get_report(rid)
+    assert rep["operator_status"] == "pending" and rep["auto_submit_after"] is None
+    assert filer.due(rep) is False  # cleared auto_submit_after prevents silent auto-submit
+
+    # Also allowed from dismissed
+    store.conn.execute("UPDATE reports SET auto_submit_after=? WHERE report_id=?", (utc_now_iso(-5), rid))
+    store.conn.commit()
+    filer.operator_action(rid, "dismiss", note="oops")
+    res2 = filer.operator_action(rid, "reopen")
+    assert res2 == {"report_id": rid, "operator_status": "pending"}
+    assert store.get_report(rid)["auto_submit_after"] is None
 
 
 # ---------------------------------------------------------------- CLI

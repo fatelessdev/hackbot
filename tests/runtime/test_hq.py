@@ -173,3 +173,230 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["proof_flows"] == ["flow_p1"]
     assert v["web_proof"]["oob_hits"] == ["hit_1"]
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
+
+
+def test_candidate_row_exposes_severity_from_report_or_proved_verdict(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, severity="high")
+    rep_cid = int(store.get_report(rid)["cand_id"])
+    scout = store.get_run("run_scout")
+    cid_no_rep = store.add_candidate(
+        target_id=TID,
+        reporter=scout,
+        title="Proved without report yet",
+        locations=["src/b.rs:10"],
+        shipped_version="v1",
+        attacker_story="s",
+    )
+    store.add_verdict(
+        cand_id=cid_no_rep,
+        run=store.get_run("run_prover"),
+        verdict="proved",
+        reason="proved",
+        severity="critical",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        cwe="CWE-89",
+    )
+    cid_unproved = store.add_candidate(
+        target_id=TID,
+        reporter=scout,
+        title="No verdict yet",
+        locations=["src/c.rs:2"],
+        shipped_version="v1",
+        attacker_story="s",
+    )
+    td = hq.target_detail(store, TID)
+    by_id = {c["id"]: c for c in td["candidates"]}
+    assert by_id[rep_cid]["severity"] == "high"
+    assert by_id[cid_no_rep]["severity"] == "critical"
+    assert by_id[cid_unproved]["severity"] == ""
+
+
+def test_reopen_supersedes_dismissal_fact_and_clears_auto_submit(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, minutes=10)
+    cand = int(store.get_report(rid)["cand_id"])
+    hq.decide(store, tmp_cfg, cand, "dismiss", "False alarm on staging")
+    assert "False alarm on staging" in "\n".join(store.compile_target_brief(TID))
+
+    reopened = hq.decide(store, tmp_cfg, cand, "reopen")
+    assert reopened["ok"] is True
+    assert reopened["operator_status"] == "pending"
+    assert reopened["superseded_facts"] == 1
+    assert store.get_report(rid)["auto_submit_after"] is None
+    assert "False alarm on staging" not in "\n".join(store.compile_target_brief(TID))
+
+
+def test_bulk_decide_updates_reported_and_unreported_and_skips_auto_submitted(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    rid = _report(store)
+    rep_cid = int(store.get_report(rid)["cand_id"])
+    ids = _more_candidates(store)
+    res_hold = hq.bulk_decide(store, tmp_cfg, [rep_cid, ids["waiting"]], "hold")
+    assert res_hold["ok"] is True
+    assert set(res_hold["updated"]) == {rep_cid, ids["waiting"]}
+    assert res_hold["skipped"] == []
+    assert store.get_report(rid)["operator_status"] == "held"
+    assert store.get_candidate(ids["waiting"])["status"] == "held"
+
+    # Bulk dismiss with shared reason
+    res_dis = hq.bulk_decide(store, tmp_cfg, [rep_cid, ids["unproved"]], "dismiss", reason="Out of scope in v2")
+    assert set(res_dis["updated"]) == {rep_cid, ids["unproved"]}
+    brief = "\n".join(store.compile_target_brief(TID))
+    assert "Out of scope in v2" in brief
+
+    # auto_submitted_neon stays immutable and is reported in skipped
+    store.set_operator_status(rid, "auto_submitted_neon")
+    res_imm = hq.bulk_decide(store, tmp_cfg, [rep_cid, 999999], "hold")
+    assert res_imm["updated"] == []
+    assert len(res_imm["skipped"]) == 2
+
+
+def test_edit_report_and_approve_redact_secrets_and_home_paths(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    secret_home = f"{Path.home()}/secrets.txt"
+    edited = hq.edit_report(
+        store,
+        cand,
+        title="Edited title Authorization: Bearer supersecret999",
+        markdown=f"Proof at {secret_home} with key sk-abcdef1234567890abcd",
+    )
+    assert edited["ok"] is True
+    assert "supersecret999" not in edited["title"]
+    assert "sk-abcdef1234567890abcd" not in edited["markdown"]
+    assert str(Path.home()) not in edited["markdown"]
+    assert "[REDACTED]" in edited["title"]
+    assert "[REDACTED_API_KEY]" in edited["markdown"]
+
+    # Even if raw unredacted text was in DB, decide("approve") redacts before returning
+    store.conn.execute(
+        "UPDATE reports SET polished_markdown=? WHERE report_id=?",
+        (f"Cookie: sid=topsecret\nPath: {secret_home}", rid),
+    )
+    store.conn.commit()
+    approved = hq.decide(store, tmp_cfg, cand, "approve")
+    assert "topsecret" not in approved["report"]
+    assert str(Path.home()) not in approved["report"]
+    assert "[REDACTED]" in approved["report"]
+
+    # auto_submitted_neon refuses edit
+    store.set_operator_status(rid, "auto_submitted_neon")
+    with pytest.raises(ValueError, match="already filed"):
+        hq.edit_report(store, cand, title="Nope")
+
+
+def test_resume_captcha_updates_filing_and_supports_retry(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.runtime.test_gate import FakeSubmitter
+
+    rid = _report(store, platform="hackerone")
+    cand = int(store.get_report(rid)["cand_id"])
+    store.set_operator_status(rid, "captcha_paused", note="turnstile")
+    store.set_submit_note(rid, "Stopped at a CAPTCHA")
+
+    f0 = hq.filing(store, tmp_cfg, store.get_report(rid))
+    assert f0["state"] == "captcha" and f0["can_resume"] is True and "CAPTCHA" in f0["words"]
+
+    resumed = hq.resume_captcha(store, tmp_cfg, cand)
+    assert resumed["ok"] is True
+    assert resumed["url"] == "https://hackerone.com/acme-sec/reports/new"
+    f1 = hq.filing(store, tmp_cfg, store.get_report(rid))
+    assert f1["state"] == "captcha" and "hackerone.com/acme-sec/reports/new" in f1["words"]
+
+    retried = hq.resume_captcha(store, tmp_cfg, cand, retry_filing=True, submitter=FakeSubmitter("auto_submitted_neon"))
+    assert retried["ok"] is True and retried["retried"] is True
+    assert store.get_report(rid)["operator_status"] == "auto_submitted_neon"
+
+
+def test_export_reports_markdown_sarif_and_platform_templates_redact_secrets(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import json
+
+    rid = _report(store, severity="high", platform="hackerone")
+    cand = int(store.get_report(rid)["cand_id"])
+    store.conn.execute(
+        "UPDATE reports SET polished_markdown=? WHERE report_id=?",
+        (f"Authorization: Bearer leakme123456\nSee {Path.home()}/poc.py", rid),
+    )
+    store.conn.commit()
+
+    md_out = hq.export_reports(store, tmp_cfg, [cand], fmt="markdown")
+    assert md_out["ok"] is True and md_out["count"] == 1
+    assert "leakme123456" not in md_out["content"] and str(Path.home()) not in md_out["content"]
+
+    sarif_file = tmp_path / "findings.sarif"
+    sarif_out = hq.export_reports(store, tmp_cfg, [cand], fmt="sarif", out_path=sarif_file)
+    assert sarif_out["ok"] is True and sarif_file.is_file()
+    sarif = json.loads(sarif_file.read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+    assert len(sarif["runs"]) == 1
+    run = sarif["runs"][0]
+    assert run["tool"]["driver"]["name"] == "Hackbot"
+    assert len(run["tool"]["driver"]["rules"]) == 1
+    assert len(run["results"]) == 1
+    res0 = run["results"][0]
+    assert res0["ruleId"] == "CWE-862" and res0["level"] == "error"
+    assert res0["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "src/lib.rs"
+    assert res0["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
+    assert "leakme123456" not in sarif_out["content"] and str(Path.home()) not in sarif_out["content"]
+
+    for plat in ("hackerone", "bugcrowd", "intigriti", "yeswehack"):
+        p_out = hq.export_reports(store, tmp_cfg, [cand], fmt=plat)
+        assert p_out["ok"] is True and p_out["format"] == plat
+        assert "CWE-862" in p_out["content"]
+        assert "leakme123456" not in p_out["content"]
+        assert str(Path.home()) not in p_out["content"]
+
+
+def test_new_hq_cli_subcommands_enforce_host_only_and_dispatch(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    parser = hb.build_parser()
+
+    worker = hb.HbClient(config=tmp_cfg)
+    worker.cap_token = "hb_worker_token"
+    for argv in (
+        ["hq", "reopen", str(cand)],
+        ["hq", "bulk", "hold", str(cand)],
+        ["hq", "edit", str(cand), "--title", "x"],
+        ["hq", "resume-captcha", str(cand)],
+        ["hq", "export", str(cand), "--format", "sarif"],
+    ):
+        with pytest.raises(hb.HbError, match="not available to agents"):
+            hb.dispatch(parser.parse_args(argv), worker, tmp_cfg)
+
+    host = hb.HbClient(config=tmp_cfg)
+    host.cap_token = None
+    assert hb.dispatch(parser.parse_args(["hq", "edit", str(cand), "--title", "CLI Edited"]), host, tmp_cfg)["title"] == "CLI Edited"
+    assert hb.dispatch(parser.parse_args(["hq", "export", str(cand), "--format", "sarif"]), host, tmp_cfg)["sarif"]["version"] == "2.1.0"
+    assert hb.dispatch(parser.parse_args(["hq", "bulk", "dismiss", str(cand), "--reason", "cli bulk"]), host, tmp_cfg)["updated"] == [cand]
+    assert hb.dispatch(parser.parse_args(["hq", "reopen", str(cand)]), host, tmp_cfg)["operator_status"] == "pending"
+
+
+def test_hq_plugin_luau_wiring_and_minimal_permissions() -> None:
+    import json
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    manifest = json.loads((plugin_dir / "zeron-plugin.json").read_text(encoding="utf-8"))
+    assert manifest["permissions"] == ["pages.add", "panel.tabs", "navigate", "sessions.read", "clipboard", "commands"]
+    assert manifest["commands"] == ["hb"]
+
+    parts = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+    assert '{ key = "held", one = "held" }' in parts
+    assert "held = M.STUCK" in parts
+
+    init_src = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    assert "held = w.held or 0" in init_src
+    assert '{ w.held or 0, "held" }' in init_src
+
+    running_src = (plugin_dir / "running.luau").read_text(encoding="utf-8")
+    assert 'number("Held"' in running_src and 'week("held")' in running_src
+
+    target_src = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    for token in ("hackbot-hq-search", "hackbot-hq-bulk-hold", "hackbot-hq-bulk-dismiss", "hackbot-hq-bulk-export", '"bulk"', '"export"', "P.severity_tone"):
+        assert token in target_src
+
+    finding_src = (plugin_dir / "finding.luau").read_text(encoding="utf-8")
+    for token in ('require("@ds/text_area")', 'require("@ds/text_field")', "hackbot-hq-edit-report", "hackbot-hq-reopen", "hackbot-hq-resume-captcha", '"resume-captcha"', '"reopen"', '"edit"', '"export"'):
+        assert token in finding_src

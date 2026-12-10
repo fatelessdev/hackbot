@@ -356,7 +356,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	local function week_card(): Node
 		local function counts(): any
 			local w = read().week
-			return { reported = w.reported, unproved = w.unproved, closed = w.dropped, queued = w.open }
+			return { reported = w.reported, held = w.held or 0, unproved = w.unproved, closed = w.dropped, queued = w.open }
 		end
 		local function words(): string
 			local w = read().week
@@ -364,7 +364,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				return "No candidates yet this week"
 			end
 			local out = { P.count(w.candidates, "candidate") }
-			for _, k in { { w.open, "open" }, { w.reported, "reported" }, { w.unproved, "unproved" }, { w.dropped, "dropped" } } do
+			for _, k in { { w.open, "open" }, { w.reported, "reported" }, { w.held or 0, "held" }, { w.unproved, "unproved" }, { w.dropped, "dropped" } } do
 				if k[1] > 0 then
 					table.insert(out, `{k[1]} {k[2]}`)
 				end

@@ -9,7 +9,18 @@ local Badge = require("@ds/badge").Badge
 local Button = require("@ds/button")
 local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
+local TextArea = require("@ds/text_area")
+local TextField = require("@ds/text_field")
 local status = require("@ds/status")
+
+local EXPORT_FORMATS = {
+	{ key = "markdown", label = "Markdown" },
+	{ key = "sarif", label = "SARIF 2.1.0" },
+	{ key = "hackerone", label = "HackerOne" },
+	{ key = "bugcrowd", label = "Bugcrowd" },
+	{ key = "intigriti", label = "Intigriti" },
+	{ key = "yeswehack", label = "YesWeHack" },
+}
 
 return function(zeron: any, hb: any, P: any): any
 	local function mono(t: string, quiet: boolean?): Node
@@ -106,6 +117,10 @@ return function(zeron: any, hb: any, P: any): any
 		local busy = ui.use_state(nil :: string?)
 		local asking = ui.use_state(false)
 		local filing = ui.use_state(false)
+		local editing = ui.use_state(false)
+		local edit_title = ui.use_state("")
+		local edit_md = ui.use_state("")
+		local exporting = ui.use_state(false)
 		local function load()
 			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
 				if data then
@@ -232,8 +247,63 @@ return function(zeron: any, hb: any, P: any): any
 							`Written by {r.by}`,
 							if r.self_proved then "agents 2 and 3 couldn't prove it; agent 4 did" else nil,
 						} :: any,
+						trail = if r.operator ~= "auto_submitted_neon"
+							then Button {
+								"Edit",
+								id = "hackbot-hq-edit-report",
+								tone = "ghost",
+								size = "sm",
+								on_click = function()
+									if editing:peek() then
+										editing:set(false)
+									else
+										edit_title:set(r.title or "")
+										edit_md:set(r.markdown or "")
+										editing:set(true)
+									end
+								end,
+							}
+							else nil,
 						Settings.Group {
-							ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
+							ui.switch(function(): string
+								return if editing:get() then "edit" else "view"
+							end, {
+								view = ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
+								edit = ui.column {
+									w_full = true,
+									gap = "$space.3",
+									px = "$space.4",
+									py = "$space.3",
+									TextField { id = "hackbot-hq-edit-title", value = edit_title, label = "Title", w_full = true },
+									TextArea { id = "hackbot-hq-edit-markdown", value = edit_md, placeholder = "Report markdown", rows = 10, w_full = true },
+									ui.row {
+										gap = "$space.2",
+										Button {
+											"Save",
+											id = "hackbot-hq-edit-save",
+											tone = "primary",
+											size = "sm",
+											busy = is_busy("edit"),
+											on_click = function()
+												if string.match(edit_title:peek(), "%S") and string.match(edit_md:peek(), "%S") then
+													act({ "hq", "edit", tostring(f.id), "--title", edit_title:peek(), "--markdown", edit_md:peek() }, function()
+														editing:set(false)
+														zeron.toast("Report saved")
+													end)
+												end
+											end,
+										},
+										Button {
+											"Cancel",
+											tone = "ghost",
+											size = "sm",
+											on_click = function()
+												editing:set(false)
+											end,
+										},
+									},
+								},
+							}),
 						},
 					}
 					else nil,
@@ -247,6 +317,8 @@ return function(zeron: any, hb: any, P: any): any
 				return ui.div {}
 			end
 			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
+			local can_file = open or (r.operator == "approved" and not r.url)
+			local can_reopen = (r.operator == "approved" and not r.url) or r.operator == "dismissed"
 			local function said(): string
 				local now = d:get()
 				return if now and now.report then now.report.filing.words else ""
@@ -256,6 +328,122 @@ return function(zeron: any, hb: any, P: any): any
 				dismissed = "You said it's not a bug.",
 				held = "On hold.",
 			} :: { [string]: string })[r.operator]
+			local actions: { Node } = {}
+			if r.operator == "captcha_paused" then
+				table.insert(actions, Button {
+					"Resume in browser",
+					id = "hackbot-hq-resume-captcha",
+					tone = "primary",
+					size = "sm",
+					busy = is_busy("resume-captcha"),
+					on_click = function()
+						act({ "hq", "resume-captcha", tostring(f.id) }, function(data: any)
+							zeron.toast(if data.opened then "Opened in bounty browser" else (data.note or "Finish CAPTCHA in bounty browser"))
+						end)
+					end,
+				})
+				table.insert(actions, Button {
+					"Retry filing",
+					id = "hackbot-hq-retry-captcha",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("resume-captcha"),
+					on_click = function()
+						act({ "hq", "resume-captcha", tostring(f.id), "--retry" }, function(data: any)
+							zeron.toast(if data.operator_status == "auto_submitted_neon" then "Filed" else "Retry complete")
+						end)
+					end,
+				})
+			end
+			if open then
+				table.insert(actions, Button {
+					"Approve & copy",
+					id = "hackbot-hq-approve",
+					tone = if r.operator == "captcha_paused" or r.split then "secondary" else "primary",
+					size = "sm",
+					busy = is_busy("approve"),
+					on_click = function()
+						act({ "hq", "approve", tostring(f.id) }, function(data: any)
+							local copied = pcall(ui.clipboard.write, data.report)
+							zeron.toast(if copied then "Redacted report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
+						end)
+					end,
+				})
+				if r.operator ~= "held" then
+					table.insert(actions, Button {
+						"Hold",
+						id = "hackbot-hq-hold",
+						tone = "secondary",
+						size = "sm",
+						busy = is_busy("hold"),
+						on_click = function()
+							act({ "hq", "hold", tostring(f.id) }, function()
+								zeron.toast("On hold")
+							end)
+						end,
+					})
+				end
+				table.insert(actions, Button {
+					"Not a bug…",
+					id = "hackbot-hq-notabug",
+					tone = if r.split then "secondary" else "ghost",
+					size = "sm",
+					on_click = function()
+						asking:set(not asking:peek())
+					end,
+				})
+			end
+			if can_file then
+				table.insert(actions, Button {
+					"I filed it…",
+					id = "hackbot-hq-filed",
+					tone = if r.operator == "approved" then "primary" else "ghost",
+					size = "sm",
+					on_click = function()
+						filing:set(not filing:peek())
+					end,
+				})
+			end
+			if can_reopen then
+				table.insert(actions, Button {
+					"Reopen",
+					id = "hackbot-hq-reopen",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("reopen"),
+					on_click = function()
+						act({ "hq", "reopen", tostring(f.id) }, function()
+							zeron.toast("Reopened for review (auto-submit cleared)")
+						end)
+					end,
+				})
+			end
+			table.insert(actions, Button {
+				"Export…",
+				id = "hackbot-hq-export",
+				tone = "ghost",
+				size = "sm",
+				on_click = function()
+					exporting:set(not exporting:peek())
+				end,
+			})
+			local export_btns: { Node } = {}
+			for _, ef in EXPORT_FORMATS do
+				table.insert(export_btns, Button {
+					ef.label,
+					id = `hackbot-hq-export-{ef.key}`,
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("export"),
+					on_click = function()
+						act({ "hq", "export", tostring(f.id), "--format", ef.key }, function(data: any)
+							local copied = pcall(ui.clipboard.write, data.content)
+							exporting:set(false)
+							zeron.toast(if copied then `Copied redacted {ef.label}` else "Exported, but clipboard write failed")
+						end)
+					end,
+				})
+			end
 			return ui.column {
 				w_full = true,
 				shrink = 0,
@@ -287,61 +475,26 @@ return function(zeron: any, hb: any, P: any): any
 						end)
 					end,
 				},
+				ui.show(function(): boolean
+					return exporting:get()
+				end, ui.row {
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					flex_wrap = true,
+					table.unpack(export_btns),
+				}),
 				if done then P.caption(done) else nil,
 				ui.show(function(): boolean
 					return said() ~= ""
 				end, P.caption(said)),
-				if open
+				if #actions > 0
 					then ui.row {
 						w_full = true,
 						gap = "$space.2",
 						items = "center",
 						flex_wrap = true,
-						Button {
-							"Approve & copy",
-							id = "hackbot-hq-approve",
-							tone = if r.split then "secondary" else "primary",
-							size = "sm",
-							busy = is_busy("approve"),
-							on_click = function()
-								act({ "hq", "approve", tostring(f.id) }, function(data: any)
-									local copied = pcall(ui.clipboard.write, data.report)
-									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
-								end)
-							end,
-						},
-						if r.operator == "held"
-							then nil
-							else Button {
-								"Hold",
-								id = "hackbot-hq-hold",
-								tone = "secondary",
-								size = "sm",
-								busy = is_busy("hold"),
-								on_click = function()
-									act({ "hq", "hold", tostring(f.id) }, function()
-										zeron.toast("On hold")
-									end)
-								end,
-							},
-						Button {
-							"Not a bug…",
-							id = "hackbot-hq-notabug",
-							tone = if r.split then "secondary" else "ghost",
-							size = "sm",
-							on_click = function()
-								asking:set(not asking:peek())
-							end,
-						},
-						Button {
-							"I filed it…",
-							id = "hackbot-hq-filed",
-							tone = "ghost",
-							size = "sm",
-							on_click = function()
-								filing:set(not filing:peek())
-							end,
-						},
+						table.unpack(actions),
 					}
 					else nil,
 			}
@@ -354,7 +507,7 @@ return function(zeron: any, hb: any, P: any): any
 				local f = d:get()
 				if f then
 					local r = f.report
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{if r.neon then r.neon.verdict else ""}` else ""}`
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.url or ""}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.title or ""}|{#(r.markdown or "")}|{if r.neon then r.neon.verdict else ""}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node

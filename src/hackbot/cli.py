@@ -324,8 +324,18 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
-        if what in ("approve", "hold", "dismiss", "submitted"):
+        if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
+        if what == "bulk":
+            return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
+        if what == "edit":
+            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
+            return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
+        if what == "resume-captcha":
+            return hq.resume_captcha(store, cfg, args.id, retry_filing=bool(getattr(args, "retry", False)))
+        if what == "export":
+            out_arg = getattr(args, "out", None)
+            return hq.export_reports(store, cfg, list(args.ids), fmt=args.fmt, out_path=Path(out_arg) if out_arg else None)
         if what == "open":
             return hq.open_path(store, cfg, args.id)
         if what == "start":
@@ -1068,8 +1078,24 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     for name in ("target", "hunt", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold"):
+    for name in ("approve", "hold", "reopen"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
+    blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
+    blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
+    blk_hq.add_argument("ids", nargs="+", type=int)
+    blk_hq.add_argument("--reason", default=None)
+    ed_hq = hq_sub.add_parser("edit", help="Edit a candidate report's title and/or markdown")
+    ed_hq.add_argument("id", type=int)
+    ed_hq.add_argument("--title", default=None)
+    ed_hq.add_argument("--markdown", default=None)
+    ed_hq.add_argument("--markdown-stdin", action="store_true", help="Read markdown body from stdin")
+    rc_hq = hq_sub.add_parser("resume-captcha", help="Focus/open bounty browser for a CAPTCHA-paused report or retry filing")
+    rc_hq.add_argument("id", type=int)
+    rc_hq.add_argument("--retry", action="store_true", help="Retry automated filing after solving CAPTCHA")
+    exp_hq = hq_sub.add_parser("export", help="Export redacted report(s) as Markdown, SARIF 2.1.0, or a platform template")
+    exp_hq.add_argument("ids", nargs="+", type=int)
+    exp_hq.add_argument("--format", dest="fmt", default="markdown", choices=("markdown", "sarif", "hackerone", "bugcrowd", "intigriti", "yeswehack"))
+    exp_hq.add_argument("--out", default=None, help="Optional file path to write exported content")
     q = hq_sub.add_parser("note")
     q.add_argument("id")
     q.add_argument("text")
