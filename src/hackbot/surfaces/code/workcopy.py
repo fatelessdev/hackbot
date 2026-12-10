@@ -37,6 +37,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote, unquote
 
+from hackbot.core.git_safe import SAFE_GIT_ARGS, git_env as _git_env
+
 __all__ = [
     "ApplyResult",
     "ChangeSet",
@@ -230,16 +232,71 @@ def repos(root: str | Path) -> list[str]:
     return sorted(out)
 
 
+def _resolve_head_sha(repo_dir: Path) -> str | None:
+    """Resolve `HEAD^{commit}` using a throw-away `GIT_DIR` with empty config so untrusted `.git/config` is never parsed."""
+    try:
+        gitdir, common = _git_dirs(repo_dir)
+    except (WorkcopyError, OSError):
+        return None
+    objects = common / "objects"
+    head_file = gitdir / "HEAD"
+    if not objects.is_dir() or not head_file.is_file() or head_file.is_symlink():
+        return None
+    with tempfile.TemporaryDirectory(prefix="hb-head-") as td:
+        tmp = Path(td)
+        (tmp / "objects" / "info").mkdir(parents=True)
+        (tmp / "objects" / "info" / "alternates").write_text(f"{objects}\n", encoding="utf-8")
+        common_refs = common / "refs"
+        gitdir_refs = gitdir / "refs"
+        if gitdir != common and gitdir_refs.is_dir() and not gitdir_refs.is_symlink():
+            (tmp / "refs").mkdir()
+            if common_refs.is_dir() and not common_refs.is_symlink():
+                for entry in common_refs.iterdir():
+                    (tmp / "refs" / entry.name).symlink_to(entry)
+            for entry in gitdir_refs.iterdir():
+                dest = tmp / "refs" / entry.name
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
+                dest.symlink_to(entry)
+        elif common_refs.is_dir() and not common_refs.is_symlink():
+            (tmp / "refs").symlink_to(common_refs)
+        else:
+            (tmp / "refs").mkdir()
+        packed_refs = common / "packed-refs"
+        if packed_refs.is_file() and not packed_refs.is_symlink():
+            (tmp / "packed-refs").symlink_to(packed_refs)
+        fmt = _object_format(common)
+        cfg = "[core]\n\trepositoryformatversion = %d\n\tbare = true\n" % (1 if fmt else 0)
+        if fmt:
+            cfg += f"[extensions]\n\tobjectformat = {fmt}\n"
+        (tmp / "config").write_text(cfg, encoding="utf-8")
+        try:
+            (tmp / "HEAD").write_bytes(head_file.read_bytes())
+        except OSError:
+            return None
+        env = _git_env()
+        env["GIT_DIR"] = str(tmp)
+        done = subprocess.run(
+            ["git", *_SAFE_ARGS, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            cwd=str(tmp),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    return None
+
+
 def head_shas(root: str | Path) -> dict[str, str]:
     """Each repository's HEAD commit under `root`, keyed as `repos` names them; one without a commit is left out."""
     out = {}
     for repo in repos(root):
-        done = subprocess.run(
-            ["git", *_SAFE_ARGS, "-C", str(Path(root) / repo), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            capture_output=True, text=True, env=_git_env(), timeout=60, check=False,
-        )
-        if done.returncode == 0 and done.stdout.strip():
-            out[repo] = done.stdout.strip()
+        sha = _resolve_head_sha(Path(root) / repo)
+        if sha:
+            out[repo] = sha
     return out
 
 
@@ -376,29 +433,7 @@ def load_patches(out_dir: str | Path) -> list[Patch]:
 # --------------------------------------------------------------------------------------------- private git view
 
 
-def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_ATTR_NOSYSTEM="1",
-        GIT_TERMINAL_PROMPT="0",
-        GIT_NO_REPLACE_OBJECTS="1",
-        LC_ALL="C",
-    )
-    return env
-
-
-_SAFE_ARGS = [
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.excludesFile=/dev/null",
-    "-c", "core.attributesFile=/dev/null",
-    "-c", "core.untrackedCache=false",
-    "-c", "core.quotePath=false",
-    "-c", "safe.directory=*",
-    "-c", "protocol.allow=never",
-]
+_SAFE_ARGS = list(SAFE_GIT_ARGS)
 
 
 def _git_dirs(repo_dir: Path) -> tuple[Path, Path]:
@@ -422,10 +457,10 @@ def _git_dirs(repo_dir: Path) -> tuple[Path, Path]:
 
 def _object_format(common: Path) -> str | None:
     cfg = common / "config"
-    if not cfg.is_file():
+    if not cfg.is_file() or cfg.is_symlink():
         return None
     proc = subprocess.run(
-        ["git", "config", "--file", str(cfg), "--get", "extensions.objectformat"],
+        ["git", "-c", "core.hooksPath=/dev/null", "config", "--no-includes", "--file", str(cfg), "--get", "extensions.objectformat"],
         capture_output=True, text=True, env=_git_env(), check=False,
     )
     value = proc.stdout.strip()

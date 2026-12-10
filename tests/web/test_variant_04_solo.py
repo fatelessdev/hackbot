@@ -115,6 +115,73 @@ def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_
     assert store.get_target(tid)["status"] == "done"
 
 
+def test_var04_rerun_launches_epoch2_web_deep(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Rerunning a `done` solo target increments `hunt_epoch`, launches a fresh `web_deep` run
+    in `hunt_epoch=2` after `web_broad`, and preserves epoch 1 history."""
+    from hackbot.runtime import hq
+    from hackbot.runtime.runner import Launcher
+    from hackbot.surfaces.registry import driver_for
+
+    _pid, tid = seed_web_target(store)
+    launcher = Launcher(store, None, tmp_cfg)
+
+    # Epoch 1: completed web_deep + final_gate
+    e1_deep, _ = launcher.new_run(tid, "web_deep", *tmp_cfg.web_deep)
+    assert int(e1_deep["hunt_epoch"]) == 1
+    e1_fg, _ = launcher.new_run(tid, "final_gate", *tmp_cfg.final_gate)
+
+    store.update_run_status(str(e1_fg["run_id"]), "done", ended=True)
+    store.update_run_status(str(e1_deep["run_id"]), "done", ended=True)
+    store.set_target_status(tid, "done")
+
+    # Rerun via HQ -> increments hunt_epoch to 2 and queues target
+    hq.set_hunting(store, tmp_cfg, tid, True)
+    assert store.get_target(tid)["status"] == "queued"
+    assert int(store.get_target(tid)["hunt_epoch"]) == 2
+
+    # Prepare runs variant reset_solo_state hook cleanly
+    driver_for("web").prepare(tmp_cfg, store, tid)
+
+    class FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[tuple[str, int]] = []
+            self.outbox: list[tuple[str, str, str]] = []
+
+        def new_run(self, t_id: str, role: str):
+            run, _tok = launcher.new_run(t_id, role, *getattr(tmp_cfg, role))
+            self.spawned.append((role, int(run["hunt_epoch"])))
+            return run
+
+        def idle(self, run) -> bool:
+            del run
+            return True
+
+    orch = FakeOrch()
+
+    # Offline web_broad completes in epoch 2 -> dispatch must spawn fresh web_deep in epoch 2
+    broad = orch.new_run(tid, "web_broad")
+    assert int(broad["hunt_epoch"]) == 2
+    store.update_run_status(str(broad["run_id"]), "done", ended=True)
+
+    dispatch_solo_target(orch, tid)
+    e2_deep = store.live_run(tid, "web_deep")
+    assert e2_deep is not None
+    assert int(e2_deep["hunt_epoch"]) == 2
+    assert ("web_deep", 2) in orch.spawned
+    assert store.get_target(tid)["status"] != "done"
+
+    # Completing epoch 2 web_deep closes the target while preserving epoch 1 runs
+    store.update_run_status(str(e2_deep["run_id"]), "done", ended=True)
+    dispatch_solo_target(orch, tid)
+    assert store.get_target(tid)["status"] == "done"
+    assert len(store.list_runs(target_id=tid, hunt_epoch=1)) == 2
+    assert len(store.list_runs(target_id=tid, hunt_epoch=2)) == 2
+
+
 def test_var04_pauses_target_when_web_deep_error_cap_reached(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     """Solo variant pauses the target instead of respawning web_deep forever once errored runs hit max_role_error_retries."""
     _pid, tid = seed_web_target(store)
