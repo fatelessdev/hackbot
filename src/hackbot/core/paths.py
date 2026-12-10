@@ -143,19 +143,24 @@ def run_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, hun
     surface = str(tgt["surface_type"]) if tgt else "code"
     cache = ensure_program_cache(program_cache_dir(cfg.var_dir, program_id), Path(cfg.hb_tools_root))
     out: dict[str, object] = {
-        "allowNetwork": bool(hunter and surface in ("code", "web3")),
+        "allowNetwork": bool(hunter and tgt and surface in ("code", "web3")),
         "cacheDir": str(cache),
         "toolsDir": str(cfg.hb_tools_root),
         "surface": surface,
     }
     if prog:
         scope = safe_json_loads(prog["scope_json"], {})
-        hosts = sorted(_hostnames(list(scope.get("in_scope") or []) + list(scope.get("out_of_scope") or [])))
-        if hosts:
-            hosts_dir = cfg.var_dir / "sandbox-hosts"
+        if not isinstance(scope, dict):
+            scope = {}
+        names = _hostnames(list(scope.get("include") or []) + list(scope.get("exclude") or []))
+        names |= _hostnames(store.read_twin_sidecar(str(prog["handle"]), "hosts"))
+        if names:
+            hosts_dir = cfg.var_dir / "hosts"
             hosts_dir.mkdir(parents=True, exist_ok=True)
             hf = hosts_dir / f"{program_id}.hosts"
-            lines = ["127.0.0.1 localhost", "::1 localhost", *(f"0.0.0.0 {h}" for h in hosts)]
+            lines = ["127.0.0.1 localhost", "::1 localhost"] + [
+                f"{ip} {h}" for h in sorted(names) for ip in ("0.0.0.0", "::")
+            ]
             text = "\n".join(lines) + "\n"
             if not hf.exists() or hf.read_text(encoding="utf-8") != text:
                 hf.write_text(text, encoding="utf-8")
