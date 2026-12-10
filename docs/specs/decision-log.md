@@ -946,6 +946,24 @@
 
 ---
 
+## Turn 68 — Move Report Linter to `core/report_lint.py` with Blocking Egress Gates
+- **Primary Evidence:**
+  1. `lint_report_text()` lived in `src/hackbot/surfaces/web/ops.py` as an advisory helper only, preventing `runtime/` from importing it (violating `tests/test_architecture_boundaries.py`) and leaving `record_web_verdict`, `record_verdict`, `record_filing`, `Filer._file`, and `hq.decide` unguarded against leaked credentials and CVSS mismatches.
+  2. `_LINT_PATTERNS` false-positived on `/home/operator` (emitted by `core/redact.py`) and `CVSS v3.1` / `| CVSS | 3.1 |` labels while missing `Authorization: Basic`, `sk_live_`, `AKIA`, `ghp_`/`gho_`/`ghu_`/`ghs_`, `AIza`, `hb_`, URL-encoded `%` cookies, cross-line CVSS score/vector pairs, conflicting multi-vector reports, `CVSS:3.0/`, and malformed vectors.
+- **Changes Applied (Zero Fallbacks, Zero Legacy Re-Exports):**
+  1. **Canonical Secret Sharing & Explicit CVSS Errors (`src/hackbot/core/redact.py`, `src/hackbot/core/cvss.py`):** Exported canonical secret regex constants (adding `sk_live_` and `AIza`) from `core/redact.py` and added `UnsupportedCvssVersionError(CvssError)` in `core/cvss.py` so `CVSS:3.0/` and malformed vectors are distinguished explicitly instead of swallowed.
+  2. **Surface-Agnostic Core Linter (`src/hackbot/core/report_lint.py`):** Moved `lint_report_text`, `FLOW_ID_REF_RE`, and `format_lint_errors` into `core/report_lint.py` and deleted all legacy definitions from `surfaces/web/ops.py` with zero compatibility re-export. Exempted `/home/operator`, shared canonical secret patterns, detected URL-encoded `%` cookies, implemented document-level CVSS extraction (ignoring version labels, matching cross-line score/vector pairs, checking every vector for score/severity mismatch, vector conflicts, `unsupported_cvss_version`, and `invalid_cvss_vector`), and preserved advisory §8 `warnings` as non-blocking.
+  3. **Blocking Egress Gates (`surfaces/web/pipeline.py`, `runtime/pipeline.py`, `runtime/gate.py`, `runtime/hq.py`, `cli.py`):**
+     - `record_web_verdict` & `record_verdict`: redact/sync then lint before DB commit; raise `VerdictRefused` with line, kind, and snippet on any hard issue.
+     - `record_filing`: downgrade `SUBMIT_APPROVED` to `HOLD` with lint summary in `neon_note` and clear `auto_submit_after` if stored markdown fails lint.
+     - `Filer._file`: lint `polished_markdown` before `submitter.submit_or_stage`; on failure record `submit_note`, emit `not_filed`, notify operator, and skip submission.
+     - `hq.decide`: block `action == "approve"` with structured `issues` (without returning markdown or mutating status) while keeping `hold` and `dismiss` available.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/core/test_report_lint.py`, `tests/core/test_cvss.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and full runtime/web test suites pass with zero `lint_report_text` symbols remaining in `surfaces/web/ops.py`.
+  - **FAIL:** Any false positive on `/home/operator` or CVSS version labels, any secret/CVSS mismatch passing any of the 5 blocking gates, or any architecture boundary violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
