@@ -28,7 +28,13 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.notify import dispatch_webhooks_async
-from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
+from hackbot.core.redact import (
+    CREDENTIAL_HEADERS,
+    redact_body_text,
+    redact_data,
+    redact_headers,
+    redact_url,
+)
 from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.http_pool import (
@@ -976,6 +982,8 @@ class GatewayHandler(V7Ops):
         owner = str(payload.get("actor_owner") or payload.get("from_actor") or "user_a")
         probe = str(payload.get("actor_probe") or payload.get("as_actor") or "user_b")
         req_body = payload.get("body")
+        _strip_hdrs = CREDENTIAL_HEADERS | frozenset({"host", "content-length", "transfer-encoding"})
+        req_headers_acc: dict[str, str] = {}
 
         # Resolve flow_id across ALL sweep modes (not only fk-graft) so `hb sweep <flow_id> --mode authz-matrix` works.
         flow_id = payload.get("flow_id")
@@ -994,38 +1002,55 @@ class GatewayHandler(V7Ops):
                 method = str(raw.get("method") or obs["method"] or method)
                 if req_body is None:
                     req_body = raw.get("request_body")
+                raw_req_hdrs = raw.get("request_headers")
+                if isinstance(raw_req_hdrs, dict):
+                    for hk, hv in raw_req_hdrs.items():
+                        if str(hk).lower() not in _strip_hdrs:
+                            req_headers_acc[str(hk)] = str(hv)
             if not url:
                 url = f"https://{obs['host']}{obs['path_shape']}"
                 method = str(obs["method"] or method)
+
+        payload_hdrs = payload.get("headers")
+        if isinstance(payload_hdrs, dict):
+            for hk, hv in payload_hdrs.items():
+                if str(hk).lower() not in _strip_hdrs:
+                    req_headers_acc[str(hk)] = str(hv)
+        req_headers: dict[str, str] | None = req_headers_acc or None
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         follow_redirs = mode not in ("cache-poison", "cache-deception")
 
         def caller(
-            a: str,
-            m: str,
-            u: str,
-            b: Any,
-            extra_headers: dict[str, str] | None = None,
+            actor: str,
+            method: str,
+            url: str,
+            body: Any,
+            headers: dict[str, str] | None = None,
         ) -> dict[str, Any]:
-            body = b if (b is None or isinstance(b, str)) else json.dumps(b)
+            body_str = body if (body is None or isinstance(body, str)) else json.dumps(body)
             merged_hdrs: dict[str, str] = {}
-            if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+            if isinstance(body_str, str) and body_str.lstrip().startswith(("{", "[")):
                 merged_hdrs["Content-Type"] = "application/json"
-            if extra_headers:
-                for hk, hv in extra_headers.items():
-                    if hk.lower() == "content-type":
+            if headers:
+                for hk, hv in headers.items():
+                    low = str(hk).lower()
+                    if low in CREDENTIAL_HEADERS and (mode != "workflow" or low != "cookie"):
+                        continue
+                    if low in ("host", "content-length", "transfer-encoding"):
+                        continue
+                    if low == "content-type":
                         merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
-                    merged_hdrs[hk] = hv
+                    merged_hdrs[str(hk)] = str(hv)
             hdrs_arg = merged_hdrs or None
             res = self._execute_scoped_http(
                 run,
                 tid,
-                a,
-                m,
-                u,
-                body,
+                actor,
+                method,
+                url,
+                body_str,
                 extra_headers=hdrs_arg,
                 follow_redirects=follow_redirs,
             )
@@ -1036,10 +1061,10 @@ class GatewayHandler(V7Ops):
                     res = self._execute_scoped_http(
                         run,
                         tid,
-                        a,
-                        m,
-                        u,
-                        body,
+                        actor,
+                        method,
+                        url,
+                        body_str,
                         extra_headers=hdrs_arg,
                         follow_redirects=follow_redirs,
                     )
@@ -1066,6 +1091,8 @@ class GatewayHandler(V7Ops):
                     method=method,
                     actor_owner=owner,
                     actor_probe=probe,
+                    body=req_body,
+                    headers=req_headers,
                     resume_checkpoint_id=resume_id,
                     checkpoint_out=ckpt_meta,
                 )
@@ -1080,7 +1107,7 @@ class GatewayHandler(V7Ops):
                 and (str(r["status"]) if "status" in r.keys() else "valid") != "expired"
             ]
             actors = tuple(payload.get("actors") or (stored_actors if stored_actors else ("user_a", "user_b", "admin")))
-            res = self.sweeper.diff_status_matrix(url, method, actors, caller)
+            res = self.sweeper.diff_status_matrix(url, method, actors, caller, body=req_body, headers=req_headers)
             rows = res.get("matrix") or {}
             if rows and all("error" in v for v in rows.values()):
                 first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
@@ -1111,6 +1138,7 @@ class GatewayHandler(V7Ops):
                     caller,
                     method=method,
                     body=req_body,
+                    headers=req_headers,
                     actors=actors,
                     resume_checkpoint_id=resume_id,
                 )
@@ -1131,8 +1159,10 @@ class GatewayHandler(V7Ops):
                     limit=int(payload.get("limit") or 15),
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 )
-            res = self.sweeper.fk_graft(tid, url, method, req_body, caller, from_actor=owner, as_actor=probe)
-            if res.get("skipped") or not res.get("grafted_fields"):
+            res = self.sweeper.fk_graft(
+                tid, url, method, req_body, caller, from_actor=owner, as_actor=probe, headers=req_headers
+            )
+            if res.get("skipped") or (not res.get("grafted_fields") and not res.get("matched_owner_fields")):
                 return {
                     **res,
                     "ok": False,
@@ -1153,7 +1183,12 @@ class GatewayHandler(V7Ops):
             return {"ok": True, **self.sweeper.calibrate_soft404(url, caller, actor=eff_actor)}
         if mode == "error-precedence":
             eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
-            return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=eff_actor)}
+            return {
+                "ok": True,
+                **self.sweeper.error_precedence(
+                    url, caller, method=method, body=req_body, headers=req_headers, actor=eff_actor
+                ),
+            }
         if mode == "workflow":
             wf_mod = _surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(
@@ -1635,17 +1670,44 @@ class GatewayHandler(V7Ops):
                 flow_payload = {}
         entities = safe_json_loads(obs_dict.get("entities_json"), {})
         obs_dict.pop("flow_file_ref", None)
-        from hackbot.core.redact import redact_body_text, redact_data
-
+        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
+        req_ct = header_get(flow_payload.get("request_headers") or {}, "content-type") if flow_payload else None
+        resp_ct = (
+            header_get(flow_payload.get("response_headers") or {}, "content-type")
+            if flow_payload
+            else obs_dict.get("content_type")
+        ) or obs_dict.get("content_type")
+        if redact_secrets:
+            if obs_dict.get("path_shape"):
+                obs_dict["path_shape"] = redact_url(str(obs_dict["path_shape"]), extra_secrets=extra_secrets)
+            entities = redact_data(entities, extra_secrets=extra_secrets)
+            if "entities_json" in obs_dict:
+                obs_dict["entities_json"] = json.dumps(entities, ensure_ascii=True)
         if redact_secrets and flow_payload:
-            flow_payload["request_headers"] = redact_data(flow_payload.get("request_headers") or {})
-            flow_payload["response_headers"] = redact_data(flow_payload.get("response_headers") or {})
+            if flow_payload.get("url"):
+                flow_payload["url"] = redact_url(str(flow_payload["url"]), extra_secrets=extra_secrets)
+            flow_payload["request_headers"] = redact_headers(
+                flow_payload.get("request_headers") or {}, extra_secrets=extra_secrets
+            )
+            flow_payload["response_headers"] = redact_headers(
+                flow_payload.get("response_headers") or {}, extra_secrets=extra_secrets
+            )
             if flow_payload.get("request_body") is not None:
-                flow_payload["request_body"] = (redact_body_text(raw_req_str) or "")[:max_chars]
-            flow_payload["response_body"] = (redact_body_text(raw_resp_str) or "")[:max_chars]
+                flow_payload["request_body"] = (
+                    redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or ""
+                )[:max_chars]
+            flow_payload["response_body"] = (
+                redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+            )[:max_chars]
+            if isinstance(flow_payload.get("race_burst"), dict):
+                flow_payload["race_burst"] = redact_data(flow_payload["race_burst"], extra_secrets=extra_secrets)
 
         if body_only:
-            out_body = (redact_body_text(raw_resp_str) or "") if redact_secrets else raw_resp_str
+            out_body = (
+                (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")
+                if redact_secrets
+                else raw_resp_str
+            )
             return {
                 "ok": True,
                 "flow_id": fid,
@@ -1663,15 +1725,24 @@ class GatewayHandler(V7Ops):
             if redact_secrets:
                 if sc_val:
                     sc_val = "[REDACTED]"
-                req_prev = (redact_body_text(raw_req_str) or "")[:300] if raw_req_str else None
-                resp_prev = " ".join((redact_body_text(raw_resp_str) or "")[:500].split())
+                req_prev = (
+                    (redact_body_text(raw_req_str, content_type=req_ct, extra_secrets=extra_secrets) or "")[:300]
+                    if raw_req_str
+                    else None
+                )
+                resp_prev = " ".join(
+                    (redact_body_text(raw_resp_str, content_type=resp_ct, extra_secrets=extra_secrets) or "")[:500].split()
+                )
+            brief_url = flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}"
+            if redact_secrets:
+                brief_url = redact_url(str(brief_url), extra_secrets=extra_secrets)
             return {
                 "ok": True,
                 "flow_id": fid,
                 "ts": obs_dict.get("ts"),
                 "actor": flow_payload.get("actor", obs_dict.get("actor_profile")),
                 "method": flow_payload.get("method", obs_dict.get("method")),
-                "url": flow_payload.get("url") or f"https://{obs_dict['host']}{obs_dict['path_shape']}",
+                "url": brief_url,
                 "status": flow_payload.get("status", obs_dict.get("status")),
                 "content_type": obs_dict.get("content_type"),
                 "body_len": actual_body_len,
@@ -1704,6 +1775,24 @@ class GatewayHandler(V7Ops):
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         redact_secrets = str(run["role"]) == "final_gate"
+        if action == "diff":
+            flow_ids = payload.get("flow_ids")
+            flow_a = str(payload.get("flow_a") or (flow_ids[0] if isinstance(flow_ids, list) and len(flow_ids) >= 1 else "") or "").strip()
+            flow_b = str(payload.get("flow_b") or (flow_ids[1] if isinstance(flow_ids, list) and len(flow_ids) >= 2 else "") or "").strip()
+            if not flow_a or not flow_b:
+                return {"ok": False, "error": "obs diff requires flow_a and flow_b"}
+            raw_headers = bool(payload.get("raw_headers"))
+            fa = self._read_obs_flow(tid, flow_a, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fa is None:
+                return {"ok": False, "error": f"flow {flow_a} not found"}
+            fb = self._read_obs_flow(tid, flow_b, raw_headers=raw_headers, redact_secrets=redact_secrets)
+            if fb is None:
+                return {"ok": False, "error": f"flow {flow_b} not found"}
+            web_ops = _surface_module("web", "ops")
+            diff = web_ops.diff_flows(fa, fb)
+            if redact_secrets:
+                diff = redact_data(diff)
+            return {"ok": True, "flow_a": flow_a, "flow_b": flow_b, **diff}
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
@@ -1781,9 +1870,21 @@ class GatewayHandler(V7Ops):
         path_fn = _compile(path_flt) if path_flt else None
         body_fn = _compile(body_grep) if body_grep else None
 
+        extra_secrets = self.store.active_session_secrets(tid) if redact_secrets else []
+
+        def _redact_obs_row(row_dict: dict[str, Any]) -> dict[str, Any]:
+            clean = {k: v for k, v in row_dict.items() if k != "flow_file_ref"}
+            if redact_secrets:
+                if clean.get("path_shape"):
+                    clean["path_shape"] = redact_url(str(clean["path_shape"]), extra_secrets=extra_secrets)
+                if clean.get("entities_json"):
+                    ents = safe_json_loads(clean["entities_json"], {})
+                    clean["entities_json"] = json.dumps(redact_data(ents, extra_secrets=extra_secrets), ensure_ascii=True)
+            return clean
+
         has_any_filter = any((flt_fn, path_fn, status_flt, method_flt, actor_flt, since_flt, body_fn, summary_mode, offset > 0))
         if not has_any_filter:
-            rows = [{k: v for k, v in dict(r).items() if k != "flow_file_ref"} for r in self.store.list_observations(tid, limit=limit)]
+            rows = [_redact_obs_row(dict(r)) for r in self.store.list_observations(tid, limit=limit)]
             return {"ok": True, "observations": rows}
 
         matched: list[dict[str, Any]] = []
@@ -1824,10 +1925,21 @@ class GatewayHandler(V7Ops):
                             resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
                             req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
                             if redact_secrets:
+                                req_hdrs = raw.get("request_headers")
+                                resp_hdrs = raw.get("response_headers") or raw.get("headers")
+                                req_ct = header_get(req_hdrs, "content-type") if isinstance(req_hdrs, dict) else None
+                                resp_ct = (
+                                    (header_get(resp_hdrs, "content-type") if isinstance(resp_hdrs, dict) else None)
+                                    or d_full.get("content_type")
+                                )
                                 if req_s:
-                                    req_s = redact_body_text(req_s) or ""
+                                    req_s = (
+                                        redact_body_text(req_s, content_type=req_ct, extra_secrets=extra_secrets) or ""
+                                    )
                                 if resp_s:
-                                    resp_s = redact_body_text(resp_s) or ""
+                                    resp_s = (
+                                        redact_body_text(resp_s, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+                                    )
                             req_s = req_s[: self._OBS_MAX_BODY_CHARS]
                             resp_s = resp_s[: self._OBS_MAX_BODY_CHARS]
                             body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
@@ -1835,7 +1947,7 @@ class GatewayHandler(V7Ops):
                         body_text = ""
                 if not body_fn(body_text):
                     continue
-            d_clean = {k: v for k, v in d_full.items() if k != "flow_file_ref"}
+            d_clean = _redact_obs_row(d_full)
             if summary_mode:
                 skey = (
                     str(d_clean.get("method") or ""),
