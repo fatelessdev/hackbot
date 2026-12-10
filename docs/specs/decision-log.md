@@ -1394,6 +1394,20 @@
   - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
 
 ---
+## Turn 69 — Fail-Closed Git Config Sanitization for Submodules & Isolated Host Git Readers (CWE-78)
+- **Root Cause (Empirically Verified on git 2.56.1):**
+  - `src/hackbot/surfaces/code/submodules.py:init_submodules` ran host `git submodule update --init --recursive` outside any sandbox with only `core.hooksPath=/dev/null` and `protocol.ext.allow=never`, allowing `.git/config` and `.git/modules/**/config` keys (`core.fsmonitor`, `submodule.<name>.update = !cmd`, `filter.<name>.smudge|clean|process`, `credential*.helper`, `include*.path`, etc.) to execute arbitrary host commands; a fixed `-c` denylist alone is bypassed by dynamic `submodule.<name>.update` and `filter.<name>.*` keys.
+  - `src/hackbot/surfaces/code/workcopy.py:head_shas` ran `git -C <repo> rev-parse` directly against untrusted `.git/config` without `_View` throwaway `GIT_DIR` isolation, and `src/hackbot/runtime/pipeline.py:_changed` ran `git diff --quiet` without `_SAFE_ARGS`, `--no-ext-diff`, `--no-textconv`, or `_git_env()`.
+- **Changes Applied (Zero Fallbacks, Architecture-Boundary Compliant):**
+  1. **Shared `src/hackbot/core/git_safe.py`:** Centralized stdlib-only `SAFE_GIT_ARGS` and `git_env()` so `surfaces/code/` and `runtime/` share a single source of truth without violating `tests/test_architecture_boundaries.py`.
+  2. **`src/hackbot/surfaces/code/submodules.py`:** Passed sanitized `_git_env()` in `_run`; added fail-closed pre-flight inspection of `.git/config`, `config.worktree`, `.git/modules/**/config`, and `.gitmodules` via read-only `git -c core.hooksPath=/dev/null config --no-includes --file <cfg> --list -z` refusing init on any executable/include key (`core.fsmonitor`, `core.sshcommand`, `core.askpass`, `core.gitproxy`, `core.hookspath`, `core.pager`, `filter.*.smudge|clean|process`, `submodule.*.update` starting with `!`, `credential*.helper`, `remote.*.uploadpack|receivepack`, `include.path`, `includeif.*.path`) or symlinked/unparseable config; hardened `_ARGV` with `-c core.fsmonitor=false -c core.sshCommand=false -c core.askPass=false -c core.gitProxy= -c credential.helper= -c core.pager=cat -c protocol.allow=never -c protocol.ext.allow=never -c protocol.https.allow=always` and `--checkout`.
+  3. **`src/hackbot/surfaces/code/workcopy.py`:** Isolated `head_shas` in a throwaway `GIT_DIR` with empty/minimal config (`_resolve_head_sha`) + `_SAFE_ARGS` + `_git_env()`, preserving gitfile worktrees and sha256 repos (`--no-includes` in `_object_format`) while never parsing untrusted `.git/config` on the host.
+  4. **`src/hackbot/runtime/pipeline.py`:** Hardened `_changed` with `*SAFE_GIT_ARGS`, `--no-ext-diff`, `--no-textconv`, and `env=git_env()`.
+- **Turn 69 External Check — PASS:**
+  - **PASS:** (1) `tests/code/test_submodules.py`, `tests/code/test_workcopy.py`, and `tests/runtime/test_pipeline.py` regression tests with real `.git/config` and `.git/modules/**/config` payloads (`core.fsmonitor`, `submodule.x.update = !touch <canary>`, `filter.evil.smudge = touch <canary>`, `diff.external`, `diff.*.textconv`, etc.) create **zero** canary files; (2) valid loopback HTTPS submodule init, gitfile worktree `head_shas`, and sha256 `head_shas` succeed; (3) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/code/`, `tests/core/`, `tests/gateway/`, and `tests/runtime/` pass with zero failures.
+  - **FAIL:** Any canary file created by a malicious `.git/config` payload, any broken HTTPS submodule init / worktree / sha256 `head_shas`, or any architecture boundary violation.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
