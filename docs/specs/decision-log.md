@@ -1380,7 +1380,6 @@
 
 ---
 
-
 ## Turn 68 — Separate Fast Metadata and Network Workflow Gateway Executor Pools
 - **Primary Evidence (Worker-Pool Starvation Benchmark):**
   - `GatewayHandler.handle_rpc_async` (`src/hackbot/gateway/server.py`) previously dispatched all non-`_ASYNC_OPS` RPCs onto a single 4-thread `_sync_worker` `ThreadPoolExecutor`. During 4 concurrent 3-actor sweeps or 4 concurrent 2-page crawls, synchronous `time.sleep` pacing stalled authenticated `status` from `1.57 ms` to `1771.56 ms` (sweeps) and `1236.09 ms` (crawls).
@@ -1406,6 +1405,25 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** (1) `tests/gateway/test_rpc_path_confinement.py` (including live `AF_UNIX` `GatewayServer` canary check, `candidate_amend --file`, deleted `sweep.body_file`, client-side `cli.py` proto file reading, `O_NOFOLLOW` staging, and `bwrap_base_argv` signature) passes; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/gateway/`, `tests/core/`, `tests/code/`, `tests/runtime/`, and `tests/web/` pass with zero failures; (3) zero `hostexec.resolve_confined_path` shims, zero `share_net` branches, and zero `Path.is_file()` calls in `jwt_proto.py` remain.
   - **FAIL:** Any host canary read or file-existence oracle across gateway RPCs, any symlink escape in artifact staging, any architecture boundary violation, or any surviving `share_net` / `sweep.body_file` / gateway `proto` `is_file()` code path.
+
+## Turn 68 — Expand `SurfaceDriver` Lifecycle Contract, Offload Blocking Flow Scans & Unify Target Completion
+- **Primary Evidence:**
+  1. `src/hackbot/runtime/` (`orchestrator.py`, `runner.py`, `prompts.py`, `hq.py`, `gate.py`) bypassed `SurfaceDriver` with 27+ dynamic `load_surface_module(...)` calls and hardcoded `WEB_SURFACES` / `SOURCE_SURFACES` / `("web", "mobile")` tuple branches.
+  2. Queueing a `surface_type="mobile"` target raised an unhandled `KeyError` in `Orchestrator.start_targets()`, and launching a web run with `shared_folder=""` and non-empty program `policy_text` raised `TypeError`.
+  3. Synchronous `gzip.open` flow scans inside `prepare_final_gate_candidate` (up to 1,200 flows) and `WebSurfaceDriver.prepare` ran directly on the `Orchestrator` asyncio event loop thread.
+  4. Target completion logic (`target_done` emission + draining active roles) was duplicated across `runtime/pipeline.py`, `surfaces/web/pipeline.py`, `variants/solo.py`, and `variants/relay.py`.
+- **Changes Applied (Zero Shims, Full Boundary Isolation):**
+  1. **Expanded `SurfaceDriver` Lifecycle Contract (`surfaces/base.py`, `surfaces/registry.py`, `surfaces/code/driver.py`, `surfaces/web/driver.py`):** Added lifecycle, launch-spec, candidate-assignment, runtime-health, cleanup, steering, prompt-doc, target-registration, target-warning, and submitter hooks to `SurfaceDriver`; added `has_driver()` and deleted `load_surface_module` from `surfaces/registry.py`; preserved `WebSurfaceDriver.surface_types == ("web",)`.
+  2. **Pure Driver Dispatch & Worker-Thread Offloading (`runtime/orchestrator.py`, `runtime/runner.py`, `runtime/prompts.py`, `runtime/hq.py`, `runtime/gate.py`):** Removed all `load_surface_module`, `WEB_SURFACES`, `SOURCE_SURFACES`, and hardcoded surface tuple branches from `runtime/`; offloaded `start_target`, `dispatch_target`, `prepare_candidate_assignment`, and `sync_role_cache` via `asyncio.to_thread`; paused unsupported surfaces (`mobile`) cleanly instead of raising `KeyError`; resolved empty `shared_folder` safely to `cfg.work_dir / target_id / "shared"`.
+  3. **Unified Target Completion & Verification Coordinator (`runtime/pipeline.py`, `surfaces/web/pipeline.py`, `variants/solo.py`, `variants/relay.py`):** Added `complete_target()` in `runtime/pipeline.py` and `advance_web_verification()` in `surfaces/web/pipeline.py`, removing duplicated completion and `final_gate` drain logic across `solo`, `relay`, and `template-1`.
+  4. **AST Boundary & Offline Regression Gates (`tests/test_architecture_boundaries.py`, `tests/runtime/test_surface_driver_lifecycle.py`):** Added AST checks forbidding `load_surface_module`, `WEB_SURFACES`, `SOURCE_SURFACES`, and hardcoded surface tuples in `src/hackbot/runtime/`, plus deterministic offline tests covering 1,200-flow non-blocking event-loop responsiveness (< 50 ms max heartbeat gap), `mobile` surface pause safety, empty `shared_folder` policy writing, and unified `solo`/`relay`/`template-1` completion.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) Zero `load_surface_module`, `WEB_SURFACES`, or `SOURCE_SURFACES` matches anywhere in `src/`; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/runtime/test_surface_driver_lifecycle.py`, and full offline pytest suites pass; (3) frozen `docs/specs/prompts.md` and v7 code skills remain untouched.
+  - **FAIL:** Any red test, any `load_surface_module` / surface-tuple leak in `src/hackbot/runtime/`, any event-loop heartbeat gap `>= 50 ms` during 1,200-flow dispatch, or any edit to frozen zones.
+- **PR #74 Empirical Audit Follow-Ups (Zero Fallbacks, Registry-Derived `hq.SURFACES` & Dead `jury` Role Removal):**
+  1. Added `surface_labels` to `SurfaceDriver` (`surfaces/base.py`, `code/driver.py`, `web/driver.py`), derived `hq.SURFACES` directly from `surfaces.registry.all_drivers()` (removing unbuilt `'mobile'` from `hq.SURFACES` and `hq-plugin/target.luau`), and enforced `set(hq.SURFACES) == set(all_drivers())` and `"mobile" not in hq.SURFACES` in `tests/test_architecture_boundaries.py`.
+  2. Deleted dead unbuilt `'jury'` role stubs across `core/config.py`, `core/models.py`, `core/store.py`, `gateway/ops.py`, `gateway/server.py`, `runtime/{hq,orchestrator,pipeline,prompts,runner}.py`, `surfaces/web/{driver,oob,pipeline}.py`, `cli.py`, and `hq-plugin/init.luau` (keeping `docs/specs/tasks.md` `T6.3a-c` and `P2.2` intact as planned backlog).
+  3. **External Check — PASS:** `git grep -in jury src/ hq-plugin/` returns 0 hits; `tests/test_architecture_boundaries.py` asserts `set(hq.SURFACES) == set(all_drivers())` and `"jury" not in hq.ROLES`; all offline pytest suites pass after merging `latest`. **FAIL:** any surviving `jury` stub in `src/` or `hq-plugin/`, any `hq.SURFACES` drift from `all_drivers()`, or any red test.
 
 ---
 ## External Check (Pass / Fail Criterion)
