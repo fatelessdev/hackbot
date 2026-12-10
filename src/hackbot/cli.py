@@ -354,6 +354,12 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             )
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
+        if what == "variants":
+            return hq.list_variants(cfg)
+        if what == "variant":
+            return hq.set_target_variant(store, cfg, args.id, args.variant)
+        if what == "default-variant":
+            return hq.set_default_variant(store, cfg, args.variant)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "evidence":
@@ -434,6 +440,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                variant=getattr(args, "variant", None),
                 ev_score=args.ev_score,
                 freshness_tier=args.freshness_tier,
                 program_id=args.program,
@@ -1426,12 +1433,17 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     shw = hq_sub.add_parser("show")
     shw.add_argument("--include-archived", action="store_true", help="Include archived targets in the snapshot")
-    for name in ("log", "pause", "resume", "start"):
+    for name in ("log", "pause", "resume", "start", "variants"):
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
     for name in ("target", "rest", "stop", "abort", "forget", "open", "archive", "unarchive"):
         hq_sub.add_parser(name).add_argument("id")
+    vr = hq_sub.add_parser("variant", help="Set the web hunting variant for a web target (refused mid-run unless resting/paused)")
+    vr.add_argument("id")
+    vr.add_argument("variant")
+    dv = hq_sub.add_parser("default-variant", help="Set the default web hunting variant in var/hq.json")
+    dv.add_argument("variant")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
     uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
     uf.add_argument("--host", default=None, help="Specific hostname to unfreeze (default: all frozen hosts)")
@@ -1506,6 +1518,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    adw.add_argument("--variant", default=None, help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1)")
     adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
     adw.add_argument(
         "--freshness-tier",

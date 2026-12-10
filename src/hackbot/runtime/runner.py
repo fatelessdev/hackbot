@@ -17,7 +17,7 @@ from typing import Any
 from hackbot.core.paths import notes_path, run_token_file, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for
-from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family
+from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family, resolve_target_web_variant
 from hackbot.runtime.ipc import (
     DEFAULT_SANDBOX_LEVEL,
     assign_session_to_hackbot_hq,
@@ -182,6 +182,7 @@ class Launcher:
         )
         now = utc_now_iso()
         t = self.store.get_target(target_id)
+        web_variant = resolve_target_web_variant(t, self.cfg)
         hunt_epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else 1
         run = Run(
             run_id=rid,
@@ -190,7 +191,7 @@ class Launcher:
             harness=harness,
             model_id=model,
             model_family=infer_model_family(model),
-            script_mode=self.cfg.script_mode_for(role),
+            script_mode=self.cfg.script_mode_for(role, web_variant=web_variant),
             last_progress_at=now,
             started_at=now,
             cap_token_hash=token_hash,

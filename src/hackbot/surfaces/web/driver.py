@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss, fs_safe
+from hackbot.core.config import normalize_web_variant, resolve_target_web_variant, web_variant_label
 from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
@@ -394,14 +395,15 @@ class WebSurfaceDriver:
             return False
         orch.launcher.prepare(target_id)
         orch.store.set_target_status(target_id, "scouting")
-        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).start_target(orch, target_id)
         orch.store.append_event("target_started", {"target_id": target_id, "surface_type": str(t["surface_type"])})
         return True
 
     def dispatch_target(self, orch: Any, target_id: str) -> None:
         from hackbot.variants import resolve_web_variant
 
-        resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+        t = orch.store.get_target(target_id)
+        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).dispatch_target(orch, target_id)
 
     def resume_target(self, orch: Any, target_id: str) -> bool:
         t = orch.store.get_target(target_id)
@@ -835,6 +837,8 @@ class WebSurfaceDriver:
         freshness_tier: str | None = kwargs.get("freshness_tier")
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
         program_id: str | None = kwargs.get("program_id")
+        raw_variant: str | None = kwargs.get("variant")
+        explicit_variant = normalize_web_variant(raw_variant) if raw_variant is not None and str(raw_variant).strip() else None
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
         operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
@@ -1033,12 +1037,21 @@ class WebSurfaceDriver:
                 freshness_tier=target_freshness,
                 ev_score=target_ev,
                 ev_pinned=target_ev_pinned,
+                web_variant=explicit_variant,
                 updated_at=now,
             )
         )
+        resolved_variant = explicit_variant or resolve_target_web_variant(None, cfg)
         store.append_event(
             "operator",
-            {"title": "You added a web target", "target_id": tid, "program_id": pid, "platform": db_plat, "anti_ai_status": anti_ai},
+            {
+                "title": "You added a web target",
+                "target_id": tid,
+                "program_id": pid,
+                "platform": db_plat,
+                "anti_ai_status": anti_ai,
+                "web_variant": resolved_variant,
+            },
         )
         out: dict[str, Any] = {
             "ok": True,
@@ -1053,6 +1066,8 @@ class WebSurfaceDriver:
             "ev_pinned": bool(target_ev_pinned),
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
+            "web_variant": resolved_variant,
+            "web_variant_label": web_variant_label(resolved_variant),
         }
         warnings: list[str] = []
         if imported_meta is not None:
@@ -1181,7 +1196,7 @@ class WebSurfaceDriver:
         if live_web_role:
             from hackbot.variants import resolve_web_variant
 
-            opts = resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+            opts = resolve_web_variant(resolve_target_web_variant(t, cfg)).role_options(
                 cfg, store, run={"role": role, "target_id": target_id}, target=t
             ) or {}
             if opts.get("allow_live_web_tools") is False:
