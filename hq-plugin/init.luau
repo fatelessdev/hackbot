@@ -28,9 +28,9 @@ local IDLE = 45
 local HUES = { "orange", "violet", "emerald", "sky", "rose", "amber", "indigo", "teal" }
 
 -- One hb call: `done(data)`, or `done(nil, why)`. hb prints one JSON object
--- on stdout even when it fails.
-local function hb(args: { string }, done: (data: any, why: string?) -> ())
-	zeron.run("hb", args, { timeout = 60 }):after(function(res: any)
+-- on stdout even when it fails. Optional `opts.stdin` pipes secrets without argv.
+local function hb(args: { string }, done: (data: any, why: string?) -> (), opts: { stdin: string?, timeout: number? }?)
+	zeron.run("hb", args, { timeout = (opts and opts.timeout) or 60, stdin = opts and opts.stdin }):after(function(res: any)
 		local ok, data = pcall(ui.json.decode, res.stdout or "")
 		if ok and type(data) == "table" and data.ok then
 			done(data)
@@ -274,7 +274,19 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		local icon: any, ink: any = "shield-check", P.YOU
 		local title, under = w0.title, ""
 		local action: Node
-		if w0.kind == "paused" then
+		if w0.kind == "session_expired" then
+			icon, ink = "danger-triangle", P.STUCK
+			title = `{target_name(w0.target)}: {w0.actor or "actor"} session expired`
+			under = "Refresh credentials to resume hunting"
+			action = Button {
+				"Refresh",
+				tone = "secondary",
+				size = "sm",
+				on_click = function()
+					open_target(w0.target)
+				end,
+			}
+		elseif w0.kind == "paused" then
 			icon, ink = "danger-triangle", P.STUCK
 			title = `{target_name(w0.target)} stopped`
 			under = w0.title
@@ -701,7 +713,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				end, Settings.Section {
 					title = "Waiting for you",
 					Settings.Each(waiting, waiting_row, { key = function(w: any): any
-						return `{w.kind}:{w.report or w.target}`
+						return `{w.kind}:{w.report or w.target}:{w.actor or ""}`
 					end }),
 				}),
 			},
