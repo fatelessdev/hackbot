@@ -243,6 +243,8 @@ _EVENTS = {
     "not_filed": ("danger-triangle", "Couldn't file a report"),
     "file_error": ("danger-triangle", "Couldn't file a report"),
     "filing_retry_requested": ("working", "Retrying filing"),
+    "handoff_waiting": ("danger-triangle", "Waiting for human browser action"),
+    "handoff_completed": ("check", "Completed browser handoff"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -325,7 +327,8 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
-        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "approved", "captcha_paused")),
+        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "approved", "captcha_paused"))
+        + len(store.list_handoffs(status="waiting_human", target_id=tid, browser="browser_a")),
         "age": _age(t["updated_at"]),
     }
 
@@ -335,6 +338,9 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     hb = read_heartbeat(cfg)
     running = [r for r in store.list_runs(status="running") if r["role"] != "scout_sub"]
     waiting: list[dict[str, Any]] = []
+    open_handoffs = store.list_handoffs(status="waiting_human")
+    handoff_by_report = {str(h["report_id"]): h for h in open_handoffs if h["report_id"]}
+    attached_handoffs: set[str] = set()
     for rep in [
         *store.list_reports(operator_status="pending"),
         *store.list_reports(operator_status="approved"),
@@ -342,12 +348,44 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     ]:
         kind = "captcha" if rep["operator_status"] == "captcha_paused" else "split" if _split(rep) else "report"
         c = store.get_candidate(int(rep["cand_id"]))
-        waiting.append({"kind": kind, "report": rep["report_id"], "candidate": rep["cand_id"], "target": c["target_id"], "severity": _severity(store, rep),
-                        "title": rep["polished_title"] or rep["title"], "age": _age(rep["created_at"]), "filing": filing(store, cfg, rep)})
+        item: dict[str, Any] = {
+            "kind": kind,
+            "report": rep["report_id"],
+            "candidate": rep["cand_id"],
+            "target": c["target_id"],
+            "severity": _severity(store, rep),
+            "title": rep["polished_title"] or rep["title"],
+            "age": _age(rep["created_at"]),
+            "filing": filing(store, cfg, rep),
+        }
+        hoff = handoff_by_report.get(str(rep["report_id"]))
+        if hoff is not None:
+            item["handoff"] = hoff["handoff_id"]
+            item["browser"] = hoff["browser"]
+            item["url"] = hoff["url"]
+            attached_handoffs.add(str(hoff["handoff_id"]))
+        waiting.append(item)
+    for h in open_handoffs:
+        if str(h["handoff_id"]) in attached_handoffs:
+            continue
+        waiting.append(
+            {
+                "kind": "handoff",
+                "handoff": h["handoff_id"],
+                "browser": h["browser"],
+                "target": h["target_id"],
+                "actor": h["actor_profile"],
+                "report": h["report_id"],
+                "url": h["url"],
+                "title": h["message"]
+                or ("Human action required in Browser A" if h["browser"] == "browser_a" else "Human action required in Browser B"),
+                "age": _age(h["created_at"]),
+            }
+        )
     paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
         waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Paused"), "age": _age(t["updated_at"])})
-    rank = {"captcha": 0, "report": 0, "split": 1, "paused": 2}
+    rank = {"captcha": 0, "handoff": 0, "report": 0, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
     beat = _age(hb.get("at"))
@@ -541,6 +579,57 @@ def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str
     done = Filer(store, cfg).retry_filing(str(rep["report_id"]))
     _mark(store, "You retried auto-submit", cand_id=int(cand_id))
     return {**done, "ok": True}
+
+
+def complete_handoff(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    handoff_id: str,
+    *,
+    url: str | None = None,
+    broker: Any | None = None,
+) -> dict[str, Any]:
+    """Complete a pending Browser A or Browser B human handoff."""
+    hoff = store.get_handoff(handoff_id)
+    if hoff is None:
+        raise KeyError(f"handoff {handoff_id} not found")
+    if str(hoff["status"]) != "waiting_human":
+        raise ValueError(f"handoff {handoff_id} is already {hoff['status']}")
+    if str(hoff["browser"]) == "browser_a":
+        if broker is None:
+            from hackbot.surfaces.registry import load_surface_module
+
+            broker = load_surface_module("web", "browse").BrowserABroker(store, config=cfg)
+        res = broker.complete_handoff(handoff_id)
+        if res.get("ok"):
+            _mark(store, "You completed a browser handoff", handoff_id=handoff_id, target_id=hoff["target_id"])
+        return res
+
+    # Browser B handoff (CAPTCHA / login / 2FA during report filing)
+    report_id = str(hoff["report_id"]) if hoff["report_id"] else None
+    if report_id and url:
+        Filer(store, cfg).operator_action(report_id, "submitted", url=url)
+    else:
+        store.resolve_handoff(handoff_id, status="completed")
+    store.append_event(
+        "handoff_completed",
+        {
+            "handoff_id": handoff_id,
+            "browser": "browser_b",
+            "target_id": hoff["target_id"],
+            "report_id": report_id,
+            **({"submission_url": url} if url else {}),
+        },
+    )
+    _mark(store, "You completed a report handoff", handoff_id=handoff_id, report_id=report_id)
+    return {
+        "ok": True,
+        "handoff_id": handoff_id,
+        "status": "completed",
+        "browser": "browser_b",
+        "report_id": report_id,
+        **({"submission_url": url} if url else {}),
+    }
 
 
 def open_path(store: HuntStore, cfg: HackbotConfig, what: str) -> dict[str, Any]:
