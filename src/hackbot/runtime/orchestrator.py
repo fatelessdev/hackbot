@@ -440,25 +440,75 @@ class Orchestrator:
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
     def resume(self) -> None:
-        """HQ's "Try again": paused source targets go on where they stopped. A role whose session failed to start gets
-        a new one; an agent that was holding a candidate is told to go on with it."""
+        """HQ's "Try again": paused source and web targets go on where they stopped. A role whose session failed to
+        start gets a new one; an agent that was holding a candidate is told to go on with it."""
+        web_net_roles = ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         for t in self.store.list_targets(status="paused"):
             tid = str(t["target_id"])
-            if t["surface_type"] not in SOURCE_SURFACES:
+            surface = str(t["surface_type"])
+            if surface in SOURCE_SURFACES:
+                self.paused_why.pop(tid, None)
+                self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
+                roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
+                for role in roles:
+                    run = self.store.live_run(tid, role)
+                    if run is None:
+                        if role != "tiebreaker":  # agent 4 starts when a candidate needs it
+                            self.new_run(tid, role)
+                    elif run["role"] == "scout_lead":
+                        self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+                    elif run["current_cand_id"] is not None:
+                        n = run["current_cand_id"]
+                        self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
+                self.store.append_event("target_resumed", {"target_id": tid})
                 continue
+            if surface not in WEB_SURFACES:
+                continue
+
             self.paused_why.pop(tid, None)
-            self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
-            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
-            for role in roles:
-                run = self.store.live_run(tid, role)
-                if run is None:
-                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
-                        self.new_run(tid, role)
-                elif run["role"] == "scout_lead":
-                    self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
-                elif run["current_cand_id"] is not None:
-                    n = run["current_cand_id"]
+            proxy = self._web_proxies.get(tid)
+            proxy_alive = proxy is not None and proxy.is_alive()
+            if proxy is not None and not proxy_alive:
+                self._web_proxies.pop(tid, None)
+
+            # If web_proxy_enabled and no live scope proxy is currently bound, retire stale live-network
+            # runs so `_check_web_proxies` restores a fresh proxy before dispatch respawns them.
+            live_runs = self.store.list_runs(target_id=tid, status="running")
+            remaining_live: list[Any] = []
+            for run in live_runs:
+                role = str(run["role"])
+                rid = str(run["run_id"])
+                if getattr(self.cfg, "web_proxy_enabled", False) and not proxy_alive and role in web_net_roles:
+                    self.store.update_run_status(rid, "errored", ended=True)
+                    self.store.set_current_cand(rid, None)
+                    self.outbox.append(("end", rid, ""))
+                else:
+                    remaining_live.append(run)
+
+            held_cands = {int(r["current_cand_id"]) for r in remaining_live if r["current_cand_id"] is not None}
+            cands = self.store.list_candidates(tid)
+            for c in cands:
+                cid = int(c["cand_id"])
+                if str(c["status"]) in ("checking", "proving") and cid not in held_cands:
+                    self.store.set_candidate_status(cid, "queued")
+
+            cands = self.store.list_candidates(tid)
+            has_pending_cands = any(str(c["status"]) in ("queued", "checking", "proving", "tiebreak") for c in cands)
+            has_live_hunter = any(str(r["role"]) in ("cartographer", "web_broad", "web_deep") for r in remaining_live)
+            has_done_deep = any(
+                str(r["role"]) == "web_deep" and str(r["status"]) == "done"
+                for r in self.store.list_runs(target_id=tid)
+            )
+            new_status = "verifying" if (has_pending_cands and not has_live_hunter and has_done_deep) else "scouting"
+            self.store.set_target_status(tid, new_status)
+
+            for run in remaining_live:
+                if run["current_cand_id"] is not None:
+                    n = int(run["current_cand_id"])
                     self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
+                elif str(run["role"]) in ("cartographer", "web_broad", "web_deep", "chainer") and run["chat_id"]:
+                    self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+
             self.store.append_event("target_resumed", {"target_id": tid})
 
     async def _start_web_proxy(self, tid: str) -> Any:

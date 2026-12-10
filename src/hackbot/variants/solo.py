@@ -131,13 +131,45 @@ def build_solo_first_message(
 def dispatch_solo_target(orch: Any, target_id: str) -> None:
     """Variant 04 minimalist dispatch: ONE unbroken `web_deep` -> Fresh `final_gate` on `tiebreak` candidates."""
     store: HuntStore = orch.store
+    cfg = orch.cfg
     t = store.get_target(target_id)
     if t is None:
         return
+    shared = Path(str(t["shared_folder"]))
     cands = store.list_candidates(target_id)
-    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
+    deep_live = store.live_run(target_id, "web_deep")
 
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
+    # Wire max-`solo_max_bounces` `needs_repro` bounce from `final_gate` back to live `web_deep`.
+    if deep_live is not None:
+        limit = int(getattr(cfg, "solo_max_bounces", 1))
+        bounces = read_bounces(shared)
+        for c in cands:
+            if str(c["status"]) != "unproved":
+                continue
+            cid = int(c["cand_id"])
+            if bounces.get(str(cid), 0) >= limit:
+                continue
+            verdicts = store.list_verdicts_with_models(cid)
+            if not verdicts:
+                continue
+            latest = verdicts[-1]
+            if str(latest["role"]) == "final_gate" and str(latest["verdict"]) == "unproved":
+                question = str(latest["reason"] or "Provide verified proof flow and negative control")
+                res = request_needs_repro_bounce(orch, target_id, cid, question)
+                if res.get("bounced"):
+                    bounces[str(cid)] = int(res["bounces"])
+        cands = store.list_candidates(target_id)
+
+    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
+    queued = [c for c in cands if str(c["status"]) == "queued"]
+    pending_verification = bool(queued) or any(str(c["status"]) in ("checking", "proving") for c in cands)
+
+    from hackbot.surfaces.web.pipeline import (
+        close_idle_final_gate_if_drained,
+        close_idle_verifier_if_drained,
+        dispatch_fresh_final_gate,
+        dispatch_queued_verifier,
+    )
 
     dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="solo")
 
@@ -149,11 +181,21 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
         orch.new_run(target_id, "web_deep")
         deep_live = store.live_run(target_id, "web_deep")
 
+    producers_done = analyst_live is None and deep_live is None and has_done_deep
+    if producers_done and queued:
+        dispatch_queued_verifier(orch, target_id, queued)
+    elif producers_done:
+        close_idle_verifier_if_drained(orch, target_id, pending_verification=pending_verification)
+
+    verifier_live = store.live_run(target_id, "verifier")
+    all_producers_done = producers_done and not pending_verification and verifier_live is None
+
     if close_idle_final_gate_if_drained(
         orch,
         target_id,
-        producers_done=(analyst_live is None and deep_live is None and has_done_deep),
+        producers_done=all_producers_done,
         tiebreaks=tiebreaks,
+        queued=queued,
     ):
         if str(t["status"]) != "done":
             store.set_target_status(target_id, "done")

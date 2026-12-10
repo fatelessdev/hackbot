@@ -172,18 +172,71 @@ def _minutes_since_last_candidate(
     return max(0.0, (now - latest_ts) / 60.0)
 
 
-def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> list[str]:
+def _protected_artifact_paths(
+    store: "HuntStore | None",
+    target_id: str,
+    notes_dir: Path,
+) -> set[Path]:
+    """Collect resolved paths inside `notes_dir` declared in `artifacts` of non-finalized candidates' latest proved verdicts."""
+    if store is None:
+        return set()
+    notes_root = notes_dir.resolve()
+    protected: set[Path] = set()
+    for cand in store.list_candidates(target_id):
+        if str(cand["status"]) in ("closed", "reported", "held", "unproved"):
+            continue
+        verdicts = store.list_verdicts(int(cand["cand_id"]))
+        latest_proved = next((v for v in reversed(verdicts) if str(v["verdict"]) == "proved"), None)
+        if latest_proved is None:
+            continue
+        pa = safe_json_loads(latest_proved["proof_artifacts_json"], {})
+        if not isinstance(pa, dict):
+            continue
+        for raw_art in pa.get("artifacts") or []:
+            raw_s = str(raw_art).strip()
+            if not raw_s:
+                continue
+            p = Path(raw_s)
+            if not p.is_absolute():
+                p = notes_dir / p
+            try:
+                resolved = p.resolve(strict=False)
+            except OSError:
+                continue
+            if resolved.is_relative_to(notes_root):
+                protected.add(resolved)
+    return protected
+
+
+def archive_wave_notes(
+    cfg: "HackbotConfig",
+    target_id: str,
+    prev_wave: int,
+    *,
+    store: "HuntStore | None" = None,
+) -> list[str]:
     """Move loose Wave N scratch files out of `notes/web_deep/` into `.wave{N}-archive/` while
-    preserving `report-*.md`, `verdict-*.md`, and `.tmp/` so pending `final_gate` reads never break."""
+    preserving `report-*.md`, `verdict-*.md`, `.tmp/`, and any proof artifacts referenced by
+    non-finalized candidates so pending `final_gate` reads never break."""
     notes_dir = notes_path(cfg, target_id, "web_deep")
     if not notes_dir.is_dir():
         return []
+    protected = _protected_artifact_paths(store, target_id, notes_dir)
     archive_dir = notes_dir / f".wave{prev_wave}-archive"
     moved: list[str] = []
     for entry in sorted(notes_dir.iterdir()):
         name = entry.name
         if name.startswith(".") or _PRESERVE_NOTE_RE.match(name):
             continue
+        if protected:
+            try:
+                entry_res = entry.resolve(strict=False)
+            except OSError:
+                entry_res = None
+            if entry_res is not None and any(
+                p == entry_res or p.is_relative_to(entry_res) for p in protected
+            ):
+                continue
         archive_dir.mkdir(parents=True, exist_ok=True)
         dest = archive_dir / name
         if dest.exists():
@@ -384,7 +437,7 @@ def _launch_wave(
             remaining_m=remaining_m,
             budget_m=budget_m,
         )
-        archive_wave_notes(orch.cfg, target_id, wave - 1)
+        archive_wave_notes(orch.cfg, target_id, wave - 1, store=orch.store)
         reset_coverage_for_next_wave(orch.cfg, target_id)
 
     state["current_wave"] = wave
@@ -511,8 +564,15 @@ def dispatch_relay_target(
 
     cands = store.list_candidates(target_id)
     tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
+    queued = [c for c in cands if str(c["status"]) == "queued"]
+    pending_verification = bool(queued) or any(str(c["status"]) in ("checking", "proving") for c in cands)
 
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
+    from hackbot.surfaces.web.pipeline import (
+        close_idle_final_gate_if_drained,
+        close_idle_verifier_if_drained,
+        dispatch_fresh_final_gate,
+        dispatch_queued_verifier,
+    )
 
     dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="relay")
 
@@ -613,7 +673,21 @@ def dispatch_relay_target(
         and has_done_deep
         and (current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m))
     )
-    if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
+    if producers_done and queued:
+        dispatch_queued_verifier(orch, target_id, queued)
+    elif producers_done:
+        close_idle_verifier_if_drained(orch, target_id, pending_verification=pending_verification)
+
+    verifier_live = store.live_run(target_id, "verifier")
+    all_producers_done = producers_done and not pending_verification and verifier_live is None
+
+    if close_idle_final_gate_if_drained(
+        orch,
+        target_id,
+        producers_done=all_producers_done,
+        tiebreaks=tiebreaks,
+        queued=queued,
+    ):
         if str(t["status"]) != "done":
             store.set_target_status(target_id, "done")
             store.append_event(

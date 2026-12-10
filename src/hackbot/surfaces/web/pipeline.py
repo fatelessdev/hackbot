@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
 
 WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "jury", "chainer", "final_gate"})
+PENDING_CANDIDATE_STATUSES = frozenset({"queued", "checking", "proving", "tiebreak"})
 _VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
 _CVSS_IN_TEXT_RE = re.compile(r"CVSS:3\.1/[A-Za-z0-9:/]+")
 
@@ -196,40 +197,106 @@ def record_web_verdict(
     return f"candidate {cand_id}: {verdict}{filing_tag} recorded -> {route.status}{filed}", route
 
 
+def _sanitize_artifact_name(raw_path: str, resolved: Path | None, allowed_roots: list[Path]) -> str:
+    """Return a sanitized relative path or basename with zero host filesystem prefixes."""
+    if resolved is not None:
+        for root in allowed_roots:
+            if resolved.is_relative_to(root):
+                rel = resolved.relative_to(root).as_posix()
+                if rel and rel != ".":
+                    return rel
+    name = Path(raw_path).name.strip()
+    if not name or name in (".", ".."):
+        return "<invalid>"
+    return name
+
+
 def _stage_final_gate_artifacts(
     store: HuntStore,
     cfg: "HackbotConfig",
     target_id: str,
     cid: int,
     fg_notes: Path,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[dict[str, str]]]:
     """Copy declared prover artifacts (screenshots, videos, PoCs) into `notes/final_gate/artifacts-<cid>/`
-    and return `(staged_paths, proof_flows, control_flows)` from the latest proved verdict."""
+    and return `(staged_paths, proof_flows, control_flows, artifact_warnings)` from the latest proved verdict.
+
+    Strictly verifies that every artifact resolves inside the target's notes or shared directory without
+    symlink escapes; rejects out-of-scope paths and records deterministic `missing_artifact` warnings."""
     verdicts = store.list_verdicts_with_models(cid)
     latest_proved = next((v for v in reversed(verdicts) if str(v["verdict"]) == "proved"), None)
     if latest_proved is None:
-        return [], [], []
+        return [], [], [], []
     pa = safe_json_loads(latest_proved["proof_artifacts_json"], {})
     if not isinstance(pa, dict):
-        return [], [], []
+        return [], [], [], []
     proof_flows = [str(f) for f in (pa.get("proof_flows") or []) if str(f).strip()]
     control_flows = [str(f) for f in (pa.get("control_flows") or []) if str(f).strip()]
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
+    artifact_warnings: list[dict[str, str]] = []
     if raw_artifacts:
+        notes_root = (cfg.work_dir / target_id / "notes").resolve()
+        allowed_roots: list[Path] = [notes_root]
+        t_row = store.get_target(target_id)
+        shared_root: Path | None = None
+        if t_row is not None and t_row["shared_folder"]:
+            shared_root = Path(str(t_row["shared_folder"])).resolve()
+            allowed_roots.append(shared_root)
+        prover_role = str(latest_proved["role"] or "web_deep")
+        role_notes = notes_path(cfg, target_id, prover_role)
         dest_dir = fg_notes / f"artifacts-{cid}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
         for idx, raw_path in enumerate(raw_artifacts):
             src = Path(raw_path)
-            if not src.is_file():
+            if not src.is_absolute():
+                rel_candidates = [role_notes / src, notes_path(cfg, target_id, "web_deep") / src]
+                if shared_root is not None:
+                    rel_candidates.append(shared_root / src)
+                src = next((p for p in rel_candidates if p.exists() or p.is_symlink()), rel_candidates[0])
+            try:
+                resolved = src.resolve(strict=False)
+            except OSError:
+                resolved = None
+            in_scope = resolved is not None and any(resolved.is_relative_to(root) for root in allowed_roots)
+            if not in_scope:
+                safe_name = _sanitize_artifact_name(raw_path, None, allowed_roots)
+                artifact_warnings.append(
+                    {"warning": "missing_artifact", "artifact": safe_name, "reason": "out_of_scope"}
+                )
+                store.append_event(
+                    "missing_artifact",
+                    {
+                        "target_id": target_id,
+                        "cand_id": int(cid),
+                        "artifact": safe_name,
+                        "reason": "out_of_scope",
+                    },
+                )
                 continue
-            dst = dest_dir / src.name
-            if dst.exists() and dst.resolve() != src.resolve():
-                dst = dest_dir / f"{idx}_{src.name}"
-            if dst.resolve() != src.resolve():
-                shutil.copy2(src, dst)
+            assert resolved is not None
+            if not resolved.is_file():
+                safe_name = _sanitize_artifact_name(raw_path, resolved, allowed_roots)
+                artifact_warnings.append(
+                    {"warning": "missing_artifact", "artifact": safe_name, "reason": "missing"}
+                )
+                store.append_event(
+                    "missing_artifact",
+                    {
+                        "target_id": target_id,
+                        "cand_id": int(cid),
+                        "artifact": safe_name,
+                        "reason": "missing",
+                    },
+                )
+                continue
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dst = dest_dir / resolved.name
+            if dst.exists() and dst.resolve() != resolved:
+                dst = dest_dir / f"{idx}_{resolved.name}"
+            if dst.resolve() != resolved:
+                shutil.copy2(resolved, dst)
             staged.append(str(dst))
-    return staged, proof_flows, control_flows
+    return staged, proof_flows, control_flows, artifact_warnings
 
 
 def _build_final_gate_evidence_pack(
@@ -240,6 +307,8 @@ def _build_final_gate_evidence_pack(
     proof_flows: list[str],
     control_flows: list[str],
     fg_notes: Path,
+    *,
+    artifact_warnings: list[dict[str, str]] | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Deterministically pre-assemble `<notes/final_gate>/evidence-<N>.json` so `final_gate`
     reads all cited flows, lint precheck, and potential duplicate overlap in ONE file read."""
@@ -545,6 +614,7 @@ def _build_final_gate_evidence_pack(
         **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],
         "control_flows": [_load_flow(fid) for fid in control_flows],
+        **({"missing_artifacts": artifact_warnings} if artifact_warnings else {}),
         **({"related_entity_flows": related_entity_flows} if related_entity_flows else {}),
         **({"value_lineage": value_lineage} if value_lineage else {}),
     }
@@ -580,9 +650,18 @@ def prepare_final_gate_candidate(
                 f"{cand['attacker_story']}\n",
                 encoding="utf-8",
             )
-    staged_artifacts, proof_flows, control_flows = _stage_final_gate_artifacts(store, cfg, target_id, cid, fg_notes)
+    staged_artifacts, proof_flows, control_flows, artifact_warnings = _stage_final_gate_artifacts(
+        store, cfg, target_id, cid, fg_notes
+    )
     pack_path, overlaps = _build_final_gate_evidence_pack(
-        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes
+        store,
+        target_id,
+        cand,
+        rep_file,
+        proof_flows,
+        control_flows,
+        fg_notes,
+        artifact_warnings=artifact_warnings,
     )
     extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + lint + overlap check): `{pack_path}`."]
     if proof_flows:
@@ -594,6 +673,9 @@ def prepare_final_gate_candidate(
         extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check `overlapping_candidates` in `{pack_path}` (do NOT call `hb candidate show` on sibling IDs; all overlap metadata is already in your pack) and use `--duplicate-of` / `--file hold` if not a distinct root cause.")
     if staged_artifacts:
         extras.append(f"Staged proof artifacts (readable in your notes folder): {', '.join(staged_artifacts)}.")
+    if artifact_warnings:
+        warn_names = ", ".join(f"{w['artifact']} ({w['reason']})" for w in artifact_warnings[:5])
+        extras.append(f"MISSING/REJECTED ARTIFACT WARNING: {warn_names} — see `missing_artifacts` in `{pack_path}`.")
     fg_fam = str(fg_run["model_family"] or "").strip().lower() if "model_family" in fg_run.keys() else ""
     rep_run = store.get_run(str(cand["reporter_run_id"])) if cand["reporter_run_id"] else None
     rep_fam = str(rep_run["model_family"] or "").strip().lower() if (rep_run is not None and "model_family" in rep_run.keys()) else ""
@@ -642,18 +724,73 @@ def dispatch_fresh_final_gate(
             prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_run, label=label)
 
 
+def dispatch_queued_verifier(
+    orch: Any,
+    target_id: str,
+    queued: list[Any],
+) -> bool:
+    """Lazily spawn or feed an independent `verifier` run for `queued` candidates in priority order.
+    Returns True if any queued candidate was present (spawned/assigned or waiting on an active verifier)."""
+    store: HuntStore = orch.store
+    ordered = sorted(queued, key=lambda c: candidate_priority_key(store, c))
+    if not ordered:
+        return False
+    ver_live = store.live_run(target_id, "verifier")
+    if ver_live is None:
+        orch.new_run(target_id, "verifier")
+        return True
+    if ver_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(ver_live):
+        top = ordered[0]
+        cid = int(top["cand_id"])
+        store.set_candidate_status(cid, "checking")
+        store.set_current_cand(str(ver_live["run_id"]), cid)
+        orch.post(
+            ver_live,
+            f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.",
+        )
+    return True
+
+
+def close_idle_verifier_if_drained(
+    orch: Any,
+    target_id: str,
+    *,
+    pending_verification: bool,
+) -> bool:
+    """Close an idle `verifier` run once no `queued`/`checking`/`proving` candidates remain."""
+    if pending_verification:
+        return False
+    store: HuntStore = orch.store
+    ver_live = store.live_run(target_id, "verifier")
+    if ver_live is None:
+        return True
+    if ver_live["current_cand_id"] is not None:
+        return False
+    is_idle = True if not getattr(orch, "idle", None) else bool(orch.idle(ver_live))
+    if not is_idle:
+        return False
+    rid = str(ver_live["run_id"])
+    store.update_run_status(rid, "done", ended=True)
+    if hasattr(orch, "outbox"):
+        orch.outbox.append(("end", rid, ""))
+    return True
+
+
 def close_idle_final_gate_if_drained(
     orch: Any,
     target_id: str,
     *,
     producers_done: bool,
     tiebreaks: list[Any],
+    queued: list[Any] | None = None,
 ) -> bool:
-    """Close an idle `final_gate` run once all upstream producers are done and no `tiebreak` candidates remain.
+    """Close an idle `final_gate` run once all upstream producers are done and no pending candidates remain.
     Prevents targets from deadlocking in `scouting` after `final_gate` finishes its last candidate."""
-    if not producers_done or tiebreaks:
+    if not producers_done or tiebreaks or queued:
         return False
     store: HuntStore = orch.store
+    if any(str(c["status"]) in ("checking", "proving") for c in store.list_candidates(target_id)):
+        return False
     fg_live = store.live_run(target_id, "final_gate")
     if fg_live is None:
         return True
@@ -954,15 +1091,7 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
 
     # 2. Lazily spawn verifier ONLY when queued candidates exist (and enforce priority order)
     if queued:
-        ver_live = store.live_run(target_id, "verifier")
-        if ver_live is None:
-            orch.new_run(target_id, "verifier")
-        elif ver_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(ver_live):
-            top = queued[0]
-            cid = int(top["cand_id"])
-            store.set_candidate_status(cid, "checking")
-            store.set_current_cand(str(ver_live["run_id"]), cid)
-            orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
+        dispatch_queued_verifier(orch, target_id, queued)
 
     # 3. Lazily spawn a Fresh Neon final_gate session per tiebreak candidate (zero cross-candidate context leakage)
     dispatch_fresh_final_gate(orch, target_id, tiebreaks)
@@ -979,12 +1108,12 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
         if should_spawn_chainer(store, cfg, target_id):
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
-        elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):
+        elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks, queued=queued):
             store.set_target_status(target_id, "done")
             store.append_event("target_done", {"target_id": target_id})
     elif not stage1_live and not pass_a_pending and has_chainer:
         chainer_done = store.live_run(target_id, "chainer") is None
-        if close_idle_final_gate_if_drained(orch, target_id, producers_done=chainer_done, tiebreaks=tiebreaks):
+        if close_idle_final_gate_if_drained(orch, target_id, producers_done=chainer_done, tiebreaks=tiebreaks, queued=queued):
             if str(t["status"]) != "done":
                 store.set_target_status(target_id, "done")
                 store.append_event("target_done", {"target_id": target_id})
