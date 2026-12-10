@@ -589,10 +589,101 @@ def test_hq_finding_detail_enriches_web_proof_flows_and_luau_has_viewer(store: H
     cf = wp["control_flow_details"][0]
     assert cf["found"] is True and cf["status"] == 403 and cf["response_body_truncated"] is False
 
-    # Verify hq-plugin/finding.luau wires FlowCard, proof_flow_details, control_flow_details, and ui.clipboard.write
+    # Verify hq-plugin/finding.luau coordinates FlowCard + Copy as cURL cleanly inside tabbed `Proofs & Flows` view
     luau_src = (Path(__file__).resolve().parents[2] / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    assert 'require("@ds/tabs")' in luau_src
+    assert 'label = "Proofs & Flows"' in luau_src
     assert "proof_flow_details" in luau_src
     assert "control_flow_details" in luau_src
     assert "Copy as cURL" in luau_src
     assert "ui.clipboard.write" in luau_src
     assert "FlowCard" in luau_src
+    # FlowCard must live inside verdict_proofs (Proofs & Flows tab), not duplicated in verdict_summary (Overview)
+    summary_section = luau_src.split("local function verdict_summary", 1)[1].split("local function verdict_proofs", 1)[0]
+    proofs_section = luau_src.split("local function verdict_proofs", 1)[1].split("local function count_proof_items", 1)[0]
+    assert "FlowCard" not in summary_section
+    assert "FlowCard" in proofs_section
+
+
+def test_unified_secret_redaction_on_har_and_curl_exports_and_header_grep(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """`--redact` HAR/cURL exports use unified `core.redact` across URLs, credential headers, form bodies, and PEM keys, and `final_gate`/`jury` cannot grep raw credential headers."""
+    _prog, tid = seed_web_target(store)
+    tok_fg = seed_run(store, run_id="run_fg_hdr", target_id=tid, role="final_gate")
+
+    pem_key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenbody123\n-----END RSA PRIVATE KEY-----"
+    _insert_flow(
+        store,
+        tmp_cfg,
+        tid,
+        "flow_redact_all",
+        url="https://alice:urlpass99@api.example.com/v1/login?api_key=UrlKeySecret77&page=2",
+        method="POST",
+        actor="user_a",
+        status=200,
+        request_headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": "Bearer auth-secret-val-888",
+            "Proxy-Authorization": "Basic cHJveHk6c2VjcmV0",
+            "X-Api-Key": "sk_live_0123456789abcdef012345",
+            "Cookie": "sid=cookie-secret-555",
+            "X-Safe-Header": "visible-hdr-ok",
+        },
+        request_body="user=alice&password=FormPassword99&csrf_token=CsrfSecret44",
+        response_headers={"Content-Type": "text/plain"},
+        response_body=f"ok\n{pem_key}\nAKIAIOSFODNN7EXAMPLE\n",
+    )
+
+    cl = hb.HbClient(config=tmp_cfg)
+    har_res = hb.dispatch(
+        hb.build_parser().parse_args(["obs", "export", "flow_redact_all", "--format", "har", "--redact"]),
+        cl,
+        tmp_cfg,
+    )
+    har_text = json.dumps(har_res)
+    for leaked in (
+        "urlpass99",
+        "UrlKeySecret77",
+        "auth-secret-val-888",
+        "cHJveHk6c2VjcmV0",
+        "sk_live_0123456789abcdef012345",
+        "cookie-secret-555",
+        "FormPassword99",
+        "CsrfSecret44",
+        "MIIEowIBAAKCAQEAtokenbody123",
+        "AKIAIOSFODNN7EXAMPLE",
+    ):
+        assert leaked not in har_text, f"HAR --redact leaked {leaked}"
+    assert "page=2" in har_text
+    assert "user=alice" in har_text
+    assert "visible-hdr-ok" in har_text
+    assert "[REDACTED_PRIVATE_KEY]" in har_text
+
+    curl_res = hb.dispatch(
+        hb.build_parser().parse_args(["obs", "export", "flow_redact_all", "--format", "curl", "--redact"]),
+        cl,
+        tmp_cfg,
+    )
+    curl_cmd = curl_res["_raw_stdout"]
+    for leaked in (
+        "urlpass99",
+        "UrlKeySecret77",
+        "auth-secret-val-888",
+        "cHJveHk6c2VjcmV0",
+        "sk_live_0123456789abcdef012345",
+        "cookie-secret-555",
+        "FormPassword99",
+        "CsrfSecret44",
+    ):
+        assert leaked not in curl_cmd, f"cURL --redact leaked {leaked}"
+    assert "page=2" in curl_cmd
+    assert "user=alice" in curl_cmd
+
+    # final_gate must not match redacted credential header values via obs_list header_grep
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
+    fg_leak = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "header_grep": "auth-secret-val-888"})
+    assert fg_leak["ok"] is True and fg_leak["observations"] == []
+    fg_safe = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "header_grep": "visible-hdr-ok"})
+    assert fg_safe["ok"] is True and [r["flow_id"] for r in fg_safe["observations"]] == ["flow_redact_all"]
+

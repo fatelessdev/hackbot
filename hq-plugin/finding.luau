@@ -9,6 +9,7 @@ local Badge = require("@ds/badge").Badge
 local Button = require("@ds/button")
 local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
+local Tabs = require("@ds/tabs")
 local status = require("@ds/status")
 
 return function(zeron: any, hb: any, P: any): any
@@ -140,48 +141,38 @@ return function(zeron: any, hb: any, P: any): any
 
 	local OK, QUIET = "$zeron.tone.success.ink", "$text.tertiary"
 
-	-- One agent's verdict: proved with its exploit and control, dropped by a
-	-- rule, or couldn't prove it.
-	local function verdict(v: any): Node
+	-- Concise verdict summary for the Overview tab (full transcripts & exploit output live in Proofs & Flows).
+	local function verdict_summary(v: any): Node
 		local under = P.join { v.model, P.ago(v.age) }
 		local body: { Node } = {}
 		if v.reason and v.reason ~= "" then
 			table.insert(body, words(v.reason))
 		end
 		if v.verdict == "proved" then
-			ran("Exploit", v.exploit, body)
-			ran("Control", v.control, body)
+			local summary_parts: { string } = {}
+			if type(v.exploit) == "table" and v.exploit.cmd then
+				table.insert(summary_parts, "exploit")
+			end
+			if type(v.control) == "table" and v.control.cmd then
+				table.insert(summary_parts, "control")
+			end
 			if type(v.web_proof) == "table" then
 				local wp = v.web_proof
-				if type(wp.proof_flow_details) == "table" and #wp.proof_flow_details > 0 then
-					table.insert(body, Text { "Proof flows", style = "caption", tone = "primary", mt = "$space.2" })
-					for _, flow_item in wp.proof_flow_details do
-						table.insert(body, FlowCard { flow = flow_item })
-					end
-				elseif type(wp.proof_flows) == "table" and #wp.proof_flows > 0 then
-					table.insert(body, Text { "Proof flows", style = "caption", tone = "primary", mt = "$space.2" })
-					table.insert(body, mono(table.concat(wp.proof_flows, ", ")))
+				local np = if type(wp.proof_flow_details) == "table" then #wp.proof_flow_details else 0
+				local nc = if type(wp.control_flow_details) == "table" then #wp.control_flow_details else 0
+				local no = if type(wp.oob_hits) == "table" then #wp.oob_hits else 0
+				if np > 0 then
+					table.insert(summary_parts, P.count(np, "proof flow"))
 				end
-				if type(wp.control_flow_details) == "table" and #wp.control_flow_details > 0 then
-					table.insert(body, Text { "Negative control flows", style = "caption", tone = "primary", mt = "$space.2" })
-					for _, flow_item in wp.control_flow_details do
-						table.insert(body, FlowCard { flow = flow_item, quiet = true })
-					end
-				elseif type(wp.control_flows) == "table" and #wp.control_flows > 0 then
-					table.insert(body, Text { "Negative control flows", style = "caption", tone = "primary", mt = "$space.2" })
-					table.insert(body, mono(table.concat(wp.control_flows, ", "), true))
-				elseif type(wp.no_control_reason) == "string" and wp.no_control_reason ~= "" then
-					table.insert(body, Text { "Negative control", style = "caption", tone = "primary", mt = "$space.2" })
-					table.insert(body, words(wp.no_control_reason))
+				if nc > 0 then
+					table.insert(summary_parts, P.count(nc, "control flow"))
 				end
-				if type(wp.oob_hits) == "table" and #wp.oob_hits > 0 then
-					table.insert(body, Text { "OOB hits", style = "caption", tone = "primary", mt = "$space.2" })
-					table.insert(body, mono(table.concat(wp.oob_hits, ", ")))
+				if no > 0 then
+					table.insert(summary_parts, P.count(no, "OOB hit"))
 				end
-				if type(wp.artifacts) == "table" and #wp.artifacts > 0 then
-					table.insert(body, Text { "Artifacts", style = "caption", tone = "primary", mt = "$space.2" })
-					table.insert(body, mono(table.concat(wp.artifacts, "\n"), true))
-				end
+			end
+			if #summary_parts > 0 then
+				table.insert(body, P.caption(`Evidence in Proofs & Flows: {P.join(summary_parts)}`))
 			end
 			return proof("check-circle", OK, `{v.who} proved it`, under, body)
 		elseif v.verdict == "drop" then
@@ -189,6 +180,77 @@ return function(zeron: any, hb: any, P: any): any
 			return proof("close-circle", QUIET, `{v.who} dropped it: {why}`, under, body)
 		end
 		return proof("info-circle", P.STUCK, `{v.who} couldn't prove it`, under, body)
+	end
+
+	-- Full proof & HTTP transcript section for the Proofs & Flows tab.
+	local function verdict_proofs(v: any): Node?
+		if v.verdict ~= "proved" then
+			return nil
+		end
+		local under = P.join { v.model, P.ago(v.age) }
+		local body: { Node } = {}
+		ran("Exploit", v.exploit, body)
+		ran("Control", v.control, body)
+		if type(v.web_proof) == "table" then
+			local wp = v.web_proof
+			if type(wp.proof_flow_details) == "table" and #wp.proof_flow_details > 0 then
+				table.insert(body, Text { "Proof flows", style = "caption", tone = "primary", mt = "$space.2" })
+				for _, flow_item in wp.proof_flow_details do
+					table.insert(body, FlowCard { flow = flow_item })
+				end
+			end
+			if type(wp.control_flow_details) == "table" and #wp.control_flow_details > 0 then
+				table.insert(body, Text { "Negative control flows", style = "caption", tone = "primary", mt = "$space.2" })
+				for _, flow_item in wp.control_flow_details do
+					table.insert(body, FlowCard { flow = flow_item, quiet = true })
+				end
+			elseif type(wp.no_control_reason) == "string" and wp.no_control_reason ~= "" then
+				table.insert(body, Text { "Negative control", style = "caption", tone = "primary", mt = "$space.2" })
+				table.insert(body, words(wp.no_control_reason))
+			end
+			if type(wp.oob_hits) == "table" and #wp.oob_hits > 0 then
+				table.insert(body, Text { "OOB hits", style = "caption", tone = "primary", mt = "$space.2" })
+				table.insert(body, mono(table.concat(wp.oob_hits, ", ")))
+			end
+			if type(wp.artifacts) == "table" and #wp.artifacts > 0 then
+				table.insert(body, Text { "Artifacts", style = "caption", tone = "primary", mt = "$space.2" })
+				table.insert(body, mono(table.concat(wp.artifacts, "\n"), true))
+			end
+		end
+		if #body == 0 then
+			return nil
+		end
+		return proof("check-circle", OK, `{v.who} proved it`, under, body)
+	end
+
+	local function count_proof_items(f: any): number
+		local total = 0
+		for _, v in f.verdicts do
+			if v.verdict == "proved" then
+				if type(v.exploit) == "table" and v.exploit.cmd then
+					total += 1
+				end
+				if type(v.control) == "table" and v.control.cmd then
+					total += 1
+				end
+				if type(v.web_proof) == "table" then
+					local wp = v.web_proof
+					if type(wp.proof_flow_details) == "table" then
+						total += #wp.proof_flow_details
+					end
+					if type(wp.control_flow_details) == "table" then
+						total += #wp.control_flow_details
+					end
+					if type(wp.oob_hits) == "table" then
+						total += #wp.oob_hits
+					end
+					if type(wp.artifacts) == "table" then
+						total += #wp.artifacts
+					end
+				end
+			end
+		end
+		return total
 	end
 
 	local function neon(r: any): Node?
@@ -206,8 +268,10 @@ return function(zeron: any, hb: any, P: any): any
 		local d = ui.use_state(nil :: any)
 		local err = ui.use_state(nil :: string?)
 		local busy = ui.use_state(nil :: string?)
+		local tab = ui.use_state("overview")
 		local asking = ui.use_state(false)
 		local filing = ui.use_state(false)
+		local confirming_retry = ui.use_state(false)
 		local function load()
 			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
 				if data then
@@ -255,8 +319,13 @@ return function(zeron: any, hb: any, P: any): any
 				end
 			end
 			local steps: { Node } = {}
+			local proof_cards: { Node } = {}
 			for _, v in f.verdicts do
-				table.insert(steps, verdict(v))
+				table.insert(steps, verdict_summary(v))
+				local pc = verdict_proofs(v)
+				if pc then
+					table.insert(proof_cards, pc)
+				end
 			end
 			if #steps == 0 then
 				table.insert(steps, proof("clock-circle", QUIET, "No verdict yet", f.stage, {}))
@@ -310,9 +379,10 @@ return function(zeron: any, hb: any, P: any): any
 					})
 				end
 			end
+			local proof_count = count_proof_items(f)
 			return ui.column {
 				w_full = true,
-				gap = "$space.5",
+				gap = "$space.4",
 				ui.column {
 					w_full = true,
 					gap = "$space.2",
@@ -326,20 +396,55 @@ return function(zeron: any, hb: any, P: any): any
 					if f.story ~= "" then Text { f.story, style = "body", tone = "secondary", wrap = true } else nil,
 					P.caption(`Found by {f.by}`),
 				},
-				Settings.Section { title = "Why to believe it", Settings.Group(steps) },
-				if r
-					then Settings.Section {
-						title = "The report",
-						description = P.join {
-							`Written by {r.by}`,
-							if r.self_proved then "agents 2 and 3 couldn't prove it; agent 4 did" else nil,
-						} :: any,
-						Settings.Group {
-							ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
-						},
+				Tabs {
+					value = tab,
+					options = {
+						{ value = "overview", label = "Overview" },
+						{ value = "proofs", label = "Proofs & Flows", count = function(): number
+							return proof_count
+						end },
+						{ value = "report", label = "Report" },
+					},
+					rule = true,
+				},
+				ui.presence(function(): string
+					return tab:get()
+				end, function(active_tab: string): Node
+					if active_tab == "proofs" then
+						if #proof_cards == 0 then
+							return EmptyState {
+								icon = "info-circle",
+								title = "No proofs or flows yet",
+								body = "HTTP transcripts and exploit proofs appear here once an agent proves this candidate.",
+							}
+						end
+						return Settings.Section { title = "Proofs & Flows", Settings.Group(proof_cards) }
+					elseif active_tab == "report" then
+						if not r then
+							return EmptyState {
+								icon = "clock-circle",
+								title = "No report yet",
+								body = "A report is written once this candidate is proved.",
+							}
+						end
+						return Settings.Section {
+							title = "The report",
+							description = P.join {
+								`Written by {r.by}`,
+								if r.self_proved then "agents 2 and 3 couldn't prove it; agent 4 did" else nil,
+							} :: any,
+							Settings.Group {
+								ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
+							},
+						}
+					end
+					return ui.column {
+						w_full = true,
+						gap = "$space.5",
+						Settings.Section { title = "Why to believe it", Settings.Group(steps) },
+						Settings.Section { title = "More", Settings.Group(more) },
 					}
-					else nil,
-				Settings.Section { title = "More", Settings.Group(more) },
+				end, { w_full = true }),
 			}
 		end
 
@@ -348,16 +453,141 @@ return function(zeron: any, hb: any, P: any): any
 			if not r then
 				return ui.div {}
 			end
-			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
+			local is_terminal = r.operator == "submitted" or r.operator == "auto_submitted_neon" or r.operator == "dismissed"
+			local is_approved = r.operator == "approved"
+			local is_stopped = r.filing.state == "stopped"
+			local can_retry = not is_terminal and (is_stopped or r.operator == "captcha_paused")
+			local interrupted = is_stopped and string.find(r.filing.words or "", "Filing started and didn't finish", 1, true) ~= nil
 			local function said(): string
 				local now = d:get()
 				return if now and now.report then now.report.filing.words else ""
 			end
 			local done = ({
-				approved = if r.url then `Filed: {r.url}` else "You approved it. Nothing was submitted.",
+				approved = "Approved, not filed. Record the platform URL once submitted.",
+				submitted = if r.url and r.url ~= "" then `Filed: {r.url}` else "Filed.",
+				auto_submitted_neon = if r.url and r.url ~= "" then `Filed: {r.url}` else nil,
 				dismissed = "You said it's not a bug.",
 				held = "On hold.",
-			} :: { [string]: string })[r.operator]
+			} :: { [string]: string? })[r.operator]
+			local function do_retry()
+				act({ "hq", "retry-filing", tostring(f.id) }, function()
+					confirming_retry:set(false)
+					zeron.toast("Queued to retry auto-submit")
+				end)
+			end
+			local retry_btn: Node? = if can_retry
+				then Button {
+					"Retry auto-submit",
+					id = "hackbot-hq-retry-filing",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("retry-filing"),
+					on_click = function()
+						if interrupted then
+							asking:set(false)
+							filing:set(false)
+							confirming_retry:set(not confirming_retry:peek())
+						else
+							do_retry()
+						end
+					end,
+				}
+				else nil
+			local hold_btn: Node? = if r.operator == "held"
+				then nil
+				else Button {
+					"Hold",
+					id = "hackbot-hq-hold",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("hold"),
+					on_click = function()
+						act({ "hq", "hold", tostring(f.id) }, function()
+							zeron.toast("On hold")
+						end)
+					end,
+				}
+			local notabug_btn = Button {
+				"Not a bug…",
+				id = "hackbot-hq-notabug",
+				tone = if not is_approved and r.split then "secondary" else "ghost",
+				size = "sm",
+				on_click = function()
+					filing:set(false)
+					confirming_retry:set(false)
+					asking:set(not asking:peek())
+				end,
+			}
+			local actions: Node? = nil
+			if not is_terminal then
+				if is_approved then
+					actions = ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						flex_wrap = true,
+						Button {
+							"I filed it…",
+							id = "hackbot-hq-filed",
+							tone = "primary",
+							size = "sm",
+							on_click = function()
+								asking:set(false)
+								confirming_retry:set(false)
+								filing:set(not filing:peek())
+							end,
+						},
+						Button {
+							"Copy report",
+							id = "hackbot-hq-copy",
+							tone = "secondary",
+							size = "sm",
+							on_click = function()
+								local text = `# {r.title}\n\n{r.markdown}\n`
+								local copied = pcall(ui.clipboard.write, text)
+								zeron.toast(if copied then "Report copied." else "The clipboard didn't take it")
+							end,
+						},
+						retry_btn,
+						hold_btn,
+						notabug_btn,
+					}
+				else
+					actions = ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						flex_wrap = true,
+						Button {
+							"Approve & copy",
+							id = "hackbot-hq-approve",
+							tone = if r.split then "secondary" else "primary",
+							size = "sm",
+							busy = is_busy("approve"),
+							on_click = function()
+								act({ "hq", "approve", tostring(f.id) }, function(data: any)
+									local copied = pcall(ui.clipboard.write, data.report)
+									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
+								end)
+							end,
+						},
+						retry_btn,
+						hold_btn,
+						notabug_btn,
+						Button {
+							"I filed it…",
+							id = "hackbot-hq-filed",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								asking:set(false)
+								confirming_retry:set(false)
+								filing:set(not filing:peek())
+							end,
+						},
+					}
+				end
+			end
 			return ui.column {
 				w_full = true,
 				shrink = 0,
@@ -365,6 +595,62 @@ return function(zeron: any, hb: any, P: any): any
 				px = "$space.4",
 				pb = "$space.3",
 				Settings.Rule(),
+				if done then P.caption(done) else nil,
+				if is_stopped
+					then ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						P.glyph("info-circle", P.STUCK),
+						ui.text { `Auto-submit stopped: {r.filing.words}`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = P.STUCK, wrap = true, grow = 1, min_w = 0 },
+					}
+					else ui.show(function(): boolean
+						return said() ~= ""
+					end, P.caption(said)),
+				ui.show(function(): boolean
+					return confirming_retry:get()
+				end, ui.column {
+					w_full = true,
+					gap = "$space.2",
+					px = "$space.3",
+					py = "$space.2",
+					rounded = "$radius.md",
+					bg = "$zeron.secondary.bg",
+					ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						P.glyph("danger-triangle", P.STUCK),
+						ui.text {
+							"Filing started and didn't finish. Check the platform first to make sure this report wasn't already submitted before retrying.",
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = P.STUCK,
+							wrap = true,
+							grow = 1,
+							min_w = 0,
+						},
+					},
+					ui.row {
+						gap = "$space.2",
+						Button {
+							"Retry anyway",
+							id = "hackbot-hq-retry-confirm",
+							tone = "secondary",
+							size = "sm",
+							busy = is_busy("retry-filing"),
+							on_click = do_retry,
+						},
+						Button {
+							"Cancel",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								confirming_retry:set(false)
+							end,
+						},
+					},
+				}),
 				P.Ask {
 					open = asking,
 					placeholder = `Why isn't it a bug? Agents on {f.target} will read this.`,
@@ -389,63 +675,7 @@ return function(zeron: any, hb: any, P: any): any
 						end)
 					end,
 				},
-				if done then P.caption(done) else nil,
-				ui.show(function(): boolean
-					return said() ~= ""
-				end, P.caption(said)),
-				if open
-					then ui.row {
-						w_full = true,
-						gap = "$space.2",
-						items = "center",
-						flex_wrap = true,
-						Button {
-							"Approve & copy",
-							id = "hackbot-hq-approve",
-							tone = if r.split then "secondary" else "primary",
-							size = "sm",
-							busy = is_busy("approve"),
-							on_click = function()
-								act({ "hq", "approve", tostring(f.id) }, function(data: any)
-									local copied = pcall(ui.clipboard.write, data.report)
-									zeron.toast(if copied then "Report copied. Nothing was submitted." else "Approved, but the clipboard didn't take it")
-								end)
-							end,
-						},
-						if r.operator == "held"
-							then nil
-							else Button {
-								"Hold",
-								id = "hackbot-hq-hold",
-								tone = "secondary",
-								size = "sm",
-								busy = is_busy("hold"),
-								on_click = function()
-									act({ "hq", "hold", tostring(f.id) }, function()
-										zeron.toast("On hold")
-									end)
-								end,
-							},
-						Button {
-							"Not a bug…",
-							id = "hackbot-hq-notabug",
-							tone = if r.split then "secondary" else "ghost",
-							size = "sm",
-							on_click = function()
-								asking:set(not asking:peek())
-							end,
-						},
-						Button {
-							"I filed it…",
-							id = "hackbot-hq-filed",
-							tone = "ghost",
-							size = "sm",
-							on_click = function()
-								filing:set(not filing:peek())
-							end,
-						},
-					}
-					else nil,
+				actions,
 			}
 		end
 
@@ -456,7 +686,7 @@ return function(zeron: any, hb: any, P: any): any
 				local f = d:get()
 				if f then
 					local r = f.report
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{if r.neon then r.neon.verdict else ""}` else ""}`
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.url or ""}|{if r.neon then r.neon.verdict else ""}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node

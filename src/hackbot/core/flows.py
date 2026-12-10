@@ -10,9 +10,15 @@ import shlex
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
-from hackbot.core.redact import is_sensitive_key, redact_body_text, redact_data, redact_text
+from hackbot.core.redact import (
+    CREDENTIAL_HEADERS,
+    PRIVATE_KEY_HEADER_RE,
+    is_sensitive_key,
+    redact_body_text,
+    redact_text,
+)
 
 FTS_MAX_BODY_CHARS = 262_144  # 256 KiB per flow body cap for SQLite FTS5
 FTS_MAX_HEADERS_CHARS = 65_536
@@ -61,7 +67,9 @@ _BINARY_MIME_EXACT: frozenset[str] = frozenset(
     }
 )
 
-_REGEX_META_RE = re.compile(r"[\\^$.*+?()\[\]{}|]")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 
 
 def is_binary_content_type(content_type: str | None, sample_text: str | None = None) -> bool:
@@ -194,92 +202,111 @@ def extract_fts_fields(
 def extract_fts_trigram_terms(pattern: str) -> list[str]:
     """Extract guaranteed-present literal substrings (>= 3 chars) for FTS5 trigram candidate filtering.
 
-    Returns an empty list if *pattern* is too short (< 3 chars) or uses regex alternation/constructs
-    where no literal substring is guaranteed to appear in every match.
+    Matches the linear case-insensitive substring / `a|b` alternation contract of `obs list`:
+    returns `[term]` for a single literal term of length >= 3, or `[]` for multi-term `a|b`
+    alternation or short (< 3 char) terms so the caller scans without dropping matches.
     """
     pat = (pattern or "").strip()
     if len(pat) < 3:
         return []
-    if not _REGEX_META_RE.search(pat):
-        return [pat]
-    # Regex with alternation or lookaround/backref: fall back to full scan so we never drop matches.
     if "|" in pat:
+        terms = [t for t in pat.split("|") if t]
+        if len(terms) == 1 and len(terms[0]) >= 3:
+            return [terms[0]]
         return []
-    # Extract contiguous non-meta literal segments outside (...) and [...] not followed by ?, *, or {0
-    terms: list[str] = []
-    buf: list[str] = []
-    paren_depth = 0
-    in_bracket = False
-    i = 0
-    n = len(pat)
-
-    def _flush() -> None:
-        if len(buf) >= 3:
-            terms.append("".join(buf))
-        buf.clear()
-
-    while i < n:
-        ch = pat[i]
-        if ch == "\\":
-            _flush()
-            i += 2
-            continue
-        if in_bracket:
-            if ch == "]":
-                in_bracket = False
-            i += 1
-            continue
-        if ch == "[":
-            _flush()
-            in_bracket = True
-            i += 1
-            continue
-        if ch == "(":
-            _flush()
-            paren_depth += 1
-            i += 1
-            continue
-        if ch == ")":
-            _flush()
-            paren_depth = max(0, paren_depth - 1)
-            i += 1
-            continue
-        if paren_depth > 0:
-            i += 1
-            continue
-        if ch in "^$.*+?{}":
-            if ch in "*?" and buf:
-                # The immediately preceding literal char is optional
-                buf.pop()
-            elif ch == "{" and buf and i + 1 < n and pat[i + 1] == "0":
-                buf.pop()
-            _flush()
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    _flush()
-    # Deduplicate preserving longest terms first (up to 4 terms for fast FTS5 intersection)
-    uniq = list(dict.fromkeys(sorted(terms, key=len, reverse=True)))
-    return uniq[:4]
+    return [pat]
 
 
-def build_curl_command(flow: dict[str, Any], *, redact: bool = False) -> str:
+def _redact_pem_blocks(text: str) -> str:
+    if not text or "PRIVATE KEY-----" not in text:
+        return text
+    out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    return PRIVATE_KEY_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", out)
+
+
+def _redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
+    """Scrub userinfo, sensitive query parameters, and secret patterns from *url* using `core.redact`."""
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return _redact_pem_blocks(redact_text(url, extra_secrets=extra_secrets))
+    netloc = parts.netloc
+    if "@" in netloc:
+        _, hostport = netloc.rsplit("@", 1)
+        netloc = f"[REDACTED]@{hostport}"
+    path = redact_text(parts.path, extra_secrets=extra_secrets)
+    fragment = redact_text(parts.fragment, extra_secrets=extra_secrets) if parts.fragment else ""
+    if parts.query:
+        red_pairs: list[tuple[str, str]] = []
+        for qk, qv in parse_qsl(parts.query, keep_blank_values=True):
+            if is_sensitive_key(qk):
+                red_pairs.append((qk, "[REDACTED]"))
+            else:
+                red_pairs.append((qk, redact_text(qv, extra_secrets=extra_secrets)))
+        query = urlencode(red_pairs, doseq=True)
+    else:
+        query = ""
+    return _redact_pem_blocks(urlunsplit((parts.scheme, netloc, path, query, fragment)))
+
+
+def _redact_headers(headers: dict[str, str], *, extra_secrets: list[str] | None = None) -> dict[str, str]:
+    """Scrub credential headers and secret patterns using unified `core.redact` rules."""
+    cleaned: dict[str, str] = {}
+    for k, v in headers.items():
+        kl = str(k).lower()
+        if kl in CREDENTIAL_HEADERS or is_sensitive_key(str(k)):
+            cleaned[k] = "[REDACTED]"
+        else:
+            cleaned[k] = _redact_pem_blocks(redact_text(str(v), extra_secrets=extra_secrets))
+    return cleaned
+
+
+def _redact_flow_body(
+    body: str | None,
+    content_type: str = "",
+    *,
+    extra_secrets: list[str] | None = None,
+) -> str | None:
+    """Scrub JSON, form-urlencoded, PEM private keys, and secret patterns from an HTTP body."""
+    if not body:
+        return body
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct == "application/x-www-form-urlencoded" and "=" in body:
+        red_pairs: list[tuple[str, str]] = []
+        for fk, fv in parse_qsl(body, keep_blank_values=True):
+            if is_sensitive_key(fk):
+                red_pairs.append((fk, "[REDACTED]"))
+            else:
+                red_pairs.append((fk, _redact_pem_blocks(redact_text(fv, extra_secrets=extra_secrets))))
+        return urlencode(red_pairs, doseq=True)
+    red = redact_body_text(body, extra_secrets=extra_secrets)
+    return _redact_pem_blocks(red) if red is not None else None
+
+
+def build_curl_command(
+    flow: dict[str, Any],
+    *,
+    redact: bool = False,
+    extra_secrets: list[str] | None = None,
+) -> str:
     """Render a POSIX shell-escaped, runnable cURL command for a captured flow."""
     method = str(flow.get("method") or "GET").upper()
     url = str(flow.get("url") or "").strip()
     if redact:
-        url = redact_text(url)
+        url = _redact_url(url, extra_secrets=extra_secrets)
     headers = strip_hop_by_hop_headers(flow.get("request_headers"))
     # Also strip internal Hackbot routing header so exported cURL runs cleanly outside proxy
     headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
+    req_ct = _header_get_ci(headers, "content-type")
     if redact:
-        headers = redact_data(headers)
+        headers = _redact_headers(headers, extra_secrets=extra_secrets)
 
     req_body = flow.get("request_body")
     body_str = _stringify_body(req_body)
     if body_str is not None and redact:
-        body_str = redact_body_text(body_str)
+        body_str = _redact_flow_body(body_str, req_ct, extra_secrets=extra_secrets)
 
     parts: list[str] = ["curl"]
     if method != "GET" or (body_str is not None and body_str != ""):
@@ -337,15 +364,19 @@ def _status_text(code: int) -> str:
         return ""
 
 
-def build_har_archive(entries: list[dict[str, Any]], *, redact: bool = False) -> dict[str, Any]:
+def build_har_archive(
+    entries: list[dict[str, Any]],
+    *,
+    redact: bool = False,
+    extra_secrets: list[str] | None = None,
+) -> dict[str, Any]:
     """Build a valid HAR 1.2 archive dict from normalized flow dicts with full un-truncated bodies."""
     har_entries: list[dict[str, Any]] = []
     for item in entries:
         ts = str(item.get("ts") or "1970-01-01T00:00:00Z")
         method = str(item.get("method") or "GET").upper()
-        url = str(item.get("url") or "")
-        if redact:
-            url = redact_text(url)
+        raw_url = str(item.get("url") or "")
+        url = _redact_url(raw_url, extra_secrets=extra_secrets) if redact else raw_url
         status = int(item.get("status") or 0)
 
         req_hdrs = dict(item.get("request_headers") or {})
@@ -353,28 +384,29 @@ def build_har_archive(entries: list[dict[str, Any]], *, redact: bool = False) ->
         req_cookies = _parse_req_cookies(_header_get_ci(req_hdrs, "cookie"), redact=redact)
         resp_cookies = _parse_resp_cookies(_header_get_ci(resp_hdrs, "set-cookie"), redact=redact)
 
+        req_ct = _header_get_ci(req_hdrs, "content-type") or "application/octet-stream"
+        resp_ct = str(item.get("content_type") or _header_get_ci(resp_hdrs, "content-type") or "application/octet-stream")
+
         if redact:
-            req_hdrs = redact_data(req_hdrs)
-            resp_hdrs = redact_data(resp_hdrs)
+            req_hdrs = _redact_headers(req_hdrs, extra_secrets=extra_secrets)
+            resp_hdrs = _redact_headers(resp_hdrs, extra_secrets=extra_secrets)
 
         req_body = _stringify_body(item.get("request_body"))
         resp_body = _stringify_body(item.get("response_body")) or ""
         if redact:
             if req_body is not None:
-                req_body = redact_body_text(req_body) or ""
-            resp_body = redact_body_text(resp_body) or ""
+                req_body = _redact_flow_body(req_body, req_ct, extra_secrets=extra_secrets) or ""
+            resp_body = _redact_flow_body(resp_body, resp_ct, extra_secrets=extra_secrets) or ""
 
-        parsed_u = urlparse(url)
+        parsed_u = urlparse(raw_url)
         query_items: list[dict[str, str]] = []
         for qk, qv in parse_qsl(parsed_u.query, keep_blank_values=True):
             if redact and is_sensitive_key(qk):
                 qv = "[REDACTED]"
             elif redact:
-                qv = redact_text(qv)
+                qv = redact_text(qv, extra_secrets=extra_secrets)
             query_items.append({"name": qk, "value": qv})
 
-        req_ct = _header_get_ci(req_hdrs, "content-type") or "application/octet-stream"
-        resp_ct = str(item.get("content_type") or _header_get_ci(resp_hdrs, "content-type") or "application/octet-stream")
         req_bytes_len = len(req_body.encode("utf-8")) if req_body else 0
         resp_bytes_len = len(resp_body.encode("utf-8"))
 
