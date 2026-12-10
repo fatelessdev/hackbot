@@ -248,7 +248,6 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
     tok_hunter = seed_run(store, run_id="run_deep", target_id=tid, role="web_deep")
     tok_verifier = seed_run(store, run_id="run_ver", target_id=tid, role="verifier")
     tok_fg = seed_run(store, run_id="run_fg", target_id=tid, role="final_gate")
-    tok_jury = seed_run(store, run_id="run_jury", target_id=tid, role="jury")
     run_deep = store.get_run("run_deep")
     run_fg = store.get_run("run_fg")
     drv = driver_for("web")
@@ -342,7 +341,7 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
         assert [h["hit_id"] for h in hunter_cached["hits"]] == [ssrf_hit["hit_id"]]
 
         # Offline review roles read persisted hits: ok=True, daemon_alive=False, source='store_cache'
-        for tok in (tok_verifier, tok_fg, tok_jury):
+        for tok in (tok_verifier, tok_fg):
             res = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": pid_ssrf})
             assert res["ok"] is True
             assert res["daemon_alive"] is False
@@ -353,7 +352,7 @@ def test_valid_blind_ssrf_and_xxe_preserved_after_daemon_exit_and_redacted_in_fi
             assert "raw-session" not in res["hits"][0]["raw_request"]
 
         # Post-shutdown with zero stored hits: offline review roles get ok=True (store_cache), hunter gets ok=False
-        for tok in (tok_verifier, tok_fg, tok_jury):
+        for tok in (tok_verifier, tok_fg):
             res_empty = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": alloc_empty["probe_id"]})
             assert res_empty["ok"] is True
             assert res_empty["daemon_alive"] is False

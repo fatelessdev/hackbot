@@ -179,12 +179,28 @@ def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
     """The gateway's counters and, on the host, the hunt database's targets, runs, candidates and reports."""
     if client.cap_token:  # a worker: what the gateway tells it, nothing more
         return client.call("status")
+    from hackbot.core.export import resolve_report_verdict
     from hackbot.core.store import HuntStore
 
     counters = _gateway_counters(client)
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
+        report_rows: list[dict[str, Any]] = []
+        for r in store.list_reports():
+            verdict = resolve_report_verdict(store, r)
+            report_rows.append(
+                {
+                    "report_id": r["report_id"],
+                    "cand_id": r["cand_id"],
+                    "title": r["title"],
+                    "neon_verdict": r["neon_verdict"],
+                    "operator_status": r["operator_status"],
+                    "severity": str(verdict["severity"]) if verdict is not None and verdict["severity"] else None,
+                    "cvss_vector": str(verdict["cvss_vector"]) if verdict is not None and verdict["cvss_vector"] else None,
+                    "cwe": str(verdict["cwe"]) if verdict is not None and verdict["cwe"] else None,
+                }
+            )
         return {
             "ok": True,
             "vpn_mode": cfg.vpn_mode,
@@ -198,7 +214,7 @@ def _host_status(cfg: HackbotConfig, client: HbClient) -> dict[str, Any]:
                 for t in store.list_targets()
                 for c in store.list_candidates(str(t["target_id"]))
             ],
-            "reports": [{k: r[k] for k in ("report_id", "cand_id", "title", "neon_verdict", "operator_status")} for r in store.list_reports()],
+            "reports": report_rows,
             "bootstrap_vdps_cleared": store.count_triaged_bootstrap_vdps(),
         }
     finally:
@@ -249,6 +265,19 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.open_path(store, cfg, args.id)
         if what == "start":
             return hq.start_loop()
+        if what == "export":
+            return hq.export_reports(
+                store,
+                cfg,
+                fmt=args.format,
+                output=args.output,
+                save=bool(getattr(args, "save", False)),
+                target_id=args.target,
+                cand_id=args.cand_id,
+                operator_status=args.status,
+                neon_verdict=args.verdict,
+                min_severity=args.min_severity,
+            )
         if what == "add":
             return hq.add_target(store, cfg, Path(args.repo), args.name or "", program_id=args.program)
         if what == "add-web":
@@ -373,7 +402,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         raise HbError("hb coverage-hook runs on the host, not in a sandbox")
     from hackbot.core.store import HuntStore
     from hackbot.core.util import parse_iso_ts, utc_now_iso
-    from hackbot.surfaces.registry import driver_for, load_surface_module
+    from hackbot.surfaces.registry import driver_for
 
     try:
         hook = json.loads(sys.stdin.read() or "{}")
@@ -394,7 +423,8 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                 getattr(args, "socket", None),
                 default=cfg.gateway_socket_path,
             )
-            web_cov = load_surface_module("web", "coverage")
+            from hackbot.surfaces.web import coverage as web_cov
+
             if not web_cov.is_gateway_socket_alive(sock_to_check):
                 store.append_event(
                     "web_coverage_gateway_down",
@@ -445,7 +475,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
             return None
         if not lead_sid:
             return None
-        coverage = load_surface_module("code", "coverage")
+        from hackbot.surfaces.code import coverage
         state_path = coverage.state_path(cfg.var_dir, args.target)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -497,8 +527,7 @@ def _build(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig) -> int:
     follows it, or returns its result once it has ended. Returns the command's exit code."""
     import base64
 
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     argv = list(args.command)
     if argv[:1] == ["--"]:
@@ -545,8 +574,7 @@ def _abs(path: str | None) -> str | None:
 
 def _cap_builds_slice(store: Any) -> None:
     """The safety net (spec §3.7): a command run without `hb build` still can't take the machine's last memory."""
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     net = buildrunner.slice_safety_net()
     try:
@@ -691,9 +719,7 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
 def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         raise HbError("hb intake runs on the host, not in an agent sandbox")
-    from hackbot.surfaces.registry import load_surface_module
-
-    intake = load_surface_module("web", "intake")
+    from hackbot.surfaces.web import intake
     if args.sub == "sync":
         return intake.sync_catalog(cfg)
     if args.sub == "search":
@@ -889,7 +915,34 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
-def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[str, Any]:
+def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None, cfg: HackbotConfig | None = None) -> dict[str, Any]:
+    if args.sub == "export":
+        if cl is not None and cl.cap_token:
+            raise HbError("hb report export is host-only: not available to agents")
+        from hackbot.core.export import export_reports
+        from hackbot.core.store import HuntStore
+
+        config = cfg or (cl.config if cl is not None else get_config())
+        config.ensure_dirs()
+        store = HuntStore(config.db_path, config=config)
+        try:
+            title = f"Hackbot Security Report — {args.target}" if args.target else "Hackbot Security Report"
+            return export_reports(
+                store,
+                fmt=args.format,
+                output=args.output,
+                target_id=args.target,
+                cand_id=args.cand_id,
+                operator_status=args.status,
+                neon_verdict=args.verdict,
+                min_severity=args.min_severity,
+                title=title,
+            )
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        finally:
+            store.close()
+
     from hackbot.core.report_lint import FLOW_ID_REF_RE, lint_report_text
 
     if args.sub == "lint":
@@ -1101,6 +1154,15 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ch_hq.add_argument("--url", default=None, help="Optional submitted report URL when completing a Browser B filing handoff")
     hq_sub.add_parser("limit").add_argument("n", type=int)
     hq_sub.add_parser("autosubmit", help="File what the final gate approves after ten minutes without a word from you").add_argument("to", choices=("on", "off"))
+    ex_hq = hq_sub.add_parser("export", help="Export redacted reports (SARIF, JSONL, HTML, or Markdown) without changing status")
+    ex_hq.add_argument("-f", "--format", default="markdown", choices=("sarif", "jsonl", "html", "markdown"))
+    ex_hq.add_argument("-o", "--output", default=None, help="Output file or directory path (omit for JSON content payload)")
+    ex_hq.add_argument("--save", action="store_true", help="Write export to default path under ~/.local/share/hackbot/exports/")
+    ex_hq.add_argument("--target", default=None, help="Filter by target_id")
+    ex_hq.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    ex_hq.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
+    ex_hq.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
+    ex_hq.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
     ad = hq_sub.add_parser("add")
     ad.add_argument("repo")
     ad.add_argument("--name", default=None)
@@ -1177,6 +1239,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pb.add_argument("--header-name", default=None, help="Header name to fuzz with --values")
     pb.add_argument("--values", default=None, help="Comma-separated header values for --header-name")
     pb.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+    pb.add_argument("--resume", default=None, help="Resume an interrupted mutation replay or parameter-mining run from a saved checkpoint_id")
 
     # crawl (authenticated scoped BFS HTML/form/link/schema crawler)
     cr = _add("crawl", help="Authenticated scoped BFS crawler mapping logged-in pages, HTML forms/inputs, and learned OpenAPI schemas")
@@ -1185,11 +1248,19 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cr.add_argument("--max-pages", type=int, default=25, help="Max pages to crawl (1..50; default: 25)")
     cr.add_argument("--max-depth", type=int, default=2, help="Max BFS link depth (0..3; default: 2)")
 
-    # report lint & cvss
-    rp = _add("report", help="Lint a draft/final vulnerability report before filing")
+    # report lint & export
+    rp = _add("report", help="Lint a draft/final vulnerability report or export host reports")
     rp_sub = rp.add_subparsers(dest="sub", required=True)
     rp_l = rp_sub.add_parser("lint", help="Check report for local paths, pseudo-headers, raw tokens/cookies, or private keys")
     rp_l.add_argument("file", help="Path to markdown report file")
+    rp_e = rp_sub.add_parser("export", help="Export redacted reports as SARIF 2.1.0, JSONL, HTML, or Markdown (host only)")
+    rp_e.add_argument("-f", "--format", default="sarif", choices=("sarif", "jsonl", "html", "markdown"))
+    rp_e.add_argument("-o", "--output", default=None, help="Output file path, directory path (for markdown), or '-' for stdout")
+    rp_e.add_argument("--target", default=None, help="Filter by target_id")
+    rp_e.add_argument("--cand-id", type=int, default=None, help="Filter by candidate id")
+    rp_e.add_argument("--status", default=None, help="Filter by operator_status (pending, approved, submitted, held, dismissed, auto_submitted_neon)")
+    rp_e.add_argument("--verdict", default=None, help="Filter by neon_verdict (SUBMIT_APPROVED, HOLD, REJECT)")
+    rp_e.add_argument("--min-severity", default=None, choices=("low", "medium", "high", "critical"))
 
     cv = _add("cvss", help="Compute exact CVSS 3.1 base score and severity band from a vector")
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
@@ -1216,6 +1287,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
+    sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
     rc_race = _add("race", help="Single HTTP/2 burst race probe (<=10 concurrent requests)")
@@ -1410,7 +1482,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ca_l.add_argument("--status", default=None)
     ca_sub.add_parser("show").add_argument("cand_id", type=int)
 
-    # verdicts (prover/checker/tiebreaker or web_deep/verifier/jury/chainer/final_gate)
+    # verdicts (prover/checker/tiebreaker or web_deep/verifier/chainer/final_gate)
     vd = _add("verdict", help="Record your verdict on a candidate")
     vd.add_argument("cand_id", type=int)
     vd.add_argument("verdict_or_file", help="drop|proved|unproved, OR path to a verdict.md file")
@@ -1494,12 +1566,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb stage0 runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import stage0 as st0
 
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
         try:
-            st0 = load_surface_module("web", "stage0")
             return st0.collect_live_stage0(
                 store,
                 config,
@@ -1513,12 +1584,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb proxy runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import proxy as proxy_mod
 
         _configure_service_logging("proxy")
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
-        proxy_mod = load_surface_module("web", "proxy")
 
         async def _serve_proxy() -> dict[str, Any]:
             proxy = proxy_mod.WebScopeProxy(
@@ -1552,7 +1622,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "req":
         return _req_cmd(args)
     if cmd == "report":
-        return _report_cmd(args, cl)
+        return _report_cmd(args, cl, config)
     if cmd == "cvss":
         from hackbot.core import cvss as cvss_mod
 
@@ -1586,6 +1656,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             header_name=args.header_name,
             values=values_list,
             headers=_parse_headers(args.header) or None,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "crawl":
         return cl.call(
@@ -1612,6 +1683,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             path_filter=getattr(args, "path_filter", None),
             field=args.field,
             canary=args.canary,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "race":
         body = _read_body_arg(args.body, args.body_file, args.json_stdin)
@@ -1865,6 +1937,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(decision) + "\n")
             return 0
         res = dispatch(args, cl)
+        if args.cmd == "report" and getattr(args, "sub", None) == "export" and (not getattr(args, "output", None) or args.output == "-"):
+            content = str(res.get("content", "")) if isinstance(res, dict) else ""
+            sys.stdout.write(content)
+            return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
         out_json = json.dumps(res, ensure_ascii=True) if args.cmd == "crawl" else safe_json_dumps(res)
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1

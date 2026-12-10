@@ -96,7 +96,7 @@ def restrict_tool_ids_for(
     `search_sessions_cli`, `automation-*`, MCP), while `bwrap` (`allowNetwork=False`) physically
     enforces offline roles. `web_search` is omitted for offline roles.
     """
-    offline = role in ("scout_lead", "scout_sub", "final_gate", "jury") or not allow_live_web_tools
+    offline = role in ("scout_lead", "scout_sub", "final_gate") or not allow_live_web_tools
     tools = list(BASE_CLI_TOOLS)
     if offline:
         tools = [t for t in tools if t != "web_search"]
@@ -308,7 +308,6 @@ class HackbotConfig:
     web_broad: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_BROAD", TEST_FLASH_MODEL))
     web_deep: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_DEEP", PROD_OPUS_MODEL))
     verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", PROD_OPUS_MODEL))
-    jury: tuple[str, str] = field(default_factory=lambda: _web_role_default("JURY", TEST_FLASH_MODEL))
     chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", PROD_OPUS_MODEL))
     final_gate: tuple[str, str] = field(default_factory=lambda: _web_role_default("FINAL_GATE", ("agy", "gemini-4-neon-high")))
     web_variant: str = field(

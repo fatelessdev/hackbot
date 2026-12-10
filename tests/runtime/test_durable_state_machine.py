@@ -16,6 +16,7 @@ from hackbot.core.store import FINAL_STATUSES, HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.runtime import pipeline as rt_pipeline
 from hackbot.runtime.orchestrator import MAX_SEND_TRIES, NUDGE_SILENT_WEB, Orchestrator
+from hackbot.surfaces.registry import driver_for
 from hackbot.surfaces.web.pipeline import _dispatch_template1_web_target
 from hackbot.variants.relay import dispatch_relay_target
 from tests.conftest import make_program, make_target
@@ -102,23 +103,24 @@ def test_req1_resume_restores_paused_web_target_status_nudges_and_restores_proxy
 
     started_proxies: list[str] = []
 
-    async def fake_start_proxy(target_id: str) -> Any:
+    async def fake_start_proxy(o: Any, target_id: str) -> Any:
         started_proxies.append(target_id)
         p = _FakeProxy(f"http://127.0.0.1:18{len(started_proxies):03d}")
-        orch._web_proxies[target_id] = p
+        o._web_proxies[target_id] = p
         return p
 
-    monkeypatch.setattr(orch, "_start_web_proxy", fake_start_proxy)
+    web_drv = driver_for("web")
+    monkeypatch.setattr(web_drv, "_start_proxy", fake_start_proxy)
     orch.resume()
     assert store.get_target(tid2)["status"] == "chaining"
     assert tid2 not in orch.paused_why
 
-    asyncio.run(orch._check_web_proxies())
+    asyncio.run(orch._check_runtime_health())
     assert tid2 in started_proxies
     assert tid2 in orch._web_proxies
 
 
-# ------------------------------------------------------------------ Req 2: verifier/jury checking requeue + startup orphan sweep
+# ------------------------------------------------------------------ Req 2: verifier checking requeue + startup orphan sweep
 def test_req2_verifier_checking_requeued_on_recover_replace_dead_proxy_and_orphan_sweep(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
@@ -173,15 +175,15 @@ def test_req2_verifier_checking_requeued_on_recover_replace_dead_proxy_and_orpha
     asyncio.run(orch.replace(store.get_run("run_ver_rot"), "stuck"))
     assert store.get_candidate(c1)["status"] == "queued"
 
-    # 3. _hard_fail_dead_proxy(): jury/verifier holding checking candidate reverts it to queued
+    # 3. _hard_fail_dead_proxy(): verifier holding checking candidate reverts it to queued
     store.set_target_status(tid, "scouting")
-    seed_run(store, run_id="run_jury_proxy", target_id=tid, role="jury")
-    store.set_run_session("run_jury_proxy", chat_id="chat_v3")
+    seed_run(store, run_id="run_ver_proxy", target_id=tid, role="verifier")
+    store.set_run_session("run_ver_proxy", chat_id="chat_v3")
     daemon.chats["chat_v3"] = {"messages": [], "commands": []}
     daemon.sessions["chat_v3"] = {"status": "running"}
     store.set_candidate_status(c1, "checking")
-    store.set_current_cand("run_jury_proxy", c1)
-    asyncio.run(orch._hard_fail_dead_proxy(tid, "http://127.0.0.1:18080", "died"))
+    store.set_current_cand("run_ver_proxy", c1)
+    asyncio.run(driver_for("web")._hard_fail_dead_proxy(orch, tid, "http://127.0.0.1:18080", "died"))
     assert store.get_candidate(c1)["status"] == "queued"
 
 
@@ -370,7 +372,7 @@ def test_req6_410_breaker_calls_pause_and_keeps_proxy_alive_during_wrapup(
     orch._web_proxies[tid] = proxy
 
     now_ts = parse_iso_ts(now_iso).timestamp()
-    asyncio.run(orch._maybe_steer_web_hunter(store.get_run("run_410"), now_ts))
+    asyncio.run(driver_for("web").maybe_steer_run(orch, store.get_run("run_410"), now_ts))
 
     # _pause() was called: target paused, paused_why set, notifier invoked, hunter steered
     assert store.get_target(tid)["status"] == "paused"
@@ -379,19 +381,19 @@ def test_req6_410_breaker_calls_pause_and_keeps_proxy_alive_during_wrapup(
     assert any(c.get("kind") == "steer" and "410 Gone" in c.get("prompt", "") for c in daemon.chats["chat_410"]["commands"])
 
     # Proxy stays alive while run_410 is still wrapping up
-    asyncio.run(orch._cleanup_finished_web_proxies())
+    asyncio.run(orch._cleanup_finished_targets())
     assert tid in orch._web_proxies and not proxy.stopped
 
     # Once wrap-up deadline expires, proxy is stopped
     orch._proxy_wrapup_deadlines[tid] = 0.0
-    asyncio.run(orch._cleanup_finished_web_proxies())
+    asyncio.run(orch._cleanup_finished_targets())
     assert tid not in orch._web_proxies and proxy.stopped
 
     # Also verify proxy stops immediately when live runs exit
     proxy2 = _FakeProxy()
     orch._web_proxies[tid] = proxy2
     store.update_run_status("run_410", "done", ended=True)
-    asyncio.run(orch._cleanup_finished_web_proxies())
+    asyncio.run(orch._cleanup_finished_targets())
     assert tid not in orch._web_proxies and proxy2.stopped
 
 

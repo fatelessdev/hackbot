@@ -650,7 +650,9 @@ def test_orchestrator_restart_preserves_state_and_escalates_unrecovered_fixation
             run_id=rid,
         )
 
-    asyncio.run(orch1._maybe_steer_web_hunter(store.get_run(rid), now=t0 + 90))
+    from hackbot.surfaces.registry import driver_for
+
+    asyncio.run(driver_for("web").maybe_steer_run(orch1, store.get_run(rid), now=t0 + 90))
     assert len(ipc1.commands) == 1
 
     # Simulate orchestrator restart: new Orchestrator instance hydrates state from SQLite `runs.watchdog_state_json`
@@ -674,7 +676,7 @@ def test_orchestrator_restart_preserves_state_and_escalates_unrecovered_fixation
         replaced_calls.append((str(run_row["run_id"]), why))
 
     orch2.replace = _fake_replace  # type: ignore[method-assign]
-    asyncio.run(orch2._maybe_steer_web_hunter(store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
+    asyncio.run(driver_for("web").maybe_steer_run(orch2, store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
     assert len(replaced_calls) == 1
     assert replaced_calls[0][0] == rid
     assert "unrecovered fixation steers" in replaced_calls[0][1]
@@ -772,8 +774,10 @@ def test_watchdog_escalation_respects_frontier_locked_roles(tmp_path: Path) -> N
             async def create_chat(self, *a: Any, **kw: Any) -> dict[str, Any]:
                 return {"chatId": "chat_f2"}
 
+        from hackbot.surfaces.registry import driver_for
+
         orch = Orchestrator(store, _StubIpc(), config=cfg, target_ids=[tid], notifier=lambda *a: None)
-        asyncio.run(orch._maybe_steer_web_hunter(store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
+        asyncio.run(driver_for("web").maybe_steer_run(orch, store.get_run(rid), now=t0 + 90 + watchdog.STEER_COOLDOWN_SECONDS + 10))
         runs = store.list_runs(target_id=tid, role="web_deep")
         rotated = [r for r in runs if r["status"] == "rotated"]
         replacements = [r for r in runs if r["run_id"] != rid]
