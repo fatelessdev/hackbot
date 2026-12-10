@@ -15,13 +15,14 @@ Replaces git-file line coverage for `surface_type == "web"`:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import gzip
 import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from hackbot.core.util import canonical_path_shape, parse_iso_ts, safe_json_loads
+from hackbot.core.util import PATH_PLACEHOLDERS, canonical_path_shape, parse_iso_ts, safe_json_loads
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -66,19 +67,95 @@ def _is_meaningful_route(path: str) -> bool:
     return True
 
 
+_GQL_PATH_RE = re.compile(r"(?:^|/)(?:graphql|gql)(?:/|$)", re.I)
+_GQL_OP_RE = re.compile(r"\b(query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+
+
 def _route_group(path: str) -> str:
-    """Group `/api/v1/orders/{id}/items` -> `/api/v1/orders` for readable coverage summaries."""
+    """Group `/api/partner/v1/orders/:num/items` -> `/api/partner/v1/orders` for coverage summaries."""
     parts = [seg for seg in canonical_path_shape(path).strip("/").split("/") if seg]
     if not parts:
         return "/"
     keep: list[str] = []
     for seg in parts:
-        if seg.startswith("{") and seg.endswith("}"):
+        if seg in PATH_PLACEHOLDERS:
             break
         keep.append(seg)
-        if len(keep) >= 3:
-            break
     return "/" + "/".join(keep) if keep else "/"
+
+
+def _extract_observed_graphql_ops(path: str, entities_json: str, flow_file_ref: str) -> set[str]:
+    """Extract observed GraphQL operation names/signatures from observation metadata and GraphQL flow payloads."""
+    found: set[str] = set()
+    ent = safe_json_loads(entities_json, {})
+    if isinstance(ent, dict):
+        for key in ("graphql_op", "operationName", "operation_name"):
+            val = str(ent.get(key) or "").strip()
+            if val:
+                found.add(val)
+                found.add(val.split()[-1])
+        ops_val = ent.get("graphql_ops")
+        if isinstance(ops_val, list):
+            for item in ops_val:
+                val = str(item or "").strip()
+                if val:
+                    found.add(val)
+                    found.add(val.split()[-1])
+
+    if not _GQL_PATH_RE.search(path or ""):
+        return found
+
+    segs = [s for s in (path or "").split("?", 1)[0].strip("/").split("/") if s]
+    for i, seg in enumerate(segs):
+        if seg.lower() in ("graphql", "gql") and i + 1 < len(segs):
+            op_seg = segs[i + 1]
+            if op_seg and op_seg not in PATH_PLACEHOLDERS:
+                found.add(op_seg)
+
+    ref = (flow_file_ref or "").strip()
+    if not ref:
+        return found
+    fpath = Path(ref)
+    if not fpath.is_file():
+        return found
+    try:
+        if fpath.suffix == ".gz":
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as fh:
+                flow_obj = json.load(fh)
+        else:
+            flow_obj = json.loads(fpath.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return found
+    if not isinstance(flow_obj, dict):
+        return found
+
+    req_body = flow_obj.get("request_body")
+    if req_body is None:
+        req_body = flow_obj.get("req_body")
+    if req_body is None and isinstance(flow_obj.get("request"), dict):
+        req_body = flow_obj["request"].get("body")
+    if isinstance(req_body, bytes):
+        req_body = req_body.decode("utf-8", errors="replace")
+    if not isinstance(req_body, str) or not req_body.strip():
+        return found
+
+    parsed = safe_json_loads(req_body, None)
+    items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        op_name = str(item.get("operationName") or "").strip()
+        if op_name:
+            found.add(op_name)
+        q_text = str(item.get("query") or "")
+        for m in _GQL_OP_RE.finditer(q_text):
+            found.add(f"{m.group(1)} {m.group(2)}")
+            found.add(m.group(2))
+    if not items:
+        for m in _GQL_OP_RE.finditer(req_body):
+            found.add(f"{m.group(1)} {m.group(2)}")
+            found.add(m.group(2))
+    return found
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -212,7 +289,7 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
-    handle = str(p["handle"]) if p else target_id
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     scope = safe_json_loads(p["scope_json"], {}) if p else {}
     shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
 
@@ -225,24 +302,26 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             h = raw.split("/", 1)[0].split(":", 1)[0].lower()
         if h and "*" not in h:
             discovered_hosts.add(h)
-    for h in store.read_twin_sidecar(handle, "hosts"):
+    for h in store.read_twin_sidecar(program_id, "hosts"):
         h_clean = str(h).strip().lower()
         if h_clean and "*" not in h_clean:
             discovered_hosts.add(h_clean)
 
     discovered_groups: set[str] = set()
-    for r in store.read_twin_sidecar(handle, "routes"):
+    for r in store.read_twin_sidecar(program_id, "routes"):
         if _is_meaningful_route(r):
             discovered_groups.add(_route_group(r))
 
-    discovered_gql = sorted(set(store.read_twin_sidecar(handle, "graphql_ops")))
+    discovered_gql = sorted(set(store.read_twin_sidecar(program_id, "graphql_ops")))
 
     spa_catchall_hashes = {
         str(r["body_hash"])
         for r in store.conn.execute(
             """
             SELECT body_hash FROM observations
-            WHERE target_id = ? AND status BETWEEN 200 AND 299
+            WHERE target_id = ? AND unreliable = 0
+              AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
+              AND status BETWEEN 200 AND 299
               AND LOWER(COALESCE(content_type, '')) LIKE '%text/html%'
               AND body_hash IS NOT NULL AND body_hash != ''
               AND path_shape != '/'
@@ -256,16 +335,27 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     non_html_groups: set[str] = set()
     spa_catchall_groups: set[str] = set()
 
+    js_bundles: list[str] = []
+    if shared and (shared / "js").is_dir():
+        js_bundles = sorted(f.name for f in (shared / "js").glob("*.js"))[:50]
+    js_bundles_set = set(js_bundles)
+
     probed_hosts: set[str] = set()
     probed_groups: set[str] = set()
     probed_actors: set[str] = set()
     route_group_hits: dict[str, int] = {}
+    probed_actors_by_group: dict[str, set[str]] = {}
+    observed_gql_tokens: set[str] = set()
+    inspected_js_bundles: set[str] = set()
     for obs in store.conn.execute(
         """
-        SELECT host, actor_profile, path_shape, content_type, body_hash, COUNT(*) AS hit_count
+        SELECT host, actor_profile, path_shape, content_type, body_hash, entities_json, flow_file_ref, COUNT(*) AS hit_count
         FROM observations
-        WHERE target_id=?
-        GROUP BY host, actor_profile, path_shape, content_type, body_hash
+        WHERE target_id = ?
+          AND unreliable = 0
+          AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
+          AND ((status BETWEEN 200 AND 399) OR status = 403)
+        GROUP BY host, actor_profile, path_shape, content_type, body_hash, entities_json, flow_file_ref
         """,
         (target_id,),
     ).fetchall():
@@ -291,8 +381,22 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             if actor != "recon":
                 probed_groups.add(grp)
                 route_group_hits[grp] = route_group_hits.get(grp, 0) + hit_count
+                if actor:
+                    probed_actors_by_group.setdefault(grp, set()).add(actor)
         if actor and actor != "recon":
             probed_actors.add(actor)
+            if discovered_gql:
+                observed_gql_tokens.update(
+                    _extract_observed_graphql_ops(
+                        path,
+                        str(obs["entities_json"] or "{}"),
+                        str(obs["flow_file_ref"] or ""),
+                    )
+                )
+            if js_bundles_set:
+                base_name = Path(path.split("?", 1)[0]).name
+                if base_name in js_bundles_set:
+                    inspected_js_bundles.add(base_name)
 
     # Exclude SPA catch-all HTML shells and standard frontend nav/auth shell routes (`/app`, `/login`, `/signup`)
     # from untouched API route groups so coverage never wastes a turn chasing HTML shells.
@@ -301,11 +405,28 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     }
     discovered_groups -= shell_groups
     probed_groups -= shell_groups
-    for g in shell_groups:
-        route_group_hits.pop(g, None)
+    for sg in shell_groups:
+        route_group_hits.pop(sg, None)
+        probed_actors_by_group.pop(sg, None)
     shallow_groups = sorted(
         g for g in probed_groups if route_group_hits.get(g, 0) < MIN_ROUTE_GROUP_PROBES
     )
+
+    if js_bundles_set:
+        fact_rows = store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL",
+            (str(t["program_id"]), target_id),
+        ).fetchall()
+        fact_blob = "\n".join(str(r["summary"] or "") for r in fact_rows)
+        targets_md = ""
+        if shared and (shared / "attack-targets.md").is_file():
+            try:
+                targets_md = (shared / "attack-targets.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                targets_md = ""
+        for b in js_bundles:
+            if b in fact_blob or b in targets_md:
+                inspected_js_bundles.add(b)
 
     configured_actors: set[str] = set()
     for row in store.conn.execute(
@@ -315,18 +436,29 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         configured_actors.add(str(row["actor_profile"]).lower())
     expected_actors = configured_actors | ({"unauth"} if probed_hosts else set())
 
-    js_bundles: list[str] = []
-    if shared and (shared / "js").is_dir():
-        js_bundles = sorted(f.name for f in (shared / "js").glob("*.js"))[:50]
-
     untouched_hosts = sorted(discovered_hosts - probed_hosts)
     untouched_groups = sorted(discovered_groups - probed_groups)
     untouched_actors = sorted(expected_actors - probed_actors)
+    untouched_route_actors: list[str] = []
+    for grp in sorted(probed_groups):
+        seen_for_grp = probed_actors_by_group.get(grp, set())
+        for actor in sorted(configured_actors - seen_for_grp):
+            untouched_route_actors.append(f"{grp}@{actor}")
+
+    observed_graphql_ops = [
+        op for op in discovered_gql if op in observed_gql_tokens or op.split()[-1] in observed_gql_tokens
+    ]
+    untouched_graphql_ops = [
+        op for op in discovered_gql if op not in observed_gql_tokens and op.split()[-1] not in observed_gql_tokens
+    ]
+    untouched_js_bundles = [b for b in js_bundles if b not in inspected_js_bundles]
 
     unread: list[str] = []
     unread.extend(f"host:{h}" for h in untouched_hosts)
     unread.extend(f"route:{g}" for g in untouched_groups[:25])
-    unread.extend(f"actor:{a}" for a in untouched_actors)
+    unread.extend(f"route_actor:{ra}" for ra in untouched_route_actors[:25])
+    unread.extend(f"graphql:{op}" for op in untouched_graphql_ops[:25])
+    unread.extend(f"js:{b}" for b in untouched_js_bundles[:25])
 
     return {
         "discovered_hosts": sorted(discovered_hosts),
@@ -338,10 +470,16 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         "shallow_route_groups": shallow_groups,
         "route_group_hits": dict(sorted(route_group_hits.items())),
         "graphql_ops": discovered_gql,
+        "observed_graphql_ops": observed_graphql_ops,
+        "untouched_graphql_ops": untouched_graphql_ops,
         "js_bundles": js_bundles,
+        "inspected_js_bundles": sorted(inspected_js_bundles),
+        "untouched_js_bundles": untouched_js_bundles,
         "configured_actors": sorted(configured_actors),
         "probed_actors": sorted(probed_actors),
+        "probed_actors_by_group": {g: sorted(a) for g, a in sorted(probed_actors_by_group.items())},
         "untouched_actors": untouched_actors,
+        "untouched_route_actors": untouched_route_actors,
         "unread": unread,
     }
 
@@ -603,6 +741,12 @@ def evaluate_web_coverage(
                 f"lightly probed API route groups (<{MIN_ROUTE_GROUP_PROBES} hits, {len(shallow_groups)}): "
                 f"{', '.join(shallow_groups[:12])}"
             )
+        if inv["untouched_route_actors"]:
+            parts.append(f"untested route/actor pairs ({len(inv['untouched_route_actors'])}): {', '.join(inv['untouched_route_actors'][:12])}")
+        if inv["untouched_graphql_ops"]:
+            parts.append(f"untested GraphQL ops ({len(inv['untouched_graphql_ops'])}): {', '.join(inv['untouched_graphql_ops'][:12])}")
+        if inv["untouched_js_bundles"]:
+            parts.append(f"uninspected JS bundles ({len(inv['untouched_js_bundles'])}): {', '.join(inv['untouched_js_bundles'][:12])}")
         if inv["untouched_actors"]:
             parts.append(f"untested actor profiles: {', '.join(inv['untouched_actors'])}")
         if unfiled_advisory:
@@ -626,7 +770,7 @@ def evaluate_web_coverage(
         reason = (
             f"Web coverage gate ({budget_hdr}): "
             + "; ".join(parts)
-            + ". Probe the high-value untouched or lightly probed areas, inspect unreviewed flows, file any proved findings, or record why areas are gated via `hb fact add unknown \"<gate>\"` before stopping again."
+            + ". Probe the high-value untouched or lightly probed areas, inspect unreviewed flows, file any proved findings, or record proved gates via `hb fact add gate \"<gate>\" --flow <flow_id>` before stopping again."
         )
         return {
             "ok": True,

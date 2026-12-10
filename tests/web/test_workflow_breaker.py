@@ -281,3 +281,323 @@ def test_workflow_breaker_stitches_and_detects_step_skip_and_ignores_guarded_and
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _write_gz_flow(path, payload: dict[str, Any]) -> str:
+    import gzip
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps(payload, ensure_ascii=True))
+    return str(path)
+
+
+def test_workflow_stitch_warm_cache_zero_gzip_reads_and_zero_get_decompressions(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: Any
+) -> None:
+    from hackbot.core.models import Observation
+    from hackbot.surfaces.web import workflow as wf_mod
+
+    tid = _seed_loopback_target(store, tmp_cfg, "https://app.example.test")
+    flows_dir = tmp_cfg.flows_dir
+    flows_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed 40 GET observations with gzip files — none of these should ever be decompressed.
+    for i in range(40):
+        fid = f"flow_get_{i:03d}"
+        fpath = _write_gz_flow(
+            flows_dir / f"{fid}.json.gz",
+            {
+                "url": f"https://app.example.test/api/items/{i}",
+                "method": "GET",
+                "request_body": None,
+                "request_headers": {"X-Trace": str(i)},
+                "response_body": "x" * 4096,
+            },
+        )
+        store.insert_observation(
+            Observation(
+                flow_id=fid,
+                ts=f"2026-01-01T00:00:{i:02d}.000000Z",
+                target_id=tid,
+                actor_profile="user_a",
+                host="app.example.test",
+                method="GET",
+                path_shape="/api/items/{id}",
+                status=200,
+                content_type="application/json",
+                body_hash="a" * 16,
+                body_len=4096,
+                entities_json=json.dumps({"auto_ids": []}),
+                flow_file_ref=fpath,
+                scope_status="in_scope",
+            )
+        )
+
+    load_calls: list[str | None] = []
+    orig_load = wf_mod._load_flow_raw
+
+    def _counting_load(ref: str | None) -> dict[str, Any]:
+        load_calls.append(ref)
+        return orig_load(ref)
+
+    monkeypatch.setattr(wf_mod, "_load_flow_raw", _counting_load)
+
+    # Record 3 chained mutations via record_step_and_stitch with in-memory metadata.
+    steps_spec = [
+        (
+            "flow_m1",
+            "2026-01-01T00:01:01.000000Z",
+            "POST",
+            "https://app.example.test/api/orders",
+            "/api/orders",
+            json.dumps({"sku": "widget"}),
+            {"X-Client": "web"},
+            [{"field": "order_id", "value": "ord_9001"}],
+        ),
+        (
+            "flow_m2",
+            "2026-01-01T00:01:02.000000Z",
+            "POST",
+            "https://app.example.test/api/orders/ord_9001/pay",
+            "/api/orders/{id}/pay",
+            json.dumps({"amount": 100}),
+            {"X-Client": "web"},
+            [{"field": "receipt_id", "value": "rcpt_9001"}],
+        ),
+        (
+            "flow_m3",
+            "2026-01-01T00:01:03.000000Z",
+            "POST",
+            "https://app.example.test/api/orders/ord_9001/finalize",
+            "/api/orders/{id}/finalize",
+            json.dumps({"receipt": "rcpt_9001"}),
+            {"X-Client": "web"},
+            [],
+        ),
+    ]
+
+    for fid, ts, method, url, path_shape, req_body, req_headers, auto_ids in steps_spec:
+        fpath = _write_gz_flow(
+            flows_dir / f"{fid}.json.gz",
+            {
+                "url": url,
+                "method": method,
+                "request_body": req_body,
+                "request_headers": req_headers,
+                "response_body": "BIG_RESPONSE_SHOULD_NOT_BE_CACHED",
+            },
+        )
+        store.insert_observation(
+            Observation(
+                flow_id=fid,
+                ts=ts,
+                target_id=tid,
+                actor_profile="user_a",
+                host="app.example.test",
+                method=method,
+                path_shape=path_shape,
+                status=200,
+                content_type="application/json",
+                body_hash="b" * 16,
+                body_len=32,
+                entities_json=json.dumps({"auto_ids": auto_ids}),
+                flow_file_ref=fpath,
+                scope_status="in_scope",
+            )
+        )
+        wf_mod.record_step_and_stitch(
+            store,
+            target_id=tid,
+            actor="user_a",
+            method=method,
+            status=200,
+            url=url,
+            request_body=req_body,
+            flow_id=fid,
+            path_shape=path_shape,
+            request_headers=req_headers,
+            auto_ids=auto_ids,
+        )
+
+    # Zero gzip reads on warm mutations and zero GET decompressions!
+    assert load_calls == []
+    wfs_warm = store.list_workflows(tid)
+    assert len(wfs_warm) == 1
+    warm_steps = json.loads(wfs_warm[0]["steps_json"])
+    assert len(warm_steps) == 3
+    assert [s["flow_id"] for s in warm_steps] == ["flow_m1", "flow_m2", "flow_m3"]
+    assert warm_steps[0]["produced_ids"] == [{"field": "order_id", "value": "ord_9001"}]
+    assert set(warm_steps[1]["consumed_ids"]) == {"ord_9001"}
+    assert set(warm_steps[2]["consumed_ids"]) == {"ord_9001", "rcpt_9001"}
+
+    # Verify cached entries never retain response_body
+    hit, cached_entry = wf_mod._cache_get(store, tid, "user_a", "flow_m1")
+    assert hit is True and cached_entry is not None
+    assert "response_body" not in cached_entry
+
+    # Cold-start equivalence: open a second HuntStore on the same DB file (empty cache)
+    # and confirm stitch_from_observations produces identical steps with only 3 mutation reads (0 GET reads).
+    cold_store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        wf_ids = wf_mod.stitch_from_observations(cold_store, tid, "user_a")
+        assert len(wf_ids) == 1
+        assert len(load_calls) == 3
+        assert all("flow_get_" not in (c or "") for c in load_calls)
+        cold_steps = json.loads(cold_store.list_workflows(tid)[0]["steps_json"])
+        assert cold_steps == warm_steps
+
+        # Second call on the now-warm cold_store performs 0 additional gzip reads.
+        wf_mod.stitch_from_observations(cold_store, tid, "user_a")
+        assert len(load_calls) == 3
+
+        # run_workflow_sweep with workflow_id="auto" also reuses the warm cache (0 extra gzip reads).
+        def _dummy_caller(actor: str, method: str, url: str, body: Any) -> dict[str, Any]:
+            return {"ok": True, "status": 403, "body": '{"error":"forbidden"}', "signals": []}
+
+        res = wf_mod.run_workflow_sweep(cold_store, tid, {"workflow_id": "auto"}, _dummy_caller)
+        assert res["ok"] is True
+        assert res["workflow_id"] == wf_ids[0]
+        assert res["step_count"] == 3
+        assert len(load_calls) == 3
+    finally:
+        cold_store.close()
+
+
+def test_workflow_stitch_graphql_read_filter_missing_gz_fallback_and_store_isolation(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Any, monkeypatch: Any
+) -> None:
+    from hackbot.core.models import Observation
+    from hackbot.surfaces.web import workflow as wf_mod
+
+    tid = _seed_loopback_target(store, tmp_cfg, "https://gql.example.test")
+    flows_dir = tmp_cfg.flows_dir
+    flows_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. GraphQL read query over POST should be filtered out and negative-cached.
+    gql_fid = "flow_gql_read"
+    gql_body = json.dumps({"query": "{ viewer { id } }"})
+    gql_path = _write_gz_flow(
+        flows_dir / f"{gql_fid}.json.gz",
+        {
+            "url": "https://gql.example.test/graphql",
+            "method": "POST",
+            "request_body": gql_body,
+            "request_headers": {},
+        },
+    )
+    store.insert_observation(
+        Observation(
+            flow_id=gql_fid,
+            ts="2026-01-01T00:00:01.000000Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="gql.example.test",
+            method="POST",
+            path_shape="/graphql",
+            status=200,
+            content_type="application/json",
+            body_hash="c" * 16,
+            body_len=24,
+            entities_json=json.dumps({"auto_ids": [{"field": "id", "value": "usr_42"}]}),
+            flow_file_ref=gql_path,
+            scope_status="in_scope",
+        )
+    )
+
+    # 2. Corrupt/missing gzip file should fall back to https://{host}{path_shape}.
+    miss1 = "flow_miss_1"
+    miss2 = "flow_miss_2"
+    store.insert_observation(
+        Observation(
+            flow_id=miss1,
+            ts="2026-01-01T00:00:02.000000Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="gql.example.test",
+            method="POST",
+            path_shape="/api/cart",
+            status=200,
+            content_type="application/json",
+            body_hash="d" * 16,
+            body_len=20,
+            entities_json=json.dumps({"auto_ids": [{"field": "cart_id", "value": "cart_777"}]}),
+            flow_file_ref=str(flows_dir / "does_not_exist_1.json.gz"),
+            scope_status="in_scope",
+        )
+    )
+    store.insert_observation(
+        Observation(
+            flow_id=miss2,
+            ts="2026-01-01T00:00:03.000000Z",
+            target_id=tid,
+            actor_profile="user_a",
+            host="gql.example.test",
+            method="POST",
+            path_shape="/api/cart/cart_777/checkout",
+            status=200,
+            content_type="application/json",
+            body_hash="e" * 16,
+            body_len=20,
+            entities_json=json.dumps({"auto_ids": []}),
+            flow_file_ref=str(flows_dir / "does_not_exist_2.json.gz"),
+            scope_status="in_scope",
+        )
+    )
+
+    load_calls: list[str | None] = []
+    orig_load = wf_mod._load_flow_raw
+
+    def _counting_load(ref: str | None) -> dict[str, Any]:
+        load_calls.append(ref)
+        return orig_load(ref)
+
+    monkeypatch.setattr(wf_mod, "_load_flow_raw", _counting_load)
+
+    wf_ids = wf_mod.stitch_from_observations(store, tid, "user_a")
+    assert len(wf_ids) == 1
+    assert len(load_calls) == 3
+
+    wf_steps = json.loads(store.list_workflows(tid)[0]["steps_json"])
+    assert [s["flow_id"] for s in wf_steps] == [miss1, miss2]
+    assert wf_steps[0]["url"] == "https://gql.example.test/api/cart"
+    assert wf_steps[1]["url"] == "https://gql.example.test/api/cart/cart_777/checkout"
+
+    # Second stitch call hits negative cache for gql_fid and positive cache for miss1/miss2 -> 0 reads.
+    wf_mod.stitch_from_observations(store, tid, "user_a")
+    assert len(load_calls) == 3
+
+    # 3. Cache isolation across separate HuntStore instances.
+    other_store = HuntStore(tmp_path / "other.db", config=tmp_cfg)
+    try:
+        hit_primary, val_primary = wf_mod._cache_get(store, tid, "user_a", miss1)
+        hit_other, val_other = wf_mod._cache_get(other_store, tid, "user_a", miss1)
+        assert hit_primary is True and val_primary is not None
+        assert hit_other is False and val_other is None
+    finally:
+        other_store.close()
+
+
+
+def test_workflow_step_cache_strips_credentials_and_mutation_window_uses_partial_index(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web import workflow as wf_mod
+
+    tid = _seed_loopback_target(store, tmp_cfg, "https://app.example.test")
+    wf_mod._cache_put(
+        store, tid, "user_a", "flow_cred",
+        {"url": "https://app.example.test/api/orders", "request_headers": {"Cookie": "sid=s3cr3t", "AUTHORIZATION": "Bearer t0k", "X-Trace": "1"}},
+    )
+    hit, entry = wf_mod._cache_get(store, tid, "user_a", "flow_cred")
+    assert hit and entry is not None and entry["request_headers"] == {"X-Trace": "1"}
+
+    plan = " | ".join(
+        str(r[3])
+        for r in store.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT flow_id FROM observations INDEXED BY idx_obs_mutation_2xx WHERE target_id=? AND actor_profile=? "
+            "AND status >= 200 AND status < 300 AND method IN ('POST', 'PUT', 'PATCH', 'DELETE') ORDER BY ts DESC, rowid DESC LIMIT 50",
+            (tid, "user_a"),
+        ).fetchall()
+    )
+    assert "idx_obs_mutation_2xx" in plan and "TEMP B-TREE" not in plan, plan
