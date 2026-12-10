@@ -150,7 +150,9 @@ def run_sandbox(cfg: "HackbotConfig", store: "HuntStore", target_id: str, *, hun
     }
     if prog:
         scope = safe_json_loads(prog["scope_json"], {})
-        hosts = sorted(_hostnames(list(scope.get("in_scope") or []) + list(scope.get("out_of_scope") or [])))
+        include_entries = list(scope.get("include") or scope.get("in_scope") or [])
+        exclude_entries = list(scope.get("exclude") or scope.get("out_of_scope") or [])
+        hosts = sorted(_hostnames(include_entries + exclude_entries))
         if hosts:
             hosts_dir = cfg.var_dir / "sandbox-hosts"
             hosts_dir.mkdir(parents=True, exist_ok=True)

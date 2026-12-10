@@ -579,6 +579,8 @@ def add_web_target(
     handle: str | None = None,
     urls: list[str] | None = None,
     excludes: list[str] | None = None,
+    import_files: list[str | Path] | None = None,
+    import_format: str = "auto",
     headers: dict[str, str] | None = None,
     name: str = "",
     policy_text: str = "",
@@ -587,13 +589,29 @@ def add_web_target(
     allow_self_lockout: bool = False,
     allow_prohibited: bool = False,
 ) -> dict[str, Any]:
-    """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
+    """Register a live web target (from catalog, scope import files, or manual scope)."""
     from hackbot.surfaces.registry import load_surface_module
 
     intake = load_surface_module("web", "intake")
+    scope_mod = load_surface_module("web", "scope")
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
     out_scope = [e.strip() for e in (excludes or []) if e.strip()]
     stale_warning: str | None = None
+    imported_meta: dict[str, Any] | None = None
+
+    if import_files:
+        scope_import = load_surface_module("web", "scope_import")
+        imported = scope_import.import_scope_files(import_files, fmt=import_format)
+        in_scope = list(dict.fromkeys([*in_scope, *imported.include]))
+        out_scope = list(dict.fromkeys([*out_scope, *imported.exclude]))
+        imported_meta = {
+            "files": [str(p) for p in import_files],
+            "format": imported.format,
+            "formats": list(imported.formats),
+            "include_count": len(imported.include),
+            "exclude_count": len(imported.exclude),
+            "warnings": list(imported.warnings),
+        }
 
     if from_catalog:
         stale, age_h = intake.catalog_staleness(cfg)
@@ -612,7 +630,10 @@ def add_web_target(
     if not clean_handle:
         raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
     if not in_scope:
-        raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
+        raise ValueError("add-web requires at least one in-scope --url, --import-file, or catalog entry with in_scope assets")
+
+    in_scope = scope_mod.validate_scope_entries(in_scope, kind="include")
+    out_scope = scope_mod.validate_scope_entries(out_scope, kind="exclude")
 
     anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
     if anti_ai == "prohibited" and not allow_prohibited:
@@ -666,7 +687,12 @@ def add_web_target(
         "platform": db_plat,
         "anti_ai_status": anti_ai,
         "in_scope_count": len(in_scope),
+        "out_of_scope_count": len(out_scope),
     }
+    if imported_meta is not None:
+        out["imported"] = imported_meta
+        if imported_meta["warnings"]:
+            out["warnings"] = imported_meta["warnings"]
     if stale_warning:
         out["warning"] = stale_warning
     elif anti_ai in ("unknown", "restricted"):
