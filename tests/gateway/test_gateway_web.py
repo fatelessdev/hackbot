@@ -216,96 +216,30 @@ def test_scope_reads_exclusions_paths_and_disguised_paths(scope: dict[str, Any],
     from hackbot.core.util import compute_scope_hash
 
     full = {"include": [], "exclude": [], "blocked_paths": [], **scope}
-    assert ScopeChecker(json.dumps(full), compute_scope_hash(full)).check_url(url).allowed is allowed
+    assert ScopeChecker(json.dumps(full), compute_scope_hash(full), anti_ai_status="allowed").check_url(url).allowed is allowed
 
 
 @pytest.mark.parametrize("ip", ["100.64.0.1", "::ffff:10.0.0.1", "169.254.169.254", "192.0.2.1"])
 def test_no_non_public_address_is_ever_reached(ip: str) -> None:
-    from hackbot.surfaces.web.scope import _is_private_or_metadata_ip
+    from hackbot.core.net import is_private_or_metadata_ip
 
-    assert _is_private_or_metadata_ip(ip)
+    assert is_private_or_metadata_ip(ip)
 
 
-def test_the_address_checked_is_the_address_used(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hackbot.gateway import server as gateway
+def test_curl_resolve_pin_orders_ipv4_first_and_keeps_every_checked_ip() -> None:
+    """Dual-stack pinning orders IPv4 first and retains all SSRF-checked IPs so a blackholed IPv6 never stalls requests.
+    (Pin-is-the-checked-address, rebinding and fixture-scope behaviour live in tests/gateway/test_http_pool.py.)"""
+    from hackbot.gateway.http_pool import format_curl_resolve_pin
 
-    seen: dict[str, Any] = {}
-
-    class Session:
-        def __init__(self, **kw: Any) -> None:
-            seen.update(kw)
-
-        async def __aenter__(self) -> "Session":
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-        async def request(self, *_a: Any, **_k: Any) -> Any:
-            return type("R", (), {"status_code": 200, "headers": {}, "text": ""})()
-
-    async def rebinding(_h: str, _p: int) -> list[str]:
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
-    monkeypatch.setattr(gateway, "resolve_for_pin", rebinding)
-    asyncio.run(gateway.async_http_request("GET", "https://api.example.com/x", {}, None))
-    assert seen["curl_options"][gateway.CurlOpt.RESOLVE] == ["api.example.com:443:93.184.216.34"]
-    # Dual-stack pinning orders IPv4 first and retains all SSRF-checked IPs so blackholed IPv6 never stalls Stage 0/req/race
     assert (
-        gateway.format_curl_resolve_pin(
+        format_curl_resolve_pin(
             "api.example.com",
             443,
             ["2606:4700:3034::ac43:c8b6", "2606:4700:3035::6815:4ccc", "172.67.200.182", "104.21.76.204"],
         )
         == "api.example.com:443:172.67.200.182,104.21.76.204,[2606:4700:3034::ac43:c8b6],[2606:4700:3035::6815:4ccc]"
     )
-    assert gateway.format_curl_resolve_pin("v6only.example", 443, ["2001:db8::1"]) == "v6only.example:443:[2001:db8::1]"
-
-    async def private(_h: str, _p: int) -> list[str]:
-        return ["169.254.169.254"]
-
-    monkeypatch.setattr(gateway, "resolve_for_pin", private)
-    with pytest.raises(PermissionError):
-        asyncio.run(gateway.async_http_request("GET", "https://api.example.com/x", {}, None))
-
-
-def test_loopback_blocked_by_default_but_reachable_under_fixture_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Production SSRF guard still blocks loopback; the test-mode fixture exemption permits it
-    so local benchmark labs (eval4 A/B) are reachable through the gateway transport."""
-    from hackbot.gateway import server as gateway
-
-    seen: dict[str, Any] = {}
-
-    class Session:
-        def __init__(self, **kw: Any) -> None:
-            seen.update(kw)
-
-        async def __aenter__(self) -> "Session":
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-        async def request(self, *_a: Any, **_k: Any) -> Any:
-            return type("R", (), {"status_code": 200, "headers": {}, "text": "ok"})()
-
-    async def loopback(_h: str, _p: int) -> list[str]:
-        return ["127.0.0.1"]
-
-    monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
-    monkeypatch.setattr(gateway, "resolve_for_pin", loopback)
-
-    # Default: loopback is a blocked address (production SSRF protection unchanged).
-    with pytest.raises(PermissionError):
-        asyncio.run(gateway.async_http_request("GET", "http://127.0.0.1:18881/", {}, None))
-
-    # Fixture scope: loopback is reachable and the request is pinned to 127.0.0.1.
-    resp = asyncio.run(
-        gateway.async_http_request("GET", "http://127.0.0.1:18881/", {}, None, allow_local_fixture_scope=True)
-    )
-    assert resp["status"] == 200
-    assert seen["curl_options"][gateway.CurlOpt.RESOLVE] == ["127.0.0.1:18881:127.0.0.1"]
+    assert format_curl_resolve_pin("v6only.example", 443, ["2001:db8::1"]) == "v6only.example:443:[2001:db8::1]"
 
 
 def test_quoted_values_in_the_operators_env_file_are_read_as_systemd_reads_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -454,7 +388,7 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
     )
     store.set_candidate_status(cid, "tiebreak")
     store.set_current_cand("run_fg_cov", cid)
-    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate"
+    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_fg_cov"
     fg_notes.mkdir(parents=True, exist_ok=True)
     (fg_notes / f"report-{cid}.md").write_text("# IDOR\n\nConfirmed cross-tenant read.\n", encoding="utf-8")
     (fg_notes / f"verdict-{cid}.md").write_text(
@@ -500,3 +434,359 @@ def test_obs_list_filter_scans_beyond_latest_500_observations(store: HuntStore, 
     assert res["ok"] is True
     found_ids = [r["flow_id"] for r in res["observations"]]
     assert found_ids == ["flow_scan_0001", "flow_scan_0000"], f"Filter missed flows older than 500: {found_ids}"
+
+
+def test_gateway_executor_pool_sizing_and_routing(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GatewayHandler sizes `_fast_worker` (default 4) and `_network_worker` (default 8) from HackbotConfig
+    and routes `_NETWORK_SYNC_OPS` separately from fast metadata RPCs."""
+    import threading
+    from hackbot.gateway.ops import _NETWORK_SYNC_OPS
+
+    assert tmp_cfg.gateway_fast_workers == 4
+    assert tmp_cfg.gateway_network_workers == 8
+    assert _NETWORK_SYNC_OPS == frozenset({
+        "sweep", "probe", "crawl",
+        "js_mirror", "js_decompile", "js_extract",
+        "oob_new", "oob_poll", "oob_list",
+    })
+
+    monkeypatch.setenv("HACKBOT_GATEWAY_FAST_WORKERS", "3")
+    monkeypatch.setenv("HACKBOT_GATEWAY_NETWORK_WORKERS", "6")
+    env_cfg = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir)
+    assert env_cfg.gateway_fast_workers == 3
+    assert env_cfg.gateway_network_workers == 6
+
+    seed_web_target(store)
+    tok = seed_run(store, run_id="run_pool_route", role="web_deep")
+    gw = GatewayHandler(
+        store,
+        config=env_cfg,
+        http_transport=lambda *a: {"status": 200, "headers": {"content-type": "application/json"}, "body": "{}"},
+        notifier=lambda *a: None,
+        dns_resolver=_public,
+    )
+    assert not hasattr(gw, "_sync_worker")
+    assert gw._fast_worker._max_workers == 3
+    assert gw._network_worker._max_workers == 6
+
+    seen_threads: dict[str, str] = {}
+    orig_dispatch = gw._dispatch_sync
+
+    def spy_dispatch(run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        seen_threads[op] = threading.current_thread().name
+        return orig_dispatch(run, op, payload)
+
+    gw._dispatch_sync = spy_dispatch  # type: ignore[method-assign]
+
+    async def _exercise() -> None:
+        r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        r_facts = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        r_oob = await gw.handle_rpc_async({"token": tok, "op": "oob_list"})
+        r_sweep = await gw.handle_rpc_async({
+            "token": tok, "op": "sweep", "mode": "matrix",
+            "url": "https://api.example.com/v1/item", "actors": ["user_a"],
+        })
+        assert r_status["ok"] and r_facts["ok"] and r_oob["ok"] and r_sweep["ok"]
+
+    try:
+        asyncio.run(_exercise())
+    finally:
+        gw.close()
+
+    assert seen_threads["status"].startswith("hb-fast")
+    assert seen_threads["fact_list"].startswith("hb-fast")
+    assert seen_threads["oob_list"].startswith("hb-network")
+    assert seen_threads["sweep"].startswith("hb-network")
+
+    # Zero leaked executor threads after close()
+    leaked = [t.name for t in threading.enumerate() if t.name.startswith(("hb-fast", "hb-network"))]
+    assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
+
+
+def test_saturated_network_worker_pool_does_not_stall_fast_metadata_rpcs(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Blocking every `_network_worker` thread with rate-limited/slow sweeps must never stall fast metadata
+    RPCs (`status`, `fact_list`) on `_fast_worker`, and `close()` leaves zero leaked threads."""
+    import threading
+    import time
+
+    seed_web_target(store)
+    tok = seed_run(store, run_id="run_starve", role="web_deep")
+    tmp_cfg.gateway_fast_workers = 4
+    tmp_cfg.gateway_network_workers = 2
+
+    all_blocked = threading.Event()
+    release_sweeps = threading.Event()
+    in_flight = 0
+    in_flight_lock = threading.Lock()
+
+    def blocking_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        nonlocal in_flight
+        with in_flight_lock:
+            in_flight += 1
+            if in_flight >= tmp_cfg.gateway_network_workers:
+                all_blocked.set()
+        release_sweeps.wait(timeout=5.0)
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok": true}'}
+
+    clock_lock = threading.Lock()
+    now_clock = [100.0]
+
+    def advancing_clock() -> float:
+        with clock_lock:
+            now_clock[0] += 5.0
+            return now_clock[0]
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=blocking_http,
+        notifier=lambda *a: None,
+        clock=advancing_clock,
+        dns_resolver=_public,
+    )
+
+    async def _run() -> tuple[float, float]:
+        # Warm up fast pool
+        assert (await gw.handle_rpc_async({"token": tok, "op": "status"}))["ok"] is True
+
+        # Saturate every thread in `_network_worker`
+        sweeps = [
+            asyncio.create_task(gw.handle_rpc_async({
+                "token": tok, "op": "sweep", "mode": "matrix",
+                "url": f"https://api.example.com/v1/orders/{i}",
+                "actors": ["user_a"],
+            }))
+            for i in range(tmp_cfg.gateway_network_workers)
+        ]
+        assert await asyncio.to_thread(all_blocked.wait, 2.0), "network worker threads failed to saturate"
+
+        t0 = time.perf_counter()
+        r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        status_ms = (time.perf_counter() - t0) * 1000.0
+
+        t1 = time.perf_counter()
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        fact_ms = (time.perf_counter() - t1) * 1000.0
+
+        assert r_status["ok"] is True and r_fact["ok"] is True
+        release_sweeps.set()
+        results = await asyncio.gather(*sweeps)
+        assert all(r["ok"] for r in results), results
+        return status_ms, fact_ms
+
+    try:
+        status_ms, fact_ms = asyncio.run(_run())
+    finally:
+        release_sweeps.set()
+        gw.close()
+
+    assert status_ms < 50.0, f"status RPC stalled while network pool saturated: {status_ms:.2f}ms"
+    assert fact_ms < 50.0, f"fact_list RPC stalled while network pool saturated: {fact_ms:.2f}ms"
+    leaked = [t.name for t in threading.enumerate() if t.name.startswith(("hb-fast", "hb-network"))]
+    assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
+
+
+def test_concurrent_rate_limited_sweeps_and_crawls_keep_metadata_under_10ms(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Repro benchmark regression: 4 concurrent 3-actor sweeps and 4 concurrent 2-page crawls keep
+    authenticated `status` and `fact_list` latency under 10 ms."""
+    import threading
+    import time
+
+    seed_web_target(store)
+    tok = seed_run(store, run_id="run_bench_reg", role="web_deep")
+
+    def fake_http(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        # Real sleep simulates live network/pacing wait even when tests/virtual_pacing.py virtualizes
+        # server.time.sleep, ensuring all 4 sweeps/crawls actively occupy `_network_worker` threads.
+        time.sleep(0.15)
+        if url.endswith("/page1"):
+            return {"status": 200, "headers": {"content-type": "text/html"}, "body": '<a href="/page2">next</a>'}
+        return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok": true}'}
+
+    gw = GatewayHandler(
+        store,
+        config=tmp_cfg,
+        http_transport=fake_http,
+        notifier=lambda *a: None,
+        dns_resolver=_public,
+    )
+
+    async def _run() -> tuple[float, float, float]:
+        # Warm up SQLite + fast pool
+        assert (await gw.handle_rpc_async({"token": tok, "op": "status"}))["ok"] is True
+
+        # 4 concurrent 3-actor sweeps (sleeping on host_rate_limit in `_network_worker`)
+        sweeps = [
+            asyncio.create_task(gw.handle_rpc_async({
+                "token": tok, "op": "sweep", "mode": "matrix",
+                "url": f"https://api.example.com/v1/orders/{i}",
+                "actors": ["user_a", "user_b", "admin"],
+            }))
+            for i in range(4)
+        ]
+        await asyncio.sleep(0.05)
+        t0 = time.perf_counter()
+        r_status = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        sweep_status_ms = (time.perf_counter() - t0) * 1000.0
+        t1 = time.perf_counter()
+        r_fact = await gw.handle_rpc_async({"token": tok, "op": "fact_list"})
+        sweep_fact_ms = (time.perf_counter() - t1) * 1000.0
+        assert r_status["ok"] is True and r_fact["ok"] is True
+        await asyncio.gather(*sweeps)
+
+        # 4 concurrent 2-page crawls (sleeping on host_rate_limit in `_network_worker`)
+        crawls = [
+            asyncio.create_task(gw.handle_rpc_async({
+                "token": tok, "op": "crawl",
+                "url": "https://api.example.com/page1",
+                "max_pages": 2,
+            }))
+            for _ in range(4)
+        ]
+        await asyncio.sleep(0.05)
+        t2 = time.perf_counter()
+        r_status2 = await gw.handle_rpc_async({"token": tok, "op": "status"})
+        crawl_status_ms = (time.perf_counter() - t2) * 1000.0
+        assert r_status2["ok"] is True
+        await asyncio.gather(*crawls)
+        return sweep_status_ms, sweep_fact_ms, crawl_status_ms
+
+    try:
+        sweep_status_ms, sweep_fact_ms, crawl_status_ms = asyncio.run(_run())
+    finally:
+        gw.close()
+
+    assert sweep_status_ms < 10.0, f"status during 4 sweeps took {sweep_status_ms:.2f}ms (>= 10ms)"
+    assert sweep_fact_ms < 10.0, f"fact_list during 4 sweeps took {sweep_fact_ms:.2f}ms (>= 10ms)"
+    assert crawl_status_ms < 10.0, f"status during 4 crawls took {crawl_status_ms:.2f}ms (>= 10ms)"
+    leaked = [t.name for t in threading.enumerate() if t.name.startswith(("hb-fast", "hb-network"))]
+    assert leaked == [], f"Leaked gateway worker threads after close(): {leaked}"
+
+
+def test_obs_list_redacts_secrets_for_final_gate_and_jury_and_avoids_redos(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """`final_gate` and `jury` must only search redacted bodies in `obs_list`, and pattern matching must be linear-time."""
+    import gzip
+    import time
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+
+    _prog, tid = seed_web_target(store)
+    tok_fg = seed_run(store, run_id="run_obs_fg", target_id=tid, role="final_gate")
+    tok_jury = seed_run(store, run_id="run_obs_jury", target_id=tid, role="jury")
+    tok_hunter = seed_run(store, run_id="run_obs_hunter", target_id=tid, role="web_deep")
+
+    jwt_canary = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyX3NlY3JldCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    flow_file = tmp_cfg.flows_dir / "flow_redaction_redos.json.gz"
+    flow_file.parent.mkdir(parents=True, exist_ok=True)
+    req_body = json.dumps({"password": "REQ_PASS_CANARY_991", "action": "login_visible_marker"})
+    resp_body = json.dumps(
+        {
+            "password": "HB_REDACTED_CANARY_XYZ",
+            "api_token": "TOK_SECRET_CANARY_777",
+            "bearer_blob": f"prefix {jwt_canary} suffix",
+            "note": "a" * 24 + "!",
+            "public_tag": "SAFE_VISIBLE_TAG_42",
+        }
+    )
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://api.example.com/v1/auth/login",
+                "method": "POST",
+                "status": 200,
+                "request_headers": {},
+                "request_body": req_body,
+                "response_headers": {"content-type": "application/json"},
+                "response_body": resp_body,
+            },
+            gz,
+        )
+
+    long_flow_file = tmp_cfg.flows_dir / "flow_long_body.json.gz"
+    with gzip.open(long_flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://api.example.com/v1/long",
+                "method": "GET",
+                "status": 200,
+                "request_headers": {},
+                "response_headers": {"content-type": "text/plain"},
+                "response_body": ("x" * 33_000) + "TAIL_BEYOND_32K_CAP",
+            },
+            gz,
+        )
+
+    for fid, path_shape, fref in (
+        ("flow_redaction_redos", "/v1/auth/login", flow_file),
+        ("flow_long_body", "/v1/long", long_flow_file),
+    ):
+        store.insert_observation(
+            Observation(
+                flow_id=fid,
+                ts=utc_now_iso(),
+                target_id=tid,
+                actor_profile="user_a",
+                host="api.example.com",
+                method="POST" if fid == "flow_redaction_redos" else "GET",
+                path_shape=path_shape,
+                status=200,
+                content_type="application/json",
+                body_hash=f"h_{fid}",
+                body_len=128,
+                flow_file_ref=str(fref),
+                entities_json="{}",
+                scope_status="in_scope",
+                unreliable=0,
+            )
+        )
+
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
+
+    # 1. final_gate and jury cannot match redacted password, token, or JWT values via obs_list body_grep,
+    #    while non-sensitive fields in both request and response remain searchable.
+    for role_tok in (tok_fg, tok_jury):
+        for secret_needle in ("HB_REDACTED_CANARY_X", "REQ_PASS_CANARY_991", "TOK_SECRET_CANARY_777", "SflKxwRJSMeKKF2"):
+            res = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": secret_needle})
+            assert res["ok"] is True
+            assert [r["flow_id"] for r in res["observations"]] == [], f"leaked {secret_needle} via obs_list"
+        for safe_needle in ("SAFE_VISIBLE_TAG_42", "login_visible_marker"):
+            res_ok = gw.handle_rpc({"token": role_tok, "op": "obs_list", "body_grep": safe_needle})
+            assert res_ok["ok"] is True
+            assert [r["flow_id"] for r in res_ok["observations"]] == ["flow_redaction_redos"]
+
+    # 2. Non-redacted hunter roles can still search unredacted bodies as before.
+    hunter_res = gw.handle_rpc({"token": tok_hunter, "op": "obs_list", "body_grep": "HB_REDACTED_CANARY_X"})
+    assert hunter_res["ok"] is True
+    assert [r["flow_id"] for r in hunter_res["observations"]] == ["flow_redaction_redos"]
+
+    # 3. Pathological ReDoS pattern `(a+)+$` against 24 repeated 'a's + '!' must complete in < 0.1s (no backtracking).
+    t0 = time.monotonic()
+    redos_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "(a+)+$"})
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.1, f"obs_list body_grep took {elapsed:.3f}s on ReDoS pattern"
+    assert redos_res["ok"] is True or "error" in redos_res
+
+    # 4. Simple `|` alternation continues to work safely across filter, path, and body_grep.
+    alt_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "NOPE_1|SAFE_VISIBLE_TAG_42"})
+    assert alt_res["ok"] is True and [r["flow_id"] for r in alt_res["observations"]] == ["flow_redaction_redos"]
+    path_alt = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "path": "/v1/nope|/v1/auth/login"})
+    assert path_alt["ok"] is True and [r["flow_id"] for r in path_alt["observations"]] == ["flow_redaction_redos"]
+
+    # 5. Patterns exceeding 256 characters are rejected cleanly.
+    too_long = "a" * 257
+    for field in ("filter", "path", "body_grep"):
+        err_res = gw.handle_rpc({"token": tok_fg, "op": "obs_list", field: too_long})
+        assert err_res["ok"] is False and "maximum length" in err_res["error"]
+
+    # 6. Per-flow body_grep slice is capped at 32,768 chars.
+    tail_res = gw.handle_rpc({"token": tok_hunter, "op": "obs_list", "body_grep": "TAIL_BEYOND_32K_CAP"})
+    assert tail_res["ok"] is True and tail_res["observations"] == []
+

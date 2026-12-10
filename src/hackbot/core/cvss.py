@@ -23,10 +23,17 @@ class CvssError(ValueError):
     pass
 
 
+class UnsupportedCvssVersionError(CvssError):
+    """Raised when a vector uses a CVSS version prefix other than CVSS:3.1/ (e.g., CVSS:3.0/)."""
+
+
 def parse(vector: str) -> dict[str, str]:
     """`CVSS:3.1/AV:N/...` -> its base metrics. Temporal and environmental metrics may follow and are ignored."""
     text = vector.strip()
     if not text.startswith("CVSS:3.1/"):
+        if text.startswith("CVSS:"):
+            prefix = text.split("/", 1)[0]
+            raise UnsupportedCvssVersionError(f"{prefix} is unsupported; the vector must start with CVSS:3.1/")
         raise CvssError("the vector must start with CVSS:3.1/")
     metrics: dict[str, str] = {}
     for part in text.removeprefix("CVSS:3.1/").split("/"):

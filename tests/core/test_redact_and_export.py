@@ -14,6 +14,7 @@ from hackbot import cli as hb
 from hackbot.core.config import HackbotConfig
 from hackbot.core.export import export_reports, load_export_records, render_sarif
 from hackbot.core.redact import redact_text
+from hackbot.core.report_lint import lint_report_text
 from hackbot.core.store import HuntStore
 from tests.conftest import make_program, make_target
 from tests.seed import seed_run, seed_web_target
@@ -72,6 +73,99 @@ def test_redact_text_scrubs_private_keys_saas_tokens_and_url_credentials_idempot
     assert "https://[REDACTED]@api.example.com/v1/export" in redacted
     # Idempotency check
     assert redact_text(redacted) == redacted
+
+    # Unified scanner parity with core/report_lint.py (maintain #5):
+    # raw github_pat_, Slack tokens, and URL credentials fail lint; redacted text passes cleanly.
+    for raw_snippet, expected_kind in (
+        (_SAMPLE_GH_PAT, "raw_secret_token"),
+        (_SAMPLE_SLACK_BOT, "raw_secret_token"),
+        (_SAMPLE_SLACK_USER, "raw_secret_token"),
+        (_SAMPLE_URL_CRED, "url_credentials"),
+        (_SAMPLE_HTTPS_CRED, "url_credentials"),
+    ):
+        lint_bad = lint_report_text(f"# Finding\n\n{raw_snippet}\n")
+        assert lint_bad["ok"] is False, f"{raw_snippet} should fail report_lint"
+        assert any(i["kind"] == expected_kind for i in lint_bad["issues"]), lint_bad["issues"]
+    lint_clean = lint_report_text(f"# Finding\n\n{redacted}\n")
+    assert lint_clean["ok"] is True, lint_clean["issues"]
+
+
+def _validate_sarif_2_1_0(doc: dict[str, Any]) -> None:
+    """Validate an emitted document against OASIS SARIF 2.1.0 structural invariants."""
+    assert isinstance(doc, dict)
+    assert doc.get("$schema") == "https://json.schemastore.org/sarif-2.1.0.json"
+    assert doc.get("version") == "2.1.0"
+    runs = doc.get("runs")
+    assert isinstance(runs, list) and len(runs) >= 1
+
+    valid_levels = {"error", "warning", "note", "none"}
+    for run in runs:
+        assert isinstance(run, dict)
+        tool = run.get("tool")
+        assert isinstance(tool, dict)
+        driver = tool.get("driver")
+        assert isinstance(driver, dict)
+        assert isinstance(driver.get("name"), str) and driver["name"]
+        assert isinstance(driver.get("version"), str) and driver["version"]
+        assert isinstance(driver.get("informationUri"), str) and driver["informationUri"].startswith("https://")
+
+        rules = driver.get("rules")
+        assert isinstance(rules, list)
+        rule_ids: set[str] = set()
+        for rule in rules:
+            assert isinstance(rule, dict)
+            rid = rule.get("id")
+            assert isinstance(rid, str) and rid and rid not in rule_ids
+            rule_ids.add(rid)
+            assert isinstance(rule.get("name"), str) and rule["name"]
+            assert isinstance(rule.get("shortDescription"), dict)
+            assert isinstance(rule["shortDescription"].get("text"), str) and rule["shortDescription"]["text"]
+            assert isinstance(rule.get("help"), dict)
+            assert isinstance(rule["help"].get("text"), str) and rule["help"]["text"]
+            rprops = rule.get("properties")
+            assert isinstance(rprops, dict)
+            assert isinstance(rprops.get("tags"), list) and all(isinstance(t, str) for t in rprops["tags"])
+            sec_sev = float(rprops["security-severity"])
+            assert 0.0 <= sec_sev <= 10.0
+
+        results = run.get("results")
+        assert isinstance(results, list)
+        for res in results:
+            assert isinstance(res, dict)
+            assert res.get("ruleId") in rule_ids
+            assert res.get("level") in valid_levels
+            msg = res.get("message")
+            assert isinstance(msg, dict)
+            assert isinstance(msg.get("text"), str) and msg["text"]
+            if "markdown" in msg:
+                assert isinstance(msg["markdown"], str)
+            locs = res.get("locations")
+            assert isinstance(locs, list) and len(locs) >= 1
+            for loc in locs:
+                assert isinstance(loc, dict)
+                phys = loc.get("physicalLocation")
+                assert isinstance(phys, dict)
+                art = phys.get("artifactLocation")
+                assert isinstance(art, dict)
+                assert isinstance(art.get("uri"), str) and art["uri"]
+                if "region" in phys:
+                    reg = phys["region"]
+                    assert isinstance(reg, dict)
+                    assert isinstance(reg.get("startLine"), int) and reg["startLine"] >= 1
+                    if "endLine" in reg:
+                        assert isinstance(reg["endLine"], int) and reg["endLine"] >= reg["startLine"]
+                if "logicalLocations" in loc:
+                    assert isinstance(loc["logicalLocations"], list) and len(loc["logicalLocations"]) >= 1
+                    for lloc in loc["logicalLocations"]:
+                        assert isinstance(lloc.get("name"), str) and lloc["name"]
+                        assert isinstance(lloc.get("fullyQualifiedName"), str) and lloc["fullyQualifiedName"]
+            fps = res.get("partialFingerprints")
+            assert isinstance(fps, dict) and all(isinstance(k, str) and isinstance(v, str) and v for k, v in fps.items())
+            props = res.get("properties")
+            assert isinstance(props, dict)
+            assert 0.0 <= float(props["security-severity"]) <= 10.0
+            if "cvss_score" in props:
+                assert 0.0 <= float(props["cvss_score"]) <= 10.0
 
 
 def _seed_two_reports(store: HuntStore) -> dict[str, Any]:
@@ -206,6 +300,10 @@ def test_sarif_export_schema_mapping_and_secret_scrubbing(store: HuntStore, tmp_
     assert r_med["properties"]["cvss_score"] == 6.5
     assert r_med["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "/api/v1/orders"
     assert r_med["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] == "GET /api/v1/orders"
+
+    # Strict SARIF 2.1.0 structural validation (populated + empty edge cases)
+    _validate_sarif_2_1_0(sarif)
+    _validate_sarif_2_1_0(render_sarif([]))
 
     # Determinism check
     assert render_sarif(load_export_records(store)) == sarif
