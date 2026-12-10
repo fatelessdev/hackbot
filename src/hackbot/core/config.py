@@ -341,6 +341,9 @@ class HackbotConfig:
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )
+    max_tokens_per_run: int = field(
+        default_factory=lambda: max(0, int(os.environ.get("HACKBOT_MAX_TOKENS_PER_RUN", "0")))
+    )
     # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
     def script_mode_for(self, role: str) -> str:
         if role in ("cartographer", "web_broad"):
@@ -368,6 +371,12 @@ class HackbotConfig:
     otp_imap_user: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_EMAIL", "hackbot-otp@gmail.com"))
     otp_imap_app_password: str = field(default_factory=lambda: os.environ.get("HACKBOT_OTP_APP_PASSWORD", ""))
     discord_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_DISCORD_WEBHOOK", ""))
+    slack_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_SLACK_WEBHOOK", ""))
+    generic_webhook_url: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK", ""))
+    generic_webhook_secret: str = field(default_factory=lambda: os.environ.get("HACKBOT_GENERIC_WEBHOOK_SECRET", ""))
+    notify_min_severity: str = field(
+        default_factory=lambda: os.environ.get("HACKBOT_NOTIFY_MIN_SEVERITY", "low").strip().lower() or "low"
+    )
     researcher_handle: str = field(default_factory=lambda: os.environ.get("HACKBOT_RESEARCHER_HANDLE", ""))
 
     # An agent quiet this long in a turn is nudged, then replaced (orchestrator.py).

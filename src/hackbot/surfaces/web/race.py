@@ -26,6 +26,7 @@ from hackbot.core.util import (
     sha256_text,
     utc_now_iso,
 )
+from hackbot.surfaces.web.ops import is_silent_noop
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.gateway.server import GatewayHandler
@@ -120,20 +121,20 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     if frozen > 0:
         return {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen}
 
-    now = time.monotonic()
-    last = handler._race_cooldown.get(host)
-    if last is not None and now - last < MIN_COOLDOWN_S:
-        return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
-    handler._race_cooldown[host] = now
-
-    # Auto-infer JSON Content-Type when caller passes a JSON object/array body without explicit Content-Type
-    if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+    # Auto-infer JSON Content-Type when caller passes a structured body or JSON string without explicit Content-Type
+    if isinstance(body, (dict, list)) or (isinstance(body, str) and body.lstrip().startswith(("{", "["))):
         if not any(k.lower() == "content-type" for k in extra_headers):
             extra_headers["Content-Type"] = "application/json"
 
     headers, expired = handler.assemble_session_headers(prog, target_id, actor, extra_headers)
     if expired:
         return {"ok": False, "error": expired}
+
+    now = time.monotonic()
+    last = handler._race_cooldown.get(host)
+    if last is not None and now - last < MIN_COOLDOWN_S:
+        return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
+    handler._race_cooldown[host] = now
 
     transport = handler.async_http_transport
     starts: list[float] = []
@@ -159,26 +160,12 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         "statuses": statuses,
     }
 
-    _NOOP_FALSE_KEYS = frozenset(
-        {"ok", "success", "applied", "enrolled", "granted", "created", "replacement_available", "changed", "updated"}
-    )
+    from hackbot.gateway.server import classify_rate_or_waf
 
-    def _is_negative_noop_2xx(rbody: str) -> bool:
-        s = (rbody or "").strip()
-        if not s or s in ("{}", "[]", "null", "false"):
-            return True
-        if s.startswith("{"):
-            try:
-                parsed = json.loads(s)
-            except ValueError:
-                return False
-            if isinstance(parsed, dict):
-                if not parsed:
-                    return True
-                if any(k in parsed and parsed[k] is False for k in _NOOP_FALSE_KEYS):
-                    return True
-        return False
-
+    run_id = str(run["run_id"]) if run and run["run_id"] else None
+    path_shape = canonical_path_shape(url)
+    waf_freeze_recorded = False
+    endpoint_429_recorded = False
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
     substantive_success = 0
@@ -188,10 +175,34 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             continue
         status = int(resp.get("status", 0))
         rbody = str(resp.get("body", ""))
+        resp_headers = dict(resp.get("headers") or {})
+        rate_waf = classify_rate_or_waf(status, rbody, resp_headers)
+        resp_is_waf = False
+        if rate_waf == "waf_freeze":
+            resp_is_waf = True
+            if not waf_freeze_recorded:
+                waf_freeze_recorded = True
+                handler._record_waf_freeze(prog, target_id, host, status, source="race", run_id=run_id)
+        elif rate_waf == "endpoint_429":
+            if not endpoint_429_recorded:
+                endpoint_429_recorded = True
+                ep_outcome, _until = handler.guard.trigger_endpoint_429(host, path_shape)
+                if ep_outcome == "waf_freeze":
+                    resp_is_waf = True
+                    if not waf_freeze_recorded:
+                        waf_freeze_recorded = True
+                        handler._record_waf_freeze(prog, target_id, host, status, source="race", run_id=run_id)
+                else:
+                    handler.store.append_event(
+                        "endpoint_429_cooldown",
+                        {"target_id": target_id, "host": host, "path_shape": path_shape, "via": "race"},
+                    )
+            elif waf_freeze_recorded:
+                resp_is_waf = True
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
-            if not _is_negative_noop_2xx(rbody):
+            if not is_silent_noop(method, status, rbody):
                 substantive_success += 1
         flow_id = _persist_race_flow(
             handler,
@@ -204,7 +215,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             body,
             resp,
             burst_meta=burst_meta,
-            run_id=str(run["run_id"]) if run and run["run_id"] else None,
+            run_id=run_id,
+            unreliable=1 if resp_is_waf else 0,
         )
         results.append(
             {
@@ -256,14 +268,28 @@ async def _shared_session_burst(
     method: str,
     url: str,
     headers: dict[str, str],
-    body: str | None,
+    body: Any,
     count: int,
     starts: list[float],
 ) -> list[Any]:
     """Fire *count* requests over ONE shared HTTP/2 curl_cffi session (Chrome TLS, DNS-pinned to the checked IPs)."""
     from hackbot.gateway import server as _srv
 
-    data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
+    req_headers = dict(headers)
+    if body is None:
+        data: bytes | None = None
+    elif isinstance(body, bytes):
+        data = body
+    elif isinstance(body, (dict, list)):
+        data = json.dumps(body).encode("utf-8")
+        if not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+    elif isinstance(body, str):
+        data = body.encode("utf-8")
+        if body.lstrip().startswith(("{", "[")) and not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+    else:
+        data = str(body).encode("utf-8")
     timeout_s = float(handler.config.http_timeout_seconds)
 
     parsed = urlparse(url)
@@ -286,7 +312,7 @@ async def _shared_session_burst(
         async def _one(_i: int) -> dict[str, Any]:
             starts.append(time.perf_counter())
             resp = await session.request(
-                method, url, headers=headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
+                method, url, headers=req_headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
             )
             hdrs = _srv._headers_to_dict(resp.headers)
             return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
@@ -307,6 +333,7 @@ def _persist_race_flow(
     *,
     burst_meta: dict[str, Any] | None = None,
     run_id: str | None = None,
+    unreliable: int = 0,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +372,7 @@ def _persist_race_flow(
             flow_file_ref=str(flow_path),
             entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
-            unreliable=0,
+            unreliable=unreliable,
             run_id=run_id,
         )
     )

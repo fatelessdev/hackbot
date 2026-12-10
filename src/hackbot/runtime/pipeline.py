@@ -18,7 +18,8 @@ from typing import Any, Protocol
 
 from hackbot.core.git_safe import SAFE_GIT_ARGS, git_env
 from hackbot.core.models import severity_floor
-from hackbot.core.redact import redact_text
+from hackbot.core.notify import collect_session_secrets, dispatch_webhooks_async, meets_severity_threshold
+from hackbot.core.redact import redact_data, redact_text, scan_secret_leaks
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import FINAL_STATUSES, HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
@@ -139,6 +140,7 @@ def record_verdict(
     report: tuple[str, str] | None = None,
     filing: tuple[str, str | None] | None = None,
     auto_submit_minutes: int = 10,
+    notifier: Callable[[str, dict[str, Any]], Any] | None = None,
     **fields: object,
 ) -> tuple[str, Route]:
     """Records the verdict of agent 2, 3 or 4 on the candidate it holds, moves the candidate on and frees the agent.
@@ -204,10 +206,12 @@ def record_verdict(
     if verdict == "proved" and role != "prover" and "proof_author" not in fields:
         fields["proof_author"] = role
 
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     redacted_report: tuple[str, str] | None = None
     if nxt.status == "reported" and report is not None and filing is not None:
-        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
-        lint_res = lint_report_text(markdown)
+        title = redact_text(report[0], extra_secrets=session_secrets)
+        markdown = redact_text(report[1], extra_secrets=session_secrets)  # the Operator's copy button copies these
+        lint_res = lint_report_text(markdown, extra_secrets=session_secrets)
         if not lint_res["ok"]:
             raise VerdictRefused(format_lint_errors(lint_res))
         redacted_report = (title, markdown)
@@ -216,7 +220,12 @@ def record_verdict(
     store.set_candidate_status(cand_id, nxt.status, final_by=nxt.final_by)
     store.set_current_cand(run["run_id"], None)
     if nxt.needs_draft and report is not None:
-        store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
+        store.set_draft(
+            cand_id=cand_id,
+            run_id=str(run["run_id"]),
+            title=redact_text(report[0], extra_secrets=session_secrets),
+            markdown=redact_text(report[1], extra_secrets=session_secrets),
+        )
     filed = ""
     if redacted_report is not None and filing is not None:
         title, markdown = redacted_report
@@ -228,12 +237,20 @@ def record_verdict(
             self_proved=nxt.self_proved,
             auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
         )
-        filed = record_filing(store, rid, filing[0], filing[1], str(fields.get("severity") or ""))
+        filed = record_filing(store, rid, filing[0], filing[1], str(fields.get("severity") or ""), notifier=notifier)
     store.append_event("verdict", {"cand_id": int(cand_id), "role": role, "verdict": verdict, "next": nxt.status})
     return f"Recorded: candidate {cand_id} {nxt.describe()}{filed}.", nxt
 
 
-def record_filing(store: HuntStore, report_id: str, decision: str, why: str | None, severity: str) -> str:
+def record_filing(
+    store: HuntStore,
+    report_id: str,
+    decision: str,
+    why: str | None,
+    severity: str,
+    *,
+    notifier: Callable[[str, dict[str, Any]], Any] | None = None,
+) -> str:
     """Agent 4's word on whether its report may be filed. The host still holds what is under the target's bar;
     nothing is filed before the Operator's ten minutes pass (`gate.Filer`)."""
     from hackbot.runtime.gate import PLATFORMS
@@ -249,21 +266,29 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         verdict, note = "HOLD", "Not cleared to file: the report is empty."
     if verdict == "SUBMIT_APPROVED" and severity not in allowed:
         verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
+    session_secrets = store.active_session_secrets(str(cand["target_id"]))
     if verdict == "SUBMIT_APPROVED":
-        lint_res = lint_report_text(str(rep["markdown"] or ""))
+        lint_res = lint_report_text(str(rep["markdown"] or ""), extra_secrets=session_secrets)
         if not lint_res["ok"]:
             verdict, note = "HOLD", f"Not cleared to file: {format_lint_errors(lint_res)}"
     platform = str(prog["platform"]) if prog is not None else ""
-    if decision == "approve" and verdict == "HOLD":
-        # An approve downgraded by an egress gate (empty / below bar / lint) is a hold: keep candidates.status in sync.
-        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict == "SUBMIT_APPROVED":
-        store.set_final_look(
-            report_id, verdict=verdict, note=None,
-            polished_title=redact_text(str(rep["title"]).strip()), polished_markdown=redact_text(str(rep["markdown"]).strip()),
-        )
+        polished_title = redact_text(str(rep["title"]).strip(), extra_secrets=session_secrets)
+        polished_markdown = redact_text(str(rep["markdown"]).strip(), extra_secrets=session_secrets)
+        leak_audit = scan_secret_leaks(f"{polished_title}\n{polished_markdown}", extra_secrets=session_secrets)
+        if not leak_audit["clean"]:
+            verdict, note = "HOLD", f"Not cleared to file: secret check found {leak_audit['issue_count']} leak(s)."
+            store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+        else:
+            store.set_final_look(
+                report_id, verdict=verdict, note=None,
+                polished_title=polished_title, polished_markdown=polished_markdown,
+            )
     else:
         store.set_final_look(report_id, verdict=verdict, note=note, polished_title=None, polished_markdown=None)
+    if decision == "approve" and verdict == "HOLD":
+        # An approve downgraded by an egress gate (empty / below bar / lint / secret check) is a hold: keep candidates.status in sync.
+        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict != "SUBMIT_APPROVED" or platform not in PLATFORMS:
         store.clear_auto_submit_after(report_id)
         skip_reason = (
@@ -273,6 +298,60 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         )
         store.append_event("auto_submit_skipped", {"report_id": report_id, "reason": skip_reason})
     store.append_event("final_look", {"report_id": report_id, "verdict": verdict})
+    latest_v = store.latest_verdict(int(rep["cand_id"]), str(rep["written_by"])) if rep["written_by"] else None
+    eff_severity = str(severity or (latest_v["severity"] if latest_v is not None else "") or "").strip().lower()
+    cwe = str(latest_v["cwe"] or "") if latest_v is not None else ""
+    cvss_vector = str(latest_v["cvss_vector"] or "") if latest_v is not None else ""
+    target_id = str(cand["target_id"]) if cand is not None else ""
+    session_secrets = collect_session_secrets(store, target_id=target_id or None)
+    extra_secrets = [
+        s
+        for s in (
+            getattr(store.config, "otp_imap_app_password", ""),
+            getattr(store.config, "generic_webhook_secret", ""),
+            *session_secrets,
+        )
+        if s
+    ]
+    rep_title = redact_text(str(rep["title"] or "").strip(), extra_secrets=extra_secrets)
+    summary_excerpt = redact_text(report_body(str(rep["markdown"] or ""))[:400], extra_secrets=extra_secrets)
+    sev_label = eff_severity.upper() if eff_severity else "UNRATED"
+    notify_title = (
+        f"Finding ready for review [{sev_label}]: {rep_title}"
+        if verdict == "SUBMIT_APPROVED"
+        else f"Finding held for review [{sev_label}]: {rep_title}"
+    )
+    notify_payload: dict[str, Any] = {
+        "event": "finding.submit_approved" if verdict == "SUBMIT_APPROVED" else "finding.held",
+        "verdict": verdict,
+        "report_id": str(report_id),
+        "cand_id": int(rep["cand_id"]),
+        "target_id": target_id,
+        "surface": str(tgt["surface_type"]) if tgt is not None else "",
+        "program": str(prog["handle"]) if prog is not None else "",
+        "platform": platform,
+        "severity": eff_severity,
+        "cwe": cwe,
+        "cvss_vector": cvss_vector,
+        "report_title": rep_title,
+        "summary": summary_excerpt,
+        **({"hold_reason": redact_text(note, extra_secrets=extra_secrets)} if note else {}),
+    }
+    if notifier is not None:
+        if meets_severity_threshold(eff_severity, store.config.notify_min_severity):
+            notifier(
+                redact_text(notify_title, extra_secrets=extra_secrets),
+                redact_data(notify_payload, extra_secrets=extra_secrets),
+            )
+    else:
+        dispatch_webhooks_async(
+            store.config,
+            notify_title,
+            notify_payload,
+            store=store,
+            severity=eff_severity,
+            extra_secrets=extra_secrets,
+        )
     if verdict == "SUBMIT_APPROVED":
         if platform in PLATFORMS and rep["auto_submit_after"]:
             return f"; cleared to file (auto-submit after {rep['auto_submit_after']})"

@@ -22,6 +22,7 @@ from hackbot.surfaces.web.intake import (
     classify_anti_ai,
     merge_anti_ai_status,
     search_catalog,
+    show_catalog_program,
     sync_catalog,
 )
 from hackbot.surfaces.web.scope import ScopeChecker, validate_researcher_alias
@@ -93,7 +94,9 @@ def test_catalog_sync_search_staleness_and_hq_add_web(store: HuntStore, tmp_cfg:
         urls=["https://api.manual.test"],
         excludes=["https://admin.manual.test"],
     )
-    assert manual["ok"] is True and manual["anti_ai_status"] == "unknown" and "warnings" in manual and "warning" not in manual
+    assert manual["ok"] is True and manual["anti_ai_status"] == "unknown"
+    assert "warning" not in manual
+    assert any("anti_ai_status=unknown" in w for w in manual["warnings"])
 
 
 @pytest.mark.parametrize(
@@ -308,6 +311,193 @@ def test_add_web_rps_self_lockout_policy_text_and_cloudflare_429(
         classify_rate_or_waf(429, "Rate limited", {"server": "cloudflare", "cf-mitigated": "challenge"})
         == "waf_freeze"
     )
+
+
+def test_transparent_catalog_metadata_ranking_show_and_long_policy_refusal(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Any
+) -> None:
+    from hackbot.cli import HbClient, HbError, build_parser, dispatch, main
+
+    long_prefix = "Standard safe harbor rules and scope overview. " * 100  # > 4,500 chars
+    assert len(long_prefix) > 4000
+    long_prohibited_policy = long_prefix + "\nDo not use AI tools or automated scanners on this program."
+
+    sample = {
+        "yeswehack": [
+            {
+                "id": "prog-unknown",
+                "name": "Unknown Corp",
+                "url": "https://yeswehack.com/programs/prog-unknown",
+                "bounty": True,
+                "policy": "",
+                "targets": {"in_scope": [{"target": "https://a.unknown.test"}, {"target": "https://b.unknown.test"}]},
+            },
+            {
+                "id": "prog-restricted",
+                "name": "Restricted Corp",
+                "url": "https://yeswehack.com/programs/prog-restricted",
+                "bounty": True,
+                "policy": "Researchers must disclose AI usage in all reports.",
+                "targets": {"in_scope": [{"target": "https://app.restricted.test"}]},
+            },
+            {
+                "id": "prog-allowed",
+                "name": "Allowed Corp",
+                "url": "https://yeswehack.com/programs/prog-allowed",
+                "bounty": True,
+                "policy": "AI tools are allowed when manually verified.",
+                "targets": {"in_scope": [{"target": "https://app.allowed.test"}]},
+            },
+            {
+                "id": "prog-long-ban",
+                "name": "Long Ban Corp",
+                "url": "https://yeswehack.com/programs/prog-long-ban",
+                "bounty": True,
+                "policy": long_prohibited_policy,
+                "targets": {
+                    "in_scope": [{"target": "https://app.longban.test"}],
+                    "out_of_scope": [{"target": "https://status.longban.test"}],
+                },
+            },
+        ]
+    }
+
+    res = sync_catalog(tmp_cfg, fetcher=lambda plat, url: sample.get(plat, []), platforms=("yeswehack",))
+    assert res["ok"] is True
+
+    # 1. Stored catalog JSON keeps untruncated policy_text and policy_length > 4000
+    stored = json.loads((tmp_cfg.data_dir / "catalog" / "yeswehack.json").read_text(encoding="utf-8"))
+    long_entry = next(r for r in stored if r["handle"] == "prog-long-ban")
+    assert long_entry["policy_text"] == long_prohibited_policy
+    assert long_entry["policy_length"] == len(long_prohibited_policy)
+    assert long_entry["policy_length"] > 4000
+    assert long_entry["anti_ai_status"] == "prohibited"
+    assert long_entry["anti_ai_hits"]
+
+    # 2. Ranking order: allowed -> restricted -> unknown -> prohibited, with full metadata on every row
+    found = search_catalog(tmp_cfg, platform="yeswehack")
+    handles = [p["handle"] for p in found["programs"]]
+    assert handles == ["prog-allowed", "prog-restricted", "prog-unknown", "prog-long-ban"]
+    by_handle = {p["handle"]: p for p in found["programs"]}
+    assert by_handle["prog-allowed"]["url"] == "https://yeswehack.com/programs/prog-allowed"
+    assert by_handle["prog-allowed"]["anti_ai_hits"]
+    assert by_handle["prog-allowed"]["policy_present"] is True
+    assert by_handle["prog-allowed"]["verification_required"] is False
+
+    assert by_handle["prog-restricted"]["url"] == "https://yeswehack.com/programs/prog-restricted"
+    assert by_handle["prog-restricted"]["anti_ai_hits"]
+    assert by_handle["prog-restricted"]["policy_present"] is True
+    assert by_handle["prog-restricted"]["verification_required"] is True
+
+    assert by_handle["prog-unknown"]["url"] == "https://yeswehack.com/programs/prog-unknown"
+    assert by_handle["prog-unknown"]["anti_ai_hits"] == []
+    assert by_handle["prog-unknown"]["policy_present"] is False
+    assert by_handle["prog-unknown"]["verification_required"] is True
+
+    # 3. --anti-ai filter in search_catalog and CLI
+    restricted_only = search_catalog(tmp_cfg, platform="yeswehack", anti_ai="restricted")
+    assert [p["handle"] for p in restricted_only["programs"]] == ["prog-restricted"]
+    args_search = build_parser().parse_args(["intake", "search", "--platform", "yeswehack", "--anti-ai", "restricted"])
+    cli_search = dispatch(args_search, HbClient(tmp_cfg.gateway_socket_path), tmp_cfg)
+    assert cli_search["ok"] is True
+    assert [p["handle"] for p in cli_search["programs"]] == ["prog-restricted"]
+
+    # 4. hb intake show returns full untruncated policy_text, url, hits, scope lists; missing exits cleanly
+    shown = show_catalog_program(tmp_cfg, "prog-long-ban", platform="yeswehack")
+    assert shown["ok"] is True
+    assert shown["url"] == "https://yeswehack.com/programs/prog-long-ban"
+    assert shown["anti_ai_status"] == "prohibited"
+    assert shown["anti_ai_hits"]
+    assert shown["in_scope"] == ["https://app.longban.test"]
+    assert shown["out_of_scope"] == ["https://status.longban.test"]
+    assert shown["policy_text"] == long_prohibited_policy
+    assert shown["policy_length"] == len(long_prohibited_policy)
+
+    args_show = build_parser().parse_args(["intake", "show", "prog-long-ban", "--platform", "yeswehack"])
+    cli_show = dispatch(args_show, HbClient(tmp_cfg.gateway_socket_path), tmp_cfg)
+    assert cli_show["policy_text"] == long_prohibited_policy
+
+    args_missing = build_parser().parse_args(["intake", "show", "does-not-exist"])
+    with pytest.raises(HbError, match="not found in local catalog"):
+        dispatch(args_missing, HbClient(tmp_cfg.gateway_socket_path), tmp_cfg)
+
+    # Host-only guard for hb intake show
+    sandbox_client = HbClient(tmp_cfg.gateway_socket_path, cap_token="tok_sandbox")
+    with pytest.raises(HbError, match="host"):
+        dispatch(args_show, sandbox_client, tmp_cfg)
+
+    # 5. Prohibition phrase after char 4,000 refuses onboarding with matched phrase and program url
+    with pytest.raises(ValueError) as exc_info:
+        hq.add_web_target(store, tmp_cfg, from_catalog="prog-long-ban", platform="yeswehack")
+    err_msg = str(exc_info.value)
+    assert "prohibits AI" in err_msg
+    assert "https://yeswehack.com/programs/prog-long-ban" in err_msg
+    assert "Do not use AI tools" in err_msg
+
+    # 6. Stale catalog + restricted/unknown program emits BOTH warnings without suppression
+    meta = json.loads(catalog_meta_path(tmp_cfg).read_text(encoding="utf-8"))
+    meta["synced_at"] = "2020-01-01T00:00:00Z"
+    catalog_meta_path(tmp_cfg).write_text(json.dumps(meta), encoding="utf-8")
+
+    stale_added = hq.add_web_target(store, tmp_cfg, from_catalog="prog-restricted", platform="yeswehack")
+    assert stale_added["ok"] is True
+    assert "warning" not in stale_added
+    assert stale_added["url"] == "https://yeswehack.com/programs/prog-restricted"
+    assert stale_added["anti_ai_hits"]
+    assert len(stale_added["warnings"]) == 2
+    assert any("catalog is stale" in w for w in stale_added["warnings"])
+    assert any(
+        "anti_ai_status=restricted" in w and "https://yeswehack.com/programs/prog-restricted" in w
+        for w in stale_added["warnings"]
+    )
+
+    # 7. hb hq add-web --policy-file reads file, classifies Anti-AI, and persists to SQLite programs.policy_text
+    policy_path = tmp_path / "live-policy.txt"
+    live_policy = "Live portal policy: Researchers must disclose AI assistance in submissions."
+    policy_path.write_text(live_policy, encoding="utf-8")
+    args_pf = build_parser().parse_args(
+        [
+            "hq",
+            "add-web",
+            "--from-catalog",
+            "prog-unknown",
+            "--platform",
+            "yeswehack",
+            "--policy-file",
+            str(policy_path),
+        ]
+    )
+    pf_out = dispatch(args_pf, HbClient(tmp_cfg.gateway_socket_path), tmp_cfg)
+    assert pf_out["ok"] is True
+    assert pf_out["anti_ai_status"] == "restricted"
+    assert pf_out["anti_ai_hits"]
+    assert pf_out["url"] == "https://yeswehack.com/programs/prog-unknown"
+    assert len(pf_out["warnings"]) == 2
+    # Verify persisted to SQLite programs.policy_text (using the store created by dispatch at tmp_cfg.db_path)
+    verify_store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        prog = verify_store.get_program(str(pf_out["program"]))
+        assert prog is not None
+        assert prog["policy_text"] == live_policy
+        assert prog["anti_ai_status"] == "restricted"
+    finally:
+        verify_store.close()
+
+    # Prohibited --policy-file refuses onboarding cleanly
+    ban_path = tmp_path / "ban-policy.txt"
+    ban_path.write_text("AI-generated reports are strictly prohibited.", encoding="utf-8")
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.add_web_target(
+            store,
+            tmp_cfg,
+            handle="manual-banned",
+            platform="yeswehack",
+            urls=["https://banned.test"],
+            policy_file=ban_path,
+        )
+
+    # Clean non-zero exit from CLI main() when show handle is missing
+    assert main(["intake", "show", "nonexistent-handle-xyz"]) == 1
 
 
 @pytest.mark.parametrize(
