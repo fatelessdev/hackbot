@@ -527,6 +527,7 @@ class GatewayHandler(V7Ops):
         checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"]),
             allow_local_fixture=self.allow_local_fixture_scope,
         )
         return dict(p), dict(t), checker
@@ -591,8 +592,43 @@ class GatewayHandler(V7Ops):
                 "ok": False,
                 "error": f"op {op!r} requires live network access (disabled for offline {run['role']!r} run)",
             }
+        if op in LIVE_NETWORK_OPS and not self.allow_local_fixture_scope:
+            anti_ai_err = self._check_anti_ai_for_run(run, op)
+            if anti_ai_err is not None:
+                return op, run, anti_ai_err
         self.store.touch_run(str(run["run_id"]))
         return op, run, None
+
+    def _check_anti_ai_for_run(self, run: dict[str, Any], op: str) -> dict[str, Any] | None:
+        """Fail-closed Anti-AI eligibility gate for live gateway network ops against web/mobile targets."""
+        t = self.store.get_target(str(run["target_id"]))
+        if t is None or str(t["surface_type"]) not in ("web", "mobile"):
+            return None
+        p = self.store.get_program(str(t["program_id"]))
+        cur_status = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
+        if cur_status not in ("allowed", "restricted"):
+            log.warning(
+                "anti_ai_denied run=%s target=%s op=%s status=%s",
+                run["run_id"],
+                run["target_id"],
+                op,
+                cur_status,
+            )
+            self.store.append_event(
+                "anti_ai_denied",
+                {
+                    "run_id": run["run_id"],
+                    "target_id": str(run["target_id"]),
+                    "op": op,
+                    "anti_ai_status": cur_status,
+                    "via": "gateway",
+                },
+            )
+            return {
+                "ok": False,
+                "error": f"anti_ai_denied: program anti_ai_status={cur_status!r} blocks live network op {op!r} (run `hb hq verify-policy {run['target_id']} --status allowed|restricted`)",
+            }
+        return None
 
     def _is_live_network_disabled(self, run: dict[str, Any]) -> bool:
         """True when a web/mobile run is strictly offline (0-RPS), closing the `/run/hackbot/hb.sock` host bridge."""

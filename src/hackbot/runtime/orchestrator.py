@@ -351,6 +351,25 @@ class Orchestrator:
                 continue
             surface = str(t["surface_type"])
             if surface in WEB_SURFACES:
+                if not getattr(self.cfg, "allow_local_fixture_scope", False):
+                    prog = self.store.get_program(str(t["program_id"]))
+                    anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
+                    if anti_ai not in ("allowed", "restricted"):
+                        self.store.append_event(
+                            "anti_ai_denied",
+                            {
+                                "target_id": tid,
+                                "program_id": str(t["program_id"]),
+                                "anti_ai_status": anti_ai,
+                                "via": "orchestrator",
+                            },
+                        )
+                        self._pause(
+                            tid,
+                            f"anti_ai_denied: program anti_ai_status={anti_ai!r}; "
+                            f"run `hb hq verify-policy {tid} --status allowed|restricted`",
+                        )
+                        continue
                 if active >= self.max_parallel:
                     return
                 active += 1

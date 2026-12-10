@@ -535,10 +535,93 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    if on and str(t["surface_type"]) in ("web", "mobile") and not getattr(cfg, "allow_local_fixture_scope", False):
+        p = store.get_program(str(t["program_id"]))
+        anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
+        if anti_ai not in ("allowed", "restricted"):
+            store.set_target_status(target_id, "paused")
+            store.append_event(
+                "anti_ai_denied",
+                {
+                    "target_id": target_id,
+                    "program_id": str(t["program_id"]),
+                    "anti_ai_status": anti_ai,
+                    "via": "hq",
+                },
+            )
+            raise ValueError(
+                f"anti_ai_denied: target {target_id!r} has anti_ai_status={anti_ai!r}; "
+                f"run `hb hq verify-policy {target_id} --status allowed|restricted [--policy-file <path>]` before starting hunt"
+            )
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.set_target_status(target_id, "queued")
     now = [x for x in read_settings(cfg)["hunting"] if x != target_id]
     return {"ok": True, "settings": write_settings(cfg, hunting=[*now, target_id] if on else now)}
+
+
+def verify_web_policy(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    *,
+    status: str,
+    policy_text: str | None = None,
+    policy_file: Path | None = None,
+) -> dict[str, Any]:
+    """Record operator-verified Anti-AI status (and optional policy text) for a registered web/mobile target."""
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    p = store.get_program(str(t["program_id"]))
+    if p is None:
+        raise KeyError(f"program for {target_id} not found")
+    clean_status = str(status or "").strip().lower()
+    if clean_status not in ("allowed", "restricted", "prohibited", "unknown"):
+        raise ValueError(f"invalid anti_ai_status {status!r}; expected one of: allowed, restricted, prohibited, unknown")
+    if policy_file is not None and policy_text is not None and policy_text != "":
+        raise ValueError("pass either --policy-file or --policy-text, not both")
+    if policy_file is not None:
+        fp = Path(policy_file).expanduser().resolve()
+        if not fp.is_file():
+            raise ValueError(f"policy file not found: {fp}")
+        resolved_policy = fp.read_text(encoding="utf-8", errors="replace")
+    elif policy_text is not None:
+        resolved_policy = policy_text
+    else:
+        resolved_policy = str(p["policy_text"] or "")
+
+    now = utc_now_iso()
+    store.conn.execute(
+        "UPDATE programs SET anti_ai_status=?, policy_text=?, updated_at=? WHERE program_id=?",
+        (clean_status, resolved_policy, now, str(p["program_id"])),
+    )
+    store.conn.commit()
+
+    new_target_status = str(t["status"])
+    if clean_status in ("allowed", "restricted") and new_target_status == "paused":
+        store.set_target_status(target_id, "queued")
+        new_target_status = "queued"
+    elif clean_status in ("prohibited", "unknown") and new_target_status not in ("paused", "done"):
+        store.set_target_status(target_id, "paused")
+        new_target_status = "paused"
+        hunting = [x for x in read_settings(cfg)["hunting"] if x != target_id]
+        write_settings(cfg, hunting=hunting)
+
+    _mark(
+        store,
+        "You verified web policy",
+        target_id=target_id,
+        program_id=str(p["program_id"]),
+        anti_ai_status=clean_status,
+    )
+    return {
+        "ok": True,
+        "target": target_id,
+        "program": str(p["program_id"]),
+        "anti_ai_status": clean_status,
+        "target_status": new_target_status,
+        "policy_length": len(resolved_policy),
+    }
 
 
 def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str, Any]:
@@ -725,7 +808,6 @@ def add_web_target(
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
-    allow_prohibited: bool = False,
 ) -> dict[str, Any]:
     """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
     from hackbot.surfaces.registry import load_surface_module
@@ -768,7 +850,7 @@ def add_web_target(
         raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
 
     anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
-    if anti_ai == "prohibited" and not allow_prohibited:
+    if anti_ai == "prohibited":
         raise ValueError(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
         )
@@ -820,8 +902,13 @@ def add_web_target(
         "anti_ai_status": anti_ai,
         "in_scope_count": len(in_scope),
     }
+    warnings: list[str] = []
     if stale_warning:
-        out["warning"] = stale_warning
-    elif anti_ai in ("unknown", "restricted"):
-        out["warning"] = f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
+        warnings.append(stale_warning)
+    if anti_ai in ("unknown", "restricted"):
+        warnings.append(
+            f"anti_ai_status={anti_ai}: verify program AI policy manually with `hb hq verify-policy {tid} --status allowed|restricted` before starting hunt"
+        )
+    if warnings:
+        out["warnings"] = warnings
     return out
