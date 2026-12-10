@@ -37,7 +37,6 @@ from hackbot.core.util import (
 from hackbot.surfaces.web import coverage
 from hackbot.variants.common import (
     load_dossier_brief_parts,
-    run_deterministic_step0 as _shared_step0,
     start_step0_and_optional_decompile,
 )
 
@@ -424,21 +423,6 @@ def compile_unanchored_handoff(
     if len(lines) > 220:
         lines = lines[:219] + ["- *(truncated; query `hb obs list` / `hb evidence-index` for more)*"]
     return safe_write_text(shared, out_path, "\n".join(lines) + "\n", encoding="utf-8")
-
-
-def run_deterministic_step0(
-    store: "HuntStore",
-    cfg: "HackbotConfig",
-    target_id: str,
-    *,
-    extra_signals: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    res = _shared_step0(store, cfg, target_id, variant_name="var-08-relay", extra_signals=extra_signals)
-    t = store.get_target(target_id)
-    if t is not None:
-        shared = Path(str(t["shared_folder"]))
-        save_relay_state(shared, load_relay_state(shared))
-    return res
 
 
 def _launch_wave(
