@@ -138,18 +138,24 @@ async def run_bounded_subprocess(
 
 
 # ---------------------------------------------------------------------------- shared bwrap
-def bwrap_base_argv(cfg: HackbotConfig, *, share_net: bool) -> list[str]:
-    argv = [cfg.bwrap_bin, "--unshare-all"]
-    if share_net:
-        argv.append("--share-net")
-    argv += ["--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+def bwrap_base_argv(cfg: HackbotConfig) -> list[str]:
+    argv = [
+        cfg.bwrap_bin,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
     for path in _SYSTEM_RO_PATHS:
         argv += ["--ro-bind-try", path, path]
     for target, link in _SYSTEM_SYMLINKS:
         argv += ["--symlink", target, link]
-    if share_net:
-        for path in _NETWORK_RO_PATHS:
-            argv += ["--ro-bind-try", path, path]
     tools_root = str(cfg.hb_tools_root)
     argv += ["--ro-bind-try", tools_root, tools_root]
     return argv
@@ -165,106 +171,6 @@ def _setenv_args(env: dict[str, str]) -> list[str]:
 def host_launch_env() -> dict[str, str]:
     """Environment for ``prlimit``/``bwrap`` themselves; the sandbox gets ``--clearenv``."""
     return dict(_HOST_LAUNCH_ENV)
-
-
-# ---------------------------------------------------------------------------- path confinement
-class PathConfinementError(ValueError):
-    """Raised when a candidate path attempts to escape allowed workspace roots."""
-
-
-def resolve_confined_path(
-    candidate: Any,
-    allowed_roots: Iterable[Path | None],
-    *,
-    require_file: bool = False,
-    allow_absolute: bool = True,
-) -> Path:
-    """Resolve *candidate* strictly inside one of *allowed_roots*.
-
-    Rejects NUL bytes, ``~`` expansion, Windows drives, ``..`` traversal, and
-    symlinks whose targets resolve outside every allowed root. Raises
-    ``PathConfinementError`` identically for existing and non-existing
-    out-of-workspace paths so callers never expose a host file-existence oracle.
-    """
-    if isinstance(candidate, Path):
-        raw = str(candidate).strip()
-    elif isinstance(candidate, str):
-        raw = candidate.strip()
-    else:
-        raise PathConfinementError("path must be a non-empty string")
-    if not raw:
-        raise PathConfinementError("path must be non-empty")
-    if "\x00" in raw:
-        raise PathConfinementError("path contains a NUL byte")
-    if raw.startswith("~") or raw.startswith("\\") or PureWindowsPath(raw).drive:
-        raise PathConfinementError("path is outside allowed workspace directories")
-    if ".." in PurePosixPath(raw.replace("\\", "/")).parts:
-        raise PathConfinementError("path may not contain '..' traversal")
-
-    resolved_roots: list[Path] = []
-    for root in allowed_roots:
-        if root is None:
-            continue
-        try:
-            resolved_roots.append(Path(root).resolve(strict=False))
-        except (OSError, RuntimeError):
-            continue
-    if not resolved_roots:
-        raise PathConfinementError("no allowed workspace directories configured")
-
-    cand_path = Path(raw)
-    if cand_path.is_absolute():
-        if not allow_absolute:
-            raise PathConfinementError("path must be relative to the allowed workspace")
-        try:
-            non_strict = cand_path.resolve(strict=False)
-        except (OSError, RuntimeError) as exc:
-            raise PathConfinementError("path is outside allowed workspace directories") from exc
-        matching_root = next(
-            (r for r in resolved_roots if non_strict == r or non_strict.is_relative_to(r)),
-            None,
-        )
-        if matching_root is None:
-            raise PathConfinementError("path is outside allowed workspace directories")
-        try:
-            strict_target = cand_path.resolve(strict=True)
-        except FileNotFoundError:
-            raise FileNotFoundError("path not found in allowed workspace") from None
-        except (OSError, RuntimeError) as exc:
-            raise PathConfinementError("path is outside allowed workspace directories") from exc
-        if strict_target != matching_root and not strict_target.is_relative_to(matching_root):
-            raise PathConfinementError("path resolves outside allowed workspace directories")
-        if require_file and not strict_target.is_file():
-            raise ValueError("path is not a regular file in allowed workspace")
-        return strict_target
-
-    found_non_file = False
-    for root in resolved_roots:
-        joined = root / raw
-        try:
-            non_strict = joined.resolve(strict=False)
-        except (OSError, RuntimeError) as exc:
-            raise PathConfinementError("path is outside allowed workspace directories") from exc
-        if non_strict != root and not non_strict.is_relative_to(root):
-            raise PathConfinementError("path resolves outside allowed workspace directories")
-        if not joined.exists():
-            continue
-        try:
-            strict_target = joined.resolve(strict=True)
-        except FileNotFoundError:
-            continue
-        except (OSError, RuntimeError) as exc:
-            raise PathConfinementError("path is outside allowed workspace directories") from exc
-        if strict_target != root and not strict_target.is_relative_to(root):
-            raise PathConfinementError("path resolves outside allowed workspace directories")
-        if require_file and not strict_target.is_file():
-            found_non_file = True
-            continue
-        return strict_target
-
-    if found_non_file:
-        raise ValueError("path is not a regular file in allowed workspace")
-    raise FileNotFoundError("path not found in allowed workspace")
 
 
 # ---------------------------------------------------------------------------- hb static
@@ -384,7 +290,7 @@ def build_static_argv(
     if tool not in STATIC_TOOLS:
         raise ValueError(f"unsupported static tool {tool!r}")
     env = static_sandbox_env()
-    argv = [cfg.prlimit_bin, f"--as={cfg.static_memory_limit_bytes}", *bwrap_base_argv(cfg, share_net=False)]
+    argv = [cfg.prlimit_bin, f"--as={cfg.static_memory_limit_bytes}", *bwrap_base_argv(cfg)]
     argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]  # forge for slither, read-only
     for name in STATIC_CACHE_MOUNTS:
         argv += ["--ro-bind-try", str((cfg.hb_cache_root / name).resolve()), f"{HB_CACHE_ROOT}/{name}"]
@@ -526,16 +432,24 @@ def wrap_offline_argv(
     tool_argv: list[str],
     *,
     ro_binds: Iterable[tuple[str, str]] = (),
+    rw_binds: Iterable[tuple[str, str]] = (),
 ) -> tuple[list[str], dict[str, str]]:
     """``bwrap --unshare-all`` (no network) for offline decompilers (jsluice/wakaru/ast-grep/wasm-decompile).
 
     The JS/WASM inputs are bound read-only at their real paths so the tool's file arguments resolve unchanged;
-    a hostile bundle cannot reach the network, the Operator's home, or hackbot state (ADR-0011/ADR-0014).
+    optional ``rw_binds`` expose dedicated output directories (such as ``decompiled/wakaru``) read-write.
+    A hostile bundle cannot reach the network, the Operator's home, or hackbot state (ADR-0011/ADR-0014).
     """
     env = _offline_sandbox_env()
-    argv = bwrap_base_argv(cfg, share_net=False)
+    argv = bwrap_base_argv(cfg)
     argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]
+    exe = Path(tool_argv[0]) if tool_argv else None
+    if exe is not None and exe.is_absolute() and not exe.is_relative_to(cfg.hb_tools_root) and not exe.is_relative_to("/usr"):
+        # Custom HACKBOT_*_BIN outside /opt/hb-tools (e.g. ~/.local/bin/wakaru) is hidden by the $HOME mask otherwise.
+        argv += ["--ro-bind-try", str(exe), str(exe)]
     for src, dst in ro_binds:
         argv += ["--ro-bind-try", src, dst]
+    for src, dst in rw_binds:
+        argv += ["--bind", src, dst]
     argv += ["--chdir", "/tmp", *_setenv_args(env), "--", *tool_argv]
     return argv, env

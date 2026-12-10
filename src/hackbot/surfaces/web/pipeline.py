@@ -9,12 +9,13 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core import cvss
-from hackbot.core.paths import notes_path
+from hackbot.core import cvss, fs_safe
+from hackbot.core.models import Fact, is_anti_ai_eligible
+from hackbot.core.paths import notes_path, safe_mkdir
 from hackbot.core.redact import redact_body_text, redact_text
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
-from hackbot.core.util import safe_json_loads, utc_now_iso
-from hackbot.gateway import hostexec
+from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -132,6 +133,8 @@ def record_web_verdict(
         else:
             route = pipeline.Route("closed", "final_gate")
 
+    final_title = ""
+    final_markdown = ""
     if route.needs_report:
         if report is None or not pipeline.report_body(report[1]):
             raise pipeline.VerdictRefused("final_gate proved verdict requires a non-empty report (--report)")
@@ -139,6 +142,20 @@ def record_web_verdict(
             raise pipeline.VerdictRefused("final_gate proved verdict requires --file approve or --file hold")
         if filing[0] == "hold" and not (filing[1] or "").strip():
             raise pipeline.VerdictRefused("--file hold requires --hold-reason")
+        synced_md = _sync_report_cvss_metadata(
+            report[1],
+            severity=str(fields.get("severity") or "").strip(),
+            cvss_vector=str(fields.get("cvss_vector") or "").strip(),
+            cwe=str(fields.get("cwe") or "").strip(),
+        )
+        final_title, final_markdown = redact_text(report[0]), redact_text(synced_md)
+        target_flow_ids = {
+            str(r["flow_id"])
+            for r in store.conn.execute("SELECT flow_id FROM observations WHERE target_id=?", (str(run["target_id"]),)).fetchall()
+        }
+        lint_res = lint_report_text(final_markdown, existing_flow_ids=target_flow_ids)
+        if not lint_res["ok"]:
+            raise pipeline.VerdictRefused(format_lint_errors(lint_res))
 
     # Perform verdict, status, draft, and report writes atomically so a failure can never leave partial state.
     with store.conn:
@@ -151,13 +168,7 @@ def record_web_verdict(
         filed = ""
         if route.needs_report and report is not None and filing is not None:
             decision, hold_reason = filing
-            synced_md = _sync_report_cvss_metadata(
-                report[1],
-                severity=str(fields.get("severity") or "").strip(),
-                cvss_vector=str(fields.get("cvss_vector") or "").strip(),
-                cwe=str(fields.get("cwe") or "").strip(),
-            )
-            title, markdown = redact_text(report[0]), redact_text(synced_md)
+            title, markdown = final_title, final_markdown
             # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
             store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=title, markdown=markdown)
             if title and title != str(cand["title"]):
@@ -203,42 +214,47 @@ def _stage_final_gate_artifacts(
     target_id: str,
     cid: int,
     fg_notes: Path,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     """Copy declared prover artifacts (screenshots, videos, PoCs) into `notes/final_gate/artifacts-<cid>/`
-    and return `(staged_paths, proof_flows, control_flows)` from the latest proved verdict."""
+    and return `(staged_paths, proof_flows, control_flows, oob_hits)` from the latest proved verdict."""
     verdicts = store.list_verdicts_with_models(cid)
     latest_proved = next((v for v in reversed(verdicts) if str(v["verdict"]) == "proved"), None)
     if latest_proved is None:
-        return [], [], []
+        return [], [], [], []
     pa = safe_json_loads(latest_proved["proof_artifacts_json"], {})
     if not isinstance(pa, dict):
-        return [], [], []
+        return [], [], [], []
     proof_flows = [str(f) for f in (pa.get("proof_flows") or []) if str(f).strip()]
     control_flows = [str(f) for f in (pa.get("control_flows") or []) if str(f).strip()]
+    oob_hits = [str(h) for h in (pa.get("oob_hits") or []) if str(h).strip()]
     raw_artifacts = [str(a) for a in (pa.get("artifacts") or []) if str(a).strip()]
     staged: list[str] = []
     if raw_artifacts:
         t = store.get_target(target_id)
         allowed_roots: list[Path] = []
         prover_role = str(latest_proved["role"] or "").strip()
+        prover_run_id = str(latest_proved["run_id"] or "").strip() or None
         if prover_role:
-            allowed_roots.append(notes_path(cfg, target_id, prover_role))
+            allowed_roots.append(notes_path(cfg, target_id, prover_role, run_id=prover_run_id))
         if t and t["shared_folder"]:
             allowed_roots.append(Path(str(t["shared_folder"])))
-        dest_dir = fg_notes / f"artifacts-{cid}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        fg_notes.mkdir(parents=True, exist_ok=True)
+        dest_dir = safe_mkdir(fg_notes, fg_notes / f"artifacts-{cid}")
         for idx, raw_path in enumerate(raw_artifacts):
             try:
-                src = hostexec.resolve_confined_path(raw_path, allowed_roots, require_file=True)
+                src = fs_safe.resolve_confined_path(raw_path, allowed_roots, require_file=True)
             except (ValueError, OSError):
                 continue
             dst = dest_dir / src.name
             if dst.exists() and dst.resolve() != src.resolve():
                 dst = dest_dir / f"{idx}_{src.name}"
-            if dst.resolve() != src.resolve():
-                shutil.copy2(src, dst)
+            if dst.resolve(strict=False) != src.resolve():
+                try:
+                    fs_safe.copy_confined_file(src, dst, src_roots=allowed_roots, dest_root=fg_notes)
+                except (ValueError, OSError):
+                    continue
             staged.append(str(dst))
-    return staged, proof_flows, control_flows
+    return staged, proof_flows, control_flows, oob_hits
 
 
 def _build_final_gate_evidence_pack(
@@ -249,6 +265,8 @@ def _build_final_gate_evidence_pack(
     proof_flows: list[str],
     control_flows: list[str],
     fg_notes: Path,
+    *,
+    oob_hits: list[str] | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Deterministically pre-assemble `<notes/final_gate>/evidence-<N>.json` so `final_gate`
     reads all cited flows, lint precheck, and potential duplicate overlap in ONE file read."""
@@ -273,10 +291,41 @@ def _build_final_gate_evidence_pack(
         low = val.lower()
         return bool(val) and not low.startswith(_INTERNAL_ID_PREFIXES)
 
+    _obs_cache: dict[str, sqlite3.Row | None] = {}
+    _raw_flow_cache: dict[str, dict[str, Any] | None] = {}
+
+    def _get_obs(fid: str) -> sqlite3.Row | None:
+        if fid not in _obs_cache:
+            _obs_cache[fid] = store.get_observation(fid)
+        return _obs_cache[fid]
+
+    def _read_raw_flow(fid: str, flow_file_ref: str | None = None) -> dict[str, Any] | None:
+        if fid in _raw_flow_cache:
+            return _raw_flow_cache[fid]
+        ref = flow_file_ref
+        if ref is None:
+            obs = _get_obs(fid)
+            if not obs:
+                _raw_flow_cache[fid] = None
+                return None
+            ref = str(obs["flow_file_ref"] or "")
+        fpath = Path(str(ref or ""))
+        raw: dict[str, Any] | None = None
+        if fpath.is_file():
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    parsed = json.loads(gz.read())
+                if isinstance(parsed, dict):
+                    raw = parsed
+            except (OSError, ValueError):
+                raw = None
+        _raw_flow_cache[fid] = raw
+        return raw
+
     def _extract_flow_object_ids(flow_ids: set[str]) -> set[str]:
         found: set[str] = set()
         for fid in flow_ids:
-            obs = store.get_observation(fid)
+            obs = _get_obs(fid)
             if not obs:
                 continue
             for m in _OBJ_ID_RE.findall(str(obs["path_shape"] or "")):
@@ -289,26 +338,20 @@ def _build_final_gate_evidence_pack(
                         val = str(item.get("value") or "").strip()
                         if val and (_OBJ_ID_RE.fullmatch(val) or val in _known_actor_vals) and _is_target_obj_id(val):
                             found.add(val)
-            fpath = Path(str(obs["flow_file_ref"] or ""))
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        url_s = str(raw.get("url") or "")
-                        req_b = raw.get("request_body")
-                        req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
-                        rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                        blob = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
-                        for m in _OBJ_ID_RE.findall(blob):
-                            if _is_target_obj_id(m):
-                                found.add(m)
-                        for av in _known_actor_vals:
-                            if av in blob:
-                                found.add(av)
-                except (OSError, ValueError):
-                    pass
+            raw = _read_raw_flow(fid, str(obs["flow_file_ref"] or ""))
+            if raw is not None:
+                url_s = str(raw.get("url") or "")
+                req_b = raw.get("request_body")
+                req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
+                rb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                blob = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
+                for m in _OBJ_ID_RE.findall(blob):
+                    if _is_target_obj_id(m):
+                        found.add(m)
+                for av in _known_actor_vals:
+                    if av in blob:
+                        found.add(av)
         return found
 
     cid = int(cand["cand_id"])
@@ -323,8 +366,9 @@ def _build_final_gate_evidence_pack(
             continue
         olocs = {str(x).strip().lower() for x in safe_json_loads(other["locations_json"], []) if str(x).strip()}
         shared_locs = sorted(cand_locs & olocs)
+        other_verdicts = store.list_verdicts(ocid)
         oflows: set[str] = set()
-        for ov in store.list_verdicts(ocid):
+        for ov in other_verdicts:
             opa = safe_json_loads(ov["proof_artifacts_json"], {})
             if isinstance(opa, dict):
                 for fk in ("proof_flows", "control_flows"):
@@ -338,7 +382,6 @@ def _build_final_gate_evidence_pack(
             "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
         )
         if shared_locs or shared_flows or shared_objs or chain_relation:
-            other_verdicts = store.list_verdicts(ocid)
             latest_ov = other_verdicts[-1] if other_verdicts else None
             story_prev = " ".join(str(other["attacker_story"] or "").split())[:240]
             overlaps.append(
@@ -396,31 +439,25 @@ def _build_final_gate_evidence_pack(
         return out
 
     def _load_flow(fid: str) -> dict[str, Any]:
-        obs = store.get_observation(fid)
+        obs = _get_obs(fid)
         if not obs or str(obs["target_id"]) != target_id:
             return {"flow_id": fid, "error": "not_found"}
-        fpath = Path(str(obs["flow_file_ref"] or ""))
         req_body = None
         resp_body = ""
         req_hdrs: dict[str, Any] = {}
         resp_hdrs: dict[str, Any] = {}
         url = f"https://{obs['host']}{obs['path_shape']}"
-        if fpath.is_file():
-            try:
-                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                    raw = json.loads(gz.read())
-                if isinstance(raw, dict):
-                    url = str(raw.get("url") or url)
-                    rb = raw.get("request_body")
-                    sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                    req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
-                    resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                    req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
-                    resp_hdrs = _redact_evidence_headers(
-                        web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
-                    )
-            except (OSError, ValueError):
-                pass
+        raw = _read_raw_flow(fid, str(obs["flow_file_ref"] or ""))
+        if raw is not None:
+            url = str(raw.get("url") or url)
+            rb = raw.get("request_body")
+            sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+            req_body = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else None)
+            resp_body = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
+            req_hdrs = _redact_evidence_headers(web_ops.strip_cdn_noise_headers(raw.get("request_headers") or {}))
+            resp_hdrs = _redact_evidence_headers(
+                web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {})
+            )
         ent = safe_json_loads(obs["entities_json"], {})
         clean_req = redact_body_text(req_body)
         clean_resp = redact_body_text(resp_body) or ""
@@ -437,6 +474,8 @@ def _build_final_gate_evidence_pack(
             "request_body": clean_req[:16_384] if clean_req is not None else None,
             "response_headers": resp_hdrs,
             "response_body": clean_resp[:16_384],
+            # The SQLite row survived but its gzip flow file is gone/unreadable: say so instead of an empty-body pack.
+            **({"flow_file_missing": True} if raw is None else {}),
         }
 
     draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
@@ -462,23 +501,19 @@ def _build_final_gate_evidence_pack(
             (target_id,),
         ).fetchall()
         for row in all_obs:
+            if len(related_entity_flows) >= 25 and all(len(value_lineage.get(oid, ())) >= 12 for oid in tracked_objs):
+                break
             rfid = str(row["flow_id"])
-            fpath = Path(str(row["flow_file_ref"] or ""))
             url_s = f"https://{row['host']}{row['path_shape']}"
             req_s = ""
             resp_s = ""
-            if fpath.is_file():
-                try:
-                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                        raw = json.loads(gz.read())
-                    if isinstance(raw, dict):
-                        url_s = str(raw.get("url") or url_s)
-                        rb = raw.get("request_body")
-                        sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
-                        req_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
-                        resp_s = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
-                except (OSError, ValueError):
-                    pass
+            raw = _read_raw_flow(rfid, str(row["flow_file_ref"] or ""))
+            if raw is not None:
+                url_s = str(raw.get("url") or url_s)
+                rb = raw.get("request_body")
+                sb = raw.get("response_body") if "response_body" in raw else raw.get("body")
+                req_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
+                resp_s = sb if isinstance(sb, str) else (json.dumps(sb) if sb is not None else "")
             hay = f"{url_s}\n{req_s[:4096]}\n{resp_s[:8192]}"
             matched = [oid for oid in tracked_objs if oid in hay]
             if not matched:
@@ -524,8 +559,32 @@ def _build_final_gate_evidence_pack(
     t_row = store.get_target(target_id)
     shared_dir = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
     jwt_inspections: list[dict[str, Any]] = []
+    resolved_pubkeys: list[tuple[str, bytes, Any]] | None = None
     for fid in list(dict.fromkeys([*proof_flows, *control_flows]))[:12]:
-        jres = jwt_proto.inspect_flow_jwts(store, target_id, fid, shared_folder=shared_dir)
+        obs = _get_obs(fid)
+        if not obs or str(obs["target_id"]) != target_id:
+            continue
+        raw = _read_raw_flow(fid, str(obs["flow_file_ref"] or ""))
+        if raw is None:
+            continue
+        if not jwt_proto._collect_flow_jwts(raw):
+            continue
+        if resolved_pubkeys is None:
+            resolved_pubkeys = jwt_proto.resolve_target_pubkeys(
+                store,
+                target_id,
+                shared_folder=shared_dir,
+                flow_loader=_read_raw_flow,
+            )
+        jres = jwt_proto.inspect_flow_jwts(
+            store,
+            target_id,
+            fid,
+            shared_folder=shared_dir,
+            raw_flow=raw,
+            obs_row=obs,
+            pubkeys=resolved_pubkeys,
+        )
         if jres.get("ok") and int(jres.get("jwt_count") or 0) > 0:
             jwt_inspections.append(jres)
 
@@ -543,22 +602,54 @@ def _build_final_gate_evidence_pack(
         except cvss.CvssError:
             pass
 
+    from hackbot.surfaces.web import oob as web_oob
+
+    def _load_oob_hit(hid: str) -> dict[str, Any]:
+        hit = store.get_oob_hit(hid)
+        if not hit or str(hit["target_id"]) != target_id:
+            return {"hit_id": hid, "error": "not_found"}
+        probe = store.get_oob_probe(str(hit["probe_id"]))
+        rec_ts = str(hit["received_at"])
+        inter_ts = str(hit["interaction_at"] if "interaction_at" in hit.keys() else "") or rec_ts
+        clean_raw = web_oob.redact_oob_raw_request(str(hit["raw_request"] or ""))
+        return {
+            "hit_id": str(hit["hit_id"]),
+            "probe_id": str(hit["probe_id"]),
+            "canary_host": str(probe["canary_host"]) if probe is not None else "",
+            "protocol": str(hit["protocol"]),
+            "remote_ip": str(hit["remote_ip"]),
+            "interaction_at": inter_ts,
+            "received_at": rec_ts,
+            "source_status": str(hit["source_status"] if "source_status" in hit.keys() else "valid"),
+            "source_reason": str(hit["source_reason"] if "source_reason" in hit.keys() else ""),
+            "raw_request": clean_raw[:4000],
+        }
+
+    oob_hit_ids = [str(h).strip() for h in (oob_hits or []) if str(h).strip()]
     pack = {
         "cand_id": cid,
         "title": str(cand["title"]),
         "locations": sorted(cand_locs),
         "candidate_object_ids": tracked_objs,
         "overlapping_candidates": overlaps,
-        "draft_lint": web_ops.lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
+        "draft_lint": lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
         **({"cvss_metrics_to_verify": cvss_metrics_to_verify} if cvss_metrics_to_verify else {}),
         **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],
         "control_flows": [_load_flow(fid) for fid in control_flows],
+        **({"oob_hits": [_load_oob_hit(hid) for hid in oob_hit_ids]} if oob_hit_ids else {}),
         **({"related_entity_flows": related_entity_flows} if related_entity_flows else {}),
         **({"value_lineage": value_lineage} if value_lineage else {}),
     }
-    pack_path = fg_notes / f"evidence-{cid}.json"
-    pack_path.write_text(json.dumps(pack, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    from hackbot.core.paths import safe_write_text
+
+    fg_notes.mkdir(parents=True, exist_ok=True)
+    pack_path = safe_write_text(
+        fg_notes,
+        fg_notes / f"evidence-{cid}.json",
+        json.dumps(pack, indent=2, ensure_ascii=True) + "\n",
+        encoding="utf-8",
+    )
     return pack_path, overlaps
 
 
@@ -568,36 +659,43 @@ def prepare_final_gate_candidate(
     target_id: str,
     cand: sqlite3.Row,
     fg_run: sqlite3.Row,
-    *,
-    label: str = "",
 ) -> str:
     """Assign a `tiebreak` candidate to `final_gate`, materialize `notes/final_gate/report-<N>.md`,
     pre-assemble `evidence-<N>.json`, and stage prover proof artifacts into `notes/final_gate/artifacts-<N>/`."""
+    from hackbot.core.paths import SafePathError, safe_write_text
+
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
-    fg_notes = notes_path(cfg, target_id, "final_gate")
+    fg_notes = notes_path(cfg, target_id, "final_gate", run_id=str(fg_run["run_id"]))
     fg_notes.mkdir(parents=True, exist_ok=True)
     rep_file = fg_notes / f"report-{cid}.md"
-    if not rep_file.is_file():
-        draft = store.get_draft(cid)
-        if draft is not None and str(draft["markdown"] or "").strip():
-            rep_file.write_text(str(draft["markdown"]), encoding="utf-8")
-        else:
-            locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-            rep_file.write_text(
-                f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
-                f"{cand['attacker_story']}\n",
-                encoding="utf-8",
-            )
-    staged_artifacts, proof_flows, control_flows = _stage_final_gate_artifacts(store, cfg, target_id, cid, fg_notes)
-    pack_path, overlaps = _build_final_gate_evidence_pack(
-        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes
+    if rep_file.is_symlink():
+        raise SafePathError(f"refusing to write through symlink: {rep_file}")
+    draft = store.get_draft(cid)
+    if draft is not None and str(draft["markdown"] or "").strip():
+        safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
+    else:
+        locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+        safe_write_text(
+            fg_notes,
+            rep_file,
+            f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
+            f"{cand['attacker_story']}\n",
+            encoding="utf-8",
+        )
+    staged_artifacts, proof_flows, control_flows, oob_hits = _stage_final_gate_artifacts(
+        store, cfg, target_id, cid, fg_notes
     )
-    extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + lint + overlap check): `{pack_path}`."]
+    pack_path, overlaps = _build_final_gate_evidence_pack(
+        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes, oob_hits=oob_hits
+    )
+    extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + OOB hits + lint + overlap check): `{pack_path}`."]
     if proof_flows:
         extras.append(f"Proof flows: {', '.join(proof_flows)}.")
     if control_flows:
         extras.append(f"Control flows: {', '.join(control_flows)}.")
+    if oob_hits:
+        extras.append(f"OOB hits: {', '.join(oob_hits)}.")
     if overlaps:
         ov_str = ", ".join(f"cand #{o['cand_id']} ({o['title']})" for o in overlaps[:3])
         extras.append(f"POTENTIAL DUPLICATE/CHAIN OVERLAP with {ov_str} — check `overlapping_candidates` in `{pack_path}` (do NOT call `hb candidate show` on sibling IDs; all overlap metadata is already in your pack) and use `--duplicate-of` / `--file hold` if not a distinct root cause.")
@@ -615,6 +713,7 @@ def prepare_final_gate_candidate(
             f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model family `{fg_fam}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
         )
     extra_str = (" " + " ".join(extras)) if extras else ""
+    label = final_gate_variant_label(cfg)
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
@@ -627,12 +726,22 @@ def prepare_final_gate_candidate(
     )
 
 
+def final_gate_variant_label(cfg: "HackbotConfig") -> str:
+    """Return the prompt label (`solo`, `relay`, or ``) for the active web variant."""
+    from hackbot.variants import normalize_variant_name
+
+    variant = normalize_variant_name(getattr(cfg, "web_variant", None))
+    if variant == "var-04-solo":
+        return "solo"
+    if variant == "var-08-relay":
+        return "relay"
+    return ""
+
+
 def dispatch_fresh_final_gate(
     orch: Any,
     target_id: str,
     tiebreaks: list[Any],
-    *,
-    label: str = "",
 ) -> None:
     """Enforce Fresh Judge Per Finding: close any drained `final_gate` session and spawn a fresh session per candidate."""
     store: HuntStore = orch.store
@@ -648,7 +757,7 @@ def dispatch_fresh_final_gate(
     if tiebreaks and fg_live is None:
         fg_run = orch.new_run(target_id, "final_gate") or store.live_run(target_id, "final_gate")
         if fg_run is not None:
-            prepare_final_gate_candidate(store, orch.cfg, target_id, tiebreaks[0], fg_run, label=label)
+            store.set_current_cand(str(fg_run["run_id"]), int(tiebreaks[0]["cand_id"]))
 
 
 def close_idle_final_gate_if_drained(
@@ -731,6 +840,7 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
 
@@ -740,14 +850,14 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     parked = _read_parked_primitives(shared)
     guard_holds = [e for e in real_failed if e.get("drop_rule") == "guard-holds"]
 
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     obj_summary = ", ".join(f"{o['actor']}:{o['entity_type']}.{o['field_name']}={o['value']}" for o in objs[:10]) or "none"
-    wf_summary = ", ".join(f"{w['workflow_id']}({w['name']})" for w in workflows[:6]) or "none"
+    wf_summary = ", ".join(f"{w['graph_id']}({w['name']})" for w in workflows[:6]) or "none"
 
     lines: list[str] = [
         f"# Settled Target Ledger — {handle} (`{target_id}`)",
@@ -782,9 +892,11 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
         f"- **Workflows ({len(workflows)}):** {wf_summary}",
     ]
 
-    dest = notes_path(cfg, target_id, "chainer") / "settled-ledger.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text("\n".join(lines[:150]) + "\n", encoding="utf-8")
+    from hackbot.core.paths import safe_write_text
+
+    chainer_notes = notes_path(cfg, target_id, "chainer")
+    chainer_notes.mkdir(parents=True, exist_ok=True)
+    dest = safe_write_text(chainer_notes, chainer_notes / "settled-ledger.md", "\n".join(lines[:150]) + "\n", encoding="utf-8")
     meta = {
         "proved_count": len(proved),
         "real_primitive_count": len(real_failed) + len(parked),
@@ -874,8 +986,48 @@ def _start_template1_web_target(orch: Any, target_id: str) -> None:
     orch.new_run(target_id, "cartographer")
 
 
+def _ensure_restricted_policy_fact(store: HuntStore, target_id: str, prog: Any) -> None:
+    """Attach a mandatory idempotent `policy` Fact to the Target Brief when `anti_ai_status == 'restricted'`."""
+    if prog is None or str(prog["anti_ai_status"]).strip().lower() != "restricted":
+        return
+    existing = store.search_facts("Anti-AI policy restricted", program_id=str(prog["program_id"]), limit=20)
+    if any(f["fact_kind"] == "policy" and str(f["target_id"] or "") == target_id for f in existing):
+        return
+    policy_excerpt = " ".join(str(prog["policy_text"] or "").split())[:240]
+    summary = "Anti-AI policy restricted: human review and AI-assistance disclosure required before submission."
+    if policy_excerpt:
+        summary = f"{summary} Policy: {policy_excerpt}"
+    store.insert_fact(
+        Fact(
+            fact_id=new_ulid("fact_"),
+            program_id=str(prog["program_id"]),
+            target_id=target_id,
+            fact_kind="policy",
+            summary=summary,
+            created_at=utc_now_iso(),
+        )
+    )
+
+
 def start_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target startup through the active in-repo variant (`cfg.web_variant`)."""
+    t = orch.store.get_target(target_id)
+    p = orch.store.get_program(str(t["program_id"])) if t is not None else None
+    anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
+    allow_local = bool(getattr(orch.cfg, "allow_local_fixture_scope", False))
+    if not is_anti_ai_eligible(anti_ai, allow_local_fixture=allow_local):
+        orch.store.append_event(
+            "anti_ai_denied",
+            {
+                "target_id": target_id,
+                "program_id": str(p["program_id"]) if p is not None else None,
+                "anti_ai_status": anti_ai,
+                "via": "pipeline",
+            },
+        )
+        orch.store.set_target_status(target_id, "paused")
+        return
+    _ensure_restricted_policy_fact(orch.store, target_id, p)
     from hackbot.variants import resolve_web_variant
 
     resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
@@ -929,6 +1081,21 @@ def dispatch_web_target(orch: Any, target_id: str) -> None:
     resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
 
 
+def _can_spawn_web_role(orch: Any, target_id: str, runs: list[Any], role: str) -> bool:
+    """Enforce per-role `errored` retry cap (`cfg.max_role_error_retries`); pause the target when exhausted."""
+    max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
+    errored = sum(1 for r in runs if str(r["role"]) == role and str(r["status"]) == "errored")
+    if errored >= max_retries:
+        why = f"{role} errored {errored} times (limit {max_retries}); pausing target"
+        if hasattr(orch, "_pause"):
+            orch._pause(target_id, why)
+        else:
+            orch.store.set_target_status(target_id, "paused")
+            orch.store.append_event("target_paused", {"target_id": target_id, "why": why})
+        return False
+    return True
+
+
 def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     """Template 1 lazy stage-gated dispatch for web targets (implementation.md §3.5, §3.7 #6-#7)."""
     store: HuntStore = orch.store
@@ -948,12 +1115,18 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
     has_deep = any(r["role"] == "web_deep" and str(r["status"]) in ("running", "done") for r in runs)
     if not dossier_ready and carto_live is None and not has_carto_done and not has_broad and not has_deep:
+        if not _can_spawn_web_role(orch, target_id, runs, "cartographer"):
+            return
         orch.new_run(target_id, "cartographer")
     elif dossier_ready and carto_live is None:
         if not has_broad:
+            if not _can_spawn_web_role(orch, target_id, runs, "web_broad"):
+                return
             orch.new_run(target_id, "web_broad")
             has_broad = True
         if not has_deep:
+            if not _can_spawn_web_role(orch, target_id, runs, "web_deep"):
+                return
             orch.new_run(target_id, "web_deep")
             has_deep = True
 
@@ -965,6 +1138,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     if queued:
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is None:
+            if not _can_spawn_web_role(orch, target_id, runs, "verifier"):
+                return
             orch.new_run(target_id, "verifier")
         elif ver_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(ver_live):
             top = queued[0]
@@ -986,6 +1161,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
             store.update_run_status(str(ver_live["run_id"]), "done", ended=True)
             orch.outbox.append(("end", str(ver_live["run_id"]), ""))
         if should_spawn_chainer(store, cfg, target_id):
+            if not _can_spawn_web_role(orch, target_id, runs, "chainer"):
+                return
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
         elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):

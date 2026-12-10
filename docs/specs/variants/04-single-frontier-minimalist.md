@@ -17,7 +17,7 @@ Takes `eval1-blindtest-flash/BASELINES.md` to its cleanest extreme — **zero mu
    - Explores complex stateful flows, chains primitives organically in one unbroken session, and files each proved bug immediately via `hb candidate add` + `hb verdict --report`.
    - `PreCompact` + `hb compact-brief` preserve durable SQLite state across compactions; `watchdog.py` steers fixation/404-spray/stalls; `coverage.py` provides the Stop #1 safety net.
 3. **Step 2 — Detached Fresh `final_gate` per Candidate (`StructuredOutput` + Redacted `evidence-<N>.json`):**
-   - Every candidate gets its own fresh isolated `final_gate` session auditing pre-assembled redacted `evidence-<N>.json`, authoritative `hb cvss`, and `hb report lint`. Supports at most **1** `needs_repro` bounce back to `web_deep` (`solo_max_bounces=1`).
+   - Every candidate gets its own fresh isolated `final_gate` session auditing pre-assembled redacted `evidence-<N>.json`, authoritative `hb cvss`, and `hb report lint`.
 
 ## 2. Hypothesis Being Tested in A/B Benchmark
 *On rate-limited live web targets, does a single unbroken CodeMode hunter fed by 0-token deterministic recon + conditional offline `site-repo/` decompile beat multi-agent (`var-03-mission`) and multi-wave relay (`var-08-relay`) topologies?*

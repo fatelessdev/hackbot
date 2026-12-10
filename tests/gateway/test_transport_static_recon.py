@@ -5,19 +5,16 @@ import json
 import os
 import socket
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable
 
-import httpx
 import pytest
 
 from tests.conftest import make_program, make_target
 from tests.seed import seed_run as _seed_run
 
-from hackbot.gateway import server as gateway
 from hackbot.gateway import hostexec
 from hackbot.core.config import HackbotConfig
-from hackbot.gateway.server import GatewayHandler, async_http_request, run_coro_blocking
+from hackbot.gateway.server import GatewayHandler, run_coro_blocking
 from hackbot.gateway.hostexec import ProcResult
 from hackbot.core.store import HuntStore
 
@@ -75,71 +72,6 @@ def _handler(store: HuntStore, cfg: HackbotConfig, runner: FakeRunner | None = N
 
 
 # ---------------------------------------------------------------------------- transport
-class FakeCurlSession:
-    instances: list["FakeCurlSession"] = []
-    routes: dict[str, tuple[int, dict[str, str], str]] = {}
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-        self.requests: list[tuple[str, str, dict[str, Any]]] = []
-        FakeCurlSession.instances.append(self)
-
-    async def __aenter__(self) -> "FakeCurlSession":
-        return self
-
-    async def __aexit__(self, *exc: Any) -> bool:
-        return False
-
-    async def request(self, method: str, url: str, **kwargs: Any) -> Any:
-        self.requests.append((method, url, kwargs))
-        status, headers, text = self.routes.get(url, (200, {"Content-Type": "text/html"}, "ok"))
-        return SimpleNamespace(status_code=status, headers=headers, text=text)
-
-
-@pytest.fixture()
-def fake_curl(monkeypatch: pytest.MonkeyPatch) -> type[FakeCurlSession]:
-    FakeCurlSession.instances = []
-    FakeCurlSession.routes = {}
-    monkeypatch.setattr(gateway, "CurlAsyncSession", FakeCurlSession)
-
-    async def public(_host: str, _port: int) -> list[str]:
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(gateway, "resolve_for_pin", public)
-    return FakeCurlSession
-
-
-def test_curl_cffi_transport_impersonates_chrome_without_redirects_or_proxy_env(fake_curl: type[FakeCurlSession]) -> None:
-    fake_curl.routes["https://api.example.com/a"] = (302, {"Location": "/b"}, "")
-    resp = asyncio.run(async_http_request("POST", "https://api.example.com/a", {"X-A": "1"}, "x=1", timeout_s=7))
-    assert resp["transport"] == "curl_cffi"
-    assert resp["status"] == 302 and resp["headers"] == {"Location": "/b"}
-    (sess,) = fake_curl.instances
-    for kw in (sess.kwargs, sess.requests[0][2]):
-        assert kw["impersonate"] == "chrome"
-        assert kw["verify"] is True
-        assert kw["allow_redirects"] is False
-    assert sess.kwargs["trust_env"] is False
-    assert sess.requests[0][2]["data"] == b"x=1"
-
-
-def test_httpx_fallback_when_curl_cffi_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gateway, "CurlAsyncSession", None)
-    captured: dict[str, Any] = {}
-    real_client = httpx.AsyncClient
-
-    class MockedClient(real_client):  # type: ignore[misc,valid-type]
-        def __init__(self, **kwargs: Any) -> None:
-            captured.update(kwargs)
-            super().__init__(transport=httpx.MockTransport(lambda req: httpx.Response(301, headers={"Location": "https://evil.test/"})), **kwargs)
-
-    monkeypatch.setattr(gateway.httpx, "AsyncClient", MockedClient)
-    resp = asyncio.run(async_http_request("GET", "https://api.example.com/", {}, None))
-    assert resp["transport"] == "httpx"
-    assert resp["status"] == 301  # not followed
-    assert captured["follow_redirects"] is False and captured["trust_env"] is False and captured["verify"] is True
-
-
 def test_run_coro_blocking_works_inside_running_loop() -> None:
     async def inner() -> int:
         return 7

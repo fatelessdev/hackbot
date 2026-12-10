@@ -18,6 +18,7 @@ from typing import Protocol
 
 from hackbot.core.models import severity_floor
 from hackbot.core.redact import redact_text
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import FINAL_STATUSES, HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 
@@ -67,6 +68,7 @@ class Route:
             "tiebreak": "it goes to agent 4",
             "closed": "closed",
             "reported": "reported",
+            "held": "held for the Operator's review",
             "unproved": "goes to the Operator marked UNPROVED",
         }[self.status]
 
@@ -201,14 +203,22 @@ def record_verdict(
     if verdict == "proved" and role != "prover" and "proof_author" not in fields:
         fields["proof_author"] = role
 
+    redacted_report: tuple[str, str] | None = None
+    if nxt.status == "reported" and report is not None and filing is not None:
+        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
+        lint_res = lint_report_text(markdown)
+        if not lint_res["ok"]:
+            raise VerdictRefused(format_lint_errors(lint_res))
+        redacted_report = (title, markdown)
+
     store.add_verdict(cand_id=cand_id, run=run, verdict=verdict, reason=reason, **fields)
     store.set_candidate_status(cand_id, nxt.status, final_by=nxt.final_by)
     store.set_current_cand(run["run_id"], None)
     if nxt.needs_draft and report is not None:
         store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=report[0], markdown=report[1])
     filed = ""
-    if nxt.status == "reported" and report is not None and filing is not None:
-        title, markdown = redact_text(report[0]), redact_text(report[1])  # the Operator's copy button copies these
+    if redacted_report is not None and filing is not None:
+        title, markdown = redacted_report
         rid = store.add_report(
             cand_id=cand_id,
             written_by=str(nxt.final_by),
@@ -238,7 +248,14 @@ def record_filing(store: HuntStore, report_id: str, decision: str, why: str | No
         verdict, note = "HOLD", "Not cleared to file: the report is empty."
     if verdict == "SUBMIT_APPROVED" and severity not in allowed:
         verdict, note = "HOLD", f"Not cleared to file: it's below this target's bar ({floor})."
+    if verdict == "SUBMIT_APPROVED":
+        lint_res = lint_report_text(str(rep["markdown"] or ""))
+        if not lint_res["ok"]:
+            verdict, note = "HOLD", f"Not cleared to file: {format_lint_errors(lint_res)}"
     platform = str(prog["platform"]) if prog is not None else ""
+    if decision == "approve" and verdict == "HOLD":
+        # An approve downgraded by an egress gate (empty / below bar / lint) is a hold: keep candidates.status in sync.
+        store.set_candidate_status(int(cand["cand_id"]), "held")
     if verdict == "SUBMIT_APPROVED":
         store.set_final_look(
             report_id, verdict=verdict, note=None,
@@ -359,7 +376,6 @@ class Pipeline:
         self.agents = agents
         self.folders = folders
         self.log = log or (lambda _msg: None)
-        self._nudged: set[tuple[str, int]] = set()
 
     def dispatch(self, target_id: str) -> None:
         t = self.store.get_target(target_id)
@@ -418,15 +434,24 @@ class Pipeline:
         lines.append(f"Finish with `hb verdict {n} drop|proved|unproved ...`.")
         return "\n".join(lines)
 
+    def was_nudged(self, run: sqlite3.Row, cand_id: int | None = None) -> bool:
+        """True if *run* was already nudged for *cand_id* (persisted in SQLite `runs.nudged_cand_id`)."""
+        cid = run["current_cand_id"] if cand_id is None else cand_id
+        if cid is None:
+            return False
+        fresh = self.store.get_run(str(run["run_id"]))
+        row = fresh if fresh is not None else run
+        return row["nudged_cand_id"] is not None and int(row["nudged_cand_id"]) == int(cid)
+
     def turn_ended(self, run: sqlite3.Row) -> bool:
         """An agent's turn ended still holding a candidate without a verdict: send one concrete nudge."""
         role = str(run["role"])
         if (role not in ROLE_STATUS and role not in WEB_TURN_END_ROLES) or run["current_cand_id"] is None:
             return False
         n = int(run["current_cand_id"])
-        if (run["run_id"], n) in self._nudged:
+        if self.was_nudged(run, n):
             return False
-        self._nudged.add((run["run_id"], n))
+        self.store.update_run_sync(str(run["run_id"]), nudged_cand_id=n)
         if role == "final_gate":
             self.agents.send(
                 run,

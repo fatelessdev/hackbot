@@ -13,13 +13,12 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core import cvss
+from hackbot.core import cvss, fs_safe
 from hackbot.core.models import severity_floor
 from hackbot.core.paths import notes_path
 from hackbot.core.paths import work_path as _work_path
 from hackbot.core.redact import redact_text
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
-from hackbot.gateway import hostexec
 from hackbot.runtime import pipeline
 from hackbot.surfaces.registry import driver_for, load_surface_module
 
@@ -48,6 +47,13 @@ _WEB_HUNTER_OPS = _COMMON | {
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
 # `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
+# Synchronous gateway RPC ops that perform rate-limited network requests or heavy I/O and must run on
+# `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
+_NETWORK_SYNC_OPS: frozenset[str] = frozenset({
+    "sweep", "probe", "crawl",
+    "js_mirror", "js_decompile", "js_extract",
+    "oob_new", "oob_poll", "oob_list",
+})
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
 ROLE_OPS: dict[str, frozenset[str]] = {
     "scout_lead": _COMMON | {"static", "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show", "sweep", "obj", "obj_add", "obj_list"},
@@ -60,14 +66,13 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_broad": _WEB_HUNTER_OPS,
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
-    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
+    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
+    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
 }
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
 YES_NO = {"yes": True, "no": False}
-CANDIDATE_READ = ("list", "show")
 BUILD_BEAT_S = 60.0
 OUTPUT_TAIL = 6000  # of each proof's saved output, shown to the agents that check it
 ROLE_NAME = {
@@ -220,8 +225,8 @@ class V7Ops:
             return None
         return cand if cand is not None and cand["target_id"] == run["target_id"] else None
 
-    def notes_path(self, target_id: str, role: str) -> Path:
-        return notes_path(self.config, target_id, role)
+    def notes_path(self, target_id: str, role: str, run_id: str | None = None) -> Path:
+        return notes_path(self.config, target_id, role, run_id=run_id)
 
     def _blind(self, run: dict[str, Any], cand: sqlite3.Row) -> bool:
         """Agent 3 or 4 sees no earlier verdict on a candidate that hasn't yet gone past it until it has recorded its own
@@ -349,7 +354,9 @@ class V7Ops:
         return self._op_candidate(run, {**payload, "action": "show"})
 
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
+        if str(run["role"]) == "final_gate":
+            return {"ok": False, "error": "final_gate isolation: compact-brief is disabled for final_gate runs"}
+        return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         web_ops = load_surface_module("web", "ops")
@@ -409,7 +416,24 @@ class V7Ops:
                 return {"ok": False, "error": f"no candidate {cid} on this target"}
             if str(cand["status"]) != "queued":
                 return {"ok": False, "error": f"candidate {cid} cannot be amended (status={cand['status']}, must be queued)"}
+            if payload.get("file"):
+                try:
+                    cpath = fs_safe.resolve_confined_path(
+                        payload["file"],
+                        self._allowed_workspace_roots(run),
+                        require_file=True,
+                    )
+                except (ValueError, OSError) as exc:
+                    return {"ok": False, "error": f"candidate file rejected: {exc}"}
+                web_ops = load_surface_module("web", "ops")
+                try:
+                    parsed = web_ops.parse_markdown_submission(cpath)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
             locs = payload.get("locations") or payload.get("at")
+            if isinstance(locs, str):
+                locs = [locs]
             ok = self.store.amend_candidate(
                 int(cand["cand_id"]),
                 title=" ".join(str(payload["title"]).split()) if payload.get("title") else None,
@@ -425,7 +449,7 @@ class V7Ops:
             return {"ok": False, "error": "only hunters or chainer add candidates"}
         if payload.get("file"):
             try:
-                cpath = hostexec.resolve_confined_path(
+                cpath = fs_safe.resolve_confined_path(
                     payload["file"],
                     self._allowed_workspace_roots(run),
                     require_file=True,
@@ -500,7 +524,7 @@ class V7Ops:
         """Return the caller's allowed workspace root directories (notes_path, plus shared_folder if configured)."""
         tid = str(run["target_id"])
         role = str(run["role"])
-        roots: list[Path] = [self.notes_path(tid, role)]
+        roots: list[Path] = [self.notes_path(tid, role, run_id=str(run["run_id"]))]
         t = self._target(run)
         if t and t["shared_folder"]:
             roots.append(Path(str(t["shared_folder"])))
@@ -525,12 +549,17 @@ class V7Ops:
         policy_out = list(policy_facts)
         if not policy_out and policy_text:
             policy_out = [ln.strip() for ln in policy_text.splitlines() if ln.strip() and not ln.strip().startswith("#")][:10]
-        shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
-        policy_file = str(shared / "program-policy.md") if (shared and (shared / "program-policy.md").is_file()) else None
+        if str(run["role"]) == "final_gate":
+            fg_notes = self.notes_path(str(run["target_id"]), "final_gate", run_id=str(run["run_id"]))
+            policy_file = str(fg_notes / "program-policy.md") if (fg_notes / "program-policy.md").is_file() else None
+        else:
+            shared = Path(str(t["shared_folder"])) if t["shared_folder"] else None
+            policy_file = str(shared / "program-policy.md") if (shared and (shared / "program-policy.md").is_file()) else None
         out: dict[str, Any] = {
             "ok": True,
             "program": p["handle"] if p else None,
             "platform": p["platform"] if p else None,
+            "anti_ai_status": str(p["anti_ai_status"]) if p else "unknown",
             "scope": safe_json_loads(p["scope_json"], {}) if p else {},
             "policy": policy_out,
             "reporting_bar": severity_floor(str(t["campaign_mode"])),
@@ -575,10 +604,15 @@ class V7Ops:
         out: dict[str, Any] = {"ok": True, "applied": applied, "candidate": self._candidate_view(cand, full=True, run=run)}
         draft = self.store.get_draft(cid)
         if role == "tiebreaker" and draft is not None:
-            path = self.notes_path(str(run["target_id"]), role) / f"report-{cid}.md"
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from hackbot.core.paths import SafePathError, safe_write_text
+
+            notes_root = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"]))
+            notes_root.mkdir(parents=True, exist_ok=True)
+            path = notes_root / f"report-{cid}.md"
+            if path.is_symlink():
+                raise SafePathError(f"refusing to write through symlink: {path}")
             if first or not path.exists():  # later calls keep agent 4's edits
-                path.write_text(draft["markdown"], encoding="utf-8")
+                safe_write_text(notes_root, path, draft["markdown"], encoding="utf-8")
             out["draft"] = (
                 f"Agent 3's report is in {path}. Check it against your own reading and the code, edit it (wording, "
                 "severity, CVSS, CWE, anything wrong), and pass it with --report when you prove the candidate."
@@ -620,7 +654,7 @@ class V7Ops:
             payload = {k: v for k, v in payload.items() if k != "file"}
         if vfile:
             try:
-                vpath = hostexec.resolve_confined_path(
+                vpath = fs_safe.resolve_confined_path(
                     vfile,
                     self._allowed_workspace_roots(run),
                     require_file=True,
@@ -675,9 +709,9 @@ class V7Ops:
                 fields.update(proof_fields)
                 report_arg = payload.get("report") or payload.get("report_path")
                 if report_arg:
-                    notes = self.notes_path(str(run["target_id"]), role).resolve()
+                    notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
                     try:
-                        path = hostexec.resolve_confined_path(report_arg, (notes,), require_file=True)
+                        path = fs_safe.resolve_confined_path(report_arg, (notes,), require_file=True)
                     except (ValueError, OSError):
                         return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
                     markdown = path.read_text(encoding="utf-8", errors="replace")
@@ -807,7 +841,7 @@ class V7Ops:
             if payload.get("proof_author") in AGENT_ROLES and role != "prover":
                 fields["proof_author"] = payload["proof_author"]
             if payload.get("report"):
-                notes = self.notes_path(str(run["target_id"]), role).resolve()
+                notes = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])).resolve()
                 path = Path(str(payload["report"])).resolve()
                 if not path.is_relative_to(notes) or not path.is_file():
                     return {"ok": False, "error": f"--report must be a file in your notes folder {notes} (e.g. {notes}/report-{cand_id}.md)"}
@@ -881,7 +915,9 @@ class V7Ops:
             argv=argv,
             cwd=cwd,
             key=buildrunner.normalize_command(argv, work, cwd=cwd),
-            sandbox=driver_for(str(self._target(run)["surface_type"])).role_sandbox(self.config, self.store, tid, role),
+            sandbox=driver_for(str(self._target(run)["surface_type"])).role_sandbox(
+                self.config, self.store, tid, role, run_id=rid
+            ),
             dir=jobs.job_dir(job_id),
             env=env,
             run_id=rid,
@@ -973,4 +1009,9 @@ class V7Ops:
         """The sandbox an agent's commands run in, for an agent on Antigravity (agent 4 by default), which runs
         outside Daemon's sandbox."""
         t = self._target(run)
-        return {"ok": True, "hbSandbox": driver_for(str(t["surface_type"])).role_sandbox(self.config, self.store, str(run["target_id"]), str(run["role"]))}
+        return {
+            "ok": True,
+            "hbSandbox": driver_for(str(t["surface_type"])).role_sandbox(
+                self.config, self.store, str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"])
+            ),
+        }

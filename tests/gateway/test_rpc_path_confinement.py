@@ -1,12 +1,13 @@
 """Regression tests for shared workspace path confinement across Capability Gateway RPC handlers.
 
 Covers:
-- `hostexec.resolve_confined_path` (NUL bytes, `..` traversal, `~`, prefix collisions, symlink escapes, oracle parity)
-- `candidate_add(file)` and `verdict(verdict_file)` (`gateway/ops.py`)
-- `sweep(body_file)` (`gateway/server.py`)
+- `core.fs_safe.resolve_confined_path` and `copy_confined_file` (`O_NOFOLLOW`)
+- `candidate_add(file)`, `candidate_amend(file)`, and `verdict(verdict_file)` (`gateway/ops.py`)
+- `sweep` ignoring deleted `body_file` RPC input (`gateway/server.py`)
 - `js_extract(path)` and `js_decompile(path)` (`surfaces/web/js_intel.py`, strictly confined to `shared_folder`)
-- `jwt(pubkey_file)` and `proto(data)` (`surfaces/web/jwt_proto.py`)
-- `verdict(artifacts)` (`surfaces/web/driver.py`) and `_stage_final_gate_artifacts` (`surfaces/web/pipeline.py`)
+- `jwt(pubkey_file)` confinement and `proto` client-side `cli.py` file reading with zero gateway `Path.is_file()` sniffing
+- `verdict(artifacts)` (`surfaces/web/driver.py`) and `_stage_final_gate_artifacts` (`surfaces/web/pipeline.py`, `O_NOFOLLOW` copy)
+- `gateway/hostexec.py:bwrap_base_argv` with dead `share_net` branch removed
 - Live `AF_UNIX` `GatewayServer` end-to-end canary check
 """
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import os
 import socket
@@ -22,6 +24,8 @@ from typing import Any
 
 import pytest
 
+from hackbot import cli as hb_cli
+from hackbot.core import fs_safe
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import Observation
 from hackbot.core.store import HuntStore
@@ -90,15 +94,15 @@ def test_resolve_confined_path_blocks_escapes_and_eliminates_existence_oracle(tm
     host_missing = outside / "nope.txt"
 
     # Legitimate relative & absolute paths inside allowed roots succeed
-    assert hostexec.resolve_confined_path("ok.md", (root_a, root_b), require_file=True) == in_a.resolve()
-    assert hostexec.resolve_confined_path("shared.pem", (root_a, root_b), require_file=True) == in_b.resolve()
-    assert hostexec.resolve_confined_path(str(in_a), (root_a, root_b), require_file=True) == in_a.resolve()
-    assert hostexec.resolve_confined_path(str(in_b), (root_a, root_b), require_file=True) == in_b.resolve()
+    assert fs_safe.resolve_confined_path("ok.md", (root_a, root_b), require_file=True) == in_a.resolve()
+    assert fs_safe.resolve_confined_path("shared.pem", (root_a, root_b), require_file=True) == in_b.resolve()
+    assert fs_safe.resolve_confined_path(str(in_a), (root_a, root_b), require_file=True) == in_a.resolve()
+    assert fs_safe.resolve_confined_path(str(in_b), (root_a, root_b), require_file=True) == in_b.resolve()
 
     # In-workspace symlink pointing inside allowed root succeeds
     good_link = root_a / "good_link.md"
     good_link.symlink_to(in_a)
-    assert hostexec.resolve_confined_path("good_link.md", (root_a, root_b), require_file=True) == in_a.resolve()
+    assert fs_safe.resolve_confined_path("good_link.md", (root_a, root_b), require_file=True) == in_a.resolve()
 
     # Escaping symlinks (both existing target and non-existing target) raise identical error
     bad_link_exists = root_a / "bad_exists.md"
@@ -106,17 +110,17 @@ def test_resolve_confined_path_blocks_escapes_and_eliminates_existence_oracle(tm
     bad_link_missing = root_a / "bad_missing.md"
     bad_link_missing.symlink_to(host_missing)
 
-    with pytest.raises(hostexec.PathConfinementError) as e_link_exists:
-        hostexec.resolve_confined_path("bad_exists.md", (root_a, root_b), require_file=True)
-    with pytest.raises(hostexec.PathConfinementError) as e_link_missing:
-        hostexec.resolve_confined_path("bad_missing.md", (root_a, root_b), require_file=True)
+    with pytest.raises(fs_safe.PathConfinementError) as e_link_exists:
+        fs_safe.resolve_confined_path("bad_exists.md", (root_a, root_b), require_file=True)
+    with pytest.raises(fs_safe.PathConfinementError) as e_link_missing:
+        fs_safe.resolve_confined_path("bad_missing.md", (root_a, root_b), require_file=True)
     assert str(e_link_exists.value) == str(e_link_missing.value)
 
     # Absolute outside paths (existing vs missing) produce identical error (zero oracle)
-    with pytest.raises(hostexec.PathConfinementError) as e_abs_exists:
-        hostexec.resolve_confined_path(str(host_secret), (root_a, root_b), require_file=True)
-    with pytest.raises(hostexec.PathConfinementError) as e_abs_missing:
-        hostexec.resolve_confined_path(str(host_missing), (root_a, root_b), require_file=True)
+    with pytest.raises(fs_safe.PathConfinementError) as e_abs_exists:
+        fs_safe.resolve_confined_path(str(host_secret), (root_a, root_b), require_file=True)
+    with pytest.raises(fs_safe.PathConfinementError) as e_abs_missing:
+        fs_safe.resolve_confined_path(str(host_missing), (root_a, root_b), require_file=True)
     assert str(e_abs_exists.value) == str(e_abs_missing.value)
 
     # Sibling prefix collision, `..` traversal, NUL byte, and `~` are all rejected
@@ -127,8 +131,20 @@ def test_resolve_confined_path_blocks_escapes_and_eliminates_existence_oracle(tm
         "ok.md\x00.txt",
         "~/.ssh/id_rsa",
     ):
-        with pytest.raises(hostexec.PathConfinementError):
-            hostexec.resolve_confined_path(bad, (root_a, root_b), require_file=True)
+        with pytest.raises(fs_safe.PathConfinementError):
+            fs_safe.resolve_confined_path(bad, (root_a, root_b), require_file=True)
+
+    # Zero backward-compat shims left in gateway/hostexec.py
+    assert not hasattr(hostexec, "resolve_confined_path")
+    assert not hasattr(hostexec, "PathConfinementError")
+
+
+def test_bwrap_base_argv_has_no_dead_share_net_branch(tmp_cfg: HackbotConfig) -> None:
+    sig = inspect.signature(hostexec.bwrap_base_argv)
+    assert "share_net" not in sig.parameters
+    argv = hostexec.bwrap_base_argv(tmp_cfg)
+    assert "--unshare-all" in argv
+    assert "--share-net" not in argv
 
 
 def test_candidate_and_verdict_file_confinement(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
@@ -155,6 +171,21 @@ def test_candidate_and_verdict_file_confinement(store: HuntStore, tmp_cfg: Hackb
     assert ok_c["ok"] is True
     cid = ok_c["cand_id"]
 
+    # candidate amend --file shares the same confinement helper
+    am_exists = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": str(env["canary"])})
+    am_missing = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": str(env["canary_missing"])})
+    assert am_exists["ok"] is False and am_missing["ok"] is False
+    assert am_exists["error"] == am_missing["error"]
+    for bad in ("../../../outside_host/host_canary_secret.txt", str(sym), "escape.md"):
+        r = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": bad})
+        assert r["ok"] is False, f"expected candidate_amend rejection for {bad!r}, got {r}"
+
+    amend_md = env["notes"] / "cand-amend.md"
+    amend_md.write_text("---\ntitle: Legit Bug (Amended)\nat:\n  - GET /api/items/v2\n---\nUpdated story.\n", encoding="utf-8")
+    ok_am = gw.handle_rpc({"token": env["tok"], "op": "candidate_amend", "cand_id": cid, "file": "cand-amend.md"})
+    assert ok_am["ok"] is True, ok_am
+    assert store.get_candidate(cid)["title"] == "Legit Bug (Amended)"
+
     # verdict rejects absolute outside, `..` traversal, and symlink escape (no oracle)
     tok_ver = seed_run(store, run_id="run_verifier", target_id=env["tid"], role="verifier")
     store.set_current_cand("run_verifier", cid)
@@ -179,7 +210,7 @@ def test_candidate_and_verdict_file_confinement(store: HuntStore, tmp_cfg: Hackb
     assert ok_v["ok"] is True, ok_v
 
 
-def test_sweep_body_file_confinement(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
+def test_sweep_ignores_deleted_body_file_rpc_field(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
     env = _setup_workspace(store, tmp_cfg, tmp_path)
     seen_bodies: list[str | None] = []
 
@@ -188,33 +219,21 @@ def test_sweep_body_file_confinement(store: HuntStore, tmp_cfg: HackbotConfig, t
         return {"status": 200, "headers": {"content-type": "application/json"}, "body": '{"ok":true}'}
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=_http, dns_resolver=_public_dns)
-    sym = env["notes"] / "escape-body.json"
-    sym.symlink_to(env["canary"])
+    legit_body = env["notes"] / "req.json"
+    legit_body.write_text('{"item_id": 123}', encoding="utf-8")
 
-    for bad in (str(env["canary"]), "../../../outside_host/host_canary_secret.txt", str(sym), "escape-body.json"):
-        res = gw.handle_rpc({
+    # Even if a caller passes body_file directly over RPC, the gateway never reads it from disk.
+    for candidate_path in (str(env["canary"]), str(legit_body)):
+        seen_bodies.clear()
+        gw.handle_rpc({
             "token": env["tok"],
             "op": "sweep",
             "mode": "matrix",
             "url": "https://api.example.com/v1/items",
             "method": "POST",
-            "body_file": bad,
+            "body_file": candidate_path,
         })
-        assert res["ok"] is False, f"expected sweep body_file rejection for {bad!r}, got {res}"
-    assert not seen_bodies, "outside canary file must never be read or sent"
-
-    # Legitimate in-notes body_file succeeds
-    legit_body = env["notes"] / "req.json"
-    legit_body.write_text('{"item_id": 123}', encoding="utf-8")
-    ok_res = gw.handle_rpc({
-        "token": env["tok"],
-        "op": "sweep",
-        "mode": "matrix",
-        "url": "https://api.example.com/v1/items",
-        "method": "POST",
-        "body_file": "req.json",
-    })
-    assert ok_res["ok"] is True
+        assert all(b is None for b in seen_bodies), f"sweep must never read body_file {candidate_path!r}"
 
 
 def test_js_extract_and_decompile_strict_shared_folder_confinement(
@@ -296,23 +315,46 @@ def test_jwt_and_proto_path_confinement(store: HuntStore, tmp_cfg: HackbotConfig
     })
     assert ok_jwt["ok"] is True and "hs256" in ok_jwt["variants"]
 
-    # proto(data) rejects outside absolute, `..`, and symlink escape without reading file
+    # proto(data) never sniffs or reads host files in the gateway (existing vs missing yield identical error)
     sym_pb = env["notes"] / "evil.pb"
     sym_pb.symlink_to(env["canary"])
-    for bad in (str(env["canary"]), "../../../outside_host/host_canary_secret.txt", str(sym_pb), "evil.pb"):
-        r = gw.handle_rpc({"token": env["tok"], "op": "proto", "action": "decode", "data": bad})
-        assert r["ok"] is False and "rejected" in r["error"], f"proto should reject {bad!r}, got {r}"
-
-    # Legitimate in-workspace proto file and raw base64/hex still resolve cleanly in _coerce_proto_bytes
     run_row = dict(store.get_run("run_web_deep"))
+    raw_ex, is_txt_ex, err_ex = jwt_proto._coerce_proto_bytes(store, run_row, str(env["canary"]))
+    raw_ms, is_txt_ms, err_ms = jwt_proto._coerce_proto_bytes(store, run_row, str(env["canary_missing"]))
+    assert raw_ex is None and raw_ms is None and is_txt_ex is False and is_txt_ms is False
+    assert err_ex == err_ms and err_ex is not None
+    for bad in ("../../../outside_host/host_canary_secret.txt", str(sym_pb), "evil.pb"):
+        raw_b, _is_t, err_b = jwt_proto._coerce_proto_bytes(store, run_row, bad)
+        assert raw_b is None and err_b is not None, f"proto should reject file path {bad!r}"
+
+    # Raw base64/hex still decode cleanly in _coerce_proto_bytes; file reading happens client-side in cli.py
+    raw_b64, is_txt_b64, err_b64 = jwt_proto._coerce_proto_bytes(store, run_row, base64.b64encode(b"\x08\x01").decode())
+    assert err_b64 is None and is_txt_b64 is False and raw_b64 == b"\x08\x01"
+    raw_hex, is_txt_hex, err_hex = jwt_proto._coerce_proto_bytes(store, run_row, "08 01")
+    assert err_hex is None and is_txt_hex is False and raw_hex == b"\x08\x01"
+
+    # Client-side cli.py reads local proto files and sends base64 (or ASCII for --grpc-web-text) over RPC
     legit_pb = env["notes"] / "msg.pb"
     legit_pb.write_bytes(b"\x08\x01")
-    raw_bytes, err = jwt_proto._coerce_proto_bytes(store, run_row, "msg.pb")
-    assert err is None and raw_bytes == b"\x08\x01"
-    raw_b64, err_b64 = jwt_proto._coerce_proto_bytes(store, run_row, base64.b64encode(b"\x08\x01").decode())
-    assert err_b64 is None and raw_b64 == b"\x08\x01"
-    raw_hex, err_hex = jwt_proto._coerce_proto_bytes(store, run_row, "08 01")
-    assert err_hex is None and raw_hex == b"\x08\x01"
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeClient:
+        def call(self, op: str, **kwargs: Any) -> dict[str, Any]:
+            captured.append((op, kwargs))
+            return {"ok": True}
+
+    parser = hb_cli.build_parser()
+    args = parser.parse_args(["proto", "decode", str(legit_pb)])
+    hb_cli.dispatch(args, _FakeClient())  # type: ignore[arg-type]
+    assert captured == [(
+        "proto",
+        {
+            "action": "decode",
+            "data": base64.b64encode(b"\x08\x01").decode("ascii"),
+            "part": "auto",
+            "grpc_web_text": False,
+        },
+    )]
 
 
 def test_validate_proof_and_stage_final_gate_artifacts_confinement(
@@ -406,11 +448,20 @@ def test_validate_proof_and_stage_final_gate_artifacts_confinement(
     )
     fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate"
     fg_notes.mkdir(parents=True, exist_ok=True)
-    staged, _pf, _cf = web_pipeline._stage_final_gate_artifacts(store, tmp_cfg, tid, cid, fg_notes)
+    staged, _pf, _cf, _oob = web_pipeline._stage_final_gate_artifacts(store, tmp_cfg, tid, cid, fg_notes)
     staged_names = [Path(p).name for p in staged]
     assert staged_names == ["proof.png"]
     assert not (fg_notes / f"artifacts-{cid}" / env["canary"].name).exists()
     assert not (fg_notes / f"artifacts-{cid}" / "evil.png").exists()
+
+    # O_NOFOLLOW copy rejects a pre-planted destination symlink inside final_gate/artifacts-<cid>/
+    outside_dst = env["outside"] / "pwned_dst.png"
+    dst_link = fg_notes / f"artifacts-{cid}" / "proof.png"
+    dst_link.unlink()
+    dst_link.symlink_to(outside_dst)
+    staged2, _pf2, _cf2, _oob2 = web_pipeline._stage_final_gate_artifacts(store, tmp_cfg, tid, cid, fg_notes)
+    assert staged2 == []
+    assert not outside_dst.exists()
 
 
 @pytest.mark.asyncio

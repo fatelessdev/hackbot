@@ -5,6 +5,7 @@ the well-known soft404 filter. All offline / loopback-fake; no live sockets, no 
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import resource
 from pathlib import Path
@@ -12,8 +13,9 @@ from typing import Any, Callable
 
 import pytest
 
+from hackbot import cli as hb_cli
 from hackbot.core.config import HackbotConfig
-from hackbot.core.models import ActorObject
+from hackbot.core.models import ActorObject, Observation
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, utc_now_iso
 from hackbot.gateway import hostexec
@@ -191,7 +193,8 @@ def test_oob_allocates_a_canary_and_polls_new_interactions_once(
 
         sub1 = canary1.split(".", 1)[0]
         uid = "dcb317ts9rg8mbcav6sg346ij5xxt14aj"
-        interactions = Path(tmp_cfg.var_dir) / "oob" / "interactions.jsonl"
+        interactions = gw._oob_manager.interactions_file
+        assert interactions is not None and interactions.name.startswith("interactions-sess_")
         with interactions.open("a", encoding="utf-8") as fh:
             # Exact hit for probe 1
             fh.write(
@@ -231,9 +234,14 @@ def test_oob_allocates_a_canary_and_polls_new_interactions_once(
         again = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
         assert again["ok"] is True and again["new"] == 0 and len(again["hits"]) == 2  # de-duped, still surfaced
 
-        # If daemon dies, oob_poll fails loudly instead of silently pretending `hits: []`
+        # If daemon dies, an active hunter's oob_poll fails loudly instead of silently pretending (store_cache
+        # reads are for offline review roles only); persisted hits stay attached to the error.
         gw._oob_manager.stop()
-        dead = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        cached = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        assert cached["ok"] is False and cached["daemon_alive"] is False
+        assert "oob_daemon_not_running" in cached["error"] and len(cached["hits"]) == 2
+
+        dead = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id_2})
         assert dead["ok"] is False and dead["daemon_alive"] is False
         assert "oob_daemon_not_running" in dead["error"]
     finally:
@@ -317,6 +325,272 @@ def test_proto_decode_recovers_fields_without_a_schema(store: HuntStore, tmp_cfg
     res = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": "089601"})
     assert res["ok"] is True
     assert str(res["decoded"]["1"]) == "150"
+    assert res["grpc_web_framed"] is False
+
+
+def test_proto_encode_decode_roundtrip_and_bytes_conversion(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    pytest.importorskip("blackboxprotobuf")
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    gw = _mkgw(store, tmp_cfg)
+
+    # field 1 = varint 150, field 2 = bytes b"hello", field 3 = raw non-UTF8 bytes b"\xff\x00\xab"
+    raw_hex = "089601120568656c6c6f1a03ff00ab"
+    dec = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": raw_hex})
+    assert dec["ok"] is True
+    assert dec["decoded"]["1"] == 150
+    assert dec["decoded"]["2"] == "68656c6c6f"
+    assert dec["decoded"]["3"] == "ff00ab"
+
+    # Re-encode directly from decoded output + typedef (hex bytes -> raw bytes round-trip)
+    enc = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "proto",
+            "action": "encode",
+            "message": dec["decoded"],
+            "typedef": dec["typedef"],
+        }
+    )
+    assert enc["ok"] is True
+    assert enc["hex"] == raw_hex
+    assert enc["grpc_web_framed"] is False
+    assert enc["gzip_compressed"] is False
+    assert enc["grpc_web_text"] is False
+
+    # Also accepts JSON strings and typedef entries without explicit "name"
+    enc_tampered = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "proto",
+            "action": "encode",
+            "message": json.dumps({"1": 999, "2": "admin"}),
+            "typedef": json.dumps({"1": {"type": "int"}, "2": {"type": "bytes"}}),
+            "grpc_web": True,
+        }
+    )
+    assert enc_tampered["ok"] is True
+    assert enc_tampered["grpc_web_framed"] is True
+    dec_tampered = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": enc_tampered["hex"]})
+    assert dec_tampered["ok"] is True
+    assert dec_tampered["grpc_web_framed"] is True
+    assert dec_tampered["decoded"]["1"] == 999
+    assert bytes.fromhex(dec_tampered["decoded"]["2"]) == b"admin"
+
+
+def test_proto_grpc_web_text_flow_parts_and_concatenated_chunks(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    pytest.importorskip("blackboxprotobuf")
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    gw = _mkgw(store, tmp_cfg)
+
+    # Request frame: field 1 = 42 (08 2a) -> 5-byte header + 2 bytes = 7 bytes (base64 ends with ==)
+    req_msg = bytes.fromhex("082a")
+    req_frame = b"\x00" + len(req_msg).to_bytes(4, "big") + req_msg
+    req_b64 = base64.b64encode(req_frame).decode("ascii")
+    assert req_b64.endswith("==")
+
+    # Response: data frame (field 1 = 150) + trailer frame (0x80) as two concatenated padded base64 chunks
+    resp_msg = bytes.fromhex("089601")
+    resp_data_frame = b"\x00" + len(resp_msg).to_bytes(4, "big") + resp_msg
+    trailer_bytes = b"grpc-status: 0\r\ngrpc-message: ok\r\n"
+    resp_trailer_frame = b"\x80" + len(trailer_bytes).to_bytes(4, "big") + trailer_bytes
+    resp_b64 = base64.b64encode(resp_data_frame).decode("ascii") + base64.b64encode(resp_trailer_frame).decode("ascii")
+    assert "=" in resp_b64.rstrip("=")
+
+    flow_id = new_ulid("flow_")
+    fpath = tmp_path / f"{flow_id}.json.gz"
+    with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+        gz.write(
+            json.dumps(
+                {
+                    "actor": "user_a",
+                    "via": "web_proxy",
+                    "url": "https://target.example.com/pkg.Svc/GetUser",
+                    "method": "POST",
+                    "status": 200,
+                    "content_type": "application/grpc-web-text",
+                    "request_headers": {"Content-Type": "application/grpc-web-text"},
+                    "request_body": req_b64,
+                    "response_headers": {"Content-Type": "application/grpc-web-text"},
+                    "response_body": resp_b64,
+                }
+            )
+        )
+    store.insert_observation(
+        Observation(
+            flow_id=flow_id,
+            target_id=tid,
+            actor_profile="user_a",
+            ts=utc_now_iso(),
+            method="POST",
+            host="target.example.com",
+            path_shape="/pkg.Svc/GetUser",
+            status=200,
+            content_type="application/grpc-web-text",
+            body_hash="proto_h1",
+            body_len=len(resp_b64),
+            flow_file_ref=str(fpath),
+            scope_status="in_scope",
+        )
+    )
+
+    # Default auto selects request_body when both carry grpc-web-text
+    dec_auto = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": flow_id})
+    assert dec_auto["ok"] is True
+    assert dec_auto["decoded"]["1"] == 42
+    assert dec_auto["grpc_web_framed"] is True
+    assert dec_auto["grpc_web_text"] is True
+
+    # Explicit part="response" decodes response_body + concatenated base64 trailer chunk
+    dec_resp = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": flow_id, "part": "response"})
+    assert dec_resp["ok"] is True
+    assert dec_resp["decoded"]["1"] == 150
+    assert dec_resp["grpc_web_framed"] is True
+    assert dec_resp["grpc_web_text"] is True
+    assert dec_resp["trailers"] == {"grpc-status": "0", "grpc-message": "ok"}
+
+    # Inline concatenated grpc-web-text string works with and without grpc_web_text flag
+    dec_inline = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": resp_b64, "grpc_web_text": True})
+    assert dec_inline["ok"] is True
+    assert dec_inline["decoded"]["1"] == 150
+    assert dec_inline["trailers"]["grpc-status"] == "0"
+
+
+def test_proto_gzip_frames_multiframe_trailers_and_size_cap(
+    store: HuntStore, tmp_cfg: HackbotConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("blackboxprotobuf")
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    gw = _mkgw(store, tmp_cfg)
+
+    # Encode with --gzip and --grpc-web-text, then decode back
+    enc_gz = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "proto",
+            "action": "encode",
+            "message": {"1": 777},
+            "typedef": {"1": {"type": "int"}},
+            "gzip": True,
+            "grpc_web_text": True,
+        }
+    )
+    assert enc_gz["ok"] is True
+    assert enc_gz["grpc_web_framed"] is True
+    assert enc_gz["gzip_compressed"] is True
+    assert enc_gz["grpc_web_text"] is True
+    assert bytes.fromhex(enc_gz["hex"])[0] == 0x01
+
+    dec_gz = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": enc_gz["base64"], "grpc_web_text": True})
+    assert dec_gz["ok"] is True
+    assert dec_gz["decoded"]["1"] == 777
+    assert dec_gz["grpc_web_framed"] is True
+    assert dec_gz["gzip_compressed"] is True
+
+    # Multi-frame payload: uncompressed frame 1 + gzip-compressed frame 2 + 0x80 trailer frame
+    f1_body = bytes.fromhex("0801")
+    f2_body = gzip.compress(bytes.fromhex("0802"))
+    tr_body = b"grpc-status: 0\r\nx-custom: trace-1\r\n"
+    multi = (
+        b"\x00" + len(f1_body).to_bytes(4, "big") + f1_body
+        + b"\x01" + len(f2_body).to_bytes(4, "big") + f2_body
+        + b"\x80" + len(tr_body).to_bytes(4, "big") + tr_body
+    )
+    dec_multi = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": multi.hex()})
+    assert dec_multi["ok"] is True
+    assert dec_multi["grpc_web_framed"] is True
+    assert dec_multi["gzip_compressed"] is True
+    assert len(dec_multi["frames"]) == 2
+    assert dec_multi["frames"][0]["decoded"]["1"] == 1
+    assert dec_multi["frames"][1]["decoded"]["1"] == 2
+    assert dec_multi["trailers"] == {"grpc-status": "0", "x-custom": "trace-1"}
+
+    # Bounded gzip decompression cap rejects oversized decompressed frames
+    monkeypatch.setattr(jwt_proto, "_MAX_GZIP_DECOMPRESSED_BYTES", 64)
+    bomb_body = gzip.compress(b"A" * 256)
+    bomb_frame = b"\x01" + len(bomb_body).to_bytes(4, "big") + bomb_body
+    bomb_res = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": bomb_frame.hex()})
+    assert bomb_res["ok"] is False
+    assert "max decompressed size" in bomb_res["error"]
+
+
+def test_proto_raw_fallback_when_prefix_matches_flag_without_valid_frame_length(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    pytest.importorskip("blackboxprotobuf")
+    # Frame header starts with 0x00, claims length 0x99 (exceeds buffer) -> _parse_grpc_web_frames returns None
+    bad_framed = b"\x00\x00\x00\x00\x99\x08\x96\x01"
+    assert jwt_proto._parse_grpc_web_frames(bad_framed) is None
+    # Short 3-byte payload starting with 0x01 cannot be a 5-byte frame -> returns None cleanly
+    assert jwt_proto._parse_grpc_web_frames(b"\x01\x02\x03") is None
+
+    # If raw decode is invoked on a non-framed protobuf payload, it decodes cleanly with grpc_web_framed=False
+    _prog, tid = seed_web_target(store)
+    tok = seed_run(store, run_id="run_wb", target_id=tid, role="web_deep")
+    gw = _mkgw(store, tmp_cfg)
+    # 0x00-prefixed invalid frame length falls through cleanly to raw decoder (returns structured error on invalid wire)
+    res = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": bad_framed.hex()})
+    assert res["ok"] is False
+    assert "protobuf decode failed" in res["error"]
+
+
+def test_proto_readonly_roles_reject_encode_and_allow_decode(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    pytest.importorskip("blackboxprotobuf")
+    _prog, tid = seed_web_target(store)
+    gw = _mkgw(store, tmp_cfg)
+
+    for role in ("verifier", "jury", "final_gate"):
+        tok = seed_run(store, run_id=f"run_{role}", target_id=tid, role=role)
+        enc = gw.handle_rpc(
+            {
+                "token": tok,
+                "op": "proto",
+                "action": "encode",
+                "message": {"1": 150},
+                "typedef": {"1": {"type": "int"}},
+            }
+        )
+        assert enc["ok"] is False
+        assert "read-only" in enc["error"]
+
+        dec = gw.handle_rpc({"token": tok, "op": "proto", "action": "decode", "data": "089601"})
+        assert dec["ok"] is True
+        assert dec["decoded"]["1"] == 150
+
+
+def test_proto_cli_parser_supports_decode_flags_and_encode() -> None:
+    parser = hb_cli.build_parser()
+    ns_dec = parser.parse_args(["proto", "decode", "flow_123", "--part", "response", "--grpc-web-text"])
+    assert ns_dec.cmd == "proto"
+    assert ns_dec.sub == "decode"
+    assert ns_dec.data == "flow_123"
+    assert ns_dec.part == "response"
+    assert ns_dec.grpc_web_text is True
+
+    ns_enc = parser.parse_args(
+        [
+            "proto",
+            "encode",
+            "--message-json",
+            '{"1": 150}',
+            "--typedef-json",
+            '{"1": {"type": "int"}}',
+            "--grpc-web",
+            "--gzip",
+            "--grpc-web-text",
+        ]
+    )
+    assert ns_enc.cmd == "proto"
+    assert ns_enc.sub == "encode"
+    assert ns_enc.message_json == '{"1": 150}'
+    assert ns_enc.typedef_json == '{"1": {"type": "int"}}'
+    assert ns_enc.grpc_web is True
+    assert ns_enc.gzip is True
+    assert ns_enc.grpc_web_text is True
 
 
 # --------------------------------------------------------------------------- JS pure helpers
