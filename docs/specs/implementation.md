@@ -115,6 +115,9 @@ hb hq add-web --platform yeswehack|intigriti|hackerone|bugcrowd --handle <slug> 
   --exclude "https://status.target.com/*" --blocked-path "/logout" \
   --header "X-YesWeHack=user" --max-rps 0.8 [--auto-signup|--no-auto-signup] [--policy-file policy.txt]
 
+# Verify operator-reviewed Anti-AI policy before starting an `unknown` catalog target
+hb hq verify-policy <target_id> --status allowed|restricted|prohibited|unknown [--policy-file policy.txt] [--policy-text "..."]
+
 # Manage multi-actor sessions (works inside agent sandbox via gateway AND on host)
 hb session set [target_id] <actor> [--cookies-json '{"session":"..."}'] [-H "Authorization: Bearer ..."]
 hb session list [--target <target_id>]
@@ -124,7 +127,11 @@ hb session check [target_id] [--actor <actor>]
 hb hq add-apk --program <program_id> --apk /path/to/app.apk [--include-api "*.target.com"]
 ```
 
-**Anti-AI ToS Guard & Catalog Staleness (`surfaces/web/scope.py`, `intake.py`):** Scans `policy_text` against explicit anti-AI / no-automated-testing clauses (`prohibited` blocks target start cleanly with an HQ warning; `restricted` attaches a mandatory `policy` Fact to the Target Brief). `hb hq add-web --from-catalog` refuses cached `var/catalog/` files older than **6 hours** (prompting `hb intake sync`) and prints the exact `in_scope` / `out_of_scope` assets before activating so stale scopes never hit removed hosts.
+**Anti-AI ToS Guard & Catalog Staleness (`surfaces/web/scope.py`, `intake.py`, `proxy.py`, `stage0.py`, `gateway/server.py`, `runtime/hq.py`, `runtime/orchestrator.py`):**
+- `intake.py` preserves full untruncated `policy_text`, classifies `prohibited`/`restricted`/`allowed`/`unknown`, and ranks `search_catalog` results `allowed` → `restricted` → `unknown` → `prohibited`.
+- `hb hq add-web` unconditionally refuses `prohibited` programs (zero bypass flags) and returns a `warnings` list combining stale-catalog (`> 6h`) and Anti-AI verification notices when both apply.
+- **Fail-closed runtime enforcement:** `ScopeChecker` requires `anti_ai_status` and denies every URL when `allow_local_fixture` is false and status is not `allowed` or `restricted`. `hq.set_hunting`, `Orchestrator.start_targets`, `start_web_target`, `collect_live_stage0`, `WebScopeProxy._check_scope_and_ssrf` (re-reading SQLite per request), and `GatewayHandler._preflight` (for `LIVE_NETWORK_OPS`) all block `prohibited` and `unknown` non-fixture targets, pause activation / return 403 or RPC denial, and record an `anti_ai_denied` audit event before any upstream packet leaves the host.
+- Operators unlock verified `unknown` catalog targets in one command via `hb hq verify-policy <target_id> --status allowed|restricted [--policy-file <path>]`; starting a `restricted` target automatically attaches an idempotent `policy` Fact to the Target Brief (`surfaces/web/pipeline.py`).
 
 **Default Protected Auth/Self-Lockout Paths & `401` Session-Expiry Circuit Breaker (`gateway/server.py`, `surfaces/web/scope.py`):**
 - Automatically adds `/logout*`, `/signout*`, `/sign-out*`, `/delete-account*`, `/deactivate*`, `/revoke-all*`, `/change-password*` to `blocked_paths` for shared test actors (`user_a`/`user_b`) during general hunting so one subagent cannot invalidate shared sessions mid-hunt (explicitly unlockable only for dedicated end-of-run auth-lifecycle tests).

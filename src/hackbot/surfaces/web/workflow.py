@@ -23,15 +23,19 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import gzip
 import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from weakref import WeakKeyDictionary
 
+from hackbot.core.redact import CREDENTIAL_HEADERS
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, safe_json_loads
 from hackbot.surfaces.web.ops import (
@@ -74,6 +78,72 @@ _PRIVILEGED_ACTORS = frozenset(
     }
 )
 _JSON_PATH_TOKEN_RE = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
+
+_STEP_CACHE_MAX_BUCKETS = 128
+_STEP_CACHE_MIN_ENTRIES = 64
+_STEP_CACHE_LOCK = threading.Lock()
+_STEP_CACHE: WeakKeyDictionary[
+    HuntStore,
+    OrderedDict[tuple[str, str], OrderedDict[str, dict[str, Any] | None]],
+] = WeakKeyDictionary()
+
+
+def _cache_get(store: HuntStore, target_id: str, actor: str, flow_id: str) -> tuple[bool, dict[str, Any] | None]:
+    with _STEP_CACHE_LOCK:
+        store_buckets = _STEP_CACHE.get(store)
+        if store_buckets is None:
+            return False, None
+        key = (target_id, actor)
+        bucket = store_buckets.get(key)
+        if bucket is None or flow_id not in bucket:
+            return False, None
+        store_buckets.move_to_end(key)
+        bucket.move_to_end(flow_id)
+        return True, bucket[flow_id]
+
+
+def _cache_put(
+    store: HuntStore,
+    target_id: str,
+    actor: str,
+    flow_id: str,
+    entry: dict[str, Any] | None,
+    *,
+    max_entries: int = _STEP_CACHE_MIN_ENTRIES,
+) -> None:
+    cap = max(max_entries, _STEP_CACHE_MIN_ENTRIES)
+    if entry is not None:  # actor Cookie/Authorization never reach the step cache or workflow_nodes
+        entry = dict(entry)
+        if "request_headers" in entry and isinstance(entry["request_headers"], dict):
+            entry["request_headers"] = {
+                k: v for k, v in entry["request_headers"].items() if str(k).lower() not in CREDENTIAL_HEADERS
+            }
+        if "request_template" in entry and isinstance(entry["request_template"], dict):
+            tpl = dict(entry["request_template"])
+            if isinstance(tpl.get("request_headers"), dict):
+                tpl["request_headers"] = {
+                    k: v for k, v in tpl["request_headers"].items() if str(k).lower() not in CREDENTIAL_HEADERS
+                }
+            entry["request_template"] = tpl
+        entry.pop("response_body", None)
+    with _STEP_CACHE_LOCK:
+        store_buckets = _STEP_CACHE.get(store)
+        if store_buckets is None:
+            store_buckets = OrderedDict()
+            _STEP_CACHE[store] = store_buckets
+        key = (target_id, actor)
+        bucket = store_buckets.get(key)
+        if bucket is None:
+            bucket = OrderedDict()
+            store_buckets[key] = bucket
+            while len(store_buckets) > _STEP_CACHE_MAX_BUCKETS:
+                store_buckets.popitem(last=False)
+        else:
+            store_buckets.move_to_end(key)
+        bucket[flow_id] = entry
+        bucket.move_to_end(flow_id)
+        while len(bucket) > cap:
+            bucket.popitem(last=False)
 
 
 def _is_self_lockout_url(url: str) -> bool:
@@ -224,86 +294,150 @@ def _is_privileged_actor(actor: str) -> bool:
     return any(tag in low for tag in ("admin", "staff", "super", "mod", "operator"))
 
 
+def _normalize_produced_artifacts(items: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in items or []:
+        if isinstance(item, dict) and item.get("value"):
+            out.append(
+                {
+                    "artifact_class": str(item.get("artifact_class") or "dataflow_id"),
+                    "location_kind": str(item.get("location_kind") or "json_body"),
+                    "locator_path": str(item.get("locator_path") or f"$.{item.get('field', 'id')}"),
+                    "field": str(item.get("field") or "id"),
+                    "value": str(item["value"]),
+                }
+            )
+    return out
+
+
+def _build_cached_step_entry(
+    *,
+    method: str,
+    path_shape: str | None,
+    url: str,
+    req_body: Any,
+    req_headers: dict[str, Any] | None,
+    produced: list[dict[str, str]] | None,
+    resp_headers: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    hdrs_dict = req_headers if isinstance(req_headers, dict) else {}
+    consumed = extract_request_artifacts(
+        url,
+        hdrs_dict,
+        req_body if isinstance(req_body, str) else None,
+    )
+    sanitized_tpl_hdrs = _sanitize_template_headers(hdrs_dict)
+    loc_hdr = _header_get_ci(resp_headers if isinstance(resp_headers, dict) else {}, "location")
+    primary_id = next((p for p in (produced or []) if p["artifact_class"] == "dataflow_id"), None)
+    return {
+        "method": method,
+        "path_shape": path_shape,
+        "url": url,
+        "request_template": {
+            "method": method,
+            "url": url,
+            "request_body": req_body,
+            "request_headers": sanitized_tpl_hdrs,
+            "produced_artifacts": list(produced) if produced is not None else [],
+            "consumed_artifacts": consumed,
+        },
+        "readback_hint": {
+            "location": loc_hdr,
+            "primary_id_value": primary_id["value"] if primary_id else None,
+            "primary_id_locator": primary_id["locator_path"] if primary_id else None,
+        },
+        "produced": list(produced) if produced is not None else None,
+        "consumed": consumed,
+    }
+
+
 def stitch_from_observations(store: HuntStore, target_id: str, *, window: int = 100) -> list[str]:
     """Passively stitch cross-actor dataflow provenance DAGs from qualifying state-changing observations.
 
-    Filters `method IN ('POST','PUT','PATCH','DELETE') AND status >= 200 AND status < 400` in SQL before
-    windowing across all principals for `target_id`.
+    Filters `method IN ('POST','PUT','PATCH','DELETE') AND status >= 200 AND status < 400` in SQL via partial
+    index `idx_obs_mutation_2xx_3xx` before windowing across all principals for `target_id`, reusing the
+    bounded per-store step metadata cache to avoid redundant gzip flow reads.
     """
+    if window <= 0:
+        return []
     rows = store.conn.execute(
         """
-        SELECT * FROM observations
-        WHERE target_id=? AND method IN ('POST','PUT','PATCH','DELETE') AND status >= 200 AND status < 400
+        SELECT flow_id, actor_profile, host, method, path_shape, status, content_type, flow_file_ref, entities_json
+        FROM observations INDEXED BY idx_obs_mutation_2xx_3xx
+        WHERE target_id=? AND method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 400
         ORDER BY ts DESC, rowid DESC
         LIMIT ?
         """,
         (target_id, max(2, int(window))),
     ).fetchall()
     rows = list(reversed(rows))
+    cache_cap = max(int(window) * 2, _STEP_CACHE_MIN_ENTRIES)
 
     candidates: list[dict[str, Any]] = []
     for r in rows:
-        raw = _load_flow_raw(r["flow_file_ref"])
-        url = str(raw.get("url") or f"https://{r['host']}{r['path_shape']}")
+        flow_id = str(r["flow_id"])
+        actor = str(r["actor_profile"])
         method = str(r["method"]).upper()
-        req_body = raw.get("request_body")
-        req_headers = raw.get("request_headers") or {}
-        resp_headers = raw.get("response_headers") or raw.get("headers") or {}
-        resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
-        if _is_self_lockout_url(url) or not _is_state_changing(method, req_body if isinstance(req_body, str) else None):
-            continue
         status = int(r["status"])
-        ct = str(raw.get("content_type") or r["content_type"] or "")
-        produced = extract_response_artifacts(
-            status,
-            resp_headers if isinstance(resp_headers, dict) else {},
-            resp_body if isinstance(resp_body, str) else None,
-            ct,
-        )
-        # Also include any pre-extracted entities_json auto_ids if flow file was unavailable
-        if not produced:
+        hit, cached = _cache_get(store, target_id, actor, flow_id)
+        if not hit:
+            raw = _load_flow_raw(r["flow_file_ref"])
+            url = str(raw.get("url") or f"https://{r['host']}{r['path_shape']}")
+            req_body = raw.get("request_body")
+            req_headers = raw.get("request_headers") or {}
+            resp_headers = raw.get("response_headers") or raw.get("headers") or {}
+            resp_body = raw.get("response_body") if "response_body" in raw else raw.get("body")
+            if _is_self_lockout_url(url) or not _is_state_changing(method, req_body if isinstance(req_body, str) else None):
+                _cache_put(store, target_id, actor, flow_id, None, max_entries=cache_cap)
+                continue
+            ct = str(raw.get("content_type") or r["content_type"] or "")
+            produced = extract_response_artifacts(
+                status,
+                resp_headers if isinstance(resp_headers, dict) else {},
+                resp_body if isinstance(resp_body, str) else None,
+                ct,
+            )
+            # Also include any pre-extracted entities_json auto_ids if flow file was unavailable
+            if not produced:
+                ent = safe_json_loads(r["entities_json"], {})
+                produced = _normalize_produced_artifacts(ent.get("auto_ids") if isinstance(ent, dict) else [])
+            cached = _build_cached_step_entry(
+                method=method,
+                path_shape=str(r["path_shape"]),
+                url=url,
+                req_body=req_body,
+                req_headers=req_headers if isinstance(req_headers, dict) else {},
+                produced=produced,
+                resp_headers=resp_headers if isinstance(resp_headers, dict) else {},
+            )
+            _cache_put(store, target_id, actor, flow_id, cached, max_entries=cache_cap)
+        if cached is None:
+            continue
+        produced_list = cached.get("produced")
+        if produced_list is None:
             ent = safe_json_loads(r["entities_json"], {})
-            for item in (ent.get("auto_ids") if isinstance(ent, dict) else []) or []:
-                if isinstance(item, dict) and item.get("value"):
-                    produced.append(
-                        {
-                            "artifact_class": str(item.get("artifact_class") or "dataflow_id"),
-                            "location_kind": str(item.get("location_kind") or "json_body"),
-                            "locator_path": str(item.get("locator_path") or f"$.{item.get('field', 'id')}"),
-                            "field": str(item.get("field") or "id"),
-                            "value": str(item["value"]),
-                        }
-                    )
-        consumed = extract_request_artifacts(
-            url,
-            req_headers if isinstance(req_headers, dict) else {},
-            req_body if isinstance(req_body, str) else None,
-        )
-        primary_id = next((p for p in produced if p["artifact_class"] == "dataflow_id"), None)
-        loc_hdr = _header_get_ci(resp_headers if isinstance(resp_headers, dict) else {}, "location")
+            produced_list = _normalize_produced_artifacts(ent.get("auto_ids") if isinstance(ent, dict) else [])
+        req_tpl = dict(cached["request_template"])
+        if not req_tpl.get("produced_artifacts") and produced_list:
+            req_tpl["produced_artifacts"] = list(produced_list)
+        rb_hint = dict(cached["readback_hint"])
+        if rb_hint.get("primary_id_value") is None and produced_list:
+            primary_id = next((p for p in produced_list if p["artifact_class"] == "dataflow_id"), None)
+            if primary_id:
+                rb_hint["primary_id_value"] = primary_id["value"]
+                rb_hint["primary_id_locator"] = primary_id["locator_path"]
         candidates.append(
             {
-                "flow_id": str(r["flow_id"]),
-                "actor_profile": str(r["actor_profile"]),
+                "flow_id": flow_id,
+                "actor_profile": actor,
                 "method": method,
-                "path_shape": str(r["path_shape"]),
-                "url": url,
+                "path_shape": str(cached.get("path_shape") or r["path_shape"]),
+                "url": str(cached["url"]),
                 "status": status,
-                "request_template": {
-                    "method": method,
-                    "url": url,
-                    "request_body": req_body,
-                    "request_headers": _sanitize_template_headers(req_headers if isinstance(req_headers, dict) else {}),
-                    "produced_artifacts": produced,
-                    "consumed_artifacts": consumed,
-                },
-                "readback_hint": {
-                    "location": loc_hdr,
-                    "primary_id_value": primary_id["value"] if primary_id else None,
-                    "primary_id_locator": primary_id["locator_path"] if primary_id else None,
-                },
-                "produced": produced,
-                "consumed": consumed,
+                "request_template": req_tpl,
+                "readback_hint": rb_hint,
+                "produced": list(produced_list),
+                "consumed": list(cached["consumed"]),
             }
         )
 
@@ -474,12 +608,37 @@ def record_step_and_stitch(
     status: int,
     url: str,
     request_body: str | None,
+    actor: str = "",
+    flow_id: str | None = None,
+    path_shape: str | None = None,
+    request_headers: dict[str, Any] | None = None,
+    resp_headers: dict[str, Any] | None = None,
+    auto_ids: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Passive hook invoked after a qualifying state-changing observation lands in SQLite."""
     if not (200 <= status < 400):
         return []
     if _is_self_lockout_url(url) or not _is_state_changing(method, request_body):
+        if flow_id and actor:
+            _cache_put(store, target_id, actor, flow_id, None)
         return []
+    if flow_id and actor:
+        produced = _normalize_produced_artifacts(auto_ids) if auto_ids is not None else None
+        _cache_put(
+            store,
+            target_id,
+            actor,
+            flow_id,
+            _build_cached_step_entry(
+                method=method.upper(),
+                path_shape=path_shape,
+                url=url,
+                req_body=request_body,
+                req_headers=request_headers,
+                produced=produced,
+                resp_headers=resp_headers,
+            ),
+        )
     return stitch_from_observations(store, target_id)
 
 
