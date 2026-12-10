@@ -12,10 +12,13 @@ from urllib.parse import unquote, urlparse
 
 from hackbot.core.util import compute_scope_hash
 
-HARDCODED_BLOCKED_HOSTS: tuple[str, ...] = (
+METADATA_BLOCKED_HOSTS: tuple[str, ...] = (
     "169.254.169.254",
     "metadata.google.internal",
     "metadata.goog",
+)
+
+THIRD_PARTY_BLOCKED_HOSTS: tuple[str, ...] = (
     "*.cloudflare.com",
     "*.cloudflareinsights.com",
     "*.cloudfront.net",
@@ -73,8 +76,11 @@ def _normal_path(raw: str) -> str:
     return p if p.startswith("/") else "/" + p
 
 
-def _split_entry(entry: str) -> tuple[str, str]:
-    """Split a scope entry into ``(host_pattern, normalized_path)`` (empty path means whole-host)."""
+def _parse_entry(entry: str, *, strip_port: bool = False) -> tuple[str, str]:
+    """Parse a scope entry into normalized (host_pattern, path_pattern).
+
+    ``strip_port=True`` is used for EXCLUSIONS only: `admin.example.com:443` must exclude the host on every
+    port (fail closed). Includes keep the port so a port-qualified include never broadens to all ports."""
     e = entry.strip()
     if "://" in e:
         p = urlparse(e)
@@ -82,14 +88,20 @@ def _split_entry(entry: str) -> tuple[str, str]:
         e_path = _normal_path(p.path) if p.path not in ("", "/") else ""
     else:
         e_host, _, rest = e.partition("/")
-        e_host = e_host.strip("[]").lower()
+        e_host = e_host.lower()
+        if strip_port:
+            e_host = e_host.rsplit("]:", 1)[0] + "]" if e_host.startswith("[") and "]:" in e_host else (
+                e_host.rsplit(":", 1)[0] if e_host.count(":") == 1 else e_host
+            )
         e_path = _normal_path(rest) if rest else ""
+    if e_path == "/":
+        e_path = ""
     return e_host, e_path
 
 
-def _entry_matches(host: str, path: str, entry: str) -> bool:
+def _entry_matches(host: str, path: str, entry: str, *, strip_port: bool = False) -> bool:
     """A scope entry: a host glob, or a URL whose host and path (a prefix, or a glob) both have to match."""
-    e_host, e_path = _split_entry(entry)
+    e_host, e_path = _parse_entry(entry, strip_port=strip_port)
     if not e_host or not _host_matches(host, e_host):
         return False
     if not e_path:
@@ -164,14 +176,18 @@ class ScopeChecker:
             else list(dict.fromkeys([*DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, *custom_blocked]))
         )
 
-    def check_connect_host(self, host: str) -> ScopeDecision:
-        """Host-level pre-check for HTTPS CONNECT tunnels before TLS MITM decryption.
+    def _has_exact_host_include(self, host: str) -> bool:
+        h = host.lower().strip().rstrip(".")
+        for inc in self.include:
+            e_host, _ = _parse_entry(inc)
+            if not e_host or any(c in e_host for c in "*?["):
+                continue
+            if h == e_host.rstrip("."):
+                return True
+        return False
 
-        Blocks private/loopback/metadata IPs, ``HARDCODED_BLOCKED_HOSTS``, and whole-host
-        ``exclude`` entries (entries with no path). Allows ``CONNECT`` only if at least one
-        ``include`` entry matches ``host``; path-level rules and self-lockout protections are
-        enforced post-MITM on every decrypted HTTP request via :meth:`check_url`.
-        """
+    def check_host(self, host: str) -> ScopeDecision:
+        """Validate a host for TLS CONNECT without checking request paths."""
         h = (host or "").strip().strip("[]").lower().rstrip(".")
         if not h:
             return ScopeDecision(False, "missing hostname")
@@ -179,19 +195,24 @@ class ScopeChecker:
         if not self.allow_local_fixture and _is_private_or_metadata_ip(h):
             return ScopeDecision(False, f"private/loopback/metadata IP blocked: {h}")
 
-        for pat in HARDCODED_BLOCKED_HOSTS:
+        for pat in METADATA_BLOCKED_HOSTS:
             if _host_matches(h, pat):
-                return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
+                return ScopeDecision(False, f"cloud metadata blocklist hit: {pat}", pat)
+
+        if not self._has_exact_host_include(h):
+            for pat in THIRD_PARTY_BLOCKED_HOSTS:
+                if _host_matches(h, pat):
+                    return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
 
         for ex in self.exclude:
-            e_host, e_path = _split_entry(ex)
+            e_host, e_path = _parse_entry(ex, strip_port=True)
             if e_host and not e_path and _host_matches(h, e_host):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
         for inc in self.include:
-            e_host, _e_path = _split_entry(inc)
+            e_host, _ = _parse_entry(inc)
             if e_host and _host_matches(h, e_host):
-                return ScopeDecision(True, "in_scope_connect_host", inc)
+                return ScopeDecision(True, "in_scope", inc)
 
         return ScopeDecision(False, f"host {h!r} is outside approved scope")
 
@@ -206,13 +227,18 @@ class ScopeChecker:
         if not self.allow_local_fixture and _is_private_or_metadata_ip(host):
             return ScopeDecision(False, f"private/loopback/metadata IP blocked: {host}")
 
-        for pat in HARDCODED_BLOCKED_HOSTS:
+        for pat in METADATA_BLOCKED_HOSTS:
             if _host_matches(host, pat):
-                return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
+                return ScopeDecision(False, f"cloud metadata blocklist hit: {pat}", pat)
+
+        if not self._has_exact_host_include(host):
+            for pat in THIRD_PARTY_BLOCKED_HOSTS:
+                if _host_matches(host, pat):
+                    return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
 
         path = _normal_path(parsed.path)
         for ex in self.exclude:
-            if _entry_matches(host, path, ex):
+            if _entry_matches(host, path, ex, strip_port=True):
                 return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
 
         for bp in self.blocked_paths:

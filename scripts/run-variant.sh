@@ -61,19 +61,27 @@ if [[ "$1" == "web-shell" ]]; then
     fi
     TID="$1"
     shift
-    PJSON="$HACKBOT_WORK_DIR/$TID/shared/proxy.json"
-    if [[ ! -f "$PJSON" ]]; then
+    PJSON="$HACKBOT_VAR_DIR/proxies/$TID.json"
+    if [[ ! -f "$PJSON" || -L "$PJSON" ]]; then
         echo "Proxy not running for $TID (missing $PJSON). Start with: $0 $VARIANT proxy --target $TID" >&2
         exit 1
     fi
-    eval "$("$VENV_PY" -c '
+    PROXY_EXPORTS="$("$VENV_PY" -c '
 import json, shlex, sys
 from pathlib import Path
-from hackbot.surfaces.web.proxy import proxy_env_vars
-d = json.loads(Path(sys.argv[1]).read_text())
-for k, v in proxy_env_vars(d["proxy_url"], Path(d["ca_bundle"]), allow_local_fixture_scope=bool(d.get("allow_local_fixture_scope"))).items():
+from hackbot.core.config import HackbotConfig
+from hackbot.surfaces.web.proxy import proxy_env_vars, validate_proxy_ca_bundle, validate_proxy_url
+cfg = HackbotConfig()
+p = Path(sys.argv[1])
+if p.is_symlink():
+    raise SystemExit(f"refusing symlink proxy state: {p}")
+d = json.loads(p.read_text(encoding="utf-8"))
+validate_proxy_url(str(d["proxy_url"]))
+ca_bundle = validate_proxy_ca_bundle(cfg, str(d["ca_bundle"]))
+for k, v in proxy_env_vars(str(d["proxy_url"]), ca_bundle, allow_local_fixture_scope=bool(d.get("allow_local_fixture_scope"))).items():
     print(f"export {k}={shlex.quote(v)}")
 ' "$PJSON")"
+    eval "$PROXY_EXPORTS"
     exec "$@"
 fi
 
