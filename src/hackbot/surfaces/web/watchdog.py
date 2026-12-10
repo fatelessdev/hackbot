@@ -204,6 +204,92 @@ def _format_steer_prompt(
     return "\n".join(lines)
 
 
+def _is_gate_recently_steered(steered_gates: dict[str, float], keys: tuple[str, ...], *, now: float) -> bool:
+    return any(k in steered_gates and (now - steered_gates[k]) < GATE_DEDUP_SECONDS for k in keys)
+
+
+def _gate_fixation_new_2xx(
+    store: "HuntStore",
+    target_id: str,
+    program_id: str,
+    *,
+    host: Any,
+    method: Any,
+    path_shape: Any,
+    since_iso: str,
+    until_iso: str,
+    min_repeat: int,
+    exact_match: bool,
+    status: int | None = None,
+    body_hash: Any = None,
+) -> int | None:
+    """Return `new_2xx` count when a gate loop has no qualifying progress, else `None`."""
+    if exact_match:
+        tail_row = store.conn.execute(
+            """
+            SELECT ts FROM observations
+            WHERE target_id = ? AND ts >= ? AND ts <= ?
+              AND host = ? AND method = ? AND path_shape = ? AND status = ? AND body_hash = ?
+            ORDER BY ts DESC
+            LIMIT 1 OFFSET ?
+            """,
+            (
+                target_id,
+                since_iso,
+                until_iso,
+                host,
+                method,
+                path_shape,
+                int(status) if status is not None else 0,
+                body_hash,
+                min_repeat - 1,
+            ),
+        ).fetchone()
+    else:
+        tail_row = store.conn.execute(
+            """
+            SELECT ts FROM observations
+            WHERE target_id = ? AND ts >= ? AND ts <= ?
+              AND host = ? AND method = ? AND path_shape = ? AND status IN (401, 403, 405, 422)
+            ORDER BY ts DESC
+            LIMIT 1 OFFSET ?
+            """,
+            (
+                target_id,
+                since_iso,
+                until_iso,
+                host,
+                method,
+                path_shape,
+                min_repeat - 1,
+            ),
+        ).fetchone()
+    loop_since_iso = str(tail_row[0]) if tail_row else since_iso
+    if _has_recent_candidates_or_facts(store, target_id, program_id, since_iso=loop_since_iso, until_iso=until_iso):
+        return None
+    new_2xx = _new_2xx_endpoints_between(store, target_id, since_iso=loop_since_iso, until_iso=until_iso)
+    if new_2xx >= 2:
+        return None
+    ep_2xx = int(
+        store.conn.execute(
+            "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ? "
+            "AND host = ? AND method = ? AND path_shape = ? AND status BETWEEN 200 AND 299",
+            (target_id, loop_since_iso, until_iso, host, method, path_shape),
+        ).fetchone()[0]
+    )
+    if ep_2xx > 0:
+        return None
+    return new_2xx
+
+
+def _gate_fixation_tail_clause(new_2xx: int) -> str:
+    return (
+        "with no new findings, facts, or 2xx endpoints."
+        if new_2xx == 0
+        else f"with no new findings or facts ({new_2xx} new 2xx endpoint)."
+    )
+
+
 def evaluate_web_hunter_steer(
     store: "HuntStore",
     cfg: "HackbotConfig",
@@ -262,6 +348,35 @@ def evaluate_web_hunter_steer(
 
     steered_gates: dict[str, float] = state.setdefault("steered_gates", {})
 
+    def _emit_steer(
+        trigger: str,
+        headline: str,
+        *,
+        record_gate_keys: tuple[str, ...] = (),
+        mark_low_budget: bool = False,
+    ) -> tuple[str, str]:
+        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
+        untouched = inventory_web_surface(store, tid).get("unread") or []
+        prompt = _format_steer_prompt(
+            headline=headline,
+            elapsed_min=elapsed_s / 60.0,
+            budget_min=budget_min,
+            total_obs=total_obs,
+            cands_total=cands_total,
+            facts_total=facts_total,
+            ok_eps=ok_eps,
+            untouched=list(untouched),
+        )
+        for key in record_gate_keys:
+            steered_gates[key] = now
+        if mark_low_budget:
+            state["low_budget_steered"] = True
+        state["last_steer_ts"] = now
+        state["steer_count"] = steer_count + 1
+        state["last_checkpoint_obs"] = total_obs
+        state["last_checkpoint_ts"] = now
+        return trigger, prompt
+
     # ------------------------------------------------------------------ 1. Static-gate fixation
     fix_since_iso = _iso_from_ts(max(run_start_ts, now - FIXATION_WINDOW_SECONDS))
     fix_rows = store.conn.execute(
@@ -281,75 +396,33 @@ def evaluate_web_hunter_steer(
         base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|{row['status']}"
         ep_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|4xx"
         gate_key = f"{base_gate_key}|{row['body_hash']}"
-        if (
-            (gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS)
-            or (base_gate_key in steered_gates and (now - steered_gates[base_gate_key]) < GATE_DEDUP_SECONDS)
-            or (ep_gate_key in steered_gates and (now - steered_gates[ep_gate_key]) < GATE_DEDUP_SECONDS)
-        ):
+        if _is_gate_recently_steered(steered_gates, (gate_key, base_gate_key, ep_gate_key), now=now):
             continue
-        # Anchor progress check on the exact tail window spanning the 25 most recent identical errors
-        tail_row = store.conn.execute(
-            """
-            SELECT ts FROM observations
-            WHERE target_id = ? AND ts >= ? AND ts <= ?
-              AND host = ? AND method = ? AND path_shape = ? AND status = ? AND body_hash = ?
-            ORDER BY ts DESC
-            LIMIT 1 OFFSET ?
-            """,
+        # Anchor progress check on the exact tail window spanning the most recent identical errors
+        new_2xx = _gate_fixation_new_2xx(
+            store,
+            tid,
+            program_id,
+            host=row["host"],
+            method=row["method"],
+            path_shape=row["path_shape"],
+            since_iso=fix_since_iso,
+            until_iso=now_iso,
+            min_repeat=FIXATION_MIN_REPEAT,
+            exact_match=True,
+            status=int(row["status"]),
+            body_hash=row["body_hash"],
+        )
+        if new_2xx is None:
+            continue
+        return _emit_steer(
+            "static_gate_fixation",
             (
-                tid,
-                fix_since_iso,
-                now_iso,
-                row["host"],
-                row["method"],
-                row["path_shape"],
-                int(row["status"]),
-                row["body_hash"],
-                FIXATION_MIN_REPEAT - 1,
-            ),
-        ).fetchone()
-        loop_since_iso = str(tail_row[0]) if tail_row else fix_since_iso
-        if _has_recent_candidates_or_facts(store, tid, program_id, since_iso=loop_since_iso, until_iso=now_iso):
-            continue
-        new_2xx = _new_2xx_endpoints_between(store, tid, since_iso=loop_since_iso, until_iso=now_iso)
-        if new_2xx >= 2:
-            continue
-        ep_2xx = int(
-            store.conn.execute(
-                "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ? "
-                "AND host = ? AND method = ? AND path_shape = ? AND status BETWEEN 200 AND 299",
-                (tid, loop_since_iso, now_iso, row["host"], row["method"], row["path_shape"]),
-            ).fetchone()[0]
-        )
-        if ep_2xx > 0:
-            continue
-        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-        untouched = inventory_web_surface(store, tid).get("unread") or []
-        tail_clause = (
-            "with no new findings, facts, or 2xx endpoints."
-            if new_2xx == 0
-            else f"with no new findings or facts ({new_2xx} new 2xx endpoint)."
-        )
-        prompt = _format_steer_prompt(
-            headline=(
                 f"{row['method']} {row['path_shape']} returned identical HTTP {int(row['status'])} "
-                f"({int(row['c'])}x in the last 10m) {tail_clause}"
+                f"({int(row['c'])}x in the last 10m) {_gate_fixation_tail_clause(new_2xx)}"
             ),
-            elapsed_min=elapsed_s / 60.0,
-            budget_min=budget_min,
-            total_obs=total_obs,
-            cands_total=cands_total,
-            facts_total=facts_total,
-            ok_eps=ok_eps,
-            untouched=list(untouched),
+            record_gate_keys=(gate_key, base_gate_key),
         )
-        steered_gates[gate_key] = now
-        steered_gates[base_gate_key] = now
-        state["last_steer_ts"] = now
-        state["steer_count"] = steer_count + 1
-        state["last_checkpoint_obs"] = total_obs
-        state["last_checkpoint_ts"] = now
-        return "static_gate_fixation", prompt
 
     # ------------------------------------------------------------------ 1b. Body-hash-agnostic & combined-4xx gate fixation
     # Catches repeated 401/403/405/422 loops on the same endpoint even across varying bodies or mixed 403/422 rejections.
@@ -369,71 +442,30 @@ def evaluate_web_hunter_steer(
     for row in agnostic_rows:
         base_gate_key = f"{row['host']}|{row['method']}|{row['path_shape']}|4xx"
         gate_key = f"{base_gate_key}|*"
-        if (
-            (gate_key in steered_gates and (now - steered_gates[gate_key]) < GATE_DEDUP_SECONDS)
-            or (base_gate_key in steered_gates and (now - steered_gates[base_gate_key]) < GATE_DEDUP_SECONDS)
-        ):
+        if _is_gate_recently_steered(steered_gates, (gate_key, base_gate_key), now=now):
             continue
-        tail_row = store.conn.execute(
-            """
-            SELECT ts FROM observations
-            WHERE target_id = ? AND ts >= ? AND ts <= ?
-              AND host = ? AND method = ? AND path_shape = ? AND status IN (401, 403, 405, 422)
-            ORDER BY ts DESC
-            LIMIT 1 OFFSET ?
-            """,
+        new_2xx = _gate_fixation_new_2xx(
+            store,
+            tid,
+            program_id,
+            host=row["host"],
+            method=row["method"],
+            path_shape=row["path_shape"],
+            since_iso=fix_since_iso,
+            until_iso=now_iso,
+            min_repeat=FIXATION_AGNOSTIC_MIN_REPEAT,
+            exact_match=False,
+        )
+        if new_2xx is None:
+            continue
+        return _emit_steer(
+            "gate_status_fixation",
             (
-                tid,
-                fix_since_iso,
-                now_iso,
-                row["host"],
-                row["method"],
-                row["path_shape"],
-                FIXATION_AGNOSTIC_MIN_REPEAT - 1,
-            ),
-        ).fetchone()
-        loop_since_iso = str(tail_row[0]) if tail_row else fix_since_iso
-        if _has_recent_candidates_or_facts(store, tid, program_id, since_iso=loop_since_iso, until_iso=now_iso):
-            continue
-        new_2xx = _new_2xx_endpoints_between(store, tid, since_iso=loop_since_iso, until_iso=now_iso)
-        if new_2xx >= 2:
-            continue
-        ep_2xx = int(
-            store.conn.execute(
-                "SELECT COUNT(*) FROM observations WHERE target_id = ? AND ts >= ? AND ts <= ? "
-                "AND host = ? AND method = ? AND path_shape = ? AND status BETWEEN 200 AND 299",
-                (tid, loop_since_iso, now_iso, row["host"], row["method"], row["path_shape"]),
-            ).fetchone()[0]
-        )
-        if ep_2xx > 0:
-            continue
-        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-        untouched = inventory_web_surface(store, tid).get("unread") or []
-        tail_clause = (
-            "with no new findings, facts, or 2xx endpoints."
-            if new_2xx == 0
-            else f"with no new findings or facts ({new_2xx} new 2xx endpoint)."
-        )
-        prompt = _format_steer_prompt(
-            headline=(
                 f"{row['method']} {row['path_shape']} returned HTTP 401/403/405/422 "
-                f"({int(row['c'])}x in the last 10m) {tail_clause}"
+                f"({int(row['c'])}x in the last 10m) {_gate_fixation_tail_clause(new_2xx)}"
             ),
-            elapsed_min=elapsed_s / 60.0,
-            budget_min=budget_min,
-            total_obs=total_obs,
-            cands_total=cands_total,
-            facts_total=facts_total,
-            ok_eps=ok_eps,
-            untouched=list(untouched),
+            record_gate_keys=(gate_key, base_gate_key),
         )
-        steered_gates[gate_key] = now
-        steered_gates[base_gate_key] = now
-        state["last_steer_ts"] = now
-        state["steer_count"] = steer_count + 1
-        state["last_checkpoint_obs"] = total_obs
-        state["last_checkpoint_ts"] = now
-        return "gate_status_fixation", prompt
 
     # ------------------------------------------------------------------ 2a. Blind 403 path/object-guessing spray
     f403_since_iso = _iso_from_ts(max(run_start_ts, now - FORBIDDEN_SPRAY_WINDOW_SECONDS))
@@ -457,30 +489,17 @@ def evaluate_web_hunter_steer(
             h_403 >= FORBIDDEN_SPRAY_MIN_403S
             and h_tot > 0
             and (h_403 / h_tot) >= FORBIDDEN_SPRAY_MIN_RATIO
-            and not (f403_key in steered_gates and (now - steered_gates[f403_key]) < GATE_DEDUP_SECONDS)
+            and not _is_gate_recently_steered(steered_gates, (f403_key,), now=now)
             and not _has_recent_candidates_or_facts(store, tid, program_id, since_iso=f403_since_iso, until_iso=now_iso)
         ):
-            ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-            untouched = inventory_web_surface(store, tid).get("unread") or []
-            prompt = _format_steer_prompt(
-                headline=(
+            return _emit_steer(
+                "blind_403_spray",
+                (
                     f"{h_403}/{h_tot} requests ({int(round(100 * h_403 / h_tot))}%) to {f403_row['host']} in the last 5m "
                     f"returned HTTP 403 with no new findings or facts — stop guessing gated paths/IDs and pivot to an untested seam."
                 ),
-                elapsed_min=elapsed_s / 60.0,
-                budget_min=budget_min,
-                total_obs=total_obs,
-                cands_total=cands_total,
-                facts_total=facts_total,
-                ok_eps=ok_eps,
-                untouched=list(untouched),
+                record_gate_keys=(f403_key,),
             )
-            steered_gates[f403_key] = now
-            state["last_steer_ts"] = now
-            state["steer_count"] = steer_count + 1
-            state["last_checkpoint_obs"] = total_obs
-            state["last_checkpoint_ts"] = now
-            return "blind_403_spray", prompt
 
     # ------------------------------------------------------------------ 2. Blind 404 route-spray spiral
     spray_since_iso = _iso_from_ts(max(run_start_ts, now - SPRAY_WINDOW_SECONDS))
@@ -503,26 +522,13 @@ def evaluate_web_hunter_steer(
         and (win_404 / win_tot) >= SPRAY_MIN_RATIO
         and not _has_recent_candidates_or_facts(store, tid, program_id, since_iso=spray_since_iso, until_iso=now_iso)
     ):
-        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-        untouched = inventory_web_surface(store, tid).get("unread") or []
-        prompt = _format_steer_prompt(
-            headline=(
+        return _emit_steer(
+            "blind_404_spray",
+            (
                 f"{win_404}/{win_tot} requests ({int(round(100 * win_404 / win_tot))}%) in the last 3m "
                 f"returned 404 with no new findings or facts — avoid blind route spraying."
             ),
-            elapsed_min=elapsed_s / 60.0,
-            budget_min=budget_min,
-            total_obs=total_obs,
-            cands_total=cands_total,
-            facts_total=facts_total,
-            ok_eps=ok_eps,
-            untouched=list(untouched),
         )
-        state["last_steer_ts"] = now
-        state["steer_count"] = steer_count + 1
-        state["last_checkpoint_obs"] = total_obs
-        state["last_checkpoint_ts"] = now
-        return "blind_404_spray", prompt
 
     # ------------------------------------------------------------------ 3. Stalled progress / unfiled-findings checkpoint
     last_cp_ts = float(state.get("last_checkpoint_ts") or run_start_ts)
@@ -544,26 +550,10 @@ def evaluate_web_hunter_steer(
                     ).fetchone()[0]
                 )
                 win_min = max(1, int(round((now - cp_since_ts) / 60.0)))
-                ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-                untouched = inventory_web_surface(store, tid).get("unread") or []
-                prompt = _format_steer_prompt(
-                    headline=(
-                        f"{win_obs} requests in the last {win_min}m "
-                        f"with 0 new candidates or facts recorded."
-                    ),
-                    elapsed_min=elapsed_s / 60.0,
-                    budget_min=budget_min,
-                    total_obs=total_obs,
-                    cands_total=cands_total,
-                    facts_total=facts_total,
-                    ok_eps=ok_eps,
-                    untouched=list(untouched),
+                return _emit_steer(
+                    "stalled_progress_checkpoint",
+                    f"{win_obs} requests in the last {win_min}m with 0 new candidates or facts recorded.",
                 )
-                state["last_steer_ts"] = now
-                state["steer_count"] = steer_count + 1
-                state["last_checkpoint_obs"] = total_obs
-                state["last_checkpoint_ts"] = now
-                return "stalled_progress_checkpoint", prompt
 
     # ------------------------------------------------------------------ 4. Low-budget 0-candidate warning (once per run)
     remaining_s = (budget_min * 60.0) - elapsed_s
@@ -574,27 +564,14 @@ def evaluate_web_hunter_steer(
         and total_obs >= 20
         and not state.get("low_budget_steered")
     ):
-        ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
-        untouched = inventory_web_surface(store, tid).get("unread") or []
-        prompt = _format_steer_prompt(
-            headline=(
+        return _emit_steer(
+            "low_budget_checkpoint",
+            (
                 f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
                 f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
                 f"and file any proved finding immediately."
             ),
-            elapsed_min=elapsed_s / 60.0,
-            budget_min=budget_min,
-            total_obs=total_obs,
-            cands_total=cands_total,
-            facts_total=facts_total,
-            ok_eps=ok_eps,
-            untouched=list(untouched),
+            mark_low_budget=True,
         )
-        state["low_budget_steered"] = True
-        state["last_steer_ts"] = now
-        state["steer_count"] = steer_count + 1
-        state["last_checkpoint_obs"] = total_obs
-        state["last_checkpoint_ts"] = now
-        return "low_budget_checkpoint", prompt
 
     return None
