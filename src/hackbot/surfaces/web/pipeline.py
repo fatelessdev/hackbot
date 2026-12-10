@@ -656,24 +656,23 @@ def prepare_final_gate_candidate(
 
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
-    fg_notes = notes_path(cfg, target_id, "final_gate")
+    fg_notes = notes_path(cfg, target_id, "final_gate", run_id=str(fg_run["run_id"]))
     fg_notes.mkdir(parents=True, exist_ok=True)
     rep_file = fg_notes / f"report-{cid}.md"
     if rep_file.is_symlink():
         raise SafePathError(f"refusing to write through symlink: {rep_file}")
-    if not rep_file.is_file():
-        draft = store.get_draft(cid)
-        if draft is not None and str(draft["markdown"] or "").strip():
-            safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
-        else:
-            locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-            safe_write_text(
-                fg_notes,
-                rep_file,
-                f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
-                f"{cand['attacker_story']}\n",
-                encoding="utf-8",
-            )
+    draft = store.get_draft(cid)
+    if draft is not None and str(draft["markdown"] or "").strip():
+        safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
+    else:
+        locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+        safe_write_text(
+            fg_notes,
+            rep_file,
+            f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
+            f"{cand['attacker_story']}\n",
+            encoding="utf-8",
+        )
     staged_artifacts, proof_flows, control_flows, oob_hits = _stage_final_gate_artifacts(
         store, cfg, target_id, cid, fg_notes
     )

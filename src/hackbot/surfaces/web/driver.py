@@ -281,7 +281,14 @@ class WebSurfaceDriver:
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
@@ -343,15 +350,19 @@ class WebSurfaceDriver:
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
-        notes = str(notes_path(cfg, target_id, role))
+        notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
             out["writableRoots"] = [shared, notes]
         elif role == "chainer":
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
+        elif role == "final_gate":
+            # Stage 3 final_gate: strictly isolated per-run notes folder, zero access to hunter shared/.
+            out["readOnlyRoots"] = []
+            out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
+            # Verifier / Jury: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out

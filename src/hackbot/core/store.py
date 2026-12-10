@@ -23,7 +23,6 @@ ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
-VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
 FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
@@ -1273,9 +1272,6 @@ class HuntStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def next_queued(self, target_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM candidates WHERE target_id=? AND status='queued' ORDER BY cand_id ASC LIMIT 1", (target_id,))
-
     def open_candidates(self, target_id: str) -> int:
         row = self._one(
             "SELECT COUNT(*) AS c FROM candidates WHERE target_id=? AND status NOT IN ('closed','reported','held','unproved')",
@@ -1370,15 +1366,6 @@ class HuntStore:
     def get_draft(self, cand_id: int) -> sqlite3.Row | None:
         return self._one(
             "SELECT * FROM drafts WHERE cand_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (int(cand_id),),
-        )
-
-    def list_drafts(self, cand_id: int) -> list[sqlite3.Row]:
-        return self._all(
-            """
-            SELECT d.*, r.role FROM drafts d LEFT JOIN runs r ON r.run_id = d.run_id
-            WHERE d.cand_id=? ORDER BY d.created_at ASC, d.rowid ASC
-            """,
             (int(cand_id),),
         )
 
@@ -1775,6 +1762,8 @@ class HuntStore:
         if steer_runs and sess_root is not None and Path(sess_root).is_dir():
             seen_steers: set[str] = set()
             for ar in steer_runs:
+                if str(ar["role"] or "") == "final_gate":
+                    continue
                 sid = str(ar["session_id"] or "").strip()
                 if not sid:
                     continue
@@ -2098,11 +2087,6 @@ class HuntStore:
         )
         self.conn.commit()
 
-    def supersede_fact(self, old_fact_id: str, new_fact: Fact) -> None:
-        self.insert_fact(new_fact)
-        self.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (new_fact.fact_id, old_fact_id))
-        self.conn.commit()
-
     def search_facts(self, query: str, *, program_id: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
         q = (query or "").strip()
         if not q or q == "*":
@@ -2313,6 +2297,36 @@ class HuntStore:
         entry = {"ts": utc_now_iso(), "kind": event_kind, **payload}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
+
+    def count_frontier_restarts(self, target_id: str, role: str, cand_id: int | None = None) -> int:
+        """Count prior `frontier_restarted` events matching `(target_id, role)` and optional `cand_id`."""
+        path = self.config.events_log_path
+        if not path.is_file():
+            return 0
+        count = 0
+        want_cand = int(cand_id) if cand_id is not None else None
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            ev = safe_json_loads(line, None)
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("kind") != "frontier_restarted":
+                continue
+            if str(ev.get("target_id") or "") != target_id or str(ev.get("role") or "") != role:
+                continue
+            if want_cand is not None:
+                raw_cid = ev.get("cand_id")
+                if raw_cid is None:
+                    continue
+                try:
+                    if int(raw_cid) != want_cand:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            count += 1
+        return count
 
     def candidate_dir(self, cand_id: int) -> Path:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""
