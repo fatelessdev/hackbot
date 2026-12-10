@@ -823,12 +823,12 @@ class GatewayHandler(V7Ops):
         endpoint_429 = False
         if rate_waf == "waf_freeze":
             is_waf = True
-            self._record_waf_freeze(prog, target_id, hop_host, status)
+            self._record_waf_freeze(prog, target_id, hop_host, status, run_id=str(run["run_id"]) if run and run["run_id"] else None)
         elif rate_waf == "endpoint_429":
             ep_outcome, _until = self.guard.trigger_endpoint_429(hop_host, canonical_path_shape(cur_url))
             if ep_outcome == "waf_freeze":
                 is_waf = True
-                self._record_waf_freeze(prog, target_id, hop_host, status)
+                self._record_waf_freeze(prog, target_id, hop_host, status, run_id=str(run["run_id"]) if run and run["run_id"] else None)
             else:
                 endpoint_429 = True
                 self.store.append_event("endpoint_429_cooldown", {"target_id": target_id, "host": hop_host, "path_shape": canonical_path_shape(cur_url)})
@@ -921,6 +921,7 @@ class GatewayHandler(V7Ops):
             entities_json=safe_json_dumps(ent_payload),
             scope_status="in_scope",
             unreliable=1 if is_waf else 0,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
         self.store.insert_observation(obs)
         # Add-On A (T4.3): passive 0-token multi-step workflow stitching on 2xx state-changing requests.
@@ -960,7 +961,16 @@ class GatewayHandler(V7Ops):
             receipt.setdefault("signals", []).append(f"SESSION_EXPIRED:{actor}")
         return receipt
 
-    def _record_waf_freeze(self, prog: dict[str, Any], target_id: str, host: str, status: int, *, source: str = "http") -> None:
+    def _record_waf_freeze(
+        self,
+        prog: dict[str, Any],
+        target_id: str,
+        host: str,
+        status: int,
+        *,
+        source: str = "http",
+        run_id: str | None = None,
+    ) -> None:
         self.guard.trigger_waf_freeze(host)
         self.store.insert_fact(
             Fact(
@@ -970,6 +980,7 @@ class GatewayHandler(V7Ops):
                 fact_kind="waf",
                 summary=f"HTTP {status} rate/WAF block on {host} ({source}); host frozen for {self.config.waf_freeze_seconds}s",
                 created_at=utc_now_iso(),
+                run_id=run_id,
             )
         )
         self.store.append_event("waf_freeze", {"host": host, "status": status, "target_id": target_id, "source": source})
@@ -1791,6 +1802,7 @@ class GatewayHandler(V7Ops):
                 summary=summary_text,
                 proof_flow_id=payload.get("proof_flow_id"),
                 created_at=utc_now_iso(),
+                run_id=str(run["run_id"]) if run and run["run_id"] else None,
             )
             self.store.insert_fact(fact)
             return {"ok": True, "fact_id": fact.fact_id}

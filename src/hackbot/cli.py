@@ -697,6 +697,9 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     if args.actor:
         headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
         headers["X-HB-Actor"] = str(args.actor).strip()
+    env_run_id = os.environ.get("HB_RUN_ID", "").strip()
+    if env_run_id and not any(k.lower() == "x-hb-run-id" for k in headers):
+        headers["X-HB-Run-Id"] = env_run_id
 
     body_sources = sum(
         bool(x)

@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS runs (
     queued_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    watchdog_state_json TEXT,
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
@@ -141,7 +142,8 @@ CREATE TABLE IF NOT EXISTS observations (
     flow_file_ref TEXT NOT NULL,
     entities_json TEXT NOT NULL DEFAULT '{}',
     scope_status TEXT NOT NULL,
-    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1))
+    unreliable INTEGER NOT NULL DEFAULT 0 CHECK (unreliable IN (0,1)),
+    run_id TEXT REFERENCES runs(run_id)
 );
 
 CREATE TABLE IF NOT EXISTS actor_objects (
@@ -166,7 +168,8 @@ CREATE TABLE IF NOT EXISTS facts (
     summary TEXT NOT NULL,
     proof_flow_id TEXT REFERENCES observations(flow_id),
     superseded_by TEXT REFERENCES facts(fact_id),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    run_id TEXT REFERENCES runs(run_id)
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -453,6 +456,7 @@ class HuntStore:
         self._upgrade_candidates_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
+        self._ensure_migration_indexes()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -473,6 +477,13 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("watchdog_state_json", "TEXT"),
+            ],
+            "observations": [
+                ("run_id", "TEXT REFERENCES runs(run_id)"),
+            ],
+            "facts": [
+                ("run_id", "TEXT REFERENCES runs(run_id)"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -515,7 +526,8 @@ class HuntStore:
                     summary TEXT NOT NULL,
                     proof_flow_id TEXT REFERENCES observations(flow_id),
                     superseded_by TEXT REFERENCES facts(fact_id),
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    run_id TEXT REFERENCES runs(run_id)
                 );
                 INSERT INTO facts__v8_kinds SELECT * FROM facts;
                 DROP TABLE facts;
@@ -540,6 +552,11 @@ class HuntStore:
             )
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _ensure_migration_indexes(self) -> None:
+        """Create indexes on migrated columns after `_add_columns` and table rebuilds."""
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_target_run_ts ON observations(target_id, run_id, ts)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_target_run_ts ON facts(target_id, run_id, created_at)")
 
     def _upgrade_candidates_status_constraint(self) -> None:
         """Rebuild legacy `candidates` tables missing `'held'` in the status CHECK constraint."""
@@ -796,12 +813,12 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, watchdog_state_json, status, last_progress_at, started_at, ended_at
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :watchdog_state_json, :status, :last_progress_at, :started_at, :ended_at
             )
             """,
             asdict(r),
@@ -849,6 +866,12 @@ class HuntStore:
         vals.append(run_id)
         self.conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE run_id=?", vals)
         self.conn.commit()
+
+    def set_run_watchdog_state(self, run_id: str, state: dict[str, Any]) -> None:
+        """Atomically persist the run-scoped watchdog state machine JSON into `runs.watchdog_state_json`."""
+        payload = safe_json_dumps(state)
+        with self.conn:
+            self.conn.execute("UPDATE runs SET watchdog_state_json=? WHERE run_id=?", (payload, run_id))
 
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
@@ -1617,11 +1640,11 @@ class HuntStore:
             INSERT INTO observations(
                 flow_id, ts, target_id, actor_profile, host, method, path_shape,
                 status, content_type, body_hash, body_len, flow_file_ref,
-                entities_json, scope_status, unreliable
+                entities_json, scope_status, unreliable, run_id
             ) VALUES (
                 :flow_id, :ts, :target_id, :actor_profile, :host, :method, :path_shape,
                 :status, :content_type, :body_hash, :body_len, :flow_file_ref,
-                :entities_json, :scope_status, :unreliable
+                :entities_json, :scope_status, :unreliable, :run_id
             )
             """,
             asdict(obs),
@@ -1671,10 +1694,10 @@ class HuntStore:
             """
             INSERT INTO facts(
                 fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                proof_flow_id, superseded_by, created_at
+                proof_flow_id, superseded_by, created_at, run_id
             ) VALUES (
                 :fact_id, :program_id, :target_id, :commit_sha, :fact_kind, :summary,
-                :proof_flow_id, :superseded_by, :created_at
+                :proof_flow_id, :superseded_by, :created_at, :run_id
             )
             """,
             asdict(fact),

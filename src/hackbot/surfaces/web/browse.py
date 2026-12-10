@@ -726,7 +726,15 @@ class BrowserABroker:
         self.config = config or store.config
         self.driver: BrowserDriverProtocol = driver if driver is not None else AgentBrowserDriver(binary=self.config.agent_browser_bin)
 
-    def _persist_flow(self, target_id: str, actor: str, flow: dict[str, Any], scope_checker: ScopeChecker) -> str | None:
+    def _persist_flow(
+        self,
+        target_id: str,
+        actor: str,
+        flow: dict[str, Any],
+        scope_checker: ScopeChecker,
+        *,
+        run_id: str | None = None,
+    ) -> str | None:
         f_url = str(flow.get("url") or "").strip()
         if not f_url or _is_metadata_or_link_local(f_url):
             return None
@@ -755,6 +763,7 @@ class BrowserABroker:
             entities_json=safe_json_dumps(flow.get("entities", {})),
             scope_status="in_scope",
             unreliable=0,
+            run_id=run_id,
         )
         self.store.insert_observation(obs)
         return flow_id
@@ -771,6 +780,7 @@ class BrowserABroker:
         required_headers: dict[str, str] | None = None,
         allow_local_fixture_scope: bool = False,
         dns_resolver: Any = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         if args.get("url"):
             url_str = str(args["url"])
@@ -808,7 +818,7 @@ class BrowserABroker:
         if isinstance(raw.get("har_data"), dict):
             raw_flows.extend(parse_har_entries(raw["har_data"], scope_checker))
         for flow in raw_flows:
-            fid = self._persist_flow(target_id, actor, flow, scope_checker)
+            fid = self._persist_flow(target_id, actor, flow, scope_checker, run_id=run_id)
             if fid:
                 flow_ids.append(fid)
 

@@ -66,6 +66,7 @@ class Run:
     queued_at: str | None = None
     nudge_count: int = 0
     retry_count: int = 0
+    watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
 
@@ -100,6 +101,7 @@ class Observation:
     content_type: str | None = None
     entities_json: str = "{}"
     unreliable: int = 0
+    run_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -127,6 +129,7 @@ class Fact:
     commit_sha: str | None = None
     proof_flow_id: str | None = None
     superseded_by: str | None = None
+    run_id: str | None = None
 
 
 import re
