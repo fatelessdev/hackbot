@@ -559,8 +559,6 @@ class WebScopeProxy:
         return proxy_env_vars(self.url, self.ca_bundle, allow_local_fixture_scope=self.allow_local_fixture_scope)
 
     async def start(self) -> dict[str, Any]:
-        import shutil
-
         self._client = httpx.AsyncClient(
             verify=self.upstream_verify_tls,
             follow_redirects=False,
@@ -602,9 +600,9 @@ class WebScopeProxy:
             raise
         # Copy CA bundle into `<shared>/proxy-ca-bundle.pem` (always visible inside sandbox writableRoots)
         # and persist `proxy.json` so `WebSurfaceDriver.role_sandbox()` passes proxyUrl/proxyCaFile to v8 droid.
-        shared_ca = self.shared_folder / "proxy-ca-bundle.pem"
-        shutil.copyfile(self.ca_bundle, shared_ca)
-        os.chmod(shared_ca, 0o644)
+        from hackbot.core.paths import safe_copy_file, safe_write_text
+
+        shared_ca = safe_copy_file(self.shared_folder, self.ca_bundle, self.shared_folder / "proxy-ca-bundle.pem", mode=0o644)
         info = {
             "ok": True,
             "target_id": self.target_id,
@@ -616,7 +614,7 @@ class WebScopeProxy:
             "allow_local_fixture_scope": self.allow_local_fixture_scope,
             "started_at": utc_now_iso(),
         }
-        proxy_state_path(self.shared_folder).write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
+        safe_write_text(self.shared_folder, proxy_state_path(self.shared_folder), json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
         self.store.append_event(
             "web_proxy_started",
             {"target_id": self.target_id, "proxy_url": self.url, "control_socket": str(self.control_socket_path), "pid": os.getpid()},
