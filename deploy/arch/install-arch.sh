@@ -124,8 +124,15 @@ for f in forge cast anvil chisel; do
   [ -x "$HOME/.foundry/bin/$f" ] && install -m755 "$HOME/.foundry/bin/$f" "${HB_TOOLS}/bin/$f"
 done
 # v8 Pruned Web/Decompilation Toolkit (nuclei & webcrack STAY DROPPED)
-if [ -x "$HOME/Projects/daemon/droid/src/generated/agent-browser/agent-browser" ]; then
-  install -m755 "$HOME/Projects/daemon/droid/src/generated/agent-browser/agent-browser" "${HB_TOOLS}/bin/agent-browser"
+AGENT_BROWSER_SRC="${AGENT_BROWSER_BIN:-}"
+if [ -z "${AGENT_BROWSER_SRC}" ] || [ ! -x "${AGENT_BROWSER_SRC}" ]; then
+  AGENT_BROWSER_SRC="$(command -v agent-browser 2>/dev/null || true)"
+fi
+if [ -z "${AGENT_BROWSER_SRC}" ] || [ ! -x "${AGENT_BROWSER_SRC}" ]; then
+  AGENT_BROWSER_SRC="$HOME/Projects/daemon/droid/src/generated/agent-browser/agent-browser"
+fi
+if [ -x "${AGENT_BROWSER_SRC}" ] && [ "$(readlink -f "${AGENT_BROWSER_SRC}")" != "$(readlink -f "${HB_TOOLS}/bin/agent-browser" 2>/dev/null || echo "${HB_TOOLS}/bin/agent-browser")" ]; then
+  install -m755 "${AGENT_BROWSER_SRC}" "${HB_TOOLS}/bin/agent-browser"
 fi
 if command -v go >/dev/null 2>&1; then
   GOBIN="${HB_TOOLS}/bin" go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest
@@ -141,7 +148,6 @@ if command -v npm >/dev/null 2>&1; then
     ln -sfn "${HB_TOOLS}/bin/ast-grep" "${HB_TOOLS}/bin/sg"
   fi
 fi
-"${REPO_ROOT}/.venv/bin/python" -m pip install -q pyjwt cryptography blackboxprotobuf socksio
 # rustup is one binary that acts as cargo, rustc, ... by the name it's called with.
 install -m755 "$HOME/.cargo/bin/rustup" "${HB_TOOLS}/bin/rustup"
 for p in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver rust-gdb rust-lldb; do

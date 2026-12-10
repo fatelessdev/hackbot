@@ -133,12 +133,6 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     if frozen > 0:
         return {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen}
 
-    now = time.monotonic()
-    last = handler._race_cooldown.get(host)
-    if last is not None and now - last < MIN_COOLDOWN_S:
-        return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
-    handler._race_cooldown[host] = now
-
     # Auto-infer JSON Content-Type when caller passes a JSON object/array body without explicit Content-Type
     if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
         if not any(k.lower() == "content-type" for k in extra_headers):
@@ -147,6 +141,12 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     headers, expired = handler.assemble_session_headers(prog, target_id, actor, extra_headers)
     if expired:
         return {"ok": False, "error": expired}
+
+    now = time.monotonic()
+    last = handler._race_cooldown.get(host)
+    if last is not None and now - last < MIN_COOLDOWN_S:
+        return {"ok": False, "error": "race_cooldown", "retry_after_s": round(MIN_COOLDOWN_S - (now - last), 2)}
+    handler._race_cooldown[host] = now
 
     transport = handler.async_http_transport
     starts: list[float] = []
@@ -192,6 +192,13 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
                     return True
         return False
 
+    from hackbot.gateway.server import classify_rate_or_waf
+
+    run_id = str(run["run_id"]) if run and run["run_id"] else None
+    path_shape = canonical_path_shape(url)
+    waf_freeze_recorded = False
+    endpoint_429_recorded = False
+
     results: list[dict[str, Any]] = []
     success_body_hashes: set[str] = set()
     substantive_success = 0
@@ -201,6 +208,30 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             continue
         status = int(resp.get("status", 0))
         rbody = str(resp.get("body", ""))
+        resp_headers = dict(resp.get("headers") or {})
+        rate_waf = classify_rate_or_waf(status, rbody, resp_headers)
+        resp_is_waf = False
+        if rate_waf == "waf_freeze":
+            resp_is_waf = True
+            if not waf_freeze_recorded:
+                waf_freeze_recorded = True
+                handler._record_waf_freeze(prog, target_id, host, status, source="race", run_id=run_id)
+        elif rate_waf == "endpoint_429":
+            if not endpoint_429_recorded:
+                endpoint_429_recorded = True
+                ep_outcome, _until = handler.guard.trigger_endpoint_429(host, path_shape)
+                if ep_outcome == "waf_freeze":
+                    resp_is_waf = True
+                    if not waf_freeze_recorded:
+                        waf_freeze_recorded = True
+                        handler._record_waf_freeze(prog, target_id, host, status, source="race", run_id=run_id)
+                else:
+                    handler.store.append_event(
+                        "endpoint_429_cooldown",
+                        {"target_id": target_id, "host": host, "path_shape": path_shape, "via": "race"},
+                    )
+            elif waf_freeze_recorded:
+                resp_is_waf = True
         bhash = sha256_text(rbody)[:16]
         if 200 <= status < 300:
             success_body_hashes.add(bhash)
@@ -217,7 +248,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             body,
             resp,
             burst_meta=burst_meta,
-            run_id=str(run["run_id"]) if run and run["run_id"] else None,
+            run_id=run_id,
+            unreliable=1 if resp_is_waf else 0,
         )
         results.append(
             {
@@ -352,6 +384,7 @@ def _persist_race_flow(
     *,
     burst_meta: dict[str, Any] | None = None,
     run_id: str | None = None,
+    unreliable: int = 0,
 ) -> str:
     flow_id = new_ulid("flow_")
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
@@ -390,7 +423,7 @@ def _persist_race_flow(
             flow_file_ref=str(flow_path),
             entities_json=safe_json_dumps(meta),
             scope_status="in_scope",
-            unreliable=0,
+            unreliable=unreliable,
             run_id=run_id,
         )
     )

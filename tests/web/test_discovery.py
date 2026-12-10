@@ -82,13 +82,14 @@ def test_prefixed_id_re_normalization_and_schema_reuse(store: HuntStore) -> None
     assert PREFIXED_ID_RE.sub("{id}", "/api/v1/tok_abcdef") == "/api/v1/{id}"
 
     tid = _seed_target(store, "tgt_schema_norm")
-    _add_obs(store, tid, "f_s1", path_shape="/api/invoices/inv_01", body_hash="h1")
-    _add_obs(store, tid, "f_s2", path_shape="/api/invoices/inv_02", body_hash="h2")
+    _add_obs(store, tid, "f_s1", path_shape="/api/invoices/101", body_hash="h1")
+    _add_obs(store, tid, "f_s2", path_shape="/api/invoices/102", body_hash="h2")
     _add_obs(store, tid, "f_s3", path_shape="/api/customers/cus_9f8a7b6c", body_hash="h3")
     openapi = learn_openapi_from_observations(store, tid, handle="disc")
-    assert "/api/invoices/{id}" in openapi["paths"]
-    assert "/api/customers/{id}" in openapi["paths"]
-    assert "/api/invoices/inv_01" not in openapi["paths"]
+    assert "/api/invoices/:num" in openapi["paths"]
+    assert "/api/customers/:id" in openapi["paths"]
+    assert "/api/invoices/101" not in openapi["paths"]
+    assert "/api/customers/cus_9f8a7b6c" not in openapi["paths"]
 
 
 def test_query_spa_catchall_hashes_unbounded_and_bounded(store: HuntStore) -> None:

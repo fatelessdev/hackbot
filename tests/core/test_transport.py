@@ -375,7 +375,7 @@ def test_socksio_declared_in_pyproject_and_install_arch() -> None:
     assert "socksio>=1.0" in pyproject
 
     install_sh = (repo_root / "deploy" / "arch" / "install-arch.sh").read_text(encoding="utf-8")
+    assert 'install -e "${REPO_ROOT}[browser]"' in install_sh
     assert "semgrep slither-analyzer solc-select socksio" in install_sh
-    assert "pyjwt cryptography blackboxprotobuf socksio" in install_sh
     assert "scripts/build-hb-zipapp.sh" in install_sh
 

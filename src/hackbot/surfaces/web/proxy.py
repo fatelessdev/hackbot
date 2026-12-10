@@ -693,11 +693,12 @@ class WebScopeProxy:
         allow_local_fixture_scope: bool = False,
         dns_resolver: Callable[..., list[Any]] | None = None,
         upstream_transport: UpstreamTransportConfig | None = None,
-        notifier: Callable[[str, dict[str, Any]], None] | None = None,
+        notifier: Callable[[str, dict[str, Any]], Any] | None = None,
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
     ) -> None:
-        from hackbot.gateway.server import RateAndWafGuard, send_discord_webhook
+        from hackbot.core.notify import dispatch_webhooks
+        from hackbot.gateway.server import RateAndWafGuard
 
         self.store = store
         self.cfg = cfg
@@ -710,8 +711,8 @@ class WebScopeProxy:
         self.upstream_transport: UpstreamTransportConfig = (
             upstream_transport if upstream_transport is not None else cfg.upstream_transport()
         )
-        self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (
-            lambda title, detail: send_discord_webhook(cfg.discord_webhook_url, title, detail)
+        self.notifier: Callable[[str, dict[str, Any]], Any] = notifier or (
+            lambda title, detail: dispatch_webhooks(cfg, title, detail, store=store)
         )
         self.stream_idle_timeout_s = max(0.05, float(stream_idle_timeout_s))
 
@@ -1281,16 +1282,14 @@ class WebScopeProxy:
         req_headers: dict[str, str],
         req_body: bytes,
         status: int,
-        resp_headers: dict[str, str],
+        resp_headers: dict[str, Any],
         resp_body: bytes,
         auth_override: bool = False,
         run_id: str | None = None,
         flow_id: str | None = None,
         extra_flow_fields: dict[str, Any] | None = None,
+        unreliable: int = 0,
     ) -> tuple[str, list[str], dict[str, list[str]] | None]:
-        flow_id = flow_id or new_ulid("flow_")
-        self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
         from hackbot.surfaces.web import ops as web_ops
 
         def _maybe_b64(raw: bytes, content_type: str) -> str | None:
@@ -1306,10 +1305,31 @@ class WebScopeProxy:
 
         body_text = resp_body.decode("utf-8", errors="replace")
         req_text = req_body.decode("utf-8", errors="replace") if req_body else None
-        req_ct = str(req_headers.get("content-type") or req_headers.get("Content-Type") or "")
-        ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        req_ct = web_ops._hdr_lookup(req_headers, "content-type") or ""
+        ct = web_ops._hdr_lookup(resp_headers, "content-type") or ""
         req_b64 = _maybe_b64(req_body, req_ct)
         resp_b64 = _maybe_b64(resp_body, ct)
+        pu = urlparse(url)
+        is_binary = web_ops.is_binary_response(ct, resp_body)
+        delta: dict[str, list[str]] | None = None
+        req_path = pu.path or "/"
+        if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
+            exact_key = ((pu.hostname or "").lower(), "GET", req_path)
+            cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
+            base = self._path_baselines.get(exact_key)
+            if base is None:
+                if len(self._path_baselines) < 256 and (cur_units or cur_links):
+                    self._path_baselines[exact_key] = (
+                        {tpl for tpl, _ in cur_units},
+                        {tpl for tpl, _ in cur_links},
+                    )
+            else:
+                delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links, mutate_baseline=True)
+        extra_entities: dict[str, Any] = {}
+        if auth_override:
+            extra_entities["auth_override"] = True
+        if delta:
+            extra_entities["delta"] = delta
         flow_doc: dict[str, Any] = {
             "actor": actor,
             "via": "web_proxy",
@@ -1328,84 +1348,31 @@ class WebScopeProxy:
             flow_doc["response_body_b64"] = resp_b64
         if extra_flow_fields:
             flow_doc.update(extra_flow_fields)
-        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
-            gz.write(json.dumps(flow_doc, ensure_ascii=True))
-        pu = urlparse(url)
-        is_binary = web_ops.is_binary_response(ct, resp_body)
-        resp_artifacts = [] if is_binary else web_ops.extract_response_artifacts(status, resp_headers, body_text, ct)
-        auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]
-        markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
-        body_hash = sha256_text(body_text)[:16]
-        auto_sigs = web_ops.compute_auto_signals(
+        persisted = web_ops.persist_observation(
             self.store,
+            self.cfg.flows_dir,
             target_id=self.target_id,
             actor=actor,
             method=method,
             url=url,
             req_headers=req_headers,
+            req_body=req_text,
             status=status,
             resp_headers=resp_headers,
             resp_body=body_text,
-            body_hash=body_hash,
-        )
-        for sig in auto_sigs:
-            if sig == "CSWSH_ORIGIN_ACCEPTED" or sig.startswith("CANARY_LEAK:"):
-                if sig not in markers:
-                    markers.append(sig)
-        if not is_binary:
-            for csig in web_ops.compute_cache_signals(
-                actor=actor,
-                method=method,
-                url=url,
-                req_headers=req_headers,
-                status=status,
-                resp_headers=resp_headers,
-                resp_body=body_text,
-            ):
-                if csig not in markers:
-                    markers.append(csig)
-        cache_hdrs = web_ops.extract_cache_headers(resp_headers) if web_ops.has_caching_evidence(resp_headers) else {}
-        delta: dict[str, list[str]] | None = None
-        req_path = pu.path or "/"
-        if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
-            exact_key = ((pu.hostname or "").lower(), "GET", req_path)
-            cur_units, cur_links = web_ops.extract_semantic_units(body_text, ct)
-            base = self._path_baselines.get(exact_key)
-            if base is None:
-                if len(self._path_baselines) < 256 and (cur_units or cur_links):
-                    self._path_baselines[exact_key] = (
-                        {tpl for tpl, _ in cur_units},
-                        {tpl for tpl, _ in cur_links},
-                    )
-            else:
-                delta = web_ops.compute_response_delta(base[0], base[1], cur_units, cur_links, mutate_baseline=True)
-        entities_obj: dict[str, Any] = {"auto_ids": auto_ids}
-        if auth_override:
-            entities_obj["auth_override"] = True
-        if markers:
-            entities_obj["signals"] = markers
-        if cache_hdrs:
-            entities_obj["cache_headers"] = cache_hdrs
-        if delta:
-            entities_obj["delta"] = delta
-        obs = Observation(
-            flow_id=flow_id,
-            ts=utc_now_iso(),
-            target_id=self.target_id,
-            actor_profile=actor,
-            host=(pu.hostname or "").lower(),
-            method=method,
-            path_shape=canonical_path_shape(pu.path or "/"),
-            status=status,
             content_type=ct,
-            body_hash=body_hash,
-            body_len=len(resp_body),
-            entities_json=json.dumps(entities_obj, ensure_ascii=True),
-            flow_file_ref=str(fpath),
-            scope_status="in_scope",
+            raw_resp_bytes=resp_body,
+            flow_payload=flow_doc,
+            extra_entities=extra_entities,
+            unreliable=unreliable,
+            stitch_workflow=True,
+            flow_id=flow_id,
             run_id=run_id,
         )
-        self.store.insert_observation(obs)
+        flow_id = str(persisted["flow_id"])
+        auto_ids = persisted["auto_ids"]
+        signals = list(persisted["signals"])
+        obs = persisted["observation"]
         # Passively harvest resource IDs returned in named authenticated 2xx JSON responses into `actor_objects`
         # (excluding `unauth`, unattributed `direct`, manual `auth_override`, and ephemeral `auth_*` sessions) so `hb obj list` and `fk-graft` stay clean.
         if (
@@ -1455,28 +1422,7 @@ class WebScopeProxy:
                         added_here += 1
             except Exception:
                 pass
-        # Passively stitch cross-actor dataflow provenance DAGs from native proxy traffic (Add-On A).
-        if method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
-            try:
-                from hackbot.surfaces.web import workflow as wf_mod
-
-                wf_mod.record_step_and_stitch(
-                    self.store,
-                    target_id=self.target_id,
-                    actor=actor,
-                    method=method,
-                    status=status,
-                    url=url,
-                    request_body=req_text,
-                    flow_id=flow_id,
-                    path_shape=obs.path_shape,
-                    request_headers=req_headers,
-                    resp_headers=resp_headers,
-                    auto_ids=resp_artifacts,
-                )
-            except Exception:
-                pass
-        return flow_id, markers, delta
+        return flow_id, signals, delta
 
     async def _forward_http(
         self,
@@ -1673,21 +1619,53 @@ class WebScopeProxy:
 
         orig_ce = resp_headers_obj.get("content-encoding", "").strip()
         resp_body, decoded_ok = _ensure_decoded_body(raw_content[:_MAX_BODY_BYTES], orig_ce)
-        resp_hdrs = {}
-        for k, v in resp_headers_obj.items():
+        resp_hdrs: dict[str, str | list[str]] = {}
+        hdr_keys_by_low: dict[str, str] = {}
+        for k, v in resp_headers_obj.multi_items():
             low = k.lower()
             if decoded_ok and low in ("content-encoding", "transfer-encoding"):
                 continue
-            resp_hdrs[k] = v
+            existing_key = hdr_keys_by_low.get(low)
+            if existing_key is None:
+                hdr_keys_by_low[low] = k
+                resp_hdrs[k] = v
+            else:
+                cur = resp_hdrs[existing_key]
+                if isinstance(cur, list):
+                    cur.append(v)
+                else:
+                    resp_hdrs[existing_key] = [cur, v]
         if orig_ce and decoded_ok:
             resp_hdrs["X-HB-Upstream-Content-Encoding"] = orig_ce
 
+        req_run_id = self._resolve_request_run_id(headers)
+
         # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=2 distinct 429 paths in 60s)
+        from hackbot.core.models import Fact
         from hackbot.gateway.server import classify_rate_or_waf
 
+        def _record_proxy_waf_fact(waf_status: int) -> None:
+            self.store.insert_fact(
+                Fact(
+                    fact_id=new_ulid("fact_"),
+                    program_id=str(self.program["program_id"]),
+                    target_id=self.target_id,
+                    fact_kind="waf",
+                    summary=(
+                        f"HTTP {waf_status} rate/WAF block on {host} (proxy); "
+                        f"host frozen for {self.cfg.waf_freeze_seconds}s"
+                    ),
+                    created_at=utc_now_iso(),
+                    run_id=req_run_id,
+                )
+            )
+
+        is_waf = False
         rate_waf = classify_rate_or_waf(status, resp_body.decode("utf-8", errors="replace"), resp_hdrs)
         if rate_waf == "waf_freeze":
+            is_waf = True
             self.guard.trigger_waf_freeze(host)
+            _record_proxy_waf_fact(status)
             self._record_waf_freeze(host, status, reason=f"HTTP {status} WAF block on {host} ({path_shape})")
         elif rate_waf == "endpoint_429":
             ra_raw = resp_headers_obj.get("retry-after", "").strip()
@@ -1696,7 +1674,20 @@ class WebScopeProxy:
                 ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
             ep_outcome, _until = self.guard.trigger_endpoint_429(host, path_shape, cooldown_s=ep_cooldown)
             if ep_outcome == "waf_freeze":
+                is_waf = True
+                _record_proxy_waf_fact(status)
                 self._record_waf_freeze(host, status, reason=f"HTTP {status} multi-endpoint 429 escalation on {host} ({path_shape})")
+            else:
+                self.store.append_event(
+                    "endpoint_429_cooldown",
+                    {
+                        "target_id": self.target_id,
+                        "host": host,
+                        "path_shape": path_shape,
+                        "status": status,
+                        "via": "proxy",
+                    },
+                )
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
@@ -1739,7 +1730,6 @@ class WebScopeProxy:
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
-        req_run_id = self._resolve_request_run_id(headers)
         flow_id, markers, delta = self._persist_flow(
             actor=actor,
             method=method,
@@ -1751,6 +1741,7 @@ class WebScopeProxy:
             resp_body=resp_body,
             auth_override=has_auth_override,
             run_id=req_run_id,
+            unreliable=1 if is_waf else 0,
         )
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!
@@ -1759,7 +1750,13 @@ class WebScopeProxy:
             extra_out.append(("X-HB-Note", "stripped_manual_auth_for_unauth_actor"))
         if markers:
             extra_out.append(("X-HB-Signals", ", ".join(markers[:4])))
-            new_markers = [m for m in markers if m not in self._seen_signals]
+            # Preserve Turn 56 noise guard: SAME_BODY_AS_OWNER is a low-precision informational hint
+            # (fires on identical public/error pages across actors) and must not spam X-HB-New-Signal.
+            new_markers = [
+                m
+                for m in markers
+                if not m.startswith("SAME_BODY_AS_OWNER:") and m not in self._seen_signals
+            ]
             if new_markers:
                 self._seen_signals.update(new_markers)
                 extra_out.append(("X-HB-New-Signal", ", ".join(new_markers[:3])))
@@ -1775,7 +1772,7 @@ class WebScopeProxy:
             if delta_hdr:
                 extra_out.append(("X-HB-Delta", delta_hdr))
         if status in (401, 403, 405, 422):
-            body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))[:16]
+            body_hash = sha256_text(resp_body.decode("utf-8", errors="replace"))
             now_m = time.monotonic()
             adv_key = (host, method, path_shape, status, body_hash)
             dq = self._repeat_err_window.setdefault(adv_key, collections.deque())

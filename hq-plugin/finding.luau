@@ -9,6 +9,8 @@ local Badge = require("@ds/badge").Badge
 local Button = require("@ds/button")
 local EmptyState = require("@ds/empty_state")
 local Settings = require("@ds/settings")
+local TextArea = require("@ds/text_area")
+local TextField = require("@ds/text_field")
 local status = require("@ds/status")
 
 return function(zeron: any, hb: any, P: any): any
@@ -106,6 +108,9 @@ return function(zeron: any, hb: any, P: any): any
 		local busy = ui.use_state(nil :: string?)
 		local asking = ui.use_state(false)
 		local filing = ui.use_state(false)
+		local editing = ui.use_state(false)
+		local edit_title = ui.use_state("")
+		local edit_md = ui.use_state("")
 		local exporting = ui.use_state(false)
 		local confirming_retry = ui.use_state(false)
 		local function load()
@@ -234,8 +239,63 @@ return function(zeron: any, hb: any, P: any): any
 							`Written by {r.by}`,
 							if r.self_proved then "agents 2 and 3 couldn't prove it; agent 4 did" else nil,
 						} :: any,
+						trail = if r.operator ~= "submitted" and r.operator ~= "auto_submitted_neon"
+							then Button {
+								"Edit",
+								id = "hackbot-hq-edit-report",
+								tone = "ghost",
+								size = "sm",
+								on_click = function()
+									if editing:peek() then
+										editing:set(false)
+									else
+										edit_title:set(r.title or "")
+										edit_md:set(r.markdown or "")
+										editing:set(true)
+									end
+								end,
+							}
+							else nil,
 						Settings.Group {
-							ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
+							ui.switch(function(): string
+								return if editing:get() then "edit" else "view"
+							end, {
+								view = ui.column { w_full = true, px = "$space.4", py = "$space.3", Text { r.markdown, style = "body", tone = "secondary", wrap = true } },
+								edit = ui.column {
+									w_full = true,
+									gap = "$space.3",
+									px = "$space.4",
+									py = "$space.3",
+									TextField { id = "hackbot-hq-edit-title", value = edit_title, label = "Title", w_full = true },
+									TextArea { id = "hackbot-hq-edit-markdown", value = edit_md, placeholder = "Report markdown", rows = 10, w_full = true },
+									ui.row {
+										gap = "$space.2",
+										Button {
+											"Save",
+											id = "hackbot-hq-edit-save",
+											tone = "primary",
+											size = "sm",
+											busy = is_busy("edit-report"),
+											on_click = function()
+												if string.match(edit_title:peek(), "%S") and string.match(edit_md:peek(), "%S") then
+													act({ "hq", "edit-report", tostring(f.id), "--title", edit_title:peek(), "--markdown", edit_md:peek() }, function()
+														editing:set(false)
+														zeron.toast("Report saved")
+													end)
+												end
+											end,
+										},
+										Button {
+											"Cancel",
+											tone = "ghost",
+											size = "sm",
+											on_click = function()
+												editing:set(false)
+											end,
+										},
+									},
+								},
+							}),
 						},
 					}
 					else nil,
@@ -248,10 +308,12 @@ return function(zeron: any, hb: any, P: any): any
 			if not r then
 				return ui.div {}
 			end
-			local is_terminal = r.operator == "submitted" or r.operator == "auto_submitted_neon" or r.operator == "dismissed"
+			local is_filed = r.operator == "submitted" or r.operator == "auto_submitted_neon"
 			local is_approved = r.operator == "approved"
 			local is_stopped = r.filing.state == "stopped"
-			local can_retry = not is_terminal and (is_stopped or r.operator == "captcha_paused")
+			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
+			local can_reopen = is_approved or r.operator == "dismissed"
+			local can_retry = not is_filed and r.operator ~= "dismissed" and r.operator ~= "captcha_paused" and is_stopped
 			local interrupted = is_stopped and string.find(r.filing.words or "", "Filing started and didn't finish", 1, true) ~= nil
 			local function said(): string
 				local now = d:get()
@@ -270,52 +332,48 @@ return function(zeron: any, hb: any, P: any): any
 					zeron.toast("Queued to retry auto-submit")
 				end)
 			end
-			local retry_btn: Node? = if can_retry
-				then Button {
-					"Retry auto-submit",
-					id = "hackbot-hq-retry-filing",
-					tone = "secondary",
+			local actions: { Node } = {}
+			if r.operator == "captcha_paused" then
+				table.insert(actions, Button {
+					"Resume in browser",
+					id = "hackbot-hq-resume-captcha",
+					tone = "primary",
 					size = "sm",
-					busy = is_busy("retry-filing"),
+					busy = is_busy("resume-captcha"),
 					on_click = function()
-						if interrupted then
-							asking:set(false)
-							filing:set(false)
-							exporting:set(false)
-							confirming_retry:set(not confirming_retry:peek())
-						else
-							do_retry()
-						end
-					end,
-				}
-				else nil
-			local hold_btn: Node? = if r.operator == "held"
-				then nil
-				else Button {
-					"Hold",
-					id = "hackbot-hq-hold",
-					tone = "secondary",
-					size = "sm",
-					busy = is_busy("hold"),
-					on_click = function()
-						act({ "hq", "hold", tostring(f.id) }, function()
-							zeron.toast("On hold")
+						act({ "hq", "resume-captcha", tostring(f.id) }, function(data: any)
+							zeron.toast(if data.opened then "Opened in bounty browser" else (data.note or "Finish CAPTCHA in bounty browser"))
 						end)
 					end,
-				}
-			local notabug_btn = Button {
-				"Not a bug…",
-				id = "hackbot-hq-notabug",
-				tone = if not is_approved and r.split then "secondary" else "ghost",
-				size = "sm",
-				on_click = function()
-					filing:set(false)
-					exporting:set(false)
-					confirming_retry:set(false)
-					asking:set(not asking:peek())
-				end,
-			}
-			local copy_btn = Button {
+				})
+				table.insert(actions, Button {
+					"Retry filing",
+					id = "hackbot-hq-retry-captcha",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("resume-captcha"),
+					on_click = function()
+						act({ "hq", "resume-captcha", tostring(f.id), "--retry" }, function(data: any)
+							zeron.toast(if data.operator_status == "auto_submitted_neon" then "Filed" else "Retry complete")
+						end)
+					end,
+				})
+			end
+			if is_approved then
+				table.insert(actions, Button {
+					"I filed it…",
+					id = "hackbot-hq-filed",
+					tone = "primary",
+					size = "sm",
+					on_click = function()
+						asking:set(false)
+						exporting:set(false)
+						confirming_retry:set(false)
+						filing:set(not filing:peek())
+					end,
+				})
+			end
+			table.insert(actions, Button {
 				"Copy report",
 				id = "hackbot-hq-copy",
 				tone = "secondary",
@@ -336,8 +394,8 @@ return function(zeron: any, hb: any, P: any): any
 						end
 					end)
 				end,
-			}
-			local export_btn = Button {
+			})
+			table.insert(actions, Button {
 				"Export…",
 				id = "hackbot-hq-export",
 				tone = "secondary",
@@ -348,77 +406,95 @@ return function(zeron: any, hb: any, P: any): any
 					confirming_retry:set(false)
 					exporting:set(not exporting:peek())
 				end,
-			}
-			local actions: Node
-			if is_terminal then
-				actions = ui.row {
-					w_full = true,
-					gap = "$space.2",
-					items = "center",
-					flex_wrap = true,
-					copy_btn,
-					export_btn,
-				}
-			elseif is_approved then
-				actions = ui.row {
-					w_full = true,
-					gap = "$space.2",
-					items = "center",
-					flex_wrap = true,
-					Button {
-						"I filed it…",
-						id = "hackbot-hq-filed",
-						tone = "primary",
-						size = "sm",
-						on_click = function()
+			})
+			if open then
+				table.insert(actions, Button {
+					"Approve",
+					id = "hackbot-hq-approve",
+					tone = if r.operator == "captcha_paused" or r.split then "secondary" else "primary",
+					size = "sm",
+					busy = is_busy("approve"),
+					on_click = function()
+						act({ "hq", "approve", tostring(f.id) }, function()
+							zeron.toast("Approved. Nothing was submitted.")
+						end)
+					end,
+				})
+			end
+			if can_retry then
+				table.insert(actions, Button {
+					"Retry auto-submit",
+					id = "hackbot-hq-retry-filing",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("retry-filing"),
+					on_click = function()
+						if interrupted then
 							asking:set(false)
+							filing:set(false)
 							exporting:set(false)
-							confirming_retry:set(false)
-							filing:set(not filing:peek())
-						end,
-					},
-					copy_btn,
-					export_btn,
-					retry_btn,
-					hold_btn,
-					notabug_btn,
-				}
-			else
-				actions = ui.row {
-					w_full = true,
-					gap = "$space.2",
-					items = "center",
-					flex_wrap = true,
-					copy_btn,
-					export_btn,
-					Button {
-						"Approve",
-						id = "hackbot-hq-approve",
-						tone = if r.split then "secondary" else "primary",
+							confirming_retry:set(not confirming_retry:peek())
+						else
+							do_retry()
+						end
+					end,
+				})
+			end
+			if open or is_approved then
+				if r.operator ~= "held" then
+					table.insert(actions, Button {
+						"Hold",
+						id = "hackbot-hq-hold",
+						tone = "secondary",
 						size = "sm",
-						busy = is_busy("approve"),
+						busy = is_busy("hold"),
 						on_click = function()
-							act({ "hq", "approve", tostring(f.id) }, function()
-								zeron.toast("Approved. Nothing was submitted.")
+							act({ "hq", "hold", tostring(f.id) }, function()
+								zeron.toast("On hold")
 							end)
 						end,
-					},
-					retry_btn,
-					hold_btn,
-					notabug_btn,
-					Button {
-						"I filed it…",
-						id = "hackbot-hq-filed",
-						tone = "ghost",
-						size = "sm",
-						on_click = function()
-							asking:set(false)
-							exporting:set(false)
-							confirming_retry:set(false)
-							filing:set(not filing:peek())
-						end,
-					},
-				}
+					})
+				end
+				table.insert(actions, Button {
+					"Not a bug…",
+					id = "hackbot-hq-notabug",
+					tone = if not is_approved and r.split then "secondary" else "ghost",
+					size = "sm",
+					on_click = function()
+						filing:set(false)
+						exporting:set(false)
+						confirming_retry:set(false)
+						asking:set(not asking:peek())
+					end,
+				})
+			end
+			if open then
+				table.insert(actions, Button {
+					"I filed it…",
+					id = "hackbot-hq-filed",
+					tone = "ghost",
+					size = "sm",
+					on_click = function()
+						asking:set(false)
+						exporting:set(false)
+						confirming_retry:set(false)
+						filing:set(not filing:peek())
+					end,
+				})
+			end
+			if can_reopen then
+				table.insert(actions, Button {
+					"Reopen",
+					id = "hackbot-hq-reopen",
+					tone = "secondary",
+					size = "sm",
+					busy = is_busy("reopen"),
+					on_click = function()
+						act({ "hq", "reopen", tostring(f.id) }, function()
+							zeron.toast("Reopened for review (auto-submit cleared)")
+						end)
+					end,
+				})
 			end
 			return ui.column {
 				w_full = true,
@@ -568,7 +644,15 @@ return function(zeron: any, hb: any, P: any): any
 						end,
 					},
 				}),
-				actions,
+				if #actions > 0
+					then ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						flex_wrap = true,
+						table.unpack(actions),
+					}
+					else nil,
 			}
 		end
 
@@ -579,7 +663,7 @@ return function(zeron: any, hb: any, P: any): any
 				local f = d:get()
 				if f then
 					local r = f.report
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.url or ""}|{if r.neon then r.neon.verdict else ""}` else ""}`
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.url or ""}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.title or ""}|{#(r.markdown or "")}|{if r.neon then r.neon.verdict else ""}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node
