@@ -84,6 +84,8 @@ class _FakeOrch:
         harness, model = model_override if model_override is not None else getattr(self.cfg, role)
         rid = new_ulid("run_")
         now = utc_now_iso()
+        t = self.store.get_target(target_id)
+        hunt_epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else 1
         self.store.insert_run(
             Run(
                 run_id=rid,
@@ -96,6 +98,7 @@ class _FakeOrch:
                 last_progress_at=now,
                 started_at=now,
                 cap_token_hash=f"hash_{rid}",
+                hunt_epoch=hunt_epoch,
             )
         )
         run = self.store.get_run(rid)
@@ -345,5 +348,163 @@ def test_wave2_skipped_when_budget_exhausted_and_resumes_losslessly(tmp_path: Pa
         assert store.live_run(tid, "web_deep") is None
         assert len(orch.spawned) == 1
         assert store.get_target(tid)["status"] == "done"
+    finally:
+        store.close()
+
+
+def test_relay_rerun_after_done_resets_state_ignores_prior_candidates_and_rotates_to_wave2(tmp_path: Path) -> None:
+    """Rerunning a `done` target after `web_broad` resets `relay-state.json`, runs Wave 1 with full budget,
+    ignores prior-hunt candidates for stall detection, and rotates cleanly to Wave 2."""
+    from hackbot.surfaces.registry import driver_for
+
+    cfg = _cfg(tmp_path, max_hunt_minutes=90, relay_min_wave2_minutes=12.0, relay_stall_window_minutes=20.0)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid, _prog_id, shared = _seed_web_target(store, cfg, "relay-rerun")
+        orch = _FakeOrch(store, cfg)
+
+        # Epoch 1: completed Wave 1 + Wave 2 + stale handoff + prior-hunt candidate + old started_at
+        old_t0 = datetime(2026, 12, 8, 8, 0, 0, tzinfo=timezone.utc)
+        old_iso = old_t0.isoformat().replace("+00:00", "Z")
+        e1_w1 = orch.new_run(tid, "web_deep")
+        store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (old_iso, str(e1_w1["run_id"])))
+        cid_old = store.add_candidate(
+            target_id=tid,
+            reporter=e1_w1,
+            title="Epoch 1 historical finding",
+            locations=["GET /api/v1/old"],
+            shipped_version="live",
+            attacker_story="Proved in epoch 1",
+        )
+        store.set_candidate_status(cid_old, "reported", final_by="final_gate")
+        store.conn.execute("UPDATE candidates SET created_at=? WHERE cand_id=?", (old_iso, cid_old))
+        store.update_run_status(str(e1_w1["run_id"]), "done", ended=True)
+        store.conn.commit()
+
+        save_relay_state(
+            shared,
+            {
+                "variant": "var-08-relay",
+                "hunt_epoch": 1,
+                "current_wave": 2,
+                "waves": [{"wave": 1, "run_id": str(e1_w1["run_id"]), "harness": e1_w1["harness"], "model_id": e1_w1["model_id"]}],
+                "wrapup_sent_for_run": str(e1_w1["run_id"]),
+                "started_at": old_iso,
+            },
+        )
+        stale_handoff = shared / "relay-handoff-w2.md"
+        stale_handoff.write_text("# Stale epoch 1 handoff\n", encoding="utf-8")
+        store.set_target_status(tid, "done")
+
+        # Operator triggers rerun on `done` target via HQ
+        hq.set_hunting(store, cfg, tid, True)
+        t_after_hq = store.get_target(tid)
+        assert t_after_hq is not None
+        assert t_after_hq["status"] == "queued"
+        assert int(t_after_hq["hunt_epoch"]) == 2
+
+        # Preparation invokes reset_relay_state via WebSurfaceDriver.prepare()
+        driver_for("web").prepare(cfg, store, tid)
+        assert not stale_handoff.exists()
+        reset_state = load_relay_state(shared)
+        assert reset_state["hunt_epoch"] == 2
+        assert reset_state["current_wave"] == 0
+        assert reset_state["waves"] == []
+        assert reset_state["wrapup_sent_for_run"] is None
+        assert reset_state["started_at"] != old_iso
+
+        # Simulate offline web_broad completing in epoch 2 before Wave 1 launches
+        broad = orch.new_run(tid, "web_broad")
+        assert int(broad["hunt_epoch"]) == 2
+        store.update_run_status(str(broad["run_id"]), "done", ended=True)
+
+        # First dispatch after web_broad launches Wave 1 in epoch 2 with full remaining budget
+        t_rerun = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+        t_rerun_iso = t_rerun.isoformat().replace("+00:00", "Z")
+        reset_state["started_at"] = t_rerun_iso
+        save_relay_state(shared, reset_state)
+
+        dispatch_relay_target(orch, tid, now_ts=(t_rerun + timedelta(minutes=1)).timestamp())
+        e2_w1 = store.live_run(tid, "web_deep")
+        assert e2_w1 is not None
+        assert int(e2_w1["hunt_epoch"]) == 2
+        assert load_relay_state(shared)["current_wave"] == 1
+        store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (t_rerun_iso, str(e2_w1["run_id"])))
+        store.conn.commit()
+
+        # Even past soft_share (60% of 90m = 54m -> test at 10m with prior-epoch candidate),
+        # prior-hunt candidate from old_t0 must NOT cause immediate stall nudge/rotation.
+        # Specifically test at t_rerun + 55m with Wave 1 started at t_rerun + 45m (only 10m into Wave 1 < 20m stall window):
+        w1_start_iso = (t_rerun + timedelta(minutes=45)).isoformat().replace("+00:00", "Z")
+        store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (w1_start_iso, str(e2_w1["run_id"])))
+        store.conn.commit()
+        dispatch_relay_target(orch, tid, now_ts=(t_rerun + timedelta(minutes=56)).timestamp())
+        assert orch.posted == []
+        assert orch.outbox == []
+        assert store.get_run(str(e2_w1["run_id"]))["status"] == "running"
+
+        # Wave 1 finishes naturally with remaining budget (90 - 56 = 34m >= 12m) -> rotates to Wave 2!
+        store.update_run_status(str(e2_w1["run_id"]), "done", ended=True)
+        dispatch_relay_target(orch, tid, now_ts=(t_rerun + timedelta(minutes=56)).timestamp())
+        e2_w2 = store.live_run(tid, "web_deep")
+        assert e2_w2 is not None and str(e2_w2["run_id"]) != str(e2_w1["run_id"])
+        assert int(e2_w2["hunt_epoch"]) == 2
+        assert load_relay_state(shared)["current_wave"] == 2
+        assert (shared / "relay-handoff-w2.md").is_file()
+        assert infer_model_family(str(e2_w2["model_id"])) != infer_model_family(str(e2_w1["model_id"]))
+        # Historical epoch 1 runs and candidates are preserved
+        assert len(store.list_runs(target_id=tid, hunt_epoch=1)) == 1
+        assert store.get_candidate(cid_old) is not None
+    finally:
+        store.close()
+
+
+def test_relay_crash_resume_mid_epoch_preserves_epoch_and_wave1_state(tmp_path: Path) -> None:
+    """Restarting the orchestrator while a target is mid-epoch (`scouting`, Wave 1 running)
+    preserves `hunt_epoch` and `relay-state.json` without resetting Wave 1 or spawning duplicates."""
+    cfg = _cfg(tmp_path, max_hunt_minutes=90)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid, _prog_id, shared = _seed_web_target(store, cfg, "relay-crash-resume")
+        store.begin_hunt_epoch(tid)
+        store.set_target_status(tid, "scouting")
+        assert int(store.get_target(tid)["hunt_epoch"]) == 2
+
+        orch1 = _FakeOrch(store, cfg)
+        t0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
+        t0_iso = t0.isoformat().replace("+00:00", "Z")
+        save_relay_state(
+            shared,
+            {
+                "variant": "var-08-relay",
+                "hunt_epoch": 2,
+                "current_wave": 0,
+                "waves": [],
+                "wrapup_sent_for_run": None,
+                "started_at": t0_iso,
+            },
+        )
+        dispatch_relay_target(orch1, tid, now_ts=(t0 + timedelta(minutes=1)).timestamp())
+        w1 = store.live_run(tid, "web_deep")
+        assert w1 is not None
+        assert int(w1["hunt_epoch"]) == 2
+        state_before = load_relay_state(shared)
+        assert state_before["current_wave"] == 1
+        assert len(state_before["waves"]) == 1
+
+        # Simulate process restart: HQ re-asserts hunting=True on an already-`scouting` target,
+        # and a fresh orchestrator instance ticks dispatch (never re-preparing a non-queued target).
+        hq.set_hunting(store, cfg, tid, True)
+        assert int(store.get_target(tid)["hunt_epoch"]) == 2
+        assert store.get_target(tid)["status"] == "scouting"
+
+        orch2 = _FakeOrch(store, cfg)
+        dispatch_relay_target(orch2, tid, now_ts=(t0 + timedelta(minutes=10)).timestamp())
+        assert orch2.spawned == []
+        state_after = load_relay_state(shared)
+        assert state_after["hunt_epoch"] == 2
+        assert state_after["current_wave"] == 1
+        assert state_after["started_at"] == t0_iso
+        assert state_after["waves"][0]["run_id"] == str(w1["run_id"])
     finally:
         store.close()

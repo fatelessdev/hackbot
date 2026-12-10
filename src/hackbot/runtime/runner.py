@@ -146,6 +146,8 @@ class Launcher:
     def new_run(self, target_id: str, role: str, harness: str, model: str) -> tuple[Any, str]:
         token, token_hash = generate_cap_token()
         now = utc_now_iso()
+        t = self.store.get_target(target_id)
+        hunt_epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else 1
         run = Run(
             run_id=new_ulid("run_"),
             target_id=target_id,
@@ -157,6 +159,7 @@ class Launcher:
             last_progress_at=now,
             started_at=now,
             cap_token_hash=token_hash,
+            hunt_epoch=hunt_epoch,
         )
         self.store.insert_run(run)
         return self.store.get_run(run.run_id), token

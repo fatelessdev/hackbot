@@ -85,6 +85,29 @@ def save_relay_state(shared: Path, state: dict[str, Any]) -> Path:
     return p
 
 
+def reset_relay_state(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> None:
+    """Remove stale relay state and handoff files on preparation and write a fresh epoch-tagged state."""
+    del cfg
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
+    _state_path(shared).unlink(missing_ok=True)
+    for handoff in shared.glob("relay-handoff-w*.md"):
+        handoff.unlink(missing_ok=True)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    fresh_state: dict[str, Any] = {
+        "variant": "var-08-relay",
+        "hunt_epoch": hunt_epoch,
+        "current_wave": 0,
+        "waves": [],
+        "wrapup_sent_for_run": None,
+        "started_at": utc_now_iso(),
+    }
+    save_relay_state(shared, fresh_state)
+
+
 def model_family(model_id: str) -> str:
     low = model_id.strip().lower()
     for needle, family in (
@@ -159,16 +182,19 @@ def _minutes_since_last_candidate(
 ) -> float:
     """Return minutes since the most recent candidate creation (or run start if no candidates yet)."""
     now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    start_dt = parse_iso_ts(run_started_at)
+    start_ts = start_dt.timestamp() if start_dt is not None else None
     latest_ts: float | None = None
     for c in store.list_candidates(target_id):
         dt = parse_iso_ts(str(c["created_at"] or ""))
         if dt is not None:
             ts = dt.timestamp()
+            if start_ts is not None and ts < start_ts:
+                continue
             if latest_ts is None or ts > latest_ts:
                 latest_ts = ts
     if latest_ts is None:
-        dt = parse_iso_ts(run_started_at)
-        latest_ts = dt.timestamp() if dt is not None else now
+        latest_ts = start_ts if start_ts is not None else now
     return max(0.0, (now - latest_ts) / 60.0)
 
 
@@ -605,7 +631,8 @@ def dispatch_relay_target(
             )
             return
 
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
     producers_done = (
         analyst_live is None

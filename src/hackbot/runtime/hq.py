@@ -469,6 +469,7 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
     if not t:
         raise KeyError(f"target {target_id} not found")
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
+        store.begin_hunt_epoch(target_id)
         store.set_target_status(target_id, "queued")
     now = [x for x in read_settings(cfg)["hunting"] if x != target_id]
     return {"ok": True, "settings": write_settings(cfg, hunting=[*now, target_id] if on else now)}

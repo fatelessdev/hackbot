@@ -618,6 +618,42 @@ def prepare_final_gate_candidate(
     )
 
 
+def handle_final_gate_needs_repro(orch: Any, target_id: str) -> list[dict[str, Any]]:
+    """Route `final_gate` `unproved` candidates in `var-04-solo` through at most one live `web_deep` bounce."""
+    from hackbot.variants import resolve_web_variant
+    from hackbot.variants.solo import request_needs_repro_bounce
+
+    if resolve_web_variant(getattr(orch.cfg, "web_variant", None)).name != "var-04-solo":
+        return []
+    store: HuntStore = orch.store
+    t = store.get_target(target_id)
+    if t is None:
+        return []
+    if store.live_run(target_id, "web_deep") is None or not hasattr(orch, "post"):
+        return []
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    epoch_run_ids = {
+        str(r["run_id"])
+        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    }
+    results: list[dict[str, Any]] = []
+    for cand in store.list_candidates(target_id):
+        if str(cand["status"]) != "unproved" or str(cand["final_by"] or "") != "final_gate":
+            continue
+        cid = int(cand["cand_id"])
+        verdicts = store.list_verdicts(cid)
+        fg_unproved = next(
+            (v for v in reversed(verdicts) if str(v["role"]) == "final_gate" and str(v["verdict"]) == "unproved"),
+            None,
+        )
+        if fg_unproved is None or str(fg_unproved["run_id"]) not in epoch_run_ids:
+            continue
+        question = str(fg_unproved["reason"] or "").strip() or "Attach verified proof flow and negative control"
+        res = request_needs_repro_bounce(orch, target_id, cid, question)
+        results.append({"cand_id": cid, **res})
+    return results
+
+
 def dispatch_fresh_final_gate(
     orch: Any,
     target_id: str,
@@ -627,6 +663,7 @@ def dispatch_fresh_final_gate(
 ) -> None:
     """Enforce Fresh Judge Per Finding: close any drained `final_gate` session and spawn a fresh session per candidate."""
     store: HuntStore = orch.store
+    handle_final_gate_needs_repro(orch, target_id)
     fg_live = store.live_run(target_id, "final_gate")
     if fg_live is not None and fg_live["current_cand_id"] is None:
         is_idle = True if not getattr(orch, "idle", None) else bool(orch.idle(fg_live))
@@ -913,6 +950,13 @@ def variant_role_options(
     )
 
 
+def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
+    """Delegate per-hunt variant state reset to the active in-repo web variant."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(cfg, "web_variant", None)).reset_state(cfg, store, target_id)
+
+
 def dispatch_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
     from hackbot.variants import resolve_web_variant
@@ -933,7 +977,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
     # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
     # cleanly respawns on resume instead of closing the target early.
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     carto_live = store.live_run(target_id, "cartographer")
     has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
@@ -970,7 +1015,10 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
+    has_chainer = any(
+        r["role"] == "chainer" and str(r["status"]) in ("running", "done")
+        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    )
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is not None:

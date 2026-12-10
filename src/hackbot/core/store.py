@@ -16,7 +16,7 @@ from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, Se
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ROLES: tuple[str, ...] = (
     "scout_lead", "scout_sub", "prover", "checker", "tiebreaker",
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS targets (
         CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
+    hunt_epoch INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
 
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS runs (
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'running',
+    hunt_epoch INTEGER NOT NULL DEFAULT 1,
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
     ended_at TEXT
@@ -465,6 +467,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -473,6 +476,7 @@ class HuntStore:
                 ("queued_at", "TEXT"),
                 ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
             "verdicts": [
                 ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
@@ -711,11 +715,11 @@ class HuntStore:
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
                 source_path, commit_shas_json, shared_folder, apk_path, status, scout_ended_at,
-                coverage_gaps_json, updated_at
+                coverage_gaps_json, hunt_epoch, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
                 :source_path, :commit_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
-                :coverage_gaps_json, :updated_at
+                :coverage_gaps_json, :hunt_epoch, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
@@ -729,6 +733,7 @@ class HuntStore:
                 status=excluded.status,
                 scout_ended_at=excluded.scout_ended_at,
                 coverage_gaps_json=excluded.coverage_gaps_json,
+                hunt_epoch=MAX(targets.hunt_epoch, excluded.hunt_epoch),
                 updated_at=excluded.updated_at
             """,
             asdict(t),
@@ -772,6 +777,19 @@ class HuntStore:
         )
         self.conn.commit()
 
+    def begin_hunt_epoch(self, target_id: str) -> int:
+        """Atomically increment `targets.hunt_epoch` for a rerun and return the new epoch."""
+        now = utc_now_iso()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE targets SET hunt_epoch=COALESCE(hunt_epoch, 1) + 1, updated_at=? WHERE target_id=?",
+                (now, target_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"target {target_id} not found")
+            row = self._one("SELECT hunt_epoch FROM targets WHERE target_id=?", (target_id,))
+        return int(row["hunt_epoch"]) if row is not None else 1
+
     def commit_shas(self, target_id: str) -> dict[str, str]:
         t = self.get_target(target_id)
         return dict(safe_json_loads(t["commit_shas_json"], {})) if t else {}
@@ -796,12 +814,12 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, status, hunt_epoch, last_progress_at, started_at, ended_at
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :status, :hunt_epoch, :last_progress_at, :started_at, :ended_at
             )
             """,
             asdict(r),
@@ -857,11 +875,16 @@ class HuntStore:
         return self._one("SELECT * FROM runs WHERE cap_token_hash=?", (token_hash,))
 
     def list_runs(
-        self, *, status: str | None = None, target_id: str | None = None, role: str | None = None
+        self,
+        *,
+        status: str | None = None,
+        target_id: str | None = None,
+        role: str | None = None,
+        hunt_epoch: int | None = None,
     ) -> list[sqlite3.Row]:
         sql = "SELECT * FROM runs WHERE 1=1"
         args: list[Any] = []
-        for col, val in (("status", status), ("target_id", target_id), ("role", role)):
+        for col, val in (("status", status), ("target_id", target_id), ("role", role), ("hunt_epoch", hunt_epoch)):
             if val is not None:
                 sql += f" AND {col}=?"
                 args.append(val)
@@ -900,6 +923,7 @@ class HuntStore:
             session_id=session_id,
             session_title=session_title or session_id,
             parent_run_id=token_run["run_id"],
+            hunt_epoch=int(token_run["hunt_epoch"]) if token_run["hunt_epoch"] is not None else 1,
             last_progress_at=now,
             started_at=now,
         )

@@ -46,6 +46,16 @@ def record_bounce(shared: Path, cand_id: int) -> int:
     return bounces[key]
 
 
+def reset_solo_state(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> None:
+    """Remove stale `<shared>/solo-bounces.json` on target preparation so each hunt epoch starts fresh."""
+    del cfg
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    shared = Path(str(t["shared_folder"]))
+    _bounces_path(shared).unlink(missing_ok=True)
+
+
 def run_deterministic_step0(
     store: "HuntStore",
     cfg: "HackbotConfig",
@@ -143,7 +153,8 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
 
     analyst_live = store.live_run(target_id, "web_broad")
     deep_live = store.live_run(target_id, "web_deep")
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
     if analyst_live is None and deep_live is None and not has_done_deep:
         orch.new_run(target_id, "web_deep")
