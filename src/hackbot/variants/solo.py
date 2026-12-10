@@ -77,6 +77,16 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
     runs = store.list_runs(target_id=target_id)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
     if analyst_live is None and deep_live is None and not has_done_deep:
+        max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
+        errored_deep = sum(1 for r in runs if str(r["role"]) == "web_deep" and str(r["status"]) == "errored")
+        if errored_deep >= max_retries:
+            why = f"web_deep errored {errored_deep} times (limit {max_retries}); pausing target"
+            if hasattr(orch, "_pause"):
+                orch._pause(target_id, why)
+            else:
+                store.set_target_status(target_id, "paused")
+                store.append_event("target_paused", {"target_id": target_id, "why": why})
+            return
         orch.new_run(target_id, "web_deep")
         deep_live = store.live_run(target_id, "web_deep")
 

@@ -1,6 +1,6 @@
 """Variant 04 (`var-04-solo`) tests: DeepSeek V4.1 Flash testing default + prod toggle,
 0-token deterministic Step 0 (`<= 200`-line dossier + `auto-signals.json`), single unbroken `web_deep`
-session, detached `final_gate` dispatch, and CLI `--variant` selection."""
+session, detached `final_gate` dispatch, error retry cap, and CLI `--variant` selection."""
 
 from __future__ import annotations
 
@@ -113,3 +113,34 @@ def test_var04_resume_respawns_web_deep_after_errored_run(store: HuntStore, tmp_
     store.update_run_status(str(live["run_id"]), "done", ended=True)
     dispatch_solo_target(orch, tid)
     assert store.get_target(tid)["status"] == "done"
+
+
+def test_var04_pauses_target_when_web_deep_error_cap_reached(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    """Solo variant pauses the target instead of respawning web_deep forever once errored runs hit max_role_error_retries."""
+    _pid, tid = seed_web_target(store)
+    store.set_target_status(tid, "scouting")
+    tmp_cfg.max_role_error_retries = 2
+    for i in range(2):
+        rid = f"run_solo_err_{i}"
+        seed_run(store, run_id=rid, target_id=tid, role="web_deep")
+        store.update_run_status(rid, "errored", ended=True)
+
+    class FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[str] = []
+            self.paused: list[tuple[str, str]] = []
+
+        def new_run(self, t_id: str, role: str) -> None:
+            self.spawned.append(role)
+
+        def _pause(self, t_id: str, why: str) -> None:
+            self.paused.append((t_id, why))
+            store.set_target_status(t_id, "paused")
+
+    orch = FakeOrch()
+    dispatch_solo_target(orch, tid)
+    assert orch.spawned == []
+    assert store.get_target(tid)["status"] == "paused"
+    assert orch.paused and "web_deep errored 2 times" in orch.paused[0][1]

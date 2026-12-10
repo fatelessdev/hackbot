@@ -103,9 +103,49 @@ def test_approving_copies_the_report_and_submits_nothing(store: HuntStore, tmp_c
     out = hq.decide(store, tmp_cfg, cand, "approve")
     rep = store.get_report(rid)
     assert out["report"].startswith("# Owner check missing in transfer\n") and rep["operator_status"] == "approved" and rep["submission_url"] is None
+    # Unfiled approved report stays in waiting queues and for_you counts until a URL is recorded.
+    snap = hq.snapshot(store, tmp_cfg)
+    assert [w["report"] for w in snap["waiting"]] == [rid]
+    assert snap["targets"][0]["for_you"] == 1
+    assert hq.finding_detail(store, cand, tmp_cfg)["report"]["operator"] == "approved"
+
+    # Recording submission URL transitions to submitted and removes it from waiting queues.
+    sub = hq.decide(store, tmp_cfg, cand, "submitted", url="https://h1/r/1")
+    assert sub["operator_status"] == "submitted"
+    assert store.get_report(rid)["operator_status"] == "submitted"
+    assert store.get_report(rid)["submission_url"] == "https://h1/r/1"
+    snap_after = hq.snapshot(store, tmp_cfg)
+    assert snap_after["waiting"] == [] and snap_after["targets"][0]["for_you"] == 0
+
     with pytest.raises(ValueError, match="no report"):
         hq.decide(store, tmp_cfg, cand + 99, "approve")
     assert hb.build_parser().parse_args(["hq", "submitted", str(cand), "--url", "https://h1/r/1"]).url == "https://h1/r/1"
+
+
+def test_hq_retry_filing_clears_stopped_state_without_changing_target_retry(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store, minutes=0)
+    cand = int(store.get_report(rid)["cand_id"])
+    store.set_submit_note(rid, "The bounty browser isn't connected yet, so nothing was sent.")
+    assert hq.finding_detail(store, cand, tmp_cfg)["report"]["filing"]["state"] == "stopped"
+
+    # Approving a stopped report still preserves the stopped notice so HQ can display Retry auto-submit.
+    hq.decide(store, tmp_cfg, cand, "approve")
+    fd_approved = hq.finding_detail(store, cand, tmp_cfg)
+    assert fd_approved["report"]["operator"] == "approved"
+    assert fd_approved["report"]["filing"]["state"] == "stopped"
+
+    # CLI `hb hq retry-filing <cand>` clears submit_note and resets operator_status to pending.
+    client = hb.HbClient(config=tmp_cfg)
+    client.cap_token = None
+    res = hb.dispatch(hb.build_parser().parse_args(["hq", "retry-filing", str(cand)]), client, tmp_cfg)
+    assert res["ok"] is True and res["operator_status"] == "pending"
+    rep = store.get_report(rid)
+    assert rep["operator_status"] == "pending" and rep["submit_note"] == ""
+
+    # `hb hq retry` still only bumps the target-resume settings counter.
+    before = hq.read_settings(tmp_cfg)["retry"]
+    res_target = hb.dispatch(hb.build_parser().parse_args(["hq", "retry"]), client, tmp_cfg)
+    assert res_target["ok"] is True and res_target["settings"]["retry"] == before + 1
 
 
 def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_target(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
