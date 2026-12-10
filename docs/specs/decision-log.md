@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Sandbox Stage-0 JS Decompilers (`bwrap`) & Enforce Pre-Request `katana` Scope/Proxy Controls
+- **Primary Evidence (Host Execution & Scope Boundary Audit):**
+  1. `collect_live_stage0()` (`surfaces/web/stage0.py:686-718`) invoked `wakaru` and `jsluice` via bare host `subprocess.run`, exposing host environment variables, `$HOME`, and network access to untrusted JS bundles instead of using `hostexec.wrap_offline_argv()`.
+  2. `collect_live_stage0()` (`surfaces/web/stage0.py:506-545`) launched `katana` without `-proxy`, `-fs`, `-cs`, or `-cos`, allowing live requests to out-of-scope subdomains, excluded paths, self-lockout paths, and cross-host redirects before `ScopeChecker` filtered stdout.
+- **Changes Applied (Fail-Closed, Zero Fallbacks):**
+  1. **`gateway/hostexec.py` (`wrap_offline_argv`):** Added optional `rw_binds` parameter (emitted as `--bind` after `--ro-bind-try`) so dedicated output dirs (`decompiled/wakaru`) can be written while keeping `share_net=False`, `--clearenv`, and read-only input JS binds.
+  2. **`surfaces/web/stage0.py` (Offline Decompilers):** Replaced bare `wakaru`/`jsluice` `subprocess.run` calls with `_run_offline_sandboxed()` using `hostexec.wrap_offline_argv()` + `hostexec.host_launch_env()`. Creates `decompiled/wakaru` before binding it read-write (for `wakaru` only), binds `js_dir` read-only, and fails closed into `unknowns` when `bwrap` is unavailable.
+  3. **`surfaces/web/stage0.py` (`katana` Scope & SSRF Enforcement):** Pre-checks `_verify_host_public(base)` on non-local targets, routes `katana` through `WebScopeProxy` (`-proxy`, reusing an active proxy or running a temporary one), and passes explicit `-fs fqdn`, `-cs`, and `-cos` (exclusions + self-lockout paths) flags while preserving `checker.check_url` stdout filtering as defense in depth.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/web/test_stage0_security.py` verifies `wrap_offline_argv(..., rw_binds=...)`, `bwrap --unshare-all --clearenv` wrapping with scrubbed `host_launch_env()` (no host canary secret or `$HOME`), fail-closed `unknowns` when `bwrap` is absent, and live loopback `WebScopeProxy` (`-proxy`) + `-fs`/`-cs`/`-cos` enforcement blocking excluded/logout/out-of-scope requests with `403` before any upstream packet is sent.
+  - **FAIL:** Any unsandboxed decompiler execution when `bwrap` is missing, any host env/`$HOME` leak to `wakaru`/`jsluice`, or any out-of-scope/excluded/self-lockout request reaching an upstream host during Stage-0 `katana` crawling.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
