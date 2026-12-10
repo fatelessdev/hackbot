@@ -112,6 +112,29 @@ class SurfaceDriver(Protocol):
         """Return a human-handoff browser broker if this surface provides one, else None."""
         ...
 
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        """Compile or refresh the surface dossier for *target_id* if this surface uses one, else None."""
+        ...
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        """Return non-secret auth metadata (e.g. JWT alg/claims/expiry) for one stored session row."""
+        ...
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        """Return a surface scope checker if this surface enforces URL scope, else None."""
+        ...
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        """Return a matched CAPTCHA/auth-wall indicator in *text* if this surface detects them, else None."""
+        ...
+
     def role_sandbox(
         self,
         cfg: "HackbotConfig",

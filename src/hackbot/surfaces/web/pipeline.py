@@ -1059,6 +1059,7 @@ def _start_template1_web_target(orch: Any, target_id: str) -> None:
             orch.cfg,
             target_id,
             allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
+            require_existing_proxy=bool(getattr(orch.cfg, "web_proxy_enabled", False)),
         )
     orch.new_run(target_id, "cartographer")
 
