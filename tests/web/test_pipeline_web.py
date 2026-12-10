@@ -71,7 +71,9 @@ def test_web_driver_prepare_compiles_dossier_with_unknowns_and_validates_proof(
     seed_run(store, run_id="run_deep", target_id=tid, role="web_deep")
     probe_id = store.add_oob_probe(target_id=tid, run_id="run_deep", canary_host="p1.oast.fun", label="ssrf")
     hit_id = store.add_oob_hit(probe_id=probe_id, target_id=tid, protocol="http", remote_ip="198.51.100.5", raw_request="GET / HTTP/1.1")
-    shot = tmp_path / "xss.png"
+    notes_dir = tmp_cfg.work_dir / tid / "notes" / "web_deep"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    shot = notes_dir / "xss.png"
     shot.write_bytes(b"PNG")
 
     run_deep = store.get_run("run_deep")
@@ -659,6 +661,148 @@ def test_final_gate_hold_report_syncs_authoritative_cvss_and_clears_auto_submit_
     events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     ev_reasons = [e.get("reason") for e in events if e.get("kind") == "auto_submit_skipped"]
     assert "held_for_operator" in ev_reasons
+
+
+def test_template1_dispatch_rerun_launches_fresh_stage_runs_in_new_epoch(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Rerunning a `done` template-1 target in `hunt_epoch=2` launches fresh `cartographer`, `web_broad`,
+    `web_deep`, and `chainer` runs while keeping historical epoch 1 runs intact."""
+    from hackbot.runtime import hq
+    from hackbot.runtime.runner import Launcher
+    from hackbot.surfaces.web.pipeline import _dispatch_template1_web_target
+
+    tmp_cfg.web_variant = "template-1"
+    _prog, tid = seed_web_target(store)
+    shared = Path(str(store.get_target(tid)["shared_folder"]))
+    launcher = Launcher(store, None, tmp_cfg)
+
+    # Seed completed epoch 1 runs for every template-1 stage + parked primitives so chainer is eligible
+    for role in ("cartographer", "web_broad", "web_deep", "chainer"):
+        r, _ = launcher.new_run(tid, role, *getattr(tmp_cfg, role))
+        assert int(r["hunt_epoch"]) == 1
+        store.update_run_status(str(r["run_id"]), "done", ended=True)
+    (shared / "primitives.md").write_text(
+        "- VERIFIED(flow_p1) Primitive A\n- VERIFIED(flow_p2) Primitive B\n",
+        encoding="utf-8",
+    )
+    store.set_target_status(tid, "done")
+
+    # Rerun via HQ -> hunt_epoch=2
+    hq.set_hunting(store, tmp_cfg, tid, True)
+    assert store.get_target(tid)["status"] == "queued"
+    assert int(store.get_target(tid)["hunt_epoch"]) == 2
+    store.set_target_status(tid, "scouting")
+    (shared / "surface-dossier.md").unlink(missing_ok=True)
+
+    class _FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self.spawned: list[tuple[str, int]] = []
+            self.outbox: list[tuple[str, str, str]] = []
+
+        def new_run(self, t_id: str, role: str) -> Any:
+            run, _ = launcher.new_run(t_id, role, *getattr(tmp_cfg, role))
+            self.spawned.append((role, int(run["hunt_epoch"])))
+            return run
+
+        def idle(self, run: Any) -> bool:
+            del run
+            return True
+
+    orch = _FakeOrch()
+
+    # 1. No dossier yet -> spawns fresh cartographer in epoch 2
+    _dispatch_template1_web_target(orch, tid)
+    assert orch.spawned == [("cartographer", 2)]
+    carto = store.live_run(tid, "cartographer")
+    assert carto is not None
+    (shared / "surface-dossier.md").write_text("# Surface Dossier\n", encoding="utf-8")
+    store.update_run_status(str(carto["run_id"]), "done", ended=True)
+
+    # 2. Dossier ready & cartographer done -> spawns fresh web_broad & web_deep in epoch 2
+    _dispatch_template1_web_target(orch, tid)
+    assert ("web_broad", 2) in orch.spawned
+    assert ("web_deep", 2) in orch.spawned
+    for role in ("web_broad", "web_deep"):
+        live = store.live_run(tid, role)
+        assert live is not None and int(live["hunt_epoch"]) == 2
+        store.update_run_status(str(live["run_id"]), "done", ended=True)
+
+    # 3. Stage 1 drained with >= 2 primitives -> spawns fresh chainer in epoch 2
+    _dispatch_template1_web_target(orch, tid)
+    assert ("chainer", 2) in orch.spawned
+    chainer = store.live_run(tid, "chainer")
+    assert chainer is not None and int(chainer["hunt_epoch"]) == 2
+    store.update_run_status(str(chainer["run_id"]), "done", ended=True)
+
+    # 4. Chainer done -> target closes cleanly while all 4 epoch 1 runs remain preserved
+    _dispatch_template1_web_target(orch, tid)
+    assert store.get_target(tid)["status"] == "done"
+    assert len(store.list_runs(target_id=tid, hunt_epoch=1)) == 4
+    assert len(store.list_runs(target_id=tid, hunt_epoch=2)) == 4
+
+
+def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -> None:
+    """Opening an existing v9 SQLite database without `hunt_epoch` columns adds them additively via
+    `_add_columns()` with default `1` while keeping `PRAGMA user_version` at 9."""
+    import sqlite3
+
+    from hackbot.core.store import SCHEMA_VERSION
+
+    assert SCHEMA_VERSION == 9
+    db_path = tmp_path / "existing_v9_no_epoch.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE programs (
+            program_id TEXT PRIMARY KEY, platform TEXT NOT NULL, handle TEXT NOT NULL,
+            signal_gated INTEGER NOT NULL DEFAULT 0, auto_signup_allowed INTEGER NOT NULL DEFAULT 1,
+            max_rps REAL NOT NULL DEFAULT 0.8, shared_code_family TEXT,
+            required_headers_json TEXT NOT NULL DEFAULT '{}', scope_json TEXT NOT NULL,
+            approved_scope_hash TEXT NOT NULL, approved_by TEXT NOT NULL,
+            anti_ai_status TEXT NOT NULL DEFAULT 'unknown', policy_text TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL
+        );
+        CREATE TABLE targets (
+            target_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, campaign_mode TEXT NOT NULL,
+            freshness_tier TEXT NOT NULL DEFAULT 'normal', ev_score REAL NOT NULL DEFAULT 0.0,
+            surface_type TEXT NOT NULL, source_path TEXT NOT NULL,
+            commit_shas_json TEXT NOT NULL DEFAULT '{}', shared_folder TEXT NOT NULL,
+            apk_path TEXT, status TEXT NOT NULL DEFAULT 'queued',
+            scout_ended_at TEXT, coverage_gaps_json TEXT, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, target_id TEXT NOT NULL, role TEXT NOT NULL,
+            harness TEXT NOT NULL, model_id TEXT NOT NULL, model_family TEXT NOT NULL,
+            chat_id TEXT, session_id TEXT, session_title TEXT, parent_run_id TEXT,
+            script_mode TEXT NOT NULL, cap_token_hash TEXT UNIQUE, current_cand_id INTEGER,
+            verdicts_seen_at TEXT, sent_after_ts TEXT, last_seen_turn_ts TEXT,
+            queued_row_id INTEGER, queued_at TEXT, nudge_count INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'running',
+            last_progress_at TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT
+        );
+        INSERT INTO programs VALUES ('p1','oss','h1',0,1,0.8,NULL,'{}','{}','abc','op','allowed','','active','2026-01-01T00:00:00Z');
+        INSERT INTO targets VALUES ('t1','p1','bounty_ev','normal',0.0,'web','','{}','/tmp/s',NULL,'done',NULL,NULL,'2026-01-01T00:00:00Z');
+        INSERT INTO runs VALUES ('r1','t1','web_deep','h','m','f',NULL,NULL,NULL,NULL,'on','tok',NULL,NULL,NULL,NULL,NULL,NULL,0,0,'done','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL);
+        PRAGMA user_version=9;
+        """
+    )
+    conn.close()
+
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    upgraded = HuntStore(db_path, config=cfg)
+    try:
+        uv = upgraded.conn.execute("PRAGMA user_version").fetchone()[0]
+        assert uv == 9
+        assert int(upgraded.get_target("t1")["hunt_epoch"]) == 1
+        assert int(upgraded.get_run("r1")["hunt_epoch"]) == 1
+        assert len(upgraded.list_runs(target_id="t1", hunt_epoch=1)) == 1
+        assert upgraded.list_runs(target_id="t1", hunt_epoch=2) == []
+    finally:
+        upgraded.close()
 
 
 def test_forged_shared_proxy_json_ignored_and_invalid_host_state_rejected(

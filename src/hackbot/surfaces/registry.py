@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import threading
-from typing import Any
 
 from hackbot.surfaces.base import SurfaceDriver
 
@@ -39,6 +38,12 @@ def _bootstrap() -> None:
         _BOOTSTRAPPED = True
 
 
+def has_driver(surface_type: str) -> bool:
+    _bootstrap()
+    key = str(surface_type or "code").strip().lower()
+    return key in _DRIVERS
+
+
 def driver_for(surface_type: str) -> SurfaceDriver:
     _bootstrap()
     key = str(surface_type or "code").strip().lower()
@@ -50,8 +55,3 @@ def driver_for(surface_type: str) -> SurfaceDriver:
 def all_drivers() -> dict[str, SurfaceDriver]:
     _bootstrap()
     return dict(_DRIVERS)
-
-
-def load_surface_module(surface: str, submodule: str) -> Any:
-    """Dynamic surface module loader so kernel modules never hold static cross-surface imports."""
-    return importlib.import_module(f"hackbot.surfaces.{surface}.{submodule}")
