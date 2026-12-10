@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
+from hackbot.core.models import CLOSURE_FACT_KINDS, ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
@@ -23,7 +23,7 @@ ROLES: tuple[str, ...] = (
     "cartographer", "web_broad", "web_deep", "verifier", "jury", "chainer", "final_gate",
 )
 VERDICT_ROLES: tuple[str, ...] = ("prover", "checker", "tiebreaker", "web_deep", "verifier", "jury", "chainer", "final_gate")
-FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "unproved")
+FINAL_STATUSES: tuple[str, ...] = ("closed", "reported", "held", "unproved")
 ACTOR_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 RESERVED_ACTOR_PROFILES: frozenset[str] = frozenset({"direct", "unauth"})
 
@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS runs (
     queued_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    retry_after_at TEXT,
+    silent_nudge_at TEXT,
+    silent_nudge_cand_id INTEGER,
+    unattended_count INTEGER,
+    unattended_at TEXT,
+    nudged_cand_id INTEGER,
+    watchdog_state_json TEXT,
     status TEXT NOT NULL DEFAULT 'running',
     last_progress_at TEXT NOT NULL,
     started_at TEXT NOT NULL,
@@ -281,7 +288,7 @@ CREATE TABLE IF NOT EXISTS reports (
     polished_markdown TEXT,
     auto_submit_after TEXT,
     operator_status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (operator_status IN ('pending','approved','auto_submitted_neon','held','dismissed','captcha_paused')),
+        CHECK (operator_status IN ('pending','approved','submitted','auto_submitted_neon','held','dismissed','captcha_paused')),
     submission_url TEXT,
     submit_note TEXT,
     operator_note TEXT,
@@ -460,8 +467,68 @@ class HuntStore:
                 f"incompatible HuntStore schema version {ver} (expected {SCHEMA_VERSION}); recreate the v8 database"
             )
         self.conn.executescript(SCHEMA_SQL)
+        self._upgrade_reports_status_constraint()
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
+
+    def _upgrade_reports_status_constraint(self) -> None:
+        """Rebuild legacy `reports` tables missing `'submitted'` and migrate filed `approved` rows."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='reports'").fetchone()
+        if row is None:
+            return
+        ddl = str(row[0] or "")
+        if "'submitted'" in ddl:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE reports__v8_submitted (
+                    report_id TEXT PRIMARY KEY,
+                    cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
+                    written_by TEXT NOT NULL CHECK (written_by IN ('checker','tiebreaker','web_deep','verifier','chainer','final_gate')),
+                    self_proved INTEGER NOT NULL DEFAULT 0 CHECK (self_proved IN (0,1)),
+                    title TEXT NOT NULL,
+                    markdown TEXT NOT NULL,
+                    neon_verdict TEXT CHECK (neon_verdict IN ('SUBMIT_APPROVED','HOLD','REJECT')),
+                    neon_note TEXT,
+                    polished_title TEXT,
+                    polished_markdown TEXT,
+                    auto_submit_after TEXT,
+                    operator_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (operator_status IN ('pending','approved','submitted','auto_submitted_neon','held','dismissed','captcha_paused')),
+                    submission_url TEXT,
+                    submit_note TEXT,
+                    operator_note TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO reports__v8_submitted(
+                    report_id, cand_id, written_by, self_proved, title, markdown,
+                    neon_verdict, neon_note, polished_title, polished_markdown,
+                    auto_submit_after, operator_status, submission_url, submit_note,
+                    operator_note, created_at
+                )
+                SELECT
+                    report_id, cand_id, written_by, self_proved, title, markdown,
+                    neon_verdict, neon_note, polished_title, polished_markdown,
+                    auto_submit_after,
+                    CASE
+                        WHEN operator_status = 'approved'
+                             AND submission_url IS NOT NULL
+                             AND trim(submission_url) != ''
+                        THEN 'submitted'
+                        ELSE operator_status
+                    END,
+                    submission_url, submit_note, operator_note, created_at
+                FROM reports;
+                DROP TABLE reports;
+                ALTER TABLE reports__v8_submitted RENAME TO reports;
+                COMMIT;
+                """
+            )
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
 
     def close(self) -> None:
         self.conn.close()
@@ -593,7 +660,7 @@ class HuntStore:
             JOIN candidates c ON c.cand_id = r.cand_id
             JOIN targets t ON t.target_id = c.target_id
             WHERE t.campaign_mode = 'signal_bootstrap'
-              AND r.operator_status IN ('approved','auto_submitted_neon')
+              AND r.operator_status IN ('submitted','auto_submitted_neon')
             """
         )
         return int(row["cnt"]) if row else 0
@@ -606,12 +673,16 @@ class HuntStore:
                 run_id, target_id, role, harness, model_id, model_family, chat_id, session_id,
                 session_title, parent_run_id, script_mode, cap_token_hash, current_cand_id,
                 verdicts_seen_at, sent_after_ts, last_seen_turn_ts, queued_row_id, queued_at,
-                nudge_count, retry_count, status, last_progress_at, started_at, ended_at
+                nudge_count, retry_count, retry_after_at, silent_nudge_at, silent_nudge_cand_id,
+                unattended_count, unattended_at, nudged_cand_id, watchdog_state_json,
+                status, last_progress_at, started_at, ended_at
             ) VALUES (
                 :run_id, :target_id, :role, :harness, :model_id, :model_family, :chat_id, :session_id,
                 :session_title, :parent_run_id, :script_mode, :cap_token_hash, :current_cand_id,
                 :verdicts_seen_at, :sent_after_ts, :last_seen_turn_ts, :queued_row_id, :queued_at,
-                :nudge_count, :retry_count, :status, :last_progress_at, :started_at, :ended_at
+                :nudge_count, :retry_count, :retry_after_at, :silent_nudge_at, :silent_nudge_cand_id,
+                :unattended_count, :unattended_at, :nudged_cand_id, :watchdog_state_json,
+                :status, :last_progress_at, :started_at, :ended_at
             )
             """,
             asdict(r),
@@ -623,17 +694,31 @@ class HuntStore:
         run_id: str,
         *,
         sent_after_ts: str | None = None,
+        clear_sent_after: bool = False,
         last_seen_turn_ts: str | None = None,
         queued_row_id: int | None = None,
         queued_at: str | None = None,
         nudge_count: int | None = None,
         retry_count: int | None = None,
+        retry_after_at: str | None = None,
+        clear_retry_after: bool = False,
+        silent_nudge_at: str | None = None,
+        silent_nudge_cand_id: int | None = None,
+        clear_silent_nudge: bool = False,
+        unattended_count: int | None = None,
+        unattended_at: str | None = None,
+        clear_unattended: bool = False,
+        nudged_cand_id: int | None = None,
+        clear_nudged_cand: bool = False,
+        watchdog_state_json: str | None = None,
         clear_queued: bool = False,
     ) -> None:
-        """Persist orchestrator turn-sync state in SQLite so restarts never trigger false transitions (§3.7 #2)."""
+        """Persist orchestrator turn-sync and timer state in SQLite so restarts never trigger false transitions (§3.7 #2)."""
         sets: list[str] = []
         vals: list[Any] = []
-        if sent_after_ts is not None:
+        if clear_sent_after:
+            sets.append("sent_after_ts=NULL")
+        elif sent_after_ts is not None:
             sets.append("sent_after_ts=?")
             vals.append(sent_after_ts)
         if last_seen_turn_ts is not None:
@@ -654,6 +739,38 @@ class HuntStore:
         if retry_count is not None:
             sets.append("retry_count=?")
             vals.append(int(retry_count))
+        if clear_retry_after:
+            sets.append("retry_after_at=NULL")
+        elif retry_after_at is not None:
+            sets.append("retry_after_at=?")
+            vals.append(retry_after_at)
+        if clear_silent_nudge:
+            sets.extend(["silent_nudge_at=NULL", "silent_nudge_cand_id=NULL"])
+        elif silent_nudge_at is not None:
+            sets.append("silent_nudge_at=?")
+            vals.append(silent_nudge_at)
+            sets.append("silent_nudge_cand_id=?")
+            vals.append(int(silent_nudge_cand_id) if silent_nudge_cand_id is not None else None)
+        elif silent_nudge_cand_id is not None:
+            sets.append("silent_nudge_cand_id=?")
+            vals.append(int(silent_nudge_cand_id))
+        if clear_unattended:
+            sets.extend(["unattended_count=NULL", "unattended_at=NULL"])
+        else:
+            if unattended_count is not None:
+                sets.append("unattended_count=?")
+                vals.append(int(unattended_count))
+            if unattended_at is not None:
+                sets.append("unattended_at=?")
+                vals.append(unattended_at)
+        if clear_nudged_cand:
+            sets.append("nudged_cand_id=NULL")
+        elif nudged_cand_id is not None:
+            sets.append("nudged_cand_id=?")
+            vals.append(int(nudged_cand_id))
+        if watchdog_state_json is not None:
+            sets.append("watchdog_state_json=?")
+            vals.append(watchdog_state_json)
         if not sets:
             return
         vals.append(run_id)
@@ -725,7 +842,16 @@ class HuntStore:
 
     def set_current_cand(self, run_id: str, cand_id: int | None) -> None:
         now = utc_now_iso()
-        self.conn.execute("UPDATE runs SET current_cand_id=?, last_progress_at=? WHERE run_id=?", (cand_id, now, run_id))
+        if cand_id is None:
+            self.conn.execute(
+                "UPDATE runs SET current_cand_id=NULL, nudged_cand_id=NULL, last_progress_at=? WHERE run_id=?",
+                (now, run_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE runs SET current_cand_id=?, last_progress_at=? WHERE run_id=?",
+                (cand_id, now, run_id),
+            )
         self.conn.commit()
 
     def touch_run(self, run_id: str) -> None:
@@ -1044,6 +1170,15 @@ class HuntStore:
         self.conn.execute("UPDATE reports SET submit_note=? WHERE report_id=?", (note, report_id))
         self.conn.commit()
 
+    def reset_for_retry(self, report_id: str, *, auto_submit_after: str | None = None) -> None:
+        """Clear a stopped or CAPTCHA-paused filing state so the next orchestrator tick can retry auto-submit."""
+        due = auto_submit_after or utc_now_iso()
+        self.conn.execute(
+            "UPDATE reports SET submit_note='', operator_status='pending', auto_submit_after=? WHERE report_id=?",
+            (due, report_id),
+        )
+        self.conn.commit()
+
     def clear_auto_submit_after(self, report_id: str) -> None:
         self.conn.execute("UPDATE reports SET auto_submit_after=NULL WHERE report_id=?", (report_id,))
         self.conn.commit()
@@ -1264,11 +1399,15 @@ class HuntStore:
         shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else None
         facts = self._all(
             """
-            SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
-            ORDER BY CASE fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
-                                    WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
-                     created_at DESC
+            SELECT f.fact_kind, f.summary, f.proof_flow_id,
+                   o.status AS obs_status, o.method AS obs_method,
+                   o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
+            FROM facts f
+            LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            ORDER BY CASE f.fact_kind WHEN 'steering' THEN 0 WHEN 'ruled_out' THEN 1 WHEN 'gate' THEN 2 WHEN 'primitive' THEN 3
+                                      WHEN 'policy' THEN 4 WHEN 'waf' THEN 5 ELSE 6 END,
+                     f.created_at DESC
             LIMIT 18
             """,
             (t["program_id"], target_id),
@@ -1348,7 +1487,7 @@ class HuntStore:
         for f in facts:
             if len(lines) >= max_lines - 1:
                 break
-            lines.append(f"{str(f['fact_kind']).upper()}: {' '.join(str(f['summary']).split())[:140]}")
+            lines.append(self._format_fact_brief_line(f, summary_limit=140))
         return "\n".join(lines[:max_lines])
 
     # ------------------------------------------------- sessions & actor_objects
@@ -1536,6 +1675,25 @@ class HuntStore:
             fallback_args = ['"' + q.replace('"', '""') + '"', *args[1:]]
             return self._all(sql, fallback_args)
 
+    @staticmethod
+    def _format_fact_brief_line(row: sqlite3.Row, *, summary_limit: int) -> str:
+        kind = str(row["fact_kind"])
+        summary = " ".join(str(row["summary"]).split())
+        proof_prefix = ""
+        proof_flow_id = str(row["proof_flow_id"] or "").strip()
+        if kind in CLOSURE_FACT_KINDS and proof_flow_id:
+            obs_status = row["obs_status"]
+            obs_method = row["obs_method"]
+            if obs_status is not None or obs_method is not None:
+                st = obs_status if obs_status is not None else "?"
+                meth = str(obs_method or "?")
+                pshape = str(row["obs_path_shape"] or "?")
+                actor = str(row["obs_actor"] or "?")
+                proof_prefix = f"[{proof_flow_id} {st} {meth} {pshape} {actor}] "
+            else:
+                proof_prefix = f"[{proof_flow_id}] "
+        return f"{kind.upper()}: {proof_prefix}{summary[:summary_limit]}"
+
     def compile_target_brief(self, target_id: str, *, max_lines: int = 50) -> list[str]:
         """Active facts, the twin summary and the candidate counts, in at most 50 lines."""
         t = self.get_target(target_id)
@@ -1553,11 +1711,15 @@ class HuntStore:
             lines.append("REPOS: " + ", ".join(f"{repo or '.'}@{str(sha)[:7]}" for repo, sha in sorted(shas.items())))
         rows = self._all(
             """
-            SELECT fact_kind, summary FROM facts
-            WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND superseded_by IS NULL
-            ORDER BY CASE fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
-                                    WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
-                     created_at DESC
+            SELECT f.fact_kind, f.summary, f.proof_flow_id,
+                   o.status AS obs_status, o.method AS obs_method,
+                   o.path_shape AS obs_path_shape, o.actor_profile AS obs_actor
+            FROM facts f
+            LEFT JOIN observations o ON o.flow_id = f.proof_flow_id
+            WHERE f.program_id=? AND (f.target_id IS NULL OR f.target_id=?) AND f.superseded_by IS NULL
+            ORDER BY CASE f.fact_kind WHEN 'policy' THEN 0 WHEN 'auth' THEN 1 WHEN 'waf' THEN 2
+                                      WHEN 'architecture' THEN 3 WHEN 'sibling' THEN 4 ELSE 5 END,
+                     f.created_at DESC
             LIMIT 30
             """,
             (t["program_id"], target_id),
@@ -1568,7 +1730,7 @@ class HuntStore:
             summary = " ".join(str(r["summary"]).split())
             # The Operator's own notes (scope, rules) are shown whole; other facts are cut to keep the brief short.
             cut = len(OPERATOR_NOTE) + OPERATOR_NOTE_MAX if summary.startswith(OPERATOR_NOTE) else 180
-            lines.append(f"{r['fact_kind'].upper()}: {summary[:cut]}")
+            lines.append(self._format_fact_brief_line(r, summary_limit=cut))
         if p:
             key = self.twin_key(str(p["handle"]))
             counts = [f"{k}={len(self.read_twin_sidecar(str(p['handle']), k))}" for k in TWIN_KINDS]

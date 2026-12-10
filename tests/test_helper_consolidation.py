@@ -325,7 +325,7 @@ def test_web_coverage_isolates_roles_and_preserves_sibling_gaps(
     assert t_after_broad["scout_ended_at"] is None
     gaps_after_broad = json.loads(t_after_broad["coverage_gaps_json"])
     assert "web_broad" in gaps_after_broad["by_role"]
-    assert "actor:user_b" in gaps_after_broad["by_role"]["web_broad"]["unread"]
+    assert "route_actor:/api/v1/orders/{id}@user_b" in gaps_after_broad["by_role"]["web_broad"]["unread"]
 
     # Now user_b is probed before web_deep stops, so web_deep has different gaps
     store.insert_observation(
@@ -356,8 +356,8 @@ def test_web_coverage_isolates_roles_and_preserves_sibling_gaps(
     gaps_after_deep = json.loads(t_after_deep["coverage_gaps_json"])
     assert set(gaps_after_deep["by_role"].keys()) == {"web_broad", "web_deep"}
     # web_broad's earlier gap record is preserved intact!
-    assert "actor:user_b" in gaps_after_deep["by_role"]["web_broad"]["unread"]
-    assert "actor:user_b" not in gaps_after_deep["by_role"]["web_deep"]["unread"]
+    assert "route_actor:/api/v1/orders/{id}@user_b" in gaps_after_deep["by_role"]["web_broad"]["unread"]
+    assert "route_actor:/api/v1/orders/{id}@user_b" not in gaps_after_deep["by_role"]["web_deep"]["unread"]
 
     # HQ remains readable with top-level unread/reasons
     detail = hq.target_detail(store, tid)
