@@ -29,16 +29,16 @@ from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kin
 from hackbot.core.util import safe_json_dumps
 
 
-OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
+OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
-    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
+    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "oob",
+    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "desync", "oob",
     "js", "jwt", "proto", "evidence-index", "session",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook", "doctor"})
@@ -217,6 +217,10 @@ def obs_get(flow_id: str) -> dict[str, Any]:
     return _default_client().call("obs", action="get", flow_id=flow_id)
 
 
+def obs_diff(flow_a: str, flow_b: str, *, raw_headers: bool = False) -> dict[str, Any]:
+    return _default_client().call("obs", action="diff", flow_a=flow_a, flow_b=flow_b, raw_headers=raw_headers)
+
+
 def fact_add(
     fact_kind: str,
     summary: str,
@@ -338,7 +342,16 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         what = args.sub
         if what == "show":
             counters = _gateway_counters(client)
-            return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
+            frozen = dict(store.list_active_waf_freezes())
+            for host, secs in (counters.get("frozen_hosts") or {}).items():
+                frozen[host] = max(float(frozen.get(host, 0.0)), float(secs))
+            return hq.snapshot(
+                store,
+                cfg,
+                frozen=frozen,
+                gateway=bool(counters),
+                include_archived=bool(getattr(args, "include_archived", False)),
+            )
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
         if what == "variants":
@@ -349,6 +362,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.set_default_variant(store, cfg, args.variant)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
+        if what == "evidence":
+            return hq.evidence_detail(store, cfg, args.id, args.kind, args.ref)
         if what == "log":
             return {"ok": True, "events": hq.activity(store, cfg, limit=200), "file": str(cfg.events_log_path)}
         if what == "retry":
@@ -361,6 +376,10 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.set_paused(cfg, what == "pause")
         if what in ("hunt", "rest"):
             return hq.set_hunting(store, cfg, args.id, what == "hunt", force=bool(getattr(args, "force", False)))
+        if what == "stop":
+            return hq.stop_target(store, cfg, args.id)
+        if what == "abort":
+            return hq.abort_run(store, cfg, args.id)
         if what == "limit":
             return hq.set_limit(cfg, args.n)
         if what == "autosubmit":
@@ -369,6 +388,8 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             return hq.add_note(store, args.id, args.text)
         if what == "forget":
             return hq.forget(store, args.id)
+        if what == "scrub":
+            return hq.scrub_report(store, cfg, args.id)
         if what in ("approve", "hold", "dismiss", "submitted", "reopen"):
             return hq.decide(store, cfg, args.id, what, getattr(args, "reason", None), getattr(args, "url", None))
         if what == "bulk":
@@ -420,8 +441,69 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
                 variant=getattr(args, "variant", None),
+                ev_score=args.ev_score,
+                freshness_tier=args.freshness_tier,
                 program_id=args.program,
             )
+        if what == "session-set":
+            cookies_val: Any = args.cookies_json
+            headers_val: dict[str, str] = _parse_headers(args.header)
+            jwt_val: str | None = None
+            merge_val = bool(args.merge)
+            probe_val = bool(args.probe)
+            probe_url_val: str | None = args.url
+            if getattr(args, "stdin", False):
+                raw_in = sys.stdin.read().strip()
+                if raw_in:
+                    try:
+                        payload = json.loads(raw_in)
+                    except ValueError as exc:
+                        raise HbError(f"invalid --stdin JSON payload: {exc}") from exc
+                    if not isinstance(payload, dict):
+                        raise HbError("--stdin payload must be a JSON object")
+                    if payload.get("cookies") is not None:
+                        cookies_val = payload["cookies"]
+                    elif payload.get("cookies_json") is not None and str(payload["cookies_json"]).strip():
+                        cookies_val = str(payload["cookies_json"]).strip()
+                    if isinstance(payload.get("headers"), dict):
+                        headers_val.update({str(k): str(v) for k, v in payload["headers"].items()})
+                    raw_hdr = payload.get("header")
+                    if isinstance(raw_hdr, str) and raw_hdr.strip():
+                        headers_val.update(_parse_headers([ln for ln in raw_hdr.splitlines() if ln.strip()]))
+                    elif isinstance(raw_hdr, list):
+                        headers_val.update(_parse_headers([str(x) for x in raw_hdr if str(x).strip()]))
+                    if payload.get("jwt_raw"):
+                        jwt_val = str(payload["jwt_raw"]).strip()
+                    if "merge" in payload:
+                        merge_val = bool(payload["merge"])
+                    if "probe" in payload:
+                        probe_val = bool(payload["probe"])
+                    if payload.get("url"):
+                        probe_url_val = str(payload["url"]).strip()
+            return hq.session_set(
+                store,
+                cfg,
+                args.id,
+                args.actor,
+                cookies=cookies_val,
+                headers=headers_val or None,
+                jwt_raw=jwt_val,
+                merge=merge_val,
+                probe=probe_val,
+                probe_url=probe_url_val,
+            )
+        if what == "session-check":
+            actor_name = getattr(args, "actor_opt", None) or getattr(args, "actor", None)
+            return hq.session_check(
+                store,
+                cfg,
+                args.id,
+                actor=actor_name,
+                probe=bool(args.probe),
+                probe_url=args.url,
+            )
+        if what == "session-delete":
+            return hq.session_delete(store, cfg, args.id, args.actor)
         if what == "verify-policy":
             return hq.verify_web_policy(
                 store,
@@ -430,6 +512,33 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 status=args.status,
                 policy_text=args.policy_text,
                 policy_file=Path(args.policy_file) if args.policy_file else None,
+            )
+        if what == "edit":
+            return hq.update_target(
+                store,
+                cfg,
+                args.id,
+                urls=list(args.url) if args.url is not None else None,
+                excludes=list(args.exclude) if args.exclude is not None else None,
+                clear_excludes=bool(args.clear_excludes),
+                headers=_parse_headers(args.header) if args.header is not None else None,
+                clear_headers=bool(args.clear_headers),
+                max_rps=args.max_rps,
+                policy_text=args.policy_text,
+                allow_self_lockout=args.allow_self_lockout,
+                campaign_mode=args.campaign_mode,
+            )
+        if what == "archive":
+            return hq.archive_target(store, cfg, args.id)
+        if what == "unarchive":
+            return hq.unarchive_target(store, cfg, args.id)
+        if what == "delete":
+            return hq.delete_target(
+                store,
+                cfg,
+                args.id,
+                force=bool(args.force),
+                purge_files=bool(args.purge_files),
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -844,9 +953,15 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
 def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         raise HbError("hb intake runs on the host, not in an agent sandbox")
+    from hackbot.core.store import HuntStore
     from hackbot.surfaces.web import intake
     if args.sub == "sync":
-        return intake.sync_catalog(cfg)
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            return intake.sync_catalog(cfg, store=store)
+        finally:
+            store.close()
     if args.sub == "search":
         try:
             return intake.search_catalog(
@@ -854,11 +969,21 @@ def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 platform=args.platform,
                 bounty_only=args.bounty_only,
                 query=args.query,
+                min_bounty=args.min_bounty,
+                min_ev=args.min_ev,
+                freshness=args.freshness,
                 anti_ai=args.anti_ai,
                 limit=args.limit,
             )
         except ValueError as exc:
             raise HbError(str(exc)) from exc
+    if args.sub == "rescore":
+        cfg.ensure_dirs()
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            return intake.rescore_queued_targets(store, cfg)
+        finally:
+            store.close()
     if args.sub == "show":
         try:
             return intake.show_catalog_program(cfg, args.handle, platform=args.platform)
@@ -1125,10 +1250,22 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
         if args.sub == "list":
             return cl.call("session_list")
         if args.sub == "import":
-            return cl.call("session_import", actor=args.actor, flow_id=args.from_flow)
-        if args.sub == "set":
             if args.actor is not None:
                 target_hint: str | None = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            return cl.call(
+                "session_import",
+                target_id=target_hint,
+                actor=actor,
+                flow_id=args.from_flow,
+                merge=bool(getattr(args, "merge", False)),
+            )
+        if args.sub == "set":
+            if args.actor is not None:
+                target_hint = args.target_or_actor
                 actor = args.actor
             else:
                 target_hint = None
@@ -1147,6 +1284,7 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 actor=actor,
                 cookies=cookies,
                 headers=headers,
+                merge=bool(getattr(args, "merge", False)),
             )
         if args.sub == "check":
             target_hint = args.target
@@ -1158,83 +1296,93 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 "session_check",
                 target_id=target_hint,
                 actor=actor,
+                probe=bool(getattr(args, "probe", False)),
+                url=getattr(args, "url", None),
             )
+        if args.sub == "delete":
+            if args.actor is not None:
+                target_hint = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            return cl.call(
+                "session_delete",
+                target_id=target_hint,
+                actor=actor,
+            )
+        if args.sub == "login":
+            raise HbError("hb session login is host-only (requires headed Browser A on host)")
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
-    from hackbot.core.store import HuntStore, validate_actor_profile
-    from hackbot.gateway.server import normalize_session_credentials
+    from hackbot.core.store import HuntStore
+    from hackbot.runtime import sessions as session_svc
 
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         if args.sub == "list":
-            rows = store.list_sessions(args.target)
-            return {
-                "ok": True,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "expires_at": r["expires_at"],
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+            return session_svc.list_sessions(store, args.target)
         if args.sub == "set":
             if not args.actor:
-                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value]")
-            target_id = args.target_or_actor
-            try:
-                actor = validate_actor_profile(args.actor)
-            except ValueError as exc:
-                raise HbError(str(exc)) from exc
+                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value] [--merge]")
             raw_cookies = sys.stdin.read().strip() if getattr(args, "cookies_stdin", False) else args.cookies_json
-            try:
-                cookies, headers, jwt_raw = normalize_session_credentials(
-                    raw_cookies,
-                    _parse_headers(args.header),
-                )
-            except (ValueError, json.JSONDecodeError) as exc:
-                raise HbError(f"invalid session credentials: {exc}") from exc
-            store.save_session(
-                target_id,
-                actor,
-                cookies=cookies,
-                headers=headers,
-                jwt_raw=jwt_raw,
-                status="valid",
+            res = session_svc.set_session(
+                store,
+                args.target_or_actor,
+                args.actor,
+                cookies_raw=raw_cookies,
+                headers_raw=_parse_headers(args.header),
+                merge=bool(getattr(args, "merge", False)),
             )
-            return {
-                "ok": True,
-                "target_id": target_id,
-                "actor": actor,
-                "status": "valid",
-                "cookie_names": sorted(cookies.keys()),
-                "header_names": sorted(headers.keys()),
-                "has_jwt": bool(jwt_raw),
-            }
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session set failed"))
+            return res
+        if args.sub == "import":
+            if not args.actor:
+                raise HbError("usage on host: hb session import <target> <actor> --from-flow <flow_id> [--merge]")
+            res = session_svc.import_session(
+                store,
+                args.target_or_actor,
+                args.actor,
+                args.from_flow,
+                merge=bool(getattr(args, "merge", False)),
+            )
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session import failed"))
+            return res
         if args.sub == "check":
             if not args.target:
-                raise HbError("usage on host: hb session check <target> [--actor ...]")
-            rows = store.list_sessions(args.target)
-            if args.actor:
-                want = str(args.actor).strip().lower()
-                rows = [r for r in rows if str(r["actor_profile"]).lower() == want]
-            return {
-                "ok": True,
-                "target_id": args.target,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+                raise HbError("usage on host: hb session check <target> [--actor ...] [--probe] [--url ...]")
+            return session_svc.check_sessions(
+                store,
+                args.target,
+                actor=args.actor,
+                probe=bool(getattr(args, "probe", False)),
+                probe_url=getattr(args, "url", None),
+                cfg=cfg,
+            )
+        if args.sub == "delete":
+            if not args.actor:
+                raise HbError("usage on host: hb session delete <target> <actor>")
+            res = session_svc.delete_session(store, args.target_or_actor, args.actor)
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session delete failed"))
+            return res
+        if args.sub == "login":
+            res = session_svc.login_session(
+                store,
+                cfg,
+                args.target,
+                args.actor,
+                url=getattr(args, "url", None),
+                no_wait=bool(getattr(args, "no_wait", False)),
+                probe=bool(getattr(args, "probe", False)),
+                probe_url=getattr(args, "probe_url", None),
+            )
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session login failed"))
+            return res
         raise HbError(f"unknown session subcommand {args.sub!r}")
     finally:
         store.close()
@@ -1281,11 +1429,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start", "variants"):
+    shw = hq_sub.add_parser("show")
+    shw.add_argument("--include-archived", action="store_true", help="Include archived targets in the snapshot")
+    for name in ("log", "pause", "resume", "start", "variants"):
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
-    for name in ("target", "rest", "forget", "open"):
+    for name in ("target", "rest", "stop", "abort", "forget", "open", "archive", "unarchive"):
         hq_sub.add_parser(name).add_argument("id")
     vr = hq_sub.add_parser("variant", help="Set the web hunting variant for a web target (refused mid-run unless resting/paused)")
     vr.add_argument("id")
@@ -1299,7 +1449,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     hunt_p.add_argument("id")
     hunt_p.add_argument("--force", action="store_true", help="Code/web3: re-audit fully even if no commit changed since the last audit")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
-    for name in ("approve", "hold", "reopen"):
+    ev_hq = hq_sub.add_parser("evidence", help="Load full HTTP flow, OOB hit, or bounded artifact preview for a candidate")
+    ev_hq.add_argument("id", type=int)
+    ev_hq.add_argument("--kind", required=True, choices=("flow", "oob", "artifact"))
+    ev_hq.add_argument("--ref", required=True)
+    for name in ("approve", "hold", "reopen", "scrub"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
     blk_hq = hq_sub.add_parser("bulk", help="Bulk hold, dismiss, or reopen multiple candidates")
     blk_hq.add_argument("action", choices=("hold", "dismiss", "reopen"))
@@ -1363,11 +1517,54 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
     adw.add_argument("--variant", default=None, help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1)")
+    adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
+    adw.add_argument(
+        "--freshness-tier",
+        default=None,
+        choices=("hot", "fresh", "normal", "stale"),
+        help="Explicit freshness tier override (hot|fresh|normal|stale); pins target against catalog rescoring",
+    )
+
+    hq_ss = hq_sub.add_parser("session-set", help="Set or refresh actor credentials for a target (supports --stdin JSON so secrets never appear in argv)")
+    hq_ss.add_argument("id", help="Target id")
+    hq_ss.add_argument("actor", help="Actor profile name (e.g. user_a)")
+    hq_ss.add_argument("--stdin", action="store_true", help="Read JSON payload ({cookies_json, header, headers, jwt_raw, merge, probe, url}) from stdin")
+    hq_ss.add_argument("--cookies-json", default=None)
+    hq_ss.add_argument("-H", "--header", action="append", default=[])
+    hq_ss.add_argument("--merge", action="store_true", help="Merge with existing stored cookies/headers instead of replacing")
+    hq_ss.add_argument("--probe", action="store_true", help="Run a live verification probe after saving")
+    hq_ss.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    hq_sc = hq_sub.add_parser("session-check", help="Inspect or live-probe actor sessions for a target")
+    hq_sc.add_argument("id", help="Target id")
+    hq_sc.add_argument("actor", nargs="?", default=None, help="Optional actor profile name")
+    hq_sc.add_argument("--actor", dest="actor_opt", default=None)
+    hq_sc.add_argument("--probe", action="store_true", help="Send a live GET probe with stored credentials")
+    hq_sc.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    hq_sd = hq_sub.add_parser("session-delete", help="Delete an actor session from a target")
+    hq_sd.add_argument("id", help="Target id")
+    hq_sd.add_argument("actor", help="Actor profile name")
     vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
     vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")
     vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
     vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
     vp.add_argument("--policy-text", default=None, help="Inline program policy text")
+
+    edw = hq_sub.add_parser("edit", help="Live-edit target scope, rate limit, required headers, or policy")
+    edw.add_argument("id", help="Target id (e.g. tgt_acme)")
+    edw.add_argument("--url", action="append", default=None, help="Replace in-scope base URLs/domains (repeatable)")
+    edw.add_argument("--exclude", action="append", default=None, help="Replace out-of-scope host/path patterns (repeatable)")
+    edw.add_argument("--clear-excludes", action="store_true", help="Clear all out-of-scope exclusions")
+    edw.add_argument("-H", "--header", action="append", default=None, help="Replace required safe-harbor headers 'Key: Value' (repeatable)")
+    edw.add_argument("--clear-headers", action="store_true", help="Clear all required safe-harbor headers")
+    edw.add_argument("--max-rps", type=float, default=None, help="Per-host RPS ceiling (0.05..10.0)")
+    edw.add_argument("--policy-text", default=None, help="Updated program policy text (re-runs anti-AI check)")
+    edw.add_argument("--allow-self-lockout", action=argparse.BooleanOptionalAction, default=None, help="Permit or block /logout* and account-switch paths in ScopeChecker")
+    edw.add_argument("--campaign-mode", default=None, choices=("vdp", "bounty"), help="Campaign mode")
+
+    dl = hq_sub.add_parser("delete", help="Permanently delete a target and all dependent rows")
+    dl.add_argument("id", help="Target id (e.g. tgt_acme)")
+    dl.add_argument("--force", action="store_true", help="End any running agents before deleting")
+    dl.add_argument("--purge-files", action="store_true", help="Also delete the target's work_dir artifacts")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
@@ -1468,8 +1665,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
-    rc_race = _add("race", help="Single HTTP/2 burst race probe (<=10 concurrent requests)")
-    rc_race.add_argument("url")
+    rc_race = _add("race", help="Single-packet HTTP/2 or last-byte race burst (<=10 concurrent requests)")
+    rc_race.add_argument("url", nargs="?", default=None)
     rc_race.add_argument("-X", "--method", default="POST")
     rc_race.add_argument("--actor", default="user_a")
     rc_race.add_argument("-H", "--header", action="append", default=[])
@@ -1477,6 +1674,35 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rc_race.add_argument("--body-file", default=None)
     rc_race.add_argument("--json-stdin", action="store_true")
     rc_race.add_argument("--count", type=int, default=8)
+    rc_race.add_argument(
+        "--sync",
+        dest="sync_mode",
+        choices=("auto", "h2_single_packet", "last_byte", "gather"),
+        default="auto",
+        help="Wire synchronization mode (default: auto -> h2_single_packet with http/1.1 last_byte fallback)",
+    )
+    rc_race.add_argument(
+        "--req",
+        dest="reqs",
+        action="append",
+        default=[],
+        help="Repeatable JSON request object for multi-endpoint bursts (e.g. '{\"url\":\"...\",\"method\":\"POST\",\"body\":{...}}')",
+    )
+    rc_race.add_argument(
+        "--plan-file",
+        default=None,
+        help="Path to JSON file containing a list of request objects or {\"requests\":[...], \"sync_mode\":\"...\"}",
+    )
+
+    # desync
+    ds = _add("desync", help="Bounded HTTP/1.1 & HTTP/2 protocol framing timing diagnostic (<=2 probes)")
+    ds.add_argument("url")
+    ds.add_argument("--mode", choices=("cl-te", "te-cl", "h2-cl", "h2-te"), default="cl-te")
+    ds.add_argument("-X", "--method", default="POST")
+    ds.add_argument("--actor", default="user_a")
+    ds.add_argument("-H", "--header", action="append", default=[])
+    ds.add_argument("--timeout", type=float, default=None, help="Bounded socket timeout in seconds (0.2..15.0)")
+    ds.add_argument("--probes", type=int, default=1, choices=(1, 2), help="Number of diagnostic probes (1 or 2)")
 
     # oob
     oob = _add("oob", help="Host-managed Interactsh OOB canary allocator, lister & poller")
@@ -1553,6 +1779,13 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     )
     ob_j.add_argument("flow_id", help="Captured flow_id to inspect for JWTs")
     ob_j.add_argument("--pubkey-flow", default=None, help="Optional flow_id carrying the server PEM/JWKS public key")
+    ob_d = ob_sub.add_parser(
+        "diff",
+        help="Structurally diff two captured flows (JSON keys/values across arrays, HTML blocks/links, and headers)",
+    )
+    ob_d.add_argument("flow_a", help="Baseline flow_id")
+    ob_d.add_argument("flow_b", help="Comparison flow_id")
+    ob_d.add_argument("--raw-headers", action="store_true", help="Include noisy CDN telemetry headers")
 
     _EI_COLLECTIONS = ("all", "routes", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns", "forms", "pages")
     ei = _add(
@@ -1577,20 +1810,24 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     )
 
     # intake & session
-    itk = _add("intake", help="Sync and search public bounty-targets-data catalog (host only)")
+    itk = _add("intake", help="Sync, search, and rescore public bounty-targets-data catalog (host only)")
     itk_sub = itk.add_subparsers(dest="sub", required=True)
-    itk_sub.add_parser("sync")
-    itk_s = itk_sub.add_parser("search")
+    itk_sub.add_parser("sync", help="Download public catalog snapshots, update local diff ledger, and rescore queued targets")
+    itk_s = itk_sub.add_parser("search", help="Search local catalog with EV/freshness/bounty filters")
     itk_s.add_argument("--platform", default=None)
     itk_s.add_argument("--bounty-only", action="store_true")
+    itk_s.add_argument("--min-bounty", type=float, default=None, help="Minimum max_bounty threshold")
+    itk_s.add_argument("--min-ev", type=float, default=None, help="Minimum EV score threshold (0.0..10.0)")
+    itk_s.add_argument("--freshness", default=None, choices=("hot", "fresh", "normal", "stale"), help="Filter by local diff freshness tier")
     itk_s.add_argument("--query", default=None)
     itk_s.add_argument("--anti-ai", default=None, choices=("allowed", "restricted", "unknown", "prohibited"), help="Filter by Anti-AI policy status")
     itk_s.add_argument("--limit", type=int, default=25)
+    itk_sub.add_parser("rescore", help="Refresh ev_score and freshness_tier for queued unpinned catalog targets")
     itk_show = itk_sub.add_parser("show", help="Show full catalog entry and untruncated policy text for a program")
     itk_show.add_argument("handle", help="Program handle or name from synced catalog")
     itk_show.add_argument("--platform", default=None, choices=("yeswehack", "intigriti", "hackerone", "bugcrowd"))
 
-    ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
+    ses = _add("session", help="Manage actor sessions (list/set/import/check/delete/login; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
     ses_l = ses_sub.add_parser("list")
     ses_l.add_argument("--target", default=None)
@@ -1600,12 +1837,27 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_s.add_argument("--cookies-json", default=None)
     ses_s.add_argument("--cookies-stdin", action="store_true", help="Read cookies JSON object from stdin (zero shell quoting)")
     ses_s.add_argument("-H", "--header", action="append", default=[])
-    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
-    ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
+    ses_s.add_argument("--merge", action="store_true", help="Merge incoming cookies/headers with existing stored credentials")
+    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (sandbox: <actor>; host: <target> <actor>)")
+    ses_i.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
+    ses_i.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
     ses_i.add_argument("--from-flow", required=True, help="Captured login/auth flow_id from hb req / hb obs")
-    ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
+    ses_i.add_argument("--merge", action="store_true", help="Merge imported credentials with existing stored session")
+    ses_c = ses_sub.add_parser("check", help="Inspect or live-probe stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
     ses_c.add_argument("target", nargs="?", default=None, help="Actor name in sandbox (optional), or target_id on host")
     ses_c.add_argument("--actor", default=None)
+    ses_c.add_argument("--probe", action="store_true", help="Send a live GET probe with stored credentials")
+    ses_c.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    ses_d = ses_sub.add_parser("delete", help="Delete a stored actor session (sandbox: hb session delete <actor>; host: hb session delete <target> <actor>)")
+    ses_d.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
+    ses_d.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
+    ses_lg = ses_sub.add_parser("login", help="Interactive Browser A login for an actor via BrowserABroker (host only)")
+    ses_lg.add_argument("target", help="Target id (e.g. tgt_...)")
+    ses_lg.add_argument("actor", help="Actor profile name (e.g. user_a)")
+    ses_lg.add_argument("--url", default=None, help="Optional login URL (defaults to last 2xx or first in-scope URL)")
+    ses_lg.add_argument("--no-wait", action="store_true", help="Return handoff_id immediately without blocking for Enter")
+    ses_lg.add_argument("--probe", action="store_true", help="Run a live --probe verification after syncing cookies")
+    ses_lg.add_argument("--probe-url", default=None, help="Optional URL to probe when --probe is set")
 
     # fact
     fc = _add("fact", help="Read Target Brief, search, or record durable facts (incl. ruled_out / gate dead-ends)")
@@ -1872,6 +2124,53 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             resume=getattr(args, "resume", None),
         )
     if cmd == "race":
+        sync_mode = getattr(args, "sync_mode", "auto") or "auto"
+        batch_reqs: list[dict[str, Any]] = []
+        plan_file = getattr(args, "plan_file", None)
+        if plan_file:
+            try:
+                plan_data = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HbError(f"invalid --plan-file {plan_file!r}: {exc}") from exc
+            if isinstance(plan_data, list):
+                batch_reqs.extend(plan_data)
+            elif isinstance(plan_data, dict) and isinstance(plan_data.get("requests"), list):
+                batch_reqs.extend(plan_data["requests"])
+                if sync_mode == "auto" and plan_data.get("sync_mode"):
+                    sync_mode = str(plan_data["sync_mode"])
+            else:
+                raise HbError("--plan-file must contain a JSON array or {\"requests\": [...]}")
+        for raw_req in getattr(args, "reqs", None) or []:
+            try:
+                parsed_req = json.loads(raw_req)
+            except ValueError as exc:
+                raise HbError(f"invalid --req JSON: {exc}") from exc
+            if not isinstance(parsed_req, dict):
+                raise HbError("--req must be a JSON object")
+            batch_reqs.append(parsed_req)
+        if not batch_reqs and not args.url and args.json_stdin:
+            raw_stdin = sys.stdin.read()
+            try:
+                stdin_data = json.loads(raw_stdin)
+            except ValueError as exc:
+                raise HbError(f"invalid --json-stdin race batch: {exc}") from exc
+            if isinstance(stdin_data, list):
+                batch_reqs.extend(stdin_data)
+            elif isinstance(stdin_data, dict) and isinstance(stdin_data.get("requests"), list):
+                batch_reqs.extend(stdin_data["requests"])
+                if sync_mode == "auto" and stdin_data.get("sync_mode"):
+                    sync_mode = str(stdin_data["sync_mode"])
+            else:
+                raise HbError("--json-stdin without url must be a JSON array or {\"requests\": [...]}")
+        if batch_reqs:
+            return cl.call(
+                "race",
+                requests=batch_reqs,
+                actor=args.actor,
+                sync_mode=sync_mode,
+            )
+        if not args.url:
+            raise HbError("race requires a url, --req, or --plan-file")
         body = _read_body_arg(args.body, args.body_file, args.json_stdin)
         return cl.call(
             "race",
@@ -1881,6 +2180,18 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             headers=_parse_headers(args.header) or None,
             body=body,
             count=args.count,
+            sync_mode=sync_mode,
+        )
+    if cmd == "desync":
+        return cl.call(
+            "desync",
+            url=args.url,
+            mode=args.mode,
+            method=args.method,
+            actor=args.actor,
+            headers=_parse_headers(args.header) or None,
+            timeout=args.timeout,
+            probes=args.probes,
         )
     if cmd == "oob":
         if args.sub == "new":
@@ -1940,6 +2251,14 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             grpc_web_text=bool(args.grpc_web_text),
         )
     if cmd == "obs":
+        if args.sub == "diff":
+            return cl.call(
+                "obs",
+                action="diff",
+                flow_a=args.flow_a,
+                flow_b=args.flow_b,
+                raw_headers=bool(args.raw_headers),
+            )
         if args.sub == "jwt":
             return cl.call(
                 "obs",

@@ -11,18 +11,28 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from hackbot.core.redact import CREDENTIAL_HEADERS
 from hackbot.core.store import HuntStore
 from hackbot.core.util import sha256_text
 from hackbot.surfaces.web.discovery import discover_2xx_get_endpoints
-
-HttpCallFn = Callable[[str, str, str, dict[str, Any] | str | None], dict[str, Any]]
-
-# Fields whose values churn per-request (never a signal of a real authorization difference between actors).
-_VOLATILE_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:ts|time|timestamp|datetime|date|created|createdat|updated|updatedat|modified|"
-    r"expires?|exp|iat|nbf|nonce|csrf|xsrf|request_?id|req_?id|trace_?id|span_?id|correlation_?id|"
-    r"etag|last_?modified|session_?id|sid|jti|seq|cursor|version|revision)(?:$|_)|^(?:now|today|server_?time)$"
+from hackbot.surfaces.web.ops import (
+    diff_flows,
+    has_genuine_state_change,
+    is_privileged_actor,
+    is_silent_noop,
+    mask_volatile,
 )
+
+HttpCallFn = Callable[..., dict[str, Any]]
+_STRIP_SWEEP_HEADERS: frozenset[str] = CREDENTIAL_HEADERS | frozenset({"host", "content-length", "transfer-encoding"})
+
+
+def _strip_credential_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    if not headers:
+        return None
+    cleaned = {str(k): str(v) for k, v in headers.items() if str(k).lower() not in _STRIP_SWEEP_HEADERS}
+    return cleaned or None
+
 # Deterministic bogus path tokens so soft404 calibration is reproducible (no live randomness).
 _SOFT404_TOKENS = ("hb-nonexistent-9c3f1a", "hb-not-here-71d20e")
 _CHECKPOINT_STOP_TOKENS = ("waf_frozen", "rate_limit", "budget", "session_expired")
@@ -82,65 +92,46 @@ def receipt_body(reply: dict[str, Any]) -> str:
     return str(reply.get("preview") or "")
 
 
-def _mask_volatile(node: Any, depth: int = 0) -> Any:
-    if depth > 6:
-        return "<deep>"
-    if isinstance(node, dict):
-        return {k: ("<masked>" if isinstance(k, str) and _VOLATILE_KEY_RE.search(k) else _mask_volatile(v, depth + 1)) for k, v in node.items()}
-    if isinstance(node, list):
-        return [_mask_volatile(x, depth + 1) for x in node[:50]]
-    return node
-
-
 def body_signature(body: str) -> str:
     """Stable signature of a response body: masked-JSON for structured replies, whitespace-normalized for text."""
     s = (body or "").strip()
     if s[:1] in ("{", "["):
         try:
-            return sha256_text(json.dumps(_mask_volatile(json.loads(s)), sort_keys=True, ensure_ascii=True))
+            return sha256_text(json.dumps(mask_volatile(json.loads(s)), sort_keys=True, ensure_ascii=True))
         except (ValueError, TypeError):
             pass
     return sha256_text(" ".join(s.split()))
 
 
-_NOOP_ZERO_KEYS = ("affected", "updated", "deleted", "modified", "count", "rowsAffected", "changed")
+def graft_ids_into_body(
+    base_body: Any, owner_objects: list[Any]
+) -> tuple[Any, list[dict[str, str]], list[dict[str, str]]]:
+    """Graft an owner actor's foreign-key IDs into a request body so a probe actor's request targets owner objects.
 
-
-def is_silent_noop(method: str, status: int, body: str) -> bool:
-    """A state-changing verb that returns HTTP 200 but changed nothing (silent BFLA/BOLA tell)."""
-    if method.upper() not in ("POST", "PUT", "PATCH", "DELETE") or status != 200:
-        return False
-    s = (body or "").strip()
-    if s in ("", "{}", "[]", "null", "true"):
-        return True
-    if s.startswith("{"):
-        try:
-            obj = json.loads(s)
-        except ValueError:
-            return False
-        if isinstance(obj, dict):
-            if not obj:
-                return True
-            for k in _NOOP_ZERO_KEYS:
-                if k in obj and obj[k] in (0, False, None, []):
-                    return True
-    return False
-
-
-def graft_ids_into_body(base_body: Any, owner_objects: list[Any]) -> tuple[Any, list[dict[str, str]]]:
-    """Graft an owner actor's foreign-key IDs into a request body so a probe actor's request targets owner objects."""
+    Supports duplicate `field_name` entries across `owner_objects` (preserving all unique values in order)
+    and returns `(grafted_body, grafted_fields, matched_owner_fields)` where `matched_owner_fields` records
+    fields that already held one of the owner's object IDs (e.g. when replaying an owner's captured flow).
+    """
     obj: Any
     if isinstance(base_body, str):
         try:
             obj = json.loads(base_body)
         except ValueError:
-            return base_body, []
-    elif isinstance(base_body, dict):
+            return base_body, [], []
+    elif isinstance(base_body, (dict, list)):
         obj = json.loads(json.dumps(base_body))  # deep copy
     else:
-        return base_body, []
-    by_field: dict[str, str] = {str(o["field_name"]): str(o["value"]) for o in owner_objects}
+        return base_body, [], []
+    by_field: dict[str, list[str]] = {}
+    for o in owner_objects:
+        fn = str(o["field_name"])
+        val = str(o["value"])
+        vals = by_field.setdefault(fn, [])
+        if val not in vals:
+            vals.append(val)
+    cursors: dict[str, int] = {}
     grafted: list[dict[str, str]] = []
+    matched_owner_fields: list[dict[str, str]] = []
 
     def _walk(node: Any, depth: int = 0) -> None:
         if depth > 6:
@@ -150,15 +141,29 @@ def graft_ids_into_body(base_body: Any, owner_objects: list[Any]) -> tuple[Any, 
                 v = node[k]
                 if isinstance(v, (dict, list)):
                     _walk(v, depth + 1)
-                elif k in by_field and str(v) != by_field[k]:
-                    grafted.append({"field": str(k), "from": str(v), "to": by_field[k]})
-                    node[k] = by_field[k]
+                elif k in by_field:
+                    candidates = by_field[k]
+                    cur_str = str(v)
+                    if cur_str in candidates:
+                        matched_owner_fields.append({"field": str(k), "value": cur_str})
+                    else:
+                        idx = cursors.get(k, 0)
+                        target_val = candidates[idx % len(candidates)]
+                        cursors[k] = idx + 1
+                        new_val: Any = target_val
+                        if isinstance(v, int) and not isinstance(v, bool):
+                            try:
+                                new_val = int(target_val)
+                            except (ValueError, TypeError):
+                                new_val = target_val
+                        grafted.append({"field": str(k), "from": cur_str, "to": target_val})
+                        node[k] = new_val
         elif isinstance(node, list):
             for item in node:
                 _walk(item, depth + 1)
 
     _walk(obj)
-    return obj, grafted
+    return obj, grafted, matched_owner_fields
 
 
 @dataclass(slots=True)
@@ -248,9 +253,10 @@ def _call_with_headers(
     body: Any,
     headers: dict[str, str] | None,
 ) -> dict[str, Any]:
-    if headers is None:
+    clean = _strip_credential_headers(headers)
+    if clean is None:
         return http_caller(actor, method, url, body)
-    return http_caller(actor, method, url, body, headers)
+    return http_caller(actor, method, url, body, clean)
 
 
 class ParameterSweeper:
@@ -269,6 +275,8 @@ class ParameterSweeper:
         method: str = "GET",
         actor_owner: str = "user_a",
         actor_probe: str = "user_b",
+        body: Any = None,
+        headers: dict[str, str] | None = None,
         resume_checkpoint_id: str | None = None,
         checkpoint_out: dict[str, Any] | None = None,
     ) -> list[SweepFinding]:
@@ -307,7 +315,7 @@ class ParameterSweeper:
             url = endpoint_template.replace(f"{{{field_name}}}", val).replace("{id}", val)
             if re.search(r"\{[A-Za-z_]\w*\}", url):
                 continue  # another placeholder is still unfilled: never send a literal {name}
-            reply = http_caller(actor_probe, method, url, None)
+            reply = _call_with_headers(http_caller, actor_probe, method, url, body, headers)
             if reply.get("ok") is False:
                 stop = str(reply.get("error", ""))
                 if _is_checkpoint_stop(stop):
@@ -333,10 +341,10 @@ class ParameterSweeper:
                 results.append(SweepFinding(target_id=target_id, obj_id=str(row["obj_id"]), url=url, actor_owner=actor_owner, actor_probe=actor_probe, status=0, canary_hit=False, error=stop))
                 continue
             status = int(reply.get("status", 0))
-            body = receipt_body(reply)
+            rbody = receipt_body(reply)
             canary = str(row["canary_token"] or "")
-            canary_hit = bool(canary and canary in body)
-            suspicious = (200 <= status < 300) and (canary_hit or len(body.strip()) > 2)
+            canary_hit = bool(canary and canary in rbody)
+            suspicious = (200 <= status < 300) and (canary_hit or len(rbody.strip()) > 2)
             results.append(
                 SweepFinding(
                     target_id=target_id,
@@ -470,18 +478,21 @@ class ParameterSweeper:
         method: str,
         actors: tuple[str, ...],
         http_caller: HttpCallFn,
+        *,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Compare response status/length across multiple actors (user_a vs user_b vs admin)."""
         matrix: dict[str, dict[str, Any]] = {}
         for act in actors:
-            rep = http_caller(act, method, url, None)
+            rep = _call_with_headers(http_caller, act, method, url, body, headers)
             if rep.get("ok") is False and rep.get("flow_id") is None:
                 matrix[act] = {"error": rep.get("error")}
                 continue
-            body = receipt_body(rep)
+            rbody = receipt_body(rep)
             matrix[act] = {
                 "status": int(rep.get("status", 0)),
-                "body_len": len(body),
+                "body_len": len(rbody),
                 "flow_id": rep.get("flow_id"),
                 "signals": rep.get("signals", []),
             }
@@ -496,14 +507,15 @@ class ParameterSweeper:
         *,
         method: str = "GET",
         body: Any = None,
+        headers: dict[str, str] | None = None,
         actors: tuple[str, ...] = ("unauth", "user_a", "user_b", "admin"),
         resume_checkpoint_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-actor response diff with volatile-field masking + HTTP-200 silent-noop detection.
 
-        The owner (`user_a`) sets the baseline signature; any lower-privilege actor returning a 2xx body whose
-        masked signature matches the owner's is flagged `same_as_owner` (candidate BOLA/BFLA), and any
-        state-changing 200 that changed nothing is flagged `silent_noop`.
+        The owner (`user_a`) sets the baseline signature; any lower-privilege or peer actor returning a non-noop
+        2xx body whose masked signature matches the owner's is flagged `same_as_owner` (candidate BOLA/BFLA).
+        Admin/higher-privilege actors and `silent_noop` rows are excluded from `same_as_owner`.
         """
         op_kind = "authz_matrix"
         params_hash = compute_sweep_params_hash(
@@ -534,7 +546,7 @@ class ParameterSweeper:
         for idx, act in enumerate(actors):
             if idx < start_idx:
                 continue
-            reply = http_caller(act, method, url, body)
+            reply = _call_with_headers(http_caller, act, method, url, body, headers)
             if reply.get("ok") is False and reply.get("flow_id") is None:
                 err = str(reply.get("error", ""))
                 if _is_checkpoint_stop(err):
@@ -568,8 +580,14 @@ class ParameterSweeper:
             }
         owner_actor = "user_a" if "user_a" in sigs else next((a for a in actors if a != "unauth" and a in sigs), None)
         owner_sig = sigs.get(owner_actor) if owner_actor else None
+        owner_is_priv = is_privileged_actor(owner_actor or "")
+        owner_is_noop = bool(owner_actor and rows.get(owner_actor, {}).get("silent_noop"))
         for act, row in rows.items():
             if act == owner_actor or "error" in row:
+                continue
+            if is_privileged_actor(act) and (not owner_is_priv or act.lower() in ("superadmin", "superuser")):
+                continue
+            if row.get("silent_noop") or owner_is_noop:
                 continue
             if owner_sig and row.get("body_sig") == owner_sig and 200 <= int(row.get("status", 0)) < 300:
                 row["same_as_owner"] = True
@@ -598,6 +616,35 @@ class ParameterSweeper:
             self.last_checkpoint = {}
         return out
 
+    def _resolve_readback_url_from_objects(
+        self,
+        target_id: str,
+        owner_objs: list[Any],
+        matched_pairs: list[tuple[str, str]],
+    ) -> str | None:
+        """Resolve a GET read-back URL from `actor_objects.read_verify_flow_id` for matched owner objects."""
+        pair_set = set(matched_pairs)
+        for o in owner_objs:
+            if (str(o["field_name"]), str(o["value"])) not in pair_set:
+                continue
+            rv_fid = o["read_verify_flow_id"] if "read_verify_flow_id" in o.keys() else None
+            if not rv_fid:
+                continue
+            obs = self.store.get_observation(str(rv_fid))
+            if not obs or str(obs["target_id"]) != target_id or str(obs["method"]).upper() != "GET":
+                continue
+            fpath = Path(str(obs["flow_file_ref"] or ""))
+            if fpath.is_file():
+                try:
+                    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                        raw = json.loads(gz.read())
+                    if isinstance(raw, dict) and raw.get("url"):
+                        return str(raw["url"])
+                except (OSError, ValueError):
+                    pass
+            return f"https://{obs['host']}{obs['path_shape']}"
+        return None
+
     # --------------------------------------------------------- v8 fk-graft
     def fk_graft(
         self,
@@ -610,51 +657,101 @@ class ParameterSweeper:
         from_actor: str = "user_a",
         as_actor: str = "user_b",
         verify_canary: bool = True,
+        readback_url: str | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Graft `from_actor`'s foreign-key IDs into the request body, send it as `as_actor`, and read back
-        for `from_actor`'s canary (the gateway's `CANARY_LEAK` signal confirms cross-tenant reach)."""
+        """Graft `from_actor`'s foreign-key IDs into the request body, send it as `as_actor`, filter
+        silent no-ops via `ops.is_silent_noop()`, and perform fail-closed read-back GET verification
+        using explicit `readback_url` or `actor_objects.read_verify_flow_id`."""
         owner_objs = self.store.list_actor_objects(target_id, actor=from_actor)
-        # Preserve dict JSON payloads so http_caller infers Content-Type: application/json cleanly
+        # Preserve dict/list JSON payloads so http_caller infers Content-Type: application/json cleanly
         parsed_base = base_body
         if isinstance(base_body, str) and base_body.lstrip().startswith(("{", "[")):
             try:
                 parsed_base = json.loads(base_body)
             except ValueError:
                 parsed_base = base_body
-        grafted_body, grafted_fields = graft_ids_into_body(parsed_base, owner_objs)
-        if not grafted_fields:
+        grafted_body, grafted_fields, matched_owner_fields = graft_ids_into_body(parsed_base, owner_objs)
+        if not grafted_fields and not matched_owner_fields:
             return {
                 "from_actor": from_actor,
                 "as_actor": as_actor,
                 "grafted_fields": [],
+                "matched_owner_fields": [],
                 "flow_id": None,
                 "status": None,
                 "error": None,
                 "signals": [],
                 "skipped": True,
+                "silent_noop": False,
                 "cross_tenant_write": None,
             }
-        reply = http_caller(as_actor, base_method, base_url, grafted_body)
+        matched_pairs = [(g["field"], g["to"]) for g in grafted_fields] + [
+            (m["field"], m["value"]) for m in matched_owner_fields
+        ]
+        effective_readback_url = readback_url or self._resolve_readback_url_from_objects(
+            target_id, owner_objs, matched_pairs
+        )
+        rb_before_reply: dict[str, Any] | None = None
+        rb_before_body: str | None = None
+        if effective_readback_url:
+            rb_before_reply = _call_with_headers(http_caller, from_actor, "GET", effective_readback_url, None, None)
+            if 200 <= int(rb_before_reply.get("status", 0)) < 300:
+                rb_before_body = receipt_body(rb_before_reply)
+
+        reply = _call_with_headers(http_caller, as_actor, base_method, base_url, grafted_body, headers)
         out: dict[str, Any] = {
             "from_actor": from_actor,
             "as_actor": as_actor,
             "grafted_fields": grafted_fields,
+            "matched_owner_fields": matched_owner_fields,
             "flow_id": reply.get("flow_id"),
             "error": reply.get("error"),
             "signals": reply.get("signals", []),
         }
         if reply.get("ok") is False and reply.get("flow_id") is None:
             out["status"] = None
+            out["silent_noop"] = False
             return out
         status = int(reply.get("status", 0))
+        rbody = receipt_body(reply)
+        signals = [str(s) for s in (reply.get("signals") or [])]
+        silent_noop = ("EMPTY_200_NOOP" in signals) or is_silent_noop(base_method, status, rbody)
         out["status"] = status
-        canary_signals = [s for s in reply.get("signals", []) if str(s).startswith("CANARY_LEAK")]
+        out["silent_noop"] = silent_noop
+
+        readback_changed: bool | None = None
+        if effective_readback_url and 200 <= status < 300 and not silent_noop:
+            rb_after_reply = _call_with_headers(http_caller, from_actor, "GET", effective_readback_url, None, None)
+            rb_after_status = int(rb_after_reply.get("status", 0))
+            rb_after_body = receipt_body(rb_after_reply) if 200 <= rb_after_status < 300 else None
+            if rb_after_status == 404:
+                readback_changed = base_method.upper() == "DELETE" and rb_before_body is not None
+            else:
+                readback_changed = has_genuine_state_change(rb_before_body, rb_after_body)
+            out["readback_url"] = effective_readback_url
+            out["readback_flow_id"] = rb_after_reply.get("flow_id")
+            out["readback_changed"] = readback_changed
+            if rb_before_reply is not None and rb_before_body is not None and rb_after_body is not None:
+                out["readback_diff"] = diff_flows(
+                    {**rb_before_reply, "body": rb_before_body},
+                    {**rb_after_reply, "body": rb_after_body},
+                )
+
+        canary_signals = [s for s in signals if s.startswith("CANARY_LEAK")]
         if verify_canary:
             out["canary_leak"] = bool(canary_signals)
             out["canary_signals"] = canary_signals
-            out["cross_tenant_write"] = bool(canary_signals) or (
-                base_method.upper() in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 300 and bool(grafted_fields)
+            is_write_2xx = (
+                base_method.upper() in ("POST", "PUT", "PATCH", "DELETE")
+                and 200 <= status < 300
+                and bool(grafted_fields or matched_owner_fields)
             )
+            if silent_noop:
+                out["cross_tenant_write"] = False
+            else:
+                # Fail closed: require either a verified cross-actor canary leak or a confirmed read-back diff.
+                out["cross_tenant_write"] = bool(canary_signals) or (is_write_2xx and bool(readback_changed))
         return out
 
     # --------------------------------------------------------- v8 soft404
@@ -697,6 +794,7 @@ class ParameterSweeper:
         *,
         method: str = "GET",
         body: Any = None,
+        headers: dict[str, str] | None = None,
         actor: str = "user_a",
     ) -> dict[str, Any]:
         """Diagnose which gate fires first (WAF vs. auth vs. object-lookup vs. schema validator) by sending
@@ -709,7 +807,7 @@ class ParameterSweeper:
         }
         observed: dict[str, dict[str, Any]] = {}
         for name, (a, m, u, b) in probes.items():
-            reply = http_caller(a, m, u, b)
+            reply = _call_with_headers(http_caller, a, m, u, b, headers)
             observed[name] = {
                 "status": int(reply.get("status", 0)) if reply.get("ok") is not False or reply.get("flow_id") else None,
                 "flow_id": reply.get("flow_id"),
@@ -969,10 +1067,10 @@ class ParameterSweeper:
                     parsed_body = json.loads(req_body)
                 except ValueError:
                     continue
-            if not isinstance(parsed_body, dict):
+            if not isinstance(parsed_body, (dict, list)):
                 continue
-            _grafted_obj, grafted_fields = graft_ids_into_body(parsed_body, owner_objs)
-            if not grafted_fields:
+            _grafted_obj, grafted_fields, matched_owner_fields = graft_ids_into_body(parsed_body, owner_objs)
+            if not grafted_fields and not matched_owner_fields:
                 continue
             seen_eps.add(ekey)
             candidates.append(

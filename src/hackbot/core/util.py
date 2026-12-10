@@ -164,8 +164,15 @@ def resolve_hunt_budget_minutes(cfg: Any) -> float | None:
     return budget_m if budget_m > 0 else None
 
 
-def compute_run_budget(cfg: Any, started_at: str | None, *, now: datetime | None = None) -> dict[str, float] | None:
-    """Compute canonical `{elapsed_m, budget_m, remaining_m}` for a run from its start timestamp."""
+def compute_run_budget(
+    cfg: Any,
+    started_at: str | None,
+    *,
+    now: datetime | None = None,
+    excluded_seconds: float = 0.0,
+) -> dict[str, float] | None:
+    """Compute canonical `{elapsed_m, budget_m, remaining_m}` for a run from its start timestamp,
+    subtracting any excluded target lockout / WAF-freeze intervals."""
     budget_m = resolve_hunt_budget_minutes(cfg)
     if budget_m is None or not started_at:
         return None
@@ -174,9 +181,14 @@ def compute_run_budget(cfg: Any, started_at: str | None, *, now: datetime | None
     except ValueError:
         return None
     ref_now = now if now is not None else datetime.now(timezone.utc)
-    elapsed_m = max(0.0, (ref_now - started).total_seconds() / 60.0)
-    return {
+    excluded_s = max(0.0, float(excluded_seconds or 0.0))
+    elapsed_s = max(0.0, (ref_now - started).total_seconds() - excluded_s)
+    elapsed_m = elapsed_s / 60.0
+    out: dict[str, float] = {
         "elapsed_m": round(elapsed_m, 1),
         "budget_m": round(budget_m, 1),
         "remaining_m": round(max(0.0, budget_m - elapsed_m), 1),
     }
+    if excluded_s > 0.0:
+        out["excluded_m"] = round(excluded_s / 60.0, 1)
+    return out

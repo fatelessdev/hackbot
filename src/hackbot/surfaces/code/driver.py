@@ -259,6 +259,20 @@ class CodeSurfaceDriver:
         del role
         return "docs/specs/prompts.md"
 
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        del cfg, target
+        new_policy_text = policy_text if policy_text is not None else str(program["policy_text"] or "")
+        new_anti_ai = str(program["anti_ai_status"] or "unknown").strip().lower()
+        return dict(scope), new_policy_text, new_anti_ai
+
     def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
         repo = Path(kwargs["repo"]).expanduser().resolve()
         name = "-".join(str(kwargs.get("name") or "").split()) or repo.name
@@ -301,6 +315,7 @@ class CodeSurfaceDriver:
                 source_path=str(repo),
                 shared_folder=str(cfg.work_dir / tid / "shared"),
                 ev_score=operator_ev,
+                ev_pinned=1,
                 updated_at=now,
             )
         )
@@ -335,6 +350,29 @@ class CodeSurfaceDriver:
 
     def make_browser_broker(self, store: "HuntStore", cfg: "HackbotConfig") -> Any:
         del store, cfg
+        return None
+
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        del store, target_id, shared
+        return None
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        del session_row
+        return {"auth_kind": "opaque"}
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        del scope_obj, approved_scope_hash, anti_ai_status, allow_local_fixture
+        return None
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        del text
         return None
 
     def role_sandbox(

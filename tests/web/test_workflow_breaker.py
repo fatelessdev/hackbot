@@ -847,7 +847,8 @@ def test_workflow_stitch_warm_cache_zero_gzip_reads_and_zero_get_decompressions(
             return {"ok": True, "status": 403, "body": '{"error":"forbidden"}', "signals": []}
 
         res = wf_mod.run_workflow_sweep(cold_store, tid, {"workflow_id": "auto"}, _dummy_caller)
-        assert res["ok"] is True
+        assert res["ok"] is False
+        assert res["status"] == "mint_failed"
         assert res["graph_id"] == wf_ids[0]
         assert res["step_count"] == 3
         assert len(load_calls) == 3

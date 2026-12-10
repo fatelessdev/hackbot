@@ -1,0 +1,35 @@
+id: prototype-pollution-proto-assign
+language: javascript
+severity: warning
+message: "Potential prototype pollution via __proto__ or constructor.prototype assignment"
+rule:
+  any:
+    - pattern: $OBJ.__proto__ = $VAL
+    - pattern: $OBJ.__proto__.$PROP = $VAL
+    - pattern: $OBJ.__proto__[$KEY] = $VAL
+    - pattern: $OBJ["__proto__"] = $VAL
+    - pattern: $OBJ['__proto__'] = $VAL
+    - pattern: $OBJ.constructor.prototype[$KEY] = $VAL
+    - pattern: $OBJ.constructor.prototype.$PROP = $VAL
+    - pattern: Object.prototype[$KEY] = $VAL
+    - pattern: Object.prototype.$PROP = $VAL
+---
+id: prototype-pollution-deep-merge
+language: javascript
+severity: warning
+message: "Potential prototype pollution via recursive merge or defaultsDeep helper"
+rule:
+  any:
+    - pattern: _.merge($TARGET, $$$SRC)
+    - pattern: _.defaultsDeep($TARGET, $$$SRC)
+    - pattern: deepmerge($TARGET, $$$SRC)
+    - pattern: deepMerge($TARGET, $$$SRC)
+    - pattern: extend(true, $TARGET, $$$SRC)
+    - pattern: $.extend(true, $TARGET, $$$SRC)
+---
+id: prototype-pollution-dynamic-nested-assign
+language: javascript
+severity: info
+message: "Dynamic nested bracket assignment (verify __proto__/constructor/prototype guard)"
+rule:
+  pattern: $TARGET[$K1][$K2] = $VAL

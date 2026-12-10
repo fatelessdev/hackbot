@@ -1,0 +1,39 @@
+id: postmessage-receiver-no-origin
+language: javascript
+severity: warning
+message: "postMessage addEventListener('message', ...) receiver without strict event.origin === check"
+rule:
+  all:
+    - any:
+        - pattern: addEventListener("message", $HANDLER, $$$OPTS)
+        - pattern: addEventListener('message', $HANDLER, $$$OPTS)
+        - pattern: $TARGET.addEventListener("message", $HANDLER, $$$OPTS)
+        - pattern: $TARGET.addEventListener('message', $HANDLER, $$$OPTS)
+    - not:
+        has:
+          regex: "\\.origin\\s*[!=]=="
+          stopBy: end
+---
+id: postmessage-onmessage-no-origin
+language: javascript
+severity: warning
+message: "onmessage receiver without strict event.origin === check"
+rule:
+  all:
+    - any:
+        - pattern: window.onmessage = $HANDLER
+        - pattern: self.onmessage = $HANDLER
+        - pattern: onmessage = $HANDLER
+    - not:
+        has:
+          regex: "\\.origin\\s*[!=]=="
+          stopBy: end
+---
+id: postmessage-wildcard-send
+language: javascript
+severity: warning
+message: "postMessage() call with wildcard targetOrigin '*'"
+rule:
+  any:
+    - pattern: $W.postMessage($MSG, "*")
+    - pattern: $W.postMessage($MSG, '*')

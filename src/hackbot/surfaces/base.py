@@ -98,6 +98,18 @@ class SurfaceDriver(Protocol):
         """Register a new target for this surface in SQLite and initialize any surface prerequisites."""
         ...
 
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        """Validate updated target/program scope and policy; return `(validated_scope, new_policy_text, new_anti_ai_status)`."""
+        ...
+
     def target_warning(self, target: Any, program: Any) -> str | None:
         """Return a persistent readiness warning string for HQ display, or None."""
         ...
@@ -108,6 +120,29 @@ class SurfaceDriver(Protocol):
 
     def make_browser_broker(self, store: "HuntStore", cfg: "HackbotConfig") -> Any:
         """Return a human-handoff browser broker if this surface provides one, else None."""
+        ...
+
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        """Compile or refresh the surface dossier for *target_id* if this surface uses one, else None."""
+        ...
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        """Return non-secret auth metadata (e.g. JWT alg/claims/expiry) for one stored session row."""
+        ...
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        """Return a surface scope checker if this surface enforces URL scope, else None."""
+        ...
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        """Return a matched CAPTCHA/auth-wall indicator in *text* if this surface detects them, else None."""
         ...
 
     def role_sandbox(

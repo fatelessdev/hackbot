@@ -116,6 +116,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
+    secrets_count = 0
+    wasm_decompiled: list[str] = []
     idx_path = shared / "evidence-index.json"
     if shared.is_dir():
         try:
@@ -124,6 +126,12 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             idx = {}
         if isinstance(idx, dict):
             tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
+            for fw in idx.get("frameworks") or []:
+                s_fw = str(fw).strip()
+                if s_fw and s_fw not in tech_stack:
+                    tech_stack.append(s_fw)
+            secrets_count = int(idx.get("secrets_count") or 0)
+            wasm_decompiled = [Path(str(w)).name for w in (idx.get("wasm_decompiled") or []) if str(w).strip()][:15]
             for u in idx.get("unknowns") or []:
                 s = str(u).strip()
                 if s and s not in unknowns:
@@ -199,6 +207,13 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     ]
     in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
     out_scope_lines = [f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]
+    from hackbot.surfaces.web import spa_analyzer
+
+    capped_sinks, omitted_sinks = spa_analyzer.cap_sink_tags(sinks)
+    sinks_preview = ", ".join(f"`{s}`" for s in capped_sinks) or "*(none observed)*"
+    if omitted_sinks > 0:
+        sinks_preview += f" *(+{omitted_sinks} omitted by per-file/per-category caps — see `evidence-index.json`)*"
+
     sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
@@ -224,7 +239,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **HTML Forms ({len(forms_list)}):** {forms_preview} *(full details in `<shared>/site-repo/api/forms.json` or `hb evidence-index forms`)*",
         f"- **Captured Pages ({len(captured_pages)}):** {pages_preview} *(read directly from `<shared>/site-repo/pages/` or `hb evidence-index pages`)*",
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
-        f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
+        f"- **JS Sinks ({len(sinks)}):** {sinks_preview}",
+        f"- **Offline Secrets & WASM:** `secrets_count={secrets_count}` | **WASM Decompiled ({len(wasm_decompiled)}):** {', '.join(f'`{w}`' for w in wasm_decompiled) or '*(none)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
     ]
     sec4_5_lines: list[str] = [
@@ -684,7 +700,7 @@ class WebSurfaceDriver:
         now = parse_iso_ts(utc_now_iso()).timestamp()
         wrapup_s = float(getattr(orch.cfg, "paused_proxy_wrapup_seconds", 300.0))
         t = orch.store.get_target(target_id)
-        if t is None or t["status"] == "done":
+        if t is None or t["status"] in ("done", "archived"):
             orch._proxy_wrapup_deadlines.pop(target_id, None)
             proxy = orch._web_proxies.pop(target_id, None)
             if proxy is not None:
@@ -815,6 +831,8 @@ class WebSurfaceDriver:
         campaign_mode: str = str(kwargs.get("campaign_mode") or "bounty")
         max_rps: float = float(kwargs.get("max_rps", 0.8))
         allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
+        ev_score: float | None = kwargs.get("ev_score")
+        freshness_tier: str | None = kwargs.get("freshness_tier")
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
         program_id: str | None = kwargs.get("program_id")
         raw_variant: str | None = kwargs.get("variant")
@@ -825,6 +843,7 @@ class WebSurfaceDriver:
         out_scope = list(dict.fromkeys(operator_excludes))
         operator_policy = (policy_text or "").strip()
         stale_warning: str | None = None
+        entry: dict[str, Any] | None = None
         program_url = ""
         classifications: list[tuple[str, list[str]]] = []
         imported_meta: dict[str, Any] | None = None
@@ -916,6 +935,35 @@ class WebSurfaceDriver:
                 f"program {clean_handle!r}{url_hint} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
             )
 
+        explicit_tier: str | None = None
+        if freshness_tier is not None:
+            explicit_tier = str(freshness_tier).strip().lower()
+            if explicit_tier not in intake.FRESHNESS_TIERS:
+                raise ValueError(
+                    f"invalid freshness_tier {freshness_tier!r}; expected one of {', '.join(intake.FRESHNESS_TIERS)}"
+                )
+
+        if ev_score is not None or explicit_tier is not None:
+            if explicit_tier is not None:
+                target_freshness = explicit_tier
+            else:
+                target_freshness = str(entry.get("freshness_tier") or "normal") if entry is not None else "normal"
+            if ev_score is not None:
+                target_ev = round(max(0.0, min(10.0, float(ev_score))), 2)
+            elif entry is not None:
+                target_ev = intake.compute_ev_score(entry, freshness_tier=target_freshness)
+            else:
+                target_ev = operator_ev
+            target_ev_pinned = 1
+        elif entry is not None:
+            target_freshness = str(entry.get("freshness_tier") or "normal")
+            target_ev = round(max(0.0, min(10.0, float(entry.get("ev_score", operator_ev)))), 2)
+            target_ev_pinned = 0
+        else:
+            target_freshness = "normal"
+            target_ev = operator_ev
+            target_ev_pinned = 1
+
         now = utc_now_iso()
         db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
         db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
@@ -984,7 +1032,9 @@ class WebSurfaceDriver:
                 surface_type="web",
                 source_path="",
                 shared_folder=str(cfg.work_dir / tid / "shared"),
-                ev_score=operator_ev,
+                freshness_tier=target_freshness,
+                ev_score=target_ev,
+                ev_pinned=target_ev_pinned,
                 web_variant=explicit_variant,
                 updated_at=now,
             )
@@ -1009,6 +1059,9 @@ class WebSurfaceDriver:
             "url": program_url,
             "anti_ai_status": anti_ai,
             "anti_ai_hits": anti_ai_hits,
+            "ev_score": target_ev,
+            "freshness_tier": target_freshness,
+            "ev_pinned": bool(target_ev_pinned),
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
             "web_variant": resolved_variant,
@@ -1029,6 +1082,56 @@ class WebSurfaceDriver:
             out["warnings"] = warnings
         return out
 
+    def validate_target_update(
+        self,
+        cfg: "HackbotConfig",
+        target: Any,
+        program: Any,
+        scope: dict[str, Any],
+        *,
+        policy_text: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        """Validate updated web scope via `ScopeChecker` and re-run `intake.classify_anti_ai` (fail-closed on `prohibited`)."""
+        del target
+        from hackbot.surfaces.web import intake, scope as scope_mod
+
+        validated = dict(scope)
+        in_scope = [str(u).strip() for u in (validated.get("include") or []) if str(u).strip()]
+        if not in_scope:
+            raise ValueError("web target requires at least one in-scope --url")
+        validated["include"] = scope_mod.validate_scope_entries(in_scope, kind="include")
+        validated["exclude"] = scope_mod.validate_scope_entries(
+            [str(e).strip() for e in (validated.get("exclude") or []) if str(e).strip()],
+            kind="exclude",
+        )
+        validated.setdefault("blocked_paths", [])
+
+        if policy_text is not None:
+            new_policy_text = policy_text
+            new_anti_ai, anti_ai_hits = intake.classify_anti_ai(new_policy_text)
+        else:
+            new_policy_text = str(program["policy_text"] or "")
+            classified_status, classified_hits = intake.classify_anti_ai(new_policy_text)
+            new_anti_ai, anti_ai_hits = intake.merge_anti_ai_status(
+                (str(program["anti_ai_status"] or "unknown").strip().lower(), []),
+                (classified_status, classified_hits),
+            )
+        if new_anti_ai == "prohibited":
+            raise ValueError(
+                f"program {program['handle']!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
+            )
+
+        scope_json = json.dumps(validated, sort_keys=True)
+        approved_scope_hash = compute_scope_hash(validated)
+        # Validate full ScopeChecker construction before persisting any change.
+        scope_mod.ScopeChecker(
+            scope_json,
+            approved_scope_hash,
+            anti_ai_status=new_anti_ai,
+            allow_local_fixture=bool(getattr(cfg, "allow_local_fixture_scope", False)),
+        )
+        return validated, new_policy_text, new_anti_ai
+
     def make_submitter(self, cfg: "HackbotConfig") -> Any:
         from hackbot.surfaces.web.browse import BountyChromeSubmitter
 
@@ -1038,6 +1141,36 @@ class WebSurfaceDriver:
         from hackbot.surfaces.web.browse import BrowserABroker
 
         return BrowserABroker(store, config=cfg)
+
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        return compile_surface_dossier(store, target_id, shared)
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        from hackbot.surfaces.web.jwt_proto import describe_session_auth
+
+        return describe_session_auth(session_row)
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        from hackbot.surfaces.web.scope import ScopeChecker
+
+        return ScopeChecker(
+            scope_obj,
+            approved_scope_hash,
+            anti_ai_status=anti_ai_status,
+            allow_local_fixture=allow_local_fixture,
+        )
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        from hackbot.surfaces.web.browse import detect_captcha_or_auth_wall
+
+        return detect_captcha_or_auth_wall(text)
 
     def role_sandbox(
         self,
