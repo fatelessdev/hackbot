@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.export import export_reports as _core_export_reports
+from hackbot.core.redact import redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.core.models import ANTI_AI_STATUSES, Fact, is_anti_ai_eligible
@@ -521,8 +523,8 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             "id": rep["report_id"],
             "by": ROLES.get(str(rep["written_by"]), ""),
             "self_proved": bool(rep["self_proved"]),
-            "title": rep["polished_title"] or rep["title"],
-            "markdown": rep["polished_markdown"] or rep["markdown"],
+            "title": redact_text(str(rep["polished_title"] or rep["title"])),
+            "markdown": redact_text(str(rep["polished_markdown"] or rep["markdown"])),
             "neon": {"verdict": rep["neon_verdict"], "note": rep["neon_note"] or ""} if rep["neon_verdict"] else None,
             "split": _split(rep),
             "severity": _severity(store, rep),
@@ -694,7 +696,7 @@ def forget(store: HuntStore, fact_id: str) -> dict[str, Any]:
 
 
 def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reason: str | None = None, url: str | None = None) -> dict[str, Any]:
-    """A report's buttons: ``approve`` (the report is copied; nothing is submitted), ``hold``, ``dismiss`` (not a bug)
+    """A report's decision buttons: ``approve`` (marks approved without submitting), ``hold``, ``dismiss`` (not a bug)
     or ``submitted`` (the person filed it, with its URL). Any of them stops the auto-submit timer."""
     rep = store.report_for(int(cand_id))
     if rep is None:
@@ -720,9 +722,50 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     _mark(store, {"approve": "You approved a report", "hold": "You held a report", "dismiss": "You said it's not a bug",
                   "submitted": "You filed a report"}[action], cand_id=int(cand_id))
     if action == "approve":
-        title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
+        title = redact_text(str(rep["polished_title"] or rep["title"]))
+        md = redact_text(str(rep["polished_markdown"] or rep["markdown"]))
         return {**done, "ok": True, "report": f"# {title}\n\n{md}\n"}
     return {**done, "ok": True}
+
+
+def export_reports(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    *,
+    fmt: str = "markdown",
+    output: str | Path | None = None,
+    save: bool = False,
+    target_id: str | None = None,
+    cand_id: int | None = None,
+    operator_status: str | None = None,
+    neon_verdict: str | None = None,
+    min_severity: str | None = None,
+) -> dict[str, Any]:
+    """Read-only export for Hackbot HQ. Never mutates ``operator_status``."""
+    out_target: str | Path | None = output
+    if save and (out_target is None or not str(out_target).strip() or str(out_target).strip() == "-"):
+        norm_fmt = str(fmt or "markdown").strip().lower()
+        exports_dir = cfg.var_dir / "exports"
+        if cand_id is not None:
+            stem = f"cand-{int(cand_id)}"
+        elif target_id:
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(target_id)).strip("-") or "target"
+        else:
+            stem = "all-reports"
+        ext_map = {"sarif": ".sarif", "jsonl": ".jsonl", "html": ".html", "markdown": "-markdown"}
+        out_target = exports_dir / f"{stem}{ext_map.get(norm_fmt, f'.{norm_fmt}')}"
+    title = f"Hackbot Security Report — {target_id}" if target_id else "Hackbot Security Report"
+    return _core_export_reports(
+        store,
+        fmt=fmt,
+        output=out_target,
+        target_id=target_id,
+        cand_id=cand_id,
+        operator_status=operator_status,
+        neon_verdict=neon_verdict,
+        min_severity=min_severity,
+        title=title,
+    )
 
 
 def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:

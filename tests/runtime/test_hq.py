@@ -250,6 +250,38 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
 
 
+def test_hq_export_is_read_only_and_plugin_decouples_copy_from_approve(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Read-only clipboard copy via `hb hq export --cand-id <id> --format markdown`
+    copied = hq.export_reports(store, tmp_cfg, fmt="markdown", cand_id=cand)
+    assert copied["ok"] is True and copied["count"] == 1
+    assert copied["content"].startswith("# Owner check missing in transfer\n")
+    # operator_status must remain untouched
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Saved target export writes to var_dir/exports without mutating status
+    saved = hq.export_reports(store, tmp_cfg, fmt="sarif", target_id=TID, save=True)
+    assert saved["ok"] is True and saved["count"] == 1 and Path(saved["output"]).is_file()
+    assert store.get_report(rid)["operator_status"] == "pending"
+
+    # Verify HQ Luau plugins replaced Approve & copy cleanly with one unified footer
+    repo_root = Path(__file__).resolve().parents[2]
+    finding_luau = (repo_root / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    target_luau = (repo_root / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
+    assert "Approve & copy" not in finding_luau
+    assert '"Copy report"' in finding_luau
+    assert '"Export…"' in finding_luau
+    assert '"Approve"' in finding_luau
+    assert '"I filed it…"' in finding_luau
+    assert '"Retry auto-submit"' in finding_luau
+    assert '"hq", "export"' in finding_luau
+    assert '"Export reports"' in target_luau
+    assert '"hq", "export"' in target_luau
+
+
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     from tests.seed import seed_run, seed_web_target
 
