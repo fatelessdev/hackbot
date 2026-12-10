@@ -290,23 +290,44 @@ class WebSurfaceDriver:
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
         shared = str(t["shared_folder"])
-        pjson = Path(shared) / "proxy.json"
-        if live_web_role and pjson.is_file():
-            pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
-            if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                out["proxyUrl"] = str(pdata["proxy_url"])
-                if pdata.get("ca_bundle"):
-                    out["proxyCaFile"] = str(pdata["ca_bundle"])
-                if pdata.get("allow_local_fixture_scope"):
-                    out["proxyNoProxy"] = ""
+        proxy_invalid_reason = ""
+        if live_web_role:
+            from hackbot.surfaces.web.proxy import (
+                probe_proxy_url_sync,
+                proxy_state_path,
+                validate_proxy_ca_bundle,
+                validate_proxy_url,
+            )
+
+            pjson = proxy_state_path(cfg, target_id)
+            if pjson.is_symlink():
+                proxy_invalid_reason = f"proxy state file must not be a symlink: {pjson}"
+            elif pjson.is_file():
+                pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
+                if isinstance(pdata, dict) and pdata.get("proxy_url"):
+                    raw_url = str(pdata["proxy_url"]).strip()
+                    try:
+                        validate_proxy_url(raw_url)
+                        validated_ca: Path | None = None
+                        if pdata.get("ca_bundle"):
+                            validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
+                    except ValueError as exc:
+                        proxy_invalid_reason = str(exc)
+                    else:
+                        out["proxyUrl"] = raw_url
+                        if validated_ca is not None:
+                            out["proxyCaFile"] = str(validated_ca)
+                        if pdata.get("allow_local_fixture_scope"):
+                            out["proxyNoProxy"] = ""
+                else:
+                    proxy_invalid_reason = f"corrupt or empty proxy state file: {pjson}"
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
             # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress fallback).
             proxy_url = str(out.get("proxyUrl") or "").strip()
             if not proxy_url:
-                raise RuntimeError(f"web_proxy_dead: missing live proxy.json for target {target_id} (refusing direct egress)")
-            from hackbot.surfaces.web.proxy import probe_proxy_url_sync
-
+                detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
+                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
