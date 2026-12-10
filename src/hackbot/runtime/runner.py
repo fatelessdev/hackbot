@@ -226,9 +226,21 @@ class Launcher:
                 cand = self.store.get_candidate(int(run["current_cand_id"]))
                 if cand is not None:
                     web_pipe = load_surface_module("web", "pipeline")
-                    text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                        self.store, self.cfg, tid, cand, run
+                    fg_label = (
+                        web_pipe.final_gate_variant_label(self.cfg)
+                        if hasattr(web_pipe, "final_gate_variant_label")
+                        else ""
                     )
+                    cand_prompt = await asyncio.to_thread(
+                        web_pipe.prepare_final_gate_candidate,
+                        self.store,
+                        self.cfg,
+                        tid,
+                        cand,
+                        run,
+                        label=fg_label,
+                    )
+                    text += "\n\n---\n## Assigned Candidate\n" + cand_prompt
             host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
             res = await self.ipc.create_chat(
                 None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,
@@ -263,9 +275,21 @@ class Launcher:
                 if role == "final_gate" and run["current_cand_id"] is not None:
                     cand = self.store.get_candidate(int(run["current_cand_id"]))
                     if cand is not None:
-                        text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                            self.store, self.cfg, tid, cand, run
+                        fg_label = (
+                            web_pipe.final_gate_variant_label(self.cfg)
+                            if hasattr(web_pipe, "final_gate_variant_label")
+                            else ""
                         )
+                        cand_prompt = await asyncio.to_thread(
+                            web_pipe.prepare_final_gate_candidate,
+                            self.store,
+                            self.cfg,
+                            tid,
+                            cand,
+                            run,
+                            label=fg_label,
+                        )
+                        text += "\n\n---\n## Assigned Candidate\n" + cand_prompt
                 prog = self.store.get_program(str(t["program_id"]))
                 pol = str(prog["policy_text"] or "").strip() if prog else ""
                 if pol and "## Program Rules & Engagement Policy" not in text:

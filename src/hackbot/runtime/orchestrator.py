@@ -1142,8 +1142,7 @@ class Orchestrator:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
                     if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
-                        web_pipe = load_surface_module("web", "pipeline")
-                        web_pipe.prepare_final_gate_candidate(self.store, self.cfg, tid, cand_row, new)
+                        self.store.set_current_cand(str(new["run_id"]), int(cand_row["cand_id"]))
                 self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
                 await self.flush()
                 return
