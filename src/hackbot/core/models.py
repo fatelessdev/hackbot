@@ -87,6 +87,7 @@ class Run:
     watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
+    wave: int = 1
 
 
 @dataclass(slots=True)
@@ -146,6 +147,8 @@ class Fact:
     commit_sha: str | None = None
     proof_flow_id: str | None = None
     superseded_by: str | None = None
+    run_id: str | None = None
+    wave: int = 1
 
 
 import re
@@ -174,6 +177,8 @@ FACT_KINDS: tuple[str, ...] = (
     "unknown",
     "primitive",
 )
+# Prior-wave facts of these kinds are hidden from Wave 2+ callers to prevent cognitive anchoring.
+WAVE_ISOLATED_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "unknown")
 CLOSURE_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "patched")
 FACT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 

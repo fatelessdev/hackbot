@@ -1837,11 +1837,13 @@ class GatewayHandler(V7Ops):
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
         tid = str(run["target_id"])
+        rid = str(run["run_id"])
+        run_wave = int(run.get("wave") or 1)
         t = self.store.get_target(tid)
         if not t:
             return {"ok": False, "error": "target not found"}
         if action == "brief":
-            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid)}
+            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, run_id=rid)}
         if action == "add":
             try:
                 kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
@@ -1896,8 +1898,8 @@ class GatewayHandler(V7Ops):
                         }
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(
-                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? LIMIT 1",
-                (str(t["program_id"]), tid, kind, summary_text),
+                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? AND COALESCE(wave, 1)=? LIMIT 1",
+                (str(t["program_id"]), tid, kind, summary_text, run_wave),
             ).fetchone()
             if existing is not None:
                 return {"ok": True, "fact_id": str(existing["fact_id"]), "deduplicated": True}
@@ -1910,10 +1912,12 @@ class GatewayHandler(V7Ops):
                 summary=summary_text,
                 proof_flow_id=flow,
                 created_at=utc_now_iso(),
+                run_id=rid,
+                wave=run_wave,
             )
             self.store.insert_fact(fact)
             return {"ok": True, "fact_id": fact.fact_id}
-        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]))
+        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), run_id=rid)
         return {"ok": True, "facts": [dict(r) for r in rows]}
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
