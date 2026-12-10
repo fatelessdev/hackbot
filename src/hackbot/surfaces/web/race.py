@@ -997,9 +997,48 @@ async def _h1_last_byte_burst(
                     pass
 
 
-async def _shared_session_burst(handler: "GatewayHandler", specs: list[_RaceRequestSpec]) -> _BurstOutcome:
-    """Fire requests over ONE shared HTTP/2 session via asyncio.gather (curl_cffi Chrome TLS, else httpx)."""
+async def _shared_session_burst(
+    handler: "GatewayHandler",
+    specs_or_method: list[_RaceRequestSpec] | str,
+    url: str | None = None,
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+    count: int | None = None,
+    starts_out: list[float] | None = None,
+) -> _BurstOutcome | list[Any]:
+    """Fire requests over ONE shared HTTP/2 session via asyncio.gather (curl_cffi Chrome TLS, else httpx).
+
+    Supports both ``(handler, specs) -> _BurstOutcome`` and the legacy 7-argument signature
+    ``(handler, method, url, headers, body, count, starts) -> list[Any]``.
+    """
     from hackbot.gateway import server as _srv
+
+    legacy_call = isinstance(specs_or_method, str)
+    if legacy_call:
+        assert url is not None and count is not None
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path_and_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        hdrs_copy = dict(headers or {})
+        specs = [
+            _RaceRequestSpec(
+                url=url,
+                method=specs_or_method,
+                actor="default",
+                extra_headers=hdrs_copy,
+                body=body,
+                headers=hdrs_copy,
+                scheme=scheme,
+                host=host,
+                port=port,
+                path_and_query=path_and_query,
+            )
+            for _ in range(int(count))
+        ]
+    else:
+        specs = specs_or_method
 
     timeout_s = float(handler.config.http_timeout_seconds)
     starts: list[float] = []
@@ -1049,10 +1088,14 @@ async def _shared_session_burst(handler: "GatewayHandler", specs: list[_RaceRequ
                     "receipt_ms": round((time.perf_counter() - t0) * 1000, 2),
                 }
 
-            raw = await asyncio.gather(*[_one(s) for s in specs], return_exceptions=True)
+            raw = list(await asyncio.gather(*[_one(s) for s in specs], return_exceptions=True))
+            if legacy_call:
+                if starts_out is not None:
+                    starts_out.extend(starts)
+                return raw
             gate_write_us = int(round((max(starts) - min(starts)) * 1_000_000)) if len(starts) >= 2 else 0
             return _BurstOutcome(
-                responses=list(raw),
+                responses=raw,
                 sync_mode_used="gather",
                 alpn_protocol=None,
                 gate_write_us=gate_write_us,
@@ -1077,10 +1120,14 @@ async def _shared_session_burst(handler: "GatewayHandler", specs: list[_RaceRequ
                 "receipt_ms": round((time.perf_counter() - t0) * 1000, 2),
             }
 
-        raw = await asyncio.gather(*[_one(s) for s in specs], return_exceptions=True)
+        raw = list(await asyncio.gather(*[_one(s) for s in specs], return_exceptions=True))
+        if legacy_call:
+            if starts_out is not None:
+                starts_out.extend(starts)
+            return raw
         gate_write_us = int(round((max(starts) - min(starts)) * 1_000_000)) if len(starts) >= 2 else 0
         return _BurstOutcome(
-            responses=list(raw),
+            responses=raw,
             sync_mode_used="gather",
             alpn_protocol=None,
             gate_write_us=gate_write_us,
