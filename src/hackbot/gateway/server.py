@@ -25,8 +25,9 @@ import httpx
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.net import is_private_or_metadata_ip
+from hackbot.core.notify import dispatch_webhooks_async
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
 from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
@@ -76,7 +77,7 @@ _WAF_SIGNATURES = (
     "too many requests",
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
+_ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race", "js_extract"})
 
 log = logging.getLogger("hackbot.gateway")
 
@@ -284,10 +285,27 @@ class RateAndWafGuard:
         now = self.clock()
         return {h: round(t - now, 1) for h, t in self._frozen_until.items() if t > now}
 
+    def unfreeze(self, host: str | None = None) -> list[str]:
+        """Clear active WAF freeze(s) and endpoint 429 cooldowns for *host* (or all hosts if None)."""
+        with self._lock:
+            now = self.clock()
+            if host is not None and str(host).strip():
+                h = str(host).strip().lower()
+                until = self._frozen_until.pop(h, None)
+                self._recent_429_paths.pop(h, None)
+                for k in [k for k in self._endpoint_cooldown if k[0] == h]:
+                    self._endpoint_cooldown.pop(k, None)
+                return [h] if (until is not None and until > now) else []
+            unfrozen = sorted(h for h, until in self._frozen_until.items() if until > now)
+            self._frozen_until.clear()
+            self._endpoint_cooldown.clear()
+            self._recent_429_paths.clear()
+            return unfrozen
+
 
 HttpTransportFn = Callable[[str, str, dict[str, str], str | None], dict[str, Any]]
 AsyncHttpTransportFn = Callable[[str, str, dict[str, str], str | None], Awaitable[dict[str, Any]]]
-NotifierFn = Callable[[str, dict[str, Any]], None]
+NotifierFn = Callable[[str, dict[str, Any]], Any]
 
 
 def _headers_to_dict(headers: Any) -> dict[str, str]:
@@ -309,19 +327,6 @@ async def resolve_for_pin(host: str, port: int) -> list[str]:
     """The addresses a request will be pinned to (tests replace this)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return [str(i[4][0]).split("%", 1)[0] for i in infos]
-
-
-def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
-    if not webhook_url:
-        return False
-    body = {
-        "content": f"**{title}**\n```json\n{json.dumps(payload, indent=2, default=str)[:1800]}\n```"
-    }
-    try:
-        httpx.post(webhook_url, json=body, timeout=5.0)
-        return True
-    except Exception:
-        return False
 
 
 def verify_resolved_host_public(
@@ -374,7 +379,14 @@ class GatewayHandler(V7Ops):
         self.async_http_transport = async_http_transport
         # Per-host >= 15s cooldown so a race burst can't be hammered back-to-back (core-foundation.md §3.3).
         self._race_cooldown: dict[str, float] = {}
-        self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
+        self._notify_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="hb-notify"
+        )
+        self.notifier = notifier or (
+            lambda title, data: dispatch_webhooks_async(
+                self.config, title, data, store=self.store, executor=self._notify_worker
+            )
+        )
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self._dns_cache = DnsPinCache(
@@ -407,9 +419,12 @@ class GatewayHandler(V7Ops):
                     self._network_worker.shutdown(wait=True, cancel_futures=True)
                 finally:
                     try:
-                        self._http_pool.close()
+                        self._notify_worker.shutdown(wait=True, cancel_futures=False)
                     finally:
-                        self._dns_cache.clear()
+                        try:
+                            self._http_pool.close()
+                        finally:
+                            self._dns_cache.clear()
 
     def _default_http_transport(
         self,
@@ -605,6 +620,8 @@ class GatewayHandler(V7Ops):
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
                 return await self._op_build_poll(run, payload)
+            if op == "js_extract":
+                return await self._op_js_extract(run, payload)
             return {"ok": False, "error": f"unknown async op {op!r}"}
         except Exception as exc:
             log.error("gateway_error (async) op=%s run=%s: %s", op, run["run_id"], exc)
@@ -653,7 +670,7 @@ class GatewayHandler(V7Ops):
                 return self._op_session_check(run, payload)
             if op in ("oob_new", "oob_poll", "oob_list"):
                 return self._op_oob(run, op, payload)
-            if op in ("js_mirror", "js_decompile", "js_extract"):
+            if op in ("js_mirror", "js_decompile"):
                 return self._op_js(run, op, payload)
             if op == "jwt":
                 return self._op_jwt(run, payload)
@@ -830,100 +847,57 @@ class GatewayHandler(V7Ops):
                 if streak >= 3:
                     session_tripped = True
                     self.store.set_session_status(target_id, actor, "expired")
+                    self.store.open_lockout(
+                        target_id,
+                        "session_expired",
+                        scope_key=actor,
+                        reason=f"actor {actor} hit {streak} consecutive auth failures (HTTP {status} on {req_path_shape})",
+                    )
                     self.store.append_event("session_expired", {"target_id": target_id, "actor": actor, "streak": streak})
         elif not has_auth_override and not is_auth_fail and 200 <= status < 400:
             self._auth_fail_streak.pop(streak_key, None)
 
-        flow_id = new_ulid("flow_")
-        self.config.flows_dir.mkdir(parents=True, exist_ok=True)
-        flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
         sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in CREDENTIAL_HEADERS}
-        with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-            gz.write(
-                json.dumps(
-                    {
-                        "url": url,
-                        "method": method.upper(),
-                        "actor": actor,
-                        "request_body": body,
-                        "request_headers": sanitized_req_headers,
-                        **resp,
-                        "elapsed_ms": elapsed_ms,
-                        "final_url": cur_url,
-                        "redirect_chain": chain,
-                    },
-                    ensure_ascii=True,
-                )
-            )
-
-        body_hash = sha256_text(resp_body)
         web_ops = _surface_module("web", "ops")
-        resp_artifacts = web_ops.extract_response_artifacts(status, resp_headers, resp_body, resp.get("content_type"))
-        auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]
-        signals = web_ops.compute_auto_signals(
+        extra_ent: dict[str, Any] = {"elapsed_ms": elapsed_ms}
+        if has_auth_override:
+            extra_ent["auth_override"] = True
+        persisted = web_ops.persist_observation(
             self.store,
+            self.config.flows_dir,
             target_id=target_id,
             actor=actor,
             method=method.upper(),
             url=cur_url,
             req_headers=headers,
+            req_body=body,
             status=status,
             resp_headers=resp_headers,
             resp_body=resp_body,
-            body_hash=body_hash,
+            content_type=resp.get("content_type"),
+            flow_payload={
+                "url": url,
+                "method": method.upper(),
+                "actor": actor,
+                "request_body": body,
+                "request_headers": sanitized_req_headers,
+                **resp,
+                "elapsed_ms": elapsed_ms,
+                "final_url": cur_url,
+                "redirect_chain": chain,
+            },
+            extra_entities=extra_ent,
+            host=hop_host,
+            unreliable=1 if is_waf else 0,
+            stitch_workflow=True,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
+        flow_id = str(persisted["flow_id"])
+        auto_ids = persisted["auto_ids"]
+        signals = list(persisted["signals"])
         body_file = web_ops.persist_body_file(
             self.notes_path(target_id, str(run["role"]), run_id=str(run["run_id"])) / "scratch", flow_id, resp_body
         )
-
-        ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
-        if has_auth_override:
-            ent_payload["auth_override"] = True
-        if signals:
-            ent_payload["signals"] = signals
-        if web_ops.has_caching_evidence(resp_headers):
-            cache_hdrs = web_ops.extract_cache_headers(resp_headers)
-            if cache_hdrs:
-                ent_payload["cache_headers"] = cache_hdrs
-        obs = Observation(
-            flow_id=flow_id,
-            ts=utc_now_iso(),
-            target_id=target_id,
-            actor_profile=actor,
-            host=hop_host,  # where the response came from, after any redirects
-            method=method.upper(),
-            path_shape=canonical_path_shape(cur_url),
-            status=status,
-            content_type=resp.get("content_type"),
-            body_hash=body_hash,
-            body_len=len(resp_body.encode("utf-8")),
-            flow_file_ref=str(flow_path),
-            entities_json=safe_json_dumps(ent_payload),
-            scope_status="in_scope",
-            unreliable=1 if is_waf else 0,
-            run_id=str(run["run_id"]) if run and run["run_id"] else None,
-        )
-        self.store.insert_observation(obs)
-        # Add-On A: passive 0-token cross-actor workflow provenance DAG stitching on qualifying mutations.
-        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
-            try:
-                wf_mod = _surface_module("web", "workflow")
-                wf_mod.record_step_and_stitch(
-                    self.store,
-                    target_id=target_id,
-                    actor=actor,
-                    method=method.upper(),
-                    status=status,
-                    url=cur_url,
-                    request_body=body,
-                    flow_id=flow_id,
-                    path_shape=obs.path_shape,
-                    request_headers=sanitized_req_headers,
-                    resp_headers=resp_headers,
-                    auto_ids=resp_artifacts,
-                )
-            except Exception:
-                pass
         receipt = web_ops.build_compact_receipt(
             flow_id=flow_id,
             status=status,
@@ -958,6 +932,15 @@ class GatewayHandler(V7Ops):
         run_id: str | None = None,
     ) -> None:
         self.guard.trigger_waf_freeze(host)
+        now_iso = utc_now_iso()
+        self.store.open_lockout(
+            target_id,
+            "waf_freeze",
+            scope_key=host.lower(),
+            reason=f"HTTP {status} rate/WAF block on {host} ({source})",
+            started_at=now_iso,
+            expires_at=utc_now_iso(self.config.waf_freeze_seconds),
+        )
         self.store.insert_fact(
             Fact(
                 fact_id=new_ulid("fact_"),
@@ -965,7 +948,7 @@ class GatewayHandler(V7Ops):
                 target_id=target_id,
                 fact_kind="waf",
                 summary=f"HTTP {status} rate/WAF block on {host} ({source}); host frozen for {self.config.waf_freeze_seconds}s",
-                created_at=utc_now_iso(),
+                created_at=now_iso,
                 run_id=run_id,
             )
         )
@@ -1068,9 +1051,24 @@ class GatewayHandler(V7Ops):
                 ),
             }
 
+        resume_id = str(payload.get("resume") or "").strip() or None
+
         if mode == "id_swap":
-            findings = self.sweeper.sweep_id_swap(tid, url, caller, method=method, actor_owner=owner, actor_probe=probe)
-            return {"ok": True, "findings": [asdict(f) for f in findings]}
+            ckpt_meta: dict[str, Any] = {}
+            try:
+                findings = self.sweeper.sweep_id_swap(
+                    tid,
+                    url,
+                    caller,
+                    method=method,
+                    actor_owner=owner,
+                    actor_probe=probe,
+                    resume_checkpoint_id=resume_id,
+                    checkpoint_out=ckpt_meta,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "findings": [asdict(f) for f in findings], **ckpt_meta}
         if mode == "matrix":
             stored_actors = [
                 str(r["actor_profile"])
@@ -1103,9 +1101,20 @@ class GatewayHandler(V7Ops):
                     limit=int(payload.get("limit") or 15),
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 )
-            res = self.sweeper.authz_matrix(tid, url, caller, method=method, actors=actors)
+            try:
+                res = self.sweeper.authz_matrix(
+                    tid,
+                    url,
+                    caller,
+                    method=method,
+                    body=req_body,
+                    actors=actors,
+                    resume_checkpoint_id=resume_id,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             rows = res.get("matrix") or {}
-            if rows and all("error" in v for v in rows.values()):
+            if rows and all("error" in v for v in rows.values()) and not res.get("incomplete"):
                 first_err = next((str(v.get("error") or "") for v in rows.values() if v.get("error")), "all actors failed")
                 return {"ok": False, "error": f"all actors errored: {first_err}", **res}
             return {"ok": True, **res}
@@ -1226,6 +1235,8 @@ class GatewayHandler(V7Ops):
                     )
             return res
 
+        resume_id = str(payload.get("resume") or "").strip() or None
+
         # Mode 1: JSON body mutation replay (`ParameterSweeper.replay_set`)
         mutations = payload.get("mutations")
         if isinstance(mutations, list) and mutations:
@@ -1233,14 +1244,21 @@ class GatewayHandler(V7Ops):
             if not capped:
                 return {"ok": False, "error": "mutations must be a non-empty list of JSON objects"}
             eff_method = method if method != "GET" else "POST"
-            outcomes = self.sweeper.replay_set(
-                base_url,
-                eff_method,
-                actor,
-                capped,
-                lambda a, m, u, b: paced_call(a, m, u, b),
-                base_body=base_body if isinstance(base_body, dict) else None,
-            )
+            ckpt_meta: dict[str, Any] = {}
+            try:
+                outcomes = self.sweeper.replay_set(
+                    base_url,
+                    eff_method,
+                    actor,
+                    capped,
+                    lambda a, m, u, b: paced_call(a, m, u, b),
+                    base_body=base_body if isinstance(base_body, dict) else None,
+                    target_id=tid,
+                    resume_checkpoint_id=resume_id,
+                    checkpoint_out=ckpt_meta,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             return {
                 "ok": True,
                 "mode": "mutations",
@@ -1250,6 +1268,7 @@ class GatewayHandler(V7Ops):
                 **({"auth_override": True} if has_auth_override else {}),
                 "total_sent": len(outcomes),
                 "outcomes": outcomes,
+                **ckpt_meta,
             }
 
         # Mode 2: Header value probing with no-header baseline collapse
@@ -1421,26 +1440,81 @@ class GatewayHandler(V7Ops):
             per_loc: dict[str, Any] = {}
             stopped_reasons: list[str] = []
             incomplete_warnings: list[str] = []
-            for loc in locations:
+            last_checkpoint_id: str | None = None
+            resumed_from: str | None = None
+            checkpoint_completed = False
+            loc_start_idx = 0
+            if resume_id and len(locations) > 1:
+                ckpt_row = self.store.get_sweep_checkpoint(resume_id)
+                if ckpt_row is None:
+                    return {"ok": False, "error": f"checkpoint {resume_id!r} not found"}
+                if param_names is not None:
+                    cand_names = [str(n).strip() for n in param_names if str(n).strip()][:120]
+                else:
+                    seen_p: set[str] = set()
+                    cand_names = []
+                    for src in (vocab_names or [], list(_web_sweep.CURATED_PARAM_NAMES)):
+                        for raw_n in src:
+                            n = str(raw_n).strip()
+                            if not n or n in seen_p:
+                                continue
+                            seen_p.add(n)
+                            cand_names.append(n)
+                            if len(cand_names) >= 120:
+                                break
+                        if len(cand_names) >= 120:
+                            break
+                for l_idx, cand_loc in enumerate(locations):
+                    eff_m = method.upper()
+                    if cand_loc in ("json", "form") and eff_m == "GET":
+                        eff_m = "POST"
+                    h = _web_sweep.compute_sweep_params_hash(
+                        "mine_parameters",
+                        url=base_url,
+                        method=eff_m,
+                        actor=actor,
+                        location=cand_loc,
+                        base_body=base_body if isinstance(base_body, dict) else None,
+                        names=cand_names,
+                        step=15,
+                    )
+                    if h == str(ckpt_row["params_hash"]):
+                        loc_start_idx = l_idx
+                        break
+            for l_idx, loc in enumerate(locations):
+                if l_idx < loc_start_idx:
+                    continue
                 loc_caller = (
                     (lambda a, m, u, b: paced_call(a, m, u, b, {"Content-Type": "application/x-www-form-urlencoded"}))
                     if loc == "form"
                     else (lambda a, m, u, b: paced_call(a, m, u, b))
                 )
-                mres = _web_sweep.mine_parameters(
-                    base_url,
-                    loc_caller,
-                    method=method,
-                    actor=actor,
-                    location=loc,
-                    param_names=param_names,
-                    vocab_names=vocab_names,
-                    base_body=base_body if isinstance(base_body, dict) else None,
-                )
+                use_resume = resume_id if (resume_id and l_idx == loc_start_idx) else None
+                try:
+                    mres = _web_sweep.mine_parameters(
+                        base_url,
+                        loc_caller,
+                        method=method,
+                        actor=actor,
+                        location=loc,
+                        param_names=param_names,
+                        vocab_names=vocab_names,
+                        base_body=base_body if isinstance(base_body, dict) else None,
+                        store=self.store,
+                        target_id=tid,
+                        resume_checkpoint_id=use_resume,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
                 if not mres.get("ok"):
                     return mres
                 total_reqs += int(mres.get("requests_sent") or 0)
                 all_discovered.extend(mres.get("discovered") or [])
+                if mres.get("checkpoint_id"):
+                    last_checkpoint_id = str(mres["checkpoint_id"])
+                if mres.get("resumed_from"):
+                    resumed_from = str(mres["resumed_from"])
+                    checkpoint_completed = bool(mres.get("checkpoint_completed"))
                 sr_raw = str(mres.get("stopped_reason") or "")
                 get_only_skip = (
                     mine_mode in ("both", "all")
@@ -1454,6 +1528,7 @@ class GatewayHandler(V7Ops):
                     "vocab_count": mres.get("vocab_count", 0),
                     "requests_sent": mres.get("requests_sent"),
                     "discovered_count": len(mres.get("discovered") or []),
+                    **({"checkpoint_id": mres["checkpoint_id"]} if mres.get("checkpoint_id") else {}),
                     **(
                         {"skipped": True, "skipped_reason": "get_only_endpoint_405"}
                         if get_only_skip
@@ -1478,6 +1553,8 @@ class GatewayHandler(V7Ops):
                 "requests_sent": total_reqs,
                 "per_location": per_loc,
                 "discovered": all_discovered,
+                **({"checkpoint_id": last_checkpoint_id} if last_checkpoint_id else {}),
+                **({"resumed_from": resumed_from, "checkpoint_completed": checkpoint_completed} if resumed_from else {}),
                 **(
                     {
                         "incomplete": True,
@@ -2140,6 +2217,10 @@ class GatewayHandler(V7Ops):
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         js_mod = _surface_module("web", "js_intel")
         return js_mod.handle_js_op(self, run, op, payload)
+
+    async def _op_js_extract(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        js_mod = _surface_module("web", "js_intel")
+        return await js_mod.extract_async(self, run, payload)
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "inspect").strip().lower()

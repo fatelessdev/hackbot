@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -78,6 +79,7 @@ def record_web_verdict(
     report: tuple[str, str] | None = None,
     filing: tuple[str, str | None] | None = None,
     auto_submit_minutes: int = 10,
+    notifier: Callable[[str, dict[str, Any]], Any] | None = None,
     **fields: object,
 ) -> tuple[str, pipeline.Route]:
     """Record a web role's verdict (Template 1 routing: Plane B `web_deep` / `chainer` skips
@@ -184,7 +186,7 @@ def record_web_verdict(
                 self_proved=bool(route.self_proved),
                 auto_submit_after=utc_now_iso(auto_submit_minutes * 60),
             )
-            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""))
+            filed = pipeline.record_filing(store, rid, decision, hold_reason, str(fields.get("severity") or ""), notifier=notifier)
     same_family_gate = False
     if role == "final_gate":
         fg_fam = str(run["model_family"] or "").strip().lower()
@@ -424,11 +426,17 @@ def _build_final_gate_evidence_pack(
                         parts.append(f"{name}=[REDACTED]")
                 out[k] = "; ".join(parts) if parts else "[REDACTED]"
             elif kl == "set-cookie":
-                segs = sv.split(";")
-                first_name, eq, _val = segs[0].strip().partition("=")
-                attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
-                red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
-                out[k] = f"{red}; {attrs}" if attrs else red
+                def _redact_one_sc(raw_sc: str) -> str:
+                    segs = raw_sc.split(";")
+                    first_name, eq, _val = segs[0].strip().partition("=")
+                    attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
+                    red = f"{first_name}=[REDACTED]" if (eq and first_name) else "[REDACTED]"
+                    return f"{red}; {attrs}" if attrs else red
+
+                if isinstance(v, list):
+                    out[k] = [_redact_one_sc(str(item)) for item in v]
+                else:
+                    out[k] = _redact_one_sc(sv)
             elif kl in ("authorization", "proxy-authorization"):
                 parts = sv.strip().split(None, 1)
                 out[k] = f"{parts[0]} [REDACTED]" if len(parts) == 2 else "[REDACTED]"
@@ -1110,6 +1118,13 @@ def variant_role_options(
     )
 
 
+def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
+    """Delegate per-hunt variant state reset to the active in-repo web variant."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(cfg, "web_variant", None)).reset_state(cfg, store, target_id)
+
+
 def dispatch_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
     from hackbot.variants import resolve_web_variant
@@ -1145,7 +1160,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
     # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
     # cleanly respawns on resume instead of closing the target early.
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     carto_live = store.live_run(target_id, "cartographer")
     has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
@@ -1188,7 +1204,10 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # then advance unified verification & target completion via `advance_web_verification`.
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
+    has_chainer = any(
+        r["role"] == "chainer" and str(r["status"]) in ("running", "done")
+        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    )
     producers_done = False
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")

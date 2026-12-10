@@ -246,7 +246,24 @@ def parse_har_entries(har_data: dict[str, Any], scope_checker: ScopeChecker) -> 
         if not scope_checker.check_url(url).allowed:
             continue
         req_headers = {str(h["name"]): str(h.get("value", "")) for h in (req.get("headers") or []) if isinstance(h, dict) and h.get("name")}
-        resp_headers = {str(h["name"]): str(h.get("value", "")) for h in (resp.get("headers") or []) if isinstance(h, dict) and h.get("name")}
+        resp_headers: dict[str, str | list[str]] = {}
+        resp_hdr_keys: dict[str, str] = {}
+        for h in resp.get("headers") or []:
+            if not isinstance(h, dict) or not h.get("name"):
+                continue
+            hk = str(h["name"])
+            hv = str(h.get("value", ""))
+            low = hk.lower()
+            ek = resp_hdr_keys.get(low)
+            if ek is None:
+                resp_hdr_keys[low] = hk
+                resp_headers[hk] = hv
+            else:
+                cur = resp_headers[ek]
+                if isinstance(cur, list):
+                    cur.append(hv)
+                else:
+                    resp_headers[ek] = [cur, hv]
         content = resp.get("content") or {}
         body = str(content.get("text") or "")
         if content.get("encoding") == "base64" and body:
@@ -922,7 +939,8 @@ class BrowserABroker:
             if isinstance(hdrs, dict):
                 for k, v in hdrs.items():
                     if str(k).lower() == "x-hb-flow-id":
-                        val = str(v or "").strip()
+                        raw_v = v[0] if isinstance(v, list) and v else ("" if isinstance(v, list) else v)
+                        val = str(raw_v or "").strip()
                         if val:
                             return val
         return ""
@@ -946,33 +964,31 @@ class BrowserABroker:
             existing_obs = self.store.get_observation(existing_fid)
             if existing_obs is not None and str(existing_obs["target_id"]) == target_id:
                 return existing_fid
+        from hackbot.surfaces.web import ops as web_ops
+
         body = str(flow.get("response_body", ""))
-        flow_id = new_ulid("flow_")
-        self.config.flows_dir.mkdir(parents=True, exist_ok=True)
-        flow_path = self.config.flows_dir / f"{flow_id}.json.gz"
-        with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-            gz.write(json.dumps({"actor": actor, **flow}, ensure_ascii=True))
-        host = urlparse(f_url).hostname or ""
-        obs = Observation(
-            flow_id=flow_id,
-            ts=utc_now_iso(),
+        req_headers = flow.get("request_headers") if isinstance(flow.get("request_headers"), dict) else {}
+        resp_headers = flow.get("response_headers") if isinstance(flow.get("response_headers"), dict) else {}
+        extra_ent = dict(flow.get("entities")) if isinstance(flow.get("entities"), dict) else None
+        persisted = web_ops.persist_observation(
+            self.store,
+            self.config.flows_dir,
             target_id=target_id,
-            actor_profile=actor,
-            host=host,
+            actor=actor,
             method=str(flow.get("method", "GET")).upper(),
-            path_shape=canonical_path_shape(f_url),
+            url=f_url,
+            req_headers=req_headers,
+            req_body=str(flow["request_body"]) if flow.get("request_body") is not None else None,
             status=int(flow.get("status", 200)),
+            resp_headers=resp_headers,
+            resp_body=body,
             content_type=flow.get("content_type") or None,
-            body_hash=sha256_text(body),
-            body_len=len(body.encode("utf-8")),
-            flow_file_ref=str(flow_path),
-            entities_json=safe_json_dumps(flow.get("entities", {})),
-            scope_status="in_scope",
-            unreliable=0,
+            flow_payload={"actor": actor, **flow},
+            extra_entities=extra_ent,
+            stitch_workflow=True,
             run_id=run_id,
         )
-        self.store.insert_observation(obs)
-        return flow_id
+        return str(persisted["flow_id"])
 
     def run_action(
         self,
