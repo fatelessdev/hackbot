@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from hackbot.core import paths
 from hackbot.core.paths import (
     SafePathError,
     safe_check_existing_path,
@@ -18,12 +17,7 @@ from hackbot.core.paths import (
 )
 
 
-@pytest.mark.parametrize("use_posix", [True, False])
-def test_safe_write_read_mkdir_copy_legitimate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_posix: bool) -> None:
-    if use_posix and not paths._HAS_POSIX_NOFOLLOW:
-        pytest.skip("POSIX O_NOFOLLOW/dir_fd not available")
-    monkeypatch.setattr(paths, "_HAS_POSIX_NOFOLLOW", use_posix)
-
+def test_safe_write_read_mkdir_copy_legitimate(tmp_path: Path) -> None:
     root = tmp_path / "shared"
     root.mkdir()
 
@@ -44,14 +38,7 @@ def test_safe_write_read_mkdir_copy_legitimate(tmp_path: Path, monkeypatch: pyte
     assert safe_check_existing_path(root, root / "a" / "b") == nested_dir
 
 
-@pytest.mark.parametrize("use_posix", [True, False])
-def test_safe_write_rejects_dangling_and_existing_file_symlinks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_posix: bool
-) -> None:
-    if use_posix and not paths._HAS_POSIX_NOFOLLOW:
-        pytest.skip("POSIX O_NOFOLLOW/dir_fd not available")
-    monkeypatch.setattr(paths, "_HAS_POSIX_NOFOLLOW", use_posix)
-
+def test_safe_write_rejects_dangling_and_existing_file_symlinks(tmp_path: Path) -> None:
     root = tmp_path / "shared"
     root.mkdir()
     outside_new = tmp_path / "outside-new.txt"
@@ -70,14 +57,7 @@ def test_safe_write_rejects_dangling_and_existing_file_symlinks(
     assert outside_existing.read_text(encoding="utf-8") == "ORIGINAL"
 
 
-@pytest.mark.parametrize("use_posix", [True, False])
-def test_safe_write_and_mkdir_reject_symlinked_intermediate_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_posix: bool
-) -> None:
-    if use_posix and not paths._HAS_POSIX_NOFOLLOW:
-        pytest.skip("POSIX O_NOFOLLOW/dir_fd not available")
-    monkeypatch.setattr(paths, "_HAS_POSIX_NOFOLLOW", use_posix)
-
+def test_safe_write_and_mkdir_reject_symlinked_intermediate_dir(tmp_path: Path) -> None:
     root = tmp_path / "shared"
     root.mkdir()
     outside_dir = tmp_path / "outside-dir"
@@ -94,14 +74,7 @@ def test_safe_write_and_mkdir_reject_symlinked_intermediate_dir(
     assert not (outside_dir / "created").exists()
 
 
-@pytest.mark.parametrize("use_posix", [True, False])
-def test_safe_helpers_reject_traversal_and_outside_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_posix: bool
-) -> None:
-    if use_posix and not paths._HAS_POSIX_NOFOLLOW:
-        pytest.skip("POSIX O_NOFOLLOW/dir_fd not available")
-    monkeypatch.setattr(paths, "_HAS_POSIX_NOFOLLOW", use_posix)
-
+def test_safe_helpers_reject_traversal_and_outside_paths(tmp_path: Path) -> None:
     root = tmp_path / "shared"
     root.mkdir()
     outside = tmp_path / "escape.txt"
@@ -117,14 +90,7 @@ def test_safe_helpers_reject_traversal_and_outside_paths(
     assert not outside.exists()
 
 
-@pytest.mark.parametrize("use_posix", [True, False])
-def test_safe_read_and_copy_reject_symlinked_inputs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_posix: bool
-) -> None:
-    if use_posix and not paths._HAS_POSIX_NOFOLLOW:
-        pytest.skip("POSIX O_NOFOLLOW/dir_fd not available")
-    monkeypatch.setattr(paths, "_HAS_POSIX_NOFOLLOW", use_posix)
-
+def test_safe_read_and_copy_reject_symlinked_inputs(tmp_path: Path) -> None:
     root = tmp_path / "shared"
     root.mkdir()
     secret = tmp_path / "host-secret.txt"

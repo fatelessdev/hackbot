@@ -255,3 +255,34 @@ def test_v7_op_prior_rejects_symlinked_notes_report(
     assert resp["ok"] is False
     assert "symlink" in str(resp.get("error", "")).lower()
     assert not outside_report.exists()
+
+
+def test_variant_step0_and_relay_handoff_refuse_symlinked_shared_files(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    """Audit tweak sinks: variants/common.py Step 0 writes and relay hand-off writes never follow hunter-planted symlinks."""
+    from hackbot.variants.common import run_deterministic_step0
+    from hackbot.variants.relay import compile_unanchored_handoff
+
+    _tok, shared = _seed_web_with_shared(store, tmp_path)
+    outside_sig = tmp_path / "outside-signals.json"
+    outside_sig.write_text("ORIGINAL", encoding="utf-8")
+    (shared / "auto-signals.json").symlink_to(outside_sig)
+    with pytest.raises(SafePathError):
+        run_deterministic_step0(store, tmp_cfg, "tgt_sym", variant_name="var-04-solo")
+    assert outside_sig.read_text(encoding="utf-8") == "ORIGINAL"
+
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (shared / "auto-signals.json").unlink()
+    (shared / "scratch").rmdir()  # created legitimately by the first Step 0 call
+    (shared / "scratch").symlink_to(outside_dir, target_is_directory=True)
+    with pytest.raises(SafePathError):
+        run_deterministic_step0(store, tmp_cfg, "tgt_sym", variant_name="var-04-solo")
+    assert list(outside_dir.iterdir()) == []
+
+    outside_handoff = tmp_path / "outside-handoff.md"
+    (shared / "relay-handoff-w2.md").symlink_to(outside_handoff)
+    with pytest.raises(SafePathError):
+        compile_unanchored_handoff(store, tmp_cfg, "tgt_sym", wave=2, remaining_m=30.0, budget_m=60.0)
+    assert not outside_handoff.exists()

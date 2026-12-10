@@ -18,10 +18,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_HAS_POSIX_NOFOLLOW: bool = hasattr(os, "O_NOFOLLOW") and (os.open in getattr(os, "supports_dir_fd", set()))
-_O_CLOEXEC: int = getattr(os, "O_CLOEXEC", 0)
-_O_DIRECTORY: int = getattr(os, "O_DIRECTORY", 0)
-_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC: int = os.O_CLOEXEC
+_O_DIRECTORY: int = os.O_DIRECTORY
+_O_NOFOLLOW: int = os.O_NOFOLLOW
 
 
 class SafePathError(PermissionError):
@@ -112,37 +111,14 @@ def _walk_dirfd(root_resolved: Path, dir_parts: tuple[str, ...], *, create: bool
         raise
 
 
-def _walk_fallback(root_resolved: Path, dir_parts: tuple[str, ...], *, create: bool) -> Path:
-    """Non-POSIX fallback when ``O_NOFOLLOW`` / ``dir_fd`` is unavailable."""
-    cur = root_resolved
-    for part in dir_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            log.warning("security: refusing symlink component %s under %s", cur, root_resolved)
-            raise SafePathError(f"refusing to traverse symlink {cur} under {root_resolved}")
-        if not cur.exists():
-            if not create:
-                raise FileNotFoundError(str(cur))
-            cur.mkdir(exist_ok=True)
-        elif not cur.is_dir():
-            log.warning("security: refusing non-directory component %s under %s", cur, root_resolved)
-            raise SafePathError(f"non-directory component {cur} under {root_resolved}")
-        if cur.is_symlink() or not cur.resolve().is_relative_to(root_resolved):
-            log.warning("security: directory %s escaped root %s", cur, root_resolved)
-            raise SafePathError(f"directory {cur} escapes root {root_resolved}")
-    return cur
-
-
 def safe_mkdir(root: Path, rel_or_dest: Path | str) -> Path:
     """Create directory ``rel_or_dest`` strictly under ``root`` without following symlinks."""
     root_resolved, parts = _normalize_rel_parts(root, rel_or_dest, allow_root=True)
     if not parts:
         return root_resolved
-    if _HAS_POSIX_NOFOLLOW:
-        fd = _walk_dirfd(root_resolved, parts, create=True)
-        os.close(fd)
-        return root_resolved.joinpath(*parts)
-    return _walk_fallback(root_resolved, parts, create=True)
+    fd = _walk_dirfd(root_resolved, parts, create=True)
+    os.close(fd)
+    return root_resolved.joinpath(*parts)
 
 
 def safe_check_existing_path(root: Path, rel_or_dest: Path | str) -> Path:
@@ -150,46 +126,33 @@ def safe_check_existing_path(root: Path, rel_or_dest: Path | str) -> Path:
     root_resolved, parts = _normalize_rel_parts(root, rel_or_dest, allow_root=True)
     if not parts:
         return root_resolved
-    if _HAS_POSIX_NOFOLLOW:
-        parent_fd = _walk_dirfd(root_resolved, parts[:-1], create=False)
+    parent_fd = _walk_dirfd(root_resolved, parts[:-1], create=False)
+    try:
+        name = parts[-1]
         try:
-            name = parts[-1]
-            try:
-                st = os.lstat(name, dir_fd=parent_fd)
-            except FileNotFoundError:
-                raise
-            if stat.S_ISLNK(st.st_mode):
-                log.warning("security: refusing symlink path %s under %s", rel_or_dest, root_resolved)
-                raise SafePathError(f"refusing symlink path {rel_or_dest} under {root_resolved}")
-            if stat.S_ISDIR(st.st_mode):
-                fd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
-                os.close(fd)
-            elif stat.S_ISREG(st.st_mode):
-                fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
-                os.close(fd)
-            else:
-                log.warning("security: refusing special file %s under %s", rel_or_dest, root_resolved)
-                raise SafePathError(f"refusing non-regular path {rel_or_dest} under {root_resolved}")
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                log.warning("security: refusing symlink path %s under %s", rel_or_dest, root_resolved)
-                raise SafePathError(f"refusing symlink path {rel_or_dest} under {root_resolved}") from exc
+            st = os.lstat(name, dir_fd=parent_fd)
+        except FileNotFoundError:
             raise
-        finally:
-            os.close(parent_fd)
-        return root_resolved.joinpath(*parts)
-
-    parent = _walk_fallback(root_resolved, parts[:-1], create=False)
-    target = parent / parts[-1]
-    if target.is_symlink():
-        log.warning("security: refusing symlink path %s under %s", target, root_resolved)
-        raise SafePathError(f"refusing symlink path {target} under {root_resolved}")
-    if not target.exists():
-        raise FileNotFoundError(str(target))
-    if not target.resolve().is_relative_to(root_resolved):
-        log.warning("security: path %s escaped root %s", target, root_resolved)
-        raise SafePathError(f"path {target} escapes root {root_resolved}")
-    return target
+        if stat.S_ISLNK(st.st_mode):
+            log.warning("security: refusing symlink path %s under %s", rel_or_dest, root_resolved)
+            raise SafePathError(f"refusing symlink path {rel_or_dest} under {root_resolved}")
+        if stat.S_ISDIR(st.st_mode):
+            fd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
+            os.close(fd)
+        elif stat.S_ISREG(st.st_mode):
+            fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
+            os.close(fd)
+        else:
+            log.warning("security: refusing special file %s under %s", rel_or_dest, root_resolved)
+            raise SafePathError(f"refusing non-regular path {rel_or_dest} under {root_resolved}")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            log.warning("security: refusing symlink path %s under %s", rel_or_dest, root_resolved)
+            raise SafePathError(f"refusing symlink path {rel_or_dest} under {root_resolved}") from exc
+        raise
+    finally:
+        os.close(parent_fd)
+    return root_resolved.joinpath(*parts)
 
 
 def safe_write_bytes(root: Path, rel_or_dest: Path | str, data: bytes, *, mode: int = 0o600) -> Path:
@@ -198,45 +161,33 @@ def safe_write_bytes(root: Path, rel_or_dest: Path | str, data: bytes, *, mode: 
     parent_parts, filename = parts[:-1], parts[-1]
     final_path = root_resolved.joinpath(*parts)
 
-    if _HAS_POSIX_NOFOLLOW:
-        parent_fd = _walk_dirfd(root_resolved, parent_parts, create=True)
+    parent_fd = _walk_dirfd(root_resolved, parent_parts, create=True)
+    try:
         try:
-            try:
-                fd = os.open(
-                    filename,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC,
-                    mode,
-                    dir_fd=parent_fd,
-                )
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    log.warning("security: refusing to write through symlink %s under %s", final_path, root_resolved)
-                    raise SafePathError(f"refusing to write through symlink: {final_path}") from exc
-                raise
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    log.warning("security: refusing to write to non-regular file %s", final_path)
-                    raise SafePathError(f"refusing to write to non-regular file: {final_path}")
-            except Exception:
-                os.close(fd)
-                raise
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-        finally:
-            os.close(parent_fd)
-        return final_path
-
-    parent = _walk_fallback(root_resolved, parent_parts, create=True)
-    target = parent / filename
-    if target.is_symlink():
-        log.warning("security: refusing to write through symlink %s under %s", target, root_resolved)
-        raise SafePathError(f"refusing to write through symlink: {target}")
-    if target.exists() and not target.resolve().is_relative_to(root_resolved):
-        log.warning("security: write target %s escaped root %s", target, root_resolved)
-        raise SafePathError(f"write target {target} escapes root {root_resolved}")
-    target.write_bytes(data)
-    return target
+            fd = os.open(
+                filename,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC,
+                mode,
+                dir_fd=parent_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                log.warning("security: refusing to write through symlink %s under %s", final_path, root_resolved)
+                raise SafePathError(f"refusing to write through symlink: {final_path}") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                log.warning("security: refusing to write to non-regular file %s", final_path)
+                raise SafePathError(f"refusing to write to non-regular file: {final_path}")
+        except Exception:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    finally:
+        os.close(parent_fd)
+    return final_path
 
 
 def safe_write_text(
@@ -286,21 +237,9 @@ def safe_read_text(
     errors: str = "strict",
 ) -> str:
     """Read text from ``rel_or_dest`` strictly inside ``root``, rejecting any symlink component."""
-    if _HAS_POSIX_NOFOLLOW:
-        fd = _open_read_fd_under_root(root, rel_or_dest)
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read().decode(encoding, errors=errors)
-
-    root_resolved, parts = _normalize_rel_parts(root, rel_or_dest, allow_root=False)
-    parent = _walk_fallback(root_resolved, parts[:-1], create=False)
-    target = parent / parts[-1]
-    if target.is_symlink():
-        log.warning("security: refusing to read through symlink %s under %s", target, root_resolved)
-        raise SafePathError(f"refusing to read through symlink: {target}")
-    if not target.resolve(strict=True).is_relative_to(root_resolved):
-        log.warning("security: read target %s escaped root %s", target, root_resolved)
-        raise SafePathError(f"read target {target} escapes root {root_resolved}")
-    return target.read_text(encoding=encoding, errors=errors)
+    fd = _open_read_fd_under_root(root, rel_or_dest)
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read().decode(encoding, errors=errors)
 
 
 def safe_copy_file(
@@ -316,77 +255,56 @@ def safe_copy_file(
     parent_parts, filename = parts[:-1], parts[-1]
     final_path = root_resolved.joinpath(*parts)
 
-    if _HAS_POSIX_NOFOLLOW:
-        if src_root is not None:
-            src_fd = _open_read_fd_under_root(src_root, src)
-        else:
+    if src_root is not None:
+        src_fd = _open_read_fd_under_root(src_root, src)
+    else:
+        try:
+            src_fd = os.open(src, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                log.warning("security: refusing to copy from symlink source %s", src)
+                raise SafePathError(f"refusing to copy from symlink source: {src}") from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+                log.warning("security: refusing to copy non-regular source %s", src)
+                raise SafePathError(f"refusing to copy non-regular source: {src}")
+        except Exception:
+            os.close(src_fd)
+            raise
+
+    try:
+        parent_fd = _walk_dirfd(root_resolved, parent_parts, create=True)
+        try:
             try:
-                src_fd = os.open(src, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC)
+                dst_fd = os.open(
+                    filename,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC,
+                    mode,
+                    dir_fd=parent_fd,
+                )
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
-                    log.warning("security: refusing to copy from symlink source %s", src)
-                    raise SafePathError(f"refusing to copy from symlink source: {src}") from exc
+                    log.warning("security: refusing to copy into symlink destination %s under %s", final_path, root_resolved)
+                    raise SafePathError(f"refusing to write through symlink: {final_path}") from exc
                 raise
             try:
-                if not stat.S_ISREG(os.fstat(src_fd).st_mode):
-                    log.warning("security: refusing to copy non-regular source %s", src)
-                    raise SafePathError(f"refusing to copy non-regular source: {src}")
+                if not stat.S_ISREG(os.fstat(dst_fd).st_mode):
+                    log.warning("security: refusing to copy to non-regular destination %s", final_path)
+                    raise SafePathError(f"refusing to write to non-regular file: {final_path}")
             except Exception:
-                os.close(src_fd)
+                os.close(dst_fd)
                 raise
-
-        try:
-            parent_fd = _walk_dirfd(root_resolved, parent_parts, create=True)
-            try:
-                try:
-                    dst_fd = os.open(
-                        filename,
-                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC,
-                        mode,
-                        dir_fd=parent_fd,
-                    )
-                except OSError as exc:
-                    if exc.errno == errno.ELOOP:
-                        log.warning("security: refusing to copy into symlink destination %s under %s", final_path, root_resolved)
-                        raise SafePathError(f"refusing to write through symlink: {final_path}") from exc
-                    raise
-                try:
-                    if not stat.S_ISREG(os.fstat(dst_fd).st_mode):
-                        log.warning("security: refusing to copy to non-regular destination %s", final_path)
-                        raise SafePathError(f"refusing to write to non-regular file: {final_path}")
-                except Exception:
-                    os.close(dst_fd)
-                    raise
-                with os.fdopen(src_fd, "rb") as src_fh, os.fdopen(dst_fd, "wb") as dst_fh:
-                    src_fd = -1  # owned by src_fh now
-                    shutil.copyfileobj(src_fh, dst_fh)
-            finally:
-                os.close(parent_fd)
+            with os.fdopen(src_fd, "rb") as src_fh, os.fdopen(dst_fd, "wb") as dst_fh:
+                src_fd = -1  # owned by src_fh now
+                shutil.copyfileobj(src_fh, dst_fh)
         finally:
-            if src_fd >= 0:
-                os.close(src_fd)
-        return final_path
+            os.close(parent_fd)
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+    return final_path
 
-    if src_root is not None:
-        src_root_res, src_parts = _normalize_rel_parts(src_root, src, allow_root=False)
-        src_parent = _walk_fallback(src_root_res, src_parts[:-1], create=False)
-        src_path = src_parent / src_parts[-1]
-        if src_path.is_symlink() or not src_path.resolve(strict=True).is_relative_to(src_root_res):
-            raise SafePathError(f"refusing to copy from symlink or out-of-root source: {src}")
-    else:
-        src_path = Path(src)
-        if src_path.is_symlink():
-            raise SafePathError(f"refusing to copy from symlink source: {src}")
-
-    parent = _walk_fallback(root_resolved, parent_parts, create=True)
-    target = parent / filename
-    if target.is_symlink():
-        raise SafePathError(f"refusing to write through symlink: {target}")
-    if target.exists() and not target.resolve().is_relative_to(root_resolved):
-        raise SafePathError(f"write target {target} escapes root {root_resolved}")
-    with src_path.open("rb") as src_fh, target.open("wb") as dst_fh:
-        shutil.copyfileobj(src_fh, dst_fh)
-    return target
 
 CACHE = "/opt/hb-cache"
 TOOLS = "/opt/hb-tools"
