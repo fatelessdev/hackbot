@@ -99,6 +99,18 @@ def hash_cap_token(token: str) -> str:
     return sha256_text(token.strip())
 
 
+PATH_PLACEHOLDER_NUM = ":num"
+PATH_PLACEHOLDER_UUID = ":uuid"
+PATH_PLACEHOLDER_HEX = ":hex"
+PATH_PLACEHOLDER_ID = ":id"
+PATH_PLACEHOLDERS: tuple[str, ...] = (
+    PATH_PLACEHOLDER_NUM,
+    PATH_PLACEHOLDER_UUID,
+    PATH_PLACEHOLDER_HEX,
+    PATH_PLACEHOLDER_ID,
+)
+
+
 def canonical_path_shape(url_or_path: str) -> str:
     parsed = urlparse(url_or_path)
     path = parsed.path if (parsed.scheme or parsed.netloc) else url_or_path.split("?", 1)[0]
@@ -107,15 +119,15 @@ def canonical_path_shape(url_or_path: str) -> str:
         if not seg:
             continue
         if _INT_RE.match(seg):
-            segs.append(":num")
+            segs.append(PATH_PLACEHOLDER_NUM)
         elif _UUID_RE.match(seg):
-            segs.append(":uuid")
+            segs.append(PATH_PLACEHOLDER_UUID)
         elif _ULID_RE.match(seg):
             segs.append(":ulid")
         elif _HEX_RE.match(seg):
-            segs.append(":hex")
+            segs.append(PATH_PLACEHOLDER_HEX)
         elif _PREFIX_ULID_RE.match(seg) or _PREFIX_HEX_ID_RE.match(seg) or _PREFIX_ALNUM_ID_RE.match(seg):
-            segs.append(":id")
+            segs.append(PATH_PLACEHOLDER_ID)
         elif _is_high_entropy_token(seg):
             segs.append(":token")
         elif "." not in seg and (_DYNAMIC_SLUG_NUM_RE.match(seg) or _DYNAMIC_SLUG_RAND_RE.match(seg)):

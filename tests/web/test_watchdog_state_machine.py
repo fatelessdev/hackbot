@@ -268,6 +268,7 @@ def test_run_id_populated_across_gateway_proxy_race_and_browse(store: HuntStore,
     scope_checker = ScopeChecker(
         json.dumps({"include": ["https://pop.example/"], "exclude": []}),
         store.get_program(pid)["approved_scope_hash"],
+        anti_ai_status=store.get_program(pid)["anti_ai_status"],
         allow_local_fixture=True,
     )
     broker = web_browse.BrowserABroker(store, config=tmp_cfg)

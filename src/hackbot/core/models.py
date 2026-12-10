@@ -5,6 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+
+ANTI_AI_STATUSES: tuple[str, ...] = ("allowed", "restricted", "prohibited", "unknown")
+ELIGIBLE_ANTI_AI_STATUSES: frozenset[str] = frozenset({"allowed", "restricted"})
+
+
+def is_anti_ai_eligible(status: str | None, *, allow_local_fixture: bool = False) -> bool:
+    """Fail-closed Anti-AI gate: only an Operator-verified `allowed`/`restricted` program (or a local fixture) may be tested."""
+    if allow_local_fixture:
+        return True
+    return str(status or "unknown").strip().lower() in ELIGIBLE_ANTI_AI_STATUSES
+
 @dataclass(slots=True)
 class Program:
     program_id: str
@@ -66,6 +77,12 @@ class Run:
     queued_at: str | None = None
     nudge_count: int = 0
     retry_count: int = 0
+    retry_after_at: str | None = None
+    silent_nudge_at: str | None = None
+    silent_nudge_cand_id: int | None = None
+    unattended_count: int | None = None
+    unattended_at: str | None = None
+    nudged_cand_id: int | None = None
     watchdog_state_json: str | None = None
     status: str = "running"
     ended_at: str | None = None
@@ -158,6 +175,7 @@ FACT_KINDS: tuple[str, ...] = (
     "unknown",
     "primitive",
 )
+CLOSURE_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "patched")
 FACT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
@@ -166,6 +184,9 @@ def normalize_fact_kind(raw: str) -> str:
     kind = str(raw or "").strip().lower()
     if not FACT_KIND_RE.match(kind):
         raise ValueError(f"fact_kind must be a lowercase slug (^[a-z][a-z0-9_-]{{0,31}}$), got {raw!r}")
+    canonical = re.sub(r"[-_]+", "_", kind)
+    if canonical in CLOSURE_FACT_KINDS and kind not in CLOSURE_FACT_KINDS:
+        raise ValueError(f"use canonical closure fact_kind {canonical!r} instead of {raw!r}")
     return kind
 
 
