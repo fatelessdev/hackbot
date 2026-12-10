@@ -173,3 +173,57 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["proof_flows"] == ["flow_p1"]
     assert v["web_proof"]["oob_hits"] == ["hit_1"]
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
+
+
+def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_web_deep", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_web_deep"),
+        title="Unauthenticated billing invoice export",
+        locations=["GET /api/v1/invoices/export"],
+        shipped_version="live",
+        attacker_story="unauthenticated caller exports tenant invoices",
+    )
+    store.set_candidate_status(cid, "held")
+
+    snap = hq.snapshot(store, tmp_cfg)
+    (target_row,) = [t for t in snap["targets"] if t["id"] == tid]
+    assert target_row["queue"]["held"] == 1
+    assert snap["week"]["held"] == 1
+    assert snap["week"]["open"] == 0
+    assert snap["week"]["candidates"] == 1
+
+    td = hq.target_detail(store, tid)
+    assert td["candidates"][0]["status"] == "held"
+    assert td["candidates"][0]["stage"] == "held for operator review"
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    parts_luau = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+    target_luau = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    running_luau = (plugin_dir / "running.luau").read_text(encoding="utf-8")
+
+    # Every backend role emitted by snapshot() (all hq.ROLES except scout_sub) must appear in init.luau's role order.
+    for role_key, role_label in hq.ROLES.items():
+        if role_key == "scout_sub":
+            continue
+        assert f'"{role_label}"' in init_luau, f"hq-plugin/init.luau missing role {role_label!r} ({role_key})"
+    assert 'P.count(#agents, "agent")' in init_luau
+    assert "table.sort(extra)" in init_luau
+
+    # Held state must be wired across M.STATES, segment(), target stage color, week_card(), and running.luau.
+    reported_idx = parts_luau.index('{ key = "reported", one = "reported" }')
+    held_idx = parts_luau.index('{ key = "held", one = "held" }')
+    tiebreak_idx = parts_luau.index('{ key = "tiebreak", one = "with agent 4" }')
+    assert reported_idx < held_idx < tiebreak_idx
+    assert "held = M.STUCK" in parts_luau
+    assert 'st == "held" or st == "unproved"' in target_luau
+    assert "held = w.held or 0" in init_luau
+    assert '{ w.held or 0, "held" }' in init_luau
+    assert 'week("held")' in running_luau
+    assert '"Held for operator review"' in running_luau
+
