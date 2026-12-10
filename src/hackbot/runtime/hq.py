@@ -156,6 +156,8 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
         return out("filed", "Filed for you after agent 4 cleared it.")
     if status == "captcha_paused":
         return out("captcha", "The platform wants a person: finish it in the bounty browser.")
+    if status == "approved" and rep["submit_note"]:
+        return out("stopped", str(rep["submit_note"]))
     if status != "pending":
         return out("none", "")
     cand = store.get_candidate(int(rep["cand_id"]))
@@ -240,6 +242,7 @@ _EVENTS = {
     "filed": ("check", "Filed a report"),
     "not_filed": ("danger-triangle", "Couldn't file a report"),
     "file_error": ("danger-triangle", "Couldn't file a report"),
+    "filing_retry_requested": ("working", "Retrying filing"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -322,7 +325,7 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
-        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "captcha_paused")),
+        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "approved", "captcha_paused")),
         "age": _age(t["updated_at"]),
     }
 
@@ -332,7 +335,11 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     hb = read_heartbeat(cfg)
     running = [r for r in store.list_runs(status="running") if r["role"] != "scout_sub"]
     waiting: list[dict[str, Any]] = []
-    for rep in [*store.list_reports(operator_status="pending"), *store.list_reports(operator_status="captcha_paused")]:
+    for rep in [
+        *store.list_reports(operator_status="pending"),
+        *store.list_reports(operator_status="approved"),
+        *store.list_reports(operator_status="captcha_paused"),
+    ]:
         kind = "captcha" if rep["operator_status"] == "captcha_paused" else "split" if _split(rep) else "report"
         c = store.get_candidate(int(rep["cand_id"]))
         waiting.append({"kind": kind, "report": rep["report_id"], "candidate": rep["cand_id"], "target": c["target_id"], "severity": _severity(store, rep),
@@ -523,6 +530,16 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     if action == "approve":
         title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
         return {**done, "ok": True, "report": f"# {title}\n\n{md}\n"}
+    return {**done, "ok": True}
+
+
+def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:
+    """Clear a stopped or CAPTCHA-paused filing state and re-queue auto-submit."""
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    done = Filer(store, cfg).retry_filing(str(rep["report_id"]))
+    _mark(store, "You retried auto-submit", cand_id=int(cand_id))
     return {**done, "ok": True}
 
 
