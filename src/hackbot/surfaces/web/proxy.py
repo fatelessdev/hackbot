@@ -911,6 +911,10 @@ class WebScopeProxy:
                     status=status,
                     url=url,
                     request_body=req_text,
+                    flow_id=flow_id,
+                    path_shape=obs.path_shape,
+                    request_headers=req_headers,
+                    auto_ids=auto_ids,
                 )
             except Exception:
                 pass
