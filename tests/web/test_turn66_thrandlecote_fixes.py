@@ -441,7 +441,7 @@ def test_final_gate_same_family_flag_enriched_overlap_and_idle_close(store: Hunt
         "Duplicate composite of #1",
         report=("Chain", rep.read_text(encoding="utf-8")),
         filing=("hold", "Composite overlap with #1"),
-        severity="high",
+        severity="medium",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
         cwe="CWE-639",
     )
