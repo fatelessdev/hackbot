@@ -109,11 +109,15 @@ hb intake sync [--platform yeswehack|intigriti|hackerone|bugcrowd|all]
 hb intake search [--platform yeswehack] [--query "acme"] [--bounty-only]
 
 # Onboard a live web/API target (from catalog OR manual for private invites)
-hb hq add-web --from-catalog yeswehack:<slug> [--header "X-YesWeHack=user"] [--policy-file policy.txt] [--vdp]
+hb hq variants
+hb hq add-web --from-catalog yeswehack:<slug> [--variant solo|relay|template-1] [--header "X-YesWeHack=user"] [--policy-file policy.txt] [--vdp]
 hb hq add-web --platform yeswehack|intigriti|hackerone|bugcrowd --handle <slug> \
   --include "https://app.target.com/*" --include "*.api.target.com" \
   --exclude "https://status.target.com/*" --blocked-path "/logout" \
+  --variant solo|relay|template-1 \
   --header "X-YesWeHack=user" --max-rps 0.8 [--auto-signup|--no-auto-signup] [--policy-file policy.txt]
+hb hq variant <target_id> <solo|relay|template-1> [--force]
+hb hq default-variant <solo|relay|template-1>
 
 # Manage multi-actor sessions (works inside agent sandbox via gateway AND on host)
 hb session set [target_id] <actor> [--cookies-json '{"session":"..."}'] [-H "Authorization: Bearer ..."]
@@ -200,7 +204,7 @@ hb stage0 --target <tid>
 - **Gateway Auto-Signals & Passive Object Indexer (`surfaces/web/ops.py`):**
   - Passively extracts and indexes created entity IDs (`id`, `uuid`, `orgId`, `projectId`, `slug`) from `200`/`201`/GraphQL responses alongside explicit `hb obj add` canaries.
   - Deterministically computes `signals[]` on every response: `CANARY_LEAK:<actor>:<canary>` (automatic cross-actor codeword check), `EMPTY_200_NOOP`, `SAME_BODY_AS_OWNER`, `CORS_REFLECTS_ORIGIN_WITH_CREDS`, `COOKIE_MISSING_FLAGS`, `GRAPHQL_INTROSPECTION_OPEN`, `OPEN_REDIRECT_EXTERNAL`.
-- **Per-Role `scriptMode` (Daemon CodeMode):** Configurable per role (`script_mode_for(role)` in `config.py`): defaults `"on"` for `cartographer` and `web_broad` (2x–5x Flash gain in `eval1` baselines), `"off"` (Direct) for `web_deep` / `verifier` / `chainer` (Opus 4.8 excelled Direct), and `"off"` for `code` scouts (coverage-hook compatibility). Native `python3`/`curl` requests through `WebScopeProxy` avoid shell-quoting hacks cleanly in every mode.
+- **Per-Role `scriptMode` (Daemon CodeMode):** Configurable per role and per target variant (`script_mode_for(role, web_variant=...)` in `config.py`, backed by `WEB_VARIANT_METADATA`): defaults `"on"` for `cartographer` and `web_broad`, `"on"` for `web_deep` on `var-04-solo` / `var-08-relay`, `"off"` (Direct) for `web_deep` on `template-1` and `verifier` / `chainer`, and `"off"` for `code` scouts (coverage-hook compatibility). Per-target variant resolution checks `targets.web_variant` -> `var/hq.json` (`default_web_variant`) -> `cfg.web_variant` -> `DEFAULT_WEB_VARIANT`. Native `python3`/`curl` requests through `WebScopeProxy` avoid shell-quoting hacks cleanly in every mode.
 - **Hide Mid-Run Drops (`after-r1` §1–§2):** `hb candidate list` and `hb candidate add` feedback show non-final candidates to hunters simply as `"being judged"`; once finalized, feedback shows the deciding agent's full reason (capped at 4,000 chars).
 - **Gateway-Verified Web Proof Validation (`WebSurfaceDriver.validate_proof`):**
   - Bypasses `commit_shas`, `workcopy`, and `hb build`.

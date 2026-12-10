@@ -40,6 +40,7 @@ class Target:
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
+    web_variant: str | None = None
 
 
 @dataclass(slots=True)

@@ -305,7 +305,13 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             counters = _gateway_counters(client)
             return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
         if what == "target":
-            return hq.target_detail(store, args.id)
+            return hq.target_detail(store, args.id, cfg)
+        if what == "variants":
+            return hq.list_variants(cfg)
+        if what == "variant":
+            return hq.set_target_variant(store, cfg, args.id, args.variant, force=bool(getattr(args, "force", False)))
+        if what == "default-variant":
+            return hq.set_default_variant(store, cfg, args.variant)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "log":
@@ -347,6 +353,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
+                variant=getattr(args, "variant", None),
             )
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
@@ -1063,10 +1070,16 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
-    for name in ("show", "log", "pause", "resume", "start", "retry"):
+    for name in ("show", "log", "pause", "resume", "start", "retry", "variants"):
         hq_sub.add_parser(name)
     for name in ("target", "hunt", "rest", "forget", "open"):
         hq_sub.add_parser(name).add_argument("id")
+    vr = hq_sub.add_parser("variant", help="Set the web hunting variant for a web target")
+    vr.add_argument("id")
+    vr.add_argument("variant")
+    vr.add_argument("--force", action="store_true", help="Allow changing variant while runs are active")
+    dv = hq_sub.add_parser("default-variant", help="Set the default web hunting variant in var/hq.json")
+    dv.add_argument("variant")
     hq_sub.add_parser("finding", help="A candidate: its verdicts and report").add_argument("id", type=int)
     for name in ("approve", "hold"):
         hq_sub.add_parser(name, help=f"{name.title()} a candidate's report").add_argument("id", type=int)
@@ -1096,6 +1109,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    adw.add_argument("--variant", default=None, help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1)")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")

@@ -866,10 +866,12 @@ def _start_template1_web_target(orch: Any, target_id: str) -> None:
 
 
 def start_web_target(orch: Any, target_id: str) -> None:
-    """Dispatch web target startup through the active in-repo variant (`cfg.web_variant`)."""
+    """Dispatch web target startup through the target's resolved in-repo variant."""
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+    target = orch.store.get_target(target_id)
+    resolve_web_variant(resolve_target_web_variant(target, orch.cfg)).start_target(orch, target_id)
 
 
 def on_web_run_turn_end(orch: Any, run: Any, assistant_output: str) -> None:
@@ -889,11 +891,12 @@ def variant_first_message(
     work_path: Path | None = None,
     notes_path: Path | None = None,
 ) -> str | None:
-    """Delegate opening prompt customization to the active in-repo web variant."""
+    """Delegate opening prompt customization to the target's resolved in-repo web variant."""
     del work_path, notes_path
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    return resolve_web_variant(getattr(cfg, "web_variant", None)).build_first_message(
+    return resolve_web_variant(resolve_target_web_variant(target, cfg)).build_first_message(
         cfg, store, run=run, target=target, base_text=base_text
     )
 
@@ -905,19 +908,22 @@ def variant_role_options(
     run: Any,
     target: Any,
 ) -> dict[str, Any]:
-    """Delegate per-role launcher options to the active in-repo web variant."""
+    """Delegate per-role launcher options to the target's resolved in-repo web variant."""
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    return resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+    return resolve_web_variant(resolve_target_web_variant(target, cfg)).role_options(
         cfg, store, run=run, target=target
     )
 
 
 def dispatch_web_target(orch: Any, target_id: str) -> None:
-    """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
+    """Dispatch web target progression through the target's resolved in-repo variant."""
+    from hackbot.core.config import resolve_target_web_variant
     from hackbot.variants import resolve_web_variant
 
-    resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+    target = orch.store.get_target(target_id)
+    resolve_web_variant(resolve_target_web_variant(target, orch.cfg)).dispatch_target(orch, target_id)
 
 
 def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:

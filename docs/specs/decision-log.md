@@ -946,6 +946,20 @@
 
 ---
 
+## Turn 68 — Per-Target Web Variant Column, CLI Discovery, and HQ Relay View
+- **Primary Evidence (Multi-Target Strategy Isolation Audit):**
+  1. `surfaces/web/pipeline.py`, `runtime/runner.py`, and `surfaces/web/site_repo.py` previously resolved web hunting strategy solely from one process-wide `cfg.web_variant`, preventing mixed strategies (`var-04-solo`, `var-08-relay`, `template-1`) from running concurrently inside a single `hb orchestrator` process.
+  2. `core/store.py` (`targets` table) and `core/models.py` (`Target`) had no `web_variant` column/field, `cli.py` lacked `hb hq variants`, `hb hq add-web --variant`, `hb hq variant`, and `hb hq default-variant`, and `runtime/hq.py` + `hq-plugin/{target,running}.luau` omitted active variant metadata and `<shared>/relay-state.json` wave progress.
+- **Changes Applied (Zero Fallbacks, Architecture-Boundary Compliant):**
+  1. **SQLite Column, Migration & Centralized Metadata (`core/models.py`, `core/store.py`, `core/config.py`, `variants/__init__.py`):** Added nullable `targets.web_variant` column + automatic `ALTER TABLE` migration + `HuntStore.set_target_variant()`. Added `WEB_VARIANT_METADATA` (`label`, `description`, `web_deep_script_mode`) and single-source `resolve_target_web_variant(target, cfg)` (`target["web_variant"]` -> `var/hq.json` `default_web_variant` -> `cfg.web_variant` -> `DEFAULT_WEB_VARIANT`) in `core/config.py`; populated `WebVariantSpec.label`/`description` from `WEB_VARIANT_METADATA` so `runtime/hq.py` never imports `hackbot.variants`.
+  2. **Per-Target Resolution (`surfaces/web/pipeline.py`, `runtime/runner.py`, `surfaces/web/site_repo.py`, `core/config.py`):** Replaced global-only resolution in `start_web_target`, `variant_first_message`, `variant_role_options`, `dispatch_web_target`, `Launcher.new_run` (`cfg.script_mode_for(role, web_variant=...)`), and `materialize_site_repo` manifest writing.
+  3. **CLI Discovery, Per-Target/Default Assignment & HQ Relay View (`runtime/hq.py`, `cli.py`, `hq-plugin/target.luau`, `hq-plugin/running.luau`):** Added `hb hq variants`, `hb hq add-web --variant`, `hb hq variant <id> <variant> [--force]` (rejecting non-web targets and active runs unless paused/forced), and `hb hq default-variant <variant>` (persisting `default_web_variant` in `var/hq.json`). Added `web_variant`, `web_variant_label`, and defensively parsed `<shared>/relay-state.json` wave summaries (`current_wave`, `max_waves`, active `model`, `handoff_reason`, `completed_waves`, `waves`) to `_target_row` and `target_detail`, rendered in `hq-plugin/target.luau` and `hq-plugin/running.luau`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_per_target_web_variant.py`, `tests/runtime/test_hq.py`, and full `pytest` pass; (2) concurrent `var-04-solo` and `template-1` targets in one orchestrator session receive distinct `script_mode` (`on` vs `off`) and variant dispatch hooks; (3) `hb hq variants|add-web --variant|variant|default-variant|target` return expected JSON and reject invalid inputs loudly; (4) `scripts/build-hb-zipapp.sh` builds and verifies the zipapp cleanly.
+  - **FAIL:** Any red test, any AST boundary violation (`core/` or `runtime/` importing `variants/` or `surfaces/web/`), any crash on missing/corrupt `relay-state.json`, or any spec/code drift.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

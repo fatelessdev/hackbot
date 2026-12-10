@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.config import HackbotConfig, get_config, normalize_web_variant
 from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, utc_now_iso
 
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS targets (
         CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
+    web_variant TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -465,6 +466,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("web_variant", "TEXT"),
             ],
             "runs": [
                 ("sent_after_ts", "TEXT"),
@@ -711,11 +713,11 @@ class HuntStore:
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
                 source_path, commit_shas_json, shared_folder, apk_path, status, scout_ended_at,
-                coverage_gaps_json, updated_at
+                coverage_gaps_json, web_variant, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
                 :source_path, :commit_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
-                :coverage_gaps_json, :updated_at
+                :coverage_gaps_json, :web_variant, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
@@ -729,6 +731,7 @@ class HuntStore:
                 status=excluded.status,
                 scout_ended_at=excluded.scout_ended_at,
                 coverage_gaps_json=excluded.coverage_gaps_json,
+                web_variant=excluded.web_variant,
                 updated_at=excluded.updated_at
             """,
             asdict(t),
@@ -755,6 +758,17 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    def set_target_variant(self, target_id: str, variant: str | None) -> str | None:
+        canonical = normalize_web_variant(variant) if variant is not None else None
+        cur = self.conn.execute(
+            "UPDATE targets SET web_variant=?, updated_at=? WHERE target_id=?",
+            (canonical, utc_now_iso(), target_id),
+        )
+        self.conn.commit()
+        if not cur.rowcount:
+            raise KeyError(f"target {target_id} not found")
+        return canonical
 
     def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
         now = utc_now_iso()

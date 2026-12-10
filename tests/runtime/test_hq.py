@@ -109,7 +109,14 @@ def test_approving_copies_the_report_and_submits_nothing(store: HuntStore, tmp_c
 
 
 def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_target(store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path) -> None:
-    assert hq.read_settings(tmp_cfg) == {"paused": True, "hunting": [], "max_parallel": 1, "auto_submit": False, "retry": 0}
+    assert hq.read_settings(tmp_cfg) == {
+        "paused": True,
+        "hunting": [],
+        "max_parallel": 1,
+        "auto_submit": False,
+        "retry": 0,
+        "default_web_variant": "var-04-solo",
+    }
     repo = tmp_path / "ledger"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "lib.rs").write_text("pub fn transfer(from: u8, to: u8, n: i64) -> i64 {\n    n\n}\n", encoding="utf-8")
