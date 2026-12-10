@@ -32,7 +32,7 @@ SKILLS = {
 WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "cartographer": ("bb-web-hunt",),
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
-    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto"),
+    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime"),
     "verifier": ("bb-web-verify",),
     "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),
@@ -79,7 +79,7 @@ _WEB_HUNTER_EXAMPLES = [
     'hb jwt inspect --actor user_a && hb jwt tamper --actor user_a --mode hs256 --pubkey-file <pem> --claims-json \'{"role":"admin"}\'   # modes: all|alg_none|hs256|kid|jku|claim',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
-    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss',
+    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime',
     'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter (or bare key: value): title, at, version: live, then body story',
     'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason',
 ]
@@ -169,6 +169,8 @@ def first_message(
     rerun = ""
     if earlier_run:
         rerun = f"On this rerun: the earlier run's candidates, verdicts and reasons are in {earlier_run['candidates_path']}, judged on commits {json.dumps(earlier_run['commit_shas'])}."
+        if earlier_run.get("delta_manifest_path"):
+            rerun += f" Changed files since those commits are listed in {earlier_run['delta_manifest_path']}."
     text = _RERUN.sub(rerun, text)
     for key, value in fills.items():
         text = text.replace(key, value)

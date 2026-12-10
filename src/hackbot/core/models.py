@@ -16,6 +16,15 @@ class ProjectionContext:
     allowed_ops: frozenset[str] = frozenset()
 
 
+ANTI_AI_STATUSES: tuple[str, ...] = ("allowed", "restricted", "prohibited", "unknown")
+ELIGIBLE_ANTI_AI_STATUSES: frozenset[str] = frozenset({"allowed", "restricted"})
+
+
+def is_anti_ai_eligible(status: str | None, *, allow_local_fixture: bool = False) -> bool:
+    """Fail-closed Anti-AI gate: only an Operator-verified `allowed`/`restricted` program (or a local fixture) may be tested."""
+    if allow_local_fixture:
+        return True
+    return str(status or "unknown").strip().lower() in ELIGIBLE_ANTI_AI_STATUSES
 @dataclass(slots=True)
 class Program:
     program_id: str
@@ -47,6 +56,7 @@ class Target:
     freshness_tier: str = "normal"
     ev_score: float = 0.0
     commit_shas_json: str = "{}"
+    last_audited_shas_json: str = "{}"
     apk_path: str | None = None
     status: str = "queued"  # queued | scouting | verifying | chaining | done | paused
     scout_ended_at: str | None = None

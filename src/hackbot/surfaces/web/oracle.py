@@ -253,6 +253,7 @@ class OracleVerifier:
         checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"] or "unknown"),
             allow_local_fixture=self.allow_local_fixture_scope,
         )
         dec = checker.check_url(url)
