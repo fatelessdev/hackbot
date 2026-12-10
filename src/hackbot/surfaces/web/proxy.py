@@ -33,6 +33,7 @@ import os
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import tempfile
 import threading
@@ -195,15 +196,72 @@ def _parse_cookie_header(raw: str) -> dict[str, str]:
     return out
 
 
+_ALLOWED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+def proxy_state_dir(cfg: "HackbotConfig") -> Path:
+    return cfg.var_dir / "proxies"
+
+
+def proxy_ca_dir(cfg: "HackbotConfig") -> Path:
+    return cfg.data_dir / "proxy-ca"
+
+
+def validate_proxy_url(proxy_url: str) -> tuple[str, int]:
+    """Validate that proxy_url is an http:// loopback (127.0.0.1 or ::1) URL with a valid TCP port."""
+    raw = (proxy_url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme != "http":
+        raise ValueError(f"invalid proxy_url scheme (expected http): {proxy_url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError(f"proxy_url must not contain credentials: {proxy_url!r}")
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"proxy_url must not contain path/query/fragment: {proxy_url!r}")
+    host = parsed.hostname or ""
+    if host not in _ALLOWED_PROXY_HOSTS:
+        raise ValueError(f"proxy_url host must be loopback (127.0.0.1 or ::1), got {host!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid proxy_url port: {proxy_url!r}") from exc
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError(f"invalid proxy_url port: {proxy_url!r}")
+    return host, int(port)
+
+
+def validate_proxy_ca_bundle(cfg: "HackbotConfig", ca_bundle: str | Path) -> Path:
+    """Verify ca_bundle is a regular non-symlink file inside the host-owned proxy CA directory."""
+    raw = str(ca_bundle or "").strip()
+    if not raw:
+        raise ValueError("missing proxy ca_bundle path")
+    ca_path = Path(raw)
+    if ca_path.is_symlink():
+        raise ValueError(f"proxy ca_bundle must not be a symlink: {ca_path}")
+    try:
+        st = os.lstat(ca_path)
+    except OSError as exc:
+        raise ValueError(f"proxy ca_bundle is not accessible: {ca_path} ({exc})") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"proxy ca_bundle must be a regular file: {ca_path}")
+    allowed_dir = proxy_ca_dir(cfg).resolve()
+    resolved = ca_path.resolve()
+    if not resolved.is_relative_to(allowed_dir):
+        raise ValueError(f"proxy ca_bundle {resolved} is outside host CA directory {allowed_dir}")
+    if resolved.name == "ca.key":
+        raise ValueError("proxy ca_bundle must not reference CA private key")
+    if not resolved.is_file():
+        raise ValueError(f"proxy ca_bundle is not a regular file: {resolved}")
+    return resolved
+
+
 def probe_proxy_url_sync(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
     """Synchronously verify the local scope proxy TCP listener is accepting connections."""
-    parsed = urlparse(proxy_url or "")
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port
-    if not port:
-        return False, f"invalid proxy_url {proxy_url!r}"
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout_s):
+        host, port = validate_proxy_url(proxy_url)
+    except ValueError as exc:
+        return False, str(exc)
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
             return True, "ok"
     except OSError as exc:
         return False, f"{host}:{port} unreachable ({exc})"
@@ -211,13 +269,12 @@ def probe_proxy_url_sync(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[boo
 
 async def probe_proxy_url(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
     """Asynchronously verify the local scope proxy TCP listener is accepting connections."""
-    parsed = urlparse(proxy_url or "")
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port
-    if not port:
-        return False, f"invalid proxy_url {proxy_url!r}"
     try:
-        _r, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout=timeout_s)
+        host, port = validate_proxy_url(proxy_url)
+    except ValueError as exc:
+        return False, str(exc)
+    try:
+        _r, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout_s)
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()
@@ -462,8 +519,11 @@ def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope
     }
 
 
-def proxy_state_path(shared_folder: Path) -> Path:
-    return shared_folder / "proxy.json"
+def proxy_state_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    tid = str(target_id or "").strip()
+    if not tid or "/" in tid or "\\" in tid or ".." in tid or tid in (".", ".."):
+        raise ValueError(f"invalid target_id for proxy state: {target_id!r}")
+    return proxy_state_dir(cfg) / f"{tid}.json"
 
 
 def proxy_control_socket_path(shared_folder: Path) -> Path:
@@ -528,7 +588,7 @@ class WebScopeProxy:
         self._repeat_err_window: dict[tuple[str, str, str, int, str], collections.deque[float]] = {}
         self._seen_signals: set[str] = set()
         self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
-        self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
+        self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
         self._ctl_server: asyncio.AbstractServer | None = None
         self._ctl_token: str = ""
@@ -598,11 +658,12 @@ class WebScopeProxy:
         except Exception:
             ctl_sock.close()
             raise
-        # Copy CA bundle into `<shared>/proxy-ca-bundle.pem` (always visible inside sandbox writableRoots)
-        # and persist `proxy.json` so `WebSurfaceDriver.role_sandbox()` passes proxyUrl/proxyCaFile to v8 droid.
-        from hackbot.core.paths import safe_copy_file, safe_write_text
-
-        shared_ca = safe_copy_file(self.shared_folder, self.ca_bundle, self.shared_folder / "proxy-ca-bundle.pem", mode=0o644)
+        # Persist proxy metadata exclusively in host-owned `<var_dir>/proxies/<target_id>.json` (0o700 dir)
+        # and point `ca_bundle` at the host-owned CA bundle (`0o644`) outside all agent `writableRoots`.
+        state_dir = proxy_state_dir(self.cfg)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        state_file = proxy_state_path(self.cfg, self.target_id)
         info = {
             "ok": True,
             "target_id": self.target_id,
@@ -610,11 +671,14 @@ class WebScopeProxy:
             "control_socket": str(self.control_socket_path),
             "pid": os.getpid(),
             "ca_cert": str(self.ca.cert_path),
-            "ca_bundle": str(shared_ca),
+            "ca_bundle": str(self.ca_bundle),
             "allow_local_fixture_scope": self.allow_local_fixture_scope,
             "started_at": utc_now_iso(),
         }
-        safe_write_text(self.shared_folder, proxy_state_path(self.shared_folder), json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
+        fd = os.open(state_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(info, indent=2, sort_keys=True))
+        os.chmod(state_file, 0o600)
         self.store.append_event(
             "web_proxy_started",
             {"target_id": self.target_id, "proxy_url": self.url, "control_socket": str(self.control_socket_path), "pid": os.getpid()},
@@ -640,7 +704,7 @@ class WebScopeProxy:
         with contextlib.suppress(OSError):
             self._ctl_token_path.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
-            proxy_state_path(self.shared_folder).unlink(missing_ok=True)
+            proxy_state_path(self.cfg, self.target_id).unlink(missing_ok=True)
         self.ca.cleanup()
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
@@ -749,8 +813,11 @@ class WebScopeProxy:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
 
-    def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
-        dec = self.checker.check_url(url)
+    def _check_scope_and_ssrf(self, url: str, host_only: bool = False) -> tuple[bool, str]:
+        if host_only:
+            dec = self.checker.check_host((urlparse(url).hostname or "").lower())
+        else:
+            dec = self.checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
             return False, f"scope_denied: {dec.reason}"
@@ -1329,7 +1396,7 @@ class WebScopeProxy:
             host = host.strip("[]")
             port = int(port_str) if port_str.isdigit() else 443
         probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
-        ok, err = self._check_scope_and_ssrf(probe_url)
+        ok, err = self._check_scope_and_ssrf(probe_url, host_only=True)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
             await writer.drain()

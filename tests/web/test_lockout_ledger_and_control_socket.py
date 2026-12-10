@@ -438,8 +438,11 @@ def test_proxy_control_socket_alerts_and_cli_unfreeze_subsecond(
         assert stat.S_IMODE(ctl_path.stat().st_mode) == 0o600
         tok_path = proxy_control_token_path(tmp_cfg, tid)
         assert tok_path.is_file() and stat.S_IMODE(tok_path.stat().st_mode) == 0o600
-        # proxy.json must NOT leak host-only control token into sandbox-readable shared folder
-        pjson_text = (shared / "proxy.json").read_text(encoding="utf-8")
+        # Host-owned proxy state JSON must NOT leak host-only control token (and no proxy.json in shared folder)
+        from hackbot.surfaces.web.proxy import proxy_state_path
+
+        assert not (shared / "proxy.json").exists()
+        pjson_text = proxy_state_path(tmp_cfg, tid).read_text(encoding="utf-8")
         assert tok_path.read_text(encoding="utf-8").strip() not in pjson_text
 
         # Direct unauthorized sandbox attempt to call proxy.ctl.sock without host token is rejected
