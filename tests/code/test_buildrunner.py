@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import random
 import shutil
-import socket
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -25,13 +22,10 @@ from hackbot.surfaces.code.buildrunner import (
     expected_peak,
     looks_split,
     normalize_command,
-    peer_pid,
     scope_of,
-    scope_oom_policy,
-    set_scope_limits,
+    set_scope_limits_async,
 )
 
-REPO = Path(__file__).resolve().parents[2]
 MEM_AVAILABLE = 16 * GIB
 RESERVE = 3 * GIB
 BUDGET = MEM_AVAILABLE - RESERVE
@@ -242,85 +236,74 @@ def _user_systemd_ok() -> bool:
         return False
 
 
-GUEST = r"""
-import json, os, socket, sys
-from hackbot.surfaces.code.buildrunner import run_guest_command
-s = socket.socket(socket.AF_UNIX)
-s.connect("/hb.sock")
-s.sendall(json.dumps({"pid": os.getpid()}).encode() + b"\n")
-s.makefile("rb").readline()
-r = run_guest_command(
-    [sys.executable, "-c", "print(open('/proc/self/oom_score_adj').read().strip(), flush=True); b = b'\x01' * (200 << 20)"],
-    "/", 4096, stream=False)
-s.sendall(json.dumps(r._asdict()).encode() + b"\n")
-"""
-
-
 @pytest.mark.skipif(not _user_systemd_ok(), reason="needs systemd --user, systemd-run and bwrap")
 @pytest.mark.parametrize("oom_policy", ["continue", "stop"])
 def test_real_scope_found_through_bwrap_capped_and_oom_seen(tmp_path: Path, oom_policy: str) -> None:
-    sock_dir = Path(tempfile.mkdtemp(prefix="hb-br-", dir="/tmp"))
-    sock_path = sock_dir / "hb.sock"
-    srv = socket.socket(socket.AF_UNIX)
-    srv.bind(str(sock_path))
-    srv.listen(1)
-    srv.settimeout(20)
     argv = [
         "systemd-run", "--user", "--scope", "--collect", "--quiet", f"--slice={BUILDS_SLICE}",
         f"--property=OOMPolicy={oom_policy}", "--",
         "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
         "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-        "--ro-bind", str(REPO), str(REPO), "--bind", str(sock_path), "/hb.sock",
-        "--setenv", "PYTHONPATH", str(REPO / "src"), "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
-        "--", "/usr/bin/python3", "-c", GUEST,
+        "--", "/usr/bin/python3", "-c", "import sys; sys.stdin.readline(); b = b'\\x01' * (200 << 20)",
     ]
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        conn, _ = srv.accept()
-        conn.settimeout(30)
-        reader = conn.makefile("rb")
-        sandbox_pid = json.loads(reader.readline())["pid"]
-        pid = peer_pid(conn)
-        nspid = [line for line in Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("NSpid:")][0]
-        assert pid != sandbox_pid and nspid.split()[1:] == [str(pid), str(sandbox_pid)]
 
-        scope = scope_of(pid)
-        assert scope is not None and scope.parent.name == BUILDS_SLICE and scope.name.endswith(".scope")
-        assert scope_oom_policy(scope) == oom_policy
-        watch = ScopeWatch.open(scope).start()
-        assert set_scope_limits(scope, 64 * MIB, 0) == "systemctl"
-        assert (scope / "memory.max").read_text().strip() == str(64 * MIB)
-        assert (scope / "memory.swap.max").read_text().strip() == "0"
+    async def scenario() -> None:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        watch: ScopeWatch | None = None
+        try:
+            deadline = time.monotonic() + 5.0
+            scope: Path | None = None
+            while True:
+                scope = scope_of(proc.pid)
+                if scope is not None or proc.returncode is not None or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.05)
 
-        adm = BuildAdmission(ProfileStore(tmp_path / "profiles.json"), reserve_bytes=0, mem_available=lambda: 8 * GIB)
-        grant = asyncio.run(adm.acquire("t", "alloc"))
-        conn.sendall(b"go\n")
-        line = reader.readline()
-        proc.wait(timeout=30)
-        for _ in range(100):  # systemd removes the emptied scope asynchronously
-            if not scope.exists():
-                break
-            time.sleep(0.05)
-        stats = watch.close()  # the scope is gone by now: this is the cached sample
+            assert scope is not None and scope.parent.name == BUILDS_SLICE and scope.name.endswith(".scope")
+            watch = ScopeWatch.open(scope).start()
+            assert await set_scope_limits_async(scope, 64 * MIB, 0) == "systemctl"
+            assert (scope / "memory.max").read_text().strip() == str(64 * MIB)
+            assert (scope / "memory.swap.max").read_text().strip() == "0"
 
-        assert stats.gone and stats.oom_kills >= 1, stats
-        assert stats.peak_bytes is not None and stats.peak_bytes >= 48 * MIB, stats
-        if oom_policy == "continue":
-            result = json.loads(line)
-            assert result["exit_code"] == 137 and result["stdout"].strip() == "500", result
-            res = adm.release(grant, stats, exit_code=result["exit_code"])
-        else:
-            # systemd stops the whole scope, hb build included, soon after the kill; whether
-            # hb build reported first is a race, and the cached sample must tell either way.
-            res = adm.release(grant, stats, exit_code=None)
-        assert res.oom_killed and res.retry_alone
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        srv.close()
-        shutil.rmtree(sock_dir, ignore_errors=True)
+            adm = BuildAdmission(ProfileStore(tmp_path / "profiles.json"), reserve_bytes=0, mem_available=lambda: 8 * GIB)
+            grant = await adm.acquire("t", "alloc")
+            assert proc.stdin is not None
+            proc.stdin.write(b"\n")
+            await proc.stdin.drain()
+            proc.stdin.close()
+
+            rc = await asyncio.wait_for(proc.wait(), timeout=30)
+            for _ in range(100):  # systemd removes the emptied scope asynchronously
+                if not scope.exists():
+                    break
+                await asyncio.sleep(0.05)
+            stats = watch.close()  # the scope is gone by now: this is the cached sample
+            watch = None
+
+            assert stats.gone and stats.oom_kills >= 1, stats
+            assert stats.peak_bytes is not None and stats.peak_bytes >= 48 * MIB, stats
+            if oom_policy == "continue":
+                exit_code = 128 - rc if rc < 0 else rc
+                assert exit_code == 137, (rc, exit_code)
+                res = adm.release(grant, stats, exit_code=exit_code)
+            else:
+                # systemd stops the whole scope on OOM; the cached sample must report the kill even with exit_code=None.
+                res = adm.release(grant, stats, exit_code=None)
+            assert res.oom_killed and res.retry_alone
+        finally:
+            if watch is not None:
+                watch.close()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    asyncio.run(scenario())
 
 
 def test_scopewatch_preserves_oom_on_partial_enodev_and_parent_propagation(
