@@ -454,12 +454,16 @@ def test_wave2_epoch_and_final_gate_fact_projections(store: HuntStore, tmp_cfg: 
     assert fg_list["ok"] is True
     assert [f["fact_kind"] for f in fg_list["facts"]] == ["policy"]
 
-    fg_cb = gw.handle_rpc({"token": tok_fg, "op": "compact_brief"})
-    assert fg_cb["ok"] is True
-    assert "POLICY_RULE" in fg_cb["brief"]
-    assert "WAVE1_DEAD_END" not in fg_cb["brief"]
-    assert "WAVE1_AUTH" not in fg_cb["brief"]
-    assert "leaked_primitive_from_hunter" not in fg_cb["brief"]
+    # final_gate compact_brief RPC is disabled (PR #61 isolation), and store.compact_brief(role="final_gate")
+    # exposes ONLY policy facts and NO shared/primitives.md.
+    fg_cb_rpc = gw.handle_rpc({"token": tok_fg, "op": "compact_brief"})
+    assert fg_cb_rpc["ok"] is False and "final_gate" in str(fg_cb_rpc.get("error", "")).lower()
+
+    fg_cb = store.compact_brief(tid, role="final_gate")
+    assert "POLICY_RULE" in fg_cb
+    assert "WAVE1_DEAD_END" not in fg_cb
+    assert "WAVE1_AUTH" not in fg_cb
+    assert "leaked_primitive_from_hunter" not in fg_cb
 
 
 # ---------------------------------------------------------------------------

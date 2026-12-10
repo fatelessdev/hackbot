@@ -285,8 +285,8 @@ class WebSurfaceDriver:
         store: "HuntStore",
         target_id: str,
         role: str,
-        *,
         run_id: str | None = None,
+        *,
         cap_token: str | None = None,
     ) -> dict[str, object]:
         t = store.get_target(target_id)
@@ -356,12 +356,16 @@ class WebSurfaceDriver:
             alive, reason = probe_proxy_url_sync(raw_proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {raw_proxy_url} for target {target_id} is not reachable ({reason})")
-        notes = str(notes_path(cfg, target_id, role))
+        notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
             out["writableRoots"] = [shared, notes]
         elif role == "chainer":
             out["readOnlyRoots"] = [shared]
+            out["writableRoots"] = [notes]
+        elif role == "final_gate":
+            # Stage 3 final_gate: strictly isolated per-run notes folder, zero access to hunter shared/.
+            out["readOnlyRoots"] = []
             out["writableRoots"] = [notes]
         else:
             # Verifier / Jury / Final Gate: zero-trust isolation — NO shared/ mount.
