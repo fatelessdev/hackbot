@@ -103,7 +103,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         return f"- Session `{s['actor_profile']}`: status=`{st}`"
 
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
@@ -140,7 +140,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if s and s not in unknowns:
             unknowns.append(s)
 
-    wf_line = ", ".join(f"`{w['workflow_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
+    wf_line = ", ".join(f"`{w['graph_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
     policy_text = str(p["policy_text"] or "").strip() if p else ""
     policy_block: list[str] = []
     if policy_text:

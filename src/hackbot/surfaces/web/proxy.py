@@ -1028,7 +1028,8 @@ class WebScopeProxy:
         from hackbot.surfaces.web import ops as web_ops
 
         is_binary = web_ops.is_binary_response(ct, resp_body)
-        auto_ids = [] if is_binary else web_ops.extract_auto_ids(status, body_text, ct)
+        resp_artifacts = [] if is_binary else web_ops.extract_response_artifacts(status, resp_headers, body_text, ct)
+        auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]
         markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
         body_hash = sha256_text(body_text)[:16]
         auto_sigs = web_ops.compute_auto_signals(
@@ -1149,7 +1150,7 @@ class WebScopeProxy:
                         added_here += 1
             except Exception:
                 pass
-        # Passively stitch ID-chained multi-step workflows from native proxy traffic (Add-On A).
+        # Passively stitch cross-actor dataflow provenance DAGs from native proxy traffic (Add-On A).
         if method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
             try:
                 from hackbot.surfaces.web import workflow as wf_mod
@@ -1165,7 +1166,8 @@ class WebScopeProxy:
                     flow_id=flow_id,
                     path_shape=obs.path_shape,
                     request_headers=req_headers,
-                    auto_ids=auto_ids,
+                    resp_headers=resp_headers,
+                    auto_ids=resp_artifacts,
                 )
             except Exception:
                 pass
