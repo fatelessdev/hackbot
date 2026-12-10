@@ -946,6 +946,19 @@
 
 ---
 
+## Turn 68 — Host Cache Signals, Cache-Buster-Isolated Sweep Probes & `bb-web-cache` Micro-Skill
+- **Primary Evidence:** `SECURITY_HEADER_NAMES` (`surfaces/web/ops.py`) dropped CDN/cache headers (`cf-cache-status`, `x-cache`, `x-cache-hits`, `age`, `vary`, `surrogate-control`, `cdn-cache-control`), `compute_auto_signals` and `WebScopeProxy._persist_flow` emitted zero cache alerts, `recommend_micro_skills` never inspected caching headers, and `ParameterSweeper` lacked isolated cache poisoning / deception probes.
+- **Changes Applied (Internal Host-Layer Only, Zero Cloud Telemetry):**
+  1. **Compact Receipt Cache Headers (`surfaces/web/ops.py`):** Added `cf-cache-status`, `x-cache`, `x-cache-hits`, `age`, `vary`, `surrogate-control`, and `cdn-cache-control` to `SECURITY_HEADER_NAMES` (kept `< 1.5 KB`).
+  2. **Deterministic Cache Signals (`surfaces/web/ops.py`, `surfaces/web/proxy.py`, `gateway/server.py`):** Added `compute_cache_signals()` emitting `CACHE_HIT_AUTHENTICATED`, `UNKEYED_HEADER_REFLECTED:<header>`, and `CACHE_DECEPTION_CANDIDATE` across both `compute_auto_signals` and `WebScopeProxy._persist_flow` (surfaced on `X-HB-Signals`), suppressing on `private`, `no-store`, `Vary`-keyed, static, or uncached responses.
+  3. **Progressive Micro-Skill & Conditional Routing (`skills/bb-web-cache/SKILL.md`, `skills/bb-web-hunt/SKILL.md`, `surfaces/web/ops.py`):** Added `skills/bb-web-cache/SKILL.md` (15 lines, `< 1.8 KB`), updated `recommend_micro_skills` to recommend `bb-web-cache` strictly when wire observations/flow headers confirm a caching layer, and registered `bb-web-cache` + safe target-edge `hbcb=` guidance in `bb-web-hunt`.
+  4. **Bounded Cache-Buster Sweep Modes (`surfaces/web/sweep.py`, `gateway/server.py`, `cli.py`):** Added `ParameterSweeper.cache_poison_probe` and `cache_deception_probe` (`<= 20` requests, unique `hbcb=<token>` per probe, 2-baseline stability check, clean/`unauth` persistence read-back, immediate hard-stop with `incomplete: true` on `waf_frozen`/`rate_limit`/`budget`/`session_expired`), wired into `_op_sweep` (`follow_redirects=False`) and `hb sweep --mode cache-poison|cache-deception`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** `tests/web/test_web_cache.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and gateway/web/core/code/runtime suites pass cleanly; `skills/bb-web-cache/SKILL.md` stays `< 1.8 KB` and `15–20` lines.
+  - **FAIL:** Any red test, any probe request lacking `hbcb=`, any cache probe exceeding 20 requests, or `bb-web-cache` firing on uncached targets.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

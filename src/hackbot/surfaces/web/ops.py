@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import yaml
 
@@ -28,10 +29,116 @@ SECURITY_HEADER_NAMES: frozenset[str] = frozenset(
         "x-frame-options",
         "strict-transport-security",
         "cache-control",
+        "cf-cache-status",
+        "x-cache",
+        "x-cache-hits",
+        "age",
+        "vary",
+        "surrogate-control",
+        "cdn-cache-control",
         "www-authenticate",
         "x-ratelimit-remaining",
         "retry-after",
         "server",
+    }
+)
+
+CACHE_METADATA_HEADERS: frozenset[str] = frozenset(
+    {
+        "cf-cache-status",
+        "x-cache",
+        "x-cache-hits",
+        "x-cache-status",
+        "x-varnish-cache",
+        "akamai-cache-status",
+        "fastly-cache-status",
+        "age",
+        "vary",
+        "cache-control",
+        "surrogate-control",
+        "cdn-cache-control",
+    }
+)
+_CACHE_LAYER_HEADERS: frozenset[str] = frozenset(
+    {
+        "cf-cache-status",
+        "x-cache",
+        "x-cache-hits",
+        "x-cache-status",
+        "x-varnish-cache",
+        "akamai-cache-status",
+        "fastly-cache-status",
+        "surrogate-control",
+        "cdn-cache-control",
+    }
+)
+_CACHE_STATUS_HEADERS: tuple[str, ...] = (
+    "cf-cache-status",
+    "x-cache",
+    "x-cache-status",
+    "x-varnish-cache",
+    "akamai-cache-status",
+    "fastly-cache-status",
+)
+_CACHE_HIT_RE = re.compile(r"(?:^|[^a-z0-9])(?:hit|revalidated|tcp_hit|mem_hit|refresh_hit)(?:$|[^a-z0-9])", re.I)
+_STATIC_EXT_RE = re.compile(
+    r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip|wasm)(?:$)",
+    re.I,
+)
+_DECEPTION_PATH_RE = re.compile(
+    r"(?:;|%2f|%2e%2e).*\.(?:css|js|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|txt|xml|pdf|avif)$"
+    r"|\.(?:css|js|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|txt|xml|pdf|avif)$",
+    re.I,
+)
+_STATIC_CT_PREFIXES: tuple[str, ...] = ("image/", "audio/", "video/", "font/")
+_STATIC_CT_SUBSTRINGS: tuple[str, ...] = ("text/css", "javascript", "application/wasm")
+_DYNAMIC_CT_SUBSTRINGS: tuple[str, ...] = ("text/html", "application/xhtml", "application/json", "+json")
+_UNKEYED_CANDIDATE_HEADERS: frozenset[str] = frozenset(
+    {
+        "x-forwarded-host",
+        "x-forwarded-scheme",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-host",
+        "forwarded",
+        "x-forwarded-server",
+        "x-http-host-override",
+        "x-original-host",
+    }
+)
+_IGNORED_UNKEYED_HEADERS: frozenset[str] = frozenset(
+    {
+        "x-requested-with",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-api-key",
+        "x-auth-token",
+        "x-correlation-id",
+        "x-request-id",
+        "x-trace-id",
+        "x-forwarded-for",
+    }
+)
+_TRIVIAL_REFLECT_VALUES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "true",
+        "false",
+        "null",
+        "none",
+        "auto",
+        "gzip",
+        "deflate",
+        "br",
+        "utf-8",
+        "json",
+        "html",
+        "text",
+        "keep-alive",
+        "close",
     }
 )
 
@@ -245,6 +352,176 @@ def _is_empty_200_noop(method: str, status: int, body: str) -> bool:
     return False
 
 
+def _parse_cc_directives(cache_control: str | None) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for part in (cache_control or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k.strip().lower()] = v.strip().strip('"')
+        else:
+            out[tok.lower()] = None
+    return out
+
+
+def _positive_int(val: str | None) -> int:
+    if not val:
+        return 0
+    for seg in str(val).split(","):
+        s = seg.strip()
+        if s.isdigit():
+            n = int(s)
+            if n > 0:
+                return n
+    return 0
+
+
+def extract_cache_headers(resp_headers: dict[str, Any]) -> dict[str, str]:
+    """Return present cache-related response headers (normalized lowercase keys, truncated values)."""
+    out: dict[str, str] = {}
+    for k, v in (resp_headers or {}).items():
+        low = str(k).lower()
+        if low in CACHE_METADATA_HEADERS:
+            out[low] = str(v)[:160]
+    return out
+
+
+def has_caching_evidence(resp_headers: dict[str, Any]) -> bool:
+    """True when response headers show evidence of a CDN/reverse-proxy caching layer."""
+    for k, v in (resp_headers or {}).items():
+        low = str(k).lower()
+        if low in _CACHE_LAYER_HEADERS and str(v).strip():
+            return True
+        if low == "age" and _positive_int(str(v)) > 0:
+            return True
+    cc = _parse_cc_directives(_hdr_lookup(resp_headers, "cache-control"))
+    if "s-maxage" in cc and _positive_int(cc.get("s-maxage")) > 0:
+        return True
+    return False
+
+
+def _is_cacheable_response(resp_headers: dict[str, Any]) -> tuple[bool, bool]:
+    """Return (is_cacheable, is_cache_hit) from response headers."""
+    cc = _parse_cc_directives(_hdr_lookup(resp_headers, "cache-control"))
+    if "private" in cc or "no-store" in cc:
+        return False, False
+
+    is_hit = False
+    for hname in _CACHE_STATUS_HEADERS:
+        hv = _hdr_lookup(resp_headers, hname)
+        if hv and _CACHE_HIT_RE.search(hv):
+            is_hit = True
+            break
+    if not is_hit and _positive_int(_hdr_lookup(resp_headers, "x-cache-hits")) > 0:
+        is_hit = True
+    if not is_hit and _positive_int(_hdr_lookup(resp_headers, "age")) > 0:
+        is_hit = True
+
+    if is_hit:
+        return True, True
+
+    if has_caching_evidence(resp_headers):
+        return True, False
+    if "public" in cc:
+        return True, False
+    if _positive_int(cc.get("max-age")) > 0 or _positive_int(cc.get("s-maxage")) > 0:
+        return True, False
+    return False, False
+
+
+def _is_dynamic_content(content_type: str | None, resp_body: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct:
+        if any(s in ct for s in _DYNAMIC_CT_SUBSTRINGS):
+            return True
+        if any(ct.startswith(p) for p in _STATIC_CT_PREFIXES) or any(s in ct for s in _STATIC_CT_SUBSTRINGS):
+            return False
+    stripped = (resp_body or "").lstrip()[:64].lower()
+    return stripped.startswith(("{", "[", "<!doctype", "<html"))
+
+
+def _is_static_response(path: str, content_type: str | None, resp_body: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if any(ct.startswith(p) for p in _STATIC_CT_PREFIXES) or any(s in ct for s in _STATIC_CT_SUBSTRINGS):
+        return True
+    if _STATIC_EXT_RE.search(path or "") and not _is_dynamic_content(content_type, resp_body):
+        return True
+    return False
+
+
+def compute_cache_signals(
+    *,
+    actor: str,
+    method: str,
+    url: str,
+    req_headers: dict[str, Any],
+    status: int,
+    resp_headers: dict[str, Any],
+    resp_body: str,
+) -> list[str]:
+    """Deterministic web cache auto-signals (CACHE_HIT_AUTHENTICATED, UNKEYED_HEADER_REFLECTED, CACHE_DECEPTION_CANDIDATE)."""
+    signals: list[str] = []
+    is_cacheable, is_hit = _is_cacheable_response(resp_headers)
+    if not is_cacheable:
+        return signals
+
+    pu = urlsplit(url)
+    raw_path = pu.path or "/"
+    ct = _hdr_lookup(resp_headers, "content-type") or ""
+    is_auth_actor = bool(actor) and actor.lower() not in ("unauth", "direct")
+
+    # 1. CACHE_HIT_AUTHENTICATED
+    if is_auth_actor and 200 <= status < 300 and is_hit and not _is_static_response(raw_path, ct, resp_body):
+        signals.append("CACHE_HIT_AUTHENTICATED")
+
+    # 2. UNKEYED_HEADER_REFLECTED:<header>
+    vary_raw = _hdr_lookup(resp_headers, "vary") or ""
+    vary_tokens = {v.strip().lower() for v in vary_raw.split(",") if v.strip()}
+    if "*" not in vary_tokens and req_headers:
+        loc = _hdr_lookup(resp_headers, "location") or ""
+        req_host = (pu.hostname or "").lower()
+        req_scheme = (pu.scheme or "").lower()
+        body_sample = resp_body[:65_536] if resp_body else ""
+        for rk, rv in req_headers.items():
+            hdr_low = str(rk).lower().strip()
+            if not hdr_low or hdr_low in vary_tokens or hdr_low.startswith("x-hb-"):
+                continue
+            if hdr_low not in _UNKEYED_CANDIDATE_HEADERS:
+                if not hdr_low.startswith("x-") or hdr_low in _IGNORED_UNKEYED_HEADERS:
+                    continue
+            val = str(rv or "").strip()
+            if len(val) < 4:
+                continue
+            val_low = val.lower()
+            if val_low == req_host:
+                continue
+            reflected = False
+            if hdr_low in ("x-forwarded-scheme", "x-forwarded-proto") and val_low in ("http", "https"):
+                if req_scheme and val_low != req_scheme and loc.lower().startswith(f"{val_low}://"):
+                    reflected = True
+            elif val_low not in _TRIVIAL_REFLECT_VALUES:
+                if (loc and val in loc) or (body_sample and val in body_sample):
+                    reflected = True
+            if reflected:
+                tag = f"UNKEYED_HEADER_REFLECTED:{hdr_low}"
+                if tag not in signals:
+                    signals.append(tag)
+
+    # 3. CACHE_DECEPTION_CANDIDATE
+    if (
+        is_auth_actor
+        and 200 <= status < 300
+        and resp_body.strip()
+        and _DECEPTION_PATH_RE.search(raw_path)
+        and _is_dynamic_content(ct, resp_body)
+    ):
+        signals.append("CACHE_DECEPTION_CANDIDATE")
+
+    return signals
+
+
 def compute_auto_signals(
     store: "HuntStore",
     *,
@@ -317,6 +594,19 @@ def compute_auto_signals(
             req_host = (urlparse(url).hostname or "").lower()
             if loc_host and req_host and loc_host != req_host and not loc_host.endswith(f".{req_host}"):
                 signals.append(f"OPEN_REDIRECT_EXTERNAL:{loc_host}")
+
+    # 8. Web cache signals (CACHE_HIT_AUTHENTICATED, UNKEYED_HEADER_REFLECTED, CACHE_DECEPTION_CANDIDATE)
+    for csig in compute_cache_signals(
+        actor=actor,
+        method=method,
+        url=url,
+        req_headers=req_headers,
+        status=status,
+        resp_headers=resp_headers,
+        resp_body=resp_body,
+    ):
+        if csig not in signals:
+            signals.append(csig)
 
     return signals
 
@@ -754,9 +1044,9 @@ def recommend_micro_skills(
     ).fetchall()
     jwt_actors = [str(s["actor_profile"]) for s in sessions if describe_session_auth(s).get("auth_kind") == "jwt"]
 
-    # 2. Inspect observed HTTP traffic (2xx/3xx paths, content-types, signals)
+    # 2. Inspect observed HTTP traffic (2xx/3xx paths, content-types, signals, cache headers)
     obs_rows = store.conn.execute(
-        "SELECT path_shape, status, content_type, entities_json FROM observations WHERE target_id=? LIMIT 2000",
+        "SELECT path_shape, status, content_type, entities_json, flow_file_ref FROM observations WHERE target_id=? LIMIT 2000",
         (target_id,),
     ).fetchall()
     obs_paths = [str(r["path_shape"] or "") for r in obs_rows if 200 <= int(r["status"] or 0) < 400]
@@ -838,6 +1128,53 @@ def recommend_micro_skills(
         race_ssrf_reasons.append(f"stateful/import/export route ({', '.join(rs_routes[:2])})")
     if race_ssrf_reasons:
         recs.append({"skill": "bb-web-races-ssrf", "reason": "; ".join(race_ssrf_reasons[:2])})
+
+    # Skill 6: bb-web-cache (only when observed wire headers or cache signals confirm a caching layer)
+    cache_reasons: list[str] = []
+    cache_hdr_seen: list[str] = []
+    for r in obs_rows:
+        ent = safe_json_loads(r["entities_json"], {})
+        if not isinstance(ent, dict):
+            continue
+        sigs = ent.get("signals") or []
+        for s in sigs:
+            ss = str(s)
+            if ss == "CACHE_HIT_AUTHENTICATED" or ss == "CACHE_DECEPTION_CANDIDATE" or ss.startswith("UNKEYED_HEADER_REFLECTED:"):
+                if ss not in cache_reasons:
+                    cache_reasons.append(ss)
+        chdrs = ent.get("cache_headers")
+        if isinstance(chdrs, dict) and has_caching_evidence(chdrs):
+            for hk in chdrs:
+                if hk in _CACHE_LAYER_HEADERS or hk == "age":
+                    if hk not in cache_hdr_seen:
+                        cache_hdr_seen.append(hk)
+    if not cache_reasons and not cache_hdr_seen:
+        inspected = 0
+        for r in obs_rows:
+            if inspected >= 100 or cache_hdr_seen:
+                break
+            fref = str(r["flow_file_ref"] or "").strip()
+            if not fref:
+                continue
+            fpath = Path(fref)
+            if not fpath.is_file():
+                continue
+            inspected += 1
+            try:
+                with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                    raw_flow = json.loads(gz.read())
+                rh = raw_flow.get("response_headers") or raw_flow.get("headers") or {}
+                if isinstance(rh, dict) and has_caching_evidence(rh):
+                    for hk in extract_cache_headers(rh):
+                        if hk in _CACHE_LAYER_HEADERS or hk == "age":
+                            if hk not in cache_hdr_seen:
+                                cache_hdr_seen.append(hk)
+            except Exception:
+                continue
+    if cache_hdr_seen:
+        cache_reasons.append(f"cache headers ({', '.join(cache_hdr_seen[:3])})")
+    if cache_reasons:
+        recs.append({"skill": "bb-web-cache", "reason": "; ".join(cache_reasons[:2])})
 
     return recs
 

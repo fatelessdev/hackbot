@@ -905,6 +905,10 @@ class GatewayHandler(V7Ops):
             ent_payload["auth_override"] = True
         if signals:
             ent_payload["signals"] = signals
+        if web_ops.has_caching_evidence(resp_headers):
+            cache_hdrs = web_ops.extract_cache_headers(resp_headers)
+            if cache_hdrs:
+                ent_payload["cache_headers"] = cache_hdrs
         obs = Observation(
             flow_id=flow_id,
             ts=utc_now_iso(),
@@ -985,6 +989,8 @@ class GatewayHandler(V7Ops):
             "authz_matrix": "authz-matrix",
             "fk_graft": "fk-graft",
             "error_precedence": "error-precedence",
+            "cache_poison": "cache-poison",
+            "cache_deception": "cache-deception",
         }.get(raw_mode, raw_mode)
         url = str(payload.get("url") or "")
         method = str(payload.get("method", "GET"))
@@ -1019,22 +1025,44 @@ class GatewayHandler(V7Ops):
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
-        def caller(a: str, m: str, u: str, b: Any) -> dict[str, Any]:
+        follow_redirs = mode not in ("cache-poison", "cache-deception")
+
+        def caller(a: str, m: str, u: str, b: Any, hdrs: dict[str, str] | None = None) -> dict[str, Any]:
             body = b if (b is None or isinstance(b, str)) else json.dumps(b)
-            extra_hdrs = (
-                {"Content-Type": "application/json"}
-                if isinstance(body, str) and body.lstrip().startswith(("{", "["))
-                else None
+            extra_hdrs: dict[str, str] = dict(hdrs or {})
+            if (
+                isinstance(body, str)
+                and body.lstrip().startswith(("{", "["))
+                and not any(k.lower() == "content-type" for k in extra_hdrs)
+            ):
+                extra_hdrs["Content-Type"] = "application/json"
+            res = self._execute_scoped_http(
+                run,
+                tid,
+                a,
+                m,
+                u,
+                body,
+                extra_headers=extra_hdrs or None,
+                follow_redirects=follow_redirs,
             )
-            res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
             if res.get("ok") is False and res.get("error") == "host_rate_limit":
                 wait_s = float(res.get("retry_after_s") or 0.0)
                 if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
                     time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(run, tid, a, m, u, body, extra_headers=extra_hdrs)
+                    res = self._execute_scoped_http(
+                        run,
+                        tid,
+                        a,
+                        m,
+                        u,
+                        body,
+                        extra_headers=extra_hdrs or None,
+                        follow_redirects=follow_redirs,
+                    )
             return res
 
-        if mode in ("id_swap", "matrix", "soft404", "error-precedence") and not url.strip():
+        if mode in ("id_swap", "matrix", "soft404", "error-precedence", "cache-poison", "cache-deception") and not url.strip():
             return {
                 "ok": False,
                 "error": (
@@ -1135,6 +1163,12 @@ class GatewayHandler(V7Ops):
                     path_filter=str(payload.get("path_filter") or "").strip() or None,
                 ),
             }
+        if mode == "cache-poison":
+            eff_actor = str((payload.get("actors") or [None])[0] or payload.get("actor_owner") or "unauth").strip() or "unauth"
+            return self.sweeper.cache_poison_probe(url, caller, actor=eff_actor, method=method)
+        if mode == "cache-deception":
+            eff_owner = str((payload.get("actors") or [None])[0] or owner).strip() or owner
+            return self.sweeper.cache_deception_probe(tid, url, caller, actor_owner=eff_owner, actor_unauth="unauth", method=method)
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
     def _op_crawl(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
