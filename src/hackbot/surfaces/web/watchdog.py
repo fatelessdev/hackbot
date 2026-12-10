@@ -34,6 +34,13 @@ MAX_WATCHDOG_STEERS_PER_RUN = 6
 FIXATION_WINDOW_SECONDS = 600.0
 FIXATION_MIN_REPEAT = 20
 FIXATION_AGNOSTIC_MIN_REPEAT = 50
+FIXATION_STEER_TRIGGERS: frozenset[str] = frozenset({
+    "static_gate_fixation",
+    "gate_status_fixation",
+    "blind_403_spray",
+    "blind_404_spray",
+    "stalled_progress_checkpoint",
+})
 
 SPRAY_WINDOW_SECONDS = 180.0
 SPRAY_MIN_404S = 60
@@ -374,6 +381,8 @@ def evaluate_web_hunter_steer(
             state["low_budget_steered"] = True
         state["last_steer_ts"] = now
         state["steer_count"] = steer_count + 1
+        if trigger in FIXATION_STEER_TRIGGERS:
+            state.setdefault("fixation_steer_timestamps", []).append(now)
         state["last_checkpoint_obs"] = total_obs
         state["last_checkpoint_ts"] = now
         return trigger, prompt
