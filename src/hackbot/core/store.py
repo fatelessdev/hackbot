@@ -2689,25 +2689,71 @@ class HuntStore:
         jwt_raw: str | None = None,
         expires_at: str | None = None,
         status: str = "valid",
+        merge: bool = False,
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
         pid = self._program_id_for_target(target_id)
         if not pid:
             raise KeyError(f"target {target_id} not found")
+        merged_cookies: dict[str, Any] = dict(cookies or {})
+        merged_headers: dict[str, Any] = dict(headers or {})
+        merged_jwt: str | None = jwt_raw
+        merged_expires_at: str | None = expires_at
+        if merge:
+            existing = self.get_session(target_id, norm_actor)
+            if existing is not None:
+                prev_cookies = safe_json_loads(existing["cookies_json"], {})
+                if isinstance(prev_cookies, dict):
+                    merged_cookies = {**prev_cookies, **merged_cookies}
+                prev_headers = safe_json_loads(existing["headers_json"], {})
+                if isinstance(prev_headers, dict):
+                    # Case-insensitive header merge so updating "authorization" replaces "Authorization".
+                    combined: dict[str, Any] = dict(prev_headers)
+                    low_map = {str(k).lower(): str(k) for k in combined}
+                    auth_replaced = False
+                    for hk, hv in merged_headers.items():
+                        low = str(hk).lower()
+                        if low == "authorization":
+                            auth_replaced = True
+                        if low in low_map and low_map[low] != hk:
+                            combined.pop(low_map[low], None)
+                        combined[hk] = hv
+                        low_map[low] = hk
+                    merged_headers = combined
+                else:
+                    auth_replaced = any(str(k).lower() == "authorization" for k in merged_headers)
+                if merged_jwt is None and not auth_replaced:
+                    prev_jwt = existing["jwt_raw"]
+                    merged_jwt = str(prev_jwt) if prev_jwt else None
+                if merged_expires_at is None and not auth_replaced and jwt_raw is None:
+                    prev_exp = existing["expires_at"]
+                    merged_expires_at = str(prev_exp) if prev_exp else None
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
                 program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
-                cookies_json=safe_json_dumps(cookies or {}),
-                headers_json=safe_json_dumps(headers or {}),
-                jwt_raw=jwt_raw,
-                expires_at=expires_at,
+                cookies_json=safe_json_dumps(merged_cookies),
+                headers_json=safe_json_dumps(merged_headers),
+                jwt_raw=merged_jwt,
+                expires_at=merged_expires_at,
                 status=status,
                 updated_at=utc_now_iso(),
             )
         )
+
+    def delete_session(self, target_id: str, actor_profile: str) -> bool:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return False
+        norm = (actor_profile or "").strip().lower()
+        cur = self.conn.execute(
+            "DELETE FROM sessions WHERE program_id=? AND lower(actor_profile)=?",
+            (pid, norm),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
         pid = self._program_id_for_target(target_id)

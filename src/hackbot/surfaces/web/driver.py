@@ -1024,6 +1024,36 @@ class WebSurfaceDriver:
 
         return BrowserABroker(store, config=cfg)
 
+    def compile_dossier(self, store: "HuntStore", target_id: str, shared: Path) -> Path | None:
+        return compile_surface_dossier(store, target_id, shared)
+
+    def describe_session_auth(self, session_row: Any) -> dict[str, Any]:
+        from hackbot.surfaces.web.jwt_proto import describe_session_auth
+
+        return describe_session_auth(session_row)
+
+    def make_scope_checker(
+        self,
+        scope_obj: dict[str, Any],
+        approved_scope_hash: str,
+        *,
+        anti_ai_status: str = "unknown",
+        allow_local_fixture: bool = False,
+    ) -> Any:
+        from hackbot.surfaces.web.scope import ScopeChecker
+
+        return ScopeChecker(
+            scope_obj,
+            approved_scope_hash,
+            anti_ai_status=anti_ai_status,
+            allow_local_fixture=allow_local_fixture,
+        )
+
+    def detect_captcha_or_auth_wall(self, text: str) -> str | None:
+        from hackbot.surfaces.web.browse import detect_captcha_or_auth_wall
+
+        return detect_captcha_or_auth_wall(text)
+
     def role_sandbox(
         self,
         cfg: "HackbotConfig",
