@@ -10,7 +10,7 @@ running through `WebScopeProxy` against real loopback HTTP & HTTPS upstream serv
    `169.254.169.254` / RFC1918 SSRF are blocked fail-closed with HTTP 403.
 6. WAF signature response triggers `waf_freeze` and short-circuits subsequent requests with HTTP 429 + Retry-After.
 7. `WebSurfaceDriver.role_sandbox()` enables `allowNetwork=True` + `proxyUrl`/`proxyCaFile` for live web roles
-   while keeping `final_gate`/`jury` offline.
+   while keeping `final_gate` offline.
 """
 
 from __future__ import annotations
@@ -676,7 +676,7 @@ def test_p0_2_killed_proxy_hard_fails_run_logs_error_and_zero_eof_received_spam(
             # Part 3: Clean restart/resume (status='scouting', 0 running runs, empty _web_proxies) restores fresh proxy!
             store.set_target_status(tid, "scouting")
             orch2 = Orchestrator(store, ipc, config=cfg, target_ids=[tid], notifier=lambda *a: None)
-            await orch2._check_web_proxies()
+            await orch2._check_runtime_health()
             try:
                 assert tid in orch2._web_proxies and orch2._web_proxies[tid].is_alive()
                 sb = drv.role_sandbox(cfg, store, tid, "web_deep")
