@@ -191,7 +191,8 @@ def test_oob_allocates_a_canary_and_polls_new_interactions_once(
 
         sub1 = canary1.split(".", 1)[0]
         uid = "dcb317ts9rg8mbcav6sg346ij5xxt14aj"
-        interactions = Path(tmp_cfg.var_dir) / "oob" / "interactions.jsonl"
+        interactions = gw._oob_manager.interactions_file
+        assert interactions is not None and interactions.name.startswith("interactions-sess_")
         with interactions.open("a", encoding="utf-8") as fh:
             # Exact hit for probe 1
             fh.write(
@@ -231,9 +232,14 @@ def test_oob_allocates_a_canary_and_polls_new_interactions_once(
         again = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
         assert again["ok"] is True and again["new"] == 0 and len(again["hits"]) == 2  # de-duped, still surfaced
 
-        # If daemon dies, oob_poll fails loudly instead of silently pretending `hits: []`
+        # If daemon dies: persisted hits are still returned via store_cache, while an active hunter
+        # polling a probe with zero stored hits still fails loudly (`oob_daemon_not_running`).
         gw._oob_manager.stop()
-        dead = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        cached = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id})
+        assert cached["ok"] is True and cached["daemon_alive"] is False
+        assert cached["source"] == "store_cache" and len(cached["hits"]) == 2
+
+        dead = gw.handle_rpc({"token": tok, "op": "oob_poll", "probe_id": probe_id_2})
         assert dead["ok"] is False and dead["daemon_alive"] is False
         assert "oob_daemon_not_running" in dead["error"]
     finally:

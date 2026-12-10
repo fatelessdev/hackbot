@@ -2066,7 +2066,15 @@ class GatewayHandler(V7Ops):
         oob_mod = load_surface_module("web", "oob")
         if self._oob_manager is None:
             self._oob_manager = oob_mod.InteractshManager(self.config)
-        return oob_mod.handle_oob_op(self.store, self.config, run, op, payload, manager=self._oob_manager)
+        return oob_mod.handle_oob_op(
+            self.store,
+            self.config,
+            run,
+            op,
+            payload,
+            manager=self._oob_manager,
+            allow_local_fixture_scope=self.allow_local_fixture_scope,
+        )
 
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
         js_mod = load_surface_module("web", "js_intel")
