@@ -192,7 +192,7 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
     if not notes_real.is_relative_to(work_real):
         return []
 
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         notes_fd = os.open(notes_real, dir_flags)
     except OSError:
@@ -265,13 +265,8 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
                     except OSError:
                         continue
                 else:
-                    try:
-                        dest_real = dest.resolve(strict=True)
-                    except OSError:
-                        continue
-                    if dest_real == archive_real or not dest_real.is_relative_to(archive_real):
-                        continue
-                    shutil.rmtree(dest_real)
+                    # fd-anchored, symlink-safe recursive delete of a real directory already lstat'ed via archive_fd
+                    shutil.rmtree(name, dir_fd=archive_fd)
 
             if not dest.resolve(strict=False).is_relative_to(archive_real):
                 continue

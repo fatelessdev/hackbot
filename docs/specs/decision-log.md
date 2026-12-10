@@ -980,6 +980,13 @@
 
 ---
 
+## Stitch PR #6 — Symlink-Safe `archive_wave_notes` (Variant 08 Relay, P1)
+- **Primary Evidence:** `stitch-loops/harden-application-security/relay-note-archiving-overwrites-arbitrary-host-files/audit.md`: a Wave 1 `web_deep` hunter could plant `notes/web_deep/.wave1-archive -> <host dir>` so Wave 2 handoff's `shutil.rmtree`/`shutil.move` deleted/overwrote arbitrary host files.
+- **Changes Applied:** `archive_wave_notes` walks with `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` dir fds (no `getattr` fallbacks), replaces symlinked/non-dir archive entries, deletes stale archive subtrees via fd-anchored `shutil.rmtree(name, dir_fd=archive_fd)` and moves with `os.rename(..., src_dir_fd, dst_dir_fd)`. `relay-state.json` relocation is owned by Stitch PR #71 (SQLite wave state).
+- **External Check — PASS:** `tests/web/test_variant_08_relay.py` symlink cases (archive symlink + dangling symlink) leave host canaries untouched while scratch files archive and `report-*.md`/`verdict-*.md` stay; full suite green. **FAIL:** any host path outside `notes/web_deep/` modified.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
