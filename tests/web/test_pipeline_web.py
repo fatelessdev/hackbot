@@ -739,14 +739,14 @@ def test_template1_dispatch_rerun_launches_fresh_stage_runs_in_new_epoch(
 
 
 def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -> None:
-    """Opening an existing v9 SQLite database without `hunt_epoch` columns adds them additively via
-    `_add_columns()` with default `1` while keeping `PRAGMA user_version` at 9."""
+    """Pre-v9 SQLite databases without `hunt_epoch` fail fast on `HuntStore` init (no `_add_columns()` shim),
+    while fresh v9 databases natively include `hunt_epoch` with default `1` on `targets` and `runs`."""
     import sqlite3
 
     from hackbot.core.store import SCHEMA_VERSION
 
     assert SCHEMA_VERSION == 9
-    db_path = tmp_path / "existing_v9_no_epoch.sqlite"
+    db_path = tmp_path / "legacy_pre_v9_no_epoch.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
         """
@@ -780,23 +780,29 @@ def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -
         INSERT INTO programs VALUES ('p1','oss','h1',0,1,0.8,NULL,'{}','{}','abc','op','allowed','','active','2026-01-01T00:00:00Z');
         INSERT INTO targets VALUES ('t1','p1','bounty_ev','normal',0.0,'web','','{}','/tmp/s',NULL,'done',NULL,NULL,'2026-01-01T00:00:00Z');
         INSERT INTO runs VALUES ('r1','t1','web_deep','h','m','f',NULL,NULL,NULL,NULL,'on','tok',NULL,NULL,NULL,NULL,NULL,NULL,0,0,'done','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL);
-        PRAGMA user_version=9;
+        PRAGMA user_version=8;
         """
     )
     conn.close()
 
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     cfg.ensure_dirs()
-    upgraded = HuntStore(db_path, config=cfg)
+    with pytest.raises(RuntimeError, match="incompatible HuntStore schema version"):
+        HuntStore(db_path, config=cfg)
+
+    fresh_db = tmp_path / "fresh_v9_epoch.sqlite"
+    fresh = HuntStore(fresh_db, config=cfg)
     try:
-        uv = upgraded.conn.execute("PRAGMA user_version").fetchone()[0]
+        uv = fresh.conn.execute("PRAGMA user_version").fetchone()[0]
         assert uv == 9
-        assert int(upgraded.get_target("t1")["hunt_epoch"]) == 1
-        assert int(upgraded.get_run("r1")["hunt_epoch"]) == 1
-        assert len(upgraded.list_runs(target_id="t1", hunt_epoch=1)) == 1
-        assert upgraded.list_runs(target_id="t1", hunt_epoch=2) == []
+        _prog, tid = seed_web_target(fresh)
+        seed_run(fresh, target_id=tid, run_id="r1", role="web_deep")
+        assert int(fresh.get_target(tid)["hunt_epoch"]) == 1
+        assert int(fresh.get_run("r1")["hunt_epoch"]) == 1
+        assert len(fresh.list_runs(target_id=tid, hunt_epoch=1)) == 1
+        assert fresh.list_runs(target_id=tid, hunt_epoch=2) == []
     finally:
-        upgraded.close()
+        fresh.close()
 
 
 def test_forged_shared_proxy_json_ignored_and_invalid_host_state_rejected(

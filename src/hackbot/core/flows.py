@@ -111,21 +111,8 @@ def _stringify_body(val: Any) -> str | None:
     return json.dumps(val, ensure_ascii=True)
 
 
-def load_raw_flow(flow_file_ref: str | Path | None) -> dict[str, Any]:
-    """Read and normalize a stored flow JSON (gzipped or plain) from *flow_file_ref*."""
-    if not flow_file_ref:
-        return {}
-    fpath = Path(str(flow_file_ref))
-    if not fpath.is_file():
-        return {}
-    try:
-        try:
-            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-                raw = json.loads(gz.read())
-        except (OSError, gzip.BadGzipFile):
-            raw = json.loads(fpath.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
-        return {}
+def normalize_raw_flow(raw: Any) -> dict[str, Any]:
+    """Normalize a decoded flow JSON dict into the canonical shape."""
     if not isinstance(raw, dict):
         return {}
     req_hdrs = raw.get("request_headers")
@@ -146,6 +133,24 @@ def load_raw_flow(flow_file_ref: str | Path | None) -> dict[str, Any]:
         "response_body": "" if resp_body is None else resp_body,
         **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
     }
+
+
+def load_raw_flow(flow_file_ref: str | Path | None) -> dict[str, Any]:
+    """Read and normalize a stored flow JSON (gzipped or plain) from *flow_file_ref*."""
+    if not flow_file_ref:
+        return {}
+    fpath = Path(str(flow_file_ref))
+    if not fpath.is_file():
+        return {}
+    try:
+        try:
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                raw = json.loads(gz.read())
+        except (OSError, gzip.BadGzipFile):
+            raw = json.loads(fpath.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return normalize_raw_flow(raw)
 
 
 def format_headers_text(headers: dict[str, Any] | None) -> str:

@@ -51,8 +51,6 @@ _NETWORK_SYNC_OPS: frozenset[str] = frozenset({
     "js_mirror", "js_decompile",
     "oob_new", "oob_poll", "oob_list",
 })
-
-
 @dataclass(frozen=True, slots=True)
 class RoleProjection:
     """Zero-trust per-role capability and data projection policy."""
@@ -66,12 +64,12 @@ class RoleProjection:
 
 
 _BASE_READ_OPS = frozenset({"status", "scope", "compact_brief"})
-_FACT_READ_OPS = frozenset({"fact", "fact_list"})
-_FACT_WRITE_OPS = _FACT_READ_OPS | {"fact_add"}
-_OBS_READ_OPS = frozenset({"obs", "obs_get", "obs_list", "obs_jwt"})
+_FACT_READ_OPS = frozenset({"fact"})
+_FACT_WRITE_OPS = _FACT_READ_OPS
+_OBS_READ_OPS = frozenset({"obs"})
 _SESSION_READ_OPS = frozenset({"session_list", "session_check"})
 _CODE_CHECKING_OPS = frozenset({
-    "candidate", "candidate_list", "candidate_show", "verdict", "prior",
+    "candidate", "verdict", "prior",
     "build_start", "build_poll", "sandbox_spec", "static",
 })
 _WEB_HUNTER_OPS = (
@@ -81,10 +79,10 @@ _WEB_HUNTER_OPS = (
     | _SESSION_READ_OPS
     | {
         "evidence_index", "oob_list",
-        "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
+        "candidate",
         "sweep", "probe", "crawl", "race", "desync", "oob_new", "oob_poll",
         "js_mirror", "js_decompile", "js_extract",
-        "jwt", "proto", "obj", "obj_add", "obj_list", "session_set", "session_import", "session_delete",
+        "jwt", "proto", "obj", "session_set", "session_import", "session_delete",
     }
 )
 _CODE_SCOUT_OPS = (
@@ -94,8 +92,8 @@ _CODE_SCOUT_OPS = (
     | _SESSION_READ_OPS
     | {
         "evidence_index", "oob_list", "static",
-        "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
-        "sweep", "obj", "obj_add", "obj_list",
+        "candidate",
+        "sweep", "obj",
     }
 )
 _CODE_PROVER_OPS = (
@@ -105,7 +103,7 @@ _CODE_PROVER_OPS = (
     | _SESSION_READ_OPS
     | {
         "evidence_index", "oob_list", "static",
-        "candidate", "candidate_list", "candidate_show", "verdict", "build_start", "build_poll",
+        "candidate", "verdict", "build_start", "build_poll",
     }
 )
 _CODE_CHECKER_OPS = _BASE_READ_OPS | _FACT_READ_OPS | _OBS_READ_OPS | _SESSION_READ_OPS | {"evidence_index", "oob_list"} | _CODE_CHECKING_OPS
@@ -116,8 +114,8 @@ _WEB_VERIFIER_OPS = (
     | _SESSION_READ_OPS
     | {
         "evidence_index", "oob_list", "oob_poll",
-        "candidate", "candidate_list", "candidate_show", "prior", "verdict",
-        "obj", "obj_list", "jwt", "proto", "oracle_replay",
+        "candidate", "prior", "verdict",
+        "obj", "jwt", "proto", "oracle_replay",
     }
 )
 _WEB_FINAL_GATE_OPS = (
@@ -127,8 +125,8 @@ _WEB_FINAL_GATE_OPS = (
     | _SESSION_READ_OPS
     | {
         "evidence_index", "oob_list", "oob_poll",
-        "candidate", "candidate_list", "candidate_show", "prior", "verdict",
-        "obj", "obj_list", "jwt", "proto", "oracle_replay",
+        "candidate", "prior", "verdict",
+        "obj", "jwt", "proto", "oracle_replay",
     }
 )
 
@@ -286,7 +284,7 @@ class V7Ops:
     store: HuntStore
     config: HackbotConfig
     V7_SYNC_OPS = frozenset({
-        "candidate", "candidate_add", "candidate_amend", "candidate_list", "candidate_show",
+        "candidate",
         "verdict", "prior", "scope", "sandbox_spec", "compact_brief", "evidence_index",
     })
 
@@ -478,18 +476,6 @@ class V7Ops:
         rule = f" ({v['drop_rule']})" if v["drop_rule"] else ""
         return f"candidate {v['cand_id']}: {what} by {ROLE_NAME.get(str(v['role']), str(v['role']))}{rule}: {' '.join(str(v['reason']).split())[:4000]}"
 
-    def _op_candidate_add(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "add"})
-
-    def _op_candidate_amend(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "amend"})
-
-    def _op_candidate_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "list"})
-
-    def _op_candidate_show(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        return self._op_candidate(run, {**payload, "action": "show"})
-
     def _run_cap(self, run: dict[str, Any]) -> ProjectionContext:
         cap = run.get("_cap")
         if isinstance(cap, ProjectionContext):
@@ -502,7 +488,6 @@ class V7Ops:
             cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
             allowed_ops=ROLE_OPS.get(role, frozenset()),
         )
-
     def _op_compact_brief(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         if str(run["role"]) == "final_gate":
             return {"ok": False, "error": "final_gate isolation: compact-brief is disabled for final_gate runs"}

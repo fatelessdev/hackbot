@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
+from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config, resolve_gateway_socket_path
 from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
@@ -66,8 +66,7 @@ class HbClient:
         config: HackbotConfig | None = None,
     ) -> None:
         self.config = config or get_config()
-        sock_env = os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK")
-        self.socket_path = Path(socket_path) if socket_path else Path(sock_env or self.config.gateway_socket_path)
+        self.socket_path = resolve_gateway_socket_path(socket_path, default=self.config.gateway_socket_path)
         self.cap_token = cap_token if cap_token is not None else os.environ.get("HB_CAP_TOKEN")
         self.timeout_s = timeout_s
         # A gateway restart unlinks and recreates the socket (systemd RestartSec, a variant bounce). Ride out a
@@ -184,92 +183,6 @@ class HbConnection:
         if not resp.get("ok"):
             raise HbError(str(resp.get("error") or "gateway call failed"), payload=resp)
         return resp
-
-
-# ---------------------------------------------------------------------------- import helpers
-def _default_client() -> HbClient:
-    return HbClient()
-
-
-def status() -> dict[str, Any]:
-    return _default_client().call("status")
-
-
-def sweep(
-    url: str,
-    *,
-    mode: str = "id_swap",
-    method: str = "GET",
-    actor_owner: str = "user_a",
-    actor_probe: str = "user_b",
-    resume: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe, resume=resume
-    )
-
-
-def obs_list(*, limit: int = 50) -> dict[str, Any]:
-    return _default_client().call("obs", action="list", limit=limit)
-
-
-def obs_get(flow_id: str) -> dict[str, Any]:
-    return _default_client().call("obs", action="get", flow_id=flow_id)
-
-
-def obs_diff(flow_a: str, flow_b: str, *, raw_headers: bool = False) -> dict[str, Any]:
-    return _default_client().call("obs", action="diff", flow_a=flow_a, flow_b=flow_b, raw_headers=raw_headers)
-
-
-def fact_add(
-    fact_kind: str,
-    summary: str,
-    *,
-    commit_sha: str | None = None,
-    proof_flow_id: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "fact", action="add", fact_kind=fact_kind, summary=summary, commit_sha=commit_sha, proof_flow_id=proof_flow_id
-    )
-
-
-def fact_list(query: str = "*") -> dict[str, Any]:
-    return _default_client().call("fact", action="list", query=query)
-
-
-def obj_list(*, actor: str | None = None) -> dict[str, Any]:
-    return _default_client().call("obj", action="list", actor=actor)
-
-
-def obj_add(
-    entity_type: str,
-    field_name: str,
-    value: str,
-    *,
-    actor: str = "user_a",
-    parent_org_id: str | None = None,
-    signup_email: str | None = None,
-    researcher_handle: str | None = None,
-) -> dict[str, Any]:
-    return _default_client().call(
-        "obj",
-        action="add",
-        entity_type=entity_type,
-        field_name=field_name,
-        value=value,
-        actor=actor,
-        parent_org_id=parent_org_id,
-        signup_email=signup_email,
-        researcher_handle=researcher_handle,
-    )
-
-
-def static_semgrep(subpath: str, *, ruleset: str = "default") -> dict[str, Any]:
-    return _default_client().call("static", tool="semgrep", subpath=subpath, ruleset=ruleset)
-
-
-def static_slither(subpath: str) -> dict[str, Any]:
-    return _default_client().call("static", tool="slither", subpath=subpath)
 
 
 # ---------------------------------------------------------------------------- host helpers
@@ -651,11 +564,9 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         if surface in ("web", "mobile"):
             role = str(getattr(args, "role", None) or "").strip() or None
             run_id = str(getattr(args, "run_id", None) or "").strip() or None
-            sock_env = os.environ.get("HACKBOT_SOCKET")
-            sock_to_check: Path = (
-                Path(args.socket)
-                if getattr(args, "socket", None)
-                else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
+            sock_to_check: Path = resolve_gateway_socket_path(
+                getattr(args, "socket", None),
+                default=cfg.gateway_socket_path,
             )
             from hackbot.surfaces.web import coverage as web_cov
 
@@ -1901,6 +1812,11 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     px.add_argument("--host", default="127.0.0.1")
     px.add_argument("--port", type=int, default=18080, help="Bind port (default 18080; 0 for ephemeral)")
     px.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/local fixture targets")
+    px.add_argument("--upstream-proxy", default=None, help="Upstream proxy URL (http://, https://, socks5://, socks5h://)")
+    px.add_argument("--upstream-ca-bundle", default=None, help="Custom PEM CA bundle path for upstream TLS verification")
+    px.add_argument("--client-cert", default=None, help="Client PEM certificate path for upstream mTLS")
+    px.add_argument("--client-key", default=None, help="Client PEM private key path for upstream mTLS")
+    px.add_argument("--upstream-insecure-tls", action="store_true", help="Disable upstream TLS certificate verification (staging only)")
 
     st = _add("status", help="Query gateway/hunt status JSON")
     st.add_argument("--json", action="store_true", help="Explicit JSON flag for Zeron plugin callers")
@@ -2382,7 +2298,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
 
         async def _serve_proxy() -> dict[str, Any]:
             from hackbot.core.notify import dispatch_webhooks
+            from hackbot.core.transport import UpstreamTransportConfig
 
+            transport = UpstreamTransportConfig(
+                upstream_proxy=args.upstream_proxy if args.upstream_proxy is not None else config.upstream_proxy,
+                upstream_ca_bundle=args.upstream_ca_bundle if args.upstream_ca_bundle is not None else config.upstream_ca_bundle,
+                client_cert=args.client_cert if args.client_cert is not None else config.client_cert,
+                client_key=args.client_key if args.client_key is not None else config.client_key,
+                client_key_password=config.client_key_password,
+                upstream_verify_tls=not bool(args.upstream_insecure_tls or config.upstream_insecure_tls),
+                upstream_proxy_dns=config.upstream_proxy_dns,
+            )
             proxy = proxy_mod.WebScopeProxy(
                 store,
                 config,
@@ -2390,10 +2316,13 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 host=str(args.host),
                 port=int(args.port),
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
+                upstream_transport=transport,
                 notifier=lambda title, detail: dispatch_webhooks(config, title, detail, store=store),
             )
+            from hackbot.core.transport import scrub_proxy_credentials_in_data
+
             info = await proxy.start()
-            print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)
+            print(json.dumps(scrub_proxy_credentials_in_data({**info, "env": proxy.env()}), sort_keys=True), flush=True)
             try:
                 await asyncio.Event().wait()
             except (KeyboardInterrupt, asyncio.CancelledError):
@@ -2982,9 +2911,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "coverage-hook":
             decision = _coverage_hook(args, cl.config, cl)
             if decision is not None:
-                sys.stdout.write(json.dumps(decision) + "\n")
+                from hackbot.core.transport import scrub_proxy_credentials_in_data
+
+                sys.stdout.write(json.dumps(scrub_proxy_credentials_in_data(decision)) + "\n")
             return 0
-        res = dispatch(args, cl)
+        from hackbot.core.transport import scrub_proxy_credentials_in_data
+
+        res = scrub_proxy_credentials_in_data(dispatch(args, cl))
         if isinstance(res, dict) and set(res.keys()) == {"_raw_stdout"}:
             raw_text = str(res["_raw_stdout"])
             sys.stdout.write(raw_text + ("\n" if raw_text and not raw_text.endswith("\n") else ""))
@@ -2997,12 +2930,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
     except HbError as exc:
+        from hackbot.core.transport import scrub_proxy_credentials_in_data, scrub_proxy_credentials_in_text
+
         if isinstance(exc.payload, dict) and exc.payload.get("hint"):
-            sys.stderr.write(f"[hb] hint: {exc.payload['hint']}\n")
-        sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
+            sys.stderr.write(f"[hb] hint: {scrub_proxy_credentials_in_text(str(exc.payload['hint']))}\n")
+        err_obj = scrub_proxy_credentials_in_data(
+            {"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}
+        )
+        sys.stdout.write(safe_json_dumps(err_obj) + "\n")
         return 1
     except Exception as exc:  # pragma: no cover - defensive CLI JSON guarantee
-        sys.stdout.write(safe_json_dumps({"ok": False, "error": str(exc)}) + "\n")
+        from hackbot.core.transport import scrub_proxy_credentials_in_text
+
+        sys.stdout.write(safe_json_dumps({"ok": False, "error": scrub_proxy_credentials_in_text(str(exc))}) + "\n")
         return 1
 
 

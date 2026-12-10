@@ -36,6 +36,13 @@ from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import Observation
 from hackbot.core.redact import scan_secret_leaks
 from hackbot.core.store import HuntStore
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_agent_browser_env,
+    build_agent_browser_flags,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_dumps, sha256_text, utc_now_iso
 from hackbot.core.net import verify_resolved_host_public
 from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, ScopeChecker
@@ -373,6 +380,7 @@ class AgentBrowserDriver:
         cmd_runner: CmdRunner | None = None,
         abort_patterns: tuple[str, ...] = DEFAULT_ABORT_PATTERNS,
         abort_resource_types: str = DEFAULT_ABORT_RESOURCE_TYPES,
+        upstream_transport: UpstreamTransportConfig | None = None,
         proxy_url: str | None = None,
         proxy_bypass: str | None = None,
         ca_bundle: str | Path | None = None,
@@ -385,6 +393,9 @@ class AgentBrowserDriver:
         self.cmd_runner: CmdRunner = cmd_runner or self._default_run
         self.abort_patterns = abort_patterns
         self.abort_resource_types = abort_resource_types
+        self.upstream_transport: UpstreamTransportConfig = (
+            upstream_transport if upstream_transport is not None else UpstreamTransportConfig()
+        )
         self.proxy_url = proxy_url
         self.proxy_bypass = proxy_bypass
         self.ca_bundle = Path(ca_bundle) if ca_bundle else None
@@ -463,6 +474,8 @@ class AgentBrowserDriver:
                 argv.append("--ignore-https-errors")
         if self.executable_path:
             argv.extend(["--executable-path", self.executable_path])
+        if not eff_proxy:
+            argv.extend(build_agent_browser_flags(self.upstream_transport))
         if headed:
             argv.append("--headed")
         for feat in enable_features or ():
@@ -499,6 +512,8 @@ class AgentBrowserDriver:
             if eff_bypass is not None:
                 p_env["AGENT_BROWSER_PROXY_BYPASS"] = eff_bypass
             env.update(p_env)
+        else:
+            env.update(build_agent_browser_env(self.upstream_transport))
         return env
 
     def _run(
@@ -923,6 +938,7 @@ class BrowserABroker:
             if driver is not None
             else AgentBrowserDriver(
                 binary=self.config.agent_browser_bin,
+                upstream_transport=self.config.upstream_transport(),
                 proxy_url=proxy_url,
                 proxy_bypass=proxy_bypass,
                 ca_bundle=ca_bundle,
@@ -1017,11 +1033,35 @@ class BrowserABroker:
             if not dec.allowed:
                 return {"ok": False, "error": f"scope denied: {dec.reason}"}
             if not allow_local_fixture_scope:
-                try:
-                    verify_resolved_host_public(url_str, resolver=dns_resolver)
-                except OSError as exc:
-                    self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
-                    return {"ok": False, "error": f"ssrf denied: {exc}"}
+                transport_cfg = self.config.upstream_transport()
+                if transport_cfg.uses_remote_proxy_dns:
+                    target_host = (urlparse(url_str).hostname or "").strip().strip("[]")
+                    if is_literal_private_or_metadata_host(target_host):
+                        self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": f"literal private host {target_host}", "via": "browse"})
+                        return {"ok": False, "error": f"ssrf denied: literal private/metadata host blocked ({target_host})"}
+                    proxy_hp = transport_cfg.proxy_host_port()
+                    if proxy_hp is not None:
+                        proxy_host, proxy_port = proxy_hp
+                        try:
+                            if is_metadata_or_link_local_host(proxy_host):
+                                raise OSError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+                            getaddr = dns_resolver or socket.getaddrinfo
+                            infos = getaddr(proxy_host, proxy_port, type=socket.SOCK_STREAM)
+                            if not infos:
+                                raise OSError(f"DNS returned no addresses for upstream proxy host {proxy_host}")
+                            for info in infos:
+                                ip_str = str(info[4][0]).split("%", 1)[0]
+                                if is_metadata_or_link_local_host(ip_str):
+                                    raise OSError(f"upstream proxy resolved to link-local/metadata IP {ip_str}")
+                        except OSError as exc:
+                            self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
+                            return {"ok": False, "error": f"ssrf denied: {exc}"}
+                else:
+                    try:
+                        verify_resolved_host_public(url_str, resolver=dns_resolver)
+                    except OSError as exc:
+                        self.store.append_event("ssrf_denied", {"target_id": target_id, "url": url_str, "error": str(exc), "via": "browse"})
+                        return {"ok": False, "error": f"ssrf denied: {exc}"}
 
         t = self.store.get_target(target_id)
         shared_dir = Path(str(t["shared_folder"])) if t and t["shared_folder"] else None
@@ -1918,5 +1958,5 @@ class BountyChromeSubmitter:
         return {
             "status": "staged_draft",
             "submission_url": res.get("draft_url") or url,
-            "reason": "Draft populated in dedicated bounty-chrome",
+            "reason": str(res.get("reason") or "Draft populated in dedicated bounty-chrome"),
         }

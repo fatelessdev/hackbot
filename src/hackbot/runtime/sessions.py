@@ -242,6 +242,7 @@ def import_session(
     merge: bool = False,
     run_id: str | None = None,
     clear_streak_cb: Callable[[str, str], None] | None = None,
+    flow_loader: Callable[[Any], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Import actor session credentials directly from a captured flow_id (Set-Cookie / JSON bearer token / request auth)."""
     try:
@@ -258,8 +259,13 @@ def import_session(
     if not fpath.is_file():
         return {"ok": False, "error": f"flow file for {fid!r} is missing"}
     try:
-        with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
-            raw = json.loads(gz.read())
+        if flow_loader is not None:
+            raw = flow_loader(fpath)
+            if not isinstance(raw, dict):
+                raise ValueError("flow payload is not a JSON object")
+        else:
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                raw = json.loads(gz.read())
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"failed reading flow {fid!r}: {exc}"}
 

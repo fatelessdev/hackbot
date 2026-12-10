@@ -118,6 +118,21 @@ def restrict_tool_ids_for(
 
 
 DAEMON_ENGINE_PORT = 27690
+DEFAULT_GATEWAY_SOCKET_PATH = "/run/hackbot/hb.sock"
+
+
+def resolve_gateway_socket_path(
+    explicit: str | Path | None = None,
+    *,
+    default: str | Path | None = None,
+) -> Path:
+    """Resolve the canonical gateway AF_UNIX socket path (`HB_SOCKET` -> default -> `/run/hackbot/hb.sock`)."""
+    if explicit:
+        return Path(explicit)
+    env_val = (os.environ.get("HB_SOCKET") or "").strip()
+    if env_val:
+        return Path(env_val)
+    return Path(default) if default else Path(DEFAULT_GATEWAY_SOCKET_PATH)
 
 
 def _daemon_data_dir() -> Path:
@@ -132,7 +147,7 @@ def _daemon_data_dir() -> Path:
 
 
 def _daemon_ipc_port() -> int:
-    raw = os.environ.get("ZERON_IPC_PORT") or os.environ.get("ZERON_ENGINE_PORT")
+    raw = os.environ.get("ZERON_IPC_PORT")
     try:
         return int(raw) if raw else DAEMON_ENGINE_PORT
     except ValueError:
@@ -320,11 +335,7 @@ class HackbotConfig:
     repo_root: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_REPO_ROOT", str(Path(__file__).resolve().parents[3])))
     )
-    gateway_socket_path: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("HB_SOCKET") or os.environ.get("HACKBOT_SOCK") or "/run/hackbot/hb.sock"
-        )
-    )
+    gateway_socket_path: Path = field(default_factory=resolve_gateway_socket_path)
     data_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("HACKBOT_DATA_DIR", str(Path.home() / ".local" / "share" / "hackbot")))
     )
@@ -350,7 +361,6 @@ class HackbotConfig:
     )
     ipc_host: str = "127.0.0.1"
     ipc_port: int = field(default_factory=_daemon_ipc_port)
-    ipc_fallback_port: int = 27654
 
     # Live Stage-0 deterministic collector (enabled by live `hb orchestrator` or HACKBOT_STAGE0_LIVE=1;
     # defaults False for direct HackbotConfig() unit tests so offline tests never hit the network).
@@ -485,6 +495,27 @@ class HackbotConfig:
     # Scoped HTTP transport
     http_timeout_seconds: float = 15.0
     max_redirect_hops: int = 5
+    upstream_proxy: str | None = field(
+        default_factory=lambda: (os.environ.get("HACKBOT_UPSTREAM_PROXY") or "").strip() or None
+    )
+    upstream_ca_bundle: str | None = field(
+        default_factory=lambda: (os.environ.get("HACKBOT_UPSTREAM_CA_BUNDLE") or "").strip() or None
+    )
+    client_cert: str | None = field(
+        default_factory=lambda: (os.environ.get("HACKBOT_CLIENT_CERT") or "").strip() or None
+    )
+    client_key: str | None = field(
+        default_factory=lambda: (os.environ.get("HACKBOT_CLIENT_KEY") or "").strip() or None
+    )
+    client_key_password: str | None = field(
+        default_factory=lambda: os.environ.get("HACKBOT_CLIENT_KEY_PASSWORD") or None
+    )
+    upstream_insecure_tls: bool = field(
+        default_factory=lambda: os.environ.get("HACKBOT_UPSTREAM_INSECURE_TLS", "0").strip().lower() in ("1", "true", "yes")
+    )
+    upstream_proxy_dns: bool = field(
+        default_factory=lambda: os.environ.get("HACKBOT_UPSTREAM_PROXY_DNS", "0").strip().lower() in ("1", "true", "yes")
+    )
 
     # Optional opt-in single-flight session reauth hooks (disabled by default; JSON map of "<target_id>:<actor>" or "<actor>" -> {"cmd": [...], "timeout_s": 30, "cooldown_s": 300})
     session_reauth_hooks_json: str = field(default_factory=lambda: os.environ.get("HACKBOT_SESSION_REAUTH_HOOKS", ""))
@@ -563,6 +594,19 @@ class HackbotConfig:
 
     def effective_global_rps(self) -> float:
         return max(self.max_rps_global, self.max_rps_vpn_ceiling) if self.vpn_mode else self.max_rps_global
+
+    def upstream_transport(self) -> "UpstreamTransportConfig":
+        from hackbot.core.transport import UpstreamTransportConfig
+
+        return UpstreamTransportConfig(
+            upstream_proxy=self.upstream_proxy,
+            upstream_ca_bundle=self.upstream_ca_bundle,
+            client_cert=self.client_cert,
+            client_key=self.client_key,
+            client_key_password=self.client_key_password,
+            upstream_verify_tls=not self.upstream_insecure_tls,
+            upstream_proxy_dns=self.upstream_proxy_dns,
+        )
 
 
 _DEFAULT_CONFIG: HackbotConfig | None = None

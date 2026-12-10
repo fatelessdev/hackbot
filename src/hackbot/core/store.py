@@ -529,6 +529,7 @@ DROP INDEX IF EXISTS idx_obs_mutation_2xx;  -- superseded by the cross-actor 2xx
 CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx_3xx ON observations(target_id, ts)
     WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 400;
 CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
+CREATE INDEX IF NOT EXISTS idx_obs_fts_pending ON observations(target_id, fts_indexed);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
@@ -661,264 +662,26 @@ class HuntStore:
         if str(self.db_path) != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
+        ver = int(self.conn.execute("PRAGMA user_version;").fetchone()[0])
+        has_tables = (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if (ver != 0 and ver != SCHEMA_VERSION) or (has_tables and ver != SCHEMA_VERSION):
+            self.conn.close()
+            raise RuntimeError(
+                f"incompatible HuntStore schema version {ver} (expected {SCHEMA_VERSION}); recreate the v{SCHEMA_VERSION} database"
+            )
         self.conn.executescript(SCHEMA_SQL)
-        self._upgrade_targets_status_constraint()
-        self._upgrade_sessions_program_scope()
-        self._upgrade_actor_objects_program_scope()
-        self._upgrade_candidates_status_constraint()
         self._upgrade_reports_status_constraint()
-        self._upgrade_drafts_pk()
-        self._upgrade_facts_constraint()
-        self._add_columns()  # after every table rebuild
-        self._ensure_migration_indexes()
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_fts_pending ON observations(target_id, fts_indexed)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_target_run_ts ON observations(target_id, run_id, ts)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_target_run_ts ON facts(target_id, run_id, created_at)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_program_actor ON sessions(program_id, actor_profile)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_objects_program_actor ON actor_objects(program_id, actor)")
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
-
-    def _add_columns(self) -> None:
-        """Columns added after databases already held tables (`CREATE TABLE IF NOT EXISTS` skips those)."""
-        added: dict[str, list[tuple[str, str]]] = {
-            "programs": [
-                ("anti_ai_status", "TEXT NOT NULL DEFAULT 'unknown'"),
-                ("policy_text", "TEXT NOT NULL DEFAULT ''"),
-            ],
-            "targets": [
-                ("apk_path", "TEXT"),
-                ("ev_pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1))"),
-                ("paused_from_status", "TEXT"),
-                ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("web_variant", "TEXT"),
-                ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
-            ],
-            "runs": [
-                ("sent_after_ts", "TEXT"),
-                ("last_seen_turn_ts", "TEXT"),
-                ("queued_row_id", "INTEGER"),
-                ("queued_at", "TEXT"),
-                ("nudge_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("context_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("retry_after_at", "TEXT"),
-                ("silent_nudge_at", "TEXT"),
-                ("silent_nudge_cand_id", "INTEGER"),
-                ("unattended_count", "INTEGER"),
-                ("unattended_at", "TEXT"),
-                ("nudged_cand_id", "INTEGER"),
-                ("watchdog_state_json", "TEXT"),
-                ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
-                ("wave", "INTEGER NOT NULL DEFAULT 1"),
-                ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
-            ],
-            "observations": [
-                ("run_id", "TEXT"),
-            ],
-            "observations": [
-                ("run_id", "TEXT REFERENCES runs(run_id)"),
-                ("fts_indexed", "INTEGER NOT NULL DEFAULT 0"),
-            ],
-            "facts": [
-                ("run_id", "TEXT REFERENCES runs(run_id)"),
-                ("wave", "INTEGER NOT NULL DEFAULT 1"),
-                ("wave_epoch", "INTEGER NOT NULL DEFAULT 1"),
-            ],
-            "verdicts": [
-                ("same_reason", "INTEGER CHECK (same_reason IS NULL OR same_reason IN (0,1))"),
-                ("proof_artifacts_json", "TEXT"),
-                ("primitive_summary", "TEXT"),
-                ("origin_tag", "TEXT"),
-            ],
-            "sessions": [
-                ("status", "TEXT NOT NULL DEFAULT 'valid'"),
-            ],
-            "oob_hits": [
-                ("interaction_at", "TEXT NOT NULL DEFAULT ''"),
-                ("source_status", "TEXT NOT NULL DEFAULT 'valid'"),
-                ("source_reason", "TEXT NOT NULL DEFAULT ''"),
-            ],
-        }
-        for table, columns in added.items():
-            have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
-            for name, decl in columns:
-                if name not in have:
-                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-
-    def _upgrade_facts_constraint(self) -> None:
-        """Rebuild legacy `facts` tables carrying the old 8-value `fact_kind IN (...)` CHECK constraint."""
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='facts'").fetchone()
-        if row is None:
-            return
-        ddl = str(row[0] or "")
-        if "fact_kind IN (" not in ddl:
-            return
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(facts)")}
-        run_id_expr = "run_id" if "run_id" in cols else "NULL"
-        wave_expr = "wave" if "wave" in cols else "1"
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            self.conn.executescript(
-                f"""
-                BEGIN IMMEDIATE;
-                DROP TRIGGER IF EXISTS facts_ai;
-                DROP TRIGGER IF EXISTS facts_ad;
-                DROP TRIGGER IF EXISTS facts_au;
-                CREATE TABLE facts__v8_kinds (
-                    fact_id TEXT PRIMARY KEY,
-                    program_id TEXT NOT NULL REFERENCES programs(program_id),
-                    target_id TEXT REFERENCES targets(target_id),
-                    commit_sha TEXT,
-                    fact_kind TEXT NOT NULL CHECK (length(trim(fact_kind)) BETWEEN 1 AND 32),
-                    summary TEXT NOT NULL,
-                    proof_flow_id TEXT REFERENCES observations(flow_id),
-                    superseded_by TEXT REFERENCES facts(fact_id),
-                    created_at TEXT NOT NULL,
-                    run_id TEXT REFERENCES runs(run_id),
-                    wave INTEGER NOT NULL DEFAULT 1
-                );
-                INSERT INTO facts__v8_kinds(
-                    fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                    proof_flow_id, superseded_by, created_at, run_id, wave
-                )
-                SELECT fact_id, program_id, target_id, commit_sha, fact_kind, summary,
-                       proof_flow_id, superseded_by, created_at, {run_id_expr}, {wave_expr}
-                FROM facts;
-                DROP TABLE facts;
-                ALTER TABLE facts__v8_kinds RENAME TO facts;
-                INSERT INTO facts_fts(facts_fts) VALUES('rebuild');
-                CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
-                    INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
-                    VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
-                END;
-                CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
-                    INSERT INTO facts_fts(facts_fts, rowid, fact_id, program_id, target_id, fact_kind, summary)
-                    VALUES ('delete', old.rowid, old.fact_id, old.program_id, old.target_id, old.fact_kind, old.summary);
-                END;
-                CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
-                    INSERT INTO facts_fts(facts_fts, rowid, fact_id, program_id, target_id, fact_kind, summary)
-                    VALUES ('delete', old.rowid, old.fact_id, old.program_id, old.target_id, old.fact_kind, old.summary);
-                    INSERT INTO facts_fts(rowid, fact_id, program_id, target_id, fact_kind, summary)
-                    VALUES (new.rowid, new.fact_id, new.program_id, new.target_id, new.fact_kind, new.summary);
-                END;
-                COMMIT;
-                """
-            )
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON;")
-
-    def _upgrade_targets_status_constraint(self) -> None:
-        """Rebuild legacy `targets` tables missing `'archived'` in the status CHECK constraint."""
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='targets'").fetchone()
-        if row is None:
-            return
-        ddl = str(row[0] or "")
-        if "'archived'" in ddl:
-            return
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(targets)")}
-        freshness_expr = "freshness_tier" if "freshness_tier" in cols else "'normal'"
-        ev_score_expr = "ev_score" if "ev_score" in cols else "0.0"
-        ev_pinned_expr = "ev_pinned" if "ev_pinned" in cols else "0"
-        commit_shas_expr = "commit_shas_json" if "commit_shas_json" in cols else "'{}'"
-        last_audited_expr = "last_audited_shas_json" if "last_audited_shas_json" in cols else "'{}'"
-        apk_path_expr = "apk_path" if "apk_path" in cols else "NULL"
-        paused_from_expr = "paused_from_status" if "paused_from_status" in cols else "NULL"
-        scout_ended_expr = "scout_ended_at" if "scout_ended_at" in cols else "NULL"
-        coverage_gaps_expr = "coverage_gaps_json" if "coverage_gaps_json" in cols else "NULL"
-        web_variant_expr = "web_variant" if "web_variant" in cols else "NULL"
-        hunt_epoch_expr = "hunt_epoch" if "hunt_epoch" in cols else "1"
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            self.conn.executescript(
-                f"""
-                BEGIN IMMEDIATE;
-                CREATE TABLE targets__v8_archived (
-                    target_id TEXT PRIMARY KEY,
-                    program_id TEXT NOT NULL REFERENCES programs(program_id),
-                    campaign_mode TEXT NOT NULL CHECK (campaign_mode IN ('signal_bootstrap','bounty_ev')),
-                    freshness_tier TEXT NOT NULL DEFAULT 'normal',
-                    ev_score REAL NOT NULL DEFAULT 0.0,
-                    ev_pinned INTEGER NOT NULL DEFAULT 0 CHECK (ev_pinned IN (0,1)),
-                    surface_type TEXT NOT NULL CHECK (surface_type IN ('code','web','web3','mobile')),
-                    source_path TEXT NOT NULL,
-                    commit_shas_json TEXT NOT NULL DEFAULT '{{}}',
-                    last_audited_shas_json TEXT NOT NULL DEFAULT '{{}}',
-                    shared_folder TEXT NOT NULL,
-                    apk_path TEXT,
-                    status TEXT NOT NULL DEFAULT 'queued'
-                        CHECK (status IN ('queued','scouting','verifying','chaining','done','paused','archived')),
-                    paused_from_status TEXT,
-                    scout_ended_at TEXT,
-                    coverage_gaps_json TEXT,
-                    web_variant TEXT,
-                    hunt_epoch INTEGER NOT NULL DEFAULT 1,
-                    updated_at TEXT NOT NULL
-                );
-                INSERT INTO targets__v8_archived(
-                    target_id, program_id, campaign_mode, freshness_tier, ev_score, ev_pinned, surface_type,
-                    source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path,
-                    status, paused_from_status, scout_ended_at, coverage_gaps_json, web_variant, hunt_epoch, updated_at
-                )
-                SELECT
-                    target_id, program_id, campaign_mode, {freshness_expr}, {ev_score_expr}, {ev_pinned_expr}, surface_type,
-                    source_path, {commit_shas_expr}, {last_audited_expr}, shared_folder, {apk_path_expr},
-                    status, {paused_from_expr}, {scout_ended_expr}, {coverage_gaps_expr}, {web_variant_expr}, {hunt_epoch_expr}, updated_at
-                FROM targets;
-                DROP TABLE targets;
-                ALTER TABLE targets__v8_archived RENAME TO targets;
-                CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
-                COMMIT;
-                """
-            )
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON;")
-
-    def _ensure_migration_indexes(self) -> None:
-        """Create indexes on migrated columns after `_add_columns` and table rebuilds."""
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_target_run_ts ON observations(target_id, run_id, ts)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_target_run_ts ON facts(target_id, run_id, created_at)")
-
-    def _upgrade_candidates_status_constraint(self) -> None:
-        """Rebuild legacy `candidates` tables missing `'held'` in the status CHECK constraint."""
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='candidates'").fetchone()
-        if row is None:
-            return
-        ddl = str(row[0] or "")
-        if "'held'" in ddl:
-            return
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            self.conn.executescript(
-                """
-                BEGIN IMMEDIATE;
-                CREATE TABLE candidates__v8_held (
-                    cand_id INTEGER PRIMARY KEY,
-                    target_id TEXT NOT NULL REFERENCES targets(target_id),
-                    reporter_run_id TEXT NOT NULL REFERENCES runs(run_id),
-                    reporter_session_id TEXT NOT NULL,
-                    reporter_title TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    locations_json TEXT NOT NULL,
-                    shipped_version TEXT NOT NULL,
-                    repo_commits_json TEXT NOT NULL DEFAULT '{}',
-                    attacker_story TEXT NOT NULL,
-                    already_checked TEXT NOT NULL DEFAULT '',
-                    new_evidence TEXT NOT NULL DEFAULT '',
-                    chain_of_json TEXT NOT NULL DEFAULT '[]',
-                    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
-                        'queued','proving','checking','tiebreak','verifying','final_gate',
-                        'closed','reported','held','unproved')),
-                    final_by TEXT CHECK (final_by IN ('checker','tiebreaker','verifier','final_gate')),
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                INSERT INTO candidates__v8_held SELECT * FROM candidates;
-                DROP TABLE candidates;
-                ALTER TABLE candidates__v8_held RENAME TO candidates;
-                COMMIT;
-                """
-            )
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON;")
 
     def _upgrade_reports_status_constraint(self) -> None:
         """Rebuild legacy `reports` tables missing `'submitted'` and migrate filed `approved` rows."""
@@ -976,155 +739,6 @@ class HuntStore:
                 COMMIT;
                 """
             )
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON;")
-
-    def _upgrade_drafts_pk(self) -> None:
-        """Rebuild legacy `drafts` tables with single-column `cand_id` PK so per-role drafts are preserved."""
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='drafts'").fetchone()
-        if row is None:
-            return
-        ddl = str(row[0] or "")
-        if "PRIMARY KEY (cand_id, run_id)" in ddl:
-            return
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            self.conn.executescript(
-                """
-                BEGIN IMMEDIATE;
-                CREATE TABLE drafts__v8_hist (
-                    cand_id INTEGER NOT NULL REFERENCES candidates(cand_id),
-                    run_id TEXT NOT NULL REFERENCES runs(run_id),
-                    title TEXT NOT NULL,
-                    markdown TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (cand_id, run_id)
-                );
-                INSERT INTO drafts__v8_hist(cand_id, run_id, title, markdown, created_at)
-                SELECT cand_id, run_id, title, markdown, created_at FROM drafts;
-                DROP TABLE drafts;
-                ALTER TABLE drafts__v8_hist RENAME TO drafts;
-                COMMIT;
-                """
-            )
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON;")
-
-    def _upgrade_sessions_program_scope(self) -> None:
-        """Rebuild legacy `sessions` tables (3-actor CHECK or target-scoped UNIQUE) into program-scoped schema."""
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
-        if row is None:
-            return
-        ddl = str(row[0] or "")
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)")}
-        has_legacy_check = (
-            "actor_profile IN ('user_a','user_b','admin')" in ddl
-            or "actor_profile IN ('user_a', 'user_b', 'admin')" in ddl
-        )
-        has_program_unique = "UNIQUE (program_id, actor_profile)" in ddl or "UNIQUE(program_id, actor_profile)" in ddl
-        if "program_id" in cols and has_program_unique and not has_legacy_check:
-            return
-        # runs before `_add_columns()`, so a pre-`status` table takes the column's declared default
-        status_expr = "s.status" if "status" in cols else "'valid'"
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            self.conn.executescript(
-                """
-                BEGIN IMMEDIATE;
-                CREATE TABLE sessions__v9_program (
-                    session_id TEXT PRIMARY KEY,
-                    program_id TEXT NOT NULL REFERENCES programs(program_id),
-                    target_id TEXT NOT NULL REFERENCES targets(target_id),
-                    actor_profile TEXT NOT NULL CHECK (
-                        length(trim(actor_profile)) BETWEEN 1 AND 48
-                        AND lower(actor_profile) NOT IN ('direct', 'unauth')
-                    ),
-                    cookies_json TEXT NOT NULL DEFAULT '{}',
-                    headers_json TEXT NOT NULL DEFAULT '{}',
-                    jwt_raw TEXT,
-                    expires_at TEXT,
-                    status TEXT NOT NULL DEFAULT 'valid',
-                    updated_at TEXT NOT NULL,
-                    UNIQUE (program_id, actor_profile)
-                );
-                INSERT INTO sessions__v9_program(
-                    session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
-                    jwt_raw, expires_at, status, updated_at
-                )
-                SELECT session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
-                       jwt_raw, expires_at, status, updated_at
-                FROM (
-                    SELECT s.session_id,
-                           t.program_id AS program_id,
-                           s.target_id,
-                           lower(trim(s.actor_profile)) AS actor_profile,
-                           s.cookies_json,
-                           s.headers_json,
-                           s.jwt_raw,
-                           s.expires_at,
-                           __STATUS_EXPR__ AS status,
-                           s.updated_at,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY t.program_id, lower(trim(s.actor_profile))
-                               ORDER BY s.updated_at DESC, s.session_id DESC
-                           ) AS rn
-                    FROM sessions s
-                    JOIN targets t ON t.target_id = s.target_id
-                )
-                WHERE rn = 1;
-                DROP TABLE sessions;
-                ALTER TABLE sessions__v9_program RENAME TO sessions;
-                COMMIT;
-                """.replace("__STATUS_EXPR__", status_expr)
-            )
-        except Exception:
-            self.conn.rollback()
-            raise
-        finally:
-            self.conn.execute("PRAGMA foreign_keys=ON;")
-
-    def _upgrade_actor_objects_program_scope(self) -> None:
-        """Rebuild legacy target-only `actor_objects` tables to include `program_id` backfilled from `targets`."""
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='actor_objects'").fetchone()
-        if row is None:
-            return
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(actor_objects)")}
-        if "program_id" in cols:
-            return
-        self.conn.execute("PRAGMA foreign_keys=OFF;")
-        try:
-            self.conn.executescript(
-                """
-                BEGIN IMMEDIATE;
-                CREATE TABLE actor_objects__v9_program (
-                    obj_id TEXT PRIMARY KEY,
-                    program_id TEXT NOT NULL REFERENCES programs(program_id),
-                    target_id TEXT NOT NULL REFERENCES targets(target_id),
-                    actor TEXT NOT NULL,
-                    entity_type TEXT NOT NULL,
-                    field_name TEXT NOT NULL,
-                    value TEXT NOT NULL,
-                    parent_org_id TEXT,
-                    read_verify_flow_id TEXT REFERENCES observations(flow_id),
-                    canary_token TEXT,
-                    created_at TEXT NOT NULL
-                );
-                INSERT INTO actor_objects__v9_program(
-                    obj_id, program_id, target_id, actor, entity_type, field_name, value,
-                    parent_org_id, read_verify_flow_id, canary_token, created_at
-                )
-                SELECT a.obj_id, t.program_id, a.target_id, a.actor, a.entity_type, a.field_name, a.value,
-                       a.parent_org_id, a.read_verify_flow_id, a.canary_token, a.created_at
-                FROM actor_objects a
-                JOIN targets t ON t.target_id = a.target_id;
-                DROP TABLE actor_objects;
-                ALTER TABLE actor_objects__v9_program RENAME TO actor_objects;
-                COMMIT;
-                """
-            )
-        except Exception:
-            self.conn.rollback()
-            raise
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
 
@@ -1709,12 +1323,18 @@ class HuntStore:
         total += merged_end - merged_start
         return min(end_bound - start_bound, max(0.0, total))
 
-    def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
+    def set_scout_ended(self, target_id: str, coverage_gaps: Any, *, mark_ended: bool = True) -> None:
         now = utc_now_iso()
-        self.conn.execute(
-            "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), last_audited_shas_json=commit_shas_json, coverage_gaps_json=?, updated_at=? WHERE target_id=?",
-            (now, safe_json_dumps(coverage_gaps), now, target_id),
-        )
+        if mark_ended:
+            self.conn.execute(
+                "UPDATE targets SET scout_ended_at=COALESCE(scout_ended_at, ?), last_audited_shas_json=commit_shas_json, coverage_gaps_json=?, updated_at=? WHERE target_id=?",
+                (now, safe_json_dumps(coverage_gaps), now, target_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE targets SET coverage_gaps_json=?, updated_at=? WHERE target_id=?",
+                (safe_json_dumps(coverage_gaps), now, target_id),
+            )
         self.conn.commit()
 
     def begin_scout(self, target_id: str, commit_shas: dict[str, str]) -> None:
@@ -4045,9 +3665,11 @@ class HuntStore:
 
     # --------------------------------------------------------------- sidecars
     def append_event(self, event_kind: str, payload: dict[str, Any]) -> None:
+        from hackbot.core.transport import scrub_proxy_credentials_in_data
+
         path = self.config.events_log_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"ts": utc_now_iso(), "kind": event_kind, **payload}
+        entry = {"ts": utc_now_iso(), "kind": event_kind, **scrub_proxy_credentials_in_data(payload)}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 

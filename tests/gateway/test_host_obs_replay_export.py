@@ -742,13 +742,13 @@ def test_unified_secret_redaction_on_har_and_curl_exports_and_header_grep(
     store.set_current_cand("run_fg_hdr", cid)
 
     gw = GatewayHandler(store, config=tmp_cfg, http_transport=lambda *a: {"status": 200, "headers": {}, "body": "{}"})
-    fg_leak = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "header_grep": "auth-secret-val-888"})
+    fg_leak = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "header_grep": "auth-secret-val-888"})
     assert fg_leak["ok"] is True and fg_leak["observations"] == []
-    fg_safe = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "header_grep": "visible-hdr-ok"})
+    fg_safe = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "header_grep": "visible-hdr-ok"})
     assert fg_safe["ok"] is True and [r["flow_id"] for r in fg_safe["observations"]] == ["flow_redact_all"]
-    fg_unrel = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "body_grep": "unrelated-fts-secret-marker-777"})
+    fg_unrel = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "body_grep": "unrelated-fts-secret-marker-777"})
     assert fg_unrel["ok"] is True and fg_unrel["observations"] == []
-    fg_all = gw.handle_rpc({"token": tok_fg, "op": "obs_list", "limit": 20})
+    fg_all = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "limit": 20})
     assert fg_all["ok"] is True and [r["flow_id"] for r in fg_all["observations"]] == ["flow_redact_all"]
 
     # Direct list_obs_flows with FTS5 enabled (redact_secrets=False) also intersects FTS5 candidates with scoped_flows

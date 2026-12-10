@@ -277,31 +277,23 @@ def test_scope_checker_and_workflow_canonicalize_dot_segments_and_encodings() ->
     assert not _is_self_lockout_url("/api/v1/status")
 
 
-def test_add_columns_migrates_legacy_runs_table_with_context_tokens(tmp_path: Path) -> None:
-    """Opening an existing SQLite DB whose `runs` table lacks `context_tokens` adds the column additively."""
+def test_runs_table_tracks_context_tokens(tmp_path: Path) -> None:
+    """`runs.context_tokens` defaults to 0 on fresh v8 databases and persists via update_run_sync."""
     from tests.seed import seed_run, seed_web_target
 
-    db_path = tmp_path / "legacy_runs.sqlite"
-    s0 = HuntStore(db_path)
-    seed_web_target(s0)
-    seed_run(s0, run_id="r1", role="web_deep")
-    # Simulate a pre-PR database whose `runs` table predates `context_tokens`
-    s0.conn.execute("ALTER TABLE runs DROP COLUMN context_tokens")
-    s0.conn.commit()
-    cols_before = {r[1] for r in s0.conn.execute("PRAGMA table_info(runs)").fetchall()}
-    assert "context_tokens" not in cols_before
-    s0.close()
-
-    migrated = HuntStore(db_path)
+    db_path = tmp_path / "runs_context_tokens.sqlite"
+    store = HuntStore(db_path)
     try:
-        cols = {r[1] for r in migrated.conn.execute("PRAGMA table_info(runs)").fetchall()}
+        seed_web_target(store)
+        seed_run(store, run_id="r1", role="web_deep")
+        cols = {r[1] for r in store.conn.execute("PRAGMA table_info(runs)").fetchall()}
         assert "context_tokens" in cols
-        row = migrated.get_run("r1")
+        row = store.get_run("r1")
         assert row is not None and int(row["context_tokens"]) == 0
-        migrated.update_run_sync("r1", context_tokens=4200)
-        assert int(migrated.get_run("r1")["context_tokens"]) == 4200
+        store.update_run_sync("r1", context_tokens=4200)
+        assert int(store.get_run("r1")["context_tokens"]) == 4200
     finally:
-        migrated.close()
+        store.close()
 
 
 def test_target_lockouts_merges_overlapping_intervals_and_excludes_from_budget(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

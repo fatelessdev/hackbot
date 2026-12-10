@@ -25,7 +25,13 @@ import httpx
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.flows import build_curl_command, build_har_archive, format_headers_text, load_raw_flow
+from hackbot.core.flows import (
+    build_curl_command,
+    build_har_archive,
+    format_headers_text,
+    load_raw_flow,
+    normalize_raw_flow,
+)
 from hackbot.core.models import (
     CLOSURE_FACT_KINDS,
     FACT_KINDS,
@@ -112,6 +118,18 @@ from hackbot.runtime.sessions import (
     normalize_session_credentials,
     set_session as _svc_set_session,
 )
+
+
+def read_gzipped_flow_json(flow_file_ref: str | Path) -> dict[str, Any]:
+    """Read and parse a gzipped JSON flow file from disk."""
+    fpath = Path(str(flow_file_ref))
+    if not fpath.is_file():
+        raise FileNotFoundError(f"flow file missing: {fpath}")
+    with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+        raw = json.loads(gz.read())
+    if not isinstance(raw, dict):
+        raise ValueError(f"flow file {fpath} did not contain a JSON object")
+    return raw
 
 
 _WAF_HOST_MARKERS = (
@@ -403,7 +421,7 @@ class GatewayHandler(V7Ops):
         self.store = store
         self.config = config or store.config
         # Separate fast SQLite metadata RPCs from slow rate-limited network/I/O workflows so sleeping sweeps,
-        # probes, or crawls never starve `status`, `fact_list`, `obs_*`, `candidate*`, or `verdict` calls.
+        # probes, or crawls never starve `status`, `fact`, `obs`, `candidate`, or `verdict` calls.
         # Each store write is serialized by HuntStore's RLock, and RateAndWafGuard takes its own lock.
         fast_workers = max(1, int(self.config.gateway_fast_workers))
         network_workers = max(1, int(self.config.gateway_network_workers))
@@ -435,7 +453,12 @@ class GatewayHandler(V7Ops):
             resolver=lambda *a, **kw: self.dns_resolver(*a, **kw),
             clock=clock,
         )
-        self._http_pool = GatewayHttpPool(dns_cache=self._dns_cache, allow_local_fixture_scope=allow_local_fixture_scope, clock=clock)
+        self._http_pool = GatewayHttpPool(
+            dns_cache=self._dns_cache,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
+            clock=clock,
+        )
         self._native_exec = subprocess_runner is None
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
@@ -486,6 +509,7 @@ class GatewayHandler(V7Ops):
             timeout_s=self.config.http_timeout_seconds,
             resolved_ips=resolved_ips,
             allow_local_fixture_scope=self.allow_local_fixture_scope,
+            upstream_transport=self.config.upstream_transport(),
         )
 
     def _authenticate(self, raw_token: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -551,11 +575,12 @@ class GatewayHandler(V7Ops):
         """Merge the program's required (safe-harbor) headers with the actor's stored session (cookies / JWT /
         headers). Returns ``(headers, expired_error)``; ``expired_error`` is set when the actor's session is expired.
         Caller-supplied ``extra_headers`` never override the program's required safe-harbor marks."""
+        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
         headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
         sess = self.store.get_session(target_id, actor)
         if sess:
             sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired":
+            if sess_status == "expired" and not has_auth_override:
                 return headers, f"session_expired: actor {actor!r} session is expired (refresh before retrying)"
             headers.update(safe_json_loads(sess["headers_json"], {}))
             cookies = safe_json_loads(sess["cookies_json"], {})
@@ -571,6 +596,57 @@ class GatewayHandler(V7Ops):
                 headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
                 headers[k] = v
         return headers, None
+
+    def _read_flow_json(self, flow_file_ref: Any, *, raise_on_error: bool = False) -> dict[str, Any] | None:
+        if not flow_file_ref:
+            if raise_on_error:
+                raise FileNotFoundError("flow file ref is empty")
+            return None
+        try:
+            return read_gzipped_flow_json(flow_file_ref)
+        except (OSError, ValueError):
+            if raise_on_error:
+                raise
+            return None
+
+    def _execute_paced_http(
+        self,
+        run: dict[str, Any],
+        target_id: str,
+        actor: str,
+        method: str,
+        url: str,
+        body: str | None = None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a scoped HTTP request with single-retry pacing on normal ``host_rate_limit`` spacing."""
+        res = self._execute_scoped_http(
+            run,
+            target_id,
+            actor,
+            method,
+            url,
+            body,
+            extra_headers=extra_headers,
+            follow_redirects=follow_redirects,
+        )
+        if res.get("ok") is False and res.get("error") == "host_rate_limit":
+            wait_s = float(res.get("retry_after_s") or 0.0)
+            if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
+                time.sleep(wait_s + 0.05)
+                res = self._execute_scoped_http(
+                    run,
+                    target_id,
+                    actor,
+                    method,
+                    url,
+                    body,
+                    extra_headers=extra_headers,
+                    follow_redirects=follow_redirects,
+                )
+        return res
 
     def _preflight(self, payload: Any) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         """Return ``(op, run, early_response)``; *early_response* ends the request when set."""
@@ -729,24 +805,10 @@ class GatewayHandler(V7Ops):
                 return self._op_crawl(run, payload)
             if op == "obs":
                 return self._op_obs(run, payload)
-            if op == "obs_get":
-                return self._op_obs(run, {**payload, "action": "get"})
-            if op == "obs_list":
-                return self._op_obs(run, {**payload, "action": "list"})
-            if op == "obs_jwt":
-                return self._op_obs(run, {**payload, "action": "jwt"})
             if op == "fact":
                 return self._op_fact(run, payload)
-            if op == "fact_add":
-                return self._op_fact(run, {**payload, "action": "add", "fact_kind": payload.get("kind") or payload.get("fact_kind") or "architecture", "summary": payload.get("text") or payload.get("summary") or ""})
-            if op == "fact_list":
-                return self._op_fact(run, {**payload, "action": "list"})
             if op == "obj":
                 return self._op_obj(run, payload)
-            if op == "obj_add":
-                return self._op_obj(run, {**payload, "action": "add", "canary_token": payload.get("canary") or payload.get("canary_token"), "read_verify_flow_id": payload.get("flow_id") or payload.get("read_verify_flow_id")})
-            if op == "obj_list":
-                return self._op_obj(run, {**payload, "action": "list"})
             if op == "session_list":
                 return self._op_session_list(run, payload)
             if op == "session_set":
@@ -814,26 +876,10 @@ class GatewayHandler(V7Ops):
             return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
 
         has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
-        headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
+        headers, expired_err = self.assemble_session_headers(prog, target_id, actor, extra_headers)
+        if expired_err:
+            return {"ok": False, "error": expired_err}
         sess = self.store.get_session(target_id, actor)
-        if sess:
-            sess_status = str(sess["status"]) if "status" in sess.keys() else "valid"
-            if sess_status == "expired" and not has_auth_override:
-                return {"ok": False, "error": f"session_expired: actor {actor!r} session is expired (refresh before retrying)"}
-            headers.update(safe_json_loads(sess["headers_json"], {}))
-            cookies = safe_json_loads(sess["cookies_json"], {})
-            if cookies and "Cookie" not in headers:
-                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
-            if sess["jwt_raw"] and "Authorization" not in headers:
-                headers["Authorization"] = f"Bearer {sess['jwt_raw']}"
-        if extra_headers:
-            # Case-blind, and never over the program's required headers (its safe-harbor marks).
-            required = {k.lower() for k in safe_json_loads(prog.get("required_headers_json"), {})}
-            for k, v in extra_headers.items():
-                if k.lower() in required:
-                    continue
-                headers = {hk: hv for hk, hv in headers.items() if hk.lower() != k.lower()}
-                headers[k] = v
 
         # Every hop (including the first) is DNS-checked; every redirect hop is
         # re-checked against scope, the rate/WAF guard, and the request budget.
@@ -844,7 +890,7 @@ class GatewayHandler(V7Ops):
         req_t0 = time.perf_counter()
         while True:
             resolved_ips: list[str] | None = None
-            if not self.allow_local_fixture_scope:
+            if not self.allow_local_fixture_scope and not self.config.upstream_transport().uses_remote_proxy_dns:
                 try:
                     _, _, resolved_ips = self._dns_cache.resolve_url(cur_url, allow_local_fixture_scope=False)
                 except OSError as exc:
@@ -1090,10 +1136,8 @@ class GatewayHandler(V7Ops):
             obs = self.store.get_observation(str(flow_id))
             if not obs or str(obs["target_id"]) != tid:
                 return {"ok": False, "error": f"flow {flow_id!r} not found for this target"}
-            fpath = Path(str(obs["flow_file_ref"]))
-            if fpath.exists():
-                with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-                    raw = json.loads(gz.read())
+            raw = self._read_flow_json(obs["flow_file_ref"])
+            if raw is not None:
                 url = url or str(raw.get("url") or "")
                 method = str(raw.get("method") or obs["method"] or method)
                 if req_body is None:
@@ -1139,32 +1183,16 @@ class GatewayHandler(V7Ops):
                     if low == "content-type":
                         merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
                     merged_hdrs[str(hk)] = str(hv)
-            hdrs_arg = merged_hdrs or None
-            res = self._execute_scoped_http(
+            return self._execute_paced_http(
                 run,
                 tid,
                 actor,
                 method,
                 url,
                 body_str,
-                extra_headers=hdrs_arg,
+                extra_headers=merged_hdrs or None,
                 follow_redirects=follow_redirs,
             )
-            if res.get("ok") is False and res.get("error") == "host_rate_limit":
-                wait_s = float(res.get("retry_after_s") or 0.0)
-                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
-                    time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(
-                        run,
-                        tid,
-                        actor,
-                        method,
-                        url,
-                        body_str,
-                        extra_headers=hdrs_arg,
-                        follow_redirects=follow_redirs,
-                    )
-            return res
 
         if mode in ("id_swap", "matrix", "soft404", "error-precedence", "cache-poison", "cache-deception") and not url.strip():
             return {
@@ -1343,7 +1371,7 @@ class GatewayHandler(V7Ops):
             if body is not None and not any(k.lower() == "content-type" for k in merged_hdrs):
                 if body.lstrip().startswith(("{", "[")):
                     merged_hdrs["Content-Type"] = "application/json"
-            res = self._execute_scoped_http(
+            return self._execute_paced_http(
                 run,
                 tid,
                 a,
@@ -1353,21 +1381,6 @@ class GatewayHandler(V7Ops):
                 extra_headers=merged_hdrs or None,
                 follow_redirects=False,
             )
-            if res.get("ok") is False and res.get("error") == "host_rate_limit":
-                wait_s = float(res.get("retry_after_s") or 0.0)
-                if 0.0 < wait_s <= 3.0 and self.guard.clock is time.monotonic:
-                    time.sleep(wait_s + 0.05)
-                    res = self._execute_scoped_http(
-                        run,
-                        tid,
-                        a,
-                        m,
-                        u,
-                        body,
-                        extra_headers=merged_hdrs or None,
-                        follow_redirects=False,
-                    )
-            return res
 
         resume_id = str(payload.get("resume") or "").strip() or None
 
@@ -1735,6 +1748,7 @@ class GatewayHandler(V7Ops):
             redact_secrets=redact_secrets,
             max_body=max_body,
             full=full,
+            flow_reader=self._read_flow_json,
         )
 
     @staticmethod
@@ -1937,6 +1951,7 @@ class GatewayHandler(V7Ops):
             redact_secrets=redact_secrets,
             max_body_chars=self._OBS_MAX_BODY_CHARS,
             scoped_flows=scoped_flows,
+            flow_reader=self._read_flow_json,
         )
 
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -2147,6 +2162,7 @@ class GatewayHandler(V7Ops):
             merge=bool(payload.get("merge", False)),
             run_id=str(run["run_id"]),
             clear_streak_cb=self._clear_actor_streak,
+            flow_loader=lambda ref: self._read_flow_json(ref, raise_on_error=True),
         )
 
     def _op_session_check(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -2469,6 +2485,7 @@ def read_obs_flow(
     redact_secrets: bool = False,
     max_body: int | None = None,
     full: bool = False,
+    flow_reader: Callable[[Any], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Read a captured observation and its flow payload from HuntStore + `flows/*.json.gz`."""
     row = store.get_observation(fid)
@@ -2483,7 +2500,11 @@ def read_obs_flow(
     actual_body_len: Any = obs_dict.get("body_len")
     truncated = False
 
-    raw = load_raw_flow(obs_dict.get("flow_file_ref"))
+    raw = (
+        normalize_raw_flow(flow_reader(obs_dict.get("flow_file_ref")))
+        if flow_reader is not None
+        else load_raw_flow(obs_dict.get("flow_file_ref"))
+    )
     if raw:
         raw_req_str = raw.get("request_body")
         raw_resp_str = str(raw.get("response_body") or "")
@@ -2676,6 +2697,7 @@ def list_obs_flows(
     redact_secrets: bool = False,
     max_body_chars: int | None = None,
     scoped_flows: set[str] | None = None,
+    flow_reader: Callable[[Any], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """List/search observations for *tid* with FTS5-backed `--header-grep` and `--body-grep` (no 1,500 cap)."""
     limit = max(1, min(int(payload.get("limit", 50)), 200))
@@ -2777,14 +2799,18 @@ def list_obs_flows(
         if header_fn or body_fn:
             scanned_bodies += 1
             fid = str(d_full.get("flow_id") or "")
-            fts_row = None if redact_secrets else store.get_observation_fts(fid)
+            fts_row = None if (redact_secrets or flow_reader is not None) else store.get_observation_fts(fid)
             if fts_row is not None:
                 req_h = str(fts_row["req_headers"] or "")
                 resp_h = str(fts_row["resp_headers"] or "")
                 req_b = str(fts_row["req_body"] or "")
                 resp_b = str(fts_row["resp_body"] or "")
             else:
-                raw = load_raw_flow(d_full.get("flow_file_ref"))
+                raw = (
+                    normalize_raw_flow(flow_reader(d_full.get("flow_file_ref")))
+                    if flow_reader is not None
+                    else load_raw_flow(d_full.get("flow_file_ref"))
+                )
                 req_hdr_map = dict(raw.get("request_headers") or {})
                 resp_hdr_map = dict(raw.get("response_headers") or {})
                 req_ct = header_get(req_hdr_map, "content-type")
