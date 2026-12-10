@@ -6,7 +6,7 @@ and `agent-browser` with `HTTP_PROXY` / `HTTPS_PROXY` + `SSL_CERT_FILE` pointing
 
 Transparently enforces all 5 security & integrity invariants on every HTTP, HTTPS (`CONNECT`),
 redirect hop, and WebSocket upgrade:
-1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash)` (blocks out-of-scope hosts/paths
+1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash, anti_ai_status=...)` (blocks out-of-scope hosts/paths
    AND self-lockout paths like `/logout*` with HTTP 403 JSON).
 2. Per-host `<= 0.8 RPS` pacing + `RateAndWafGuard` 900s WAF freeze (returns HTTP 429 + Retry-After).
 3. Auto-injected `programs.required_headers_json` (e.g. `X-YesWeHack`) + optional `X-HB-Actor`
@@ -56,7 +56,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from hackbot.core.models import Observation
+from hackbot.core.models import Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
@@ -655,7 +655,7 @@ class WebScopeProxy:
             prog = self.store.get_program(str(self.target["program_id"]))
             cur_status = str(prog["anti_ai_status"]).strip().lower() if prog else "unknown"
             self.checker.anti_ai_status = cur_status
-            if cur_status not in ("allowed", "restricted"):
+            if not is_anti_ai_eligible(cur_status):
                 self.store.append_event(
                     "anti_ai_denied",
                     {

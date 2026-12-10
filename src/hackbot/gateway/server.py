@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - depends on the host install
     CurlAsyncSession = None  # type: ignore[assignment,misc]
 
 from hackbot.core.config import HackbotConfig, get_config
-from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, normalize_fact_kind
+from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
@@ -606,7 +606,7 @@ class GatewayHandler(V7Ops):
             return None
         p = self.store.get_program(str(t["program_id"]))
         cur_status = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
-        if cur_status not in ("allowed", "restricted"):
+        if not is_anti_ai_eligible(cur_status):
             log.warning(
                 "anti_ai_denied run=%s target=%s op=%s status=%s",
                 run["run_id"],

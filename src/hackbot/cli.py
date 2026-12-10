@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from hackbot.core.config import SEMGREP_RULESETS, HackbotConfig, get_config
-from hackbot.core.models import FACT_KINDS, normalize_fact_kind
+from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kind
 from hackbot.core.util import safe_json_dumps
 
 
@@ -1115,7 +1115,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
     vp = hq_sub.add_parser("verify-policy", help="Record operator-verified Anti-AI policy status for a web target")
     vp.add_argument("id", help="Registered web target id (e.g. tgt_acme)")
-    vp.add_argument("--status", required=True, choices=("allowed", "restricted", "prohibited", "unknown"))
+    vp.add_argument("--status", required=True, choices=ANTI_AI_STATUSES)
     vp.add_argument("--policy-file", default=None, help="Path to full program policy text file")
     vp.add_argument("--policy-text", default=None, help="Inline program policy text")
 

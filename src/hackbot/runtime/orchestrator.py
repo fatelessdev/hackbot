@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.paths import notes_path, work_path
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
@@ -354,7 +355,7 @@ class Orchestrator:
                 if not getattr(self.cfg, "allow_local_fixture_scope", False):
                     prog = self.store.get_program(str(t["program_id"]))
                     anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
-                    if anti_ai not in ("allowed", "restricted"):
+                    if not is_anti_ai_eligible(anti_ai):
                         self.store.append_event(
                             "anti_ai_denied",
                             {

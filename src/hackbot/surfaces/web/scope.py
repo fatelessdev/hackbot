@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from hackbot.core.models import is_anti_ai_eligible
 from hackbot.core.util import compute_scope_hash
 
 METADATA_BLOCKED_HOSTS: tuple[str, ...] = (
@@ -51,16 +52,6 @@ PLATFORM_ALIAS_DOMAINS: dict[str, str] = {
     "yeswehack": "yeswehack.ninja",
     "intigriti": "intigriti.me",
 }
-
-ELIGIBLE_ANTI_AI_STATUSES: frozenset[str] = frozenset({"allowed", "restricted"})
-
-
-def is_anti_ai_eligible(status: str | None, *, allow_local_fixture: bool = False) -> bool:
-    """Return True only when local fixture mode is enabled or program anti_ai_status is explicitly eligible."""
-    if allow_local_fixture:
-        return True
-    return str(status or "unknown").strip().lower() in ELIGIBLE_ANTI_AI_STATUSES
-
 
 @dataclass(slots=True)
 class ScopeDecision:

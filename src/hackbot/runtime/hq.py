@@ -16,7 +16,7 @@ from typing import Any
 from hackbot.core.config import HackbotConfig
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.runtime.gate import PLATFORMS, Filer
-from hackbot.core.models import Fact, Program, Target
+from hackbot.core.models import ANTI_AI_STATUSES, Fact, Program, Target, is_anti_ai_eligible
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
 from hackbot.core.util import compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
 
@@ -538,7 +538,7 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
     if on and str(t["surface_type"]) in ("web", "mobile") and not getattr(cfg, "allow_local_fixture_scope", False):
         p = store.get_program(str(t["program_id"]))
         anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
-        if anti_ai not in ("allowed", "restricted"):
+        if not is_anti_ai_eligible(anti_ai):
             store.set_target_status(target_id, "paused")
             store.append_event(
                 "anti_ai_denied",
@@ -576,7 +576,7 @@ def verify_web_policy(
     if p is None:
         raise KeyError(f"program for {target_id} not found")
     clean_status = str(status or "").strip().lower()
-    if clean_status not in ("allowed", "restricted", "prohibited", "unknown"):
+    if clean_status not in ANTI_AI_STATUSES:
         raise ValueError(f"invalid anti_ai_status {status!r}; expected one of: allowed, restricted, prohibited, unknown")
     if policy_file is not None and policy_text is not None and policy_text != "":
         raise ValueError("pass either --policy-file or --policy-text, not both")
@@ -598,10 +598,10 @@ def verify_web_policy(
     store.conn.commit()
 
     new_target_status = str(t["status"])
-    if clean_status in ("allowed", "restricted") and new_target_status == "paused":
+    if is_anti_ai_eligible(clean_status) and new_target_status == "paused":
         store.set_target_status(target_id, "queued")
         new_target_status = "queued"
-    elif clean_status in ("prohibited", "unknown") and new_target_status not in ("paused", "done"):
+    elif not is_anti_ai_eligible(clean_status) and new_target_status not in ("paused", "done"):
         store.set_target_status(target_id, "paused")
         new_target_status = "paused"
         hunting = [x for x in read_settings(cfg)["hunting"] if x != target_id]

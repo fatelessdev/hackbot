@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
-from hackbot.core.models import Observation
+from hackbot.core.models import Observation, is_anti_ai_eligible
 from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.gateway import hostexec
 from hackbot.surfaces.web import html_forms, js_intel
@@ -589,7 +589,7 @@ def collect_live_stage0(
     if os.environ.get("HACKBOT_STAGE0_OFFLINE") == "1":
         enable_network = False
 
-    if enable_network and not allow_local_fixture_scope and anti_ai_status not in ("allowed", "restricted"):
+    if enable_network and not is_anti_ai_eligible(anti_ai_status, allow_local_fixture=allow_local_fixture_scope):
         store.append_event(
             "anti_ai_denied",
             {

@@ -10,14 +10,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hackbot.core import cvss
-from hackbot.core.models import Fact
+from hackbot.core.models import Fact, is_anti_ai_eligible
 from hackbot.core.paths import notes_path
 from hackbot.core.redact import redact_body_text, redact_text
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
-from hackbot.surfaces.web.scope import is_anti_ai_eligible
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
