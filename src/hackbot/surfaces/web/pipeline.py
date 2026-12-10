@@ -669,6 +669,41 @@ def close_idle_final_gate_if_drained(
     return True
 
 
+def advance_web_verification(
+    orch: Any,
+    target_id: str,
+    *,
+    producers_done: bool,
+    label: str = "",
+    meta: dict[str, Any] | None = None,
+) -> bool:
+    """Unified web verification & target completion coordinator.
+
+    Dispatches fresh `final_gate` sessions for `tiebreak` candidates, closes idle `final_gate` runs
+    once all upstream producers are done, and delegates final target completion to `pipeline.complete_target`.
+    """
+    from hackbot.surfaces.registry import driver_for
+
+    store: HuntStore = orch.store
+    cands = store.list_candidates(target_id)
+    tiebreaks = sorted(
+        [c for c in cands if str(c["status"]) == "tiebreak"],
+        key=lambda c: candidate_priority_key(store, c),
+    )
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks, label=label)
+    if not close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
+        return False
+    end_run = (lambda r: orch.outbox.append(("end", str(r["run_id"]), ""))) if hasattr(orch, "outbox") else None
+    return pipeline.complete_target(
+        store,
+        driver_for("web"),
+        orch.cfg,
+        target_id,
+        meta=meta,
+        end_run=end_run,
+    )
+
+
 def settled_target_ledger(store: HuntStore, target_id: str) -> list[dict[str, Any]]:
     """Build structured Settled Target Ledger items for Pass B Chainer (`implementation.md §3.5`).
     Strictly excludes any dropped/unproved candidate whose latest verdict has `primitive_summary IS NULL`
@@ -964,13 +999,12 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
             store.set_current_cand(str(ver_live["run_id"]), cid)
             orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
 
-    # 3. Lazily spawn a Fresh Neon final_gate session per tiebreak candidate (zero cross-candidate context leakage)
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
-
-    # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
+    # 3 & 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile),
+    # then advance unified verification & target completion via `advance_web_verification`.
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
     has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
+    producers_done = False
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is not None:
@@ -979,12 +1013,9 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
         if should_spawn_chainer(store, cfg, target_id):
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
-        elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):
-            store.set_target_status(target_id, "done")
-            store.append_event("target_done", {"target_id": target_id})
+        else:
+            producers_done = True
     elif not stage1_live and not pass_a_pending and has_chainer:
-        chainer_done = store.live_run(target_id, "chainer") is None
-        if close_idle_final_gate_if_drained(orch, target_id, producers_done=chainer_done, tiebreaks=tiebreaks):
-            if str(t["status"]) != "done":
-                store.set_target_status(target_id, "done")
-                store.append_event("target_done", {"target_id": target_id})
+        producers_done = store.live_run(target_id, "chainer") is None
+
+    advance_web_verification(orch, target_id, producers_done=producers_done)

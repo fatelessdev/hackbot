@@ -946,6 +946,23 @@
 
 ---
 
+## Turn 68 — Expand `SurfaceDriver` Lifecycle Contract, Offload Blocking Flow Scans & Unify Target Completion
+- **Primary Evidence:**
+  1. `src/hackbot/runtime/` (`orchestrator.py`, `runner.py`, `prompts.py`, `hq.py`, `gate.py`) bypassed `SurfaceDriver` with 27+ dynamic `load_surface_module(...)` calls and hardcoded `WEB_SURFACES` / `SOURCE_SURFACES` / `("web", "mobile")` tuple branches.
+  2. Queueing a `surface_type="mobile"` target raised an unhandled `KeyError` in `Orchestrator.start_targets()`, and launching a web run with `shared_folder=""` and non-empty program `policy_text` raised `TypeError`.
+  3. Synchronous `gzip.open` flow scans inside `prepare_final_gate_candidate` (up to 1,200 flows) and `WebSurfaceDriver.prepare` ran directly on the `Orchestrator` asyncio event loop thread.
+  4. Target completion logic (`target_done` emission + draining active roles) was duplicated across `runtime/pipeline.py`, `surfaces/web/pipeline.py`, `variants/solo.py`, and `variants/relay.py`.
+- **Changes Applied (Zero Shims, Full Boundary Isolation):**
+  1. **Expanded `SurfaceDriver` Lifecycle Contract (`surfaces/base.py`, `surfaces/registry.py`, `surfaces/code/driver.py`, `surfaces/web/driver.py`):** Added lifecycle, launch-spec, candidate-assignment, runtime-health, cleanup, steering, prompt-doc, target-registration, and submitter hooks to `SurfaceDriver`; added `has_driver()` and deleted `load_surface_module` from `surfaces/registry.py`; preserved `WebSurfaceDriver.surface_types == ("web",)`.
+  2. **Pure Driver Dispatch & Worker-Thread Offloading (`runtime/orchestrator.py`, `runtime/runner.py`, `runtime/prompts.py`, `runtime/hq.py`, `runtime/gate.py`):** Removed all `load_surface_module`, `WEB_SURFACES`, `SOURCE_SURFACES`, and hardcoded surface tuple branches from `runtime/`; offloaded `start_target`, `dispatch_target`, `prepare_candidate_assignment`, and `sync_role_cache` via `asyncio.to_thread`; paused unsupported surfaces (`mobile`) cleanly instead of raising `KeyError`; resolved empty `shared_folder` safely to `cfg.work_dir / target_id / "shared"`.
+  3. **Unified Target Completion & Verification Coordinator (`runtime/pipeline.py`, `surfaces/web/pipeline.py`, `variants/solo.py`, `variants/relay.py`):** Added `complete_target()` in `runtime/pipeline.py` and `advance_web_verification()` in `surfaces/web/pipeline.py`, removing duplicated completion and `final_gate` drain logic across `solo`, `relay`, and `template-1`.
+  4. **AST Boundary & Offline Regression Gates (`tests/test_architecture_boundaries.py`, `tests/runtime/test_surface_driver_lifecycle.py`):** Added AST checks forbidding `load_surface_module`, `WEB_SURFACES`, `SOURCE_SURFACES`, and hardcoded surface tuples in `src/hackbot/runtime/`, plus deterministic offline tests covering 1,200-flow non-blocking event-loop responsiveness (< 50 ms max heartbeat gap), `mobile` surface pause safety, empty `shared_folder` policy writing, and unified `solo`/`relay`/`template-1` completion.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) Zero `load_surface_module`, `WEB_SURFACES`, or `SOURCE_SURFACES` matches anywhere in `src/`; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/runtime/test_surface_driver_lifecycle.py`, and full offline pytest suites pass; (3) frozen `docs/specs/prompts.md` and v7 code skills remain untouched.
+  - **FAIL:** Any red test, any `load_surface_module` / surface-tuple leak in `src/hackbot/runtime/`, any event-loop heartbeat gap `>= 50 ms` during 1,200-flow dispatch, or any edit to frozen zones.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

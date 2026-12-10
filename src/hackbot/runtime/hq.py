@@ -15,9 +15,9 @@ from typing import Any
 
 from hackbot.core.config import HackbotConfig
 from hackbot.runtime.gate import PLATFORMS, Filer
-from hackbot.core.models import Fact, Program, Target
+from hackbot.core.models import Fact
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
-from hackbot.core.util import compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
 
 NOTE = OPERATOR_NOTE
 ROLES = {
@@ -544,30 +544,9 @@ def start_loop() -> dict[str, Any]:
 
 def add_target(store: HuntStore, cfg: HackbotConfig, repo: Path, name: str) -> dict[str, Any]:
     """A local source folder (one repository or several) as a target, not hunted until the person starts it."""
-    repo = repo.expanduser().resolve()
-    name = "-".join(name.split()) or repo.name
-    if not repo.is_dir():
-        raise ValueError(f"{repo} isn't a folder")
-    tid, pid = f"tgt_{name}", f"prg_{name}"
-    if store.get_target(tid):
-        raise ValueError(f"{name} is already a target")
-    scope = {"include": [], "exclude": [], "blocked_paths": []}
-    now = utc_now_iso()
-    web3 = (repo / "foundry.toml").is_file()
-    store.upsert_program(Program(program_id=pid, platform="oss", handle=name, scope_json=json.dumps(scope, sort_keys=True), approved_scope_hash=compute_scope_hash(scope), approved_by="operator", updated_at=now))
-    store.upsert_target(Target(target_id=tid, program_id=pid, campaign_mode="bounty_ev", surface_type="web3" if web3 else "code", source_path=str(repo),
-                               shared_folder=str(cfg.work_dir / tid / "shared"), ev_score=OPERATOR_EV, updated_at=now))
-    from hackbot.surfaces.registry import load_surface_module
-    submodules = load_surface_module("code", "submodules")
-    workcopy = load_surface_module("code", "workcopy")
+    from hackbot.surfaces.registry import driver_for
 
-    # Work folders are copies of this folder, so its submodules are filled here, once.
-    filled = submodules.init_submodules(repo)
-    _mark(store, "You added a target", target_id=tid, submodules=filled)
-    out: dict[str, Any] = {"ok": True, "target": tid, "submodules": filled}
-    if not workcopy.repos(repo):
-        out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
-    return out
+    return driver_for("code").register_target(store, cfg, repo=repo, name=name, operator_ev=OPERATOR_EV)
 
 
 def add_web_target(
@@ -588,87 +567,22 @@ def add_web_target(
     allow_prohibited: bool = False,
 ) -> dict[str, Any]:
     """Register a live web target (either from the synced bounty-targets-data catalog or manual scope)."""
-    from hackbot.surfaces.registry import load_surface_module
+    from hackbot.surfaces.registry import driver_for
 
-    intake = load_surface_module("web", "intake")
-    in_scope = [u.strip() for u in (urls or []) if u.strip()]
-    out_scope = [e.strip() for e in (excludes or []) if e.strip()]
-    stale_warning: str | None = None
-
-    if from_catalog:
-        stale, age_h = intake.catalog_staleness(cfg)
-        if stale:
-            stale_warning = f"catalog is stale ({age_h}h old; run `hb intake sync`)"
-        entry = intake.find_catalog_program(cfg, from_catalog, platform=platform if platform != "other" else None)
-        if entry is None:
-            raise ValueError(f"program {from_catalog!r} not found in local catalog (run `hb intake sync`)")
-        platform = str(entry["platform"])
-        handle = str(entry["handle"])
-        in_scope = in_scope or list(entry.get("in_scope") or [])
-        out_scope = out_scope or list(entry.get("out_of_scope") or [])
-        policy_text = policy_text or str(entry.get("policy_text") or "")
-
-    clean_handle = "-".join((name or handle or "").split()).strip()
-    if not clean_handle:
-        raise ValueError("add-web requires --from-catalog <handle> or --handle <name>")
-    if not in_scope:
-        raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
-
-    anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
-    if anti_ai == "prohibited" and not allow_prohibited:
-        raise ValueError(
-            f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
-        )
-
-    tid = f"tgt_{clean_handle}"
-    pid = f"prg_{clean_handle}"
-    if store.get_target(tid):
-        raise ValueError(f"{clean_handle} is already a target")
-    scope: dict[str, Any] = {"include": in_scope, "exclude": out_scope, "blocked_paths": []}
-    if allow_self_lockout:
-        scope["allow_self_lockout_paths"] = True
-    clean_rps = max(0.05, min(10.0, float(max_rps)))
-    now = utc_now_iso()
-    db_mode = "signal_bootstrap" if campaign_mode == "vdp" else "bounty_ev"
-    db_plat = platform if platform in ("yeswehack", "intigriti", "hackerone", "bugcrowd", "oss", "local") else "oss"
-    store.upsert_program(
-        Program(
-            program_id=pid,
-            platform=db_plat,  # type: ignore[arg-type]
-            handle=clean_handle,
-            max_rps=clean_rps,
-            scope_json=json.dumps(scope, sort_keys=True),
-            approved_scope_hash=compute_scope_hash(scope),
-            approved_by="operator",
-            required_headers_json=json.dumps(headers or {}, sort_keys=True),
-            anti_ai_status=anti_ai,
-            policy_text=policy_text,
-            updated_at=now,
-        )
+    return driver_for("web").register_target(
+        store,
+        cfg,
+        from_catalog=from_catalog,
+        platform=platform,
+        handle=handle,
+        urls=urls,
+        excludes=excludes,
+        headers=headers,
+        name=name,
+        policy_text=policy_text,
+        campaign_mode=campaign_mode,
+        max_rps=max_rps,
+        allow_self_lockout=allow_self_lockout,
+        allow_prohibited=allow_prohibited,
+        operator_ev=OPERATOR_EV,
     )
-    store.upsert_target(
-        Target(
-            target_id=tid,
-            program_id=pid,
-            campaign_mode=db_mode,
-            surface_type="web",
-            source_path="",
-            shared_folder=str(cfg.work_dir / tid / "shared"),
-            ev_score=OPERATOR_EV,
-            updated_at=now,
-        )
-    )
-    _mark(store, "You added a web target", target_id=tid, platform=db_plat, anti_ai_status=anti_ai)
-    out: dict[str, Any] = {
-        "ok": True,
-        "target": tid,
-        "program": pid,
-        "platform": db_plat,
-        "anti_ai_status": anti_ai,
-        "in_scope_count": len(in_scope),
-    }
-    if stale_warning:
-        out["warning"] = stale_warning
-    elif anti_ai in ("unknown", "restricted"):
-        out["warning"] = f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
-    return out

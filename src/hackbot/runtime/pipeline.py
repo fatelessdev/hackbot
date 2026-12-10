@@ -14,7 +14,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from hackbot.core.models import severity_floor
 from hackbot.core.redact import redact_text
@@ -353,6 +353,34 @@ class Folders(Protocol):
     def remove(self, target_id: str) -> None: ...
 
 
+COMPLETION_ROLES = ("prover", "checker", "tiebreaker", "verifier", "jury", "final_gate")
+
+
+def complete_target(
+    store: HuntStore,
+    driver: Any,
+    cfg: Any,
+    target_id: str,
+    *,
+    meta: dict[str, Any] | None = None,
+    end_run: Callable[[sqlite3.Row], None] | None = None,
+) -> bool:
+    """Close drained verifier/agent runs, remove transient workcopies, set target status `done`, and emit one `target_done` event."""
+    t = store.get_target(target_id)
+    if t is None or str(t["status"]) == "done":
+        return False
+    for role in COMPLETION_ROLES:
+        for run in store.list_runs(target_id=target_id, role=role, status="running"):
+            if end_run is not None:
+                end_run(run)
+            store.update_run_status(str(run["run_id"]), "ended", ended=True)
+    if driver is not None:
+        driver.remove_workcopies(cfg, target_id)
+    store.set_target_status(target_id, "done")
+    store.append_event("target_done", {"target_id": target_id, **(meta or {})})
+    return True
+
+
 class Pipeline:
     def __init__(self, store: HuntStore, agents: Agents, folders: Folders, *, log: Callable[[str], None] | None = None) -> None:
         self.store = store
@@ -463,13 +491,8 @@ class Pipeline:
         return True
 
     def _finish(self, target_id: str) -> None:
-        for role in ("prover", "checker", "tiebreaker"):
-            for run in self.store.list_runs(target_id=target_id, role=role, status="running"):
-                self.agents.end(run)
-                self.store.update_run_status(run["run_id"], "ended", ended=True)
+        complete_target(self.store, None, None, target_id, end_run=self.agents.end)
         self.folders.remove(target_id)
-        self.store.set_target_status(target_id, "done")
-        self.store.append_event("target_done", {"target_id": target_id})
         self.log(f"{target_id}: done")
 
 

@@ -592,7 +592,8 @@ def test_orchestrator_async_session_id_telemetry_and_multipath_410_dead_target_b
                 unreliable=0,
             )
         )
-    asyncio.run(orch._maybe_steer_web_hunter(run, now=now_ts))
+    from hackbot.surfaces.registry import driver_for
+    asyncio.run(driver_for("web").maybe_steer_run(orch, run, now=now_ts))
     refreshed = store.get_run("run_rot_1")
     assert refreshed is not None and refreshed["session_id"] == "sess_async_1"
     assert orch._droid_session_context_tokens(refreshed) == 115_000
@@ -620,7 +621,7 @@ def test_orchestrator_async_session_id_telemetry_and_multipath_410_dead_target_b
                 unreliable=0,
             )
         )
-    asyncio.run(orch._maybe_steer_web_hunter(refreshed, now=now_ts + 10.0))
+    asyncio.run(driver_for("web").maybe_steer_run(orch, refreshed, now=now_ts + 10.0))
     assert store.get_target("tgt_rot")["status"] == "paused"
     assert len(ipc.commands) == 1 and ipc.commands[0][1]["kind"] == "steer"
     assert "410 Gone" in ipc.commands[0][1]["prompt"]

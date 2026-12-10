@@ -448,7 +448,7 @@ def build_relay_first_message(
     if role != "web_deep":
         return None
 
-    shared = Path(str(target["shared_folder"]))
+    shared = Path(str(target["shared_folder"])) if target["shared_folder"] else (cfg.work_dir / str(target["target_id"]) / "shared")
     state = load_relay_state(shared)
     wave = int(state.get("current_wave") or 1)
     rid = str(run["run_id"])
@@ -506,18 +506,14 @@ def dispatch_relay_target(
     t = store.get_target(target_id)
     if t is None:
         return
-    shared = Path(str(t["shared_folder"]))
+    shared = Path(str(t["shared_folder"])) if t["shared_folder"] else (cfg.work_dir / target_id / "shared")
     state = load_relay_state(shared)
 
-    cands = store.list_candidates(target_id)
-    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
-
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
-
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="relay")
+    from hackbot.surfaces.web.pipeline import advance_web_verification
 
     analyst_live = store.live_run(target_id, "web_broad")
     if analyst_live is not None:
+        advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
     max_waves = max(1, int(getattr(cfg, "relay_max_waves", 2)))
@@ -544,6 +540,7 @@ def dispatch_relay_target(
             remaining_m=remaining_m,
             budget_m=budget_m,
         )
+        advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
     if deep_live is not None and current_wave < max_waves and budget_m > 0 and remaining_m >= min_w2_m:
@@ -569,6 +566,7 @@ def dispatch_relay_target(
                 remaining_m=remaining_m,
                 budget_m=budget_m,
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
         if is_stalled and elapsed_m >= budget_m * soft_share and state.get("wrapup_sent_for_run") != rid:
             state["wrapup_sent_for_run"] = rid
@@ -584,6 +582,7 @@ def dispatch_relay_target(
                 "relay_wrapup_nudge",
                 {"target_id": target_id, "wave": current_wave, "run_id": rid, "elapsed_m": elapsed_m},
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
 
     if deep_live is None and current_wave >= 1:
@@ -603,6 +602,7 @@ def dispatch_relay_target(
                 remaining_m=remaining_m,
                 budget_m=budget_m,
             )
+            advance_web_verification(orch, target_id, producers_done=False, label="relay")
             return
 
     runs = store.list_runs(target_id=target_id)
@@ -613,10 +613,10 @@ def dispatch_relay_target(
         and has_done_deep
         and (current_wave >= max_waves or (budget_m > 0 and remaining_m < min_w2_m))
     )
-    if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
-        if str(t["status"]) != "done":
-            store.set_target_status(target_id, "done")
-            store.append_event(
-                "target_done",
-                {"target_id": target_id, "variant": "var-08-relay", "waves_completed": current_wave},
-            )
+    advance_web_verification(
+        orch,
+        target_id,
+        producers_done=producers_done,
+        label="relay",
+        meta={"variant": "var-08-relay", "waves_completed": current_wave},
+    )

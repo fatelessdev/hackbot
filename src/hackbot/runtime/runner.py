@@ -14,9 +14,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hackbot.core.paths import notes_path, program_of, run_token_file, work_path
+from hackbot.core.paths import notes_path, run_token_file, work_path
 from hackbot.runtime import prompts
-from hackbot.surfaces.registry import driver_for, load_surface_module
+from hackbot.surfaces.registry import driver_for
 from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
 from hackbot.runtime.ipc import (
     DEFAULT_SANDBOX_LEVEL,
@@ -165,8 +165,9 @@ class Launcher:
         """Starts the run's session with its first message; returns the chat id."""
         t = self.store.get_target(str(run["target_id"]))
         role, tid = str(run["role"]), str(run["target_id"])
+        drv = driver_for(str(t["surface_type"]))
         brief = self.store.compile_target_brief(tid)
-        shared = Path(str(t["shared_folder"]))
+        shared = Path(str(t["shared_folder"])) if t["shared_folder"] else (self.cfg.work_dir / tid / "shared")
         title = f"[Hackbot] {TITLES[role]} {tid}"
         reasoning = self.cfg.reasoning_for(role)
         if role == "scout_lead":
@@ -182,7 +183,7 @@ class Launcher:
                 allow_subagents=False,  # its subagents are workstream agents (spawn-agent), not Task
                 allowed_skills=prompts.skills_for(role),
                 hb_cap_token=token,
-                hb_sandbox=driver_for(str(t["surface_type"])).role_sandbox(self.cfg, self.store, tid, role),
+                hb_sandbox=drv.role_sandbox(self.cfg, self.store, tid, role),
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
             opts["droidSession"]["hbPreCompactHook"] = {"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S}
@@ -205,8 +206,7 @@ class Launcher:
             # The gateway tells the lead from its subagents by this id, so it must be known before the lead's first call.
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=str(res.get("sessionId") or "") or None, session_title=title)
         elif on_host(str(run["harness"])):
-            is_web = str(t["surface_type"]) in ("web", "mobile")
-            work = None if is_web else work_path(self.cfg, tid, role)
+            work = work_path(self.cfg, tid, role) if drv.uses_workcopy else None
             notes = notes_path(self.cfg, tid, role)
             if work is not None:
                 work.mkdir(parents=True, exist_ok=True)
@@ -216,13 +216,14 @@ class Launcher:
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 inline_skills=True,
             )
-            if role == "final_gate" and is_web and run["current_cand_id"] is not None:
+            if run["current_cand_id"] is not None:
                 cand = self.store.get_candidate(int(run["current_cand_id"]))
                 if cand is not None:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                        self.store, self.cfg, tid, cand, run
+                    assignment = await asyncio.to_thread(
+                        drv.prepare_candidate_assignment, self.store, self.cfg, tid, cand, run
                     )
+                    if assignment:
+                        text += "\n\n---\n## Assigned Candidate\n" + assignment
             host_cwd = str(token_file(self.cfg, tid, role, str(run["run_id"])).parent)
             res = await self.ipc.create_chat(
                 None, host_cwd, str(run["harness"]), str(run["model_id"]), None, text,
@@ -232,91 +233,46 @@ class Launcher:
             session_id = str(res.get("sessionId") or res.get("harnessSessionId") or "") or None
             self.store.set_run_session(str(run["run_id"]), chat_id=chat_id or None, session_id=session_id, session_title=title)
         else:
-            is_web = str(t["surface_type"]) in ("web", "mobile")
-            work = None if is_web else work_path(self.cfg, tid, role)
+            work = work_path(self.cfg, tid, role) if drv.uses_workcopy else None
             notes = notes_path(self.cfg, tid, role)
             if work is not None:
                 work.mkdir(parents=True, exist_ok=True)  # agent 4 may start long after `prepare`, after the folders went
             (notes / "scratch").mkdir(parents=True, exist_ok=True)
-            text = prompts.first_message(
+            base_text = prompts.first_message(
                 self.cfg, role=role, run_id=str(run["run_id"]), target=t, brief=brief, work_path=work, notes_path=notes,
                 script_mode=str(run["script_mode"]),
                 inline_skills=(role == "final_gate"),
             )
-            role_opts: dict[str, Any] = {}
-            if str(t["surface_type"]) in ("web", "mobile"):
-                web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "variant_first_message"):
-                    custom = web_pipe.variant_first_message(
-                        self.cfg, self.store, run=run, target=t, base_text=text, work_path=work, notes_path=notes,
+            spec = drv.build_launch_spec(self.cfg, self.store, run, t, base_text, work, notes)
+            text = str(spec["text"])
+            sandbox = dict(spec["sandbox"])
+            role_opts = dict(spec.get("role_options") or {})
+            if run["current_cand_id"] is not None:
+                cand = self.store.get_candidate(int(run["current_cand_id"]))
+                if cand is not None:
+                    assignment = await asyncio.to_thread(
+                        drv.prepare_candidate_assignment, self.store, self.cfg, tid, cand, run
                     )
-                    if custom:
-                        text = custom
-                if hasattr(web_pipe, "variant_role_options"):
-                    role_opts = dict(web_pipe.variant_role_options(self.cfg, self.store, run=run, target=t) or {})
-                if role == "final_gate" and run["current_cand_id"] is not None:
-                    cand = self.store.get_candidate(int(run["current_cand_id"]))
-                    if cand is not None:
-                        text += "\n\n---\n## Assigned Candidate\n" + web_pipe.prepare_final_gate_candidate(
-                            self.store, self.cfg, tid, cand, run
-                        )
-                prog = self.store.get_program(str(t["program_id"]))
-                pol = str(prog["policy_text"] or "").strip() if prog else ""
-                if pol and "## Program Rules & Engagement Policy" not in text:
-                    web_drv = load_surface_module("web", "driver")
-                    shared_dir = Path(str(t["shared_folder"])) if t["shared_folder"] else (work / "shared")
-                    policy_file = shared_dir / "program-policy.md"
-                    if shared_dir.is_dir() and not policy_file.is_file():
-                        policy_file.write_text(pol + ("\n" if not pol.endswith("\n") else ""), encoding="utf-8")
-                    text += "\n\n---\n## Program Rules & Engagement Policy\n" + web_drv.format_inline_policy(
-                        pol, policy_file=policy_file if policy_file.is_file() else None
-                    )
-            drv = driver_for(str(t["surface_type"]))
-            sandbox = drv.role_sandbox(self.cfg, self.store, tid, role)
-            if role_opts.get("allow_live_web_tools") is False:
-                # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
-                sandbox["allowNetwork"] = False
-                sandbox.pop("proxyUrl", None)
-                sandbox.pop("proxyCaFile", None)
-            elif sandbox.get("allowNetwork") and str(t["surface_type"]) in ("web", "mobile") and sandbox.get("proxyUrl"):
-                prog = self.store.get_program(str(t["program_id"]))
-                eff_rps = self.cfg.effective_host_rps(float(prog["max_rps"]) if prog else self.cfg.max_rps_per_host)
-                text += (
-                    "\n\n---\n"
-                    "## Native Web Network via Local Transparent Scope Proxy\n"
-                    "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
-                    "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
-                    "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
-                    "- **Multi-actor sessions (works inside your sandbox):** Register as many distinct named test accounts as needed via "
-                    "`hb session set <actor> --cookies-json '{\"session\":\"...\"}'` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
-                    "then pass `-H 'X-HB-Actor: <actor>'` or `-H 'X-HB-Actor: unauth'`. "
-                    "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
-                    f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
-                    "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
-                    "- **Never bypass the proxy** (never unset proxy env vars, pass proxy-bypass flags, or open direct socket/TLS connections such as `openssl`): if the proxy refuses connections, report the failure immediately and stop.\n"
-                )
-            if str(t["surface_type"]) in ("code", "web3"):
-                seeds = load_surface_module("code", "seeds")
-                err = await asyncio.to_thread(seeds.sync_role_cache, self.cfg.var_dir, program_of(self.store, tid), Path(str(sandbox["cacheDir"])))
+                    if assignment:
+                        text += "\n\n---\n## Assigned Candidate\n" + assignment
+            sync_cache_dir = spec.get("sync_cache_dir")
+            if sync_cache_dir is not None and hasattr(drv, "sync_role_cache"):
+                err = await asyncio.to_thread(drv.sync_role_cache, self.cfg, self.store, tid, Path(sync_cache_dir))
                 if err:
                     self.store.append_event("role_cache_copy_failed", {"run_id": str(run["run_id"]), "error": err})
-            attach_web_stop_hook = (
-                str(t["surface_type"]) in ("web", "mobile")
-                and role in ("web_deep", "web_broad")
-                and role_opts.get("allow_live_web_tools", True) is not False
-                and role_opts.get("enable_stop_hook", True) is not False
+            stop_spec = spec.get("stop_hook")
+            hb_stop_hook = (
+                {"command": coverage_hook_command(self.cfg, tid, role=stop_spec.get("role")), "timeout": int(stop_spec["timeout"])}
+                if isinstance(stop_spec, dict)
+                else None
             )
             ds = build_airgap_droid_session(
                 role=role,
                 allowed_skills=prompts.skills_for(role),
                 script_mode=str(run["script_mode"]),
                 hb_cap_token=token,
-                hb_sandbox=dict(sandbox),
-                hb_stop_hook=(
-                    {"command": coverage_hook_command(self.cfg, tid, role=role), "timeout": WEB_COVERAGE_HOOK_TIMEOUT_S}
-                    if attach_web_stop_hook
-                    else None
-                ),
+                hb_sandbox=sandbox,
+                hb_stop_hook=hb_stop_hook,
                 hb_pre_compact_hook={"command": precompact_hook_command(self.cfg, tid), "timeout": PRECOMPACT_HOOK_TIMEOUT_S},
                 allow_live_web_tools=bool(role_opts.get("allow_live_web_tools", True)),
             )

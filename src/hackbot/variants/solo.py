@@ -112,7 +112,7 @@ def build_solo_first_message(
         return build_decompile_first_message(cfg, store, run=run, target=target, base_text=base_text)
     if role != "web_deep":
         return None
-    shared = Path(str(target["shared_folder"]))
+    shared = Path(str(target["shared_folder"])) if target["shared_folder"] else (cfg.work_dir / str(target["target_id"]) / "shared")
     dossier_line, snippet, targets_snippet, _dossier = load_dossier_brief_parts(shared)
     extra = (
         "\n\n---\n"
@@ -134,12 +134,6 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
     t = store.get_target(target_id)
     if t is None:
         return
-    cands = store.list_candidates(target_id)
-    tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
-
-    from hackbot.surfaces.web.pipeline import close_idle_final_gate_if_drained, dispatch_fresh_final_gate
-
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks, label="solo")
 
     analyst_live = store.live_run(target_id, "web_broad")
     deep_live = store.live_run(target_id, "web_deep")
@@ -149,12 +143,12 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
         orch.new_run(target_id, "web_deep")
         deep_live = store.live_run(target_id, "web_deep")
 
-    if close_idle_final_gate_if_drained(
+    from hackbot.surfaces.web.pipeline import advance_web_verification
+
+    advance_web_verification(
         orch,
         target_id,
         producers_done=(analyst_live is None and deep_live is None and has_done_deep),
-        tiebreaks=tiebreaks,
-    ):
-        if str(t["status"]) != "done":
-            store.set_target_status(target_id, "done")
-            store.append_event("target_done", {"target_id": target_id, "variant": "var-04-solo"})
+        label="solo",
+        meta={"variant": "var-04-solo"},
+    )

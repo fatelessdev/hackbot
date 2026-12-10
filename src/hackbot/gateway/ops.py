@@ -5,6 +5,7 @@ sandbox for an agent that runs on the host. Mixed into `GatewayHandler`, which o
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import re
@@ -20,11 +21,15 @@ from hackbot.core.paths import work_path as _work_path
 from hackbot.core.redact import redact_text
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
-from hackbot.surfaces.registry import driver_for, load_surface_module
+from hackbot.surfaces.registry import driver_for
 
-buildjobs = load_surface_module("code", "buildjobs")
-buildrunner = load_surface_module("code", "buildrunner")
-seeds = load_surface_module("code", "seeds")
+
+def _surface_module(surface: str, submodule: str) -> Any:
+    return importlib.import_module(f"hackbot.surfaces.{surface}.{submodule}")
+
+buildjobs = _surface_module("code", "buildjobs")
+buildrunner = _surface_module("code", "buildrunner")
+seeds = _surface_module("code", "seeds")
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -351,7 +356,7 @@ class V7Ops:
         return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        web_ops = load_surface_module("web", "ops")
+        web_ops = _surface_module("web", "ops")
         return web_ops.page_evidence_index(
             self.store,
             str(run["target_id"]),
@@ -428,7 +433,7 @@ class V7Ops:
             cpath = (raw_cfile if raw_cfile.is_absolute() else (notes / raw_cfile)).resolve()
             if not cpath.is_file():
                 return {"ok": False, "error": f"candidate file not found: {raw_cfile}"}
-            web_ops = load_surface_module("web", "ops")
+            web_ops = _surface_module("web", "ops")
             parsed = web_ops.parse_markdown_submission(cpath)
             payload = {**parsed, **{k: v for k, v in payload.items() if v not in (None, "", [])}}
         t = self._target(run)
@@ -529,7 +534,7 @@ class V7Ops:
     def _op_prior(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Agent 3 or 4 records its own reading of the candidate it holds; only then does it see the earlier agents'
         work, and the earlier proof is applied to its copy."""
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
 
         cand = self._own_candidate(run, payload.get("cand_id"))
         if cand is None:
@@ -607,7 +612,7 @@ class V7Ops:
             vpath = (raw_vfile if raw_vfile.is_absolute() else (notes / raw_vfile)).resolve()
             if not vpath.is_file():
                 return {"ok": False, "error": f"verdict file not found: {raw_vfile}"}
-            web_ops = load_surface_module("web", "ops")
+            web_ops = _surface_module("web", "ops")
             try:
                 parsed = web_ops.parse_markdown_submission(vpath)
             except ValueError as exc:
@@ -633,7 +638,7 @@ class V7Ops:
             fields["origin_tag"] = str(payload["origin_tag"]).strip()
 
         if is_web:
-            web_pipeline = load_surface_module("web", "pipeline")
+            web_pipeline = _surface_module("web", "pipeline")
             if verdict == "drop":
                 fields["drop_rule"] = payload.get("rule") or payload.get("drop_rule")
                 if payload.get("duplicate_of") is not None:
@@ -688,7 +693,7 @@ class V7Ops:
                 out_v["budget"] = budget
             return out_v
 
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
         # The cheap refusals first: a proof's change set is captured and dry-run only for a verdict that can stand.
         held = self.store.get_run(str(run["run_id"]))["current_cand_id"]
         if held is None or int(held) != cand_id:
@@ -890,7 +895,7 @@ class V7Ops:
 
     def _record_build(self, job: buildjobs.Job) -> None:
         """The build's record (`builds.jsonl`, which `proved` checks), written when it ends, followed or not."""
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
 
         if not job.ran:
             self.store.append_event("build_not_run", {"run_id": job.run_id, "command": shlex.join(job.argv), "message": job.message})

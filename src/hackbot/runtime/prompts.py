@@ -119,8 +119,10 @@ def sections(doc: str) -> dict[int, str]:
     return out
 
 
-def load_sections(cfg: HackbotConfig, *, surface_type: str = "code") -> dict[int, str]:
-    doc = PROMPTS_WEB_DOC if surface_type == "web" else PROMPTS_DOC
+def load_sections(cfg: HackbotConfig, *, surface_type: str = "code", role: str = "") -> dict[int, str]:
+    from hackbot.surfaces.registry import driver_for, has_driver
+
+    doc = driver_for(surface_type).prompt_doc(role) if has_driver(surface_type) else PROMPTS_DOC
     return sections((cfg.repo_root / doc).read_text(encoding="utf-8"))
 
 
@@ -150,10 +152,14 @@ def first_message(
 ) -> str:
     """The role's prompt with its placeholders filled, the scout's subagent prompt for it to hand out, the brief,
     inlined skills for a harness that can't load Droid's (agy), and the Pointer Envelope."""
+    from hackbot.surfaces.registry import driver_for, has_driver
+
     surface = str(target["surface_type"])
-    is_web = surface == "web" and role in WEB_SECTION
-    texts = load_sections(cfg, surface_type="web" if is_web else "code")
-    text = texts[WEB_SECTION[role] if is_web else SECTION[role]]
+    drv = driver_for(surface) if has_driver(surface) else driver_for("code")
+    doc = drv.prompt_doc(role)
+    is_web_doc = doc == PROMPTS_WEB_DOC and role in WEB_SECTION
+    texts = sections((cfg.repo_root / doc).read_text(encoding="utf-8"))
+    text = texts[WEB_SECTION[role] if is_web_doc else SECTION[role]]
     fills = {
         "<target path>": str(target["source_path"]),
         "<shared folder>": str(target["shared_folder"]),
@@ -169,7 +175,7 @@ def first_message(
     for key, value in fills.items():
         text = text.replace(key, value)
     parts = [text]
-    if is_web and role in ("web_deep", "verifier", "chainer", "final_gate") and WEB_SECTION["report"] in texts:
+    if is_web_doc and role in ("web_deep", "verifier", "chainer", "final_gate") and WEB_SECTION["report"] in texts:
         parts.append("Report format (§8):\n" + texts[WEB_SECTION["report"]])
     if role == "scout_lead":
         sub = texts[SECTION["scout_sub"]]
@@ -188,7 +194,7 @@ def first_message(
         "role": role,
         "target_id": target["target_id"],
         "surface_type": target["surface_type"],
-        **({"target_path": src_path} if src_path and surface not in ("web", "mobile") else {}),
+        **({"target_path": src_path} if src_path and drv.uses_workcopy else {}),
         **({"work_path": str(work_path)} if work_path else {}),
         # Agents 3 and 4 get no shared folder: the scout's notes there can carry agent 2's verdicts.
         **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker") else {}),

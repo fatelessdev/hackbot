@@ -26,12 +26,10 @@ from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
 from hackbot.runtime.runner import Launcher
-from hackbot.surfaces.registry import driver_for, load_surface_module
+from hackbot.surfaces.registry import driver_for, has_driver
 
 log = logging.getLogger("hackbot.orchestrator")
 
-SOURCE_SURFACES = ("code", "web3")
-WEB_SURFACES = ("web", "mobile")
 AGENT_ROLES = ("prover", "checker", "tiebreaker")
 # §3.7 #5: Frontier no-downgrade lock — never silently downgrade these to replacement_models.
 FRONTIER_LOCKED_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate", "tiebreaker"})
@@ -190,7 +188,12 @@ class Orchestrator:
         self.auto_submit = False
         self.max_parallel = max_parallel
         self.notifier = notifier or (lambda t, d: send_discord_webhook(self.cfg.discord_webhook_url, t, d))
-        self.filer = filer or gate.Filer(store, self.cfg, notifier=self.notifier)
+        self.filer = filer or gate.Filer(
+            store,
+            self.cfg,
+            submitter_factory=driver_for("web").make_submitter,
+            notifier=self.notifier,
+        )
         self.launcher = Launcher(store, ipc, self.cfg)
         self.pipeline = Pipeline(store, SessionAgents(self), WorkFolders(store, self.cfg), log=log.info)
         self.sessions: dict[str, dict[str, Any]] = {}
@@ -248,16 +251,14 @@ class Orchestrator:
         self.sessions = {str(s.get("chatId")): s for s in await self.ipc.list_sessions()}
         if self.hunting:
             await self.start_targets()
-        await self._check_web_proxies()
+        await self._check_runtime_health()
         await self.sync_runs()
         for t in self.store.list_targets():
             if t["status"] in ("scouting", "verifying", "chaining"):
-                if str(t["surface_type"]) in WEB_SURFACES:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    web_pipe.dispatch_web_target(self, str(t["target_id"]))
-                else:
-                    await asyncio.to_thread(self.pipeline.dispatch, str(t["target_id"]))
-        await self._cleanup_finished_web_proxies()
+                surface = str(t["surface_type"])
+                if has_driver(surface):
+                    await asyncio.to_thread(driver_for(surface).dispatch_target, self, str(t["target_id"]))
+        await self._cleanup_finished_targets()
         await self.flush()
         self._follow()  # the person's latest word, read again right before anything is filed
         if self.hunting and self.auto_submit:
@@ -295,37 +296,18 @@ class Orchestrator:
             if t is None or t["status"] != "queued":
                 continue
             surface = str(t["surface_type"])
-            if surface in WEB_SURFACES:
-                if active >= self.max_parallel:
-                    return
-                active += 1
-                self.launcher.prepare(tid)
-                if getattr(self.cfg, "web_proxy_enabled", False) and tid not in self._web_proxies:
-                    await self._start_web_proxy(tid)
-                self.store.set_target_status(tid, "scouting")
-                web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "start_web_target"):
-                    web_pipe.start_web_target(self, tid)
-                else:
-                    # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
-                    self.new_run(tid, "cartographer")
-                self.store.append_event("target_started", {"target_id": tid, "surface_type": surface})
-                await self.flush()
-                continue
-            if surface not in SOURCE_SURFACES:
+            if not has_driver(surface):
                 self._pause(tid, f"unsupported surface {surface!r}")
-                continue
-            if not t["source_path"] or not Path(str(t["source_path"])).is_dir():
-                self._pause(tid, f"Its source folder isn't there: {t['source_path'] or '(none)'}")
                 continue
             if active >= self.max_parallel:
                 return
+            drv = driver_for(surface)
+            if not await drv.check_runtime_health(self, tid):
+                continue
+            started = await asyncio.to_thread(drv.start_target, self, tid)
+            if not started:
+                continue
             active += 1
-            self.launcher.prepare(tid)
-            for role in ("scout_lead", "prover", "checker"):
-                self.new_run(tid, role)
-            self.store.set_target_status(tid, "scouting")
-            self.store.append_event("target_started", {"target_id": tid})
             await self.flush()
 
     def model_for(self, target_id: str, role: str, *, replacing: Any = None) -> tuple[str, str]:
@@ -440,125 +422,30 @@ class Orchestrator:
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
     def resume(self) -> None:
-        """HQ's "Try again": paused source targets go on where they stopped. A role whose session failed to start gets
-        a new one; an agent that was holding a candidate is told to go on with it."""
+        """HQ's "Try again": paused targets go on where they stopped via their SurfaceDriver."""
         for t in self.store.list_targets(status="paused"):
             tid = str(t["target_id"])
-            if t["surface_type"] not in SOURCE_SURFACES:
+            surface = str(t["surface_type"])
+            if not has_driver(surface):
                 continue
-            self.paused_why.pop(tid, None)
-            self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
-            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
-            for role in roles:
-                run = self.store.live_run(tid, role)
-                if run is None:
-                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
-                        self.new_run(tid, role)
-                elif run["role"] == "scout_lead":
-                    self.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
-                elif run["current_cand_id"] is not None:
-                    n = run["current_cand_id"]
-                    self.post(run, f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.")
-            self.store.append_event("target_resumed", {"target_id": tid})
+            driver_for(surface).resume_target(self, tid)
 
-    async def _start_web_proxy(self, tid: str) -> Any:
-        proxy_mod = load_surface_module("web", "proxy")
-        proxy = proxy_mod.WebScopeProxy(
-            self.store,
-            self.cfg,
-            tid,
-            port=0,
-            allow_local_fixture_scope=bool(getattr(self.cfg, "allow_local_fixture_scope", False)),
-        )
-        await proxy.start()
-        self._web_proxies[tid] = proxy
-        return proxy
-
-    async def _hard_fail_dead_proxy(self, tid: str, proxy_url: str, reason: str) -> None:
-        """Hard-fail every active run and halt the target when its local scope proxy dies.
-        Never allow silent direct-egress fallback."""
-        log.error("web_proxy_dead target=%s proxy=%s reason=%s — hard-failing active runs", tid, proxy_url, reason)
-        failed_runs: list[str] = []
-        for run in self.store.list_runs(target_id=tid, status="running"):
-            rid = str(run["run_id"])
-            failed_runs.append(rid)
-            self.store.update_run_status(rid, "errored", ended=True)
-            self.store.set_current_cand(rid, None)
-            await self._end(rid)
-        proxy = self._web_proxies.pop(tid, None)
-        if proxy is not None:
-            with contextlib.suppress(Exception):
-                await proxy.stop()
-        t = self.store.get_target(tid)
-        if t is not None and t["shared_folder"]:
-            with contextlib.suppress(OSError):
-                (Path(str(t["shared_folder"])) / "proxy.json").unlink(missing_ok=True)
-        self.store.append_event(
-            "web_proxy_dead",
-            {"target_id": tid, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},
-        )
-        self._pause(tid, f"web_proxy_dead: scope proxy {proxy_url} died ({reason}); halted {len(failed_runs)} active run(s)")
-
-    async def _check_web_proxies(self) -> None:
-        """Verify every active web target has a live scope proxy when `web_proxy_enabled=True`.
-        Mid-run proxy death hard-fails all active runs and halts the target (no direct-egress fallback).
-        On clean restart/resume with zero active live-network runs, restores a fresh proxy before dispatch."""
-        if not getattr(self.cfg, "web_proxy_enabled", False):
-            return
-        proxy_mod = load_surface_module("web", "proxy")
+    async def _check_runtime_health(self) -> None:
+        """Verify surface runtime health (e.g., live scope proxy) for every active target."""
         for t in self.store.list_targets():
-            tid = str(t["target_id"])
-            if str(t["surface_type"]) not in WEB_SURFACES:
-                continue
             if t["status"] not in ("scouting", "verifying", "chaining"):
                 continue
-            proxy = self._web_proxies.get(tid)
-            if proxy is not None:
-                if not proxy.is_alive():
-                    await self._hard_fail_dead_proxy(tid, proxy.url, "server not serving")
-                    continue
-                ok, reason = await proxy_mod.probe_proxy_url(proxy.url)
-                if not ok:
-                    await self._hard_fail_dead_proxy(tid, proxy.url, reason)
-                continue
-            # Target is active (`scouting`/`verifying`/`chaining`) after an orchestrator restart/resume
-            # with no in-memory proxy yet: if live-network runs are still running against a dead proxy,
-            # hard-fail them; otherwise start a fresh proxy so new sprints bind a live listener.
-            live_net_runs = [
-                r
-                for r in self.store.list_runs(target_id=tid, status="running")
-                if str(r["role"]) in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
-            ]
-            pjson = Path(str(t["shared_folder"])) / "proxy.json" if t["shared_folder"] else None
-            stale_url = "(missing)"
-            if pjson is not None and pjson.is_file():
-                try:
-                    import json as _json
+            surface = str(t["surface_type"])
+            if has_driver(surface):
+                await driver_for(surface).check_runtime_health(self, str(t["target_id"]))
 
-                    pdata = _json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                        stale_url = str(pdata["proxy_url"])
-                except Exception:
-                    stale_url = "(corrupt proxy.json)"
-            if live_net_runs:
-                ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy.json")
-                if not ok:
-                    await self._hard_fail_dead_proxy(tid, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}")
-                continue
-            try:
-                await self._start_web_proxy(tid)
-                log.info("web_proxy_restored target=%s url=%s", tid, self._web_proxies[tid].url)
-            except Exception as exc:
-                await self._hard_fail_dead_proxy(tid, stale_url, f"failed to start scope proxy: {exc}")
-
-    async def _cleanup_finished_web_proxies(self) -> None:
+    async def _cleanup_finished_targets(self) -> None:
         for tid in list(self._web_proxies):
             t = self.store.get_target(tid)
             if t is None or t["status"] in ("done", "paused"):
-                proxy = self._web_proxies.pop(tid, None)
-                if proxy is not None:
-                    with contextlib.suppress(Exception):
-                        await proxy.stop()
+                surface = str(t["surface_type"]) if t is not None else "web"
+                if has_driver(surface):
+                    await driver_for(surface).cleanup_target(self, tid)
 
     def _pause(self, target_id: str, why: str) -> None:
         """Never switch models quietly after a failure (a quota, a provider error): stop the target and say so."""
@@ -747,14 +634,10 @@ class Orchestrator:
             self.store.update_run_status(str(sub["run_id"]), "ended", ended=True)
 
     def _children_working(self, run: Any, now: float) -> bool:
-        if not run["session_id"]:
+        t = self.store.get_target(str(run["target_id"]))
+        if t is None or not has_driver(str(t["surface_type"])):
             return False
-        coverage = load_surface_module("code", "coverage")
-        family = coverage.child_transcripts(self.cfg.droid_sessions_dir, str(run["session_id"]), modified_after=_ts(str(run["started_at"])))
-        return any(
-            p.stem != str(run["session_id"]) and p.exists() and now - p.stat().st_mtime < self.cfg.subagent_quiet_seconds
-            for p in family
-        )
+        return driver_for(str(t["surface_type"])).has_active_children(self.cfg, run, now)
 
     def _droid_session_slug_dir(self, run: Any) -> Path | None:
         """Return `~/.factory/sessions/<cwd-slug>` for *run*'s notes directory when it exists on disk."""
@@ -828,65 +711,20 @@ class Orchestrator:
             pass
         return 0
 
-    async def _maybe_steer_web_hunter(self, run: Any, now: float) -> None:
-        """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
-        rid = str(run["run_id"])
-        tid = str(run["target_id"])
-        role = str(run["role"])
-        chat_id = str(run["chat_id"] or "")
-        if not chat_id:
-            return
-        try:
-            watchdog = load_surface_module("web", "watchdog")
-            state = self._web_watchdog_state.setdefault(rid, {})
-
-            # Always resolve & persist Droid's async session_id (`harnessSessionId` / `.settings.json`) for live telemetry.
-            await self._ensure_run_session_id(run)
-
-            # General dead-target breaker: >=5 consecutive HTTP 410 Gone across >=2 distinct paths in last 3m.
-            gone = watchdog.is_target_gone_410(self.store, tid, now=now)
-            if gone is not None and not state.get("gone_410_paused"):
-                state["gone_410_paused"] = True
-                self.store.update_target_status(tid, "paused")
-                self.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
-                log.warning("target_gone_410 target=%s run=%s paths=%s", tid, rid, gone["distinct_paths"])
-                stop_prompt = (
-                    f"[Target Unavailable — 410 Gone] {gone['consecutive_410']} consecutive requests across "
-                    f"multiple paths ({', '.join(gone['distinct_paths'][:4])}) returned HTTP 410 Gone. "
-                    "Target has been paused so you do not waste turns against an unavailable host. "
-                    "File any already-proved findings now and wrap up."
-                )
-                await self.ipc.command(chat_id, {"kind": "steer", "prompt": stop_prompt})
-                return
-
-            decision = watchdog.evaluate_web_hunter_steer(self.store, self.cfg, run, now=now, state=state)
-            if decision is None:
-                return
-            trigger, prompt = decision
-
-            await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
-            self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
-            self.store.append_event(
-                "hunter_steered",
-                {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
-            )
-            log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
-        except Exception as exc:
-            log.warning("hunter_steer_failed run=%s error=%s", rid, exc)
-
     async def _watch_agent(self, run: Any, session: dict[str, Any] | None, now: float) -> None:
         rid = str(run["run_id"])
         role = str(run["role"])
+        t_row = self.store.get_target(str(run["target_id"]))
+        drv = driver_for(str(t_row["surface_type"])) if (t_row is not None and has_driver(str(t_row["surface_type"]))) else None
         if run["current_cand_id"] is None:
-            # Non-candidate web roles (`cartographer`, `web_broad`, `web_deep`, `chainer`, and Var 07 micro-sprints)
-            # finish their turn without holding a candidate: inspect errors and invoke `on_web_run_turn_end`.
-            if role not in ("cartographer", "web_broad", "web_deep", "chainer"):
+            # Non-candidate roles finish their turn without holding a candidate: inspect errors and invoke `on_run_turn_end`.
+            if drv is None or role not in drv.non_candidate_roles:
                 return  # waiting for the queue is idle, not stuck
             end = turn_end(session)
             pending_outbox = any(item[1] == rid for item in self.outbox)
             if end is None:
                 if busy(session):
-                    await self._maybe_steer_web_hunter(run, now)
+                    await drv.maybe_steer_run(self, run, now)
                     return
                 if (
                     asking(session)
@@ -906,9 +744,7 @@ class Orchestrator:
                         return
                 txt = assistant_text(frame).strip()
                 if txt:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    if hasattr(web_pipe, "on_web_run_turn_end"):
-                        web_pipe.on_web_run_turn_end(self, run, txt)
+                    drv.on_run_turn_end(self, run, txt)
                     return
                 await self.replace(run, "its session went idle without finishing")
                 return
@@ -925,9 +761,7 @@ class Orchestrator:
             if int(run["retry_count"] or 0) > 0:
                 self.store.update_run_sync(rid, retry_count=0)
             frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
-            web_pipe = load_surface_module("web", "pipeline")
-            if hasattr(web_pipe, "on_web_run_turn_end"):
-                web_pipe.on_web_run_turn_end(self, run, assistant_text(frame))
+            drv.on_run_turn_end(self, run, assistant_text(frame))
             return
         end = turn_end(session)
         if end is not None and self.answered(rid, end) and self.turn_seen.get(rid) != end[0]:
@@ -994,12 +828,14 @@ class Orchestrator:
             restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
             if restarts <= 1 and role != "tiebreaker":
                 new = self.new_run(tid, role, replacing=None)
-                if role == "final_gate" and cand is not None:
+                if cand is not None:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
-                    if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
-                        web_pipe = load_surface_module("web", "pipeline")
-                        web_pipe.prepare_final_gate_candidate(self.store, self.cfg, tid, cand_row, new)
+                    if cand_row is not None and t_row is not None and has_driver(str(t_row["surface_type"])):
+                        drv = driver_for(str(t_row["surface_type"]))
+                        await asyncio.to_thread(
+                            drv.prepare_candidate_assignment, self.store, self.cfg, tid, cand_row, new
+                        )
                 self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
                 await self.flush()
                 return

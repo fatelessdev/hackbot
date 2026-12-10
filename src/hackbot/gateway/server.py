@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import gzip
+import importlib
 import ipaddress
 import json
 import logging
@@ -32,11 +33,12 @@ from hackbot.core.models import FACT_KINDS, ActorObject, Fact, Observation, norm
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
-from hackbot.surfaces.registry import load_surface_module
+def _surface_module(surface: str, submodule: str) -> Any:
+    return importlib.import_module(f"hackbot.surfaces.{surface}.{submodule}")
 
-_web_browse = load_surface_module("web", "browse")
-_web_scope = load_surface_module("web", "scope")
-_web_sweep = load_surface_module("web", "sweep")
+_web_browse = _surface_module("web", "browse")
+_web_scope = _surface_module("web", "scope")
+_web_sweep = _surface_module("web", "sweep")
 BountyChromeSubmitter = _web_browse.BountyChromeSubmitter
 ScopeChecker = _web_scope.ScopeChecker
 _is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
@@ -605,7 +607,7 @@ class GatewayHandler(V7Ops):
             return False
         if str(run["role"]) in ("final_gate", "jury"):
             return True
-        web_pipe = load_surface_module("web", "pipeline")
+        web_pipe = _surface_module("web", "pipeline")
         if hasattr(web_pipe, "variant_role_options"):
             opts = web_pipe.variant_role_options(self.config, self.store, run=run, target=t) or {}
             if opts.get("allow_live_web_tools") is False:
@@ -884,7 +886,7 @@ class GatewayHandler(V7Ops):
             )
 
         body_hash = sha256_text(resp_body)
-        web_ops = load_surface_module("web", "ops")
+        web_ops = _surface_module("web", "ops")
         auto_ids = web_ops.extract_auto_ids(status, resp_body, resp.get("content_type"))
         signals = web_ops.compute_auto_signals(
             self.store,
@@ -925,7 +927,7 @@ class GatewayHandler(V7Ops):
         self.store.insert_observation(obs)
         # Add-On A (T4.3): passive 0-token multi-step workflow stitching on 2xx state-changing requests.
         try:
-            wf_mod = load_surface_module("web", "workflow")
+            wf_mod = _surface_module("web", "workflow")
             wf_mod.record_step_and_stitch(
                 self.store,
                 target_id=target_id,
@@ -1118,7 +1120,7 @@ class GatewayHandler(V7Ops):
             eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
             return {"ok": True, **self.sweeper.error_precedence(url, caller, method=method, actor=eff_actor)}
         if mode == "workflow":
-            wf_mod = load_surface_module("web", "workflow")
+            wf_mod = _surface_module("web", "workflow")
             return wf_mod.run_workflow_sweep(
                 self.store, tid, {**payload, "actor_owner": owner, "actor_probe": probe}, caller
             )
@@ -1138,7 +1140,7 @@ class GatewayHandler(V7Ops):
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
     def _op_crawl(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        crawl_mod = load_surface_module("web", "crawl")
+        crawl_mod = _surface_module("web", "crawl")
         return crawl_mod.crawl_authenticated(self, run, payload)
 
     def _op_probe(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -1474,7 +1476,7 @@ class GatewayHandler(V7Ops):
         if not row or row["target_id"] != tid:
             return None
         obs_dict = dict(row)
-        web_ops = load_surface_module("web", "ops")
+        web_ops = _surface_module("web", "ops")
         seen_t = self._inspected_flows.setdefault(tid, set())
         if fid not in seen_t:
             seen_t.add(fid)
@@ -1595,7 +1597,7 @@ class GatewayHandler(V7Ops):
                 return {"ok": False, "error": "obs jwt requires flow_id"}
             t_row = self.store.get_target(tid)
             shared = Path(str(t_row["shared_folder"])) if (t_row and t_row["shared_folder"]) else None
-            jwt_mod = load_surface_module("web", "jwt_proto")
+            jwt_mod = _surface_module("web", "jwt_proto")
             return jwt_mod.inspect_flow_jwts(
                 self.store,
                 tid,
@@ -1799,7 +1801,7 @@ class GatewayHandler(V7Ops):
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
-        jp_mod = load_surface_module("web", "jwt_proto")
+        jp_mod = _surface_module("web", "jwt_proto")
         rows = self.store.conn.execute(
             "SELECT session_id, actor_profile, status, cookies_json, headers_json, jwt_raw, expires_at, updated_at "
             "FROM sessions WHERE target_id=? ORDER BY actor_profile",
@@ -1859,7 +1861,7 @@ class GatewayHandler(V7Ops):
         t_row = self.store.get_target(tid)
         if t_row is not None and t_row["shared_folder"]:
             try:
-                web_drv = load_surface_module("web", "driver")
+                web_drv = _surface_module("web", "driver")
                 web_drv.compile_surface_dossier(self.store, tid, Path(str(t_row["shared_folder"])))
             except Exception:
                 pass
@@ -1876,7 +1878,7 @@ class GatewayHandler(V7Ops):
                 "has_jwt": bool(jwt_raw),
             },
         )
-        jp_mod = load_surface_module("web", "jwt_proto")
+        jp_mod = _surface_module("web", "jwt_proto")
         auth_meta = jp_mod.describe_session_auth({"jwt_raw": jwt_raw, "headers_json": json.dumps(headers)})
         log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, bool(jwt_raw))
         return {
@@ -2020,28 +2022,28 @@ class GatewayHandler(V7Ops):
         return res
 
     async def _op_race(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        race_mod = load_surface_module("web", "race")
+        race_mod = _surface_module("web", "race")
         return await race_mod.execute_race_burst(self, run, payload)
 
     def _op_oob(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
-        oob_mod = load_surface_module("web", "oob")
+        oob_mod = _surface_module("web", "oob")
         if self._oob_manager is None:
             self._oob_manager = oob_mod.InteractshManager(self.config)
         return oob_mod.handle_oob_op(self.store, self.config, run, op, payload, manager=self._oob_manager)
 
     def _op_js(self, run: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
-        js_mod = load_surface_module("web", "js_intel")
+        js_mod = _surface_module("web", "js_intel")
         return js_mod.handle_js_op(self, run, op, payload)
 
     def _op_jwt(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "inspect").strip().lower()
         if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "inspect":
             return {"ok": False, "error": f"jwt {action!r} is read-only for the {run['role']} role; only jwt inspect is allowed"}
-        jp_mod = load_surface_module("web", "jwt_proto")
+        jp_mod = _surface_module("web", "jwt_proto")
         return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
 
     def _op_proto(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        jp_mod = load_surface_module("web", "jwt_proto")
+        jp_mod = _surface_module("web", "jwt_proto")
         return jp_mod.handle_proto_op(self.store, run, payload)
 
     def _op_obj(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -2220,7 +2222,7 @@ class GatewayServer:
         log.info("gateway daemon listening on %s", self.socket_path)
 
     async def _check_seeds(self) -> None:
-        seeds = load_surface_module("code", "seeds")
+        seeds = _surface_module("code", "seeds")
 
         while True:
             try:
