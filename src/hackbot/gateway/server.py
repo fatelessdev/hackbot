@@ -21,11 +21,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-try:
-    from curl_cffi import CurlOpt
-    from curl_cffi.requests import AsyncSession as CurlAsyncSession
-except ImportError:  # pragma: no cover - depends on the host install
-    CurlAsyncSession = None  # type: ignore[assignment,misc]
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind

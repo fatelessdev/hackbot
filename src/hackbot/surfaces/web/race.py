@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from curl_cffi import CurlOpt
+
 from hackbot.core.models import Observation
 from hackbot.core.util import (
     canonical_path_shape,
@@ -247,49 +249,34 @@ async def _shared_session_burst(
     count: int,
     starts: list[float],
 ) -> list[Any]:
-    """Fire *count* requests over ONE shared HTTP/2 session (curl_cffi Chrome TLS, else httpx)."""
+    """Fire *count* requests over ONE shared HTTP/2 curl_cffi session (Chrome TLS, DNS-pinned to the checked IPs)."""
     from hackbot.gateway import server as _srv
 
     data = body.encode("utf-8") if isinstance(body, str) else (body if body is None else str(body).encode("utf-8"))
     timeout_s = float(handler.config.http_timeout_seconds)
 
-    if _srv.CurlAsyncSession is not None:
-        from curl_cffi import CurlOpt
-
-        parsed = urlparse(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        ips = await _srv.resolve_for_pin(str(parsed.hostname), port)
-        # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
-        # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
-        if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
-            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-        pin = _srv.format_curl_resolve_pin(str(parsed.hostname), port, ips)
-        async with _srv.CurlAsyncSession(
-            impersonate=_srv.CURL_IMPERSONATE,
-            verify=True,
-            allow_redirects=False,
-            timeout=timeout_s,
-            trust_env=False,
-            curl_options={CurlOpt.RESOLVE: [pin]},
-        ) as session:
-
-            async def _one(_i: int) -> dict[str, Any]:
-                starts.append(time.perf_counter())
-                resp = await session.request(
-                    method, url, headers=headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
-                )
-                hdrs = _srv._headers_to_dict(resp.headers)
-                return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
-
-            return await asyncio.gather(*[_one(i) for i in range(count)], return_exceptions=True)
-
-    import httpx
-
-    async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
+    parsed = urlparse(url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ips = await _srv.resolve_for_pin(str(parsed.hostname), port)
+    # Same test-mode fixture exemption as the gateway's single-request transport: loopback/private
+    # pins are blocked in production but reachable under --allow-local-scope so local race labs work.
+    if not ips or (not handler.allow_local_fixture_scope and any(_srv._is_private_or_metadata_ip(ip) for ip in ips)):
+        raise PermissionError(f"DNS resolved to a blocked address: {ips}")
+    pin = _srv.format_curl_resolve_pin(str(parsed.hostname), port, ips)
+    async with _srv.CurlAsyncSession(
+        impersonate=_srv.CURL_IMPERSONATE,
+        verify=True,
+        allow_redirects=False,
+        timeout=timeout_s,
+        trust_env=False,
+        curl_options={CurlOpt.RESOLVE: [pin]},
+    ) as session:
 
         async def _one(_i: int) -> dict[str, Any]:
             starts.append(time.perf_counter())
-            resp = await client.request(method, url, headers=headers, content=data)
+            resp = await session.request(
+                method, url, headers=headers, data=data, allow_redirects=False, verify=True, impersonate=_srv.CURL_IMPERSONATE, timeout=timeout_s
+            )
             hdrs = _srv._headers_to_dict(resp.headers)
             return {"status": int(resp.status_code), "headers": hdrs, "body": resp.text, "content_type": _srv.header_get(hdrs, "content-type")}
 
