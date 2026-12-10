@@ -32,7 +32,7 @@ SKILLS = {
 WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "cartographer": ("bb-web-hunt",),
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
-    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache"),
+    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime"),
     "verifier": ("bb-web-verify",),
     "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),
@@ -79,7 +79,7 @@ _WEB_HUNTER_EXAMPLES = [
     'hb jwt inspect --actor user_a && hb jwt tamper --actor user_a --mode hs256 --pubkey-file <pem> --claims-json \'{"role":"admin"}\'   # modes: all|alg_none|hs256|kid|jku|claim',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
-    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss',
+    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime',
     'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter (or bare key: value): title, at, version: live, then body story',
     'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason',
 ]
@@ -192,8 +192,8 @@ def first_message(
         "surface_type": target["surface_type"],
         **({"target_path": src_path} if src_path and surface not in ("web", "mobile") else {}),
         **({"work_path": str(work_path)} if work_path else {}),
-        # Agents 3 and 4 get no shared folder: the scout's notes there can carry agent 2's verdicts.
-        **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker") else {}),
+        # Agents 3, 4, and final_gate get no shared folder: hunter notes there can leak verdicts or anchor judgment.
+        **({"shared_folder": str(target["shared_folder"])} if role not in ("checker", "tiebreaker", "final_gate") else {}),
         **({"notes_folder": str(notes_path)} if notes_path else {}),
         "script_mode": script_mode,
         "target_brief_lines": brief,

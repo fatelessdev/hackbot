@@ -5,20 +5,23 @@ Directly targets `var-04-solo`'s empirically observed Hard-lab failure modes:
   2. Model-family blind-spot complementarity
   3. Unused wall-clock budget after early self-stops
 
-Architecture (zero Workstream chatter, zero concurrent state clobbering):
+Architecture (zero Workstream chatter, zero concurrent state clobbering, SQLite state machine):
   - Step 0: Shared 0-token deterministic Stage 0 + conditional 0-RPS `site-repo/` pre-pass.
   - Wave 1 (`web_deep`, Model A): Unbroken CodeMode hunter using `WebScopeProxy` + single-source `hb` CLI.
-  - Smart Adaptive Handoff (natural finish or stall-only rotation; never interrupts productive streaks).
+  - Smart Adaptive Handoff (natural finish, stall-only rotation, or watchdog-fixation early rotation;
+    wave-local clocks + active-candidate-only timestamps; never interrupts productive streaks).
+  - Explicit `draining` -> `archived` -> `running` SQLite state machine (`relay_state` table + `runs.wave`):
+    interrupts busy waves during `draining` and delays archival + next-wave launch until shutdown confirms.
   - Strict Unanchored Handoff (`<shared>/relay-handoff-w<N>.md`): verified SQLite ground truth ONLY;
-    mechanically strips all `facts` (`ruled_out`/`gate`/`unknown`) and Wave 1 prose/scratch files,
-    and resets `coverage.py` Stop #1 state.
-  - Wave 2 (`web_deep`, Model B != Model A): Fresh cross-model hunter attacking remaining rungs with fresh eyes.
+    mechanically excludes prior-wave `ruled_out`/`gate`/`unknown` facts (also enforced in SQLite queries),
+    moves Wave N scratch files outside `notes/web_deep/` into `<shared>/wave-archives/wave-<N>/`,
+    rewrites `<shared>/primitives.md` to keep only `VERIFIED(flow_...)` lines, and resets `coverage.py`.
+  - Wave 2+ (`web_deep`, Model B != Model A): Fresh cross-model hunter attacking remaining rungs with fresh eyes.
   - Detached fresh `final_gate` per candidate (`dispatch_fresh_final_gate`).
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -27,7 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core.paths import notes_path, safe_write_text
+from hackbot.core.config import DEFAULT_DROID_HARNESS, infer_model_family
+from hackbot.core.paths import notes_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import (
     parse_iso_ts,
     resolve_hunt_budget_minutes,
@@ -35,6 +39,7 @@ from hackbot.core.util import (
     utc_now_iso,
 )
 from hackbot.surfaces.web import coverage
+from hackbot.surfaces.web.watchdog import FIXATION_STEER_TRIGGERS
 from hackbot.variants.common import (
     load_dossier_brief_parts,
     start_step0_and_optional_decompile,
@@ -50,51 +55,31 @@ _STATIC_EXTS = (
     ".css", ".js", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg",
     ".webp", ".ico", ".woff", ".woff2", ".ttf", ".eot",
 )
+_INACTIVE_CAND_STATUSES: frozenset[str] = frozenset({"closed", "unproved"})
+_ERRORED_RUN_STATUSES: frozenset[str] = frozenset({"errored", "safety_refusal"})
 
 
-def _state_path(shared: Path) -> Path:
-    return shared / "relay-state.json"
+def _now_iso(now_ts: float | None = None) -> str:
+    if now_ts is None:
+        return utc_now_iso()
+    return datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def load_relay_state(shared: Path) -> dict[str, Any]:
-    p = _state_path(shared)
-    if p.is_file():
-        data = safe_json_loads(p.read_text(encoding="utf-8", errors="replace"), {})
-        if isinstance(data, dict):
-            data.setdefault("variant", "var-08-relay")
-            data.setdefault("current_wave", 0)
-            data.setdefault("waves", [])
-            data.setdefault("wrapup_sent_for_run", None)
-            data.setdefault("started_at", utc_now_iso())
-            return data
-    return {
-        "variant": "var-08-relay",
-        "current_wave": 0,
-        "waves": [],
-        "wrapup_sent_for_run": None,
-        "started_at": utc_now_iso(),
-    }
+def _ensure_relay_state(
+    store: "HuntStore",
+    target_id: str,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    row = store.get_relay_state(target_id)
+    if row is None:
+        row = store.upsert_relay_state(target_id, started_at=_now_iso(now_ts))
+    return dict(row)
 
 
-def save_relay_state(shared: Path, state: dict[str, Any]) -> Path:
-    p = _state_path(shared)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=True), encoding="utf-8")
-    os.replace(tmp, p)
-    return p
-
-
-def model_family(model_id: str) -> str:
-    low = model_id.strip().lower()
-    for needle, family in (
-        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"), ("haiku", "anthropic"),
-        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
-        ("gpt", "openai"), ("o1", "openai"), ("o3", "openai"), ("muse", "muse"), ("mimo", "xiaomi"),
-    ):
-        if needle in low:
-            return family
-    return low or "unknown"
+def wave_archive_dir(shared: Path, prev_wave: int) -> Path:
+    """External archive directory outside `notes/web_deep/` so Wave N+1 has a clean desk."""
+    return shared / "wave-archives" / f"wave-{int(prev_wave)}"
 
 
 def resolve_wave_model(
@@ -114,21 +99,12 @@ def resolve_wave_model(
         return configured_w2
 
     prev_id = prev_model[1] if prev_model else cfg.web_deep[1]
-    prev_fam = model_family(prev_id)
-    if model_family(configured_w2[1]) != prev_fam:
+    prev_fam = infer_model_family(prev_id, fallback_to_id=True)
+    if infer_model_family(configured_w2[1], fallback_to_id=True) != prev_fam:
         return configured_w2
 
-    use_prod = os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
-    pool: list[tuple[str, str]] = [
-        ("acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash"),
-        (
-            "acp.daemon-droid",
-            "custom:claude-plan-opus-4-8" if use_prod else "custom:claude-plan-haiku-5-5",
-        ),
-        ("acp.daemon-droid", "custom:opencode-go-glm-5.3"),
-    ]
-    for cand in pool:
-        if model_family(cand[1]) != prev_fam:
+    for cand in cfg.relay_fallback_models:
+        if infer_model_family(cand[1], fallback_to_id=True) != prev_fam:
             return cand
     return configured_w2
 
@@ -150,31 +126,121 @@ def _elapsed_and_remaining_minutes(
     return round(elapsed_m, 2), budget_m, round(remaining_m, 2)
 
 
-def _minutes_since_last_candidate(
-    store: "HuntStore",
-    target_id: str,
-    run_started_at: str,
+def _wave_elapsed_minutes(
+    wave_started_at: str,
     *,
     now_ts: float | None = None,
 ) -> float:
-    """Return minutes since the most recent candidate creation (or run start if no candidates yet)."""
+    """Return wave-local elapsed minutes since *wave_started_at*."""
     now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    start_dt = parse_iso_ts(wave_started_at)
+    if start_dt is None:
+        return 0.0
+    return round(max(0.0, (now - start_dt.timestamp()) / 60.0), 2)
+
+
+def _active_candidate_clock(
+    store: "HuntStore",
+    target_id: str,
+    wave_started_at: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[float, float | None]:
+    """Return `(minutes_since_last_active_candidate, latest_active_candidate_ts)` for the active wave.
+
+    Only non-dropped / non-closed candidates (`status NOT IN ('closed', 'unproved')`) filed on or after
+    `wave_started_at` reset the stall timer.
+    """
+    now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    wave_dt = parse_iso_ts(wave_started_at)
+    wave_start_ts = wave_dt.timestamp() if wave_dt is not None else now
     latest_ts: float | None = None
     for c in store.list_candidates(target_id):
+        if str(c["status"] or "") in _INACTIVE_CAND_STATUSES:
+            continue
         dt = parse_iso_ts(str(c["created_at"] or ""))
-        if dt is not None:
-            ts = dt.timestamp()
-            if latest_ts is None or ts > latest_ts:
-                latest_ts = ts
-    if latest_ts is None:
-        dt = parse_iso_ts(run_started_at)
-        latest_ts = dt.timestamp() if dt is not None else now
-    return max(0.0, (now - latest_ts) / 60.0)
+        if dt is None:
+            continue
+        ts = dt.timestamp()
+        if ts < wave_start_ts:
+            continue
+        if latest_ts is None or ts > latest_ts:
+            latest_ts = ts
+    ref_ts = latest_ts if latest_ts is not None else wave_start_ts
+    return max(0.0, (now - ref_ts) / 60.0), latest_ts
 
 
-def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> list[str]:
-    """Move loose Wave N scratch files out of `notes/web_deep/` into `.wave{N}-archive/` while
-    preserving `report-*.md`, `verdict-*.md`, and `.tmp/` so pending `final_gate` reads never break."""
+def _count_fixation_steers_since(
+    orch: Any,
+    store: "HuntStore",
+    run_id: str,
+    *,
+    since_ts: float,
+) -> int:
+    """Count watchdog fixation steers emitted for *run_id* since *since_ts*."""
+    state_count = 0
+    wd_map = getattr(orch, "_web_watchdog_state", None)
+    if isinstance(wd_map, dict):
+        rstate = wd_map.get(run_id)
+        if isinstance(rstate, dict):
+            ts_list = rstate.get("fixation_steer_timestamps") or []
+            state_count = sum(1 for t in ts_list if isinstance(t, (int, float)) and float(t) >= since_ts)
+
+    event_count = 0
+    ev_path = store.config.events_log_path
+    if ev_path.is_file():
+        try:
+            for raw in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                ev = safe_json_loads(raw, None)
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("kind") != "hunter_steered" or str(ev.get("run_id") or "") != run_id:
+                    continue
+                if str(ev.get("trigger") or "") not in FIXATION_STEER_TRIGGERS:
+                    continue
+                dt = parse_iso_ts(str(ev.get("ts") or ""))
+                if dt is not None and dt.timestamp() >= since_ts:
+                    event_count += 1
+        except OSError:
+            pass
+    return max(state_count, event_count)
+
+
+def _send_wrapup_steer(orch: Any, run: Any, text: str) -> None:
+    """Deliver relay wrap-up mid-turn via `steer` outbox action rather than queued `post`."""
+    if hasattr(orch, "steer"):
+        orch.steer(run, text)
+    else:
+        orch.outbox.append(("steer", str(run["run_id"]), text))
+
+
+def _is_run_busy(orch: Any, run: Any) -> bool:
+    """Return True if *run* still has a pending `end` outbox item or an active busy session."""
+    if run is None:
+        return False
+    rid = str(run["run_id"])
+    if any(item[0] == "end" and item[1] == rid for item in getattr(orch, "outbox", ())):
+        return True
+    if str(run["status"] or "") != "running":
+        return False
+    sessions = getattr(orch, "sessions", None)
+    chat_id = str(run["chat_id"] or "")
+    if isinstance(sessions, dict) and chat_id and chat_id in sessions:
+        sess = sessions.get(chat_id)
+        return bool(sess) and str(sess.get("status") or "") in ("running", "working")
+    return False
+
+
+def archive_wave_notes(
+    cfg: "HackbotConfig",
+    target_id: str,
+    prev_wave: int,
+    *,
+    shared: Path | None = None,
+) -> list[str]:
+    """Move loose Wave N scratch files out of `notes/web_deep/` into `<shared>/wave-archives/wave-<N>/`
+    while preserving `report-*.md`, `verdict-*.md`, and dotfiles (`.tmp/`) so pending `final_gate`
+    reads never break and Wave N+1 sees zero prior scratch files in its working directory."""
     notes_dir = notes_path(cfg, target_id, "web_deep")
     try:
         notes_st = os.lstat(notes_dir)
@@ -191,14 +257,44 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
     if not notes_real.is_relative_to(work_real):
         return []
 
+    shared_explicit = shared is not None
+    if shared is None:
+        shared = notes_dir.parent.parent / "shared"
+
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         notes_fd = os.open(notes_real, dir_flags)
     except OSError:
         return []
 
-    archive_name = f".wave{prev_wave}-archive"
-    archive_dir = notes_real / archive_name
+    def _open_or_replace_child_dir(parent_fd: int, child_name: str) -> int | None:
+        try:
+            child_st = os.lstat(child_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            child_st = None
+        except OSError:
+            return None
+
+        if child_st is not None and (stat.S_ISLNK(child_st.st_mode) or not stat.S_ISDIR(child_st.st_mode)):
+            try:
+                os.unlink(child_name, dir_fd=parent_fd)
+            except OSError:
+                return None
+
+        try:
+            os.mkdir(child_name, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+
+        try:
+            return os.open(child_name, dir_flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+
+    shared_fd: int | None = None
+    archives_root_fd: int | None = None
     archive_fd: int | None = None
     archive_real: Path | None = None
     moved: list[str] = []
@@ -211,35 +307,50 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
 
             if archive_fd is None or archive_real is None:
                 try:
-                    arch_st = os.lstat(archive_name, dir_fd=notes_fd)
+                    shared_st = os.lstat(shared)
                 except FileNotFoundError:
-                    arch_st = None
-                except OSError:
-                    return moved
-
-                if arch_st is not None and (stat.S_ISLNK(arch_st.st_mode) or not stat.S_ISDIR(arch_st.st_mode)):
                     try:
-                        os.unlink(archive_name, dir_fd=notes_fd)
+                        shared.mkdir(parents=True, exist_ok=True)
+                        shared_st = os.lstat(shared)
                     except OSError:
                         return moved
-
-                try:
-                    os.mkdir(archive_name, dir_fd=notes_fd)
-                except FileExistsError:
-                    pass
                 except OSError:
                     return moved
 
+                if stat.S_ISLNK(shared_st.st_mode) or not stat.S_ISDIR(shared_st.st_mode):
+                    return moved
+
                 try:
-                    archive_fd = os.open(archive_name, dir_flags, dir_fd=notes_fd)
+                    shared_real = shared.resolve(strict=True)
+                except OSError:
+                    return moved
+                if not shared_explicit and not shared_real.is_relative_to(work_real):
+                    return moved
+
+                try:
+                    shared_fd = os.open(shared_real, dir_flags)
+                except OSError:
+                    return moved
+
+                archives_root_fd = _open_or_replace_child_dir(shared_fd, "wave-archives")
+                if archives_root_fd is None:
+                    return moved
+
+                wave_dir_name = f"wave-{int(prev_wave)}"
+                archive_fd = _open_or_replace_child_dir(archives_root_fd, wave_dir_name)
+                if archive_fd is None:
+                    return moved
+
+                archive_dir = wave_archive_dir(shared_real, prev_wave)
+                try:
                     archive_real = archive_dir.resolve(strict=True)
                 except OSError:
                     return moved
 
                 if (
-                    archive_real == notes_real
-                    or archive_real.parent != notes_real
-                    or not archive_real.is_relative_to(notes_real)
+                    archive_real == shared_real
+                    or archive_real.parent != shared_real / "wave-archives"
+                    or not archive_real.is_relative_to(shared_real)
                 ):
                     return moved
 
@@ -276,14 +387,36 @@ def archive_wave_notes(cfg: "HackbotConfig", target_id: str, prev_wave: int) -> 
     finally:
         if archive_fd is not None:
             os.close(archive_fd)
+        if archives_root_fd is not None:
+            os.close(archives_root_fd)
+        if shared_fd is not None:
+            os.close(shared_fd)
         os.close(notes_fd)
 
 
-def reset_coverage_for_next_wave(cfg: "HackbotConfig", target_id: str) -> None:
-    """Give the incoming relay wave its own fresh Stop #1 coverage safety net."""
-    sp = coverage.state_path(cfg.var_dir, target_id, role="web_deep")
-    if sp.is_file():
-        sp.unlink()
+def sanitize_and_archive_primitives(shared: Path, prev_wave: int) -> list[str]:
+    """Archive raw `<shared>/primitives.md` to `<shared>/wave-archives/wave-<N>/primitives.md`
+    and rewrite `<shared>/primitives.md` on disk keeping ONLY lines matching `VERIFIED(flow_...)`."""
+    prim_file = shared / "primitives.md"
+    if not prim_file.is_symlink() and not prim_file.is_file():
+        return []
+    raw_text = safe_read_text(shared, prim_file, encoding="utf-8", errors="replace")
+    archive_dir = wave_archive_dir(shared, prev_wave)
+    safe_write_text(shared, archive_dir / "primitives.md", raw_text, encoding="utf-8")
+
+    verified_lines: list[str] = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if _VERIFIED_PRIM_RE.search(line):
+            verified_lines.append(line if line.startswith("-") else f"- {line}")
+
+    safe_write_text(
+        shared,
+        prim_file,
+        ("\n".join(verified_lines) + "\n") if verified_lines else "",
+        encoding="utf-8",
+    )
+    return verified_lines
 
 
 def compile_unanchored_handoff(
@@ -294,24 +427,28 @@ def compile_unanchored_handoff(
     wave: int,
     remaining_m: float,
     budget_m: float,
+    verified_primitives: list[str] | None = None,
 ) -> Path:
     """Build `<shared>/relay-handoff-w{wave}.md` containing ONLY verified SQLite ground truth.
 
     HARD INVARIANT: Never reads or emits `facts` rows (`ruled_out`, `gate`, `unknown`) or prior
-    wave transcripts/prose so Wave 2 cannot inherit Wave 1's false closures or tunnel vision.
+    wave transcripts/prose so Wave 2+ cannot inherit prior wave false closures or tunnel vision.
     """
     del cfg
     t = store.get_target(target_id)
     if t is None:
         raise KeyError(f"target {target_id} not found")
     shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)  # host-owned root; hunter-writable symlinks can only exist beneath it
     out_path = shared / f"relay-handoff-w{wave}.md"
 
+    static_clauses = " AND ".join("LOWER(path_shape) NOT LIKE ?" for _ in _STATIC_EXTS)
+    static_params = tuple(f"%{ext}" for ext in _STATIC_EXTS)
     endpoint_rows = store.conn.execute(
-        """
+        f"""
         SELECT host, method, path_shape, status, MIN(flow_id) AS sample_flow, COUNT(*) AS hits
         FROM observations
-        WHERE target_id = ?
+        WHERE target_id = ? AND {static_clauses}
         GROUP BY host, method, path_shape, status
         ORDER BY
             CASE WHEN status BETWEEN 200 AND 299 THEN 0
@@ -321,41 +458,47 @@ def compile_unanchored_handoff(
             hits DESC
         LIMIT 80
         """,
+        (target_id, *static_params),
+    ).fetchall()
+    host_rows = store.conn.execute(
+        "SELECT DISTINCT host FROM observations WHERE target_id = ? AND host != '' ORDER BY host",
         (target_id,),
     ).fetchall()
-    hosts: list[str] = []
-    endpoints: list[str] = []
-    for r in endpoint_rows:
-        h = str(r["host"] or "")
-        ps = str(r["path_shape"] or "")
-        if h and h not in hosts:
-            hosts.append(h)
-        if any(ps.lower().endswith(ext) for ext in _STATIC_EXTS):
-            continue
-        endpoints.append(
-            f"- `{r['method']} https://{h}{ps}` -> `{r['status']}` (hits={r['hits']}, sample `{r['sample_flow']}`)"
-        )
+    hosts: list[str] = [str(r["host"]) for r in host_rows]
+    endpoints: list[str] = [
+        f"- `{r['method']} https://{r['host']}{r['path_shape']}` -> `{r['status']}` "
+        f"(hits={r['hits']}, sample `{r['sample_flow']}`)"
+        for r in endpoint_rows
+    ]
 
-    sess_rows = store.conn.execute(
-        """
-        SELECT actor_profile, status, updated_at
-        FROM sessions
-        WHERE target_id = ? AND LOWER(actor_profile) NOT LIKE 'auth_%'
-        ORDER BY actor_profile
-        """,
-        (target_id,),
-    ).fetchall()
+    sess_rows = [
+        r
+        for r in store.list_sessions(target_id)
+        if not str(r["actor_profile"]).lower().startswith("auth_")
+    ]
     sessions_lines = [f"- `{r['actor_profile']}` (status={r['status']})" for r in sess_rows]
 
+    program_id = str(store.get_target(target_id)["program_id"])  # actor_objects are program-scoped (PR #65)
+    actor_cnt_row = store.conn.execute(
+        "SELECT COUNT(DISTINCT actor) AS n FROM actor_objects WHERE program_id = ?",
+        (program_id,),
+    ).fetchone()
+    actor_cnt = max(1, int(actor_cnt_row["n"] or 1)) if actor_cnt_row else 1
+    per_actor_quota = max(2, 40 // actor_cnt)
     obj_rows = store.conn.execute(
         """
         SELECT actor, entity_type, field_name, value
-        FROM actor_objects
-        WHERE target_id = ?
-        ORDER BY actor, entity_type, value
+        FROM (
+            SELECT actor, entity_type, field_name, value,
+                   ROW_NUMBER() OVER (PARTITION BY actor ORDER BY entity_type, field_name, value) AS rn
+            FROM actor_objects
+            WHERE program_id = ?
+        )
+        WHERE rn <= ?
+        ORDER BY rn, actor, entity_type, field_name, value
         LIMIT 40
         """,
-        (target_id,),
+        (program_id, per_actor_quota),
     ).fetchall()
     obj_lines = [
         f"- `{r['actor']}` · `{r['entity_type']}`.`{r['field_name']}` = `{r['value']}`"
@@ -383,13 +526,16 @@ def compile_unanchored_handoff(
             + pf_str
         )
 
-    prim_file = shared / "primitives.md"
-    prim_lines: list[str] = []
-    if prim_file.is_file():
-        for raw_line in prim_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if _VERIFIED_PRIM_RE.search(line):
-                prim_lines.append(line if line.startswith("-") else f"- {line}")
+    if verified_primitives is not None:
+        prim_lines = list(verified_primitives)
+    else:
+        prim_file = shared / "primitives.md"
+        prim_lines = []
+        if prim_file.is_symlink() or prim_file.is_file():
+            for raw_line in safe_read_text(shared, prim_file, encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if _VERIFIED_PRIM_RE.search(line):
+                    prim_lines.append(line if line.startswith("-") else f"- {line}")
 
     budget_str = (
         f"{remaining_m:.1f}m remaining of {budget_m:.0f}m total"
@@ -425,53 +571,117 @@ def compile_unanchored_handoff(
     return safe_write_text(shared, out_path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _prepare_next_wave_handoff(
+    store: "HuntStore",
+    cfg: "HackbotConfig",
+    target_id: str,
+    shared: Path,
+    *,
+    prev_wave: int,
+    next_wave: int,
+    remaining_m: float,
+    budget_m: float,
+) -> Path:
+    """Archive prior wave notes & raw primitives outside `notes/web_deep/`, rewrite `primitives.md`,
+    compile the unanchored handoff markdown, and reset Stop #1 coverage state."""
+    verified_prims = sanitize_and_archive_primitives(shared, prev_wave)
+    out = compile_unanchored_handoff(
+        store,
+        cfg,
+        target_id,
+        wave=next_wave,
+        remaining_m=remaining_m,
+        budget_m=budget_m,
+        verified_primitives=verified_prims,
+    )
+    archive_wave_notes(cfg, target_id, prev_wave, shared=shared)
+    return out
+
+
+def _previous_wave_model(store: "HuntStore", target_id: str, prev_wave: int) -> tuple[str, str] | None:
+    if prev_wave < 1:
+        return None
+    row = store.conn.execute(
+        "SELECT harness, model_id FROM runs WHERE target_id=? AND role='web_deep' AND wave=? ORDER BY started_at DESC LIMIT 1",
+        (target_id, int(prev_wave)),
+    ).fetchone()
+    if row is None:
+        return None
+    return (str(row["harness"] or DEFAULT_DROID_HARNESS), str(row["model_id"] or ""))
+
+
+def _latest_wave_run(store: "HuntStore", target_id: str, wave: int, active_run_id: str | None) -> Any:
+    if active_run_id:
+        r = store.get_run(active_run_id)
+        if r is not None:
+            return r
+    return store.conn.execute(
+        "SELECT * FROM runs WHERE target_id=? AND role='web_deep' AND wave=? ORDER BY started_at DESC LIMIT 1",
+        (target_id, int(wave)),
+    ).fetchone()
+
+
 def _launch_wave(
     orch: Any,
     target_id: str,
     shared: Path,
-    state: dict[str, Any],
     wave: int,
     *,
     handoff_reason: str = "initial",
     remaining_m: float = 0.0,
     budget_m: float = 0.0,
+    already_archived: bool = False,
+    now_ts: float | None = None,
 ) -> Any:
-    prev_model: tuple[str, str] | None = None
-    if state.get("waves"):
-        last = state["waves"][-1]
-        prev_model = (str(last.get("harness") or "acp.daemon-droid"), str(last.get("model_id") or ""))
+    store: HuntStore = orch.store
+    prev_model = _previous_wave_model(store, target_id, wave - 1)
     wave_model = resolve_wave_model(orch.cfg, wave, prev_model=prev_model)
 
-    if wave >= 2:
-        compile_unanchored_handoff(
-            orch.store,
+    if wave >= 2 and not already_archived:
+        _prepare_next_wave_handoff(
+            store,
             orch.cfg,
             target_id,
-            wave=wave,
+            shared,
+            prev_wave=wave - 1,
+            next_wave=wave,
             remaining_m=remaining_m,
             budget_m=budget_m,
         )
-        archive_wave_notes(orch.cfg, target_id, wave - 1)
-        reset_coverage_for_next_wave(orch.cfg, target_id)
+        store.upsert_relay_state(
+            target_id,
+            wave_state="archived",
+            draining_run_id=None,
+            draining_reason=None,
+            wrapup_sent_for_run=None,
+            wrapup_sent_at=None,
+            wrapup_trigger=None,
+        )
+        store.append_event(
+            "relay_wave_archived",
+            {"target_id": target_id, "wave": wave - 1, "next_wave": wave, "reason": handoff_reason},
+        )
 
-    state["current_wave"] = wave
-    state["wrapup_sent_for_run"] = None
-    save_relay_state(shared, state)
-
-    run = orch.new_run(target_id, "web_deep", model_override=wave_model)
-    state["waves"].append(
-        {
-            "wave": wave,
-            "run_id": str(run["run_id"]),
-            "harness": str(run["harness"]),
-            "model_id": str(run["model_id"]),
-            "started_at": str(run["started_at"] or utc_now_iso()),
-            "ended_at": None,
-            "handoff_reason": handoff_reason,
-        }
+    wave_budget = remaining_m if (budget_m > 0 and remaining_m != float("inf")) else budget_m
+    run = orch.new_run(target_id, "web_deep", model_override=wave_model, wave=wave)
+    wave_started = _now_iso(now_ts) if now_ts is not None else str(run["started_at"] or utc_now_iso())
+    if now_ts is not None:
+        store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (wave_started, str(run["run_id"])))
+        store.conn.commit()
+    store.upsert_relay_state(
+        target_id,
+        current_wave=wave,
+        wave_state="running",
+        active_run_id=str(run["run_id"]),
+        wave_started_at=wave_started,
+        wave_budget_m=float(wave_budget or 0.0),
+        wrapup_sent_for_run=None,
+        wrapup_sent_at=None,
+        wrapup_trigger=None,
+        draining_run_id=None,
+        draining_reason=None,
     )
-    save_relay_state(shared, state)
-    orch.store.append_event(
+    store.append_event(
         "relay_wave_started",
         {
             "target_id": target_id,
@@ -479,6 +689,7 @@ def _launch_wave(
             "run_id": str(run["run_id"]),
             "model_id": str(run["model_id"]),
             "reason": handoff_reason,
+            "wave_budget_m": round(float(wave_budget or 0.0), 2),
         },
     )
     return run
@@ -491,11 +702,19 @@ def start_relay_target(orch: Any, target_id: str) -> None:
         raise KeyError(f"target {target_id} not found")
     shared = Path(str(t["shared_folder"]))
     launched_broad = start_step0_and_optional_decompile(orch, target_id, variant_name="var-08-relay")
-    state = load_relay_state(shared)
-    save_relay_state(shared, state)
+    state = _ensure_relay_state(orch.store, target_id)
     if launched_broad:
         return
-    _launch_wave(orch, target_id, shared, state, wave=1, handoff_reason="initial")
+    _elapsed_m, budget_m, remaining_m = _elapsed_and_remaining_minutes(orch.cfg, str(state["started_at"] or ""))
+    _launch_wave(
+        orch,
+        target_id,
+        shared,
+        wave=1,
+        handoff_reason="initial",
+        remaining_m=remaining_m,
+        budget_m=budget_m,
+    )
 
 
 def build_relay_first_message(
@@ -516,13 +735,10 @@ def build_relay_first_message(
         return None
 
     shared = Path(str(target["shared_folder"]))
-    state = load_relay_state(shared)
-    wave = int(state.get("current_wave") or 1)
-    rid = str(run["run_id"])
-    for entry in state.get("waves") or []:
-        if str(entry.get("run_id")) == rid:
-            wave = int(entry.get("wave") or wave)
-            break
+    wave = int(run["wave"] or 0)
+    if wave <= 0:
+        state = store.get_relay_state(str(target["target_id"]))
+        wave = int(state["current_wave"] or 1) if state is not None else 1
 
     dossier_line, snippet, targets_snippet, dossier = load_dossier_brief_parts(shared)
 
@@ -561,20 +777,36 @@ def build_relay_first_message(
     return base_text + extra
 
 
+def _pause_errored_wave(orch: Any, store: "HuntStore", target_id: str, wave: int, run: Any) -> None:
+    rid = str(run["run_id"])
+    status = str(run["status"])
+    reason = f"relay wave {wave} ({rid}) ended with status={status}"
+    store.upsert_relay_state(target_id, wave_state="paused")
+    store.append_event(
+        "relay_wave_errored",
+        {"target_id": target_id, "wave": wave, "run_id": rid, "status": status},
+    )
+    if hasattr(orch, "_pause"):
+        orch._pause(target_id, reason)
+    else:
+        store.set_target_status(target_id, "paused")
+        store.append_event("target_paused", {"target_id": target_id, "why": reason})
+
+
 def dispatch_relay_target(
     orch: Any,
     target_id: str,
     *,
     now_ts: float | None = None,
 ) -> None:
-    """Variant 08 dispatch: conditional `web_broad` -> Wave 1 (`Model A`) -> unanchored Wave 2 (`Model B`) -> fresh `final_gate`."""
+    """Variant 08 dispatch: conditional `web_broad` -> Wave 1 (`Model A`) -> draining -> archived -> Wave 2+ (`Model B`) -> fresh `final_gate`."""
     store: HuntStore = orch.store
     cfg = orch.cfg
     t = store.get_target(target_id)
     if t is None:
         return
     shared = Path(str(t["shared_folder"]))
-    state = load_relay_state(shared)
+    state = _ensure_relay_state(store, target_id, now_ts=now_ts)
 
     cands = store.list_candidates(target_id)
     tiebreaks = [c for c in cands if str(c["status"]) == "tiebreak"]
@@ -592,83 +824,249 @@ def dispatch_relay_target(
     soft_share = float(getattr(cfg, "relay_wave1_soft_share", 0.60))
     hard_share = float(getattr(cfg, "relay_wave1_hard_share", 0.68))
     stall_window_m = float(getattr(cfg, "relay_stall_window_minutes", 20.0))
+    fixation_thresh = max(1, int(getattr(cfg, "relay_fixation_steer_threshold", 2)))
+    wrapup_grace_m = float(getattr(cfg, "relay_wrapup_grace_minutes", 5.0))
 
-    elapsed_m, budget_m, remaining_m = _elapsed_and_remaining_minutes(
-        cfg, str(state.get("started_at") or ""), now_ts=now_ts
+    now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    _target_elapsed_m, budget_m, remaining_m = _elapsed_and_remaining_minutes(
+        cfg, str(state["started_at"] or ""), now_ts=now
     )
 
     deep_live = store.live_run(target_id, "web_deep")
-    current_wave = int(state.get("current_wave") or 0)
+    current_wave = int(state["current_wave"] or 0)
+    wave_state = str(state["wave_state"] or "idle")
 
+    # 1. Explicit draining state: wait for interrupted wave to stop being busy before archiving & launching next wave.
+    if wave_state == "draining":
+        drid = str(state.get("draining_run_id") or "")
+        drun = store.get_run(drid) if drid else None
+        if _is_run_busy(orch, drun):
+            return
+        if drun is not None and str(drun["status"]) == "running":
+            store.update_run_status(drid, "done", ended=True)
+        next_wave = current_wave + 1
+        drain_reason = str(state.get("draining_reason") or "stall_rotation")
+        _prepare_next_wave_handoff(
+            store,
+            cfg,
+            target_id,
+            shared,
+            prev_wave=current_wave,
+            next_wave=next_wave,
+            remaining_m=remaining_m,
+            budget_m=budget_m,
+        )
+        store.upsert_relay_state(
+            target_id,
+            wave_state="archived",
+            draining_run_id=None,
+            draining_reason=drain_reason,
+            wrapup_sent_for_run=None,
+            wrapup_sent_at=None,
+            wrapup_trigger=None,
+        )
+        store.append_event(
+            "relay_wave_archived",
+            {"target_id": target_id, "wave": current_wave, "next_wave": next_wave, "reason": drain_reason},
+        )
+        _launch_wave(
+            orch,
+            target_id,
+            shared,
+            wave=next_wave,
+            handoff_reason=drain_reason,
+            remaining_m=remaining_m,
+            budget_m=budget_m,
+            already_archived=True,
+            now_ts=now,
+        )
+        return
+
+    # 2. Crash-recovery from archived state (archival finished right before restart, next wave not yet launched).
+    if wave_state == "archived" and deep_live is None and current_wave < max_waves:
+        _launch_wave(
+            orch,
+            target_id,
+            shared,
+            wave=current_wave + 1,
+            handoff_reason=str(state.get("draining_reason") or "archived_resume"),
+            remaining_m=remaining_m,
+            budget_m=budget_m,
+            already_archived=True,
+            now_ts=now,
+        )
+        return
+
+    # 3. Initial Wave 1 launch after web_broad completes.
     if deep_live is None and current_wave == 0:
         _launch_wave(
             orch,
             target_id,
             shared,
-            state,
             wave=1,
             handoff_reason="post_web_broad",
             remaining_m=remaining_m,
             budget_m=budget_m,
+            now_ts=now,
         )
         return
 
-    if deep_live is not None and current_wave < max_waves and budget_m > 0 and remaining_m >= min_w2_m:
+    # 4. Active wave monitoring: wave-local clock, active-candidate-only stall tracking, watchdog fixation escalation.
+    if deep_live is not None and current_wave < max_waves and (budget_m <= 0 or remaining_m >= min_w2_m):
         rid = str(deep_live["run_id"])
-        since_cand_m = _minutes_since_last_candidate(
-            store, target_id, str(deep_live["started_at"] or ""), now_ts=now_ts
+        if state.get("active_run_id") != rid:
+            state = dict(store.upsert_relay_state(target_id, active_run_id=rid, wave_state="running"))
+
+        wave_started_at = str(state.get("wave_started_at") or deep_live["started_at"] or "")
+        wave_elapsed_m = _wave_elapsed_minutes(wave_started_at, now_ts=now)
+        wave_budget_m = float(state.get("wave_budget_m") or 0.0)
+        if wave_budget_m <= 0 and budget_m > 0:
+            wave_budget_m = budget_m
+
+        since_cand_m, latest_active_ts = _active_candidate_clock(
+            store, target_id, wave_started_at, now_ts=now
         )
+
+        # Reset wrapup_sent_for_run whenever the active wave files a new non-dropped candidate after wrap-up.
+        wrapup_rid = state.get("wrapup_sent_for_run")
+        wrapup_at_iso = str(state.get("wrapup_sent_at") or "")
+        wrapup_dt = parse_iso_ts(wrapup_at_iso) if wrapup_at_iso else None
+        if wrapup_rid == rid and latest_active_ts is not None:
+            if wrapup_dt is None or latest_active_ts > wrapup_dt.timestamp():
+                state = dict(
+                    store.upsert_relay_state(
+                        target_id,
+                        wrapup_sent_for_run=None,
+                        wrapup_sent_at=None,
+                        wrapup_trigger=None,
+                    )
+                )
+                wrapup_rid = None
+                wrapup_dt = None
+
         is_stalled = since_cand_m >= stall_window_m
-        if is_stalled and elapsed_m >= budget_m * hard_share and state.get("wrapup_sent_for_run") == rid:
-            orch.outbox.append(("end", rid, ""))
-            store.update_run_status(rid, "done", ended=True)
-            for w in state.get("waves") or []:
-                if str(w.get("run_id")) == rid:
-                    w["ended_at"] = utc_now_iso()
-            save_relay_state(shared, state)
-            _launch_wave(
-                orch,
+        wave_start_dt = parse_iso_ts(wave_started_at)
+        steer_since_ts = latest_active_ts if latest_active_ts is not None else (wave_start_dt.timestamp() if wave_start_dt else 0.0)
+        fixation_steers = _count_fixation_steers_since(orch, store, rid, since_ts=steer_since_ts)
+
+        # Check hard rotation -> enter `draining` state (interrupt Wave N; archive & launch Wave N+1 on next tick once stopped).
+        if wrapup_rid == rid:
+            wrapup_trigger = str(state.get("wrapup_trigger") or "stall_timer")
+            should_drain = False
+            drain_reason = "stall_rotation"
+            if wrapup_trigger == "watchdog_fixation":
+                drain_reason = "watchdog_fixation_rotation"
+                if wrapup_dt is not None and (now - wrapup_dt.timestamp()) / 60.0 >= wrapup_grace_m:
+                    should_drain = True
+            elif is_stalled and wave_budget_m > 0 and wave_elapsed_m >= wave_budget_m * hard_share:
+                should_drain = True
+
+            if should_drain:
+                store.upsert_relay_state(
+                    target_id,
+                    wave_state="draining",
+                    draining_run_id=rid,
+                    draining_reason=drain_reason,
+                )
+                orch.outbox.append(("end", rid, ""))
+                store.append_event(
+                    "relay_wave_draining",
+                    {
+                        "target_id": target_id,
+                        "wave": current_wave,
+                        "run_id": rid,
+                        "reason": drain_reason,
+                        "wave_elapsed_m": wave_elapsed_m,
+                    },
+                )
+                return
+
+        # Check early wrap-up steer triggered by repeated watchdog fixation steers with 0 new active candidates.
+        if wrapup_rid != rid and fixation_steers >= fixation_thresh:
+            store.upsert_relay_state(
                 target_id,
-                shared,
-                state,
-                wave=current_wave + 1,
-                handoff_reason="stall_rotation",
-                remaining_m=remaining_m,
-                budget_m=budget_m,
+                wrapup_sent_for_run=rid,
+                wrapup_sent_at=_now_iso(now),
+                wrapup_trigger="watchdog_fixation",
             )
-            return
-        if is_stalled and elapsed_m >= budget_m * soft_share and state.get("wrapup_sent_for_run") != rid:
-            state["wrapup_sent_for_run"] = rid
-            save_relay_state(shared, state)
-            orch.post(
+            _send_wrapup_steer(
+                orch,
                 deep_live,
-                f"[Relay Checkpoint] Elapsed {elapsed_m:.1f}m / {budget_m:.0f}m with no new candidate in "
-                f"{since_cand_m:.0f}m. File any verified finding or primitive (`primitives.md`) now and wrap up "
-                f"cleanly so a fresh cross-model Wave {current_wave + 1} hunter can take over with the remaining "
-                f"{remaining_m:.0f}m.",
+                f"[Relay Checkpoint] Watchdog issued {fixation_steers} fixation steers with 0 new active candidates "
+                f"(wave elapsed {wave_elapsed_m:.1f}m, {remaining_m:.0f}m remaining). File any verified finding or "
+                f"primitive (`primitives.md`) now and wrap up cleanly so a fresh cross-model Wave {current_wave + 1} "
+                f"hunter can take over.",
             )
             store.append_event(
                 "relay_wrapup_nudge",
-                {"target_id": target_id, "wave": current_wave, "run_id": rid, "elapsed_m": elapsed_m},
+                {
+                    "target_id": target_id,
+                    "wave": current_wave,
+                    "run_id": rid,
+                    "wave_elapsed_m": wave_elapsed_m,
+                    "trigger": "watchdog_fixation",
+                    "fixation_steers": fixation_steers,
+                },
             )
             return
 
-    if deep_live is None and current_wave >= 1:
-        if state.get("waves") and not state["waves"][-1].get("ended_at"):
-            state["waves"][-1]["ended_at"] = utc_now_iso()
-            save_relay_state(shared, state)
+        # Check timer-based soft wrap-up steer (wave-local elapsed >= wave_budget_m * soft_share AND stalled).
+        if (
+            wrapup_rid != rid
+            and is_stalled
+            and wave_budget_m > 0
+            and wave_elapsed_m >= wave_budget_m * soft_share
+        ):
+            store.upsert_relay_state(
+                target_id,
+                wrapup_sent_for_run=rid,
+                wrapup_sent_at=_now_iso(now),
+                wrapup_trigger="stall_timer",
+            )
+            _send_wrapup_steer(
+                orch,
+                deep_live,
+                f"[Relay Checkpoint] Wave {current_wave} elapsed {wave_elapsed_m:.1f}m / {wave_budget_m:.0f}m "
+                f"with no new active candidate in {since_cand_m:.0f}m. File any verified finding or primitive "
+                f"(`primitives.md`) now and wrap up cleanly so a fresh cross-model Wave {current_wave + 1} hunter "
+                f"can take over with the remaining {remaining_m:.0f}m.",
+            )
+            store.append_event(
+                "relay_wrapup_nudge",
+                {
+                    "target_id": target_id,
+                    "wave": current_wave,
+                    "run_id": rid,
+                    "wave_elapsed_m": wave_elapsed_m,
+                    "trigger": "stall_timer",
+                },
+            )
+            return
 
-        can_start_next = current_wave < max_waves and (budget_m <= 0 or remaining_m >= min_w2_m)
+    # 5. Wave ended (no live web_deep run): handle errored waves explicitly, or advance cleanly on `done`.
+    if deep_live is None and current_wave >= 1:
+        last_wave_run = _latest_wave_run(store, target_id, current_wave, state.get("active_run_id"))
+        if last_wave_run is not None and str(last_wave_run["status"] or "") in _ERRORED_RUN_STATUSES:
+            if str(t["status"] or "") != "paused":
+                _pause_errored_wave(orch, store, target_id, current_wave, last_wave_run)
+            return
+
+        can_start_next = (
+            last_wave_run is not None
+            and str(last_wave_run["status"] or "") == "done"
+            and current_wave < max_waves
+            and (budget_m <= 0 or remaining_m >= min_w2_m)
+        )
         if can_start_next:
             _launch_wave(
                 orch,
                 target_id,
                 shared,
-                state,
                 wave=current_wave + 1,
                 handoff_reason="wave_completed",
                 remaining_m=remaining_m,
                 budget_m=budget_m,
+                now_ts=now,
             )
             return
 
@@ -686,11 +1084,13 @@ def dispatch_relay_target(
     producers_done = (
         analyst_live is None
         and deep_live is None
+        and wave_state not in ("draining", "archived", "paused")
         and has_done_deep
         and waves_exhausted
     )
     if close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
         if str(t["status"]) != "done":
+            store.upsert_relay_state(target_id, wave_state="done")
             store.set_target_status(target_id, "done")
             store.append_event(
                 "target_done",

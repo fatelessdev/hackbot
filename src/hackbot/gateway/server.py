@@ -21,24 +21,27 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-try:
-    from curl_cffi import CurlOpt
-    from curl_cffi.requests import AsyncSession as CurlAsyncSession
-except ImportError:  # pragma: no cover - depends on the host install
-    CurlAsyncSession = None  # type: ignore[assignment,misc]
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from hackbot.core.config import HackbotConfig, get_config
+from hackbot.core.net import is_private_or_metadata_ip
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
-from hackbot.core.store import HuntStore, validate_actor_profile
+from hackbot.core.store import HuntStore, is_valid_session_id, validate_actor_profile
 from hackbot.gateway import hostexec
+from hackbot.gateway.http_pool import (
+    CURL_IMPERSONATE,
+    DnsPinCache,
+    GatewayHttpPool,
+    format_curl_resolve_pin,
+    resolve_and_verify_ips,
+)
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
 _web_scope = load_surface_module("web", "scope")
 _web_sweep = load_surface_module("web", "sweep")
 ScopeChecker = _web_scope.ScopeChecker
-_is_private_or_metadata_ip = _web_scope._is_private_or_metadata_ip
 validate_researcher_alias = _web_scope.validate_researcher_alias
 ParameterSweeper = _web_sweep.ParameterSweeper
 from hackbot.core.util import (
@@ -70,7 +73,6 @@ _WAF_SIGNATURES = (
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
-CURL_IMPERSONATE = "chrome"
 
 log = logging.getLogger("hackbot.gateway")
 
@@ -213,7 +215,6 @@ class RateAndWafGuard:
         self._frozen_until: dict[str, float] = {}
         self._endpoint_cooldown: dict[tuple[str, str], float] = {}
         self._recent_429_paths: dict[str, list[tuple[float, str]]] = {}
-        self._leases: dict[str, int] = {}
         self._lock = threading.RLock()
 
     def frozen_remaining(self, host: str) -> float:
@@ -229,19 +230,6 @@ class RateAndWafGuard:
             if db_until is not None:
                 store_rem = max(0.0, round(db_until - now_epoch, 2))
         return max(local_rem, store_rem)
-
-    def lease(self, hosts: list[str]) -> None:
-        """Reserve *hosts* for a rate-capped recon subprocess; direct requests wait until release."""
-        for h in hosts:
-            self._leases[h.lower()] = self._leases.get(h.lower(), 0) + 1
-
-    def release(self, hosts: list[str]) -> None:
-        for h in hosts:
-            left = self._leases.get(h.lower(), 0) - 1
-            if left > 0:
-                self._leases[h.lower()] = left
-            else:
-                self._leases.pop(h.lower(), None)
 
     def check_and_consume(self, host: str, program_max_rps: float, *, path_shape: str | None = None) -> tuple[bool, str, float]:
         with self._lock:
@@ -263,8 +251,6 @@ class RateAndWafGuard:
                 return False, "endpoint_rate_limited", round(ep_until - now, 2)
             if ep_until is not None and now >= ep_until:
                 del self._endpoint_cooldown[ep_key]
-        if self._leases.get(h):
-            return False, "recon_in_progress", 1.0
 
         eff_rps = self.config.effective_host_rps(program_max_rps)
         bucket = self._hosts.get(h)
@@ -357,94 +343,10 @@ def header_get(headers: dict[str, Any], name: str) -> str | None:
     return None
 
 
-def format_curl_resolve_pin(host: str, port: int, ips: list[str]) -> str:
-    """Build a `CURLOPT_RESOLVE` entry pinning ALL SSRF-validated IPs with IPv4 first (then IPv6)
-    so libcurl's Happy Eyeballs never deadlocks on a single blackholed IPv6 address while still supporting IPv6-only hosts."""
-    deduped = list(dict.fromkeys(str(ip).strip() for ip in ips if str(ip).strip()))
-    ordered = [ip for ip in deduped if ":" not in ip] + [ip for ip in deduped if ":" in ip]
-    rendered = ",".join(ip if ":" not in ip else f"[{ip}]" for ip in ordered)
-    return f"{host}:{port}:{rendered}"
-
-
 async def resolve_for_pin(host: str, port: int) -> list[str]:
     """The addresses a request will be pinned to (tests replace this)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return [str(i[4][0]).split("%", 1)[0] for i in infos]
-
-
-async def async_http_request(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    body: str | None,
-    *,
-    timeout_s: float = 15.0,
-    allow_local_fixture_scope: bool = False,
-) -> dict[str, Any]:
-    """Send exactly one request (never follows redirects).
-
-    Uses ``curl_cffi`` with a Chrome TLS/HTTP2 fingerprint when installed and
-    falls back to ``httpx.AsyncClient`` otherwise. Proxy environment variables
-    are ignored by both.
-
-    ``allow_local_fixture_scope`` is a test-mode-only exemption (off in production,
-    set only by ``--allow-local-scope`` / ``HACKBOT_ALLOW_LOCAL_SCOPE=1``) that permits
-    pinning to loopback/private addresses so local benchmark fixtures are reachable.
-    """
-    data = body.encode("utf-8") if body is not None else None
-    if CurlAsyncSession is not None:
-        # Resolved once, checked, then pinned: no second lookup can answer with another address (DNS rebinding).
-        parsed = urlparse(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        ips = await resolve_for_pin(str(parsed.hostname), port)
-        if not ips or (not allow_local_fixture_scope and any(_is_private_or_metadata_ip(ip) for ip in ips)):
-            raise PermissionError(f"DNS resolved to a blocked address: {ips}")
-        pin = format_curl_resolve_pin(str(parsed.hostname), port, ips)
-        async with CurlAsyncSession(
-            impersonate=CURL_IMPERSONATE,
-            verify=True,
-            allow_redirects=False,
-            timeout=timeout_s,
-            trust_env=False,
-            curl_options={CurlOpt.RESOLVE: [pin]},
-        ) as session:
-            resp = await session.request(
-                method,
-                url,
-                headers=headers,
-                data=data,
-                allow_redirects=False,
-                verify=True,
-                impersonate=CURL_IMPERSONATE,
-                timeout=timeout_s,
-            )
-        transport = "curl_cffi"
-    else:
-        async with httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout_s, trust_env=False) as client:
-            resp = await client.request(method, url, headers=headers, content=data)
-        transport = "httpx"
-    hdrs = _headers_to_dict(resp.headers)
-    return {
-        "status": int(resp.status_code),
-        "headers": hdrs,
-        "body": resp.text,
-        "content_type": header_get(hdrs, "content-type"),
-        "transport": transport,
-    }
-
-
-def default_http_transport(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    body: str | None,
-    *,
-    timeout_s: float = 15.0,
-    allow_local_fixture_scope: bool = False,
-) -> dict[str, Any]:
-    return run_coro_blocking(
-        async_http_request(method, url, headers, body, timeout_s=timeout_s, allow_local_fixture_scope=allow_local_fixture_scope)
-    )
 
 
 def send_discord_webhook(webhook_url: str, title: str, payload: dict[str, Any]) -> bool:
@@ -464,28 +366,14 @@ def verify_resolved_host_public(
     url: str,
     *,
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
-) -> None:
+) -> list[str]:
     """Resolve hostname via DNS and block any private, loopback, or cloud-metadata IP."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").strip().strip("[]")
     if not host:
         raise PermissionError("missing hostname for DNS check")
-    if _is_private_or_metadata_ip(host):
-        raise PermissionError(f"DNS resolved to blocked private/metadata IP: {host}")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    infos = resolver(host, port, type=socket.SOCK_STREAM)
-    for info in infos:
-        sockaddr = info[4]
-        ip_raw = str(sockaddr[0]).split("%", 1)[0]
-        if _is_private_or_metadata_ip(ip_raw):
-            raise PermissionError(f"DNS resolved to blocked private/metadata IP: {ip_raw}")
-        try:
-            addr = ipaddress.ip_address(ip_raw)
-            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                if _is_private_or_metadata_ip(str(addr.ipv4_mapped)):
-                    raise PermissionError(f"DNS resolved to blocked private/metadata IP: {ip_raw}")
-        except ValueError:
-            raise PermissionError(f"DNS resolved to unparseable IP address: {ip_raw}") from None
+    return resolve_and_verify_ips(host, port, resolver=resolver, allow_local_fixture_scope=False)
 
 
 class GatewayHandler(V7Ops):
@@ -519,6 +407,11 @@ class GatewayHandler(V7Ops):
         self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
+        self._dns_cache = DnsPinCache(
+            resolver=lambda *a, **kw: self.dns_resolver(*a, **kw),
+            clock=clock,
+        )
+        self._http_pool = GatewayHttpPool(dns_cache=self._dns_cache, allow_local_fixture_scope=allow_local_fixture_scope, clock=clock)
         self._native_exec = subprocess_runner is None
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
@@ -532,6 +425,9 @@ class GatewayHandler(V7Ops):
         self.init_v7()
 
     def close(self) -> None:
+        self._sync_worker.shutdown(wait=False, cancel_futures=True)
+        self._http_pool.close()
+        self._dns_cache.clear()
         if self._oob_manager is not None:
             self._oob_manager.stop()
             self._oob_manager = None
@@ -542,10 +438,16 @@ class GatewayHandler(V7Ops):
         url: str,
         headers: dict[str, str],
         body: str | None,
+        *,
+        resolved_ips: list[str] | None = None,
     ) -> dict[str, Any]:
-        return default_http_transport(
-            method, url, headers, body,
+        return self._http_pool.request(
+            method,
+            url,
+            headers,
+            body,
             timeout_s=self.config.http_timeout_seconds,
+            resolved_ips=resolved_ips,
             allow_local_fixture_scope=self.allow_local_fixture_scope,
         )
 
@@ -621,8 +523,14 @@ class GatewayHandler(V7Ops):
             return op, None, {"ok": False, "error": auth_err or "unauthorized"}
         # A scout subagent carries its lead's token; Daemon sets HB_SESSION_ID/HB_SESSION_TITLE, `hb` passes them on.
         sid = payload.get("session_id")
+        if sid is not None and sid != "":
+            if not isinstance(sid, str) or not is_valid_session_id(sid):
+                log.warning("invalid_session_id op=%s run=%s", op, run["run_id"])
+                return op, None, {"ok": False, "error": "invalid session_id"}
+        else:
+            sid = None
         title = payload.get("session_title")
-        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), str(sid) if sid else None, str(title) if title else None))
+        run = dict(self.store.caller_run(self.store.get_run(run["run_id"]), sid, str(title) if title else None))
         if op not in ROLE_OPS.get(str(run["role"]), frozenset()):
             log.warning("role_denied run=%s role=%s op=%s", run["run_id"], run["role"], op)
             self.store.append_event("role_denied", {"run_id": run["run_id"], "role": run["role"], "op": op})
@@ -847,14 +755,24 @@ class GatewayHandler(V7Ops):
         hop_host = host
         req_t0 = time.perf_counter()
         while True:
+            resolved_ips: list[str] | None = None
             if not self.allow_local_fixture_scope:
                 try:
-                    verify_resolved_host_public(cur_url, resolver=self.dns_resolver)
+                    _, _, resolved_ips = self._dns_cache.resolve_url(cur_url, allow_local_fixture_scope=False)
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": cur_url, "error": str(exc)})
                     return {"ok": False, "error": f"ssrf denied: {exc}", "redirect_chain": chain}
             try:
-                resp = self.http_transport(cur_method, cur_url, headers, cur_body)
+                if self.http_transport == self._default_http_transport:
+                    resp = self._default_http_transport(
+                        cur_method,
+                        cur_url,
+                        headers,
+                        cur_body,
+                        resolved_ips=resolved_ips,
+                    )
+                else:
+                    resp = self.http_transport(cur_method, cur_url, headers, cur_body)
             except Exception as exc:
                 self.store.append_event(
                     "http_transport_error",
@@ -898,12 +816,12 @@ class GatewayHandler(V7Ops):
         endpoint_429 = False
         if rate_waf == "waf_freeze":
             is_waf = True
-            self._record_waf_freeze(prog, target_id, hop_host, status)
+            self._record_waf_freeze(prog, target_id, hop_host, status, run_id=str(run["run_id"]) if run and run["run_id"] else None)
         elif rate_waf == "endpoint_429":
             ep_outcome, _until = self.guard.trigger_endpoint_429(hop_host, canonical_path_shape(cur_url))
             if ep_outcome == "waf_freeze":
                 is_waf = True
-                self._record_waf_freeze(prog, target_id, hop_host, status)
+                self._record_waf_freeze(prog, target_id, hop_host, status, run_id=str(run["run_id"]) if run and run["run_id"] else None)
             else:
                 endpoint_429 = True
                 self.store.append_event("endpoint_429_cooldown", {"target_id": target_id, "host": hop_host, "path_shape": canonical_path_shape(cur_url)})
@@ -961,7 +879,8 @@ class GatewayHandler(V7Ops):
 
         body_hash = sha256_text(resp_body)
         web_ops = load_surface_module("web", "ops")
-        auto_ids = web_ops.extract_auto_ids(status, resp_body, resp.get("content_type"))
+        resp_artifacts = web_ops.extract_response_artifacts(status, resp_headers, resp_body, resp.get("content_type"))
+        auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]
         signals = web_ops.compute_auto_signals(
             self.store,
             target_id=target_id,
@@ -974,7 +893,9 @@ class GatewayHandler(V7Ops):
             resp_body=resp_body,
             body_hash=body_hash,
         )
-        body_file = web_ops.persist_body_file(self.notes_path(target_id, str(run["role"])) / "scratch", flow_id, resp_body)
+        body_file = web_ops.persist_body_file(
+            self.notes_path(target_id, str(run["role"]), run_id=str(run["run_id"])) / "scratch", flow_id, resp_body
+        )
 
         ent_payload: dict[str, Any] = {"auto_ids": auto_ids, "elapsed_ms": elapsed_ms}
         if has_auth_override:
@@ -1001,26 +922,29 @@ class GatewayHandler(V7Ops):
             entities_json=safe_json_dumps(ent_payload),
             scope_status="in_scope",
             unreliable=1 if is_waf else 0,
+            run_id=str(run["run_id"]) if run and run["run_id"] else None,
         )
         self.store.insert_observation(obs)
-        # Add-On A (T4.3): passive 0-token multi-step workflow stitching on 2xx state-changing requests.
-        try:
-            wf_mod = load_surface_module("web", "workflow")
-            wf_mod.record_step_and_stitch(
-                self.store,
-                target_id=target_id,
-                actor=actor,
-                method=method.upper(),
-                status=status,
-                url=cur_url,
-                request_body=body,
-                flow_id=flow_id,
-                path_shape=obs.path_shape,
-                request_headers=sanitized_req_headers,
-                auto_ids=auto_ids,
-            )
-        except Exception:
-            pass
+        # Add-On A: passive 0-token cross-actor workflow provenance DAG stitching on qualifying mutations.
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
+            try:
+                wf_mod = load_surface_module("web", "workflow")
+                wf_mod.record_step_and_stitch(
+                    self.store,
+                    target_id=target_id,
+                    actor=actor,
+                    method=method.upper(),
+                    status=status,
+                    url=cur_url,
+                    request_body=body,
+                    flow_id=flow_id,
+                    path_shape=obs.path_shape,
+                    request_headers=sanitized_req_headers,
+                    resp_headers=resp_headers,
+                    auto_ids=resp_artifacts,
+                )
+            except Exception:
+                pass
         receipt = web_ops.build_compact_receipt(
             flow_id=flow_id,
             status=status,
@@ -1044,7 +968,16 @@ class GatewayHandler(V7Ops):
             receipt.setdefault("signals", []).append(f"SESSION_EXPIRED:{actor}")
         return receipt
 
-    def _record_waf_freeze(self, prog: dict[str, Any], target_id: str, host: str, status: int, *, source: str = "http") -> None:
+    def _record_waf_freeze(
+        self,
+        prog: dict[str, Any],
+        target_id: str,
+        host: str,
+        status: int,
+        *,
+        source: str = "http",
+        run_id: str | None = None,
+    ) -> None:
         self.guard.trigger_waf_freeze(host, target_id=target_id, status=status, source=source)
         self.store.insert_fact(
             Fact(
@@ -1054,6 +987,7 @@ class GatewayHandler(V7Ops):
                 fact_kind="waf",
                 summary=f"HTTP {status} rate/WAF block on {host} ({source}); host frozen for {self.config.waf_freeze_seconds}s",
                 created_at=utc_now_iso(),
+                run_id=run_id,
             )
         )
         self.store.append_event("waf_freeze", {"host": host, "status": status, "target_id": target_id, "source": source})
@@ -1107,15 +1041,23 @@ class GatewayHandler(V7Ops):
         # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         follow_redirs = mode not in ("cache-poison", "cache-deception")
 
-        def caller(a: str, m: str, u: str, b: Any, hdrs: dict[str, str] | None = None) -> dict[str, Any]:
+        def caller(
+            a: str,
+            m: str,
+            u: str,
+            b: Any,
+            extra_headers: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
             body = b if (b is None or isinstance(b, str)) else json.dumps(b)
-            extra_hdrs: dict[str, str] = dict(hdrs or {})
-            if (
-                isinstance(body, str)
-                and body.lstrip().startswith(("{", "["))
-                and not any(k.lower() == "content-type" for k in extra_hdrs)
-            ):
-                extra_hdrs["Content-Type"] = "application/json"
+            merged_hdrs: dict[str, str] = {}
+            if isinstance(body, str) and body.lstrip().startswith(("{", "[")):
+                merged_hdrs["Content-Type"] = "application/json"
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    if hk.lower() == "content-type":
+                        merged_hdrs = {k: v for k, v in merged_hdrs.items() if k.lower() != "content-type"}
+                    merged_hdrs[hk] = hv
+            hdrs_arg = merged_hdrs or None
             res = self._execute_scoped_http(
                 run,
                 tid,
@@ -1123,7 +1065,7 @@ class GatewayHandler(V7Ops):
                 m,
                 u,
                 body,
-                extra_headers=extra_hdrs or None,
+                extra_headers=hdrs_arg,
                 follow_redirects=follow_redirs,
             )
             if res.get("ok") is False and res.get("error") == "host_rate_limit":
@@ -1137,7 +1079,7 @@ class GatewayHandler(V7Ops):
                         m,
                         u,
                         body,
-                        extra_headers=extra_hdrs or None,
+                        extra_headers=hdrs_arg,
                         follow_redirects=follow_redirs,
                     )
             return res
@@ -1894,11 +1836,13 @@ class GatewayHandler(V7Ops):
     def _op_fact(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "brief"))
         tid = str(run["target_id"])
+        rid = str(run["run_id"])
+        run_wave = int(run.get("wave") or 1)
         t = self.store.get_target(tid)
         if not t:
             return {"ok": False, "error": "target not found"}
         if action == "brief":
-            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid)}
+            return {"ok": True, "brief_lines": self.store.compile_target_brief(tid, run_id=rid)}
         if action == "add":
             try:
                 kind = normalize_fact_kind(str(payload.get("fact_kind", "architecture")))
@@ -1953,8 +1897,8 @@ class GatewayHandler(V7Ops):
                         }
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(
-                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? LIMIT 1",
-                (str(t["program_id"]), tid, kind, summary_text),
+                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? AND COALESCE(wave, 1)=? LIMIT 1",
+                (str(t["program_id"]), tid, kind, summary_text, run_wave),
             ).fetchone()
             if existing is not None:
                 return {"ok": True, "fact_id": str(existing["fact_id"]), "deduplicated": True}
@@ -1967,20 +1911,18 @@ class GatewayHandler(V7Ops):
                 summary=summary_text,
                 proof_flow_id=flow,
                 created_at=utc_now_iso(),
+                run_id=rid,
+                wave=run_wave,
             )
             self.store.insert_fact(fact)
             return {"ok": True, "fact_id": fact.fact_id}
-        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]))
+        rows = self.store.search_facts(str(payload.get("query", "*")), program_id=str(t["program_id"]), run_id=rid)
         return {"ok": True, "facts": [dict(r) for r in rows]}
 
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         jp_mod = load_surface_module("web", "jwt_proto")
-        rows = self.store.conn.execute(
-            "SELECT session_id, actor_profile, status, cookies_json, headers_json, jwt_raw, expires_at, updated_at "
-            "FROM sessions WHERE target_id=? ORDER BY actor_profile",
-            (tid,),
-        ).fetchall()
+        rows = self.store.list_sessions(tid)
         sessions = []
         for r in rows:
             auth = jp_mod.describe_session_auth(r)
@@ -1994,7 +1936,7 @@ class GatewayHandler(V7Ops):
                     "status": r["status"] if "status" in r.keys() else "valid",
                     "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
                     "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-                    "has_jwt": bool(r["jwt_raw"]),
+                    "has_jwt": auth.get("auth_kind") == "jwt",
                     "expires_at": r["expires_at"],
                     "updated_at": r["updated_at"],
                     "auth": auth,
@@ -2045,6 +1987,11 @@ class GatewayHandler(V7Ops):
                 pass
         cookie_names = sorted(cookies.keys())
         header_names = sorted(headers.keys())
+        jp_mod = load_surface_module("web", "jwt_proto")
+        auth_meta = jp_mod.describe_session_auth(
+            {"jwt_raw": jwt_raw, "cookies_json": json.dumps(cookies), "headers_json": json.dumps(headers)}
+        )
+        has_jwt = auth_meta.get("auth_kind") == "jwt"
         self.store.append_event(
             "session_set",
             {
@@ -2053,12 +2000,10 @@ class GatewayHandler(V7Ops):
                 "actor": actor,
                 "cookie_names": cookie_names,
                 "header_names": header_names,
-                "has_jwt": bool(jwt_raw),
+                "has_jwt": has_jwt,
             },
         )
-        jp_mod = load_surface_module("web", "jwt_proto")
-        auth_meta = jp_mod.describe_session_auth({"jwt_raw": jwt_raw, "headers_json": json.dumps(headers)})
-        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, bool(jwt_raw))
+        log.info("session_set target=%s actor=%s cookies=%s headers=%s jwt=%s", tid, actor, cookie_names, header_names, has_jwt)
         return {
             "ok": True,
             "target_id": tid,
@@ -2066,10 +2011,10 @@ class GatewayHandler(V7Ops):
             "status": "valid",
             "cookie_names": cookie_names,
             "header_names": header_names,
-            "has_jwt": bool(jwt_raw),
+            "has_jwt": has_jwt,
             **(
                 {"recommended_skill": "bb-web-jwt-proto", "jwt_alg": auth_meta.get("alg")}
-                if auth_meta.get("auth_kind") == "jwt"
+                if has_jwt
                 else {}
             ),
         }
@@ -2229,6 +2174,9 @@ class GatewayHandler(V7Ops):
         return jp_mod.handle_jwt_op(payload, store=self.store, run=run)
 
     def _op_proto(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        action = str(payload.get("action") or "decode").strip().lower()
+        if str(run["role"]) in ("verifier", "jury", "final_gate") and action != "decode":
+            return {"ok": False, "error": f"proto {action!r} is read-only for the {run['role']} role; only proto decode is allowed"}
         jp_mod = load_surface_module("web", "jwt_proto")
         return jp_mod.handle_proto_op(self.store, run, payload)
 
@@ -2250,8 +2198,11 @@ class GatewayHandler(V7Ops):
                     ok_alias, msg = validate_researcher_alias(str(email), str(p["platform"]), self.config.researcher_handle)
                     if not ok_alias:
                         return {"ok": False, "error": msg}
+            t_row = self.store.get_target(tid)
+            pid = str(t_row["program_id"]) if t_row is not None else ""
             obj = ActorObject(
                 obj_id=new_ulid("obj_"),
+                program_id=pid,
                 target_id=tid,
                 actor=str(payload.get("actor", "user_a")),
                 entity_type=str(payload["entity_type"]),

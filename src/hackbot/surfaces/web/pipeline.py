@@ -656,24 +656,23 @@ def prepare_final_gate_candidate(
 
     cid = int(cand["cand_id"])
     store.set_current_cand(str(fg_run["run_id"]), cid)
-    fg_notes = notes_path(cfg, target_id, "final_gate")
+    fg_notes = notes_path(cfg, target_id, "final_gate", run_id=str(fg_run["run_id"]))
     fg_notes.mkdir(parents=True, exist_ok=True)
     rep_file = fg_notes / f"report-{cid}.md"
     if rep_file.is_symlink():
         raise SafePathError(f"refusing to write through symlink: {rep_file}")
-    if not rep_file.is_file():
-        draft = store.get_draft(cid)
-        if draft is not None and str(draft["markdown"] or "").strip():
-            safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
-        else:
-            locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-            safe_write_text(
-                fg_notes,
-                rep_file,
-                f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
-                f"{cand['attacker_story']}\n",
-                encoding="utf-8",
-            )
+    draft = store.get_draft(cid)
+    if draft is not None and str(draft["markdown"] or "").strip():
+        safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
+    else:
+        locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+        safe_write_text(
+            fg_notes,
+            rep_file,
+            f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
+            f"{cand['attacker_story']}\n",
+            encoding="utf-8",
+        )
     staged_artifacts, proof_flows, control_flows, oob_hits = _stage_final_gate_artifacts(
         store, cfg, target_id, cid, fg_notes
     )
@@ -831,6 +830,7 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
 
@@ -840,14 +840,14 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     parked = _read_parked_primitives(shared)
     guard_holds = [e for e in real_failed if e.get("drop_rule") == "guard-holds"]
 
-    routes = store.read_twin_sidecar(handle, "routes")
-    gql_ops = store.read_twin_sidecar(handle, "graphql_ops")
-    sinks = store.read_twin_sidecar(handle, "sinks")
+    routes = store.read_twin_sidecar(program_id, "routes")
+    gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
+    sinks = store.read_twin_sidecar(program_id, "sinks")
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     obj_summary = ", ".join(f"{o['actor']}:{o['entity_type']}.{o['field_name']}={o['value']}" for o in objs[:10]) or "none"
-    wf_summary = ", ".join(f"{w['workflow_id']}({w['name']})" for w in workflows[:6]) or "none"
+    wf_summary = ", ".join(f"{w['graph_id']}({w['name']})" for w in workflows[:6]) or "none"
 
     lines: list[str] = [
         f"# Settled Target Ledger — {handle} (`{target_id}`)",
