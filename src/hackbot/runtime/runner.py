@@ -17,7 +17,7 @@ from typing import Any
 from hackbot.core.paths import SafePathError, notes_path, program_of, run_token_file, safe_write_text, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for, load_surface_module
-from hackbot.core.config import DAEMON_HARNESS, HackbotConfig
+from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family
 from hackbot.runtime.ipc import (
     DEFAULT_SANDBOX_LEVEL,
     assign_session_to_hackbot_hq,
@@ -53,19 +53,6 @@ def precompact_hook_command(cfg: HackbotConfig, target_id: str, run_id: str | No
     if run_id:
         cmd.extend(["--run-id", str(run_id)])
     return shlex.join(cmd)
-
-
-def infer_model_family(model_id: str) -> str:
-    """Recorded on the run for the eval (`runs.model_family`); no rule depends on it."""
-    low = model_id.strip().lower()
-    for needle, family in (
-        ("claude", "anthropic"), ("opus", "anthropic"), ("sonnet", "anthropic"),
-        ("gemini", "google"), ("neon", "google"), ("glm", "zhipu"), ("deepseek", "deepseek"),
-        ("muse", "muse"), ("mimo", "xiaomi"),
-    ):
-        if needle in low:
-            return family
-    return "unknown"
 
 
 def on_host(harness: str) -> bool:

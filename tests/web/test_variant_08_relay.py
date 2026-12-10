@@ -44,7 +44,8 @@ from hackbot.core.util import new_ulid, utc_now_iso
 from hackbot.gateway.server import GatewayHandler
 from hackbot.runtime import hq
 from hackbot.runtime.orchestrator import Orchestrator
-from hackbot.runtime.runner import infer_model_family, precompact_hook_command
+from hackbot.core.config import infer_model_family
+from hackbot.runtime.runner import precompact_hook_command
 from hackbot.surfaces.web import coverage
 from hackbot.surfaces.web.pipeline import dispatch_web_target
 from hackbot.variants.common import run_deterministic_step0
@@ -177,6 +178,29 @@ def test_relay_model_defaults_and_cross_family_guarantee(tmp_path: Path, monkeyp
     pw2 = resolve_wave_model(prod_cfg, 2, prev_model=pw1)
     assert pw2[1] == "custom:claude-plan-opus-4-8"
     assert prod_cfg.final_gate == ("agy", "gemini-4-neon-high")
+    assert prod_cfg.relay_fallback_models[1][1] == "custom:claude-plan-opus-4-8"
+
+    custom_pool_cfg = _cfg(
+        tmp_path,
+        relay_wave2_model=("acp.daemon-droid", "custom:claude-plan-opus-4-8"),
+        relay_fallback_models=(
+            ("acp.daemon-droid", "custom:claude-plan-haiku-5-5"),
+            ("acp.daemon-droid", "custom:opencode-go-glm-5.3"),
+        ),
+    )
+    assert resolve_wave_model(
+        custom_pool_cfg,
+        2,
+        prev_model=("acp.daemon-droid", "custom:claude-plan-sonnet-4"),
+    ) == ("acp.daemon-droid", "custom:opencode-go-glm-5.3")
+
+    monkeypatch.setenv("HACKBOT_RELAY_WAVE2", "acp.daemon-droid|custom:claude-plan-opus-4-8")
+    override_cfg = _cfg(tmp_path)
+    assert resolve_wave_model(
+        override_cfg,
+        2,
+        prev_model=("acp.daemon-droid", "custom:claude-plan-haiku-5-5"),
+    ) == ("acp.daemon-droid", "custom:claude-plan-opus-4-8")
 
 
 def test_wave_fact_isolation_across_cli_gateway_and_briefs(tmp_path: Path) -> None:
