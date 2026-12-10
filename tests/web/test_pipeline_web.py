@@ -157,15 +157,15 @@ def test_soft_web_coverage_hook_filters_static_blocks_once_then_logs_gaps(store:
     )
     store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={})
     store.save_session(tid, "user_b", cookies={"sid": "b"}, headers={})
-    # Only probed user_a on /api/v1/orders; admin.example.com, /api/v1/billing, and user_b remain untouched!
-    _obs(store, tid, flow_id="flow_cov1", host="api.example.com", path="/api/v1/orders/{id}", actor="user_a")
+    # Only probed user_a on /api/v1/orders; admin.example.com, /api/v1/billing/invoices, and user_b on /api/v1/orders remain untouched!
+    _obs(store, tid, flow_id="flow_cov1", host="api.example.com", path="/api/v1/orders/:num", actor="user_a")
 
-    # First stop: soft advisory blocks once, naming untouched host/route/actor (and IGNORING .css/.png/healthz!)
+    # First stop: soft advisory blocks once, naming untouched host/route/route_actor (and IGNORING .css/.png/healthz!)
     first = drv.coverage_check(tmp_cfg, store, tid)
     assert first["block"] is True and first["advisory"] is True
     assert "host:admin.example.com" in first["unread"]
-    assert "route:/api/v1/billing" in first["unread"]
-    assert "actor:user_b" in first["unread"]
+    assert "route:/api/v1/billing/invoices" in first["unread"]
+    assert "route_actor:/api/v1/orders@user_b" in first["unread"]
     assert not any(x.endswith((".css", ".png", "healthz")) for x in first["unread"])
 
     # Second stop: allows ending and writes remaining gaps into targets.coverage_gaps_json
