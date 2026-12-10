@@ -226,86 +226,20 @@ def test_no_non_public_address_is_ever_reached(ip: str) -> None:
     assert _is_private_or_metadata_ip(ip)
 
 
-def test_the_address_checked_is_the_address_used(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hackbot.gateway import server as gateway
+def test_curl_resolve_pin_orders_ipv4_first_and_keeps_every_checked_ip() -> None:
+    """Dual-stack pinning orders IPv4 first and retains all SSRF-checked IPs so a blackholed IPv6 never stalls requests.
+    (Pin-is-the-checked-address, rebinding and fixture-scope behaviour live in tests/gateway/test_http_pool.py.)"""
+    from hackbot.gateway.http_pool import format_curl_resolve_pin
 
-    seen: dict[str, Any] = {}
-
-    class Session:
-        def __init__(self, **kw: Any) -> None:
-            seen.update(kw)
-
-        async def __aenter__(self) -> "Session":
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-        async def request(self, *_a: Any, **_k: Any) -> Any:
-            return type("R", (), {"status_code": 200, "headers": {}, "text": ""})()
-
-    async def rebinding(_h: str, _p: int) -> list[str]:
-        return ["93.184.216.34"]
-
-    monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
-    monkeypatch.setattr(gateway, "resolve_for_pin", rebinding)
-    asyncio.run(gateway.async_http_request("GET", "https://api.example.com/x", {}, None))
-    assert seen["curl_options"][gateway.CurlOpt.RESOLVE] == ["api.example.com:443:93.184.216.34"]
-    # Dual-stack pinning orders IPv4 first and retains all SSRF-checked IPs so blackholed IPv6 never stalls Stage 0/req/race
     assert (
-        gateway.format_curl_resolve_pin(
+        format_curl_resolve_pin(
             "api.example.com",
             443,
             ["2606:4700:3034::ac43:c8b6", "2606:4700:3035::6815:4ccc", "172.67.200.182", "104.21.76.204"],
         )
         == "api.example.com:443:172.67.200.182,104.21.76.204,[2606:4700:3034::ac43:c8b6],[2606:4700:3035::6815:4ccc]"
     )
-    assert gateway.format_curl_resolve_pin("v6only.example", 443, ["2001:db8::1"]) == "v6only.example:443:[2001:db8::1]"
-
-    async def private(_h: str, _p: int) -> list[str]:
-        return ["169.254.169.254"]
-
-    monkeypatch.setattr(gateway, "resolve_for_pin", private)
-    with pytest.raises(PermissionError):
-        asyncio.run(gateway.async_http_request("GET", "https://api.example.com/x", {}, None))
-
-
-def test_loopback_blocked_by_default_but_reachable_under_fixture_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Production SSRF guard still blocks loopback; the test-mode fixture exemption permits it
-    so local benchmark labs (eval4 A/B) are reachable through the gateway transport."""
-    from hackbot.gateway import server as gateway
-
-    seen: dict[str, Any] = {}
-
-    class Session:
-        def __init__(self, **kw: Any) -> None:
-            seen.update(kw)
-
-        async def __aenter__(self) -> "Session":
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-        async def request(self, *_a: Any, **_k: Any) -> Any:
-            return type("R", (), {"status_code": 200, "headers": {}, "text": "ok"})()
-
-    async def loopback(_h: str, _p: int) -> list[str]:
-        return ["127.0.0.1"]
-
-    monkeypatch.setattr(gateway, "CurlAsyncSession", Session)
-    monkeypatch.setattr(gateway, "resolve_for_pin", loopback)
-
-    # Default: loopback is a blocked address (production SSRF protection unchanged).
-    with pytest.raises(PermissionError):
-        asyncio.run(gateway.async_http_request("GET", "http://127.0.0.1:18881/", {}, None))
-
-    # Fixture scope: loopback is reachable and the request is pinned to 127.0.0.1.
-    resp = asyncio.run(
-        gateway.async_http_request("GET", "http://127.0.0.1:18881/", {}, None, allow_local_fixture_scope=True)
-    )
-    assert resp["status"] == 200
-    assert seen["curl_options"][gateway.CurlOpt.RESOLVE] == ["127.0.0.1:18881:127.0.0.1"]
+    assert format_curl_resolve_pin("v6only.example", 443, ["2001:db8::1"]) == "v6only.example:443:[2001:db8::1]"
 
 
 def test_quoted_values_in_the_operators_env_file_are_read_as_systemd_reads_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -454,7 +388,7 @@ def test_agent_sandbox_safety_parity_obs_primitives_cli_help_and_verdict_inputs(
     )
     store.set_candidate_status(cid, "tiebreak")
     store.set_current_cand("run_fg_cov", cid)
-    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate"
+    fg_notes = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_fg_cov"
     fg_notes.mkdir(parents=True, exist_ok=True)
     (fg_notes / f"report-{cid}.md").write_text("# IDOR\n\nConfirmed cross-tenant read.\n", encoding="utf-8")
     (fg_notes / f"verdict-{cid}.md").write_text(

@@ -333,7 +333,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 		if #out > 0 then
 			return P.join(out)
 		end
-		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "Paused" else "Waiting its turn"
+		return if not t.hunting then (if t.status == "done" then "Finished" else "Resting") elseif read().settings.paused then "HQ paused" else "Waiting its turn"
 	end
 
 	local function target_row(t0: any, _i: number, now: any): Node
@@ -513,7 +513,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					return if read().settings.paused then "paused" else "hunting"
 				end, {
 					hunting = Button {
-						"Pause",
+						"Pause all",
 						id = "hackbot-hq-pause",
 						tone = "ghost",
 						size = "sm",
@@ -523,7 +523,7 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 						end,
 					},
 					paused = Button {
-						"Resume",
+						"Resume all",
 						id = "hackbot-hq-resume",
 						tone = "secondary",
 						size = "sm",
@@ -563,7 +563,9 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	-- One slim line over everything else when something holds the hunt up.
 	local function held(): string
 		local d = read()
-		if #d.cooling > 0 then
+		if d.settings.paused and #d.settings.hunting > 0 then
+			return `All hunting is paused|{P.count(#d.settings.hunting, "target")} set to hunt. Nothing starts until you resume.`
+		elseif #d.cooling > 0 then
 			local c = d.cooling[1]
 			return `{c.host} is cooling down|It asked us to slow down. Back in {math.ceil(c["for"] / 60)} min.`
 		elseif not d.settings.paused and #d.settings.hunting > 0 and not d.loop.alive then
@@ -631,13 +633,21 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 					local title, body = string.match(h, "^(.-)|(.*)$")
 					local stopped = string.sub(h, 1, 9) == "Hackbot's"
 					local cooling = string.find(h, "is cooling down", 1, true) ~= nil
+					local hq_paused = title == "All hunting is paused"
 					return if title
 						then Banner {
 							tone = "warning",
 							title = title,
 							body = body,
-							-- The loop off: start it. A pause it made: try again. A host cooling down: wait.
-							action = if stopped
+							-- HQ paused: resume all. The loop off: start it. A pause it made: try again. A host cooling down: wait.
+							action = if hq_paused
+								then {
+									label = "Resume all",
+									on_click = function()
+										act("pause", { "hq", "resume" })
+									end,
+								}
+								elseif stopped
 								then {
 									label = "Start it",
 									on_click = function()

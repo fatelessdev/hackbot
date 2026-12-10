@@ -79,10 +79,15 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     routes = store.read_twin_sidecar(program_id, "routes")
     gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
     sinks = store.read_twin_sidecar(program_id, "sinks")
-    sessions = store.conn.execute(
-        "SELECT actor_profile, status, headers_json, jwt_raw, updated_at FROM sessions WHERE target_id=? ORDER BY actor_profile",
-        (target_id,),
-    ).fetchall()
+    sessions = store.list_sessions(target_id)
+    auth_facts = [
+        str(row["summary"]).strip()
+        for row in store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND fact_kind='auth' AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 10",
+            (program_id,),
+        ).fetchall()
+        if str(row["summary"]).strip()
+    ]
     from hackbot.surfaces.web.jwt_proto import describe_session_auth
 
     def _fmt_session(s: Any) -> str:
@@ -98,7 +103,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         return f"- Session `{s['actor_profile']}`: status=`{st}`"
 
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
@@ -135,7 +140,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if s and s not in unknowns:
             unknowns.append(s)
 
-    wf_line = ", ".join(f"`{w['workflow_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
+    wf_line = ", ".join(f"`{w['graph_id']}({w['name']})`" for w in workflows[:10]) or "*(none yet)*"
     policy_text = str(p["policy_text"] or "").strip() if p else ""
     policy_block: list[str] = []
     if policy_text:
@@ -203,6 +208,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             if objs
             else []
         ),
+        *([f"- Auth Flow: {af}" for af in auth_facts[:8]] if auth_facts else []),
         "",
         "## 3. Discovered Hosts, Tech Stack, Routes, Forms, GraphQL, Sinks & Workflows",
         f"- **Hosts ({len(hosts)}):** {', '.join(f'`{h}`' for h in hosts[:20]) or '*(pending)*'}",
@@ -253,7 +259,7 @@ class WebSurfaceDriver:
             role_notes = notes_path(cfg, target_id, role)
             role_notes.mkdir(parents=True, exist_ok=True)
             safe_mkdir(role_notes, role_notes / "scratch")
-        # Reset soft web coverage stop counters (target-level + per-role) and inspected-flows tracker on fresh hunt/rerun
+        # Reset web coverage stop state (target-level + per-run) and inspected-flows tracker on fresh hunt/rerun
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
 
@@ -279,7 +285,14 @@ class WebSurfaceDriver:
         store.update_target_status(target_id, "scouting")
         return {"shared_folder": str(shared), "dossier_path": str(dossier)}
 
-    def role_sandbox(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> dict[str, object]:
+    def role_sandbox(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        target_id: str,
+        role: str,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
         t = store.get_target(target_id)
         if t is None:
             raise KeyError(f"target {target_id} not found")
@@ -341,15 +354,19 @@ class WebSurfaceDriver:
             alive, reason = probe_proxy_url_sync(proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
-        notes = str(notes_path(cfg, target_id, role))
+        notes = str(notes_path(cfg, target_id, role, run_id=run_id))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
             out["writableRoots"] = [shared, notes]
         elif role == "chainer":
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
+        elif role == "final_gate":
+            # Stage 3 final_gate: strictly isolated per-run notes folder, zero access to hunter shared/.
+            out["readOnlyRoots"] = []
+            out["writableRoots"] = [notes]
         else:
-            # Verifier / Jury / Final Gate: isolated from mutable hunter shared folder.
+            # Verifier / Jury: isolated from mutable hunter shared folder.
             out["readOnlyRoots"] = [shared]
             out["writableRoots"] = [notes]
         return out
@@ -465,11 +482,19 @@ class WebSurfaceDriver:
         target_id: str,
         *,
         role: str | None = None,
+        run_id: str | None = None,
         transcript_path: str | Path | None = None,
     ) -> dict[str, Any]:
         from hackbot.surfaces.web.coverage import evaluate_web_coverage
 
-        return evaluate_web_coverage(cfg, store, target_id, role=role, transcript_path=transcript_path)
+        return evaluate_web_coverage(
+            cfg,
+            store,
+            target_id,
+            role=role,
+            run_id=run_id,
+            transcript_path=transcript_path,
+        )
 
     def refresh_workcopy(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, role: str) -> Path:
         p = notes_path(cfg, target_id, role)
