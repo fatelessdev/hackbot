@@ -896,6 +896,19 @@ class WebScopeProxy:
         is_binary = web_ops.is_binary_response(ct, resp_body)
         auto_ids = [] if is_binary else web_ops.extract_auto_ids(status, body_text, ct)
         markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
+        if not is_binary:
+            for csig in web_ops.compute_cache_signals(
+                actor=actor,
+                method=method,
+                url=url,
+                req_headers=req_headers,
+                status=status,
+                resp_headers=resp_headers,
+                resp_body=body_text,
+            ):
+                if csig not in markers:
+                    markers.append(csig)
+        cache_hdrs = web_ops.extract_cache_headers(resp_headers) if web_ops.has_caching_evidence(resp_headers) else {}
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
         if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
@@ -915,6 +928,8 @@ class WebScopeProxy:
             entities_obj["auth_override"] = True
         if markers:
             entities_obj["signals"] = markers
+        if cache_hdrs:
+            entities_obj["cache_headers"] = cache_hdrs
         if delta:
             entities_obj["delta"] = delta
         obs = Observation(
