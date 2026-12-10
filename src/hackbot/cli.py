@@ -1646,8 +1646,8 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
-    rc_race = _add("race", help="Single HTTP/2 burst race probe (<=10 concurrent requests)")
-    rc_race.add_argument("url")
+    rc_race = _add("race", help="Single-packet HTTP/2 or last-byte race burst (<=10 concurrent requests)")
+    rc_race.add_argument("url", nargs="?", default=None)
     rc_race.add_argument("-X", "--method", default="POST")
     rc_race.add_argument("--actor", default="user_a")
     rc_race.add_argument("-H", "--header", action="append", default=[])
@@ -1655,6 +1655,25 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rc_race.add_argument("--body-file", default=None)
     rc_race.add_argument("--json-stdin", action="store_true")
     rc_race.add_argument("--count", type=int, default=8)
+    rc_race.add_argument(
+        "--sync",
+        dest="sync_mode",
+        choices=("auto", "h2_single_packet", "last_byte", "gather"),
+        default="auto",
+        help="Wire synchronization mode (default: auto -> h2_single_packet with http/1.1 last_byte fallback)",
+    )
+    rc_race.add_argument(
+        "--req",
+        dest="reqs",
+        action="append",
+        default=[],
+        help="Repeatable JSON request object for multi-endpoint bursts (e.g. '{\"url\":\"...\",\"method\":\"POST\",\"body\":{...}}')",
+    )
+    rc_race.add_argument(
+        "--plan-file",
+        default=None,
+        help="Path to JSON file containing a list of request objects or {\"requests\":[...], \"sync_mode\":\"...\"}",
+    )
 
     # desync
     ds = _add("desync", help="Bounded HTTP/1.1 & HTTP/2 protocol framing timing diagnostic (<=2 probes)")
@@ -2086,6 +2105,53 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             resume=getattr(args, "resume", None),
         )
     if cmd == "race":
+        sync_mode = getattr(args, "sync_mode", "auto") or "auto"
+        batch_reqs: list[dict[str, Any]] = []
+        plan_file = getattr(args, "plan_file", None)
+        if plan_file:
+            try:
+                plan_data = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HbError(f"invalid --plan-file {plan_file!r}: {exc}") from exc
+            if isinstance(plan_data, list):
+                batch_reqs.extend(plan_data)
+            elif isinstance(plan_data, dict) and isinstance(plan_data.get("requests"), list):
+                batch_reqs.extend(plan_data["requests"])
+                if sync_mode == "auto" and plan_data.get("sync_mode"):
+                    sync_mode = str(plan_data["sync_mode"])
+            else:
+                raise HbError("--plan-file must contain a JSON array or {\"requests\": [...]}")
+        for raw_req in getattr(args, "reqs", None) or []:
+            try:
+                parsed_req = json.loads(raw_req)
+            except ValueError as exc:
+                raise HbError(f"invalid --req JSON: {exc}") from exc
+            if not isinstance(parsed_req, dict):
+                raise HbError("--req must be a JSON object")
+            batch_reqs.append(parsed_req)
+        if not batch_reqs and not args.url and args.json_stdin:
+            raw_stdin = sys.stdin.read()
+            try:
+                stdin_data = json.loads(raw_stdin)
+            except ValueError as exc:
+                raise HbError(f"invalid --json-stdin race batch: {exc}") from exc
+            if isinstance(stdin_data, list):
+                batch_reqs.extend(stdin_data)
+            elif isinstance(stdin_data, dict) and isinstance(stdin_data.get("requests"), list):
+                batch_reqs.extend(stdin_data["requests"])
+                if sync_mode == "auto" and stdin_data.get("sync_mode"):
+                    sync_mode = str(stdin_data["sync_mode"])
+            else:
+                raise HbError("--json-stdin without url must be a JSON array or {\"requests\": [...]}")
+        if batch_reqs:
+            return cl.call(
+                "race",
+                requests=batch_reqs,
+                actor=args.actor,
+                sync_mode=sync_mode,
+            )
+        if not args.url:
+            raise HbError("race requires a url, --req, or --plan-file")
         body = _read_body_arg(args.body, args.body_file, args.json_stdin)
         return cl.call(
             "race",
@@ -2095,6 +2161,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             headers=_parse_headers(args.header) or None,
             body=body,
             count=args.count,
+            sync_mode=sync_mode,
         )
     if cmd == "desync":
         return cl.call(
