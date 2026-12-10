@@ -32,6 +32,14 @@ from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fac
 from hackbot.core.redact import CREDENTIAL_HEADERS, redact_body_text, redact_data
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
+from hackbot.gateway.http_pool import (
+    CURL_IMPERSONATE,
+    CurlSession,
+    DnsPinCache,
+    GatewayHttpPool,
+    format_curl_resolve_pin,
+    resolve_and_verify_ips,
+)
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
 from hackbot.surfaces.registry import load_surface_module
 
@@ -70,7 +78,6 @@ _WAF_SIGNATURES = (
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _ASYNC_OPS = frozenset({"static", "build_start", "build_poll", "race"})
-CURL_IMPERSONATE = "chrome"
 
 log = logging.getLogger("hackbot.gateway")
 
@@ -299,15 +306,6 @@ def header_get(headers: dict[str, Any], name: str) -> str | None:
     return None
 
 
-def format_curl_resolve_pin(host: str, port: int, ips: list[str]) -> str:
-    """Build a `CURLOPT_RESOLVE` entry pinning ALL SSRF-validated IPs with IPv4 first (then IPv6)
-    so libcurl's Happy Eyeballs never deadlocks on a single blackholed IPv6 address while still supporting IPv6-only hosts."""
-    deduped = list(dict.fromkeys(str(ip).strip() for ip in ips if str(ip).strip()))
-    ordered = [ip for ip in deduped if ":" not in ip] + [ip for ip in deduped if ":" in ip]
-    rendered = ",".join(ip if ":" not in ip else f"[{ip}]" for ip in ordered)
-    return f"{host}:{port}:{rendered}"
-
-
 async def resolve_for_pin(host: str, port: int) -> list[str]:
     """The addresses a request will be pinned to (tests replace this)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -406,28 +404,14 @@ def verify_resolved_host_public(
     url: str,
     *,
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
-) -> None:
+) -> list[str]:
     """Resolve hostname via DNS and block any private, loopback, or cloud-metadata IP."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").strip().strip("[]")
     if not host:
         raise PermissionError("missing hostname for DNS check")
-    if _is_private_or_metadata_ip(host):
-        raise PermissionError(f"DNS resolved to blocked private/metadata IP: {host}")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    infos = resolver(host, port, type=socket.SOCK_STREAM)
-    for info in infos:
-        sockaddr = info[4]
-        ip_raw = str(sockaddr[0]).split("%", 1)[0]
-        if _is_private_or_metadata_ip(ip_raw):
-            raise PermissionError(f"DNS resolved to blocked private/metadata IP: {ip_raw}")
-        try:
-            addr = ipaddress.ip_address(ip_raw)
-            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-                if _is_private_or_metadata_ip(str(addr.ipv4_mapped)):
-                    raise PermissionError(f"DNS resolved to blocked private/metadata IP: {ip_raw}")
-        except ValueError:
-            raise PermissionError(f"DNS resolved to unparseable IP address: {ip_raw}") from None
+    return resolve_and_verify_ips(host, port, resolver=resolver, allow_local_fixture_scope=False)
 
 
 class GatewayHandler(V7Ops):
@@ -461,6 +445,19 @@ class GatewayHandler(V7Ops):
         self.notifier = notifier or (lambda title, data: send_discord_webhook(self.config.discord_webhook_url, title, data))
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
+        self._dns_cache = DnsPinCache(
+            resolver=lambda *a, **kw: self.dns_resolver(*a, **kw),
+            clock=clock,
+        )
+        self._http_pool: GatewayHttpPool | None = (
+            GatewayHttpPool(
+                dns_cache=self._dns_cache,
+                allow_local_fixture_scope=allow_local_fixture_scope,
+                clock=clock,
+            )
+            if http_transport is None
+            else None
+        )
         self._native_exec = subprocess_runner is None
         self.subprocess_runner: hostexec.SubprocessRunner = subprocess_runner or hostexec.run_bounded_subprocess
         # One static analyzer at a time across all agents (semgrep/forge can each take GBs of RAM).
@@ -474,6 +471,9 @@ class GatewayHandler(V7Ops):
         self.init_v7()
 
     def close(self) -> None:
+        if self._http_pool is not None:
+            self._http_pool.close()
+        self._dns_cache.clear()
         if self._oob_manager is not None:
             self._oob_manager.stop()
             self._oob_manager = None
@@ -484,7 +484,19 @@ class GatewayHandler(V7Ops):
         url: str,
         headers: dict[str, str],
         body: str | None,
+        *,
+        resolved_ips: list[str] | None = None,
     ) -> dict[str, Any]:
+        if self._http_pool is not None:
+            return self._http_pool.request(
+                method,
+                url,
+                headers,
+                body,
+                timeout_s=self.config.http_timeout_seconds,
+                resolved_ips=resolved_ips,
+                allow_local_fixture_scope=self.allow_local_fixture_scope,
+            )
         return default_http_transport(
             method, url, headers, body,
             timeout_s=self.config.http_timeout_seconds,
@@ -788,14 +800,24 @@ class GatewayHandler(V7Ops):
         hop_host = host
         req_t0 = time.perf_counter()
         while True:
+            resolved_ips: list[str] | None = None
             if not self.allow_local_fixture_scope:
                 try:
-                    verify_resolved_host_public(cur_url, resolver=self.dns_resolver)
+                    _, _, resolved_ips = self._dns_cache.resolve_url(cur_url, allow_local_fixture_scope=False)
                 except OSError as exc:
                     self.store.append_event("ssrf_denied", {"target_id": target_id, "url": cur_url, "error": str(exc)})
                     return {"ok": False, "error": f"ssrf denied: {exc}", "redirect_chain": chain}
             try:
-                resp = self.http_transport(cur_method, cur_url, headers, cur_body)
+                if self._http_pool is not None and self.http_transport == self._default_http_transport:
+                    resp = self._default_http_transport(
+                        cur_method,
+                        cur_url,
+                        headers,
+                        cur_body,
+                        resolved_ips=resolved_ips,
+                    )
+                else:
+                    resp = self.http_transport(cur_method, cur_url, headers, cur_body)
             except Exception as exc:
                 self.store.append_event(
                     "http_transport_error",
