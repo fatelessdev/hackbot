@@ -106,7 +106,7 @@ def describe_session_row(row: Any) -> dict[str, Any]:
         "status": stored_status,
         "cookie_names": sorted(str(k) for k in ck.keys()) if isinstance(ck, dict) else [],
         "header_names": sorted(str(k) for k in hd.keys()) if isinstance(hd, dict) else [],
-        "has_jwt": bool(row["jwt_raw"]) if "jwt_raw" in keys else False,
+        "has_jwt": auth.get("auth_kind") == "jwt",
         "expires_at": expires_at,
         "updated_at": row["updated_at"],
         "auth": auth,

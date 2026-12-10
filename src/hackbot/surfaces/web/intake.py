@@ -310,6 +310,8 @@ def search_catalog(
                 "name": r["name"],
                 "offers_bounty": r["offers_bounty"],
                 "anti_ai_status": r["anti_ai_status"],
+                "anti_ai_hits": list(r.get("anti_ai_hits") or [])[:3],
+                "url": str(r.get("url") or ""),
                 "in_scope_count": len(r.get("in_scope") or []),
                 "in_scope_sample": (r.get("in_scope") or [])[:5],
             }

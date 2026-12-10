@@ -60,7 +60,7 @@ def format_inline_policy(
 
 
 def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) -> Path:
-    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 250 lines) from SQLite scope, sessions,
+    """Compile Tier-0 `<shared>/surface-dossier.md` (<= 200 lines) from SQLite scope, sessions,
     actor_objects, twin sidecars, workflows, and `evidence-index.json` (with explicit `unknowns[]`)."""
     t = store.get_target(target_id)
     if t is None:
@@ -180,19 +180,17 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         if rec_items
         else []
     )
-    lines: list[str] = [
+    dossier_max_lines = 200
+    header_lines: list[str] = [
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
         f"- **Generated:** {utc_now_iso()}",
         f"- **Platform:** `{platform}` | **Anti-AI Status:** `{anti_ai}` | **Max RPS/host:** `{p['max_rps'] if p else 0.8}`",
         f"- **Required Safe-Harbor Headers:** `{json.dumps(req_headers, sort_keys=True)}`",
-        "",
-        "## 1. Authorized Scope",
-        "### In-Scope Assets",
-        *([f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]),
-        "### Out-of-Scope Exclusions",
-        *([f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]),
-        *policy_block,
+    ]
+    in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
+    out_scope_lines = [f"- `{x}`" for x in out_scope[:30]] or ["- *(none)*"]
+    sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
@@ -219,6 +217,8 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
         f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
+    ]
+    sec4_5_lines: list[str] = [
         "",
         "## 4. Explicit `unknowns[]` (Unverified / Gated Coverage)",
         *([f"- {u}" for u in unknowns[:20]] or ["- *(none recorded)*"]),
@@ -234,8 +234,51 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
             else "- State-machine / workflow bypasses, bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`)."
         ),
     ]
+    # Reserve Sections 4 & 5 first so policy or large scope lists can never clip unknowns[] or Priority Seams.
+    sec1_headers = ["", "## 1. Authorized Scope", "### In-Scope Assets", "### Out-of-Scope Exclusions"]
+    fixed_len = len(header_lines) + len(sec1_headers) + len(sec2_3_lines) + len(sec4_5_lines)
+    # Trim scope lists only if needed to fit within dossier_max_lines
+    avail_for_scope_and_policy = max(2, dossier_max_lines - fixed_len)
+    if len(in_scope_lines) + len(out_scope_lines) > avail_for_scope_and_policy:
+        max_out = min(len(out_scope_lines), max(1, avail_for_scope_and_policy // 3))
+        max_in = max(1, avail_for_scope_and_policy - max_out)
+        if len(in_scope_lines) > max_in:
+            in_scope_lines = in_scope_lines[: max(1, max_in - 1)] + [
+                f"- *(+{len(in_scope) - max(1, max_in - 1)} more in-scope assets)*"
+            ]
+        if len(out_scope_lines) > max_out:
+            out_scope_lines = out_scope_lines[: max(1, max_out - 1)] + [
+                f"- *(+{len(out_scope) - max(1, max_out - 1)} more exclusions)*"
+            ]
+    rem_for_policy = max(0, dossier_max_lines - (fixed_len + len(in_scope_lines) + len(out_scope_lines)))
+    if policy_block and len(policy_block) > rem_for_policy:
+        if rem_for_policy >= 4:
+            policy_block = [
+                *policy_block[: rem_for_policy - 1],
+                f"- *(policy truncated to fit 200-line dossier ceiling — read full policy in `{shared / 'program-policy.md'}`)*",
+            ]
+        elif rem_for_policy >= 3:
+            policy_block = [
+                "",
+                "## Program Rules & Engagement Policy",
+                f"- *(read full policy in `{shared / 'program-policy.md'}`)*",
+            ]
+        else:
+            policy_block = []
+    lines: list[str] = [
+        *header_lines,
+        "",
+        "## 1. Authorized Scope",
+        "### In-Scope Assets",
+        *in_scope_lines,
+        "### Out-of-Scope Exclusions",
+        *out_scope_lines,
+        *policy_block,
+        *sec2_3_lines,
+        *sec4_5_lines,
+    ]
     shared.mkdir(parents=True, exist_ok=True)
-    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines[:250]) + "\n", encoding="utf-8")
+    return safe_write_text(shared, shared / "surface-dossier.md", "\n".join(lines) + "\n", encoding="utf-8")
 
 
 class WebSurfaceDriver:

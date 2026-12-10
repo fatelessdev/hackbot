@@ -867,6 +867,9 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
     if args.actor:
         headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
         headers["X-HB-Actor"] = str(args.actor).strip()
+    env_run_id = os.environ.get("HB_RUN_ID", "").strip()
+    if env_run_id and not any(k.lower() == "x-hb-run-id" for k in headers):
+        headers["X-HB-Run-Id"] = env_run_id
 
     body_sources = sum(
         bool(x)
@@ -1442,10 +1445,10 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     jwt_t = jwt_sub.add_parser("tamper")
     jwt_t.add_argument("token", nargs="?", default=None)
     jwt_t.add_argument("--actor", default=None, help="Tamper JWT from a stored actor session (e.g. user_a)")
-    jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "claim"))
+    jwt_t.add_argument("--mode", default="all", choices=("all", "alg_none", "hs256", "kid", "jku", "x5u", "jwk", "claim"))
     jwt_t.add_argument("--claims-json", default=None)
     jwt_t.add_argument("--pubkey-file", default=None)
-    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku (defaults to latest hb oob probe)")
+    jwt_t.add_argument("--jku-url", default=None, help="Registered OOB JWKS URL for --mode jku/x5u (defaults to latest hb oob probe)")
 
     pr_p = _add("proto", help="Offline Protobuf/gRPC-Web wire decoder and encoder")
     pr_sub = pr_p.add_subparsers(dest="sub", required=True)
