@@ -1,0 +1,37 @@
+id: angular-bypass-security-trust
+language: typescript
+severity: warning
+message: "Angular DomSanitizer bypassSecurityTrust* sink"
+rule:
+  any:
+    - pattern: $S.bypassSecurityTrustHtml($VAL)
+    - pattern: $S.bypassSecurityTrustScript($VAL)
+    - pattern: $S.bypassSecurityTrustUrl($VAL)
+    - pattern: $S.bypassSecurityTrustResourceUrl($VAL)
+    - pattern: $S.bypassSecurityTrustStyle($VAL)
+---
+id: angular-bypass-security-trust-js
+language: javascript
+severity: warning
+message: "Angular DomSanitizer bypassSecurityTrust* sink (compiled JS)"
+rule:
+  any:
+    - pattern: $S.bypassSecurityTrustHtml($VAL)
+    - pattern: $S.bypassSecurityTrustScript($VAL)
+    - pattern: $S.bypassSecurityTrustUrl($VAL)
+    - pattern: $S.bypassSecurityTrustResourceUrl($VAL)
+    - pattern: $S.bypassSecurityTrustStyle($VAL)
+---
+id: vue-v-html-template
+language: html
+severity: warning
+message: "Vue v-html unsafe HTML binding sink"
+rule:
+  regex: "\\bv-html\\s*="
+---
+id: svelte-at-html-template
+language: html
+severity: warning
+message: "Svelte {@html ...} unsafe HTML rendering sink"
+rule:
+  regex: "\\{@html\\b"

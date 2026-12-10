@@ -265,16 +265,18 @@ print(json.dumps({{"url": "/api/from-jsluice"}}))
         assert res["ok"] is True
 
         records = [json.loads(ln) for ln in bwrap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        assert len(records) == 2
+        assert len(records) == 3
 
         js_dir = str(shared / "js")
         wakaru_out = str(shared / "js" / "decompiled" / "wakaru")
         assert Path(wakaru_out).is_dir()
 
         wakaru_rec = next(r for r in records if Path(r["tool_argv"][0]).name == "mock-wakaru")
-        jsluice_rec = next(r for r in records if Path(r["tool_argv"][0]).name == "mock-jsluice")
+        jsluice_recs = [r for r in records if Path(r["tool_argv"][0]).name == "mock-jsluice"]
+        assert len(jsluice_recs) == 2
+        assert {r["tool_argv"][1] for r in jsluice_recs} == {"urls", "secrets"}
 
-        for rec in (wakaru_rec, jsluice_rec):
+        for rec in (wakaru_rec, *jsluice_recs):
             assert "--unshare-all" in rec["bwrap_opts"]
             assert "--clearenv" in rec["bwrap_opts"]
             assert "--share-net" not in rec["bwrap_opts"]
@@ -285,7 +287,7 @@ print(json.dumps({{"url": "/api/from-jsluice"}}))
             assert [js_dir, js_dir] in rec["ro_binds"]
 
         assert [wakaru_out, wakaru_out] in wakaru_rec["rw_binds"]
-        assert jsluice_rec["rw_binds"] == []
+        assert all(r["rw_binds"] == [] for r in jsluice_recs)
 
         for report_path in (wakaru_report, jsluice_report):
             seen = json.loads(report_path.read_text(encoding="utf-8"))
