@@ -257,7 +257,7 @@ def test_host_and_gateway_session_list_check_import_schemas_match(
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
     host_client = cli.HbClient(config=tmp_cfg, cap_token="")
     host_import = cli.dispatch(
-        cli.build_parser(sandboxed=False).parse_args(["session", "import", "user_b", "--from-flow", "flow_login_1", "--target", tid]),
+        cli.build_parser(sandboxed=False).parse_args(["session", "import", tid, "user_b", "--from-flow", "flow_login_1"]),
         host_client,
         tmp_cfg,
     )
@@ -279,7 +279,7 @@ def test_host_and_gateway_session_list_check_import_schemas_match(
     assert len(gw_list["sessions"]) == len(host_list["sessions"]) == 2
     expected_item_keys = {
         "session_id", "target_id", "actor", "actor_profile", "status",
-        "cookie_names", "header_names", "has_jwt", "expires_at", "updated_at", "auth",
+        "cookie_names", "header_names", "has_jwt", "expires_at", "updated_at", "auth", "jwt_expired",
     }
     assert set(gw_list["sessions"][0].keys()) == expected_item_keys
     assert set(host_list["sessions"][0].keys()) == expected_item_keys
