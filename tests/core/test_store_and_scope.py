@@ -314,9 +314,16 @@ def test_target_lockouts_merges_overlapping_intervals_and_excludes_from_budget(s
     # Two overlapping WAF freezes ([+60, +660] and [+300, +900] -> merged 840s) + disjoint [+1000, +1120] (120s) = 960s (16.0m)
     store.set_waf_freeze("a.example.com", start_epoch + 660.0, target_id="tgt_gw", status=429, source="proxy", started_at_epoch=start_epoch + 60.0)
     store.set_waf_freeze("b.example.com", start_epoch + 900.0, target_id="tgt_gw", status=403, source="gateway", started_at_epoch=start_epoch + 300.0)
-    store.record_target_lockout("tgt_gw", started_at_epoch=start_epoch + 1000.0, until_epoch=start_epoch + 1120.0, host="a.example.com")
+    store.open_lockout(
+        "tgt_gw",
+        "waf_freeze",
+        scope_key="a.example.com",
+        reason="disjoint freeze",
+        started_at=datetime.fromtimestamp(start_epoch + 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        expires_at=datetime.fromtimestamp(start_epoch + 1120.0, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+    )
 
-    total_s = store.sum_target_lockout_seconds("tgt_gw", since_epoch=start_epoch, until_epoch=start_epoch + 1200.0)
+    total_s = store.total_locked_seconds("tgt_gw", start_epoch, start_epoch + 1200.0)
     assert total_s == 960.0
 
     tmp_cfg.max_hunt_minutes = 10
@@ -327,25 +334,25 @@ def test_target_lockouts_merges_overlapping_intervals_and_excludes_from_budget(s
     assert budget == {"elapsed_m": 4.0, "budget_m": 10.0, "remaining_m": 6.0, "excluded_m": 16.0}
 
 
-def test_core_notify_redacts_secrets_and_operator_home(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_core_notify_redacts_secrets_and_operator_home(tmp_cfg: HackbotConfig) -> None:
     from pathlib import Path
-    import httpx
-    from hackbot.core.notify import send_discord_webhook
+    from hackbot.core.notify import dispatch_webhooks
 
     sent: list[dict[str, Any]] = []
 
     def _fake_post(url: str, *, json: dict[str, Any], timeout: float) -> Any:
         sent.append({"url": url, "json": json, "timeout": timeout})
-        return type("Resp", (), {"status_code": 204})()
+        return type("Resp", (), {"is_success": True, "status_code": 204, "text": ""})()
 
-    monkeypatch.setattr(httpx, "post", _fake_post)
+    tmp_cfg.discord_webhook_url = "https://discord.invalid/webhook"
     tok = "hb_" + "s" * 24
-    ok = send_discord_webhook(
-        "https://discord.invalid/webhook",
+    res = dispatch_webhooks(
+        tmp_cfg,
         f"Alert for {Path.home()}/secret Authorization: Bearer mySecretTok123",
         {"host": "api.example.com", "password": "super_secret_password", "note": f"token={tok}"},
+        post=_fake_post,
     )
-    assert ok is True and len(sent) == 1
+    assert res == {"discord": True} and len(sent) == 1
     content = str(sent[0]["json"]["content"])
     assert "super_secret_password" not in content
     assert "mySecretTok123" not in content

@@ -56,7 +56,7 @@ LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race",
 # `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
 _NETWORK_SYNC_OPS: frozenset[str] = frozenset({
     "sweep", "probe", "crawl",
-    "js_mirror", "js_decompile", "js_extract",
+    "js_mirror", "js_decompile",
     "oob_new", "oob_poll", "oob_list",
 })
 _CHECKING = {"candidate", "candidate_list", "candidate_show", "verdict", "prior", "build_start", "build_poll", "sandbox_spec", "static"}
@@ -536,15 +536,15 @@ class V7Ops:
 
     def _run_budget_info(self, run: dict[str, Any]) -> dict[str, float] | None:
         """Return authoritative server-side elapsed/remaining hunt budget so hunters never hallucinate clock drift."""
-        from hackbot.core.util import compute_run_budget, parse_iso_ts
+        from hackbot.core.util import compute_run_budget, parse_iso_ts, utc_now_iso
 
         started_at = run.get("started_at")
         lockout_s = 0.0
         tid = str(run.get("target_id") or "")
         if tid and started_at:
             try:
-                lockout_s = self.store.sum_target_lockout_seconds(
-                    tid, since_epoch=parse_iso_ts(str(started_at)).timestamp()
+                lockout_s = self.store.total_locked_seconds(
+                    tid, parse_iso_ts(str(started_at)).timestamp(), parse_iso_ts(utc_now_iso()).timestamp()
                 )
             except ValueError:
                 lockout_s = 0.0
@@ -740,6 +740,7 @@ class V7Ops:
                     report=report,
                     filing=filing,
                     auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                    notifier=self.notifier,
                     **fields,
                 )
             except pipeline.VerdictRefused as exc:
@@ -871,6 +872,7 @@ class V7Ops:
                 report=report,
                 filing=filing,
                 auto_submit_minutes=self.config.auto_submit_timeout_minutes,
+                notifier=self.notifier,
                 **fields,
             )
         except pipeline.VerdictRefused as exc:

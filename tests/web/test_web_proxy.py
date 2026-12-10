@@ -1863,20 +1863,21 @@ def test_proxy_waf_freeze_uses_redacted_core_notify_and_records_target_lockout(t
 
     def _fake_post(url: str, *, json: dict[str, Any], timeout: float) -> Any:
         sent.append({"url": url, "json": json})
-        return type("Resp", (), {"status_code": 204})()
+        return type("Resp", (), {"is_success": True, "status_code": 204, "text": ""})()
 
     monkeypatch.setattr(httpx, "post", _fake_post)
     try:
         tid = hq.add_web_target(store, cfg, handle="waf-notify-lab", urls=["https://api.example.com"])["target"]
         proxy = WebScopeProxy(store, cfg, tid, port=0, allow_local_fixture_scope=True)
-        proxy._record_waf_freeze("api.example.com", 429, trigger_guard=True)
+        proxy.guard.trigger_waf_freeze("api.example.com", target_id=tid, status=429, source="proxy")
+        proxy._record_waf_freeze("api.example.com", 429, reason="HTTP 429 WAF block on api.example.com (/api)")
 
         assert len(sent) == 1
         assert "api.example.com" in sent[0]["json"]["content"]
         assert proxy._record_waf_freeze is not None
-        assert hasattr(core_notify, "send_discord_webhook")
+        assert hasattr(core_notify, "dispatch_webhooks")
         # Verify target_lockouts recorded the WAF freeze interval for this target
-        locked_s = store.sum_target_lockout_seconds(tid, since_epoch=0.0, until_epoch=time.time() + cfg.waf_freeze_seconds + 60.0)
+        locked_s = store.total_locked_seconds(tid, 0.0, time.time() + cfg.waf_freeze_seconds + 60.0)
         assert locked_s >= float(cfg.waf_freeze_seconds) - 2.0
     finally:
         store.close()

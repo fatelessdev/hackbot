@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS targets (
     apk_path TEXT,
     status TEXT NOT NULL DEFAULT 'queued'
         CHECK (status IN ('queued','scouting','verifying','chaining','done','paused')),
+    paused_from_status TEXT,
     scout_ended_at TEXT,
     coverage_gaps_json TEXT,
     hunt_epoch INTEGER NOT NULL DEFAULT 1,
@@ -347,19 +348,6 @@ CREATE TABLE IF NOT EXISTS waf_freezes (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS target_lockouts (
-    lockout_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target_id TEXT NOT NULL REFERENCES targets(target_id),
-    host TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT 'waf_freeze',
-    source TEXT NOT NULL DEFAULT 'http',
-    started_at_epoch REAL NOT NULL,
-    until_epoch REAL NOT NULL,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_target_lockouts_target_window
-    ON target_lockouts(target_id, started_at_epoch, until_epoch);
-
 CREATE TABLE IF NOT EXISTS reports (
     report_id TEXT PRIMARY KEY,
     cand_id INTEGER NOT NULL UNIQUE REFERENCES candidates(cand_id),
@@ -448,6 +436,18 @@ CREATE TABLE IF NOT EXISTS workflow_breaks (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS target_lockouts (
+    lockout_id TEXT PRIMARY KEY,
+    target_id TEXT NOT NULL REFERENCES targets(target_id),
+    kind TEXT NOT NULL CHECK (kind IN ('paused','waf_freeze','session_expired')),
+    scope_key TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    expires_at TEXT,
+    cleared_at TEXT,
+    cleared_by TEXT
+);
+
 CREATE TABLE IF NOT EXISTS handoffs (
     handoff_id TEXT PRIMARY KEY,
     target_id TEXT REFERENCES targets(target_id),
@@ -494,6 +494,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_graphs_target ON workflow_graphs(target_
 CREATE INDEX IF NOT EXISTS idx_workflow_nodes_graph ON workflow_nodes(graph_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_workflow_edges_graph ON workflow_edges(graph_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id);
+CREATE INDEX IF NOT EXISTS idx_lockouts_target_open ON target_lockouts(target_id, kind, cleared_at);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_sweep_checkpoints_target ON sweep_checkpoints(target_id, op_kind, updated_at);
 """
@@ -639,6 +640,7 @@ class HuntStore:
             ],
             "targets": [
                 ("apk_path", "TEXT"),
+                ("paused_from_status", "TEXT"),
                 ("last_audited_shas_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("hunt_epoch", "INTEGER NOT NULL DEFAULT 1"),
             ],
@@ -1057,12 +1059,12 @@ class HuntStore:
             """
             INSERT INTO targets(
                 target_id, program_id, campaign_mode, freshness_tier, ev_score, surface_type,
-                source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, scout_ended_at,
-                coverage_gaps_json, hunt_epoch, updated_at
+                source_path, commit_shas_json, last_audited_shas_json, shared_folder, apk_path, status, paused_from_status,
+                scout_ended_at, coverage_gaps_json, hunt_epoch, updated_at
             ) VALUES (
                 :target_id, :program_id, :campaign_mode, :freshness_tier, :ev_score, :surface_type,
-                :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :scout_ended_at,
-                :coverage_gaps_json, :hunt_epoch, :updated_at
+                :source_path, :commit_shas_json, :last_audited_shas_json, :shared_folder, :apk_path, :status, :paused_from_status,
+                :scout_ended_at, :coverage_gaps_json, :hunt_epoch, :updated_at
             )
             ON CONFLICT(target_id) DO UPDATE SET
                 campaign_mode=excluded.campaign_mode,
@@ -1075,6 +1077,7 @@ class HuntStore:
                 shared_folder=excluded.shared_folder,
                 apk_path=excluded.apk_path,
                 status=excluded.status,
+                paused_from_status=excluded.paused_from_status,
                 scout_ended_at=excluded.scout_ended_at,
                 coverage_gaps_json=excluded.coverage_gaps_json,
                 hunt_epoch=MAX(targets.hunt_epoch, excluded.hunt_epoch),
@@ -1104,6 +1107,177 @@ class HuntStore:
 
     def update_target_status(self, target_id: str, status: str) -> None:
         self.set_target_status(target_id, status)
+
+    # ------------------------------------------------- target lockouts ledger
+    def open_lockout(
+        self,
+        target_id: str,
+        kind: str,
+        *,
+        scope_key: str = "",
+        reason: str = "",
+        started_at: str | None = None,
+        expires_at: str | None = None,
+    ) -> str:
+        """Open (or extend an active) lockout row in `target_lockouts` for `(target_id, kind, scope_key)`."""
+        now_iso = started_at or utc_now_iso()
+        now_ts = parse_iso_ts(now_iso).timestamp()
+        norm_scope = (scope_key or "").strip().lower()
+        with self.conn:
+            existing = self._one(
+                "SELECT * FROM target_lockouts WHERE target_id=? AND kind=? AND scope_key=? AND cleared_at IS NULL "
+                "ORDER BY started_at DESC LIMIT 1",
+                (target_id, kind, norm_scope),
+            )
+            if existing is not None:
+                exp = existing["expires_at"]
+                if exp is not None and parse_iso_ts(str(exp)).timestamp() <= now_ts:
+                    self.conn.execute(
+                        "UPDATE target_lockouts SET cleared_at=?, cleared_by=? WHERE lockout_id=?",
+                        (str(exp), "expired", str(existing["lockout_id"])),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE target_lockouts SET reason=?, expires_at=COALESCE(?, expires_at) WHERE lockout_id=?",
+                        (reason or str(existing["reason"]), expires_at, str(existing["lockout_id"])),
+                    )
+                    return str(existing["lockout_id"])
+            lockout_id = new_ulid("lck_")
+            self.conn.execute(
+                """
+                INSERT INTO target_lockouts(
+                    lockout_id, target_id, kind, scope_key, reason, started_at, expires_at, cleared_at, cleared_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                """,
+                (lockout_id, target_id, kind, norm_scope, reason, now_iso, expires_at),
+            )
+            return lockout_id
+
+    def close_lockouts(
+        self,
+        target_id: str,
+        *,
+        kind: str | None = None,
+        scope_key: str | None = None,
+        cleared_by: str = "operator",
+        cleared_at: str | None = None,
+    ) -> int:
+        """Close matching open lockout rows in `target_lockouts`."""
+        now_iso = cleared_at or utc_now_iso()
+        sql = "UPDATE target_lockouts SET cleared_at=?, cleared_by=? WHERE target_id=? AND cleared_at IS NULL"
+        args: list[Any] = [now_iso, cleared_by, target_id]
+        if kind is not None:
+            sql += " AND kind=?"
+            args.append(kind)
+        if scope_key is not None:
+            sql += " AND scope_key=?"
+            args.append(scope_key.strip().lower())
+        cur = self.conn.execute(sql, args)
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    def list_open_lockouts(self, target_id: str | None = None, *, kind: str | None = None) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM target_lockouts WHERE cleared_at IS NULL"
+        args: list[Any] = []
+        if target_id is not None:
+            sql += " AND target_id=?"
+            args.append(target_id)
+        if kind is not None:
+            sql += " AND kind=?"
+            args.append(kind)
+        return self._all(sql + " ORDER BY started_at DESC", args)
+
+    def pause_target(self, target_id: str, reason: str, *, scope_key: str = "") -> str:
+        """Atomically save `paused_from_status`, set status='paused', and open a `paused` lockout row."""
+        now_iso = utc_now_iso()
+        with self.conn:
+            t = self.get_target(target_id)
+            if t is not None:
+                if str(t["status"]) != "paused":
+                    self.conn.execute(
+                        "UPDATE targets SET paused_from_status=?, status='paused', updated_at=? WHERE target_id=?",
+                        (str(t["status"]), now_iso, target_id),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE targets SET updated_at=? WHERE target_id=?",
+                        (now_iso, target_id),
+                    )
+            return self.open_lockout(target_id, "paused", scope_key=scope_key, reason=reason, started_at=now_iso)
+
+    def resume_target_status(self, target_id: str, restored_status: str, *, cleared_by: str = "operator") -> int:
+        """Atomically restore a paused target's status, clear `paused_from_status`, and close open `paused` lockouts."""
+        now_iso = utc_now_iso()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE targets SET status=?, paused_from_status=NULL, updated_at=? WHERE target_id=?",
+                (restored_status, now_iso, target_id),
+            )
+            cur = self.conn.execute(
+                "UPDATE target_lockouts SET cleared_at=?, cleared_by=? "
+                "WHERE target_id=? AND kind='paused' AND cleared_at IS NULL",
+                (now_iso, cleared_by, target_id),
+            )
+            return int(cur.rowcount or 0)
+
+    def latest_pause_reason(self, target_id: str) -> str:
+        row = self._one(
+            "SELECT reason FROM target_lockouts WHERE target_id=? AND kind='paused' AND cleared_at IS NULL "
+            "ORDER BY started_at DESC LIMIT 1",
+            (target_id,),
+        )
+        return str(row["reason"]) if row and row["reason"] else ""
+
+    def paused_reasons(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for t in self.list_targets(status="paused"):
+            tid = str(t["target_id"])
+            out[tid] = self.latest_pause_reason(tid)
+        return out
+
+    def total_locked_seconds(self, target_id: str, since_ts: float | str, until_ts: float | str) -> float:
+        """Return total merged lockout seconds for `target_id` within `[since_ts, until_ts]`."""
+        start_bound = parse_iso_ts(since_ts).timestamp() if isinstance(since_ts, str) else float(since_ts)
+        end_bound = parse_iso_ts(until_ts).timestamp() if isinstance(until_ts, str) else float(until_ts)
+        if end_bound <= start_bound:
+            return 0.0
+        rows = self._all(
+            "SELECT started_at, expires_at, cleared_at FROM target_lockouts WHERE target_id=?",
+            (target_id,),
+        )
+        intervals: list[tuple[float, float]] = []
+        for row in rows:
+            s_ts = parse_iso_ts(str(row["started_at"])).timestamp()
+            c_raw = row["cleared_at"]
+            e_raw = row["expires_at"]
+            if c_raw is not None:
+                c_ts = parse_iso_ts(str(c_raw)).timestamp()
+                if e_raw is not None:
+                    e_ts = parse_iso_ts(str(e_raw)).timestamp()
+                    eff_end = min(c_ts, e_ts)
+                else:
+                    eff_end = c_ts
+            elif e_raw is not None:
+                eff_end = min(end_bound, parse_iso_ts(str(e_raw)).timestamp())
+            else:
+                eff_end = end_bound
+            lo = max(s_ts, start_bound)
+            hi = min(eff_end, end_bound)
+            if hi > lo:
+                intervals.append((lo, hi))
+        if not intervals:
+            return 0.0
+        intervals.sort()
+        merged_start, merged_end = intervals[0]
+        total = 0.0
+        for lo, hi in intervals[1:]:
+            if lo <= merged_end:
+                merged_end = max(merged_end, hi)
+            else:
+                total += merged_end - merged_start
+                merged_start, merged_end = lo, hi
+        total += merged_end - merged_start
+        return min(end_bound - start_bound, max(0.0, total))
 
     def set_scout_ended(self, target_id: str, coverage_gaps: Any) -> None:
         now = utc_now_iso()
@@ -1426,84 +1600,33 @@ class HuntStore:
         )
         tid = str(target_id or "").strip()
         if tid and until_e > start_e:
-            self.conn.execute(
-                """
-                INSERT INTO target_lockouts(target_id, host, reason, source, started_at_epoch, until_epoch, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (tid, h, "waf_freeze", src, start_e, until_e, now_iso),
+            from datetime import datetime, timezone
+
+            started_iso = datetime.fromtimestamp(start_e, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            expires_iso = datetime.fromtimestamp(until_e, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            reason = f"HTTP {status} WAF freeze on {h} ({src})" if status is not None else f"WAF freeze on {h} ({src})"
+            self.open_lockout(
+                tid,
+                "waf_freeze",
+                scope_key=h,
+                reason=reason,
+                started_at=started_iso,
+                expires_at=expires_iso,
             )
         self.conn.commit()
 
-    def record_target_lockout(
-        self,
-        target_id: str,
-        *,
-        started_at_epoch: float,
-        until_epoch: float,
-        host: str = "",
-        reason: str = "waf_freeze",
-        source: str = "http",
-    ) -> None:
-        """Persist a target lockout/cooldown interval so wall-clock hunt budgets exclude locked time."""
-        tid = str(target_id or "").strip()
-        start_e = float(started_at_epoch)
-        end_e = float(until_epoch)
-        if not tid or end_e <= start_e:
-            return
-        self.conn.execute(
-            """
-            INSERT INTO target_lockouts(target_id, host, reason, source, started_at_epoch, until_epoch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (tid, host.strip().lower(), str(reason or "waf_freeze"), str(source or "http"), start_e, end_e, utc_now_iso()),
-        )
-        self.conn.commit()
-
-    def sum_target_lockout_seconds(
-        self,
-        target_id: str,
-        *,
-        since_epoch: float,
-        until_epoch: float | None = None,
-    ) -> float:
-        """Return total merged (non-overlapping) lockout seconds for `target_id` in `[since_epoch, until_epoch]`."""
-        tid = str(target_id or "").strip()
-        if not tid:
-            return 0.0
-        start_bound = float(since_epoch)
-        end_bound = time.time() if until_epoch is None else float(until_epoch)
-        if end_bound <= start_bound:
-            return 0.0
-        rows = self._all(
-            """
-            SELECT started_at_epoch, until_epoch
-            FROM target_lockouts
-            WHERE target_id = ? AND until_epoch > ? AND started_at_epoch < ?
-            ORDER BY started_at_epoch ASC, until_epoch ASC
-            """,
-            (tid, start_bound, end_bound),
-        )
-        if not rows:
-            return 0.0
-        merged_s = 0.0
-        cur_start: float | None = None
-        cur_end = 0.0
-        for r in rows:
-            s = max(start_bound, float(r["started_at_epoch"]))
-            e = min(end_bound, float(r["until_epoch"]))
-            if e <= s:
-                continue
-            if cur_start is None:
-                cur_start, cur_end = s, e
-            elif s <= cur_end:
-                cur_end = max(cur_end, e)
-            else:
-                merged_s += cur_end - cur_start
-                cur_start, cur_end = s, e
-        if cur_start is not None:
-            merged_s += cur_end - cur_start
-        return merged_s
+    def clear_waf_freeze(self, host: str | None = None, *, now_epoch: float | None = None) -> list[str]:
+        """Delete active/stored SQLite WAF freeze row(s) for *host* (or all hosts if None) and return cleared active hosts."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        with self.conn:
+            if host is not None and str(host).strip():
+                h = str(host).strip().lower()
+                row = self._one("SELECT frozen_until_epoch FROM waf_freezes WHERE host=?", (h,))
+                self.conn.execute("DELETE FROM waf_freezes WHERE host=?", (h,))
+                return [h] if (row is not None and float(row["frozen_until_epoch"]) > now) else []
+            rows = self._all("SELECT host FROM waf_freezes WHERE frozen_until_epoch > ? ORDER BY host", (now,))
+            self.conn.execute("DELETE FROM waf_freezes")
+            return [str(r["host"]) for r in rows]
 
     def get_waf_freeze(self, host: str, *, now_epoch: float | None = None) -> float | None:
         h = host.strip().lower()
@@ -1933,6 +2056,41 @@ class HuntStore:
         self.conn.execute("UPDATE reports SET auto_submit_after=NULL WHERE report_id=?", (report_id,))
         self.conn.commit()
 
+    def update_report_text(
+        self,
+        report_id: str,
+        *,
+        polished_title: str | None = None,
+        polished_markdown: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE reports
+            SET polished_title=COALESCE(?, polished_title),
+                polished_markdown=COALESCE(?, polished_markdown)
+            WHERE report_id=?
+            """,
+            (polished_title, polished_markdown, report_id),
+        )
+        self.conn.commit()
+
+    def supersede_dismissal_facts(self, target_id: str, candidate_title: str) -> int:
+        """Mark active operator dismissal facts for a candidate as superseded."""
+        prefix = f"Not a bug ({candidate_title}): "
+        rows = self._all(
+            "SELECT fact_id, summary FROM facts WHERE target_id=? AND fact_kind='architecture' AND superseded_by IS NULL",
+            (target_id,),
+        )
+        matched = [str(r["fact_id"]) for r in rows if str(r["summary"]).startswith(prefix)]
+        for fid in matched:
+            self.conn.execute(
+                "UPDATE facts SET superseded_by=fact_id WHERE fact_id=? AND superseded_by IS NULL",
+                (fid,),
+            )
+        if matched:
+            self.conn.commit()
+        return len(matched)
+
     # --------------------------------------------------- v8 OOB probes & hits
     def add_oob_probe(self, *, target_id: str, run_id: str | None, label: str, canary_host: str, probe_id: str | None = None) -> str:
         pid = probe_id or new_ulid("oob_")
@@ -2238,7 +2396,7 @@ class HuntStore:
                 from hackbot.core.util import compute_run_budget
 
                 lockout_s = (
-                    self.sum_target_lockout_seconds(target_id, since_epoch=earliest_ts)
+                    self.total_locked_seconds(target_id, earliest_ts, time.time())
                     if earliest_ts is not None
                     else 0.0
                 )
@@ -2501,6 +2659,13 @@ class HuntStore:
             data,
         )
         self.conn.commit()
+        if str(data.get("status") or "").strip().lower() == "valid":
+            self.close_lockouts(
+                str(data["target_id"]),
+                kind="session_expired",
+                scope_key=str(data["actor_profile"]),
+                cleared_by="session_refresh",
+            )
 
     def save_session(
         self,
@@ -2557,6 +2722,13 @@ class HuntStore:
             (status, utc_now_iso(), pid, norm),
         )
         self.conn.commit()
+        if str(status or "").strip().lower() == "valid":
+            self.close_lockouts(
+                target_id,
+                kind="session_expired",
+                scope_key=norm,
+                cleared_by="session_refresh",
+            )
 
     def count_target_sessions(self, target_id: str) -> int:
         pid = self._program_id_for_target(target_id)
