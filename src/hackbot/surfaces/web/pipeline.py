@@ -21,7 +21,7 @@ from hackbot.runtime import pipeline
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
 
-WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "jury", "chainer", "final_gate"})
+WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate"})
 _VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
 _CVSS_IN_TEXT_RE = re.compile(r"CVSS:3\.1/[A-Za-z0-9:/]+")
 
@@ -81,7 +81,7 @@ def record_web_verdict(
     **fields: object,
 ) -> tuple[str, pipeline.Route]:
     """Record a web role's verdict (Template 1 routing: Plane B `web_deep` / `chainer` skips
-    self-verification -> `tiebreak` (`final_gate`); `verifier` / `jury` proves -> `tiebreak`
+    self-verification -> `tiebreak` (`final_gate`); `verifier` proves -> `tiebreak`
     or drops -> `closed`; `final_gate` finalizes `reported`/`unproved`/`closed`)."""
     role = str(run["role"])
     if role not in WEB_VERDICT_ROLES:
@@ -103,7 +103,7 @@ def record_web_verdict(
             f"candidate {cand_id} is already finalized ({cur_status}); {role} cannot reopen or re-verdict it"
         )
 
-    if role in ("verifier", "jury", "final_gate"):
+    if role in ("verifier", "final_gate"):
         held = run["current_cand_id"]
         if held is None or int(held) != int(cand_id):
             raise pipeline.VerdictRefused(
@@ -117,7 +117,7 @@ def record_web_verdict(
             route = pipeline.Route("closed", role)
         else:
             route = pipeline.Route("unproved", role)
-    elif role in ("verifier", "jury"):
+    elif role == "verifier":
         if verdict == "proved":
             route = pipeline.Route("tiebreak")  # Fresh Neon final_gate
         elif verdict == "drop":
@@ -793,6 +793,41 @@ def close_idle_final_gate_if_drained(
     return True
 
 
+def advance_web_verification(
+    orch: Any,
+    target_id: str,
+    *,
+    producers_done: bool,
+    label: str = "",
+    meta: dict[str, Any] | None = None,
+) -> bool:
+    """Unified web verification & target completion coordinator.
+
+    Dispatches fresh `final_gate` sessions for `tiebreak` candidates, closes idle `final_gate` runs
+    once all upstream producers are done, and delegates final target completion to `pipeline.complete_target`.
+    """
+    from hackbot.surfaces.registry import driver_for
+
+    store: HuntStore = orch.store
+    cands = store.list_candidates(target_id)
+    tiebreaks = sorted(
+        [c for c in cands if str(c["status"]) == "tiebreak"],
+        key=lambda c: candidate_priority_key(store, c),
+    )
+    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
+    if not close_idle_final_gate_if_drained(orch, target_id, producers_done=producers_done, tiebreaks=tiebreaks):
+        return False
+    end_run = (lambda r: orch.outbox.append(("end", str(r["run_id"]), ""))) if hasattr(orch, "outbox") else None
+    return pipeline.complete_target(
+        store,
+        driver_for("web"),
+        orch.cfg,
+        target_id,
+        meta=meta,
+        end_run=end_run,
+    )
+
+
 def settled_target_ledger(store: HuntStore, target_id: str) -> list[dict[str, Any]]:
     """Build structured Settled Target Ledger items for Pass B Chainer (`implementation.md §3.5`).
     Strictly excludes any dropped/unproved candidate whose latest verdict has `primitive_summary IS NULL`
@@ -1080,6 +1115,13 @@ def variant_role_options(
     )
 
 
+def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
+    """Delegate per-hunt variant state reset to the active in-repo web variant."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(cfg, "web_variant", None)).reset_state(cfg, store, target_id)
+
+
 def dispatch_web_target(orch: Any, target_id: str) -> None:
     """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
     from hackbot.variants import resolve_web_variant
@@ -1115,7 +1157,8 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
     # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
     # cleanly respawns on resume instead of closing the target early.
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     carto_live = store.live_run(target_id, "cartographer")
     has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
     has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
@@ -1154,13 +1197,15 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
             store.set_current_cand(str(ver_live["run_id"]), cid)
             orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
 
-    # 3. Lazily spawn a Fresh Neon final_gate session per tiebreak candidate (zero cross-candidate context leakage)
-    dispatch_fresh_final_gate(orch, target_id, tiebreaks)
-
-    # 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile)
+    # 3 & 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile),
+    # then advance unified verification & target completion via `advance_web_verification`.
     stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
     pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(r["role"] == "chainer" and str(r["status"]) in ("running", "done") for r in store.list_runs(target_id=target_id))
+    has_chainer = any(
+        r["role"] == "chainer" and str(r["status"]) in ("running", "done")
+        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    )
+    producers_done = False
     if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
         ver_live = store.live_run(target_id, "verifier")
         if ver_live is not None:
@@ -1171,12 +1216,9 @@ def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
                 return
             store.set_target_status(target_id, "chaining")
             orch.new_run(target_id, "chainer")
-        elif close_idle_final_gate_if_drained(orch, target_id, producers_done=True, tiebreaks=tiebreaks):
-            store.set_target_status(target_id, "done")
-            store.append_event("target_done", {"target_id": target_id})
+        else:
+            producers_done = True
     elif not stage1_live and not pass_a_pending and has_chainer:
-        chainer_done = store.live_run(target_id, "chainer") is None
-        if close_idle_final_gate_if_drained(orch, target_id, producers_done=chainer_done, tiebreaks=tiebreaks):
-            if str(t["status"]) != "done":
-                store.set_target_status(target_id, "done")
-                store.append_event("target_done", {"target_id": target_id})
+        producers_done = store.live_run(target_id, "chainer") is None
+
+    advance_web_verification(orch, target_id, producers_done=producers_done)

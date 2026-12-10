@@ -5,6 +5,7 @@ sandbox for an agent that runs on the host. Mixed into `GatewayHandler`, which o
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import re
@@ -20,11 +21,15 @@ from hackbot.core.paths import work_path as _work_path
 from hackbot.core.redact import redact_text
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
-from hackbot.surfaces.registry import driver_for, load_surface_module
+from hackbot.surfaces.registry import driver_for
 
-buildjobs = load_surface_module("code", "buildjobs")
-buildrunner = load_surface_module("code", "buildrunner")
-seeds = load_surface_module("code", "seeds")
+
+def _surface_module(surface: str, submodule: str) -> Any:
+    return importlib.import_module(f"hackbot.surfaces.{surface}.{submodule}")
+
+buildjobs = _surface_module("code", "buildjobs")
+buildrunner = _surface_module("code", "buildrunner")
+seeds = _surface_module("code", "seeds")
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -45,7 +50,7 @@ _WEB_HUNTER_OPS = _COMMON | {
 }
 # Gateway RPC ops that trigger live outbound HTTP/OOB network traffic from the host.
 # Refused in `GatewayHandler._preflight` whenever a run is offline (e.g., offline `web_broad`,
-# `final_gate`, `jury`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
+# `final_gate`) so `/run/hackbot/hb.sock` can never act as a host network bridge past `bwrap --unshare-net`.
 LIVE_NETWORK_OPS: frozenset[str] = frozenset({"sweep", "probe", "crawl", "race", "oob_new", "js_mirror"})
 # Synchronous gateway RPC ops that perform rate-limited network requests or heavy I/O and must run on
 # `_network_worker` so they never starve fast SQLite metadata RPCs on `_fast_worker`.
@@ -67,7 +72,6 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -81,7 +85,6 @@ ROLE_NAME = {
     "tiebreaker": "agent 4",
     "web_deep": "web_deep",
     "verifier": "verifier",
-    "jury": "jury",
     "chainer": "chainer",
     "final_gate": "final_gate",
 }
@@ -359,7 +362,7 @@ class V7Ops:
         return {"ok": True, "brief": self.store.compact_brief(str(run["target_id"]), run_id=str(run["run_id"]))}
 
     def _op_evidence_index(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-        web_ops = load_surface_module("web", "ops")
+        web_ops = _surface_module("web", "ops")
         return web_ops.page_evidence_index(
             self.store,
             str(run["target_id"]),
@@ -425,7 +428,7 @@ class V7Ops:
                     )
                 except (ValueError, OSError) as exc:
                     return {"ok": False, "error": f"candidate file rejected: {exc}"}
-                web_ops = load_surface_module("web", "ops")
+                web_ops = _surface_module("web", "ops")
                 try:
                     parsed = web_ops.parse_markdown_submission(cpath)
                 except ValueError as exc:
@@ -456,7 +459,7 @@ class V7Ops:
                 )
             except (ValueError, OSError) as exc:
                 return {"ok": False, "error": f"candidate file rejected: {exc}"}
-            web_ops = load_surface_module("web", "ops")
+            web_ops = _surface_module("web", "ops")
             try:
                 parsed = web_ops.parse_markdown_submission(cpath)
             except ValueError as exc:
@@ -525,7 +528,7 @@ class V7Ops:
         tid = str(run["target_id"])
         role = str(run["role"])
         roots: list[Path] = [self.notes_path(tid, role, run_id=str(run["run_id"]))]
-        if role not in ("final_gate", "jury"):
+        if role != "final_gate":
             t = self._target(run)
             if t and t["shared_folder"]:
                 roots.append(Path(str(t["shared_folder"])))
@@ -576,7 +579,7 @@ class V7Ops:
     def _op_prior(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Agent 3 or 4 records its own reading of the candidate it holds; only then does it see the earlier agents'
         work, and the earlier proof is applied to its copy."""
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
 
         cand = self._own_candidate(run, payload.get("cand_id"))
         if cand is None:
@@ -662,7 +665,7 @@ class V7Ops:
                 )
             except (ValueError, OSError) as exc:
                 return {"ok": False, "error": f"verdict file rejected: {exc}"}
-            web_ops = load_surface_module("web", "ops")
+            web_ops = _surface_module("web", "ops")
             try:
                 parsed = web_ops.parse_markdown_submission(vpath)
             except ValueError as exc:
@@ -688,7 +691,7 @@ class V7Ops:
             fields["origin_tag"] = str(payload["origin_tag"]).strip()
 
         if is_web:
-            web_pipeline = load_surface_module("web", "pipeline")
+            web_pipeline = _surface_module("web", "pipeline")
             if verdict == "drop":
                 fields["drop_rule"] = payload.get("rule") or payload.get("drop_rule")
                 if payload.get("duplicate_of") is not None:
@@ -743,7 +746,7 @@ class V7Ops:
                 out_v["budget"] = budget
             return out_v
 
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
         # The cheap refusals first: a proof's change set is captured and dry-run only for a verdict that can stand.
         held = self.store.get_run(str(run["run_id"]))["current_cand_id"]
         if held is None or int(held) != cand_id:
@@ -947,7 +950,7 @@ class V7Ops:
 
     def _record_build(self, job: buildjobs.Job) -> None:
         """The build's record (`builds.jsonl`, which `proved` checks), written when it ends, followed or not."""
-        workcopy = load_surface_module("code", "workcopy")
+        workcopy = _surface_module("code", "workcopy")
 
         if not job.ran:
             self.store.append_event("build_not_run", {"run_id": job.run_id, "command": shlex.join(job.argv), "message": job.message})
