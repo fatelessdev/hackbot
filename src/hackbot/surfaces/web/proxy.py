@@ -6,7 +6,7 @@ and `agent-browser` with `HTTP_PROXY` / `HTTPS_PROXY` + `SSL_CERT_FILE` pointing
 
 Transparently enforces all 5 security & integrity invariants on every HTTP, HTTPS (`CONNECT`),
 redirect hop, and WebSocket upgrade:
-1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash)` (blocks out-of-scope hosts/paths
+1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash, anti_ai_status=...)` (blocks out-of-scope hosts/paths
    AND self-lockout paths like `/logout*` with HTTP 403 JSON).
 2. Per-host `<= 0.8 RPS` pacing + `RateAndWafGuard` 900s WAF freeze (returns HTTP 429 + Retry-After).
 3. Auto-injected `programs.required_headers_json` (e.g. `X-YesWeHack`) + optional `X-HB-Actor`
@@ -56,7 +56,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from hackbot.core.models import Observation
+from hackbot.core.models import Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.browse import _verify_host_public
@@ -563,6 +563,7 @@ class WebScopeProxy:
         self.checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"]),
             allow_local_fixture=allow_local_fixture_scope,
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
@@ -649,8 +650,29 @@ class WebScopeProxy:
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
-    def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
-        dec = self.checker.check_url(url)
+    def _check_scope_and_ssrf(self, url: str, host_only: bool = False) -> tuple[bool, str]:
+        if not self.allow_local_fixture_scope:
+            prog = self.store.get_program(str(self.target["program_id"]))
+            cur_status = str(prog["anti_ai_status"]).strip().lower() if prog else "unknown"
+            self.checker.anti_ai_status = cur_status
+            if not is_anti_ai_eligible(cur_status):
+                self.store.append_event(
+                    "anti_ai_denied",
+                    {
+                        "target_id": self.target_id,
+                        "url": url,
+                        "anti_ai_status": cur_status,
+                        "via": "proxy",
+                    },
+                )
+                return (
+                    False,
+                    f"anti_ai_denied: program anti_ai_status={cur_status!r} blocks active traffic (run `hb hq verify-policy {self.target_id} --status allowed|restricted`)",
+                )
+        if host_only:
+            dec = self.checker.check_host((urlparse(url).hostname or "").lower())
+        else:
+            dec = self.checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
             return False, f"scope_denied: {dec.reason}"
@@ -1212,7 +1234,7 @@ class WebScopeProxy:
             host = host.strip("[]")
             port = int(port_str) if port_str.isdigit() else 443
         probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
-        ok, err = self._check_scope_and_ssrf(probe_url)
+        ok, err = self._check_scope_and_ssrf(probe_url, host_only=True)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
             await writer.drain()

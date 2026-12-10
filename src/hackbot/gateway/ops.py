@@ -60,7 +60,7 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -514,6 +514,7 @@ class V7Ops:
             "ok": True,
             "program": p["handle"] if p else None,
             "platform": p["platform"] if p else None,
+            "anti_ai_status": str(p["anti_ai_status"]) if p else "unknown",
             "scope": safe_json_loads(p["scope_json"], {}) if p else {},
             "policy": policy_out,
             "reporting_bar": severity_floor(str(t["campaign_mode"])),
