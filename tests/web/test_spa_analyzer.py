@@ -1,0 +1,380 @@
+"""Tests for the unified host-layer offline SPA analyzer (`surfaces/web/spa_analyzer.py`),
+bundled ast-grep YAML rules, Stage-0 / `hb js` / `site-repo` parity, sandbox wrapping,
+pure-Python fallback, manifest parsing, and `bb-web-spa-xss` micro-skill triggering."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from hackbot.core.config import HackbotConfig
+from hackbot.core.models import Program, Target
+from hackbot.core.store import HuntStore
+from hackbot.core.util import utc_now_iso
+from hackbot.gateway import hostexec
+from hackbot.gateway.server import GatewayHandler
+from hackbot.surfaces.web import ops as web_ops
+from hackbot.surfaces.web import site_repo, spa_analyzer
+from hackbot.surfaces.web.scope import compute_scope_hash
+from hackbot.surfaces.web.stage0 import collect_live_stage0
+
+
+def _seed_target(tmp_path: Path, base_url: str, *, tid: str = "tgt_spa", pid: str = "prg_spa") -> tuple[HackbotConfig, HuntStore, Path]:
+    cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path)
+    now = utc_now_iso()
+    scope_obj = {"include": [base_url + "/"], "exclude": []}
+    store.upsert_program(
+        Program(
+            program_id=pid,
+            handle=f"handle-{tid}",
+            platform="oss",
+            scope_json=json.dumps(scope_obj),
+            approved_scope_hash=compute_scope_hash(scope_obj),
+            approved_by="operator",
+            updated_at=now,
+            anti_ai_status="allowed",
+            max_rps=10.0,
+        )
+    )
+    shared = cfg.work_dir / tid / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    store.upsert_target(
+        Target(
+            target_id=tid,
+            program_id=pid,
+            surface_type="web",
+            campaign_mode="bounty_ev",
+            source_path=base_url,
+            shared_folder=str(shared),
+            status="scouting",
+            updated_at=now,
+        )
+    )
+    return cfg, store, shared
+
+
+def _dummy_bin(tmp_path: Path, name: str) -> str:
+    p = tmp_path / "bin" / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    p.chmod(0o755)
+    return str(p)
+
+
+def test_bundled_ast_grep_yaml_rules_parse_cleanly() -> None:
+    assert spa_analyzer.AST_GREP_CONFIG_PATH.is_file()
+    cfg_doc = yaml.safe_load(spa_analyzer.AST_GREP_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert cfg_doc["ruleDirs"] == ["rules"]
+    rule_files = sorted((spa_analyzer.AST_GREP_RULES_DIR / "rules").glob("*.yml"))
+    assert len(rule_files) >= 5
+    rule_ids: set[str] = set()
+    for rf in rule_files:
+        for doc in yaml.safe_load_all(rf.read_text(encoding="utf-8")):
+            if isinstance(doc, dict) and doc.get("id"):
+                rule_ids.add(str(doc["id"]))
+                assert "language" in doc and "rule" in doc
+    for expected in (
+        "cspt-fetch-template",
+        "cspt-axios-concat",
+        "cspt-xhr-open",
+        "prototype-pollution-proto-assign",
+        "prototype-pollution-deep-merge",
+        "postmessage-receiver-no-origin",
+        "postmessage-onmessage-no-origin",
+        "dom-navigation-sink",
+        "angular-bypass-security-trust",
+        "vue-v-html-template",
+        "svelte-at-html-template",
+    ):
+        assert expected in rule_ids
+
+
+def test_stage0_and_site_repo_full_spa_fixture_with_sandboxed_tools(tmp_path: Path, monkeypatch: Any) -> None:
+    requested_paths: list[str] = []
+
+    class _FixtureHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            requested_paths.append(self.path)
+            if self.path == "/":
+                body = (
+                    "<html><head>"
+                    '<script id="__NEXT_DATA__" type="application/json">'
+                    '{"page":"/next/dashboard/[id]","props":{"pageProps":{"featureFlags":{"next_beta_api":true}}}}'
+                    "</script>"
+                    '<script src="/_next/static/build/_buildManifest.js"></script>'
+                    '<script src="/_next/static/build/_ssgManifest.js"></script>'
+                    '<script src="/static/app.js"></script>'
+                    '<script src="/static/nuxt-entry.js"></script>'
+                    '<script src="/static/sveltekit-app.js"></script>'
+                    "</head><body>"
+                    "<script>window.onmessage = function(ev) { document.body.innerHTML = ev.data; };</script>"
+                    "</body></html>"
+                ).encode("utf-8")
+                ct = "text/html"
+            elif self.path == "/_next/static/build/_buildManifest.js":
+                body = b'self.__BUILD_MANIFEST = { sortedPages: ["/admin/panel", "/users/[id]"], "/billing/invoices": ["static/chunks/billing.js"] };'
+                ct = "application/javascript"
+            elif self.path == "/_next/static/build/_ssgManifest.js":
+                body = b'self.__SSG_MANIFEST = new Set(["/ssg/secret-docs"]);'
+                ct = "application/javascript"
+            elif self.path == "/static/app.js":
+                body = (
+                    "export function App({html, id, path, raw, nextUrl}) {\n"
+                    "  const el = <div dangerouslySetInnerHTML={{__html: html}} />;\n"
+                    "  fetch(`/api/users/${id}/profile`);\n"
+                    '  axios.get("/api/files/" + path);\n'
+                    '  xhr.open("GET", "/api/docs/" + path);\n'
+                    "  target.__proto__[key] = raw;\n"
+                    "  _.merge(cfg, raw);\n"
+                    '  window.addEventListener("message", (e) => { eval(e.data); });\n'
+                    '  window.addEventListener("message", (e) => { if (e.origin === "https://trusted.example") console.log(e.data); });\n'
+                    "  window.location.href = nextUrl;\n"
+                    "  this.sanitizer.bypassSecurityTrustHtml(raw);\n"
+                    '  if (isFeatureEnabled("dark_launch_billing")) { fetch("/api/internal/billing"); }\n'
+                    "}\n"
+                ).encode("utf-8")
+                ct = "application/javascript"
+            elif self.path == "/static/nuxt-entry.js":
+                body = b'window.__NUXT__={"routePath":"/nuxt/console","apiBase":"/api/nuxt/v1"};'
+                ct = "application/javascript"
+            elif self.path == "/static/sveltekit-app.js":
+                body = b'const __sveltekit_123 = { routes: [{ id: "/sveltekit/internal" }] };'
+                ct = "application/javascript"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        cfg, store, shared = _seed_target(tmp_path, base, tid="tgt_spa_full", pid="prg_spa_full")
+        js_dir = shared / "js"
+        js_dir.mkdir(parents=True, exist_ok=True)
+        # Pre-populate Vue, Svelte, and WASM artifacts in <shared>/js/
+        (js_dir / "Widget.vue").write_text('<template><div v-html="userBio"></div></template>\n', encoding="utf-8")
+        (js_dir / "Card.svelte").write_text("<script>export let bio;</script>\n{@html bio}\n", encoding="utf-8")
+        (js_dir / "crypto.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+        cfg.wakaru_bin = _dummy_bin(tmp_path, "wakaru")
+        cfg.jsluice_bin = _dummy_bin(tmp_path, "jsluice")
+        cfg.ast_grep_bin = _dummy_bin(tmp_path, "ast-grep")
+        cfg.wasm_decompile_bin = _dummy_bin(tmp_path, "wasm-decompile")
+
+        # Spy on wrap_offline_argv and intercept wrapped execution to assert bwrap --unshare-all & ro-binds
+        wrap_calls: list[tuple[list[str], list[tuple[str, str]]]] = []
+        orig_wrap = hostexec.wrap_offline_argv
+
+        def spy_wrap(c: HackbotConfig, tool_argv: list[str], *, ro_binds: Any = ()) -> tuple[list[str], dict[str, str]]:
+            binds = list(ro_binds)
+            wrap_calls.append((list(tool_argv), binds))
+            return orig_wrap(c, tool_argv, ro_binds=binds)
+
+        monkeypatch.setattr(hostexec, "wrap_offline_argv", spy_wrap)
+
+        def fake_sync_runner(wrapped: list[str], env: dict[str, str], timeout_s: float) -> hostexec.ProcResult:
+            assert "--unshare-all" in wrapped
+            assert "--share-net" not in wrapped
+            assert "--ro-bind-try" in wrapped
+            sep = wrapped.index("--")
+            inner = wrapped[sep + 1 :]
+            if inner[0] == cfg.jsluice_bin and inner[1] == "urls":
+                return hostexec.ProcResult(0, b'{"url":"/api/jsluice/hidden"}\n', b"")
+            if inner[0] == cfg.jsluice_bin and inner[1] == "secrets":
+                return hostexec.ProcResult(0, b'{"kind":"aws_access_key","filename":"app.js"}\n', b"")
+            if inner[0] == cfg.ast_grep_bin:
+                assert inner[1] == "scan" and "--config" in inner and "--json" in inner
+                matches = [
+                    {"ruleId": "cspt-fetch-template", "file": str(js_dir / "app.js"), "range": {"start": {"line": 2}}, "text": "fetch(`/api/users/${id}/profile`)"},
+                    {"ruleId": "prototype-pollution-proto-assign", "file": str(js_dir / "app.js"), "range": {"start": {"line": 5}}, "text": "target.__proto__[key] = raw"},
+                    {"ruleId": "postmessage-receiver-no-origin", "file": str(js_dir / "app.js"), "range": {"start": {"line": 7}}, "text": 'window.addEventListener("message", ...)'},
+                    {"ruleId": "dom-navigation-sink", "file": str(js_dir / "app.js"), "range": {"start": {"line": 9}}, "text": "window.location.href = nextUrl"},
+                    {"ruleId": "angular-bypass-security-trust", "file": str(js_dir / "app.js"), "range": {"start": {"line": 10}}, "text": "bypassSecurityTrustHtml(raw)"},
+                ]
+                return hostexec.ProcResult(0, json.dumps(matches).encode("utf-8"), b"")
+            if inner[0] == cfg.wasm_decompile_bin:
+                return hostexec.ProcResult(0, b"export function verify_token(a:int):int { return 1; }\n", b"")
+            return hostexec.ProcResult(0, b"", b"")
+
+        monkeypatch.setattr(spa_analyzer, "_default_sync_runner", fake_sync_runner)
+
+        s0 = collect_live_stage0(store, cfg, "tgt_spa_full", allow_local_fixture_scope=True, enable_network=True)
+        assert s0["ok"] is True
+        assert s0["llm_tokens_used"] == 0
+        assert s0["secrets_count"] == 1
+        assert any(p.endswith("crypto.wasm.dcmp") for p in s0["wasm_decompiled"])
+        assert (js_dir / "decompiled" / "crypto.wasm.dcmp").is_file()
+
+        # Verify all 4 tools went through wrap_offline_argv
+        invoked_bins = {argv[0] for argv, _binds in wrap_calls}
+        assert {cfg.wakaru_bin, cfg.jsluice_bin, cfg.ast_grep_bin, cfg.wasm_decompile_bin}.issubset(invoked_bins)
+        # Single-pass ast-grep scan
+        ast_grep_calls = [argv for argv, _ in wrap_calls if argv[0] == cfg.ast_grep_bin]
+        assert len(ast_grep_calls) == 1 and ast_grep_calls[0][1] == "scan"
+
+        # Manifest routes must NEVER be auto-fetched!
+        for manifest_rt in ("/admin/panel", "/users/[id]", "/ssg/secret-docs", "/nuxt/console", "/sveltekit/internal"):
+            assert manifest_rt not in requested_paths
+
+        # Verify evidence-index.json & surface-dossier.md
+        idx = json.loads((shared / "evidence-index.json").read_text(encoding="utf-8"))
+        assert idx["secrets_count"] == 1
+        assert any(w.endswith("crypto.wasm.dcmp") for w in idx["wasm_decompiled"])
+        sink_cats = {s["sink"] for s in idx["sink_categories"]}
+        for expected_cat in (
+            "cspt",
+            "prototype_pollution",
+            "postmessage_receiver",
+            "dom_navigation_sink",
+            "dangerouslySetInnerHTML",
+            "vue_v_html",
+            "angular_bypass_security",
+            "svelte_at_html",
+        ):
+            assert expected_cat in sink_cats, f"Missing {expected_cat} in {sink_cats}"
+        for expected_route in (
+            "/api/jsluice/hidden",
+            "/admin/panel",
+            "/users/[id]",
+            "/ssg/secret-docs",
+            "/nuxt/console",
+            "/sveltekit/internal",
+        ):
+            assert expected_route in idx["routes"], f"Missing route {expected_route} in {idx['routes']}"
+
+        dossier = (shared / "surface-dossier.md").read_text(encoding="utf-8")
+        assert "secrets_count=1" in dossier
+        assert "crypto.wasm.dcmp" in dossier
+        assert "cspt@" in dossier
+
+        # Materialize site-repo without ui_artifacts -> static event-listeners.json & feature-flags.json
+        repo_meta = site_repo.materialize_site_repo(store, cfg, "tgt_spa_full")
+        assert repo_meta["ok"] is True
+        repo = Path(repo_meta["site_repo"])
+        assert (repo / "src" / "unbundled" / "Card.svelte").is_file()
+        assert (repo / "src" / "wasm" / "crypto.wasm.dcmp").is_file()
+
+        listeners = json.loads((repo / "ui" / "event-listeners.json").read_text(encoding="utf-8"))
+        assert listeners, "Expected static message event listeners when ui_artifacts is empty"
+        assert any(l["event"] == "message" and l["has_strict_origin_check"] is False and l["line"] >= 1 for l in listeners)
+        assert any(l["event"] == "message" and l["has_strict_origin_check"] is True for l in listeners)
+
+        flags = json.loads((repo / "ui" / "feature-flags.json").read_text(encoding="utf-8"))
+        assert "dark_launch_billing" in flags or "next_beta_api" in flags
+
+        api_routes = json.loads((repo / "api" / "routes.json").read_text(encoding="utf-8"))["routes"]
+        for expected_route in ("/admin/panel", "/ssg/secret-docs", "/nuxt/console", "/sveltekit/internal"):
+            assert expected_route in api_routes
+
+        attack_targets = (shared / "attack-targets.md").read_text(encoding="utf-8")
+        for kind in ("cspt", "prototype_pollution", "postmessage_receiver", "vue_v_html", "angular_bypass_security", "svelte_at_html", "wasm_module"):
+            assert f"**[{kind}]**" in attack_targets, f"Missing {kind} in attack-targets.md"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_missing_binaries_fallback_to_pure_python_and_record_unknowns(tmp_path: Path) -> None:
+    cfg, store, shared = _seed_target(tmp_path, "https://offline.example.test", tid="tgt_fb", pid="prg_fb")
+    cfg.ast_grep_bin = "/nonexistent/ast-grep"
+    cfg.wasm_decompile_bin = "/nonexistent/wasm-decompile"
+    cfg.wakaru_bin = "/nonexistent/wakaru"
+    cfg.jsluice_bin = "/nonexistent/jsluice"
+
+    js_dir = shared / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    (js_dir / "bundle.js").write_text(
+        "fetch(`/api/items/${itemId}`);\n"
+        "obj.__proto__.polluted = 1;\n"
+        'window.addEventListener("message", (e) => { eval(e.data); });\n'
+        "location.assign(nextUrl);\n"
+        "sanitizer.bypassSecurityTrustResourceUrl(u);\n",
+        encoding="utf-8",
+    )
+    (js_dir / "Comp.vue").write_text('<div v-html="x"></div>\n', encoding="utf-8")
+    (js_dir / "View.svelte").write_text("{@html rawHtml}\n", encoding="utf-8")
+    (js_dir / "mod.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+    res = collect_live_stage0(store, cfg, "tgt_fb", enable_network=False)
+    assert res["ok"] is True
+    assert any("ast-grep" in u for u in res["unknowns"])
+    assert any("wasm-decompile" in u for u in res["unknowns"])
+    idx = json.loads((shared / "evidence-index.json").read_text(encoding="utf-8"))
+    cats = {s["sink"] for s in idx["sink_categories"]}
+    assert {"cspt", "prototype_pollution", "postmessage_receiver", "dom_navigation_sink", "vue_v_html", "angular_bypass_security", "svelte_at_html"}.issubset(cats)
+
+
+def test_stage0_and_hb_js_extract_parity(tmp_path: Path) -> None:
+    cfg, store, shared = _seed_target(tmp_path, "https://parity.example.test", tid="tgt_par", pid="prg_par")
+    cfg.ast_grep_bin = "/nonexistent/ast-grep"
+    cfg.wasm_decompile_bin = "/nonexistent/wasm-decompile"
+    cfg.wakaru_bin = "/nonexistent/wakaru"
+    cfg.jsluice_bin = "/nonexistent/jsluice"
+
+    js_dir = shared / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    (js_dir / "main.js").write_text(
+        'axios.post("/api/v1/users/" + id);\n'
+        "deepMerge(a, b);\n"
+        'self.__BUILD_MANIFEST = { sortedPages: ["/parity/route"] };\n',
+        encoding="utf-8",
+    )
+    (js_dir / "Page.svelte").write_text("{@html content}\n", encoding="utf-8")
+
+    # 1. Stage-0 offline run
+    collect_live_stage0(store, cfg, "tgt_par", enable_network=False)
+    idx_stage0 = json.loads((shared / "evidence-index.json").read_text(encoding="utf-8"))
+
+    # 2. hb js extract via GatewayHandler
+    from tests.seed import seed_run
+
+    tok = seed_run(store, run_id="run_par", target_id="tgt_par", role="web_deep")
+    gw = GatewayHandler(store, config=cfg)
+    ext = gw.handle_rpc({"token": tok, "op": "js_extract", "path": None})
+    assert ext["ok"] is True
+    idx_extract = json.loads((shared / "evidence-index.json").read_text(encoding="utf-8"))
+
+    assert idx_stage0["sink_categories"] == idx_extract["sinks"]
+    assert idx_stage0["manifest_routes"] == idx_extract["manifest_routes"]
+    assert idx_stage0["secrets_count"] == idx_extract["secrets_count"]
+    assert idx_stage0["wasm_decompiled"] == idx_extract["wasm_decompiled"]
+
+
+def test_recommend_micro_skills_triggers_spa_xss_on_new_sinks_and_skill_budget(tmp_path: Path) -> None:
+    skill_path = Path(__file__).resolve().parents[2] / "skills" / "bb-web-spa-xss" / "SKILL.md"
+    txt = skill_path.read_text(encoding="utf-8")
+    assert len(txt.splitlines()) <= 30
+    fm = yaml.safe_load(txt.split("---", 2)[1])
+    assert len(str(fm["description"])) <= 200
+
+    for sink_tag in (
+        "cspt@app.js",
+        "prototype_pollution@merge.js",
+        "postmessage_receiver@frame.js",
+        "vue_v_html@Widget.vue",
+        "angular_bypass_security@view.ts",
+        "svelte_at_html@Card.svelte",
+    ):
+        tid = f"tgt_rec_{sink_tag.split('@')[0]}"
+        cfg, store, shared = _seed_target(tmp_path / tid, "https://rec.example.test", tid=tid, pid=f"prg_{tid}")
+        store.merge_twin_sidecar(f"handle-{tid}", "sinks", [sink_tag])
+        recs = web_ops.recommend_micro_skills(store, tid, shared=shared)
+        assert any(r["skill"] == "bb-web-spa-xss" for r in recs), f"Expected bb-web-spa-xss for {sink_tag}, got {recs}"

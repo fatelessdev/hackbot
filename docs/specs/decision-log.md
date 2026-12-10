@@ -946,6 +946,18 @@
 
 ---
 
+## Turn 68 — Unified Host-Layer Offline SPA Analyzer with Bundled `ast-grep` Rule Pack & Framework Manifest Parsers
+- **Primary Evidence:** `stage0.py:L700-L743` skipped `ast-grep`, `jsluice secrets`, and `wasm-decompile`, ran `wakaru`/`jsluice` outside `hostexec.wrap_offline_argv`, and checked only 4 literal substrings; `js_intel.py:L26-L36` and `site_repo.py:L36-L40,L125-L214` omitted `.svelte`, checked only 5 basic DOM patterns, left `site-repo/ui/event-listeners.json` empty without `ui_artifacts`, and lacked Next.js/Nuxt/SvelteKit manifest parsers.
+- **Changes Applied:**
+  1. **Shared Host-Layer Offline Analyzer (`src/hackbot/surfaces/web/spa_analyzer.py`) & Bundled YAML Rules (`src/hackbot/surfaces/web/ast_grep_rules/`):** Replaced ad-hoc patterns with a single-pass `ast-grep scan --config sgconfig.yml --json` rule pack + pure-Python fallback covering CSPT (`fetch`/`axios`/XHR), prototype pollution, `postMessage` receivers lacking strict `event.origin ===`, DOM navigation sinks, and Vue (`v-html`), Angular (`bypassSecurityTrust*`), and Svelte (`{@html}`) sinks. Added pure-Python parsers for Next.js (`__NEXT_DATA__`, `_buildManifest.js`, `_ssgManifest.js`), Nuxt (`__NUXT__`), and SvelteKit route manifests (unverified leads only, 0 RPS).
+  2. **Uniform `bwrap --unshare-all` Execution & Consumer Parity (`stage0.py`, `js_intel.py`, `site_repo.py`, `driver.py`):** Routed all Stage-0 and `hb js` invocations of `wakaru`, `jsluice` (`urls` + `secrets`), `ast-grep`, and `wasm-decompile` through `hostexec.wrap_offline_argv` (`share_net=False`, read-only binds, bounded timeouts). Added `.svelte` to all source filters, populated `site-repo/ui/event-listeners.json` and `feature-flags.json` statically when `ui_artifacts` is empty, and surfaced secrets + WASM decompile outputs in `evidence-index.json`, `attack-targets.md`, and `surface-dossier.md`.
+  3. **Micro-Skill Parity (`skills/bb-web-spa-xss/SKILL.md`):** Added concise CSPT, prototype pollution, `message` receiver, and Vue/Angular/Svelte/Next/Nuxt/SvelteKit guidance within the 30-line / 200-char budgets.
+- **Turn 68 External Check:**
+  - **PASS:** `tests/web/test_spa_analyzer.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and existing web/gateway pytest suites pass; all Stage-0/`hb js` external tool calls pass through `hostexec.wrap_offline_argv(share_net=False)`; missing `ast-grep`/`wasm-decompile` fall back cleanly to pure Python with explicit `unknowns[]`; `bb-web-spa-xss/SKILL.md <= 30` lines and `recommend_micro_skills` triggers on new sink classes.
+  - **FAIL:** Any red test, any unsandboxed offline tool execution, any live auto-fetch of manifest routes, or any skill budget violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

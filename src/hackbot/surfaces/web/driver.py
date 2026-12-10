@@ -101,11 +101,19 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
 
     unknowns: list[str] = []
     tech_stack: list[str] = []
+    secrets_count = 0
+    wasm_decompiled: list[str] = []
     idx_path = shared / "evidence-index.json"
     if idx_path.is_file():
         idx = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
         if isinstance(idx, dict):
             tech_stack = [str(x) for x in (idx.get("tech_stack") or []) if str(x).strip()][:25]
+            for fw in idx.get("frameworks") or []:
+                s_fw = str(fw).strip()
+                if s_fw and s_fw not in tech_stack:
+                    tech_stack.append(s_fw)
+            secrets_count = int(idx.get("secrets_count") or 0)
+            wasm_decompiled = [Path(str(w)).name for w in (idx.get("wasm_decompiled") or []) if str(w).strip()][:15]
             for u in idx.get("unknowns") or []:
                 s = str(u).strip()
                 if s and s not in unknowns:
@@ -205,6 +213,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **Captured Pages ({len(captured_pages)}):** {pages_preview} *(read directly from `<shared>/site-repo/pages/` or `hb evidence-index pages`)*",
         f"- **GraphQL Ops ({len(gql_ops)}):** {', '.join(f'`{g}`' for g in gql_ops[:20]) or '*(none observed)*'}",
         f"- **JS Sinks ({len(sinks)}):** {', '.join(f'`{s}`' for s in sinks[:15]) or '*(none observed)*'}",
+        f"- **Offline Secrets & WASM:** `secrets_count={secrets_count}` | **WASM Decompiled ({len(wasm_decompiled)}):** {', '.join(f'`{w}`' for w in wasm_decompiled) or '*(none)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
         "",
         "## 4. Explicit `unknowns[]` (Unverified / Gated Coverage)",

@@ -32,7 +32,7 @@ from urllib.parse import urljoin, urlparse
 
 from hackbot.core.models import Observation
 from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
-from hackbot.surfaces.web import html_forms, js_intel
+from hackbot.surfaces.web import html_forms, js_intel, spa_analyzer
 from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
 from hackbot.surfaces.web.driver import compile_surface_dossier
 from hackbot.surfaces.web.scope import ScopeChecker
@@ -674,72 +674,32 @@ def collect_live_stage0(
                     entry["source_map"] = True
             mirrored_js.append(entry)
 
-    # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
-    sourcemaps_unpacked = 0
-    for sm in sorted(js_dir.glob("*.map")):
-        try:
-            written = js_intel.unpack_sourcemap(sm.read_text(encoding="utf-8", errors="replace"), decompiled_dir / (sm.stem + "-src"))
-            sourcemaps_unpacked += len(written)
-        except Exception as exc:
-            unknowns.append(f"source map {sm.name} unpack failed: {exc}")
-
-    wakaru = _resolve_bin(cfg.wakaru_bin)
-    raw_js_files = [f for f in sorted(js_dir.glob("*.js")) if f.is_file()]
-    if wakaru and raw_js_files:
-        try:
-            subprocess.run(
-                [wakaru, "unpacker", str(js_dir), "--output", str(decompiled_dir / "wakaru")],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-        except Exception as exc:
-            unknowns.append(f"wakaru unbundle failed: {exc}")
-
-    all_js = sorted(f for f in js_dir.rglob("*") if f.is_file() and f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue"))
-    jsluice = _resolve_bin(cfg.jsluice_bin)
-    jsluice_urls: list[str] = []
-    if jsluice and all_js:
-        try:
-            proc = subprocess.run([jsluice, "urls", str(js_dir)], capture_output=True, text=True, timeout=30, check=False)
-            for ln in (proc.stdout or "").splitlines():
-                try:
-                    row = json.loads(ln)
-                    u = str(row.get("url") or "").strip()
-                    if u and u not in jsluice_urls:
-                        jsluice_urls.append(u)
-                    if u.startswith("/") and u not in discovered_routes:
-                        discovered_routes.append(u)
-                except ValueError:
-                    continue
-        except Exception as exc:
-            unknowns.append(f"jsluice urls failed: {exc}")
-
-    gql_ops: list[dict[str, str]] = []
-    seen_gql: set[tuple[str, str]] = set()
-    sinks: list[str] = []
-    for jf in all_js[:200]:
-        txt = jf.read_text(encoding="utf-8", errors="replace")
-        for op in js_intel.reconstruct_graphql(txt):
-            key = (op["type"], op["name"])
-            if key not in seen_gql:
-                seen_gql.add(key)
-                gql_ops.append(op)
-        for m in re.finditer(r"""["'`](/api/[A-Za-z0-9_./{}:-]+)["'`]""", txt):
-            rt = m.group(1)
-            if rt not in discovered_routes:
-                discovered_routes.append(rt)
-        for sink_name, pat in (
-            ("dangerouslySetInnerHTML", "dangerouslySetInnerHTML"),
-            ("innerHTML", ".innerHTML"),
-            ("postMessage", "postMessage("),
-            ("eval", "eval("),
-        ):
-            if pat in txt:
-                tag = f"{sink_name}@{jf.name}"
-                if tag not in sinks:
-                    sinks.append(tag)
+    # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/` + `<shared>/site-repo/pages/`
+    #    via shared host-layer `spa_analyzer` (all external tools wrapped in `hostexec.wrap_offline_argv`).
+    spa_analysis = spa_analyzer.analyze_offline_spa(
+        cfg,
+        js_dir,
+        pages_dir=shared / "site-repo" / "pages",
+        out_dir=decompiled_dir,
+        run_decompile=True,
+    )
+    sourcemaps_unpacked = int(spa_analysis["sourcemaps_files_count"])
+    jsluice_urls: list[str] = list(spa_analysis["urls"])
+    gql_ops: list[dict[str, str]] = list(spa_analysis["graphql_ops"])
+    sinks: list[str] = list(spa_analysis["sink_tags"])
+    secrets: list[dict[str, str]] = list(spa_analysis["secrets"])
+    wasm_decompiled: list[str] = list(spa_analysis["wasm_decompiled"])
+    manifest_routes: list[str] = list(spa_analysis["manifest_routes"])
+    frameworks: list[str] = list(spa_analysis["frameworks"])
+    for rt in spa_analysis["routes"]:
+        if rt not in discovered_routes:
+            discovered_routes.append(rt)
+    for fw in frameworks:
+        if fw not in tech_stack:
+            tech_stack.append(fw)
+    for u in spa_analysis["unknowns"]:
+        if u not in unknowns:
+            unknowns.append(u)
 
     # Persist extracted HTML forms into `<shared>/site-repo/api/forms.json`
     forms_path = html_forms.write_forms_artifact(shared, discovered_forms)
@@ -764,11 +724,19 @@ def collect_live_stage0(
         "hosts": discovered_hosts[:100],
         "live_hosts": live_hosts[:50],
         "tech_stack": tech_stack,
+        "frameworks": frameworks,
         "routes": discovered_routes[:200],
+        "manifest_routes": manifest_routes[:100],
         "forms_count": len(merged_forms),
         "forms_path": str(forms_path),
         "graphql_ops": gql_ops[:100],
         "sinks": sinks[:100],
+        "sink_categories": spa_analysis["sinks"][:50],
+        "secrets_count": len(secrets),
+        "secrets": secrets[:50],
+        "wasm_files": spa_analysis["wasm_files"][:50],
+        "wasm_decompiled": wasm_decompiled[:50],
+        "event_listeners_count": len(spa_analysis["event_listeners"]),
         "well_known_hits": well_known_hits,
         "browser_pages": browser_pages,
         "mirrored_js": mirrored_js,
@@ -791,6 +759,8 @@ def collect_live_stage0(
             "mirrored_js": len(mirrored_js),
             "sourcemaps_unpacked": sourcemaps_unpacked,
             "graphql_ops": len(gql_ops),
+            "secrets": len(secrets),
+            "wasm_decompiled": len(wasm_decompiled),
             "llm_tokens_used": 0,
         },
     )
@@ -801,7 +771,9 @@ def collect_live_stage0(
         "hosts": len(discovered_hosts),
         "live_hosts": len(live_hosts),
         "tech_stack": tech_stack,
+        "frameworks": frameworks,
         "routes": len(discovered_routes),
+        "manifest_routes": len(manifest_routes),
         "forms": len(merged_forms),
         "forms_path": str(forms_path),
         "well_known_hits": len(well_known_hits),
@@ -810,6 +782,8 @@ def collect_live_stage0(
         "sourcemaps_unpacked": sourcemaps_unpacked,
         "graphql_ops": len(gql_ops),
         "sinks": len(sinks),
+        "secrets_count": len(secrets),
+        "wasm_decompiled": wasm_decompiled,
         "evidence_index": str(idx_path),
         "dossier_path": str(dossier_path),
         "unknowns": unknowns,

@@ -12,87 +12,25 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core.util import new_ulid, sha256_text
+from hackbot.surfaces.web import spa_analyzer
+from hackbot.surfaces.web.spa_analyzer import (
+    SPA_SOURCE_SUFFIXES,
+    reconstruct_graphql,
+    unpack_sourcemap,
+)
 from hackbot.surfaces.web.sweep import receipt_body
 
 if TYPE_CHECKING:  # pragma: no cover
     from hackbot.gateway.server import GatewayHandler
 
-_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue")
+_JS_SUFFIXES = SPA_SOURCE_SUFFIXES
 _MAX_FILES = 400
 _MAX_MIRROR = 50
-# ast-grep structural sink patterns (DOM-XSS / code-exec / origin-trust sinks worth a human look).
-_SINK_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("dangerouslySetInnerHTML", "dangerouslySetInnerHTML"),
-    ("eval", "eval($A)"),
-    ("innerHTML_assign", "$EL.innerHTML = $A"),
-    ("document_write", "document.write($A)"),
-    ("postMessage", "$W.postMessage($A, $B)"),
-)
-_GRAPHQL_RE = re.compile(r"\b(query|mutation|subscription)\b[ \t]*([A-Za-z_]\w*)?[ \t]*(\([^)]*\))?[ \t]*\{", re.S)
-
-
-# --------------------------------------------------------------------------- pure helpers
-def _sanitize_source_path(src: str) -> str:
-    s = str(src)
-    for prefix in ("webpack://", "webpack:///", "ng://", "rollup://"):
-        if s.startswith(prefix):
-            s = s[len(prefix) :]
-    s = s.replace("\x00", "").lstrip("/")
-    parts = [p for p in s.split("/") if p not in ("", ".", "..")]
-    return "/".join(parts) or f"source-{sha256_text(src)[:12]}.js"
-
-
-def unpack_sourcemap(map_text: str, out_dir: Path) -> list[str]:
-    """Unpack a `.js.map` source map into original `.ts`/`.tsx`/`.vue`/`.js` files (pure Python)."""
-    data = json.loads(map_text)
-    if not isinstance(data, dict):
-        raise ValueError("source map is not a JSON object")
-    sources = data.get("sources") or []
-    contents = data.get("sourcesContent") or []
-    written: list[str] = []
-    for i, src in enumerate(sources):
-        if i >= len(contents) or contents[i] is None:
-            continue
-        dest = out_dir / _sanitize_source_path(str(src))
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(contents[i]), encoding="utf-8")
-        written.append(str(dest))
-    return written
-
-
-def reconstruct_graphql(js_text: str) -> list[dict[str, str]]:
-    """Recover GraphQL operations embedded in (decompiled) JS even when server introspection is disabled."""
-    ops: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for m in _GRAPHQL_RE.finditer(js_text or ""):
-        op_type = m.group(1)
-        name = m.group(2) or "(anonymous)"
-        # Capture a bounded, brace-balanced selection-set snippet for the operation body.
-        start = m.end() - 1
-        depth = 0
-        end = start
-        for j in range(start, min(len(js_text), start + 2000)):
-            c = js_text[j]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    end = j + 1
-                    break
-        snippet = " ".join(js_text[m.start() : end].split())[:400]
-        key = (op_type, name)
-        if key in seen:
-            continue
-        seen.add(key)
-        ops.append({"type": op_type, "name": name, "snippet": snippet})
-    return ops
 
 
 def _slug(url: str) -> str:
@@ -102,18 +40,13 @@ def _slug(url: str) -> str:
     return f"{sha256_text(url)[:10]}_{tail}"
 
 
-def _tool_available(path: str) -> bool:
-    return bool(path) and (Path(path).exists() or shutil.which(path) is not None)
-
-
-def _run_offline(handler: "GatewayHandler", argv: list[str], *, ro_binds: list[tuple[str, str]] | None = None, timeout_s: float = 120.0) -> tuple[str, str]:
-    """Run an offline decompiler tool inside `bwrap --unshare-all` (no network); returns (stdout, stderr)."""
-    from hackbot.gateway import hostexec
+def _handler_offline_runner(handler: "GatewayHandler") -> spa_analyzer.OfflineRunner:
     from hackbot.gateway.server import run_coro_blocking
 
-    wrapped, env = hostexec.wrap_offline_argv(handler.config, argv, ro_binds=ro_binds or [])
-    res = run_coro_blocking(handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s))
-    return res.stdout.decode("utf-8", errors="replace"), res.stderr.decode("utf-8", errors="replace")
+    def _run(wrapped: list[str], env: dict[str, str], timeout_s: float) -> Any:
+        return run_coro_blocking(handler.subprocess_runner(wrapped, env=env, timeout_s=timeout_s))
+
+    return _run
 
 
 # --------------------------------------------------------------------------- op router
@@ -176,16 +109,6 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     return {"ok": True, "mirrored": mirrored, "count": len(mirrored), "errors": errors, "js_dir": str(jsdir)}
 
 
-def _collect_files(base: Path, suffixes: tuple[str, ...]) -> list[Path]:
-    if base.is_file():
-        return [base]
-    out: list[Path] = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in suffixes and len(out) < _MAX_FILES:
-            out.append(p)
-    return out
-
-
 def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     jsdir = _shared_js_dir(handler, target_id)
@@ -193,70 +116,20 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
     if not base.exists():
         return {"ok": False, "error": f"path {base} does not exist"}
     out_dir = jsdir / "decompiled"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    unknowns: list[str] = []
-    sourcemaps: list[dict[str, Any]] = []
-    for js in _collect_files(base, (".js", ".mjs", ".cjs")):
-        if "decompiled" in js.parts:
-            continue
-        for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
-            if cand.is_file():
-                try:
-                    written = unpack_sourcemap(cand.read_text(encoding="utf-8", errors="replace"), out_dir / (js.stem + "-src"))
-                    sourcemaps.append({"js": js.name, "sources_written": len(written)})
-                except (ValueError, json.JSONDecodeError) as exc:
-                    unknowns.append(f"source map {cand.name} unparseable: {exc}")
-                break
-
-    unbundled = False
-    if _tool_available(handler.config.wakaru_bin):
-        try:
-            _run_offline(handler, [handler.config.wakaru_bin, "unpacker", str(base), "--output", str(out_dir / "wakaru")], ro_binds=[(str(base), str(base))])
-            unbundled = True
-        except Exception as exc:  # pragma: no cover - defensive
-            unknowns.append(f"wakaru unbundle failed: {exc}")
-    else:
-        unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
-
-    wasm_files = _collect_files(base, (".wasm",))
-    wasm_decompiled: list[str] = []
-    if wasm_files:
-        if _tool_available(handler.config.wasm_decompile_bin):
-            for w in wasm_files:
-                try:
-                    stdout, _err = _run_offline(handler, [handler.config.wasm_decompile_bin, str(w)], ro_binds=[(str(w), str(w))])
-                    dest = out_dir / (w.stem + ".wasm.dcmp")
-                    dest.write_text(stdout, encoding="utf-8", errors="replace")
-                    wasm_decompiled.append(str(dest))
-                except Exception as exc:  # pragma: no cover - defensive
-                    unknowns.append(f"wasm-decompile failed on {w.name}: {exc}")
-        else:
-            unknowns.append(f"{len(wasm_files)} .wasm module(s) found but wasm-decompile not installed")
-
+    res = spa_analyzer.decompile_offline_artifacts(
+        handler.config,
+        base,
+        out_dir,
+        runner=_handler_offline_runner(handler),
+    )
     return {
         "ok": True,
-        "sourcemaps_unpacked": sourcemaps,
-        "unbundled": unbundled,
-        "wasm_decompiled": wasm_decompiled,
-        "out_dir": str(out_dir),
-        "unknowns": unknowns,
+        "sourcemaps_unpacked": res["sourcemaps_unpacked"],
+        "unbundled": res["unbundled"],
+        "wasm_decompiled": res["wasm_decompiled"],
+        "out_dir": res["out_dir"],
+        "unknowns": res["unknowns"],
     }
-
-
-def _jsluice(handler: "GatewayHandler", mode: str, path: Path) -> list[dict[str, Any]]:
-    stdout, _err = _run_offline(handler, [handler.config.jsluice_bin, mode, str(path)], ro_binds=[(str(path), str(path))])
-    rows: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
 
 
 def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -267,54 +140,21 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
     base = Path(str(payload.get("path"))) if payload.get("path") else jsdir
     if not base.exists():
         return {"ok": False, "error": f"path {base} does not exist"}
-    files = _collect_files(base, _JS_SUFFIXES)
-    unknowns: list[str] = []
-    urls: set[str] = set()
-    api_paths: set[str] = set()
-    secrets: list[dict[str, Any]] = []
-    sinks: list[dict[str, Any]] = []
 
-    if _tool_available(handler.config.jsluice_bin):
-        for f in files:
-            for row in _jsluice(handler, "urls", f):
-                u = str(row.get("url") or "")
-                if not u:
-                    continue
-                urls.add(u[:300])
-                parsed = urlparse(u)
-                if parsed.path and (parsed.path.startswith("/api") or "/v1" in parsed.path or "/v2" in parsed.path or "graphql" in parsed.path.lower()):
-                    api_paths.add(parsed.path[:200])
-                elif u.startswith("/"):
-                    api_paths.add(u.split("?", 1)[0][:200])
-            for row in _jsluice(handler, "secrets", f):
-                secrets.append({"file": f.name, "kind": str(row.get("kind") or row.get("name") or "secret")})
-    else:
-        unknowns.append("jsluice not installed: hidden URL/secret extraction skipped")
+    analysis = spa_analyzer.analyze_offline_spa(
+        handler.config,
+        base,
+        pages_dir=shared / "site-repo" / "pages",
+        out_dir=jsdir / "decompiled",
+        run_decompile=False,
+        runner=_handler_offline_runner(handler),
+    )
 
-    if _tool_available(handler.config.ast_grep_bin):
-        for label, pattern in _SINK_PATTERNS:
-            try:
-                stdout, _err = _run_offline(handler, [handler.config.ast_grep_bin, "run", "-p", pattern, "--json", str(base)], ro_binds=[(str(base), str(base))])
-                matches = json.loads(stdout) if stdout.strip().startswith("[") else []
-                if matches:
-                    sinks.append({"sink": label, "count": len(matches)})
-            except Exception:  # pragma: no cover - ast-grep best-effort
-                continue
-    else:
-        unknowns.append("ast-grep not installed: structural DOM-sink scan skipped")
-
-    graphql_ops: list[dict[str, str]] = []
-    gql_seen: set[tuple[str, str]] = set()
-    for f in files:
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for op in reconstruct_graphql(text):
-            key = (op["type"], op["name"])
-            if key not in gql_seen:
-                gql_seen.add(key)
-                graphql_ops.append(op)
+    api_paths = list(analysis["routes"])
+    graphql_ops = list(analysis["graphql_ops"])
+    sinks = list(analysis["sinks"])
+    secrets = list(analysis["secrets"])
+    unknowns = list(analysis["unknowns"])
 
     prog = handler.store.get_program(str(t["program_id"]))
     if prog is not None:
@@ -328,12 +168,19 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
 
     index = {
         "generated_at": new_ulid("idx_"),
-        "files_scanned": len(files),
+        "files_scanned": analysis["files_scanned"],
         "routes": sorted(api_paths)[:100],
-        "urls_count": len(urls),
+        "manifest_routes": analysis["manifest_routes"][:100],
+        "frameworks": analysis["frameworks"],
+        "urls_count": len(analysis["urls"]),
         "graphql_ops": [f"{o['type']} {o['name']}" for o in graphql_ops][:100],
         "sinks": sinks,
+        "sink_tags": analysis["sink_tags"][:100],
         "secrets_count": len(secrets),
+        "secrets": secrets[:50],
+        "wasm_files": analysis["wasm_files"][:50],
+        "wasm_decompiled": analysis["wasm_decompiled"][:50],
+        "event_listeners_count": len(analysis["event_listeners"]),
         "unknowns": unknowns,
     }
     idx_path = shared / "evidence-index.json"
@@ -342,12 +189,14 @@ def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, 
     return {
         "ok": True,
         "summary": {
-            "files_scanned": len(files),
+            "files_scanned": analysis["files_scanned"],
             "routes": len(api_paths),
-            "urls": len(urls),
+            "manifest_routes": len(analysis["manifest_routes"]),
+            "urls": len(analysis["urls"]),
             "graphql_ops": len(graphql_ops),
             "sinks": sinks,
             "secrets": len(secrets),
+            "wasm_decompiled": len(analysis["wasm_decompiled"]),
         },
         "graphql_ops": graphql_ops[:25],
         "evidence_index": str(idx_path),
