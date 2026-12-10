@@ -4,7 +4,7 @@ Shared by Stage-0 (`stage0.py`), on-demand JS intelligence (`js_intel.py`), and
 site-repo materialization (`site_repo.py`). Runs strictly offline (0 RPS, 0 LLM
 tokens) with every external binary (`wakaru`, `jsluice`, `ast-grep`,
 `wasm-decompile`) executed through `hostexec.wrap_offline_argv` (`bwrap
---unshare-all`, `share_net=False`, read-only binds) and bounded per-tool timeouts.
+--unshare-all`, read-only binds) and bounded per-tool timeouts.
 
 When `ast-grep`, `jsluice`, `wakaru`, or `wasm-decompile` is missing or times
 out, the analyzer falls back cleanly to pure-Python pattern/manifest extraction
@@ -273,20 +273,43 @@ def reconstruct_graphql(js_text: str) -> list[dict[str, str]]:
     return ops
 
 
-def collect_files(base: Path, suffixes: tuple[str, ...], *, max_files: int = _MAX_FILES) -> list[Path]:
+def collect_files(
+    base: Path,
+    suffixes: tuple[str, ...],
+    *,
+    max_files: int = _MAX_FILES,
+    allowed_root: Path | None = None,
+) -> list[Path]:
+    root = allowed_root.resolve(strict=False) if allowed_root is not None else None
+
+    def _is_confined(p: Path) -> Path | None:
+        if p.is_symlink():
+            return None
+        try:
+            resolved = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if root is not None and resolved != root and not resolved.is_relative_to(root):
+            return None
+        return resolved if resolved.is_file() else None
+
     if base.is_symlink() or not base.exists():
         return []
     if base.is_file():
-        return [base] if base.suffix.lower() in suffixes else []
+        if base.suffix.lower() not in suffixes:
+            return []
+        resolved = _is_confined(base)
+        return [resolved] if resolved is not None else []
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
-            if p.is_symlink():
+            if p.suffix.lower() not in suffixes or len(out) >= max_files:
                 continue
-            if p.is_file() and p.suffix.lower() in suffixes and len(out) < max_files:
-                out.append(p)
+            resolved = _is_confined(p)
+            if resolved is not None:
+                out.append(resolved)
     return out
 
 
@@ -330,7 +353,7 @@ def run_offline_tool(
     timeout_s: float = 60.0,
     runner: OfflineRunner | None = None,
 ) -> tuple[str, str, int | None, bool]:
-    """Execute an offline analyzer/decompiler through `hostexec.wrap_offline_argv` (`bwrap --unshare-all`, `share_net=False`)."""
+    """Execute an offline analyzer/decompiler through `hostexec.wrap_offline_argv` (`bwrap --unshare-all`)."""
     wrapped, env = hostexec.wrap_offline_argv(
         cfg,
         tool_argv,
@@ -404,7 +427,7 @@ def parse_framework_manifests(search_roots: Iterable[Path], *, root: Path | None
     for search_root in search_roots:
         if search_root is None or not search_root.exists():
             continue
-        for f in collect_files(search_root, allowed, max_files=_MAX_FILES):
+        for f in collect_files(search_root, allowed, max_files=_MAX_FILES, allowed_root=root):
             rp = f.resolve()
             if rp not in seen_paths:
                 seen_paths.add(rp)
@@ -638,7 +661,7 @@ def scan_sinks_and_ui_static(
 ) -> dict[str, Any]:
     """Pure-Python offline sink, `message` event listener, feature flag, route, and GraphQL scanner."""
     suffixes = SPA_SOURCE_SUFFIXES + (_MANIFEST_HTML_SUFFIXES if include_html else ())
-    files = collect_files(base_dir, suffixes, max_files=_MAX_FILES)
+    files = collect_files(base_dir, suffixes, max_files=_MAX_FILES, allowed_root=root)
 
     sink_hits: list[dict[str, Any]] = []
     sink_seen: set[tuple[str, str, int]] = set()
@@ -822,7 +845,7 @@ def decompile_offline_artifacts(
     sourcemaps: list[dict[str, Any]] = []
     sourcemaps_files_count = 0
 
-    for js in collect_files(base_dir, (".js", ".mjs", ".cjs")):
+    for js in collect_files(base_dir, (".js", ".mjs", ".cjs"), allowed_root=root):
         if "decompiled" in js.parts:
             continue
         for cand in (js.with_name(js.name + ".map"), js.with_suffix(js.suffix + ".map")):
@@ -878,7 +901,9 @@ def decompile_offline_artifacts(
 
     unbundled = False
     wakaru_bin = resolve_tool_bin(cfg.wakaru_bin)
-    raw_js_files = [f for f in collect_files(base_dir, (".js", ".mjs", ".cjs")) if "decompiled" not in f.parts]
+    raw_js_files = [
+        f for f in collect_files(base_dir, (".js", ".mjs", ".cjs"), allowed_root=root) if "decompiled" not in f.parts
+    ]
     if wakaru_bin:
         if raw_js_files:
             try:
@@ -905,7 +930,7 @@ def decompile_offline_artifacts(
     else:
         unknowns.append("wakaru not installed: minified Webpack/Vite bundles left as-is")
 
-    wasm_files = collect_files(base_dir, (".wasm",))
+    wasm_files = collect_files(base_dir, (".wasm",), allowed_root=root)
     wasm_decompiled: list[str] = []
     if wasm_files:
         wasm_bin = resolve_tool_bin(cfg.wasm_decompile_bin)
@@ -1061,9 +1086,9 @@ def analyze_offline_spa(
         decompile_res = decompile_offline_artifacts(cfg, js_dir, target_out, root=root, runner=runner)
         unknowns.extend(decompile_res["unknowns"])
     else:
-        wasm_files = collect_files(js_dir, (".wasm",))
+        wasm_files = collect_files(js_dir, (".wasm",), allowed_root=root)
         existing_dcmp = (
-            [str(p) for p in collect_files(js_dir, (".dcmp",)) if p.name.endswith(".wasm.dcmp")]
+            [str(p) for p in collect_files(js_dir, (".dcmp",), allowed_root=root) if p.name.endswith(".wasm.dcmp")]
             if js_dir.is_dir() and not js_dir.is_symlink()
             else []
         )
@@ -1072,7 +1097,7 @@ def analyze_offline_spa(
         if wasm_files and not existing_dcmp and not resolve_tool_bin(cfg.wasm_decompile_bin):
             unknowns.append(f"{len(wasm_files)} .wasm module(s) found but wasm-decompile not installed")
 
-    files = collect_files(js_dir, SPA_SOURCE_SUFFIXES, max_files=_MAX_FILES)
+    files = collect_files(js_dir, SPA_SOURCE_SUFFIXES, max_files=_MAX_FILES, allowed_root=root)
     urls: list[str] = []
     urls_seen: set[str] = set()
     routes: list[str] = []

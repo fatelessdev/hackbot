@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
+from hackbot.core import fs_safe
 from hackbot.core.paths import SafePathError, safe_check_existing_path, safe_mkdir, safe_write_text
 from hackbot.core.util import sha256_text
 from hackbot.surfaces.web import spa_analyzer
@@ -260,15 +261,29 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
     return {"ok": True, "mirrored": mirrored, "count": len(mirrored), "errors": errors, "js_dir": str(jsdir)}
 
 
+def _resolve_js_path(handler: "GatewayHandler", target_id: str, raw_path: Any, *, create_default: bool) -> tuple[Path, Path, Path]:
+    """Return ``(base, shared_root, jsdir)`` with *raw_path* confined strictly inside the target's ``shared_folder``."""
+    t = handler.store.get_target(target_id)
+    if t is None or not t["shared_folder"]:
+        raise fs_safe.PathConfinementError("target shared_folder is not configured")
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)
+    shared_root = shared.resolve(strict=True)
+    jsdir = safe_mkdir(shared_root, shared_root / "js") if create_default else (shared_root / "js")
+    if raw_path:
+        base = fs_safe.resolve_confined_path(raw_path, (jsdir, shared_root), require_file=False)
+        return base, shared_root, jsdir
+    return safe_check_existing_path(shared_root, jsdir), shared_root, jsdir
+
+
 def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     try:
-        shared = _shared_dir(handler, target_id)
-        jsdir = safe_mkdir(shared, shared / "js")
-        if payload.get("path"):
-            base = safe_check_existing_path(shared, str(payload.get("path")))
-        else:
-            base = safe_check_existing_path(shared, jsdir)
+        base, shared, jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=True)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
+
+    try:
         out_dir = safe_mkdir(shared, jsdir / "decompiled")
         res = spa_analyzer.decompile_offline_artifacts(
             handler.config,
@@ -277,8 +292,6 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
             root=shared,
             runner=_handler_offline_runner(handler),
         )
-    except FileNotFoundError:
-        return {"ok": False, "error": f"path {payload.get('path') or 'js'} does not exist"}
     except SafePathError as exc:
         return {"ok": False, "error": str(exc)}
     return {
@@ -294,16 +307,10 @@ def _decompile(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str
 def _extract(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     t = handler.store.get_target(target_id)
-    shared = Path(str(t["shared_folder"]))
-    shared.mkdir(parents=True, exist_ok=True)
-    jsdir = shared / "js"
-    raw_base = payload.get("path")
     try:
-        base = safe_check_existing_path(shared, str(raw_base)) if raw_base else safe_check_existing_path(shared, jsdir)
-    except FileNotFoundError:
-        return {"ok": False, "error": f"path {raw_base or jsdir} does not exist"}
-    except SafePathError as exc:
-        return {"ok": False, "error": str(exc)}
+        base, shared, jsdir = _resolve_js_path(handler, target_id, payload.get("path"), create_default=False)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"path rejected: {exc}"}
 
     analysis = spa_analyzer.analyze_offline_spa(
         handler.config,
