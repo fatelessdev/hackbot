@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -1868,10 +1869,22 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         )
     if cmd == "proto":
         if args.sub == "decode":
+            data_val = str(args.data or "").strip()
+            if data_val and not data_val.startswith("flow_") and len(data_val) < 4096:
+                p = Path(data_val)
+                if p.is_file():
+                    raw_bytes = p.read_bytes()
+                    if args.grpc_web_text:
+                        try:
+                            data_val = raw_bytes.decode("ascii")
+                        except UnicodeDecodeError as exc:
+                            raise HbError(f"grpc-web-text file {p} is not valid ASCII: {exc}") from exc
+                    else:
+                        data_val = base64.b64encode(raw_bytes).decode("ascii")
             return cl.call(
                 "proto",
                 action="decode",
-                data=args.data,
+                data=data_val,
                 part=args.part,
                 grpc_web_text=bool(args.grpc_web_text),
             )
