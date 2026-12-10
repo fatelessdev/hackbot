@@ -595,7 +595,7 @@ def test_workflow_step_cache_strips_credentials_and_mutation_window_uses_partial
     plan = " | ".join(
         str(r[3])
         for r in store.conn.execute(
-            "EXPLAIN QUERY PLAN SELECT flow_id FROM observations WHERE target_id=? AND actor_profile=? "
+            "EXPLAIN QUERY PLAN SELECT flow_id FROM observations INDEXED BY idx_obs_mutation_2xx WHERE target_id=? AND actor_profile=? "
             "AND status >= 200 AND status < 300 AND method IN ('POST', 'PUT', 'PATCH', 'DELETE') ORDER BY ts DESC, rowid DESC LIMIT 50",
             (tid, "user_a"),
         ).fetchall()

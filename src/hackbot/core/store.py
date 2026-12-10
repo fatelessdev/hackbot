@@ -362,6 +362,11 @@ CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor_profile);
+CREATE INDEX IF NOT EXISTS idx_obs_target_actor_ts ON observations(target_id, actor_profile, ts DESC);
+-- Ascending on purpose: rowid is the implicit last key, so a reverse scan yields `ts DESC, rowid DESC` (insertion
+-- order for same-second ts ties) with no temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_obs_mutation_2xx ON observations(target_id, actor_profile, ts)
+    WHERE method IN ('POST', 'PUT', 'PATCH', 'DELETE') AND status >= 200 AND status < 300;
 CREATE INDEX IF NOT EXISTS idx_obs_target_ts_flow ON observations(target_id, ts DESC, flow_id DESC);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
@@ -1899,7 +1904,7 @@ class HuntStore:
     def page_observation_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
         return self._all(
             "SELECT flow_id, actor_profile, method, host, path_shape, status, body_len "
-            "FROM observations WHERE target_id=? ORDER BY ts DESC LIMIT ? OFFSET ?",
+            "FROM observations WHERE target_id=? ORDER BY ts DESC, flow_id DESC LIMIT ? OFFSET ?",
             (target_id, int(limit), int(offset)),
         )
 
@@ -1956,7 +1961,7 @@ class HuntStore:
     ) -> tuple[int, list[str]]:
         return self._filter_projected_rows(
             "SELECT flow_id, actor_profile, method, host, path_shape, status, body_len "
-            "FROM observations WHERE target_id=? ORDER BY ts DESC",
+            "FROM observations WHERE target_id=? ORDER BY ts DESC, flow_id DESC",
             (target_id,),
             formatter,
             matcher,
@@ -1994,7 +1999,7 @@ class HuntStore:
     def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
         return self._all(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
             (target_id, int(limit), int(offset)),
         )
 
@@ -2010,7 +2015,7 @@ class HuntStore:
     ) -> tuple[int, list[str]]:
         return self._filter_projected_rows(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC",
+            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
             (target_id,),
             formatter,
             matcher,
