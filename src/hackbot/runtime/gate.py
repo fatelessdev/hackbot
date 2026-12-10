@@ -13,7 +13,7 @@ from hackbot.core.config import HackbotConfig
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import parse_iso_ts, utc_now_iso
-from hackbot.surfaces.registry import load_surface_module
+from hackbot.surfaces.registry import driver_for
 
 PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
 OPERATOR_ACTIONS = {"approve": "approved", "hold": "held", "dismiss": "dismissed", "submitted": "submitted"}
@@ -40,11 +40,17 @@ class Filer:
         cfg: HackbotConfig,
         *,
         submitter: Any | None = None,
+        submitter_factory: Callable[[HackbotConfig], Any] | None = None,
         notifier: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.cfg = cfg
-        self.submitter = submitter or load_surface_module("web", "browse").BountyChromeSubmitter(cfg)
+        if submitter is not None:
+            self.submitter = submitter
+        elif submitter_factory is not None:
+            self.submitter = submitter_factory(cfg)
+        else:
+            self.submitter = driver_for("web").make_submitter(cfg)
         self.notifier = notifier or (lambda _t, _d: None)
 
     def due(self, rep: Any) -> bool:

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core.models import Fact
+from hackbot.core.models import Fact, Program, Target
 from hackbot.core.paths import (
     BUILD_SLICE,
     build_targets_dir,
@@ -17,8 +17,9 @@ from hackbot.core.paths import (
     run_sandbox,
     work_path,
 )
-from hackbot.core.util import new_ulid, utc_now_iso
-from hackbot.surfaces.code import coverage, route_extract, seeds, workcopy
+from hackbot.core.util import compute_scope_hash, new_ulid, parse_iso_ts, utc_now_iso
+from hackbot.surfaces.base import mint_surface_target_id
+from hackbot.surfaces.code import coverage, route_extract, seeds, submodules, workcopy
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -29,6 +30,9 @@ CODE_AGENT_ROLES = ("prover", "checker", "tiebreaker")
 
 class CodeSurfaceDriver:
     surface_types: tuple[str, ...] = ("code", "web3")
+    surface_labels: dict[str, str] = {"code": "source code", "web3": "smart contracts"}
+    uses_workcopy: bool = True
+    non_candidate_roles: frozenset[str] = frozenset()
 
     def prepare(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> dict[str, Any]:
         t = store.get_target(target_id)
@@ -132,6 +136,204 @@ class CodeSurfaceDriver:
             result["delta"] = delta
         return result
 
+    def start_target(self, orch: Any, target_id: str) -> bool:
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        if not t["source_path"] or not Path(str(t["source_path"])).is_dir():
+            orch._pause(target_id, f"Its source folder isn't there: {t['source_path'] or '(none)'}")
+            return False
+        prep = orch.launcher.prepare(target_id)
+        if isinstance(prep, dict) and prep.get("skipped"):
+            orch.store.set_target_status(target_id, "done")
+            orch.store.append_event(
+                "target_skipped_unchanged",
+                {
+                    "target_id": target_id,
+                    "commit_shas": prep.get("commit_shas", {}),
+                    "reason": prep.get("reason", "unchanged"),
+                },
+            )
+            return False
+        for role in ("scout_lead", "prover", "checker"):
+            orch.new_run(target_id, role)
+        orch.store.set_target_status(target_id, "scouting")
+        orch.store.append_event("target_started", {"target_id": target_id})
+        return True
+
+    def dispatch_target(self, orch: Any, target_id: str) -> None:
+        orch.pipeline.dispatch(target_id)
+
+    def resume_target(self, orch: Any, target_id: str) -> bool:
+        t = orch.store.get_target(target_id)
+        if t is None:
+            return False
+        prior = t["paused_from_status"] if "paused_from_status" in t.keys() and t["paused_from_status"] else None
+        if prior in ("queued", "scouting", "verifying", "chaining"):
+            restored = str(prior)
+        else:
+            restored = "verifying" if t["scout_ended_at"] else "scouting"
+        orch.store.resume_target_status(target_id, restored, cleared_by="operator")
+        if restored != "queued":
+            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
+            for role in roles:
+                run = orch.store.live_run(target_id, role)
+                if run is None:
+                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
+                        orch.new_run(target_id, role)
+                elif run["role"] == "scout_lead":
+                    orch.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
+                elif run["current_cand_id"] is not None:
+                    n = run["current_cand_id"]
+                    orch.post(
+                        run,
+                        f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.",
+                    )
+        orch.store.append_event(
+            "target_resumed",
+            {"target_id": target_id, "surface_type": str(t["surface_type"]), "status": restored},
+        )
+        return True
+
+    def on_run_turn_end(self, orch: Any, run: Any, assistant_output: str) -> None:
+        del orch, run, assistant_output
+        return None
+
+    def build_launch_spec(
+        self,
+        cfg: "HackbotConfig",
+        store: "HuntStore",
+        run: Any,
+        target: Any,
+        base_text: str,
+        work_path: Path | None,
+        notes_path: Path,
+    ) -> dict[str, Any]:
+        del target, work_path, notes_path
+        tid = str(run["target_id"])
+        role = str(run["role"])
+        sandbox = self.role_sandbox(cfg, store, tid, role, run_id=str(run["run_id"]))
+        cache_dir = Path(str(sandbox["cacheDir"])) if sandbox.get("cacheDir") else None
+        return {
+            "text": base_text,
+            "sandbox": sandbox,
+            "role_options": {},
+            "stop_hook": None,
+            "sync_cache_dir": cache_dir,
+        }
+
+    def prepare_candidate_assignment(
+        self,
+        store: "HuntStore",
+        cfg: "HackbotConfig",
+        target_id: str,
+        cand: Any,
+        run: Any,
+    ) -> str | None:
+        del store, cfg, target_id, cand, run
+        return None
+
+    async def check_runtime_health(self, orch: Any, target_id: str) -> bool:
+        del orch, target_id
+        return True
+
+    async def cleanup_target(self, orch: Any, target_id: str) -> None:
+        del orch, target_id
+        return None
+
+    async def maybe_steer_run(self, orch: Any, run: Any, now: float) -> None:
+        del orch, run, now
+        return None
+
+    def has_active_children(self, cfg: "HackbotConfig", run: Any, now: float) -> bool:
+        if not run["session_id"]:
+            return False
+        started = parse_iso_ts(str(run["started_at"])).timestamp() if run["started_at"] else 0.0
+        family = coverage.child_transcripts(cfg.droid_sessions_dir, str(run["session_id"]), modified_after=started)
+        return any(
+            p.stem != str(run["session_id"]) and p.exists() and now - p.stat().st_mtime < cfg.subagent_quiet_seconds
+            for p in family
+        )
+
+    def prompt_doc(self, role: str) -> str:
+        del role
+        return "docs/specs/prompts.md"
+
+    def register_target(self, store: "HuntStore", cfg: "HackbotConfig", **kwargs: Any) -> dict[str, Any]:
+        repo = Path(kwargs["repo"]).expanduser().resolve()
+        name = "-".join(str(kwargs.get("name") or "").split()) or repo.name
+        operator_ev = float(kwargs.get("operator_ev", 5.0))
+        program_id: str | None = kwargs.get("program_id")
+        if not repo.is_dir():
+            raise ValueError(f"{repo} isn't a folder")
+        now = utc_now_iso()
+        web3 = (repo / "foundry.toml").is_file()
+        surface = "web3" if web3 else "code"
+        linked_pid = (program_id or "").strip()
+        if linked_pid:
+            existing_prog = store.get_program(linked_pid)
+            if existing_prog is None:
+                raise ValueError(f"program {linked_pid!r} not found")
+            pid = str(existing_prog["program_id"])
+            tid = mint_surface_target_id(store, name, surface)
+        else:
+            tid, pid = f"tgt_{name}", f"prg_{name}"
+            if store.get_target(tid):
+                raise ValueError(f"{name} is already a target")
+            scope = {"include": [], "exclude": [], "blocked_paths": []}
+            store.upsert_program(
+                Program(
+                    program_id=pid,
+                    platform="oss",
+                    handle=name,
+                    scope_json=json.dumps(scope, sort_keys=True),
+                    approved_scope_hash=compute_scope_hash(scope),
+                    approved_by="operator",
+                    updated_at=now,
+                )
+            )
+        store.upsert_target(
+            Target(
+                target_id=tid,
+                program_id=pid,
+                campaign_mode="bounty_ev",
+                surface_type=surface,
+                source_path=str(repo),
+                shared_folder=str(cfg.work_dir / tid / "shared"),
+                ev_score=operator_ev,
+                updated_at=now,
+            )
+        )
+        # Work folders are copies of this folder, so its submodules are filled here, once.
+        filled = submodules.init_submodules(repo)
+        store.append_event("operator", {"title": "You added a target", "target_id": tid, "program_id": pid, "submodules": filled})
+        out: dict[str, Any] = {"ok": True, "target": tid, "program": pid, "submodules": filled}
+        if not workcopy.head_shas(repo):
+            if not workcopy.repos(repo):
+                out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
+            else:
+                out["warning"] = "Git repository has no commits yet: agents can't prove anything here until it has a commit."
+        return out
+
+    def target_warning(self, target: Any, program: Any) -> str | None:
+        del program
+        source = str(target["source_path"] or "").strip()
+        if source:
+            repo = Path(source)
+            if repo.is_dir() and not workcopy.head_shas(repo):
+                if not workcopy.repos(repo):
+                    return "No git repository in it: agents can't prove anything here until it has a commit."
+                return "Git repository has no commits yet: agents can't prove anything here until it has a commit."
+        return None
+
+    def make_submitter(self, cfg: "HackbotConfig") -> Any:
+        del cfg
+        return None
+
+    def make_browser_broker(self, store: "HuntStore", cfg: "HackbotConfig") -> Any:
+        del store, cfg
+        return None
+
     def role_sandbox(
         self,
         cfg: "HackbotConfig",
@@ -194,35 +396,9 @@ class CodeSurfaceDriver:
             folder = work_path(cfg, target_id, role).parent
             workcopy.remove(folder, work_root=cfg.work_dir)
 
-    def resume_target(self, orch: Any, target_id: str) -> None:
-        t = orch.store.get_target(target_id)
-        if t is None:
-            return
-        prior = t["paused_from_status"] if "paused_from_status" in t.keys() and t["paused_from_status"] else None
-        if prior in ("queued", "scouting", "verifying", "chaining"):
-            restored = str(prior)
-        else:
-            restored = "verifying" if t["scout_ended_at"] else "scouting"
-        orch.store.resume_target_status(target_id, restored, cleared_by="operator")
-        if restored != "queued":
-            roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
-            for role in roles:
-                run = orch.store.live_run(target_id, role)
-                if run is None:
-                    if role != "tiebreaker":  # agent 4 starts when a candidate needs it
-                        orch.new_run(target_id, role)
-                elif run["role"] == "scout_lead":
-                    orch.post(run, "Hackbot is going on after a pause. Continue where you stopped.")
-                elif run["current_cand_id"] is not None:
-                    n = run["current_cand_id"]
-                    orch.post(
-                        run,
-                        f"Hackbot is going on after a pause. Continue with candidate {n} and finish it with `hb verdict {n} ...`.",
-                    )
-        orch.store.append_event(
-            "target_resumed",
-            {"target_id": target_id, "surface_type": str(t["surface_type"]), "status": restored},
-        )
+    def proxy_control_paths(self, cfg: "HackbotConfig", target_id: str) -> tuple[Path, Path] | None:
+        del cfg, target_id
+        return None
 
     def head_shas(self, source_path: str | Path) -> dict[str, str]:
         return workcopy.head_shas(str(source_path))

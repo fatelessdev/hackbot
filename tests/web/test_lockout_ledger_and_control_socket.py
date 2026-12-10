@@ -438,7 +438,7 @@ def test_gone_410_breaker_saves_paused_from_status_lockout_and_notifies(
         config=tmp_cfg,
         notifier=lambda title, detail: notified.append((title, detail)),
     )
-    asyncio.run(orch._maybe_steer_web_hunter(run, now))
+    asyncio.run(driver_for("web").maybe_steer_run(orch, run, now))
 
     t = store.get_target(tid)
     assert t["status"] == "paused"

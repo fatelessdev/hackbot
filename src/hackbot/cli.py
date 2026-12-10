@@ -181,9 +181,10 @@ def sweep(
     method: str = "GET",
     actor_owner: str = "user_a",
     actor_probe: str = "user_b",
+    resume: str | None = None,
 ) -> dict[str, Any]:
     return _default_client().call(
-        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe
+        "sweep", url=url, mode=mode, method=method, actor_owner=actor_owner, actor_probe=actor_probe, resume=resume
     )
 
 
@@ -457,7 +458,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
         raise HbError("hb coverage-hook runs on the host, not in a sandbox")
     from hackbot.core.store import HuntStore
     from hackbot.core.util import parse_iso_ts, utc_now_iso
-    from hackbot.surfaces.registry import driver_for, load_surface_module
+    from hackbot.surfaces.registry import driver_for
 
     try:
         hook = json.loads(sys.stdin.read() or "{}")
@@ -480,7 +481,8 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
                 if getattr(args, "socket", None)
                 else (Path(sock_env) if sock_env else cfg.gateway_socket_path)
             )
-            web_cov = load_surface_module("web", "coverage")
+            from hackbot.surfaces.web import coverage as web_cov
+
             if not web_cov.is_gateway_socket_alive(sock_to_check):
                 store.append_event(
                     "web_coverage_gateway_down",
@@ -531,7 +533,7 @@ def _coverage_hook(args: argparse.Namespace, cfg: HackbotConfig, client: HbClien
             return None
         if not lead_sid:
             return None
-        coverage = load_surface_module("code", "coverage")
+        from hackbot.surfaces.code import coverage
         state_path = coverage.state_path(cfg.var_dir, args.target)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -583,8 +585,7 @@ def _build(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig) -> int:
     follows it, or returns its result once it has ended. Returns the command's exit code."""
     import base64
 
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     argv = list(args.command)
     if argv[:1] == ["--"]:
@@ -631,8 +632,7 @@ def _abs(path: str | None) -> str | None:
 
 def _cap_builds_slice(store: Any) -> None:
     """The safety net (spec §3.7): a command run without `hb build` still can't take the machine's last memory."""
-    from hackbot.surfaces.registry import load_surface_module
-    buildrunner = load_surface_module("code", "buildrunner")
+    from hackbot.surfaces.code import buildrunner
 
     net = buildrunner.slice_safety_net()
     try:
@@ -777,9 +777,7 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
 def _host_intake(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
     if cl.cap_token:
         raise HbError("hb intake runs on the host, not in an agent sandbox")
-    from hackbot.surfaces.registry import load_surface_module
-
-    intake = load_surface_module("web", "intake")
+    from hackbot.surfaces.web import intake
     if args.sub == "sync":
         return intake.sync_catalog(cfg)
     if args.sub == "search":
@@ -1286,6 +1284,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     pb.add_argument("--header-name", default=None, help="Header name to fuzz with --values")
     pb.add_argument("--values", default=None, help="Comma-separated header values for --header-name")
     pb.add_argument("-H", "--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
+    pb.add_argument("--resume", default=None, help="Resume an interrupted mutation replay or parameter-mining run from a saved checkpoint_id")
 
     # crawl (authenticated scoped BFS HTML/form/link/schema crawler)
     cr = _add("crawl", help="Authenticated scoped BFS crawler mapping logged-in pages, HTML forms/inputs, and learned OpenAPI schemas")
@@ -1325,6 +1324,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
+    sw.add_argument("--resume", default=None, help="Resume an interrupted sweep from a saved checkpoint_id")
 
     # race
     rc_race = _add("race", help="Single HTTP/2 burst race probe (<=10 concurrent requests)")
@@ -1518,7 +1518,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ca_l.add_argument("--status", default=None)
     ca_sub.add_parser("show").add_argument("cand_id", type=int)
 
-    # verdicts (prover/checker/tiebreaker or web_deep/verifier/jury/chainer/final_gate)
+    # verdicts (prover/checker/tiebreaker or web_deep/verifier/chainer/final_gate)
     vd = _add("verdict", help="Record your verdict on a candidate")
     vd.add_argument("cand_id", type=int)
     vd.add_argument("verdict_or_file", help="drop|proved|unproved, OR path to a verdict.md file")
@@ -1602,12 +1602,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb stage0 runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import stage0 as st0
 
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
         try:
-            st0 = load_surface_module("web", "stage0")
             return st0.collect_live_stage0(
                 store,
                 config,
@@ -1621,12 +1620,11 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         if cl.cap_token:
             raise HbError("hb proxy runs on the host, not in an agent sandbox")
         from hackbot.core.store import HuntStore
-        from hackbot.surfaces.registry import load_surface_module
+        from hackbot.surfaces.web import proxy as proxy_mod
 
         _configure_service_logging("proxy")
         config.ensure_dirs()
         store = HuntStore(config.db_path, config=config)
-        proxy_mod = load_surface_module("web", "proxy")
 
         async def _serve_proxy() -> dict[str, Any]:
             from hackbot.gateway.server import send_discord_webhook
@@ -1697,6 +1695,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             header_name=args.header_name,
             values=values_list,
             headers=_parse_headers(args.header) or None,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "crawl":
         return cl.call(
@@ -1723,6 +1722,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             path_filter=getattr(args, "path_filter", None),
             field=args.field,
             canary=args.canary,
+            resume=getattr(args, "resume", None),
         )
     if cmd == "race":
         body = _read_body_arg(args.body, args.body_file, args.json_stdin)
