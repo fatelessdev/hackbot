@@ -330,35 +330,6 @@ def test_lru_eviction_closes_least_recently_used_session(monkeypatch: pytest.Mon
     assert sess_a.closed is True and sess_c.closed is True
 
 
-def test_httpx_fallback_reuses_connections_ignores_proxy_env_no_redirects_and_isolates_cookies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(hp_mod, "CurlSession", None)
-    # Set a broken proxy env var to prove trust_env=False ignores proxy environment variables.
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
-    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
-
-    with _LocalTestServer() as srv:
-        pool = GatewayHttpPool(allow_local_fixture_scope=True)
-        try:
-            r1 = pool.request("GET", f"http://127.0.0.1:{srv.port}/set-cookie", {"Cookie": "actor=a"}, None)
-            r2 = pool.request("GET", f"http://127.0.0.1:{srv.port}/me", {"Cookie": "actor=b"}, None)
-            r3 = pool.request("GET", f"http://127.0.0.1:{srv.port}/unauth", {}, None)
-            r4 = pool.request("GET", f"http://127.0.0.1:{srv.port}/redirect", {}, None)
-            assert r1["transport"] == "httpx" and r1["status"] == 200
-            assert r2["transport"] == "httpx" and r2["status"] == 200
-            assert r3["transport"] == "httpx" and r3["status"] == 200
-            assert r4["transport"] == "httpx" and r4["status"] == 302
-            assert r4["headers"].get("location") == "/target" or r4["headers"].get("Location") == "/target"
-        finally:
-            pool.close()
-
-        assert srv.tcp_connections == 1
-        assert srv.requests[0]["cookie"] == "actor=a"
-        assert srv.requests[1]["cookie"] == "actor=b"
-        assert srv.requests[2]["cookie"] is None
-
-
 def test_gateway_handler_close_closes_sessions_and_clears_dns_without_warnings(
     store: HuntStore,
     tmp_cfg: HackbotConfig,
@@ -378,11 +349,11 @@ def test_gateway_handler_close_closes_sessions_and_clears_dns_without_warnings(
             )
             res = gw._execute_scoped_http(run_row, "tgt_local", "unauth", "GET", f"http://127.0.0.1:{srv.port}/ok")
             assert res["ok"] is True
-            assert gw._http_pool is not None
             assert len(gw._http_pool._sessions) == 1
             assert len(gw._dns_cache._entries) == 1
             gw.close()
             assert len(gw._http_pool._sessions) == 0
+            assert gw._sync_worker._shutdown  # close() stops the RPC worker threads too
             assert len(gw._dns_cache._entries) == 0
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         assert resource_warnings == []

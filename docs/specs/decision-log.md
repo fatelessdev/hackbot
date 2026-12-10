@@ -1265,6 +1265,13 @@
 
 ---
 
+## Turn 68 — Gateway HTTP Pool: Merge Follow-Ups (PR #55)
+
+- **Decision:** `GatewayHttpPool` is the only sync HTTP transport. Deleted the dead `async_http_request` / `default_http_transport` path (and `_default_http_transport`'s branch to it, reachable only when a transport was injected, in which case `_default_http_transport` is never called); `GatewayHandler` always builds the pool (construction is lazy dict/lock state). Deleted the pool's `httpx.Client` branch: `curl_cffi` is a hard dependency, and that branch ignored `resolved_ips` (httpx re-resolves DNS, reopening the rebinding window the pin closes). `GatewayHandler.close()` now also shuts the `hb-sync` RPC worker down (`cancel_futures=True`, no wait). `test_anti_ai_fail_closed` forbids `GatewayHttpPool.request`; its old patch target was no longer on Stage 0's path, so it passed vacuously. Superseded transport tests were replaced by `tests/gateway/test_http_pool.py` (pin = checked address, rebinding rejection, fixture-scope isolation, Chrome impersonation, no redirects, `trust_env=False`, cookie discard).
+- **External Check — PASS:** full suite green; `test_stage0_blocks_ineligible_targets_without_sending_packets` fails (2/2) with Stage 0's anti-AI guard disabled; `test_gateway_handler_close_closes_sessions_and_clears_dns_without_warnings` asserts the worker is shut down; `grep` finds no `async_http_request`, `default_http_transport` or `_httpx_clients` in `src/` or `tests/`. **FAIL:** any sync request path that does not pin the SSRF-checked IP, or a vacuous anti-AI transport patch.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

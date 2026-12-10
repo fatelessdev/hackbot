@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import http.cookiejar
 import ipaddress
 import socket
 import threading
@@ -12,14 +11,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-import httpx
-
-try:
-    from curl_cffi import CurlOpt
-    from curl_cffi.requests import Session as CurlSession
-except ImportError:  # pragma: no cover - depends on the host install
-    CurlOpt = None  # type: ignore[assignment,misc]
-    CurlSession = None  # type: ignore[assignment,misc]
+from curl_cffi import CurlOpt
+from curl_cffi.requests import Session as CurlSession
 
 from hackbot.surfaces.registry import load_surface_module
 
@@ -170,16 +163,6 @@ class DnsPinCache:
             self._entries.clear()
 
 
-class _DiscardCookieJar(http.cookiejar.CookieJar):
-    """No-op cookie jar so shared httpx.Client instances never store or replay Set-Cookie headers."""
-
-    def extract_cookies(self, response: Any, request: Any) -> None:  # type: ignore[override]
-        return None
-
-    def add_cookie_header(self, request: Any) -> None:  # type: ignore[override]
-        return None
-
-
 @dataclass
 class _PooledSession:
     session: Any
@@ -192,8 +175,7 @@ class GatewayHttpPool:
 
     Uses ``curl_cffi.requests.Session`` with Chrome TLS/HTTP2 impersonation,
     ``CURLOPT_RESOLVE`` pinning, ``use_thread_local_curl=True``, and
-    ``discard_cookies=True`` when installed, and falls back to a shared
-    synchronous ``httpx.Client`` with disabled cookie storage otherwise.
+    ``discard_cookies=True``.
     """
 
     def __init__(
@@ -212,7 +194,6 @@ class GatewayHttpPool:
         self.allow_local_fixture_scope = bool(allow_local_fixture_scope)
         self._lock = threading.RLock()
         self._sessions: OrderedDict[tuple[str, int, tuple[str, ...], float], _PooledSession] = OrderedDict()
-        self._httpx_clients: dict[float, _PooledSession] = {}
 
     def __enter__(self) -> "GatewayHttpPool":
         return self
@@ -260,7 +241,6 @@ class GatewayHttpPool:
                     to_close.append(stale.session)
 
             pin = format_curl_resolve_pin(host, int(port), list(pin_tuple))
-            assert CurlSession is not None
             session = CurlSession(
                 impersonate=CURL_IMPERSONATE,
                 verify=True,
@@ -284,23 +264,6 @@ class GatewayHttpPool:
         for sess in to_close:
             self._close_quietly(sess)
         return entry
-
-    def _checkout_httpx_client(self, timeout_s: float) -> _PooledSession:
-        t_key = float(timeout_s)
-        with self._lock:
-            entry = self._httpx_clients.get(t_key)
-            if entry is None:
-                client = httpx.Client(
-                    verify=True,
-                    follow_redirects=False,
-                    timeout=t_key,
-                    trust_env=False,
-                    cookies=_DiscardCookieJar(),
-                )
-                entry = _PooledSession(session=client, in_use=0)
-                self._httpx_clients[t_key] = entry
-            entry.in_use += 1
-            return entry
 
     def _release_entry(self, entry: _PooledSession) -> None:
         should_close = False
@@ -337,29 +300,20 @@ class GatewayHttpPool:
 
         data = body.encode("utf-8") if body is not None else None
 
-        if CurlSession is not None:
-            entry = self._checkout_curl_session(host, port, ips, float(timeout_s))
-            try:
-                resp = entry.session.request(
-                    method,
-                    url,
-                    headers=headers,
-                    data=data,
-                    allow_redirects=False,
-                    verify=True,
-                    impersonate=CURL_IMPERSONATE,
-                    timeout=float(timeout_s),
-                )
-            finally:
-                self._release_entry(entry)
-            transport = "curl_cffi"
-        else:
-            entry = self._checkout_httpx_client(float(timeout_s))
-            try:
-                resp = entry.session.request(method, url, headers=headers, content=data)
-            finally:
-                self._release_entry(entry)
-            transport = "httpx"
+        entry = self._checkout_curl_session(host, port, ips, float(timeout_s))
+        try:
+            resp = entry.session.request(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                allow_redirects=False,
+                verify=True,
+                impersonate=CURL_IMPERSONATE,
+                timeout=float(timeout_s),
+            )
+        finally:
+            self._release_entry(entry)
 
         hdrs = _headers_to_dict(resp.headers)
         return {
@@ -367,7 +321,6 @@ class GatewayHttpPool:
             "headers": hdrs,
             "body": resp.text,
             "content_type": _header_get(hdrs, "content-type"),
-            "transport": transport,
         }
 
     def close(self) -> None:
@@ -379,11 +332,6 @@ class GatewayHttpPool:
                 if entry.in_use == 0:
                     to_close.append(entry.session)
             self._sessions.clear()
-            for entry in self._httpx_clients.values():
-                entry.retired = True
-                if entry.in_use == 0:
-                    to_close.append(entry.session)
-            self._httpx_clients.clear()
         for client in to_close:
             self._close_quietly(client)
         if self._owns_dns_cache:
