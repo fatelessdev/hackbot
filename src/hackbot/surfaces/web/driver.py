@@ -318,6 +318,7 @@ class WebSurfaceDriver:
             role_notes.mkdir(parents=True, exist_ok=True)
             safe_mkdir(role_notes, role_notes / "scratch")
         # Reset web coverage stop state (target-level + per-run) and inspected-flows tracker on fresh hunt/rerun
+        from hackbot.surfaces.web import pipeline as web_pipe
         from hackbot.surfaces.web.coverage import state_path as cov_state_path
         from hackbot.surfaces.web.ops import inspected_flows_path
 
@@ -325,6 +326,7 @@ class WebSurfaceDriver:
         for p_cov in Path(cfg.var_dir).glob(f"web-coverage-{target_id}-*.json"):
             p_cov.unlink(missing_ok=True)
         inspected_flows_path(cfg.var_dir, target_id).unlink(missing_ok=True)
+        web_pipe.reset_web_variant_state(cfg, store, target_id)
 
         # Seed hosts sidecar from explicit scope URLs so Stage 0 starts warm immediately
         p = store.get_program(str(t["program_id"]))

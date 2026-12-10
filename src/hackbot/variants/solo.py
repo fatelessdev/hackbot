@@ -21,6 +21,11 @@ if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
 
+def reset_solo_state(cfg: "HackbotConfig", store: "HuntStore", target_id: str) -> None:
+    """Variant 04 has no variant-local sidecar files; run history is isolated via SQLite `hunt_epoch`."""
+    del cfg, store, target_id
+
+
 def start_solo_target(orch: Any, target_id: str) -> None:
     """Variant 04 startup: 0-token Step 0 + conditional 0-RPS `site-repo/` offline audit -> `web_deep`."""
     if not start_step0_and_optional_decompile(orch, target_id, variant_name="var-04-solo"):
@@ -68,7 +73,8 @@ def dispatch_solo_target(orch: Any, target_id: str) -> None:
 
     analyst_live = store.live_run(target_id, "web_broad")
     deep_live = store.live_run(target_id, "web_deep")
-    runs = store.list_runs(target_id=target_id)
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
     has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
     if analyst_live is None and deep_live is None and not has_done_deep:
         max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
