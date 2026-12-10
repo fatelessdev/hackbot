@@ -14,6 +14,14 @@ local M = {}
 M.YOU, M.STUCK, M.WORKING = "$zeron.tone.info.ink", "$zeron.tone.warning.ink", "$zeron.switch.on"
 
 M.SEVERITY = { low = "Low", medium = "Medium", high = "High", critical = "Critical" } :: { [string]: string }
+function M.severity_tone(sev: string): string
+	if sev == "critical" or sev == "high" then
+		return "danger"
+	elseif sev == "medium" then
+		return "warning"
+	end
+	return "neutral"
+end
 -- A candidate's status in words, in the order its legend lists them.
 M.STATES = {
 	{ key = "reported", one = "reported" },
