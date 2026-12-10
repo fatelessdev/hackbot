@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from hackbot.core import cvss
 from hackbot.core.paths import notes_path
 from hackbot.core.redact import redact_body_text, redact_text
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.runtime import pipeline
@@ -131,6 +132,8 @@ def record_web_verdict(
         else:
             route = pipeline.Route("closed", "final_gate")
 
+    final_title = ""
+    final_markdown = ""
     if route.needs_report:
         if report is None or not pipeline.report_body(report[1]):
             raise pipeline.VerdictRefused("final_gate proved verdict requires a non-empty report (--report)")
@@ -138,6 +141,16 @@ def record_web_verdict(
             raise pipeline.VerdictRefused("final_gate proved verdict requires --file approve or --file hold")
         if filing[0] == "hold" and not (filing[1] or "").strip():
             raise pipeline.VerdictRefused("--file hold requires --hold-reason")
+        synced_md = _sync_report_cvss_metadata(
+            report[1],
+            severity=str(fields.get("severity") or "").strip(),
+            cvss_vector=str(fields.get("cvss_vector") or "").strip(),
+            cwe=str(fields.get("cwe") or "").strip(),
+        )
+        final_title, final_markdown = redact_text(report[0]), redact_text(synced_md)
+        lint_res = lint_report_text(final_markdown)
+        if not lint_res["ok"]:
+            raise pipeline.VerdictRefused(format_lint_errors(lint_res))
 
     # Perform verdict, status, draft, and report writes atomically so a failure can never leave partial state.
     with store.conn:
@@ -150,13 +163,7 @@ def record_web_verdict(
         filed = ""
         if route.needs_report and report is not None and filing is not None:
             decision, hold_reason = filing
-            synced_md = _sync_report_cvss_metadata(
-                report[1],
-                severity=str(fields.get("severity") or "").strip(),
-                cvss_vector=str(fields.get("cvss_vector") or "").strip(),
-                cwe=str(fields.get("cwe") or "").strip(),
-            )
-            title, markdown = redact_text(report[0]), redact_text(synced_md)
+            title, markdown = final_title, final_markdown
             # Single source of truth: sync final_gate's tightened report & title back to drafts + candidates.
             store.set_draft(cand_id=cand_id, run_id=str(run["run_id"]), title=title, markdown=markdown)
             if title and title != str(cand["title"]):
@@ -542,7 +549,7 @@ def _build_final_gate_evidence_pack(
         "locations": sorted(cand_locs),
         "candidate_object_ids": tracked_objs,
         "overlapping_candidates": overlaps,
-        "draft_lint": web_ops.lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
+        "draft_lint": lint_report_text(draft_text, existing_flow_ids=target_flow_ids),
         **({"cvss_metrics_to_verify": cvss_metrics_to_verify} if cvss_metrics_to_verify else {}),
         **({"jwt_inspections": jwt_inspections} if jwt_inspections else {}),
         "proof_flows": [_load_flow(fid) for fid in proof_flows],

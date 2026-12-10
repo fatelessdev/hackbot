@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
+from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.runtime.gate import PLATFORMS, Filer
 from hackbot.core.models import Fact, Program, Target
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
@@ -557,6 +558,18 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     rep = store.report_for(int(cand_id))
     if rep is None:
         raise ValueError("that candidate has no report")
+    if action == "approve":
+        _title, md = rep["polished_title"] or rep["title"], rep["polished_markdown"] or rep["markdown"]
+        lint_res = lint_report_text(str(md or ""))
+        if not lint_res["ok"]:
+            return {
+                "ok": False,
+                "report_id": str(rep["report_id"]),
+                "operator_status": str(rep["operator_status"]),
+                "error": format_lint_errors(lint_res),
+                "issues": lint_res["issues"],
+                "issue_count": lint_res["issue_count"],
+            }
     done = Filer(store, cfg).operator_action(str(rep["report_id"]), action, note=reason, url=url)
     c = store.get_candidate(int(cand_id))
     if action == "dismiss" and reason and reason.strip():

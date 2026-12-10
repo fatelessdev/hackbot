@@ -863,7 +863,7 @@ def _req_cmd(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[str, Any]:
-    from hackbot.surfaces.web.ops import _FLOW_ID_REF_RE, lint_report_text
+    from hackbot.core.report_lint import FLOW_ID_REF_RE, lint_report_text
 
     if args.sub == "lint":
         path = Path(str(args.file))
@@ -871,7 +871,7 @@ def _report_cmd(args: argparse.Namespace, cl: HbClient | None = None) -> dict[st
             return {"ok": False, "error": f"report file not found: {path}"}
         md = path.read_text(encoding="utf-8", errors="replace")
         existing_flow_ids: set[str] | None = None
-        cited = list(dict.fromkeys(_FLOW_ID_REF_RE.findall(md)))
+        cited = list(dict.fromkeys(FLOW_ID_REF_RE.findall(md)))
         if cited and cl is not None and cl.cap_token:
             found_ids: set[str] = set()
             for off in range(0, len(cited), 25):
