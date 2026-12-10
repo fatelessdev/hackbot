@@ -143,11 +143,12 @@ To avoid guessing which agent scaffolding extracts maximum intelligence from fro
 
 ## 4. Intake: Zero-Auth Catalog Sync + Anti-AI Guard (`ADR-0017`)
 
-- **Primary Catalog Source (`$0`, Zero Auth):** `hb intake sync` fetches the hourly JSON dumps directly from `https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/{yeswehack,intigriti,hackerone,bugcrowd}_data.json` into `var/catalog/`.
-- **Offline Search & Instant Onboarding:**
-  - `hb intake search [--platform yeswehack|intigriti|hackerone|bugcrowd] [--query "..."] [--bounty-only]` searches the local catalog cleanly.
-  - `hb hq add-web --from-catalog yeswehack:<slug> [--header Key=Value ...] [--policy-file <path>]` imports scope/exclusions automatically; manual `hb hq add-web --platform ... --include ...` handles private invites.
-- **Anti-AI / ToS Classifier:** Deterministically scans imported policy notes (`--policy-file` / program text) for explicit bans on autonomous/AI/automated scanning and pauses/flags the target before a single active packet fires.
+- **Primary Catalog Source (`$0`, Zero Auth):** `hb intake sync` fetches the hourly JSON dumps directly from `https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/{yeswehack,intigriti,hackerone,bugcrowd}_data.json` into `var/catalog/`, persisting untruncated `policy_text`, `policy_length`, `url`, `anti_ai_status`, and `anti_ai_hits` on disk.
+- **Offline Search, Inspection & Instant Onboarding:**
+  - `hb intake search [--platform yeswehack|intigriti|hackerone|bugcrowd] [--query "..."] [--bounty-only] [--anti-ai allowed|restricted|unknown|prohibited]` searches the local catalog offline, ranking `allowed` -> `restricted` -> `unknown` -> `prohibited` and surfacing `url`, `anti_ai_hits`, `policy_present`, and `verification_required` on every row.
+  - `hb intake show <handle> [--platform yeswehack|intigriti|hackerone|bugcrowd]` (host-only, offline) returns the full catalog entry including `url`, `anti_ai_status`, `anti_ai_hits`, `in_scope`, `out_of_scope`, and untruncated `policy_text`.
+  - `hb hq add-web --from-catalog <handle> [--platform ...] [-H "Key: Value" ...] [--policy-file <path>]` imports scope/exclusions automatically, classifies full policy text (refusing `prohibited` programs with matched terms and program `url`), and returns `url`, `anti_ai_hits`, and a non-suppressing `warnings` list; manual `hb hq add-web --platform ... --handle ... --url ...` handles private invites.
+- **Anti-AI / ToS Classifier:** Deterministically scans imported policy notes (`--policy-file` / `--policy-text` / untruncated catalog text) for explicit bans on autonomous/AI/automated scanning and pauses/flags the target before a single active packet fires.
 - **Platform Researcher Aliases:** Enforces real platform aliases (`@yeswehack.ninja`, `@intigriti.me`, `@wearehackerone.com`, `@bugcrowdninja.com`) whenever `auto_signup_allowed = 1` (`max 2` test accounts/target).
 - **Deferred to Phase 2:** Direct authenticated YesWeHack / Intigriti API token polling (for private invites & live policy text), continuous 5-minute JS/API deploy-diff watchers, cross-program Variant Sweeper, and HuntDeck Docker.
 

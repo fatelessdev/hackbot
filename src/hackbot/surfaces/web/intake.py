@@ -14,6 +14,7 @@ from hackbot.core.config import HackbotConfig
 from hackbot.core.util import parse_iso_ts, utc_now_iso
 
 CATALOG_MAX_AGE_HOURS = 6.0
+ANTI_AI_STATUSES: tuple[str, ...] = ("allowed", "restricted", "unknown", "prohibited")
 CATALOG_BASE_URL = "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data"
 CATALOG_FILES: dict[str, str] = {
     "yeswehack": "yeswehack_data.json",
@@ -122,7 +123,8 @@ def _normalize_catalog_entry(platform: str, raw: dict[str, Any]) -> dict[str, An
         "offers_bounty": offers_bounty,
         "in_scope": _extract_assets(in_raw),
         "out_of_scope": _extract_assets(out_raw),
-        "policy_text": policy_text[:4000],
+        "policy_text": policy_text,
+        "policy_length": len(policy_text),
         "anti_ai_status": anti_ai,
         "anti_ai_hits": anti_ai_hits,
     }
@@ -195,12 +197,49 @@ def find_catalog_program(cfg: HackbotConfig, handle: str, *, platform: str | Non
     return None
 
 
+def show_catalog_program(
+    cfg: HackbotConfig,
+    handle: str,
+    *,
+    platform: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    stale, age_h = catalog_staleness(cfg, now=now)
+    entry = find_catalog_program(cfg, handle, platform=platform)
+    if entry is None:
+        plat_hint = f" on platform {platform!r}" if platform else ""
+        raise ValueError(f"program {handle!r} not found in local catalog{plat_hint} (run `hb intake sync`)")
+    policy_text = str(entry.get("policy_text") or "")
+    policy_present = bool(policy_text.strip())
+    anti_ai_status = str(entry.get("anti_ai_status") or "unknown")
+    return {
+        "ok": True,
+        "stale": stale,
+        "age_hours": age_h,
+        "warning": "catalog is older than 6h (run `hb intake sync` before launching live hunts)" if stale else None,
+        "platform": entry["platform"],
+        "handle": entry["handle"],
+        "name": entry["name"],
+        "url": str(entry.get("url") or ""),
+        "offers_bounty": bool(entry.get("offers_bounty")),
+        "anti_ai_status": anti_ai_status,
+        "anti_ai_hits": list(entry.get("anti_ai_hits") or []),
+        "policy_present": policy_present,
+        "policy_length": len(policy_text),
+        "verification_required": anti_ai_status != "allowed" or not policy_present,
+        "in_scope": list(entry.get("in_scope") or []),
+        "out_of_scope": list(entry.get("out_of_scope") or []),
+        "policy_text": policy_text,
+    }
+
+
 def search_catalog(
     cfg: HackbotConfig,
     *,
     platform: str | None = None,
     bounty_only: bool = False,
     query: str | None = None,
+    anti_ai: str | None = None,
     limit: int = 25,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -208,6 +247,11 @@ def search_catalog(
     rows = load_catalog_entries(cfg, platform=platform)
     if bounty_only:
         rows = [r for r in rows if r.get("offers_bounty")]
+    if anti_ai is not None:
+        wanted = anti_ai.strip().lower()
+        if wanted not in ANTI_AI_STATUSES:
+            raise ValueError(f"invalid anti_ai filter {anti_ai!r}; expected one of {', '.join(ANTI_AI_STATUSES)}")
+        rows = [r for r in rows if str(r.get("anti_ai_status") or "unknown").lower() == wanted]
     if query:
         q = query.strip().lower()
         rows = [
@@ -217,8 +261,8 @@ def search_catalog(
             or q in str(r.get("name", "")).lower()
             or any(q in str(a).lower() for a in (r.get("in_scope") or []))
         ]
-    # Never surface prohibited programs at the top; sort allowed/unknown before restricted/prohibited
-    rank = {"allowed": 0, "unknown": 1, "restricted": 2, "prohibited": 3}
+    # Never surface prohibited programs at the top; sort allowed/restricted before unknown/prohibited
+    rank = {"allowed": 0, "restricted": 1, "unknown": 2, "prohibited": 3}
     rows.sort(key=lambda r: (rank.get(str(r.get("anti_ai_status", "unknown")), 2), -len(r.get("in_scope") or []), str(r.get("handle", ""))))
     return {
         "ok": True,
@@ -231,8 +275,15 @@ def search_catalog(
                 "platform": r["platform"],
                 "handle": r["handle"],
                 "name": r["name"],
+                "url": str(r.get("url") or ""),
                 "offers_bounty": r["offers_bounty"],
                 "anti_ai_status": r["anti_ai_status"],
+                "anti_ai_hits": list(r.get("anti_ai_hits") or []),
+                "policy_present": bool(str(r.get("policy_text") or "").strip()),
+                "verification_required": (
+                    str(r.get("anti_ai_status") or "unknown") != "allowed"
+                    or not bool(str(r.get("policy_text") or "").strip())
+                ),
                 "in_scope_count": len(r.get("in_scope") or []),
                 "in_scope_sample": (r.get("in_scope") or [])[:5],
             }

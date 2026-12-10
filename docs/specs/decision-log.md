@@ -946,6 +946,21 @@
 
 ---
 
+## Turn 68 — Transparent Catalog Metadata & Offline Compliance Contract (`intake.py`, `hq.py`, `cli.py`)
+- **Primary Evidence (Intake & Onboarding Compliance Audit):**
+  1. `surfaces/web/intake.py:_normalize_catalog_entry` sliced `policy_text[:4000]` on disk, causing `runtime/hq.py:add_web_target` to miss Anti-AI prohibition clauses occurring after character 4,000 when re-classifying catalog entries.
+  2. `surfaces/web/intake.py:search_catalog` ranked `unknown` (`1`) ahead of `restricted` (`2`), omitted `url`, `anti_ai_hits`, `policy_present`, and `verification_required` from returned rows, and lacked `--anti-ai` filtering or an offline `hb intake show` inspector.
+  3. `runtime/hq.py:add_web_target` used a single `"warning"` field with `if stale_warning ... elif anti_ai ...`, suppressing the manual Anti-AI verification notice whenever the catalog snapshot was stale, omitted `url` and `anti_ai_hits` from refusal errors and success payloads, and lacked `--policy-file <path>` on `hb hq add-web`.
+- **Changes Applied (Strictly Offline, Zero Shims, Zero Boundary Violations):**
+  1. **Full Policy Persistence & Inspection (`src/hackbot/surfaces/web/intake.py`):** Removed the 4,000-character truncation in `_normalize_catalog_entry` and persisted `policy_length`; updated `search_catalog` ranking to `allowed (0) -> restricted (1) -> unknown (2) -> prohibited (3)`, added `anti_ai` status filtering, and surfaced `url`, `anti_ai_hits`, `policy_present`, and `verification_required` on every row; added offline `show_catalog_program()`.
+  2. **Non-Suppressing Warnings & Policy File Support (`src/hackbot/runtime/hq.py`):** Updated `add_web_target()` (keeping dynamic `load_surface_module("web", "intake")`) to accept `policy_file`, classify untruncated policy text, include `url` and `anti_ai_hits` in refusal errors and success payloads, and replace `"warning"` outright with `"warnings": list[str]` so stale-catalog and manual Anti-AI verification notices never suppress each other.
+  3. **CLI & Spec Parity (`src/hackbot/cli.py`, `docs/specs/architecture.md`, `tests/web/test_intake_and_scope.py`):** Added `--anti-ai` to `hb intake search`, added host-only `hb intake show <handle> [--platform <platform>]`, added `--policy-file <path>` to `hb hq add-web`, updated `docs/specs/architecture.md`, and expanded `tests/web/test_intake_and_scope.py`.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** (1) `pytest tests/web/test_intake_and_scope.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with `0` failures; (2) prohibition phrases after character 4,000 refuse onboarding with matched phrase and program `url`; (3) `hb intake search` ranks `allowed -> restricted -> unknown -> prohibited`, filters via `--anti-ai`, and surfaces `url`, `anti_ai_hits`, `policy_present`, `verification_required`; (4) `hb intake show <handle>` returns untruncated `policy_text` or exits cleanly with actionable error; (5) stale-catalog + `unknown`/`restricted` onboarding returns both warnings in `warnings` with zero legacy `warning` key; (6) `hb hq add-web --policy-file` classifies and persists full text to SQLite `programs.policy_text`.
+  - **FAIL:** Any policy truncation, any suppressed staleness/Anti-AI warning, any legacy `warning` shim, any static surface import in `runtime/hq.py`, or any red test.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

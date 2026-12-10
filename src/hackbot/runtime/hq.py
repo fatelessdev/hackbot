@@ -582,6 +582,7 @@ def add_web_target(
     headers: dict[str, str] | None = None,
     name: str = "",
     policy_text: str = "",
+    policy_file: str | Path | None = None,
     campaign_mode: str = "bounty",
     max_rps: float = 0.8,
     allow_self_lockout: bool = False,
@@ -594,6 +595,18 @@ def add_web_target(
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
     out_scope = [e.strip() for e in (excludes or []) if e.strip()]
     stale_warning: str | None = None
+    program_url = ""
+
+    if policy_file is not None:
+        if policy_text:
+            raise ValueError("specify either --policy-text or --policy-file, not both")
+        policy_path = Path(policy_file)
+        if not policy_path.is_file():
+            raise ValueError(f"policy file not found: {policy_file}")
+        try:
+            policy_text = policy_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"failed to read policy file {policy_file}: {exc}") from exc
 
     if from_catalog:
         stale, age_h = intake.catalog_staleness(cfg)
@@ -604,6 +617,7 @@ def add_web_target(
             raise ValueError(f"program {from_catalog!r} not found in local catalog (run `hb intake sync`)")
         platform = str(entry["platform"])
         handle = str(entry["handle"])
+        program_url = str(entry.get("url") or "")
         in_scope = in_scope or list(entry.get("in_scope") or [])
         out_scope = out_scope or list(entry.get("out_of_scope") or [])
         policy_text = policy_text or str(entry.get("policy_text") or "")
@@ -616,8 +630,9 @@ def add_web_target(
 
     anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
     if anti_ai == "prohibited" and not allow_prohibited:
+        url_hint = f" ({program_url})" if program_url else ""
         raise ValueError(
-            f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
+            f"program {clean_handle!r}{url_hint} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
         )
 
     tid = f"tgt_{clean_handle}"
@@ -659,16 +674,21 @@ def add_web_target(
         )
     )
     _mark(store, "You added a web target", target_id=tid, platform=db_plat, anti_ai_status=anti_ai)
+    warnings: list[str] = []
+    if stale_warning:
+        warnings.append(stale_warning)
+    if anti_ai in ("unknown", "restricted"):
+        url_suffix = f" ({program_url})" if program_url else ""
+        warnings.append(f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt{url_suffix}")
     out: dict[str, Any] = {
         "ok": True,
         "target": tid,
         "program": pid,
         "platform": db_plat,
+        "url": program_url,
         "anti_ai_status": anti_ai,
+        "anti_ai_hits": anti_ai_hits,
         "in_scope_count": len(in_scope),
+        "warnings": warnings,
     }
-    if stale_warning:
-        out["warning"] = stale_warning
-    elif anti_ai in ("unknown", "restricted"):
-        out["warning"] = f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
     return out
