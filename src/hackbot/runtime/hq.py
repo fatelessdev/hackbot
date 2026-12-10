@@ -331,6 +331,29 @@ def week(store: HuntStore) -> dict[str, Any]:
             "open": len(rows) - sum(count.values())}
 
 
+def _target_warning(t: Any, prog: Any) -> str | None:
+    """Persistent readiness warning for a target shown in Hackbot HQ."""
+    surface = str(t["surface_type"])
+    if surface in ("code", "web3"):
+        source = str(t["source_path"] or "").strip()
+        if source:
+            repo = Path(source)
+            if repo.is_dir():
+                from hackbot.surfaces.registry import load_surface_module
+
+                workcopy = load_surface_module("code", "workcopy")
+                if not workcopy.head_shas(repo):
+                    if not workcopy.repos(repo):
+                        return "No git repository in it: agents can't prove anything here until it has a commit."
+                    return "Git repository has no commits yet: agents can't prove anything here until it has a commit."
+        return None
+    if surface == "web" and prog is not None:
+        anti_ai = str(prog["anti_ai_status"] or "unknown")
+        if anti_ai in ("unknown", "restricted"):
+            return f"anti_ai_status={anti_ai}: verify program AI policy manually before starting hunt"
+    return None
+
+
 def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str, Any], hb: dict[str, Any]) -> dict[str, Any]:
     tid = str(t["target_id"])
     prog = store.get_program(str(t["program_id"]))
@@ -346,6 +369,7 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "status": t["status"],
         "hunting": tid in settings["hunting"],
         "paused": (str(paused.get(tid) or "") or "Stopped") if t["status"] == "paused" else "",
+        "warning": _target_warning(t, prog),
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
@@ -838,8 +862,11 @@ def add_target(
     filled = submodules.init_submodules(repo)
     _mark(store, "You added a target", target_id=tid, program_id=pid, submodules=filled)
     out: dict[str, Any] = {"ok": True, "target": tid, "program": pid, "submodules": filled}
-    if not workcopy.repos(repo):
-        out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
+    if not workcopy.head_shas(repo):
+        if not workcopy.repos(repo):
+            out["warning"] = "No git repository in it: agents can't prove anything here until it has a commit."
+        else:
+            out["warning"] = "Git repository has no commits yet: agents can't prove anything here until it has a commit."
     return out
 
 
