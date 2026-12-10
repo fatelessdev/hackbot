@@ -1923,11 +1923,7 @@ class GatewayHandler(V7Ops):
     def _op_session_list(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         tid = str(run["target_id"])
         jp_mod = load_surface_module("web", "jwt_proto")
-        rows = self.store.conn.execute(
-            "SELECT session_id, actor_profile, status, cookies_json, headers_json, jwt_raw, expires_at, updated_at "
-            "FROM sessions WHERE target_id=? ORDER BY actor_profile",
-            (tid,),
-        ).fetchall()
+        rows = self.store.list_sessions(tid)
         sessions = []
         for r in rows:
             auth = jp_mod.describe_session_auth(r)
@@ -2197,8 +2193,11 @@ class GatewayHandler(V7Ops):
                     ok_alias, msg = validate_researcher_alias(str(email), str(p["platform"]), self.config.researcher_handle)
                     if not ok_alias:
                         return {"ok": False, "error": msg}
+            t_row = self.store.get_target(tid)
+            pid = str(t_row["program_id"]) if t_row is not None else ""
             obj = ActorObject(
                 obj_id=new_ulid("obj_"),
+                program_id=pid,
                 target_id=tid,
                 actor=str(payload.get("actor", "user_a")),
                 entity_type=str(payload["entity_type"]),

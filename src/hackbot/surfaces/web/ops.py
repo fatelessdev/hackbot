@@ -1057,10 +1057,7 @@ def recommend_micro_skills(
     # 1. Inspect stored sessions via strict 3-part JWT parser (never fires on opaque Bearer tokens!)
     from hackbot.surfaces.web.jwt_proto import describe_session_auth
 
-    sessions = store.conn.execute(
-        "SELECT actor_profile, headers_json, jwt_raw FROM sessions WHERE target_id=?",
-        (target_id,),
-    ).fetchall()
+    sessions = store.list_sessions(target_id)
     jwt_actors = [str(s["actor_profile"]) for s in sessions if describe_session_auth(s).get("auth_kind") == "jwt"]
 
     # 2. Inspect observed HTTP traffic (2xx/3xx paths, content-types, signals, cache headers)
@@ -1366,11 +1363,12 @@ def _page_single_collection(
         )
 
     if collection == "objects":
+        pid = str(ctx.target["program_id"])
         if matcher is None:
-            total = store.count_actor_objects(ctx.target_id)
+            total = store.count_actor_objects(ctx.target_id, program_id=pid)
             if count_only or offset >= total:
                 return total, []
-            rows = store.page_actor_object_summaries(ctx.target_id, offset=offset, limit=limit)
+            rows = store.page_actor_object_summaries(ctx.target_id, offset=offset, limit=limit, program_id=pid)
             return total, [_format_object_row(r) for r in rows]
         return store.filter_actor_object_summaries(
             ctx.target_id,
@@ -1379,6 +1377,7 @@ def _page_single_collection(
             offset=offset,
             limit=limit,
             count_only=count_only,
+            program_id=pid,
         )
 
     if collection == "unknowns":

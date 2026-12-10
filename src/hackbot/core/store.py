@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS relay_state (
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor_profile TEXT NOT NULL CHECK (
         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -175,7 +176,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'valid',
     updated_at TEXT NOT NULL,
-    UNIQUE (target_id, actor_profile)
+    UNIQUE (program_id, actor_profile)
 );
 
 CREATE TABLE IF NOT EXISTS observations (
@@ -198,6 +199,7 @@ CREATE TABLE IF NOT EXISTS observations (
 
 CREATE TABLE IF NOT EXISTS actor_objects (
     obj_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL REFERENCES programs(program_id),
     target_id TEXT NOT NULL REFERENCES targets(target_id),
     actor TEXT NOT NULL,
     entity_type TEXT NOT NULL,
@@ -526,12 +528,15 @@ class HuntStore:
             self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
-        self._upgrade_sessions_constraint()
+        self._upgrade_sessions_program_scope()
+        self._upgrade_actor_objects_program_scope()
         self._upgrade_candidates_status_constraint()
         self._upgrade_reports_status_constraint()
         self._upgrade_drafts_pk()
         self._upgrade_facts_constraint()
-        self._add_columns()
+        self._add_columns()  # after every table rebuild: the facts rebuild copies a fixed column list via SELECT *
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_program_actor ON sessions(program_id, actor_profile)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_objects_program_actor ON actor_objects(program_id, actor)")
         self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.conn.commit()
 
@@ -771,21 +776,30 @@ class HuntStore:
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
 
-    def _upgrade_sessions_constraint(self) -> None:
-        """Rebuild legacy `sessions` tables that still carry the 3-actor `IN ('user_a','user_b','admin')` CHECK."""
+    def _upgrade_sessions_program_scope(self) -> None:
+        """Rebuild legacy `sessions` tables (3-actor CHECK or target-scoped UNIQUE) into program-scoped schema."""
         row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
         if row is None:
             return
         ddl = str(row[0] or "")
-        if "actor_profile IN ('user_a','user_b','admin')" not in ddl and "actor_profile IN ('user_a', 'user_b', 'admin')" not in ddl:
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sessions)")}
+        has_legacy_check = (
+            "actor_profile IN ('user_a','user_b','admin')" in ddl
+            or "actor_profile IN ('user_a', 'user_b', 'admin')" in ddl
+        )
+        has_program_unique = "UNIQUE (program_id, actor_profile)" in ddl or "UNIQUE(program_id, actor_profile)" in ddl
+        if "program_id" in cols and has_program_unique and not has_legacy_check:
             return
+        # runs before `_add_columns()`, so a pre-`status` table takes the column's declared default
+        status_expr = "s.status" if "status" in cols else "'valid'"
         self.conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             self.conn.executescript(
                 """
                 BEGIN IMMEDIATE;
-                CREATE TABLE sessions__v8_actors (
+                CREATE TABLE sessions__v9_program (
                     session_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
                     target_id TEXT NOT NULL REFERENCES targets(target_id),
                     actor_profile TEXT NOT NULL CHECK (
                         length(trim(actor_profile)) BETWEEN 1 AND 48
@@ -797,15 +811,80 @@ class HuntStore:
                     expires_at TEXT,
                     status TEXT NOT NULL DEFAULT 'valid',
                     updated_at TEXT NOT NULL,
-                    UNIQUE (target_id, actor_profile)
+                    UNIQUE (program_id, actor_profile)
                 );
-                INSERT INTO sessions__v8_actors(
-                    session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                INSERT INTO sessions__v9_program(
+                    session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
+                    jwt_raw, expires_at, status, updated_at
                 )
-                SELECT session_id, target_id, lower(trim(actor_profile)), cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
-                FROM sessions;
+                SELECT session_id, program_id, target_id, actor_profile, cookies_json, headers_json,
+                       jwt_raw, expires_at, status, updated_at
+                FROM (
+                    SELECT s.session_id,
+                           t.program_id AS program_id,
+                           s.target_id,
+                           lower(trim(s.actor_profile)) AS actor_profile,
+                           s.cookies_json,
+                           s.headers_json,
+                           s.jwt_raw,
+                           s.expires_at,
+                           __STATUS_EXPR__ AS status,
+                           s.updated_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY t.program_id, lower(trim(s.actor_profile))
+                               ORDER BY s.updated_at DESC, s.session_id DESC
+                           ) AS rn
+                    FROM sessions s
+                    JOIN targets t ON t.target_id = s.target_id
+                )
+                WHERE rn = 1;
                 DROP TABLE sessions;
-                ALTER TABLE sessions__v8_actors RENAME TO sessions;
+                ALTER TABLE sessions__v9_program RENAME TO sessions;
+                COMMIT;
+                """.replace("__STATUS_EXPR__", status_expr)
+            )
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _upgrade_actor_objects_program_scope(self) -> None:
+        """Rebuild legacy target-only `actor_objects` tables to include `program_id` backfilled from `targets`."""
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='actor_objects'").fetchone()
+        if row is None:
+            return
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(actor_objects)")}
+        if "program_id" in cols:
+            return
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                CREATE TABLE actor_objects__v9_program (
+                    obj_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL REFERENCES programs(program_id),
+                    target_id TEXT NOT NULL REFERENCES targets(target_id),
+                    actor TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    field_name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    parent_org_id TEXT,
+                    read_verify_flow_id TEXT REFERENCES observations(flow_id),
+                    canary_token TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO actor_objects__v9_program(
+                    obj_id, program_id, target_id, actor, entity_type, field_name, value,
+                    parent_org_id, read_verify_flow_id, canary_token, created_at
+                )
+                SELECT a.obj_id, t.program_id, a.target_id, a.actor, a.entity_type, a.field_name, a.value,
+                       a.parent_org_id, a.read_verify_flow_id, a.canary_token, a.created_at
+                FROM actor_objects a
+                JOIN targets t ON t.target_id = a.target_id;
+                DROP TABLE actor_objects;
+                ALTER TABLE actor_objects__v9_program RENAME TO actor_objects;
                 COMMIT;
                 """
             )
@@ -1756,7 +1835,7 @@ class HuntStore:
                     lines.append(
                         f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
                     )
-        sess = self._all("SELECT actor_profile, status, updated_at, expires_at FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
+        sess = self.list_sessions(target_id)
         if sess:
             named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]
             inferred_n = len(sess) - len(named)
@@ -1975,17 +2054,26 @@ class HuntStore:
         return "\n".join(lines[:max_lines])
 
     # ------------------------------------------------- sessions & actor_objects
+    def _program_id_for_target(self, target_id: str) -> str | None:
+        row = self._one("SELECT program_id FROM targets WHERE target_id=?", (target_id,))
+        return str(row["program_id"]) if row is not None else None
+
     def upsert_session(self, s: SessionRecord) -> None:
         data = asdict(s)
         data["actor_profile"] = validate_actor_profile(str(data["actor_profile"]))
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO sessions(
-                session_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
+                session_id, program_id, target_id, actor_profile, cookies_json, headers_json, jwt_raw, expires_at, status, updated_at
             ) VALUES (
-                :session_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
+                :session_id, :program_id, :target_id, :actor_profile, :cookies_json, :headers_json, :jwt_raw, :expires_at, :status, :updated_at
             )
-            ON CONFLICT(target_id, actor_profile) DO UPDATE SET
+            ON CONFLICT(program_id, actor_profile) DO UPDATE SET
+                target_id=excluded.target_id,
                 cookies_json=excluded.cookies_json,
                 headers_json=excluded.headers_json,
                 jwt_raw=excluded.jwt_raw,
@@ -2009,9 +2097,13 @@ class HuntStore:
         status: str = "valid",
     ) -> None:
         norm_actor = validate_actor_profile(actor_profile)
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            raise KeyError(f"target {target_id} not found")
         self.upsert_session(
             SessionRecord(
                 session_id=new_ulid("sess_"),
+                program_id=pid,
                 target_id=target_id,
                 actor_profile=norm_actor,
                 cookies_json=safe_json_dumps(cookies or {}),
@@ -2024,24 +2116,36 @@ class HuntStore:
         )
 
     def get_session(self, target_id: str, actor_profile: str) -> sqlite3.Row | None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return None
         norm = (actor_profile or "").strip().lower()
-        return self._one("SELECT * FROM sessions WHERE target_id=? AND lower(actor_profile)=?", (target_id, norm))
+        return self._one("SELECT * FROM sessions WHERE program_id=? AND lower(actor_profile)=?", (pid, norm))
 
     def list_sessions(self, target_id: str | None = None) -> list[sqlite3.Row]:
         if target_id:
-            return self._all("SELECT * FROM sessions WHERE target_id=? ORDER BY actor_profile", (target_id,))
-        return self._all("SELECT * FROM sessions ORDER BY target_id, actor_profile")
+            pid = self._program_id_for_target(target_id)
+            if not pid:
+                return []
+            return self._all("SELECT * FROM sessions WHERE program_id=? ORDER BY actor_profile", (pid,))
+        return self._all("SELECT * FROM sessions ORDER BY program_id, actor_profile")
 
     def set_session_status(self, target_id: str, actor_profile: str, status: str) -> None:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return
         norm = (actor_profile or "").strip().lower()
         self.conn.execute(
-            "UPDATE sessions SET status=?, updated_at=? WHERE target_id=? AND lower(actor_profile)=?",
-            (status, utc_now_iso(), target_id, norm),
+            "UPDATE sessions SET status=?, updated_at=? WHERE program_id=? AND lower(actor_profile)=?",
+            (status, utc_now_iso(), pid, norm),
         )
         self.conn.commit()
 
     def count_target_sessions(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE target_id=?", (target_id,))
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM sessions WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
     def insert_observation(self, obs: Observation) -> None:
@@ -2150,36 +2254,52 @@ class HuntStore:
         )
 
     def insert_actor_object(self, obj: ActorObject) -> None:
+        data = asdict(obj)
+        pid = str(data.get("program_id") or "").strip() or self._program_id_for_target(str(data["target_id"]))
+        if not pid:
+            raise KeyError(f"target {data['target_id']} not found")
+        data["program_id"] = pid
         self.conn.execute(
             """
             INSERT INTO actor_objects(
-                obj_id, target_id, actor, entity_type, field_name, value,
+                obj_id, program_id, target_id, actor, entity_type, field_name, value,
                 parent_org_id, read_verify_flow_id, canary_token, created_at
             ) VALUES (
-                :obj_id, :target_id, :actor, :entity_type, :field_name, :value,
+                :obj_id, :program_id, :target_id, :actor, :entity_type, :field_name, :value,
                 :parent_org_id, :read_verify_flow_id, :canary_token, :created_at
             )
             """,
-            asdict(obj),
+            data,
         )
         self.conn.commit()
 
     def list_actor_objects(self, target_id: str, *, actor: str | None = None) -> list[sqlite3.Row]:
+        pid = self._program_id_for_target(target_id)
+        if not pid:
+            return []
         if actor is not None:
             return self._all(
-                "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
+                "SELECT * FROM actor_objects WHERE program_id=? AND actor=? ORDER BY created_at ASC", (pid, actor)
             )
-        return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
+        return self._all("SELECT * FROM actor_objects WHERE program_id=? ORDER BY created_at ASC", (pid,))
 
-    def count_actor_objects(self, target_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+    def count_actor_objects(self, target_id: str, *, program_id: str | None = None) -> int:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE program_id=?", (pid,))
         return int(row["cnt"]) if row else 0
 
-    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+    def page_actor_object_summaries(
+        self, target_id: str, *, offset: int = 0, limit: int = 25, program_id: str | None = None
+    ) -> list[sqlite3.Row]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return []
         return self._all(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
-            (target_id, int(limit), int(offset)),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (pid, int(limit), int(offset)),
         )
 
     def filter_actor_object_summaries(
@@ -2191,11 +2311,15 @@ class HuntStore:
         offset: int = 0,
         limit: int = 25,
         count_only: bool = False,
+        program_id: str | None = None,
     ) -> tuple[int, list[str]]:
+        pid = program_id or self._program_id_for_target(target_id)
+        if not pid:
+            return 0, []
         return self._filter_projected_rows(
             "SELECT actor, entity_type, field_name, value "
-            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC, rowid ASC",
-            (target_id,),
+            "FROM actor_objects WHERE program_id=? ORDER BY created_at ASC, rowid ASC",
+            (pid,),
             formatter,
             matcher,
             offset=offset,
