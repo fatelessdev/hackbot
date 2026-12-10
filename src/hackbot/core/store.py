@@ -3917,9 +3917,11 @@ class HuntStore:
 
     # --------------------------------------------------------------- sidecars
     def append_event(self, event_kind: str, payload: dict[str, Any]) -> None:
+        from hackbot.core.transport import scrub_proxy_credentials_in_data
+
         path = self.config.events_log_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"ts": utc_now_iso(), "kind": event_kind, **payload}
+        entry = {"ts": utc_now_iso(), "kind": event_kind, **scrub_proxy_credentials_in_data(payload)}
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
 

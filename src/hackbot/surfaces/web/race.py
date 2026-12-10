@@ -27,6 +27,13 @@ from urllib.parse import urlparse
 from curl_cffi import CurlOpt
 
 from hackbot.core.models import Observation
+from hackbot.core.transport import (
+    UpstreamTransportConfig,
+    build_curl_cffi_kwargs,
+    build_ssl_context,
+    is_literal_private_or_metadata_host,
+    is_metadata_or_link_local_host,
+)
 from hackbot.core.util import (
     canonical_path_shape,
     new_ulid,
@@ -286,6 +293,8 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
 
     # Fail-closed validation of EVERY item before touching cooldowns or opening any socket.
     prog, _tgt, checker = handler._scope_checker_for_target(target_id)
+    upstream_fn = getattr(handler.config, "upstream_transport", None)
+    transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
     for spec in specs:
         dec = checker.check_url(spec.url)
         if not dec.allowed:
@@ -295,15 +304,23 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
             return {"ok": False, "error": f"scope denied: {dec.reason}"}
 
         if not handler.allow_local_fixture_scope:
-            from hackbot.gateway.server import verify_resolved_host_public
+            if transport_cfg.uses_remote_proxy_dns:
+                if is_literal_private_or_metadata_host(spec.host):
+                    handler.store.append_event(
+                        "ssrf_denied",
+                        {"target_id": target_id, "url": spec.url, "via": "race", "error": f"literal private/metadata host blocked: {spec.host}"},
+                    )
+                    return {"ok": False, "error": f"ssrf denied: literal private/metadata host blocked: {spec.host}"}
+            else:
+                from hackbot.gateway.server import verify_resolved_host_public
 
-            try:
-                verify_resolved_host_public(spec.url, resolver=handler.dns_resolver)
-            except OSError as exc:
-                handler.store.append_event(
-                    "ssrf_denied", {"target_id": target_id, "url": spec.url, "via": "race", "error": str(exc)}
-                )
-                return {"ok": False, "error": f"ssrf denied: {exc}"}
+                try:
+                    verify_resolved_host_public(spec.url, resolver=handler.dns_resolver)
+                except OSError as exc:
+                    handler.store.append_event(
+                        "ssrf_denied", {"target_id": target_id, "url": spec.url, "via": "race", "error": str(exc)}
+                    )
+                    return {"ok": False, "error": f"ssrf denied: {exc}"}
 
         frozen = handler.guard.frozen_remaining(spec.host)
         if frozen > 0:
@@ -346,8 +363,11 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
     else:
-        # sync_mode == "auto": prefer HTTP/2 single-packet on single-origin HTTPS, else HTTP/1.1 last-byte.
-        if is_single_origin and is_https_only:
+        # sync_mode == "auto": honor configured upstream_proxy via CurlAsyncSession; otherwise
+        # prefer HTTP/2 single-packet on single-origin HTTPS, else HTTP/1.1 last-byte.
+        if transport_cfg.upstream_proxy:
+            outcome = await _shared_session_burst(handler, specs)
+        elif is_single_origin and is_https_only:
             outcome = await _h2_single_packet_burst(handler, specs, allow_h1_fallback=True)
         else:
             outcome = await _h1_last_byte_burst(handler, specs)
@@ -531,12 +551,19 @@ async def _h2_single_packet_burst(
 
     primary = specs[0]
     timeout_s = float(handler.config.http_timeout_seconds)
+    upstream_fn = getattr(handler.config, "upstream_transport", None)
+    transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
     ordered_ips = await _resolve_and_pin_ips(handler, primary.host, primary.port)
     alpn_offer = ["h2", "http/1.1"] if allow_h1_fallback else ["h2"]
+    custom_ssl_ctx = None
+    if not transport_cfg.is_default_tls:
+        custom_ssl_ctx = build_ssl_context(transport_cfg)
+        custom_ssl_ctx.set_alpn_protocols(alpn_offer)
     reader, writer, _connected_ip = await open_pinned_asyncio_connection(
         primary.host,
         primary.port,
         use_tls=True,
+        ssl_context=custom_ssl_ctx,
         alpn_protocols=alpn_offer,
         timeout=timeout_s,
         tcp_nodelay=True,
@@ -895,7 +922,13 @@ async def _h1_last_byte_burst(
 ) -> _BurstOutcome:
     """Open one DNS-pinned socket per request, hold the final byte at a barrier, and flush together."""
     timeout_s = float(handler.config.http_timeout_seconds)
-    ssl_ctx = build_tls_client_context(alpn_protocols=["http/1.1"])
+    upstream_fn = getattr(handler.config, "upstream_transport", None)
+    transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
+    if transport_cfg.is_default_tls:
+        ssl_ctx = build_tls_client_context(alpn_protocols=["http/1.1"])
+    else:
+        ssl_ctx = build_ssl_context(transport_cfg)
+        ssl_ctx.set_alpn_protocols(["http/1.1"])
 
     # Pin each unique (host, port) once before opening any sockets.
     pin_cache: dict[tuple[str, int], list[str]] = {}
@@ -989,11 +1022,29 @@ async def _shared_session_burst(
     from hackbot.gateway import server as _srv
 
     timeout_s = float(handler.config.http_timeout_seconds)
+    upstream_fn = getattr(handler.config, "upstream_transport", None)
+    transport_cfg = upstream_fn() if callable(upstream_fn) else UpstreamTransportConfig()
     starts: list[float] = []
+
+    if transport_cfg.uses_remote_proxy_dns:
+        proxy_hp = transport_cfg.proxy_host_port()
+        if proxy_hp is not None:
+            proxy_host, proxy_port = proxy_hp
+            if is_metadata_or_link_local_host(proxy_host):
+                raise PermissionError(f"upstream proxy host is link-local/metadata: {proxy_host}")
+            proxy_ips = await _srv.resolve_for_pin(proxy_host, proxy_port)
+            if not proxy_ips or any(is_metadata_or_link_local_host(ip) for ip in proxy_ips):
+                raise PermissionError(f"upstream proxy DNS resolved to a blocked address: {proxy_ips}")
 
     pins: list[str] = []
     seen_hp: set[tuple[str, int]] = set()
     for spec in specs:
+        if is_metadata_or_link_local_host(spec.host):
+            raise PermissionError(f"blocked link-local/metadata host: {spec.host}")
+        if transport_cfg.uses_remote_proxy_dns:
+            if not handler.allow_local_fixture_scope and is_literal_private_or_metadata_host(spec.host):
+                raise PermissionError(f"literal private/metadata host blocked: {spec.host}")
+            continue
         hp = (spec.host, spec.port)
         if hp in seen_hp:
             continue
@@ -1001,14 +1052,22 @@ async def _shared_session_burst(
         ips = await _resolve_and_pin_ips(handler, spec.host, spec.port)
         pins.append(_srv.format_curl_resolve_pin(spec.host, spec.port, ips))
 
-    async with _srv.CurlAsyncSession(
-        impersonate=_srv.CURL_IMPERSONATE,
-        verify=True,
-        allow_redirects=False,
-        timeout=timeout_s,
-        trust_env=False,
-        curl_options={CurlOpt.RESOLVE: pins},
-    ) as session:
+    curl_kwargs = build_curl_cffi_kwargs(transport_cfg)
+    curl_options: dict[Any, Any] = {}
+    if pins:
+        curl_options[CurlOpt.RESOLVE] = pins
+    if transport_cfg.client_key_password is not None:
+        curl_options[CurlOpt.KEYPASSWD] = transport_cfg.client_key_password
+    session_kwargs: dict[str, Any] = {
+        "impersonate": _srv.CURL_IMPERSONATE,
+        "allow_redirects": False,
+        "timeout": timeout_s,
+        **curl_kwargs,
+    }
+    if curl_options:
+        session_kwargs["curl_options"] = curl_options
+
+    async with _srv.CurlAsyncSession(**session_kwargs) as session:
 
         async def _one(spec: _RaceRequestSpec) -> dict[str, Any]:
             t0 = time.perf_counter()
@@ -1034,7 +1093,7 @@ async def _shared_session_burst(
                 headers=req_headers,
                 data=data,
                 allow_redirects=False,
-                verify=True,
+                verify=curl_kwargs["verify"],
                 impersonate=_srv.CURL_IMPERSONATE,
                 timeout=timeout_s,
             )
