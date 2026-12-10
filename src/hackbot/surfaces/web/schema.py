@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
+from hackbot.surfaces.web.discovery import PREFIXED_ID_RE
+
 if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
@@ -71,13 +73,10 @@ def learn_openapi_from_observations(
 ) -> dict[str, Any]:
     """Build a learned OpenAPI 3.0.3 schema from real observed HTTP flows + extracted HTML forms."""
     # Map canonical path_shape -> method_lower -> accumulator (collapsing prefixed IDs like `inv_01`, `cus_9f8a7b6c`)
-    import re
-
-    prefixed_id_re = re.compile(r"(?<=/)[a-z][a-z0-9]*_(?:[0-9a-f]{6,}|\d+)(?=/|$)", re.I)
     ops: dict[str, dict[str, dict[str, Any]]] = {}
 
     def _ensure(path_shape: str, method: str) -> dict[str, Any]:
-        p = prefixed_id_re.sub("{id}", path_shape or "/")
+        p = PREFIXED_ID_RE.sub("{id}", path_shape or "/")
         m = method.lower()
         return ops.setdefault(p, {}).setdefault(
             m,

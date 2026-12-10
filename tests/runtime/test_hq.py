@@ -67,6 +67,14 @@ def test_a_paused_target_says_why(store: HuntStore, tmp_cfg: HackbotConfig) -> N
     assert s["targets"][0]["paused"] == "agent 2's turn failed: 429"
     assert ("paused", "agent 2's turn failed: 429") in [(w["kind"], w["title"]) for w in s["waiting"]]
 
+    # Without a specific heartbeat reason, error-stopped targets fall back to "Stopped" (not "Paused").
+    hq.write_heartbeat(tmp_cfg, paused={})
+    store.append_event("target_paused", {"target_id": TID})
+    s_fallback = hq.snapshot(store, tmp_cfg)
+    assert s_fallback["targets"][0]["paused"] == "Stopped"
+    assert ("paused", "Stopped") in [(w["kind"], w["title"]) for w in s_fallback["waiting"]]
+    assert s_fallback["activity"][0]["title"] == "Stopped"
+
 
 def test_agents_are_told_nothing_about_reports_and_cannot_reach_hq(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     rid = _report(store)
@@ -154,13 +162,40 @@ def test_a_new_install_hunts_nothing_until_told_and_start_reruns_a_finished_targ
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "lib.rs").write_text("pub fn transfer(from: u8, to: u8, n: i64) -> i64 {\n    n\n}\n", encoding="utf-8")
     added = hq.add_target(store, tmp_cfg, repo, "ledger")
-    t = store.get_target(added["target"])
-    assert t["source_path"] == str(repo.resolve()) and t["shared_folder"] == str(tmp_cfg.work_dir / added["target"] / "shared")
+    tid = added["target"]
+    t = store.get_target(tid)
+    assert t["source_path"] == str(repo.resolve()) and t["shared_folder"] == str(tmp_cfg.work_dir / tid / "shared")
     assert hq.snapshot(store, tmp_cfg)["targets"][0]["hunting"] is False
-    store.set_target_status(added["target"], "done")
-    hq.set_hunting(store, tmp_cfg, added["target"], True)
-    assert store.get_target(added["target"])["status"] == "queued"
-    assert hq.read_settings(tmp_cfg)["hunting"] == [added["target"]] and hq.set_limit(tmp_cfg, 99)["settings"]["max_parallel"] == hq.MAX_PARALLEL
+    detail_before = hq.target_detail(store, tid, tmp_cfg)
+    assert detail_before["hq_paused"] is True and detail_before["hunting"] is False
+
+    store.set_target_status(tid, "done")
+    started = hq.set_hunting(store, tmp_cfg, tid, True)
+    assert started["resumed"] is True
+    assert started["settings"]["paused"] is False
+    assert started["settings"]["hunting"] == [tid]
+    assert store.get_target(tid)["status"] == "queued"
+    assert hq.read_settings(tmp_cfg)["paused"] is False
+    assert hq.read_settings(tmp_cfg)["hunting"] == [tid]
+    assert hq.set_limit(tmp_cfg, 99)["settings"]["max_parallel"] == hq.MAX_PARALLEL
+
+    # Starting again when HQ is already resumed reports resumed=False.
+    started_again = hq.set_hunting(store, tmp_cfg, tid, True)
+    assert started_again["resumed"] is False
+    detail_active = hq.target_detail(store, tid, tmp_cfg)
+    assert detail_active["hq_paused"] is False and detail_active["hunting"] is True
+
+    # Resting a single target removes only that target and leaves global pause unchanged.
+    rested = hq.set_hunting(store, tmp_cfg, tid, False)
+    assert rested["resumed"] is False
+    assert rested["settings"]["paused"] is False
+    assert rested["settings"]["hunting"] == []
+    detail_resting = hq.target_detail(store, tid, tmp_cfg)
+    assert detail_resting["hq_paused"] is False and detail_resting["hunting"] is False
+
+    # Pausing HQ globally is reflected in target_detail.
+    hq.set_paused(tmp_cfg, True)
+    assert hq.target_detail(store, tid, tmp_cfg)["hq_paused"] is True
 
 
 def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -235,6 +270,90 @@ def test_hq_plugin_covers_all_runtime_roles_poll_error_banner_and_stderr_json() 
     assert "parsed.error" in src
 
 
+def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_web_deep", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_web_deep"),
+        title="Unauthenticated billing invoice export",
+        locations=["GET /api/v1/invoices/export"],
+        shipped_version="live",
+        attacker_story="unauthenticated caller exports tenant invoices",
+    )
+    store.set_candidate_status(cid, "held")
+
+    snap = hq.snapshot(store, tmp_cfg)
+    (target_row,) = [t for t in snap["targets"] if t["id"] == tid]
+    assert target_row["queue"]["held"] == 1
+    assert snap["week"]["held"] == 1
+    assert snap["week"]["open"] == 0
+    assert snap["week"]["candidates"] == 1
+
+    td = hq.target_detail(store, tid)
+    assert td["candidates"][0]["status"] == "held"
+    assert td["candidates"][0]["stage"] == "held for operator review"
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    parts_luau = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+    target_luau = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    running_luau = (plugin_dir / "running.luau").read_text(encoding="utf-8")
+
+    # Every backend role emitted by snapshot() (all hq.ROLES except scout_sub) must appear in init.luau's role order.
+    for role_key, role_label in hq.ROLES.items():
+        if role_key == "scout_sub":
+            continue
+        assert f'"{role_label}"' in init_luau, f"hq-plugin/init.luau missing role {role_label!r} ({role_key})"
+    assert 'P.count(#agents, "agent")' in init_luau
+    assert "table.sort(extra)" in init_luau
+
+    # Held state must be wired across M.STATES, segment(), target stage color, week_card(), and running.luau.
+    reported_idx = parts_luau.index('{ key = "reported", one = "reported" }')
+    held_idx = parts_luau.index('{ key = "held", one = "held" }')
+    tiebreak_idx = parts_luau.index('{ key = "tiebreak", one = "with agent 4" }')
+    assert reported_idx < held_idx < tiebreak_idx
+    assert "held = M.STUCK" in parts_luau
+    assert 'st == "held" or st == "unproved"' in target_luau
+    assert "held = w.held or 0" in init_luau
+    assert '{ w.held or 0, "held" }' in init_luau
+    assert 'week("held")' in running_luau
+    assert '"Held for operator review"' in running_luau
+
+
+def test_hq_projects_web_runtime_events_surface_and_surface_aware_final_look(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+    import re
+
+    from tests.seed import seed_web_target
+
+    src = Path(__file__).resolve().parents[2] / "src" / "hackbot"
+    emitted = set()
+    for f in (src / "runtime" / "orchestrator.py", src / "variants" / "relay.py", src / "cli.py"):
+        emitted |= set(re.findall(r'append_event\(\s*"([a-z0-9_]+)"', f.read_text(encoding="utf-8")))
+    web_events = {
+        "web_proxy_dead", "target_gone_410", "hunter_steered", "safety_refusal", "transient_retry", "frontier_restarted",
+        "run_ended_stuck", "outbox_error", "orchestrator_error", "relay_wave_started", "relay_wrapup_nudge", "web_coverage_gateway_down",
+    }
+    assert web_events <= emitted, sorted(web_events - emitted)
+    assert web_events <= set(hq._EVENTS)
+
+    _prog, tid = seed_web_target(store)
+    tmp_cfg.events_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with tmp_cfg.events_log_path.open("a", encoding="utf-8") as fh:
+        for kind in sorted(web_events):
+            fh.write(json.dumps({"ts": "2026-12-10T10:00:00Z", "kind": kind, "target_id": tid}) + "\n")
+    acts = hq.activity(store, tmp_cfg, limit=50)
+    assert {a["title"] for a in acts} == {hq._EVENTS[k][1] for k in web_events}
+
+    (row,) = [t for t in hq.snapshot(store, tmp_cfg)["targets"] if t["id"] == tid]
+    assert row["surface"] == "web"
+    assert hq._final_reviewer(store.get_target(tid)) == "Final Gate"
+    assert hq._final_reviewer(None) == "Agent 4"
+
+
 def test_hq_waiting_surfaces_browser_a_and_b_handoffs_and_completes_them(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     import json
     import subprocess
@@ -299,3 +418,156 @@ def test_hq_waiting_surfaces_browser_a_and_b_handoffs_and_completes_them(store: 
     # Waiting queue is now clear of both handoffs
     snap_after = hq.snapshot(store, tmp_cfg)
     assert not [w for w in snap_after["waiting"] if w["kind"] in ("captcha", "handoff")]
+
+
+def test_hq_plugin_paused_banner_offers_resume_all_before_other_holds() -> None:
+    """With HQ paused and targets set to hunt, the held() banner says so first and its action is `hq resume`."""
+    init_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "init.luau").read_text(encoding="utf-8")
+    held = init_luau[init_luau.index("local function held(): string") :]
+    held = held[: held.index("\n\tend\n")]
+    paused_at = held.index("if d.settings.paused and #d.settings.hunting > 0 then")
+    assert paused_at < held.index("#d.cooling > 0")
+    assert "All hunting is paused|" in held
+    banner = init_luau[init_luau.index("ui.presence(held, function(h: string): Node") :]
+    banner = banner[: banner.index("end, { w_full = true })")]
+    resume = banner[banner.index("if hq_paused") :]
+    assert 'label = "Resume all"' in resume.split("elseif stopped", 1)[0]
+    assert 'act("pause", { "hq", "resume" })' in resume.split("elseif stopped", 1)[0]
+
+
+def test_hq_snapshot_emits_persistent_code_git_readiness_warning_until_commit(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import subprocess
+
+    repo = tmp_path / "plain-code"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+    added = hq.add_target(store, tmp_cfg, repo, "plain-code")
+    assert "warning" in added and "No git repository" in added["warning"]
+
+    snap = hq.snapshot(store, tmp_cfg)
+    (row,) = [t for t in snap["targets"] if t["id"] == added["target"]]
+    assert row["warning"] and "No git repository" in row["warning"]
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    snap_init = hq.snapshot(store, tmp_cfg)
+    (row_init,) = [t for t in snap_init["targets"] if t["id"] == added["target"]]
+    assert row_init["warning"] and "no commits" in row_init["warning"].lower()
+
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
+
+    snap_ready = hq.snapshot(store, tmp_cfg)
+    (row_ready,) = [t for t in snap_ready["targets"] if t["id"] == added["target"]]
+    assert row_ready["warning"] is None
+
+
+def test_hq_snapshot_emits_web_anti_ai_readiness_warnings_and_catalog_flow(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    from hackbot.surfaces.web import intake
+
+    def fake_fetcher(plat: str, _url: str) -> list[dict]:
+        if plat == "yeswehack":
+            return [
+                {
+                    "slug": "acme-allowed",
+                    "name": "Acme Allowed",
+                    "max_bounty": 5000,
+                    "policy": "AI tools are allowed for testing.",
+                    "targets": {"in_scope": ["https://app.acme.example"]},
+                },
+                {
+                    "slug": "acme-restricted",
+                    "name": "Acme Restricted",
+                    "max_bounty": 3000,
+                    "policy": "Researchers must disclose AI usage in reports.",
+                    "targets": {"in_scope": ["https://labs.acme.example"]},
+                },
+                {
+                    "slug": "acme-unknown",
+                    "name": "Acme Unknown",
+                    "max_bounty": 1000,
+                    "policy": "Standard bug bounty scope.",
+                    "targets": {"in_scope": ["https://pay.acme.example"]},
+                },
+                {
+                    "slug": "acme-prohibited",
+                    "name": "Acme Prohibited",
+                    "max_bounty": 2000,
+                    "policy": "AI generated reports are strictly prohibited.",
+                    "targets": {"in_scope": ["https://legacy.acme.example"]},
+                },
+            ]
+        return []
+
+    synced = intake.sync_catalog(tmp_cfg, fetcher=fake_fetcher, platforms=("yeswehack",))
+    assert synced["ok"] is True
+
+    search = intake.search_catalog(tmp_cfg, query="acme", platform="yeswehack", bounty_only=True)
+    assert search["ok"] is True and search["stale"] is False
+    by_handle = {p["handle"]: p for p in search["programs"]}
+    assert by_handle["acme-allowed"]["anti_ai_status"] == "allowed"
+    assert by_handle["acme-restricted"]["anti_ai_status"] == "restricted"
+    assert by_handle["acme-unknown"]["anti_ai_status"] == "unknown"
+    assert by_handle["acme-prohibited"]["anti_ai_status"] == "prohibited"
+
+    res_allowed = hq.add_web_target(store, tmp_cfg, from_catalog="acme-allowed", platform="yeswehack")
+    assert "warnings" not in res_allowed
+
+    res_restricted = hq.add_web_target(store, tmp_cfg, from_catalog="acme-restricted", platform="yeswehack")
+    assert any("anti_ai_status=restricted" in w for w in res_restricted["warnings"])
+
+    res_unknown = hq.add_web_target(store, tmp_cfg, from_catalog="acme-unknown", platform="yeswehack")
+    assert any("anti_ai_status=unknown" in w for w in res_unknown["warnings"])
+
+    with pytest.raises(ValueError, match="prohibits AI"):
+        hq.add_web_target(store, tmp_cfg, from_catalog="acme-prohibited", platform="yeswehack")
+
+    snap = hq.snapshot(store, tmp_cfg)
+    rows = {t["id"]: t for t in snap["targets"]}
+    assert rows["tgt_acme-allowed"]["warning"] is None
+    assert rows["tgt_acme-restricted"]["warning"] and "restricted" in rows["tgt_acme-restricted"]["warning"]
+    assert rows["tgt_acme-unknown"]["warning"] and "unknown" in rows["tgt_acme-unknown"]["warning"]
+
+    # Host-only enforcement for hb intake search/sync
+    client = hb.HbClient(config=tmp_cfg)
+    client.cap_token = "hb_worker"
+    for argv in (["intake", "sync"], ["intake", "search"]):
+        with pytest.raises(hb.HbError, match="host"):
+            hb.dispatch(hb.build_parser().parse_args(argv), client, tmp_cfg)
+
+
+
+def test_catalog_picker_rows_carry_policy_evidence_and_adds_show_every_warning(tmp_cfg: HackbotConfig) -> None:
+    from hackbot.surfaces.web import intake
+
+    def fetcher(plat: str, _url: str) -> list[dict]:
+        return [
+            {
+                "slug": "acme-restricted",
+                "name": "Acme Restricted",
+                "max_bounty": 3000,
+                "url": "https://yeswehack.com/programs/acme-restricted",
+                "policy": "Researchers must disclose AI usage in reports.",
+                "targets": {"in_scope": ["https://labs.acme.example"]},
+            }
+        ] if plat == "yeswehack" else []
+
+    intake.sync_catalog(tmp_cfg, fetcher=fetcher, platforms=("yeswehack",))
+    (row,) = intake.search_catalog(tmp_cfg, query="acme", platform="yeswehack")["programs"]
+    assert row["anti_ai_status"] == "restricted"
+    assert row["anti_ai_hits"], row
+    assert row["url"] == "https://yeswehack.com/programs/acme-restricted"
+
+    plugin = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin / "init.luau").read_text(encoding="utf-8")
+    on_added = init_luau[init_luau.index("local function on_added(d: any)") :]
+    on_added = on_added[: on_added.index("\n\tend\n")]
+    assert "d.warnings" in on_added and "d.warning" in on_added
+    add_luau = (plugin / "add_target.luau").read_text(encoding="utf-8")
+    assert "p.anti_ai_hits" in add_luau and "p.url" in add_luau

@@ -6,7 +6,7 @@ and `agent-browser` with `HTTP_PROXY` / `HTTPS_PROXY` + `SSL_CERT_FILE` pointing
 
 Transparently enforces all 5 security & integrity invariants on every HTTP, HTTPS (`CONNECT`),
 redirect hop, and WebSocket upgrade:
-1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash)` (blocks out-of-scope hosts/paths
+1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash, anti_ai_status=...)` (blocks out-of-scope hosts/paths
    AND self-lockout paths like `/logout*` with HTTP 403 JSON).
 2. Per-host `<= 0.8 RPS` pacing + `RateAndWafGuard` 900s WAF freeze (returns HTTP 429 + Retry-After).
 3. Auto-injected `programs.required_headers_json` (e.g. `X-YesWeHack`) + optional `X-HB-Actor`
@@ -20,6 +20,7 @@ redirect hop, and WebSocket upgrade:
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import contextlib
 import datetime as dt
@@ -55,11 +56,14 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from websockets.exceptions import PayloadTooBig, ProtocolError as WsProtocolError
+from websockets.frames import Frame as WsFrame, Opcode as WsOpcode
 
-from hackbot.core.models import Observation
+from hackbot.core.models import Observation, is_anti_ai_eligible
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import canonical_path_shape, new_ulid, safe_json_loads, sha256_text, utc_now_iso
-from hackbot.surfaces.web.browse import _verify_host_public
+from hackbot.core.net import verify_resolved_host_public
+from hackbot.surfaces.web.dns_pin import create_pinned_async_transport, pinned_dns_context
 from hackbot.surfaces.web.scope import ScopeChecker
 
 if TYPE_CHECKING:
@@ -478,6 +482,128 @@ async def _read_http_request(reader: asyncio.StreamReader) -> tuple[str, str, st
     return method, target, version, headers, body
 
 
+def _is_websocket_upgrade(method: str, headers: list[tuple[str, str]]) -> bool:
+    """True when an HTTP/1.1 request is a valid RFC 6455 WebSocket upgrade handshake."""
+    if method.upper() != "GET":
+        return False
+    has_ws_upgrade = False
+    has_conn_upgrade = False
+    for k, v in headers:
+        low = k.lower()
+        if low == "upgrade" and "websocket" in v.lower():
+            has_ws_upgrade = True
+        elif low == "connection" and "upgrade" in v.lower():
+            has_conn_upgrade = True
+    return has_ws_upgrade and has_conn_upgrade
+
+
+async def _read_http_response_head(
+    reader: asyncio.StreamReader,
+    *,
+    timeout_s: float = 15.0,
+) -> tuple[str, int, str, list[tuple[str, str]]] | None:
+    """Read an HTTP/1.1 response status line and headers up to CRLFCRLF."""
+    try:
+        header_block = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_s)
+    except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+        return None
+    lines = header_block.decode("iso-8859-1", errors="replace").split("\r\n")
+    if not lines or not lines[0].strip():
+        return None
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        return None
+    version = parts[0].strip()
+    status = int(parts[1])
+    reason = parts[2].strip() if len(parts) > 2 else ""
+    headers: list[tuple[str, str]] = []
+    for line in lines[1:]:
+        if not line:
+            continue
+        k, sep, v = line.partition(":")
+        if not sep:
+            continue
+        headers.append((k.strip(), v.strip()))
+    return version, status, reason, headers
+
+
+async def _read_ws_frame(
+    reader: asyncio.StreamReader,
+    *,
+    mask: bool,
+    max_size: int = _MAX_BODY_BYTES,
+    timeout_s: float = 30.0,
+) -> WsFrame | None:
+    """Parse one RFC 6455 WebSocket frame from an asyncio StreamReader using `websockets.frames.Frame.parse`."""
+
+    def _read_exact(n: int) -> Any:
+        data = yield n
+        return data
+
+    gen = WsFrame.parse(_read_exact, mask=mask, max_size=max_size)
+    try:
+        needed = next(gen)
+        while True:
+            chunk = await asyncio.wait_for(reader.readexactly(needed), timeout=timeout_s)
+            needed = gen.send(chunk)
+    except StopIteration as done:
+        return done.value
+    except (
+        asyncio.IncompleteReadError,
+        ConnectionError,
+        EOFError,
+        asyncio.TimeoutError,
+        PayloadTooBig,
+        WsProtocolError,
+    ):
+        return None
+
+
+async def _peek_first_byte(transport: asyncio.BaseTransport, *, timeout_s: float = 15.0) -> bytes:
+    """Peek 1 byte from a paused asyncio TCP transport without consuming it from the kernel buffer."""
+    sock = transport.get_extra_info("socket")
+    if sock is None:
+        return b"\x16"
+    fd = sock.fileno()
+    if fd < 0:
+        return b""
+    dup_fd = os.dup(fd)
+    peek_sock = socket.socket(fileno=dup_fd)
+    peek_sock.setblocking(False)
+    loop = asyncio.get_running_loop()
+    try:
+        try:
+            return peek_sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            pass
+        except OSError:
+            return b""
+
+        fut: asyncio.Future[bytes] = loop.create_future()
+
+        def _on_readable() -> None:
+            if fut.done():
+                return
+            try:
+                fut.set_result(peek_sock.recv(1, socket.MSG_PEEK))
+            except BlockingIOError:
+                return
+            except OSError:
+                fut.set_result(b"")
+
+        loop.add_reader(dup_fd, _on_readable)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return b""
+        finally:
+            with contextlib.suppress(Exception):
+                loop.remove_reader(dup_fd)
+    finally:
+        with contextlib.suppress(OSError):
+            peek_sock.close()
+
+
 def _build_json_response(status: int, reason: str, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> bytes:
     raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
     hdrs = [
@@ -536,19 +662,23 @@ class WebScopeProxy:
         host: str = "127.0.0.1",
         port: int = 0,
         allow_local_fixture_scope: bool = False,
-        dns_resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        dns_resolver: Callable[..., list[Any]] | None = None,
         upstream_verify_tls: bool = True,
+        run_id: str | None = None,
+        stream_idle_timeout_s: float = 30.0,
     ) -> None:
         from hackbot.gateway.server import RateAndWafGuard
 
         self.store = store
         self.cfg = cfg
         self.target_id = target_id
+        self.run_id = run_id
         self.host = host
         self.requested_port = port
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self.upstream_verify_tls = upstream_verify_tls
+        self.stream_idle_timeout_s = max(0.05, float(stream_idle_timeout_s))
 
         t = store.get_target(target_id)
         if t is None:
@@ -563,6 +693,7 @@ class WebScopeProxy:
         self.checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
+            anti_ai_status=str(p["anti_ai_status"]),
             allow_local_fixture=allow_local_fixture_scope,
         )
         self.required_headers: dict[str, str] = dict(safe_json_loads(self.program.get("required_headers_json"), {}) or {})
@@ -601,7 +732,12 @@ class WebScopeProxy:
 
     async def start(self) -> dict[str, Any]:
         self._client = httpx.AsyncClient(
-            verify=self.upstream_verify_tls,
+            transport=create_pinned_async_transport(
+                verify=self.upstream_verify_tls,
+                trust_env=False,
+                allow_local_fixture_scope=self.allow_local_fixture_scope,
+                dns_resolver=self.dns_resolver,
+            ),
             follow_redirects=False,
             timeout=httpx.Timeout(self.cfg.http_timeout_seconds),
             cookies=_NoOpCookieJar(),
@@ -649,41 +785,70 @@ class WebScopeProxy:
         if was_running:
             log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
 
-    def _check_scope_and_ssrf(self, url: str, host_only: bool = False) -> tuple[bool, str]:
+    def _check_scope_and_resolve(self, url: str, host_only: bool = False) -> tuple[bool, str, list[str]]:
+        if not self.allow_local_fixture_scope:
+            prog = self.store.get_program(str(self.target["program_id"]))
+            cur_status = str(prog["anti_ai_status"]).strip().lower() if prog else "unknown"
+            self.checker.anti_ai_status = cur_status
+            if not is_anti_ai_eligible(cur_status):
+                self.store.append_event(
+                    "anti_ai_denied",
+                    {
+                        "target_id": self.target_id,
+                        "url": url,
+                        "anti_ai_status": cur_status,
+                        "via": "proxy",
+                    },
+                )
+                return False, f"anti_ai_denied: program anti_ai_status={cur_status!r} blocks active traffic (run `hb hq verify-policy {self.target_id} --status allowed|restricted`)", []
         if host_only:
             dec = self.checker.check_host((urlparse(url).hostname or "").lower())
         else:
             dec = self.checker.check_url(url)
         if not dec.allowed:
             self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
-            return False, f"scope_denied: {dec.reason}"
+            return False, f"scope_denied: {dec.reason}", []
         if not self.allow_local_fixture_scope:
             try:
-                _verify_host_public(url, resolver=self.dns_resolver)
+                ips = verify_resolved_host_public(url, resolver=self.dns_resolver)
             except Exception as exc:
                 self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
-                return False, f"ssrf_denied: {exc}"
-        return True, "ok"
+                return False, f"ssrf_denied: {exc}", []
+            return True, "ok", ips
+        return True, "ok", []
+
+    def _check_scope_and_ssrf(self, url: str, host_only: bool = False) -> tuple[bool, str]:
+        ok, err, _ips = self._check_scope_and_resolve(url, host_only=host_only)
+        return ok, err
 
     def _merge_actor_and_required_headers(
         self,
         incoming: list[tuple[str, str]],
+        *,
+        preserve_ws_headers: bool = False,
     ) -> tuple[dict[str, str], str, str | None]:
         """Strip hop-by-hop + `X-HB-Actor`, merge stored actor session if requested, and enforce safe-harbor headers."""
         actor = "direct"
         out: dict[str, str] = {}
         for k, v in incoming:
             low = k.lower()
-            if low in _HOP_BY_HOP or low == "host" or low == "content-length":
+            if low == "host" or low == "content-length":
+                continue
+            if low in _HOP_BY_HOP:
+                if preserve_ws_headers and low in ("connection", "upgrade"):
+                    out[k] = v
                 continue
             if low == "x-hb-actor":
                 actor = v.strip() or "direct"
                 continue
+            if low == "x-hb-run-id":
+                continue
             if low == "accept-encoding":
-                out["Accept-Encoding"] = _normalize_accept_encoding(v)
+                if not preserve_ws_headers:
+                    out["Accept-Encoding"] = _normalize_accept_encoding(v)
                 continue
             out[k] = v
-        if not any(k.lower() == "accept-encoding" for k in out):
+        if not preserve_ws_headers and not any(k.lower() == "accept-encoding" for k in out):
             out["Accept-Encoding"] = _SUPPORTED_ACCEPT_ENCODING
 
         # Explicit unauthenticated actor: strip any ambient auth/cookie headers.
@@ -834,6 +999,35 @@ class WebScopeProxy:
         except Exception:
             pass
 
+    def _resolve_request_run_id(self, incoming: list[tuple[str, str]]) -> str | None:
+        for k, v in incoming:
+            if k.lower() == "x-hb-run-id":
+                cand = v.strip()
+                if cand:
+                    try:
+                        row = self.store.conn.execute(
+                            "SELECT run_id FROM runs WHERE run_id = ? AND target_id = ?",
+                            (cand, self.target_id),
+                        ).fetchone()
+                        if row is not None:
+                            return str(row["run_id"])
+                    except Exception:
+                        pass
+                    return None
+        if self.run_id:
+            return self.run_id
+        try:
+            rows = self.store.conn.execute(
+                "SELECT run_id FROM runs WHERE target_id = ? AND status = 'running' "
+                "AND role IN ('cartographer', 'web_broad', 'web_deep', 'chainer')",
+                (self.target_id,),
+            ).fetchall()
+            if len(rows) == 1:
+                return str(rows[0]["run_id"])
+        except Exception:
+            pass
+        return None
+
     def _persist_flow(
         self,
         *,
@@ -846,37 +1040,87 @@ class WebScopeProxy:
         resp_headers: dict[str, str],
         resp_body: bytes,
         auth_override: bool = False,
+        run_id: str | None = None,
+        flow_id: str | None = None,
+        extra_flow_fields: dict[str, Any] | None = None,
     ) -> tuple[str, list[str], dict[str, list[str]] | None]:
-        flow_id = new_ulid("flow_")
+        flow_id = flow_id or new_ulid("flow_")
         self.cfg.flows_dir.mkdir(parents=True, exist_ok=True)
         fpath = self.cfg.flows_dir / f"{flow_id}.json.gz"
-        body_text = resp_body.decode("utf-8", errors="replace")
-        req_text = req_body.decode("utf-8", errors="replace") if req_body else None
-        ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
-        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
-            gz.write(
-                json.dumps(
-                    {
-                        "actor": actor,
-                        "via": "web_proxy",
-                        "url": url,
-                        "method": method,
-                        "status": status,
-                        "content_type": ct,
-                        "request_headers": req_headers,
-                        "request_body": req_text,
-                        "response_headers": resp_headers,
-                        "response_body": body_text,
-                    },
-                    ensure_ascii=True,
-                )
-            )
-        pu = urlparse(url)
         from hackbot.surfaces.web import ops as web_ops
 
+        def _maybe_b64(raw: bytes, content_type: str) -> str | None:
+            if not raw:
+                return None
+            if b"\x00" in raw or web_ops.is_binary_response(content_type, raw):
+                return base64.b64encode(raw).decode("ascii")
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return base64.b64encode(raw).decode("ascii")
+            return None
+
+        body_text = resp_body.decode("utf-8", errors="replace")
+        req_text = req_body.decode("utf-8", errors="replace") if req_body else None
+        req_ct = str(req_headers.get("content-type") or req_headers.get("Content-Type") or "")
+        ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "")
+        req_b64 = _maybe_b64(req_body, req_ct)
+        resp_b64 = _maybe_b64(resp_body, ct)
+        flow_doc: dict[str, Any] = {
+            "actor": actor,
+            "via": "web_proxy",
+            "url": url,
+            "method": method,
+            "status": status,
+            "content_type": ct,
+            "request_headers": req_headers,
+            "request_body": req_text,
+            "response_headers": resp_headers,
+            "response_body": body_text,
+        }
+        if req_b64 is not None:
+            flow_doc["request_body_b64"] = req_b64
+        if resp_b64 is not None:
+            flow_doc["response_body_b64"] = resp_b64
+        if extra_flow_fields:
+            flow_doc.update(extra_flow_fields)
+        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+            gz.write(json.dumps(flow_doc, ensure_ascii=True))
+        pu = urlparse(url)
         is_binary = web_ops.is_binary_response(ct, resp_body)
-        auto_ids = [] if is_binary else web_ops.extract_auto_ids(status, body_text, ct)
+        resp_artifacts = [] if is_binary else web_ops.extract_response_artifacts(status, resp_headers, body_text, ct)
+        auto_ids = [a for a in resp_artifacts if a["artifact_class"] == "dataflow_id"]
         markers = [] if is_binary else (web_ops.extract_high_signal_markers(body_text) if 200 <= status < 600 else [])
+        body_hash = sha256_text(body_text)[:16]
+        auto_sigs = web_ops.compute_auto_signals(
+            self.store,
+            target_id=self.target_id,
+            actor=actor,
+            method=method,
+            url=url,
+            req_headers=req_headers,
+            status=status,
+            resp_headers=resp_headers,
+            resp_body=body_text,
+            body_hash=body_hash,
+        )
+        for sig in auto_sigs:
+            if sig == "CSWSH_ORIGIN_ACCEPTED" or sig.startswith("CANARY_LEAK:"):
+                if sig not in markers:
+                    markers.append(sig)
+        if not is_binary:
+            for csig in web_ops.compute_cache_signals(
+                actor=actor,
+                method=method,
+                url=url,
+                req_headers=req_headers,
+                status=status,
+                resp_headers=resp_headers,
+                resp_body=body_text,
+            ):
+                if csig not in markers:
+                    markers.append(csig)
+        cache_hdrs = web_ops.extract_cache_headers(resp_headers) if web_ops.has_caching_evidence(resp_headers) else {}
         delta: dict[str, list[str]] | None = None
         req_path = pu.path or "/"
         if not is_binary and method.upper() == "GET" and 200 <= status < 300 and body_text.strip():
@@ -896,6 +1140,8 @@ class WebScopeProxy:
             entities_obj["auth_override"] = True
         if markers:
             entities_obj["signals"] = markers
+        if cache_hdrs:
+            entities_obj["cache_headers"] = cache_hdrs
         if delta:
             entities_obj["delta"] = delta
         obs = Observation(
@@ -908,11 +1154,12 @@ class WebScopeProxy:
             path_shape=canonical_path_shape(pu.path or "/"),
             status=status,
             content_type=ct,
-            body_hash=sha256_text(body_text)[:16],
+            body_hash=body_hash,
             body_len=len(resp_body),
             entities_json=json.dumps(entities_obj, ensure_ascii=True),
             flow_file_ref=str(fpath),
             scope_status="in_scope",
+            run_id=run_id,
         )
         self.store.insert_observation(obs)
         # Passively harvest resource IDs returned in named authenticated 2xx JSON responses into `actor_objects`
@@ -949,6 +1196,7 @@ class WebScopeProxy:
                         self.store.insert_actor_object(
                             ActorObject(
                                 obj_id=new_ulid("obj_"),
+                                program_id=str(self.program["program_id"]),
                                 target_id=self.target_id,
                                 actor=actor,
                                 entity_type=entity_hint,
@@ -963,7 +1211,7 @@ class WebScopeProxy:
                         added_here += 1
             except Exception:
                 pass
-        # Passively stitch ID-chained multi-step workflows from native proxy traffic (Add-On A).
+        # Passively stitch cross-actor dataflow provenance DAGs from native proxy traffic (Add-On A).
         if method in ("POST", "PUT", "PATCH", "DELETE") and 200 <= status < 400:
             try:
                 from hackbot.surfaces.web import workflow as wf_mod
@@ -976,6 +1224,11 @@ class WebScopeProxy:
                     status=status,
                     url=url,
                     request_body=req_text,
+                    flow_id=flow_id,
+                    path_shape=obs.path_shape,
+                    request_headers=req_headers,
+                    resp_headers=resp_headers,
+                    auto_ids=resp_artifacts,
                 )
             except Exception:
                 pass
@@ -988,9 +1241,27 @@ class WebScopeProxy:
         url: str,
         headers: list[tuple[str, str]],
         body: bytes,
+        *,
+        pre_resolved_pin: tuple[str, int, list[str]] | None = None,
     ) -> bool:
         """Enforce all 5 invariants and forward one HTTP/HTTPS request. Returns True to keep connection alive."""
-        ok, err = self._check_scope_and_ssrf(url)
+        pu = urlparse(url)
+        host = (pu.hostname or "").lower().rstrip(".")
+        port = pu.port or (443 if pu.scheme == "https" else 80)
+        if (
+            pre_resolved_pin is not None
+            and pre_resolved_pin[0] == host
+            and pre_resolved_pin[1] == port
+            and pre_resolved_pin[2]
+        ):
+            dec = self.checker.check_url(url)
+            if not dec.allowed:
+                self.store.append_event("scope_denied", {"target_id": self.target_id, "url": url, "reason": dec.reason, "via": "proxy"})
+                ok, err, pinned_ips = False, f"scope_denied: {dec.reason}", []
+            else:
+                ok, err, pinned_ips = True, "ok", list(pre_resolved_pin[2])
+        else:
+            ok, err, pinned_ips = self._check_scope_and_resolve(url)
         if not ok:
             writer.write(
                 _build_json_response(
@@ -1003,8 +1274,6 @@ class WebScopeProxy:
             await writer.drain()
             return False
 
-        pu = urlparse(url)
-        host = (pu.hostname or "").lower()
         path_shape = canonical_path_shape(pu.path or "/")
         frozen = self.guard.frozen_remaining(host)
         if frozen > 0:
@@ -1069,13 +1338,88 @@ class WebScopeProxy:
             return False
 
         assert self._client is not None
+        stream_timeout = httpx.Timeout(
+            connect=self.cfg.http_timeout_seconds,
+            read=max(self.cfg.http_timeout_seconds, self.stream_idle_timeout_s),
+            write=self.cfg.http_timeout_seconds,
+            pool=self.cfg.http_timeout_seconds,
+        )
+        pin_map = {(host, port): pinned_ips} if pinned_ips else None
         try:
-            resp = await self._client.request(
-                method,
-                url,
-                headers=fwd_headers,
-                content=body if body else None,
-            )
+            with pinned_dns_context(pin_map):
+                async with self._client.stream(
+                    method,
+                    url,
+                    headers=fwd_headers,
+                    content=body if body else None,
+                    timeout=stream_timeout,
+                ) as resp:
+                    status = int(resp.status_code)
+                    ct_lower = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" in ct_lower:
+                        flow_id = new_ulid("flow_")
+                        sse_out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
+                        resp_hdrs: dict[str, str] = {}
+                        for k, v in resp.headers.multi_items():
+                            low = k.lower()
+                            if low in _HOP_BY_HOP or low in ("content-length", "content-encoding"):
+                                continue
+                            sse_out_lines.append(f"{k}: {v}")
+                            resp_hdrs[k] = v
+                        sse_out_lines.append(f"X-HB-Flow-Id: {flow_id}")
+                        if stripped_unauth_auth:
+                            sse_out_lines.append("X-HB-Note: stripped_manual_auth_for_unauth_actor")
+                        sse_out_lines.append("Transfer-Encoding: chunked")
+                        sse_out_lines.append("Connection: close")
+                        writer.write(("\r\n".join(sse_out_lines) + "\r\n\r\n").encode("iso-8859-1"))
+                        await writer.drain()
+
+                        captured_chunks: list[bytes] = []
+                        captured_len = 0
+                        ait = resp.aiter_bytes().__aiter__()
+                        try:
+                            while True:
+                                try:
+                                    chunk = await asyncio.wait_for(ait.__anext__(), timeout=self.stream_idle_timeout_s)
+                                except (StopAsyncIteration, asyncio.TimeoutError):
+                                    break
+                                if not chunk:
+                                    continue
+                                if captured_len < _MAX_BODY_BYTES:
+                                    remain = _MAX_BODY_BYTES - captured_len
+                                    captured_chunks.append(chunk[:remain])
+                                    captured_len += min(len(chunk), remain)
+                                try:
+                                    writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                                    await writer.drain()
+                                except (ConnectionError, BrokenPipeError, asyncio.CancelledError):
+                                    break
+                        finally:
+                            with contextlib.suppress(ConnectionError, BrokenPipeError, OSError):
+                                writer.write(b"0\r\n\r\n")
+                                await writer.drain()
+
+                        sse_body = b"".join(captured_chunks)[:_MAX_BODY_BYTES]
+                        if actor.startswith("auth_") and 200 <= status < 300:
+                            self._auto_register_inferred_actor(actor, fwd_headers)
+                        self._persist_flow(
+                            actor=actor,
+                            method=method,
+                            url=url,
+                            req_headers=fwd_headers,
+                            req_body=body,
+                            status=status,
+                            resp_headers=resp_hdrs,
+                            resp_body=sse_body,
+                            auth_override=has_auth_override,
+                            run_id=self._resolve_request_run_id(headers),
+                            flow_id=flow_id,
+                        )
+                        return False
+
+                    raw_content = await resp.aread()
+                    resp_headers_obj = resp.headers
+                    reason_phrase = resp.reason_phrase or "OK"
         except Exception as exc:
             err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             log.warning("upstream_error target=%s method=%s url=%s error=%s", self.target_id, method, url, err_detail)
@@ -1083,17 +1427,16 @@ class WebScopeProxy:
             await writer.drain()
             return False
 
-        orig_ce = resp.headers.get("content-encoding", "").strip()
-        resp_body, decoded_ok = _ensure_decoded_body(resp.content[:_MAX_BODY_BYTES], orig_ce)
-        resp_hdrs: dict[str, str] = {}
-        for k, v in resp.headers.items():
+        orig_ce = resp_headers_obj.get("content-encoding", "").strip()
+        resp_body, decoded_ok = _ensure_decoded_body(raw_content[:_MAX_BODY_BYTES], orig_ce)
+        resp_hdrs = {}
+        for k, v in resp_headers_obj.items():
             low = k.lower()
             if decoded_ok and low in ("content-encoding", "transfer-encoding"):
                 continue
             resp_hdrs[k] = v
         if orig_ce and decoded_ok:
             resp_hdrs["X-HB-Upstream-Content-Encoding"] = orig_ce
-        status = int(resp.status_code)
 
         # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=2 distinct 429 paths in 60s)
         from hackbot.gateway.server import classify_rate_or_waf
@@ -1103,7 +1446,7 @@ class WebScopeProxy:
             self.guard.trigger_waf_freeze(host)
             self.store.append_event("waf_freeze", {"target_id": self.target_id, "host": host, "status": status, "via": "proxy"})
         elif rate_waf == "endpoint_429":
-            ra_raw = resp.headers.get("retry-after", "").strip()
+            ra_raw = resp_headers_obj.get("retry-after", "").strip()
             ep_cooldown = 60.0
             if ra_raw.isdigit():
                 ep_cooldown = max(1.0, min(60.0, float(int(ra_raw))))
@@ -1115,7 +1458,7 @@ class WebScopeProxy:
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
         # so multi-auth realms and manual JWT probes never brick a valid stored session.
         if not has_auth_override and actor not in ("direct", "unauth") and not actor.startswith("auth_"):
-            loc = resp.headers.get("location", "")
+            loc = resp_headers_obj.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:
                 prior_ok = self.store.conn.execute(
@@ -1135,6 +1478,7 @@ class WebScopeProxy:
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
+        req_run_id = self._resolve_request_run_id(headers)
         flow_id, markers, delta = self._persist_flow(
             actor=actor,
             method=method,
@@ -1145,6 +1489,7 @@ class WebScopeProxy:
             resp_headers=resp_hdrs,
             resp_body=resp_body,
             auth_override=has_auth_override,
+            run_id=req_run_id,
         )
 
         # Build clean HTTP/1.1 response back to caller, stamping immutable X-HB-Flow-Id, high-signal markers & semantic deltas!
@@ -1182,13 +1527,13 @@ class WebScopeProxy:
                     self._repeat_err_window.pop(k, None)
             if len(dq) >= 25:
                 extra_out.append(("X-HB-Advisory", f"repeated_4xx_body; count={len(dq)}; gate_unchanged"))
-        if status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-            next_url = urljoin(url, resp.headers["location"])
+        if status in (301, 302, 303, 307, 308) and resp_headers_obj.get("location"):
+            next_url = urljoin(url, resp_headers_obj["location"])
             if not self.checker.check_url(next_url).allowed:
                 extra_out.append(("X-HB-Redirect-Out-Of-Scope", next_url))
 
-        out_lines = [f"HTTP/1.1 {status} {resp.reason_phrase or 'OK'}"]
-        for k, v in resp.headers.multi_items():
+        out_lines = [f"HTTP/1.1 {status} {reason_phrase}"]
+        for k, v in resp_headers_obj.multi_items():
             low = k.lower()
             if low in _HOP_BY_HOP or low == "content-length":
                 continue
@@ -1207,6 +1552,312 @@ class WebScopeProxy:
         await writer.drain()
         return True
 
+    async def _forward_websocket(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        url: str,
+        headers: list[tuple[str, str]],
+        *,
+        is_tls_upstream: bool,
+        pre_resolved_pin: tuple[str, int, list[str]] | None = None,
+    ) -> None:
+        """Enforce scope/SSRF/RPS/WAF/actor/safe-harbor guards, dial upstream, and relay RFC 6455 frames."""
+        pu = urlparse(url)
+        ws_scheme = "wss" if is_tls_upstream else "ws"
+        host = (pu.hostname or "").lower()
+        port = pu.port or (443 if is_tls_upstream else 80)
+        default_port = 443 if is_tls_upstream else 80
+        authority = f"{host}:{port}" if port != default_port else host
+        path_and_query = (pu.path or "/") + (f"?{pu.query}" if pu.query else "")
+        ws_url = f"{ws_scheme}://{authority}{path_and_query}"
+
+        ws_ips: list[str] = []
+        if (
+            pre_resolved_pin is not None
+            and pre_resolved_pin[0] == host.lower().rstrip(".")
+            and pre_resolved_pin[1] == port
+        ):
+            dec = self.checker.check_url(ws_url)
+            if not dec.allowed:
+                self.store.append_event("scope_denied", {"target_id": self.target_id, "url": ws_url, "reason": dec.reason, "via": "proxy"})
+                ok, err = False, f"scope_denied: {dec.reason}"
+            else:
+                ok, err, ws_ips = True, "ok", list(pre_resolved_pin[2])
+        else:
+            ok, err, ws_ips = self._check_scope_and_resolve(ws_url)
+        if not ok:
+            writer.write(
+                _build_json_response(
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error": err, "url": ws_url},
+                    extra_headers={"X-HB-Proxy-Error": str(err)},
+                )
+            )
+            await writer.drain()
+            return
+
+        path_shape = canonical_path_shape(pu.path or "/")
+        frozen = self.guard.frozen_remaining(host)
+        if frozen > 0:
+            writer.write(
+                _build_json_response(
+                    429,
+                    "Too Many Requests",
+                    {"ok": False, "error": f"waf_frozen ({frozen}s remaining)", "retry_after_s": frozen},
+                    extra_headers={
+                        "Retry-After": str(int(frozen)),
+                        "X-HB-Proxy-Error": f"waf_frozen ({frozen}s remaining)",
+                    },
+                )
+            )
+            await writer.drain()
+            return
+
+        is_local = host in ("127.0.0.1", "localhost", "::1")
+        if not is_local:
+            for _ in range(30):
+                allowed, reason, wait_s = self.guard.check_and_consume(host, self.program_max_rps, path_shape=path_shape)
+                if allowed:
+                    break
+                if reason in ("waf_frozen", "endpoint_rate_limited"):
+                    writer.write(
+                        _build_json_response(
+                            429,
+                            "Too Many Requests",
+                            {"ok": False, "error": f"{reason} ({wait_s}s remaining)", "retry_after_s": wait_s},
+                            extra_headers={
+                                "Retry-After": str(max(1, int(wait_s))),
+                                "X-HB-Proxy-Error": f"{reason} ({wait_s}s remaining)",
+                            },
+                        )
+                    )
+                    await writer.drain()
+                    return
+                await asyncio.sleep(min(max(wait_s, 0.05), 1.5))
+
+        fwd_headers, actor, sess_err = self._merge_actor_and_required_headers(headers, preserve_ws_headers=True)
+        has_auth_override = (
+            actor not in ("direct", "unauth")
+            and not actor.startswith("auth_")
+            and any(k.lower() == "authorization" for k, _ in headers)
+        )
+        if sess_err:
+            err_status = 400 if sess_err.startswith("invalid_actor") else 401
+            err_reason = "Bad Request" if err_status == 400 else "Unauthorized"
+            writer.write(
+                _build_json_response(
+                    err_status,
+                    err_reason,
+                    {"ok": False, "error": sess_err},
+                    extra_headers={"X-HB-Proxy-Error": str(sess_err)},
+                )
+            )
+            await writer.drain()
+            return
+
+        up_ssl: ssl.SSLContext | None = None
+        if is_tls_upstream:
+            if self.upstream_verify_tls:
+                up_ssl = ssl.create_default_context()
+            else:
+                up_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                up_ssl.check_hostname = False
+                up_ssl.verify_mode = ssl.CERT_NONE
+
+        dial_host = ws_ips[0] if ws_ips else host
+        try:
+            up_reader, up_writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    dial_host,
+                    port,
+                    ssl=up_ssl,
+                    server_hostname=host if up_ssl is not None else None,
+                ),
+                timeout=self.cfg.http_timeout_seconds,
+            )
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            log.warning("ws_upstream_error target=%s url=%s error=%s", self.target_id, ws_url, err_detail)
+            writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": f"upstream_error: {err_detail}"}))
+            await writer.drain()
+            return
+
+        try:
+            req_lines = [f"GET {path_and_query} HTTP/1.1", f"Host: {authority}"]
+            for k, v in fwd_headers.items():
+                # Strip permessage-deflate negotiation so relayed RFC 6455 frames remain uncompressed & inspectable.
+                if k.lower() == "sec-websocket-extensions":
+                    continue
+                req_lines.append(f"{k}: {v}")
+            up_writer.write(("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1"))
+            await up_writer.drain()
+
+            head = await _read_http_response_head(up_reader, timeout_s=self.cfg.http_timeout_seconds)
+            if head is None:
+                writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": "upstream_ws_handshake_eof"}))
+                await writer.drain()
+                return
+            _ver, status, reason, resp_hdr_list = head
+            resp_hdrs: dict[str, str] = {k: v for k, v in resp_hdr_list}
+            flow_id = new_ulid("flow_")
+
+            if status != 101:
+                cl = 0
+                for k, v in resp_hdr_list:
+                    if k.lower() == "content-length" and v.isdigit():
+                        cl = min(_MAX_BODY_BYTES, int(v))
+                        break
+                err_body = b""
+                if cl > 0:
+                    with contextlib.suppress(Exception):
+                        err_body = await asyncio.wait_for(up_reader.readexactly(cl), timeout=5.0)
+                self._persist_flow(
+                    actor=actor,
+                    method="GET",
+                    url=ws_url,
+                    req_headers=fwd_headers,
+                    req_body=b"",
+                    status=status,
+                    resp_headers=resp_hdrs,
+                    resp_body=err_body,
+                    auth_override=has_auth_override,
+                    run_id=self._resolve_request_run_id(headers),
+                    flow_id=flow_id,
+                )
+                out_lines = [f"HTTP/1.1 {status} {reason or 'Error'}"]
+                for k, v in resp_hdr_list:
+                    if k.lower() == "content-length":
+                        continue
+                    out_lines.append(f"{k}: {v}")
+                out_lines.append(f"X-HB-Flow-Id: {flow_id}")
+                out_lines.append(f"Content-Length: {len(err_body)}")
+                out_lines.append("Connection: close")
+                writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + err_body)
+                await writer.drain()
+                return
+
+            if actor.startswith("auth_"):
+                self._auto_register_inferred_actor(actor, fwd_headers)
+
+            # Relay 101 Switching Protocols response with immutable X-HB-Flow-Id
+            out_lines = [f"HTTP/1.1 101 {reason or 'Switching Protocols'}"]
+            for k, v in resp_hdr_list:
+                out_lines.append(f"{k}: {v}")
+            out_lines.append(f"X-HB-Flow-Id: {flow_id}")
+            writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1"))
+            await writer.drain()
+
+            frames: list[dict[str, Any]] = []
+            transcript_lines: list[str] = []
+            captured_bytes = 0
+
+            def _record_frame(direction: str, frame: WsFrame) -> None:
+                nonlocal captured_bytes
+                opcode_name = frame.opcode.name.lower()
+                raw_data = bytes(frame.data)
+                entry: dict[str, Any] = {
+                    "direction": direction,
+                    "opcode": opcode_name,
+                    "fin": bool(frame.fin),
+                    "size": len(raw_data),
+                    "ts": utc_now_iso(),
+                }
+                if frame.opcode == WsOpcode.TEXT:
+                    txt = raw_data.decode("utf-8", errors="replace")
+                    if captured_bytes + len(raw_data) <= _MAX_BODY_BYTES:
+                        entry["data"] = txt
+                        transcript_lines.append(txt)
+                        captured_bytes += len(raw_data)
+                    else:
+                        entry["truncated"] = True
+                elif frame.opcode == WsOpcode.BINARY:
+                    b64 = base64.b64encode(raw_data).decode("ascii")
+                    if captured_bytes + len(b64) <= _MAX_BODY_BYTES:
+                        entry["data_b64"] = b64
+                        transcript_lines.append(f"[binary:{len(raw_data)}b] {b64}")
+                        captured_bytes += len(b64)
+                    else:
+                        entry["truncated"] = True
+                elif frame.opcode == WsOpcode.CONT:
+                    txt = raw_data.decode("utf-8", errors="replace")
+                    if captured_bytes + len(raw_data) <= _MAX_BODY_BYTES:
+                        entry["data"] = txt
+                        transcript_lines.append(txt)
+                        captured_bytes += len(raw_data)
+                elif frame.opcode == WsOpcode.CLOSE and len(raw_data) >= 2:
+                    entry["code"] = int.from_bytes(raw_data[:2], "big")
+                    if len(raw_data) > 2:
+                        entry["reason"] = raw_data[2:].decode("utf-8", errors="replace")
+                if len(frames) < 4096:
+                    frames.append(entry)
+
+            async def _pump(
+                src: asyncio.StreamReader,
+                dst: asyncio.StreamWriter,
+                *,
+                direction: str,
+                in_mask: bool,
+                out_mask: bool,
+            ) -> None:
+                while True:
+                    frame = await _read_ws_frame(src, mask=in_mask, timeout_s=self.stream_idle_timeout_s)
+                    if frame is None:
+                        break
+                    _record_frame(direction, frame)
+                    try:
+                        dst.write(frame.serialize(mask=out_mask))
+                        await dst.drain()
+                    except (ConnectionError, BrokenPipeError, OSError):
+                        break
+                    if frame.opcode == WsOpcode.CLOSE:
+                        break
+
+            c2s = asyncio.create_task(
+                _pump(reader, up_writer, direction="c2s", in_mask=True, out_mask=True)
+            )
+            s2c = asyncio.create_task(
+                _pump(up_reader, writer, direction="s2c", in_mask=False, out_mask=False)
+            )
+            try:
+                done, pending = await asyncio.wait({c2s, s2c}, return_when=asyncio.FIRST_COMPLETED)
+                if pending:
+                    # Allow brief grace window for peer close-handshake frame before cancelling.
+                    await asyncio.wait(pending, timeout=0.5)
+            finally:
+                # Also runs when this handler itself is cancelled (proxy stop): never orphan a pump holding sockets.
+                for task in (c2s, s2c):
+                    if not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+            for task in done:
+                with contextlib.suppress(Exception):
+                    task.result()
+
+            if not any(k.lower() == "content-type" for k in resp_hdrs):
+                resp_hdrs["Content-Type"] = "application/websocket"
+            transcript_bytes = "\n".join(transcript_lines).encode("utf-8", errors="replace")[:_MAX_BODY_BYTES]
+            self._persist_flow(
+                actor=actor,
+                method="GET",
+                url=ws_url,
+                req_headers=fwd_headers,
+                req_body=b"",
+                status=101,
+                resp_headers=resp_hdrs,
+                resp_body=transcript_bytes,
+                auth_override=has_auth_override,
+                run_id=self._resolve_request_run_id(headers),
+                flow_id=flow_id,
+                extra_flow_fields={"ws_frames": frames},
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                up_writer.close()
+                await up_writer.wait_closed()
+
     async def _handle_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str) -> None:
         host, sep, port_str = target.rpartition(":")
         if not sep:
@@ -1214,8 +1865,9 @@ class WebScopeProxy:
         else:
             host = host.strip("[]")
             port = int(port_str) if port_str.isdigit() else 443
-        probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
-        ok, err = self._check_scope_and_ssrf(probe_url, host_only=True)
+        host_fmt = f"[{host}]" if ":" in host else host
+        probe_url = f"https://{host_fmt}:{port}/" if port != 443 else f"https://{host_fmt}/"
+        ok, err, connect_ips = self._check_scope_and_resolve(probe_url, host_only=True)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
             await writer.drain()
@@ -1233,36 +1885,63 @@ class WebScopeProxy:
             await writer.drain()
             return
 
+        transport = writer.transport
+        transport.pause_reading()
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await writer.drain()
 
-        # Upgrade client connection to TLS with our dynamically minted leaf cert for `host`
-        ssl_ctx = self.ca.ssl_context_for_host(host)
-        loop = asyncio.get_running_loop()
-        transport = writer.transport
-        protocol = transport.get_protocol()
-        try:
-            new_transport = await loop.start_tls(transport, protocol, ssl_ctx, server_side=True)
-        except Exception as exc:
-            log.warning("proxy_tls_handshake_failed target=%s host=%s error=%s", self.target_id, host, exc)
+        # Peek the first byte inside the CONNECT tunnel to distinguish TLS (0x16) from
+        # plaintext HTTP/1.1 (e.g. Python `websockets` sending `ws://` through HTTP CONNECT).
+        first_byte = await _peek_first_byte(transport, timeout_s=self.cfg.http_timeout_seconds)
+        transport.resume_reading()
+        if not first_byte:
             return
-        # Python's StreamReaderProtocol only suppresses the SSLProtocol `eof_received()` warning when
-        # `_over_ssl` is True; `loop.start_tls()` does not flip it after upgrading a plain TCP stream.
-        if hasattr(protocol, "_over_ssl"):
-            protocol._over_ssl = True  # type: ignore[attr-defined]
-        writer._transport = new_transport  # type: ignore[attr-defined]
-        reader._transport = new_transport  # type: ignore[attr-defined]
 
-        # Serve HTTP/1.1 requests inside the decrypted TLS tunnel
-        scheme = "https"
-        authority = f"{host}:{port}" if port != 443 else host
+        is_tls = first_byte == b"\x16"
+        if is_tls:
+            # Upgrade client connection to TLS with our dynamically minted leaf cert for `host`
+            ssl_ctx = self.ca.ssl_context_for_host(host)
+            loop = asyncio.get_running_loop()
+            protocol = transport.get_protocol()
+            try:
+                new_transport = await loop.start_tls(transport, protocol, ssl_ctx, server_side=True)
+            except Exception as exc:
+                log.warning("proxy_tls_handshake_failed target=%s host=%s error=%s", self.target_id, host, exc)
+                return
+            # Python's StreamReaderProtocol only suppresses the SSLProtocol `eof_received()` warning when
+            # `_over_ssl` is True; `loop.start_tls()` does not flip it after upgrading a plain TCP stream.
+            if hasattr(protocol, "_over_ssl"):
+                protocol._over_ssl = True  # type: ignore[attr-defined]
+            writer._transport = new_transport  # type: ignore[attr-defined]
+            reader._transport = new_transport  # type: ignore[attr-defined]
+
+        # Serve HTTP/1.1 (and WebSocket Upgrade) requests inside the tunnel
+        scheme = "https" if is_tls else "http"
+        default_port = 443 if is_tls else 80
+        authority = f"{host_fmt}:{port}" if port != default_port else host_fmt
+        connect_pin: tuple[str, int, list[str]] | None = (
+            (host.lower().rstrip("."), port, connect_ips) if connect_ips else None
+        )
         while True:
             req = await _read_http_request(reader)
             if req is None:
                 break
             method, path_or_url, _ver, headers, body = req
             full_url = path_or_url if "://" in path_or_url else f"{scheme}://{authority}{path_or_url if path_or_url.startswith('/') else '/' + path_or_url}"
-            keep = await self._forward_http(writer, method, full_url, headers, body)
+            if _is_websocket_upgrade(method, headers):
+                await self._forward_websocket(
+                    reader, writer, full_url, headers, is_tls_upstream=is_tls, pre_resolved_pin=connect_pin
+                )
+                break
+            keep = await self._forward_http(
+                writer,
+                method,
+                full_url,
+                headers,
+                body,
+                pre_resolved_pin=connect_pin,
+            )
+            connect_pin = None
             if not keep:
                 break
 
@@ -1285,6 +1964,10 @@ class WebScopeProxy:
                         await writer.drain()
                         break
                     full_url = f"http://{host_hdr}{target if target.startswith('/') else '/' + target}"
+                if _is_websocket_upgrade(method, headers):
+                    is_tls = full_url.lower().startswith(("https://", "wss://"))
+                    await self._forward_websocket(reader, writer, full_url, headers, is_tls_upstream=is_tls)
+                    break
                 keep = await self._forward_http(writer, method, full_url, headers, body)
                 if not keep:
                     break

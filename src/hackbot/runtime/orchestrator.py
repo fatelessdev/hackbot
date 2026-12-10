@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.config import HackbotConfig
-from hackbot.core.paths import notes_path, work_path
+from hackbot.core.models import is_anti_ai_eligible
+from hackbot.core.paths import notes_path, safe_write_text, work_path
 from hackbot.core.store import HuntStore
-from hackbot.core.util import parse_iso_ts, safe_json_loads, utc_now_iso
+from hackbot.core.util import parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 from hackbot.gateway.server import send_discord_webhook
 from hackbot.runtime import gate, hq
 from hackbot.runtime.pipeline import ROLE_NUMBER, Pipeline
@@ -243,10 +244,11 @@ class Orchestrator:
                     int(run["unattended_count"] or 0),
                     _ts(str(run["unattended_at"])) if run["unattended_at"] else 0.0,
                 )
-            if run["watchdog_state_json"]:
-                parsed = safe_json_loads(str(run["watchdog_state_json"]), {})
-                if isinstance(parsed, dict):
-                    self._web_watchdog_state[rid] = parsed
+            raw_wd = run["watchdog_state_json"] if "watchdog_state_json" in run.keys() else None
+            if raw_wd:
+                parsed_wd = safe_json_loads(str(raw_wd), {})
+                if isinstance(parsed_wd, dict) and parsed_wd:
+                    self._web_watchdog_state[rid] = parsed_wd
 
     # ------------------------------------------------------------ loop
     async def run_forever(self, interval_s: float = 10.0) -> None:
@@ -351,6 +353,25 @@ class Orchestrator:
                 continue
             surface = str(t["surface_type"])
             if surface in WEB_SURFACES:
+                if not getattr(self.cfg, "allow_local_fixture_scope", False):
+                    prog = self.store.get_program(str(t["program_id"]))
+                    anti_ai = str(prog["anti_ai_status"]).strip().lower() if prog is not None else "unknown"
+                    if not is_anti_ai_eligible(anti_ai):
+                        self.store.append_event(
+                            "anti_ai_denied",
+                            {
+                                "target_id": tid,
+                                "program_id": str(t["program_id"]),
+                                "anti_ai_status": anti_ai,
+                                "via": "orchestrator",
+                            },
+                        )
+                        self._pause(
+                            tid,
+                            f"anti_ai_denied: program anti_ai_status={anti_ai!r}; "
+                            f"run `hb hq verify-policy {tid} --status allowed|restricted`",
+                        )
+                        continue
                 if active >= self.max_parallel:
                     return
                 active += 1
@@ -358,12 +379,7 @@ class Orchestrator:
                 if getattr(self.cfg, "web_proxy_enabled", False) and tid not in self._web_proxies:
                     await self._start_web_proxy(tid)
                 self.store.set_target_status(tid, "scouting")
-                web_pipe = load_surface_module("web", "pipeline")
-                if hasattr(web_pipe, "start_web_target"):
-                    web_pipe.start_web_target(self, tid)
-                else:
-                    # §3.7 #6: Lazy stage-gated spawning — spawn ONLY Stage 0 cartographer at T+0.
-                    self.new_run(tid, "cartographer")
+                load_surface_module("web", "pipeline").start_web_target(self, tid)
                 self.store.append_event("target_started", {"target_id": tid, "surface_type": surface})
                 await self.flush()
                 continue
@@ -375,8 +391,19 @@ class Orchestrator:
                 continue
             if active >= self.max_parallel:
                 return
+            prep = self.launcher.prepare(tid)
+            if isinstance(prep, dict) and prep.get("skipped"):
+                self.store.set_target_status(tid, "done")
+                self.store.append_event(
+                    "target_skipped_unchanged",
+                    {
+                        "target_id": tid,
+                        "commit_shas": prep.get("commit_shas", {}),
+                        "reason": prep.get("reason", "unchanged"),
+                    },
+                )
+                continue
             active += 1
-            self.launcher.prepare(tid)
             for role in ("scout_lead", "prover", "checker"):
                 self.new_run(tid, role)
             self.store.set_target_status(tid, "scouting")
@@ -400,9 +427,10 @@ class Orchestrator:
         *,
         replacing: Any = None,
         model_override: tuple[str, str] | None = None,
+        wave: int = 1,
     ) -> Any:
         harness, model = model_override if model_override is not None else self.model_for(target_id, role, replacing=replacing)
-        run, token = self.launcher.new_run(target_id, role, harness, model)
+        run, token = self.launcher.new_run(target_id, role, harness, model, wave=wave)
         self.tokens[str(run["run_id"])] = token
         self.outbox.append(("start", str(run["run_id"]), ""))
         return run
@@ -426,6 +454,11 @@ class Orchestrator:
         self.outbox.append(("send", rid, text))
         end = turn_end(self.sessions.get(str(run["chat_id"]))) if run["chat_id"] else None
         self.sent_after[rid] = end[0] if end else None
+
+    def steer(self, run: Any, text: str) -> None:
+        """Enqueue a non-blocking mid-turn steer command for a busy run."""
+        rid = str(run["run_id"])
+        self.outbox.append(("steer", rid, text))
 
     async def flush(self) -> None:
         """§3.7 #3: Non-blocking flush — defer failed outbox items to `retry_next_tick` so one flaky chat never stalls others."""
@@ -459,6 +492,10 @@ class Orchestrator:
                             queued_at=now_iso,
                         )
                         self.send_failures.pop(key, None)
+                elif kind == "steer":
+                    run = self.store.get_run(key)
+                    if run is not None and run["chat_id"]:
+                        await self.ipc.command(str(run["chat_id"]), {"kind": "steer", "prompt": text})
                 elif kind == "end":
                     await self._end(key)
             except Exception as exc:
@@ -495,6 +532,7 @@ class Orchestrator:
             return
         self.launcher.forget_token(run)
         if run["chat_id"] and busy(self.sessions.get(str(run["chat_id"]))):
+            self.own_interrupt.add(run_id)
             with contextlib.suppress(Exception):
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
@@ -862,7 +900,7 @@ class Orchestrator:
     def _droid_session_slug_dir(self, run: Any) -> Path | None:
         """Return `~/.factory/sessions/<cwd-slug>` for *run*'s notes directory when it exists on disk."""
         try:
-            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]))
+            npath = notes_path(self.cfg, str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"]))
             slug = str(npath).replace("/", "-")
             cand = self.cfg.droid_sessions_dir / slug
             return cand if cand.is_dir() else None
@@ -898,7 +936,7 @@ class Orchestrator:
                     break
 
         # 2. Live Zeron `WatchChats` lookup (`chat["harnessSessionId"]`) for non-airgap or early-turn runs.
-        if not resolved and run["chat_id"] and hasattr(self.ipc, "list_chats"):
+        if not resolved and run["chat_id"]:
             chat_id = str(run["chat_id"])
             with contextlib.suppress(Exception):
                 chats = await self.ipc.list_chats()
@@ -913,24 +951,6 @@ class Orchestrator:
             self.store.set_run_session(rid, session_id=resolved)
         return resolved
 
-    def _droid_session_context_tokens(self, run: Any, *, session_id: str | None = None) -> int:
-        """Read latest context fill (`inputTokens + cacheReadTokens`) from Droid's session `.settings.json`."""
-        sess_id = str(session_id or run["session_id"] or "").strip()
-        if not sess_id:
-            return 0
-        try:
-            slug_dir = self._droid_session_slug_dir(run)
-            direct = (slug_dir / f"{sess_id}.settings.json") if slug_dir is not None else None
-            candidates = [direct] if (direct is not None and direct.is_file()) else list(self.cfg.droid_sessions_dir.rglob(f"{sess_id}.settings.json"))
-            for sf in candidates:
-                data = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
-                last = data.get("lastCallTokenUsage") or {}
-                if isinstance(last, dict):
-                    return int(last.get("inputTokens") or 0) + int(last.get("cacheReadTokens") or 0)
-        except Exception:
-            pass
-        return 0
-
     async def _maybe_steer_web_hunter(self, run: Any, now: float) -> None:
         """Behavioral mid-turn steer & multi-path 410 dead-target breaker for busy live web hunters."""
         rid = str(run["run_id"])
@@ -942,7 +962,7 @@ class Orchestrator:
         try:
             watchdog = load_surface_module("web", "watchdog")
             state = self._web_watchdog_state.setdefault(rid, {})
-            before_json = json.dumps(state, sort_keys=True, default=str)
+            before_json = safe_json_dumps(state)
 
             # Always resolve & persist Droid's async session_id (`harnessSessionId` / `.settings.json`) for live telemetry.
             await self._ensure_run_session_id(run)
@@ -951,7 +971,7 @@ class Orchestrator:
             gone = watchdog.is_target_gone_410(self.store, tid, now=now)
             if gone is not None and not state.get("gone_410_paused"):
                 state["gone_410_paused"] = True
-                self.store.update_run_sync(rid, watchdog_state_json=json.dumps(state, sort_keys=True, default=str))
+                self.store.set_run_watchdog_state(rid, state)
                 paths_str = ", ".join(gone["distinct_paths"][:4])
                 self._pause(tid, f"target_gone_410: {gone['consecutive_410']} consecutive HTTP 410 Gone across {paths_str}")
                 self.store.append_event("target_gone_410", {"run_id": rid, "target_id": tid, "role": role, **gone})
@@ -966,20 +986,46 @@ class Orchestrator:
                 return
 
             decision = watchdog.evaluate_web_hunter_steer(self.store, self.cfg, run, now=now, state=state)
-            after_json = json.dumps(state, sort_keys=True, default=str)
-            if after_json != before_json:
-                self.store.update_run_sync(rid, watchdog_state_json=after_json)
-            if decision is None:
+            if decision is not None:
+                trigger, prompt = decision
+                self.store.set_run_watchdog_state(rid, state)
+                await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
+                self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
+                self.store.append_event(
+                    "hunter_steered",
+                    {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
+                )
+                log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
                 return
-            trigger, prompt = decision
 
-            await self.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
-            self.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
-            self.store.append_event(
-                "hunter_steered",
-                {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
-            )
-            log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
+            handoff_note = watchdog.should_escalate_unrecovered_fixation(self.store, run, now=now, state=state)
+            if safe_json_dumps(state) != before_json:
+                self.store.set_run_watchdog_state(rid, state)
+            if handoff_note is not None:
+                state["escalated"] = True
+                self.store.set_run_watchdog_state(rid, state)
+                t_row = self.store.get_target(tid)
+                if t_row is not None and t_row["shared_folder"]:
+                    with contextlib.suppress(OSError):
+                        sf = Path(str(t_row["shared_folder"]))
+                        sf.mkdir(parents=True, exist_ok=True)
+                        safe_write_text(sf, "watchdog-handoff.md", handoff_note + "\n")
+                self.store.append_event(
+                    "watchdog_escalated",
+                    {
+                        "run_id": rid,
+                        "target_id": tid,
+                        "role": role,
+                        "steer_count": int(state.get("steer_count") or 0),
+                        "consecutive_unrecovered_steers": int(state.get("consecutive_unrecovered_steers") or 0),
+                    },
+                )
+                log.warning("watchdog_escalated target=%s run=%s role=%s — rotating session", tid, rid, role)
+                await self.replace(
+                    run,
+                    f"exhausted {int(state.get('consecutive_unrecovered_steers') or 0)} unrecovered fixation steers; ruled-out handoff written to watchdog-handoff.md",
+                )
+                return
         except Exception as exc:
             log.warning("hunter_steer_failed run=%s error=%s", rid, exc)
 
@@ -1027,9 +1073,7 @@ class Orchestrator:
                         return
                 txt = assistant_text(frame).strip()
                 if txt:
-                    web_pipe = load_surface_module("web", "pipeline")
-                    if hasattr(web_pipe, "on_web_run_turn_end"):
-                        web_pipe.on_web_run_turn_end(self, run, txt)
+                    load_surface_module("web", "pipeline").on_web_run_turn_end(self, run, txt)
                     return
                 await self.replace(run, "its session went idle without finishing")
                 return
@@ -1047,9 +1091,7 @@ class Orchestrator:
                 self.retry_after.pop(rid, None)
                 self.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
             frame = await self.ipc.snapshot("WatchDocMessages", {"chatId": str(run["chat_id"]), "window": {"limit": 60}})
-            web_pipe = load_surface_module("web", "pipeline")
-            if hasattr(web_pipe, "on_web_run_turn_end"):
-                web_pipe.on_web_run_turn_end(self, run, assistant_text(frame))
+            load_surface_module("web", "pipeline").on_web_run_turn_end(self, run, assistant_text(frame))
             return
         end = turn_end(session)
         if end is not None and self.answered(rid, end) and self.turn_seen.get(rid) != end[0]:
@@ -1115,16 +1157,35 @@ class Orchestrator:
         await self._end(rid)
         if role in FRONTIER_LOCKED_ROLES:
             # §3.7 #5: Frontier no-downgrade lock — restart AT MOST ONCE on own model, then pause with alert!
-            restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
-            if restarts <= 1 and role != "tiebreaker":
-                new = self.new_run(tid, role, replacing=None)
+            if role == "final_gate" and cand is not None:
+                can_restart = self.store.count_frontier_restarts(tid, role, cand_id=int(cand)) < 1
+            else:
+                restarts = len([r for r in self.store.list_runs(target_id=tid, role=role) if r["status"] == "rotated"])
+                can_restart = restarts <= 1 and role != "tiebreaker"
+            if can_restart:
+                new = self.new_run(
+                    tid,
+                    role,
+                    replacing=None,
+                    model_override=(str(run["harness"]), str(run["model_id"])),
+                    wave=int(run["wave"] or 1),
+                )
                 if role == "final_gate" and cand is not None:
                     cand_row = self.store.get_candidate(int(cand))
                     t_row = self.store.get_target(tid)
                     if cand_row is not None and t_row is not None and str(t_row["surface_type"]) in WEB_SURFACES:
-                        web_pipe = load_surface_module("web", "pipeline")
-                        web_pipe.prepare_final_gate_candidate(self.store, self.cfg, tid, cand_row, new)
-                self.store.append_event("frontier_restarted", {"run_id": rid, "by": new["run_id"], "role": role, "model": new["model_id"], "why": why})
+                        self.store.set_current_cand(str(new["run_id"]), int(cand_row["cand_id"]))
+                ev_payload: dict[str, Any] = {
+                    "target_id": tid,
+                    "run_id": rid,
+                    "by": new["run_id"],
+                    "role": role,
+                    "model": new["model_id"],
+                    "why": why,
+                }
+                if cand is not None:
+                    ev_payload["cand_id"] = int(cand)
+                self.store.append_event("frontier_restarted", ev_payload)
                 await self.flush()
                 return
             self.store.append_event("run_ended_stuck", {"run_id": rid, "role": role, "why": why})
@@ -1140,9 +1201,3 @@ class Orchestrator:
         self.store.append_event("run_replaced", {"run_id": rid, "by": new["run_id"], "model": new["model_id"], "why": why})
         self.notifier("Hackbot replaced an agent", {"target_id": tid, "role": role, "why": why, "model": new["model_id"]})
         await self.flush()
-
-async def hq_sidebar(ipc: Any, chat_id: str) -> None:
-    from hackbot.runtime.ipc import assign_session_to_hackbot_hq, ensure_hackbot_hq_section
-
-    await ensure_hackbot_hq_section(ipc)
-    await assign_session_to_hackbot_hq(ipc, chat_id)

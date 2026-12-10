@@ -6,7 +6,7 @@ Materializes a clean browsable local virtual codebase INSIDE `<shared>/site-repo
   - `site-repo/src/{sourcemap-recovered,unbundled,wasm}/`
   - `site-repo/api/{routes.json,graphql-schema.graphql,openapi-inferred.json,protobuf/,flows-by-endpoint/}`
   - `site-repo/ui/{react-tree.json,event-listeners.json,feature-flags.json,webmcp-tools.json}`
-  - `site-repo/evidence-index.json` (summary-first retained index)
+  - `<shared>/evidence-index.json` (canonical summary-first retained index)
 
 Used conditionally by Template 0 / unified Solo (`var-04-solo`): when genuinely large or
 complex client code exists (`should_run_offline_decompile(meta) == True`: WASM,
@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from hackbot.core.paths import SafePathError, safe_copy_file, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import safe_json_loads, utc_now_iso
 from hackbot.surfaces.web import html_forms, js_intel, schema
+from hackbot.surfaces.web.evidence_index import merge_evidence_index
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -81,6 +82,7 @@ def materialize_site_repo(
     if t is None:
         raise KeyError(f"target {target_id} not found")
     p = store.get_program(str(t["program_id"]))
+    program_id = str(p["program_id"]) if p else str(t["program_id"])
     handle = str(p["handle"]) if p else target_id
     shared = Path(str(t["shared_folder"]))
     shared.mkdir(parents=True, exist_ok=True)
@@ -105,6 +107,7 @@ def materialize_site_repo(
 
     unknowns: list[str] = []
     recovered_files: list[str] = []
+    recovered_bundles: set[str] = set()
     unbundled_files: list[str] = []
     wasm_files: list[str] = []
 
@@ -132,19 +135,24 @@ def materialize_site_repo(
                 continue
             try:
                 written = js_intel.unpack_sourcemap(sm_text, src_sm / sm.stem, root=shared)
-                recovered_files.extend(written)
+                if written:
+                    recovered_files.extend(written)
+                    recovered_bundles.add(sm.stem)
             except SafePathError:
                 raise
             except Exception as exc:
                 unknowns.append(f"unparseable source map {sm.name}: {exc}")
 
         # 2. Copy decompiled/unbundled JS & detect obfuscated chunks -> explicit unknowns[]!
+        # Exclude Stage-0 / js_decompile `*-src/` unpacked sourcemap directories so sourcemap
+        # sources are stored ONLY once under `src/sourcemap-recovered/` and never double-counted.
         decompiled = js_dir / "decompiled"
-        search_roots = [decompiled] if (decompiled.is_dir() and not decompiled.is_symlink()) else [js_dir]
-        for root in search_roots:
-            for f in _walk_regular_files(root):
+        if decompiled.is_dir() and not decompiled.is_symlink():
+            for f in _walk_regular_files(decompiled):
+                rel = f.relative_to(decompiled)
+                if any(part.endswith("-src") for part in rel.parts[:-1]):
+                    continue
                 if f.suffix.lower() in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".jsx"):
-                    rel = f.relative_to(root)
                     dest = src_unb / rel
                     try:
                         text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
@@ -160,23 +168,35 @@ def materialize_site_repo(
                     safe_copy_file(shared, f, dest, src_root=shared)
                     wasm_files.append(str(dest))
 
-        # Also copy top-level JS files when `decompiled/` only had sourcemaps
-        for f in sorted(js_dir.glob("*.js")):
+        # Always copy top-level `.js`, `.mjs`, `.cjs`, and `.wasm` assets from `<shared>/js/`
+        # (even when `<shared>/js/decompiled/` exists).
+        for f in sorted(js_dir.iterdir()):
             if f.is_symlink() or not f.is_file():
                 continue
-            dest = src_unb / f.name
-            if dest.is_symlink():
-                raise SafePathError(f"refusing to write through symlink: {dest}")
-            if not dest.exists():
-                try:
-                    text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
-                except SafePathError:
-                    unknowns.append(f"skipped symlinked JS input {f.name}")
-                    continue
-                safe_write_text(shared, dest, text, encoding="utf-8")
-                unbundled_files.append(str(dest))
-                if _OBFUSCATED_RE.search(text):
-                    unknowns.append(f"obfuscated JS chunk detected in {f.name} (static recovery partial)")
+            if f.name in recovered_bundles:
+                continue
+            suf = f.suffix.lower()
+            if suf in (".js", ".mjs", ".cjs"):
+                dest = src_unb / f.name
+                if dest.is_symlink():
+                    raise SafePathError(f"refusing to write through symlink: {dest}")
+                if not dest.exists():
+                    try:
+                        text = safe_read_text(shared, f, encoding="utf-8", errors="replace")
+                    except SafePathError:
+                        unknowns.append(f"skipped symlinked JS input {f.name}")
+                        continue
+                    safe_write_text(shared, dest, text, encoding="utf-8")
+                    unbundled_files.append(str(dest))
+                    if _OBFUSCATED_RE.search(text):
+                        unknowns.append(f"obfuscated JS chunk detected in {f.name} (static recovery partial)")
+            elif f.name.endswith(".wasm.dcmp") or suf == ".wasm":
+                dest = src_wasm / f.name
+                if dest.is_symlink():
+                    raise SafePathError(f"refusing to write through symlink: {dest}")
+                if not dest.exists():
+                    safe_copy_file(shared, f, dest, src_root=shared)
+                    wasm_files.append(str(dest))
 
     # 3. Extract GraphQL schema, routes, and grouped observations into `site-repo/api/`
     gql_ops: list[dict[str, str]] = []
@@ -193,8 +213,17 @@ def materialize_site_repo(
                 seen_gql.add(k)
                 gql_ops.append(op)
 
-    routes = sorted(set(store.read_twin_sidecar(handle, "routes")))
-    hosts = sorted(set(store.read_twin_sidecar(handle, "hosts")))
+    for entry in store.read_twin_sidecar(program_id, "graphql_ops"):
+        parts = str(entry).strip().split(None, 1)
+        if len(parts) == 2:
+            op_type, op_name = parts[0].strip(), parts[1].strip()
+            k = (op_type, op_name)
+            if op_type and op_name and k not in seen_gql:
+                seen_gql.add(k)
+                gql_ops.append({"type": op_type, "name": op_name, "snippet": f"{op_type} {op_name}"})
+
+    routes = sorted(set(store.read_twin_sidecar(program_id, "routes")))
+    hosts = sorted(set(store.read_twin_sidecar(program_id, "hosts")))
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
     for obs in store.list_observations(target_id, limit=500):
         ep = f"{obs['method']} {obs['path_shape']}"
@@ -205,6 +234,10 @@ def materialize_site_repo(
             {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": int(obs["status"]), "host": str(obs["host"])}
         )
     routes = sorted(set(routes))
+    if routes:
+        store.merge_twin_sidecar(program_id, "routes", routes)
+    if gql_ops:
+        store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
     safe_write_text(shared, api_dir / "routes.json", json.dumps({"routes": routes, "count": len(routes)}, indent=2), encoding="utf-8")
     safe_write_text(
         shared,
@@ -259,7 +292,7 @@ def materialize_site_repo(
     if ssr_fallback:
         unknowns.append("Minimal or zero frontend JS bundles recovered; switching to SSR/API-first mode (`shared/site-repo/api/`).")
 
-    sessions = store.conn.execute("SELECT actor_profile FROM sessions WHERE target_id=?", (target_id,)).fetchall()
+    sessions = store.list_sessions(target_id)
     roles = sorted({str(r["actor_profile"]) for r in sessions})
 
     counts = {
@@ -284,15 +317,15 @@ def materialize_site_repo(
     }
     safe_write_text(shared, repo / "manifest.json", json.dumps(manifest, indent=2), encoding="utf-8")
 
-    evidence_index = {
-        "generated_at": utc_now_iso(),
+    evidence_patch = {
+        "target_id": target_id,
+        "hosts": hosts,
         "routes": routes[:100],
         "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
         "whitebox_leads": findings[:100],
         "unknowns": unknowns,
     }
-    safe_write_text(shared, repo / "evidence-index.json", json.dumps(evidence_index, indent=2), encoding="utf-8")
-    safe_write_text(shared, shared / "evidence-index.json", json.dumps(evidence_index, indent=2), encoding="utf-8")
+    merge_evidence_index(shared / "evidence-index.json", evidence_patch, root=shared)
 
     attack_targets_path = write_attack_targets_md(shared, findings, unknowns, ssr_fallback=ssr_fallback)
 
@@ -403,7 +436,7 @@ def build_decompile_first_message(
         + "## Offline 0-RPS Factual Surface Map (`shared/site-repo/`)\n"
         + "- You have **ZERO live HTTP/browser tools** (strict 0 RPS; do NOT run `curl`, `agent-browser`, or `hb oob`). "
         + "Keep this offline index concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
-        + f"- Index `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`, `evidence-index.json`).\n"
+        + f"- Index `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`) and `{shared / 'evidence-index.json'}`.\n"
         + f"- Update `{targets_md}` with a **strictly factual, unranked code & doc inventory**: endpoints, HTTP methods, request/response field names, auth headers, feature flags, GraphQL ops, DOM sinks, and verbatim doc quotes with exact `file:line` citations.\n"
         + "- **DO NOT speculate offline:** NEVER invent milestone/rung numbers (`Rung 1/2/3/4`), NEVER label any lead 'most likely' or 'intended privileged channel', and NEVER prescribe untested copy-paste JSON/header exploit payloads (leave all prioritization and payload construction to live `web_deep`).\n\n"
         + preview

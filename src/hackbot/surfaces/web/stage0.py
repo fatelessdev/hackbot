@@ -19,22 +19,37 @@ SSRF guards + program safe-harbor headers (`programs.required_headers_json`):
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import gzip
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
-from hackbot.core.models import Observation
+from hackbot.core.models import Observation, is_anti_ai_eligible
 from hackbot.core.util import new_ulid, safe_json_loads, sha256_text, utc_now_iso
+from hackbot.gateway import hostexec
 from hackbot.surfaces.web import html_forms, js_intel
-from hackbot.surfaces.web.browse import BrowserABroker, _verify_host_public
+from hackbot.core.net import verify_resolved_host_public
+from hackbot.surfaces.web.browse import BrowserABroker
 from hackbot.surfaces.web.driver import compile_surface_dossier
+from hackbot.surfaces.web.evidence_index import merge_evidence_index
+from hackbot.surfaces.web.proxy import (
+    WebScopeProxy,
+    probe_proxy_url_sync,
+    proxy_env_vars,
+    proxy_state_path,
+    validate_proxy_ca_bundle,
+    validate_proxy_url,
+)
 from hackbot.surfaces.web.scope import ScopeChecker
 
 if TYPE_CHECKING:
@@ -60,6 +75,30 @@ _WELL_KNOWN_PATHS: tuple[str, ...] = (
     "/.well-known/apple-app-site-association",
 )
 _PASSIVE_TIMEOUT_S = 25.0
+_PD_HTTPX_DENY_CIDRS = ",".join(
+    (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+        "::ffff:10.0.0.0/104",
+        "::ffff:100.64.0.0/106",
+        "::ffff:127.0.0.0/104",
+        "::ffff:169.254.0.0/112",
+        "::ffff:172.16.0.0/108",
+        "::ffff:192.168.0.0/112",
+    )
+)
 
 
 def _resolve_bin(configured: str) -> str | None:
@@ -166,15 +205,252 @@ def _persist_http_obs(
     return flow_id
 
 
-def _run_passive_cmd(argv: list[str], *, timeout_s: float = _PASSIVE_TIMEOUT_S) -> list[str]:
+def _run_passive_cmd(
+    argv: list[str],
+    *,
+    timeout_s: float = _PASSIVE_TIMEOUT_S,
+    env: dict[str, str] | None = None,
+) -> list[str]:
     proc = subprocess.run(
         argv,
         capture_output=True,
         text=True,
         timeout=timeout_s,
         check=False,
+        env=env,
     )
     return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+
+
+def _glob_to_re2(raw: str) -> str:
+    """Convert a simple `*`/`?` glob into a Go RE2-safe regex fragment."""
+    parts: list[str] = []
+    for ch in raw:
+        if ch == "*":
+            parts.append(".*")
+        elif ch == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
+
+
+def _scope_entry_to_re2(entry: str) -> str | None:
+    """Convert a `ScopeChecker` include/exclude entry into an anchored RE2 URL regex for `katana`."""
+    e = str(entry or "").strip()
+    if not e:
+        return None
+    port: int | None = None
+    if "://" in e:
+        parsed = urlparse(e)
+        host = (parsed.hostname or "").lower().strip().rstrip(".")
+        port = parsed.port
+        raw_path = parsed.path if parsed.path not in ("", "/") else ""
+    else:
+        host_port, _, rest = e.partition("/")
+        raw_path = f"/{rest}" if rest else ""
+        if ":" in host_port and not host_port.startswith("["):
+            h_part, p_part = host_port.rsplit(":", 1)
+            host = h_part.lower().strip().rstrip(".")
+            port = int(p_part) if p_part.isdigit() else None
+        else:
+            host = host_port.lower().strip().rstrip(".")
+    if not host:
+        return None
+    if host.startswith("*."):
+        host_re = r"(?:[^/]+\.)?" + re.escape(host[2:])
+    elif "*" in host or "?" in host:
+        host_re = _glob_to_re2(host)
+    else:
+        host_re = re.escape(host)
+    port_re = f":{port}" if port is not None else r"(?::\d+)?"
+    if not raw_path:
+        path_re = r"(?:/|$)"
+    elif any(c in raw_path for c in "*?"):
+        path_re = _glob_to_re2(raw_path)
+    else:
+        trimmed = raw_path.rstrip("/") or "/"
+        path_re = re.escape(trimmed) + r"(?:/|$)"
+    return f"(?i)^https?://{host_re}{port_re}{path_re}"
+
+
+def _blocked_path_to_re2(path_pat: str) -> str | None:
+    p = str(path_pat or "").strip()
+    if not p:
+        return None
+    if not p.startswith("/"):
+        p = "/" + p
+    return f"(?i)^https?://[^/]+{_glob_to_re2(p)}"
+
+
+def _katana_scope_args(base: str, checker: ScopeChecker) -> list[str]:
+    """Build explicit pre-request `-fs`, `-cs`, and `-cos` flags for `katana` from `ScopeChecker`."""
+    args: list[str] = ["-fs", "fqdn"]
+    seen_cs: set[str] = set()
+    for inc in checker.include:
+        pat = _scope_entry_to_re2(inc)
+        if pat and pat not in seen_cs:
+            seen_cs.add(pat)
+            args.extend(["-cs", pat])
+    if not seen_cs:
+        base_pat = _scope_entry_to_re2(base)
+        if base_pat:
+            args.extend(["-cs", base_pat])
+
+    seen_cos: set[str] = set()
+    for ex in checker.exclude:
+        pat = _scope_entry_to_re2(ex)
+        if pat and pat not in seen_cos:
+            seen_cos.add(pat)
+            args.extend(["-cos", pat])
+    for bp in checker.blocked_paths:
+        pat = _blocked_path_to_re2(bp)
+        if pat and pat not in seen_cos:
+            seen_cos.add(pat)
+            args.extend(["-cos", pat])
+    return args
+
+
+@contextlib.contextmanager
+def _stage0_katana_proxy(
+    store: "HuntStore",
+    cfg: "HackbotConfig",
+    target_id: str,
+    *,
+    allow_local_fixture_scope: bool,
+) -> Iterator[tuple[str, dict[str, str]]]:
+    """Ensure a live `WebScopeProxy` is available for Stage-0 `katana` requests, reusing an active one if present.
+
+    Reused state comes from the host-owned `<var_dir>/proxies/<target_id>.json` (Stitch PR #10) and is accepted
+    only if `validate_proxy_url` (loopback http) and `validate_proxy_ca_bundle` (host CA dir) both pass."""
+    state_file = proxy_state_path(cfg, target_id)
+    if state_file.is_file() and not state_file.is_symlink():
+        state = safe_json_loads(state_file.read_text(encoding="utf-8", errors="replace"), {})
+        existing_url = str((state or {}).get("proxy_url") or "").strip()
+        existing_ca = str((state or {}).get("ca_bundle") or "").strip()
+        try:
+            if existing_url:
+                validate_proxy_url(existing_url)
+            if existing_ca:
+                existing_ca = str(validate_proxy_ca_bundle(cfg, existing_ca))
+        except ValueError:
+            existing_url = ""
+        if existing_url:
+            ok, _reason = probe_proxy_url_sync(existing_url, timeout_s=1.0)
+            if ok:
+                env = dict(os.environ)
+                env.update(
+                    proxy_env_vars(
+                        existing_url,
+                        existing_ca,
+                        allow_local_fixture_scope=allow_local_fixture_scope,
+                    )
+                )
+                yield existing_url, env
+                return
+
+    proxy = WebScopeProxy(
+        store,
+        cfg,
+        target_id,
+        host="127.0.0.1",
+        port=0,
+        allow_local_fixture_scope=allow_local_fixture_scope,
+    )
+    ready = threading.Event()
+    holder: dict[str, Any] = {}
+    loop = asyncio.new_event_loop()
+
+    def _bg() -> None:
+        asyncio.set_event_loop(loop)
+
+        async def _main() -> None:
+            try:
+                holder["info"] = await proxy.start()
+                holder["stop_evt"] = asyncio.Event()
+            except Exception as exc:
+                holder["error"] = exc
+                ready.set()
+                return
+            ready.set()
+            await holder["stop_evt"].wait()
+            await proxy.stop()
+
+        try:
+            loop.run_until_complete(_main())
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=_bg, daemon=True, name=f"stage0-katana-proxy-{target_id}")
+    thread.start()
+    if not ready.wait(timeout=5.0):
+        raise RuntimeError("timed out starting temporary WebScopeProxy for katana")
+    if "error" in holder:
+        thread.join(timeout=2.0)
+        raise RuntimeError(f"failed to start WebScopeProxy for katana: {holder['error']}")
+
+    try:
+        env = dict(os.environ)
+        env.update(proxy.env())
+        yield proxy.url, env
+    finally:
+        stop_evt = holder.get("stop_evt")
+        if stop_evt is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(stop_evt.set)
+        thread.join(timeout=5.0)
+
+
+def _extra_bin_ro_binds(bin_path: str, cfg: "HackbotConfig") -> list[tuple[str, str]]:
+    """Return read-only file binds for an offline tool binary when it lives outside `/usr` and `cfg.hb_tools_root`."""
+    binds: list[tuple[str, str]] = []
+    tools_root = Path(cfg.hb_tools_root).resolve()
+    candidates: list[Path] = [Path(os.path.abspath(bin_path))]
+    try:
+        resolved = candidates[0].resolve(strict=True)
+        if resolved != candidates[0]:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    seen: set[str] = set()
+    for p in candidates:
+        s = str(p)
+        if s in seen:
+            continue
+        if p.is_relative_to(Path("/usr")) or p.is_relative_to(Path("/bin")) or p.is_relative_to(Path("/lib")) or p.is_relative_to(tools_root):
+            continue
+        seen.add(s)
+        binds.append((s, s))
+    return binds
+
+
+def _run_offline_sandboxed(
+    cfg: "HackbotConfig",
+    tool_argv: list[str],
+    *,
+    ro_binds: list[tuple[str, str]],
+    rw_binds: list[tuple[str, str]] = [],
+    timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run an offline decompiler inside `bwrap --unshare-all --clearenv`; fail closed if `bwrap` is unavailable."""
+    bwrap_path = _resolve_bin(cfg.bwrap_bin)
+    if not bwrap_path:
+        raise RuntimeError(f"bwrap ({cfg.bwrap_bin}) unavailable; refusing unsandboxed offline execution")
+    wrapped, _sandbox_env = hostexec.wrap_offline_argv(
+        cfg,
+        tool_argv,
+        ro_binds=ro_binds,
+        rw_binds=rw_binds,
+    )
+    wrapped[0] = bwrap_path
+    return subprocess.run(
+        wrapped,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+        env=hostexec.host_launch_env(),
+    )
 
 
 def _extract_script_urls(base_url: str, html_text: str) -> list[str]:
@@ -230,6 +506,8 @@ def _probe_hosts_pd_httpx(
     req_headers: dict[str, str],
     rate_limit: int,
     timeout_s: float = 25.0,
+    allow_local_fixture_scope: bool = False,
+    proxy_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
     to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
@@ -252,6 +530,10 @@ def _probe_hosts_pd_httpx(
         "-timeout",
         "8",
     ]
+    if not allow_local_fixture_scope:
+        argv.extend(["-deny", _PD_HTTPX_DENY_CIDRS])
+    if proxy_url:
+        argv.extend(["-http-proxy", proxy_url])
     for hk, hv in req_headers.items():
         argv.extend(["-H", f"{hk}: {hv}"])
     proc = subprocess.run(
@@ -297,8 +579,35 @@ def collect_live_stage0(
     max_js_mirror: int = 30,
 ) -> dict[str, Any]:
     """Run 0-LLM-token deterministic Stage-0 collection into `<shared>/` + SQLite + twin sidecars."""
+    from hackbot.gateway.http_pool import GatewayHttpPool
+
+    with GatewayHttpPool(allow_local_fixture_scope=allow_local_fixture_scope) as http_pool:
+        return _collect_live_stage0_impl(
+            store,
+            cfg,
+            target_id,
+            http_pool=http_pool,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            enable_network=enable_network,
+            max_seed_pages=max_seed_pages,
+            max_well_known=max_well_known,
+            max_js_mirror=max_js_mirror,
+        )
+
+
+def _collect_live_stage0_impl(
+    store: "HuntStore",
+    cfg: "HackbotConfig",
+    target_id: str,
+    *,
+    http_pool: Any,
+    allow_local_fixture_scope: bool = False,
+    enable_network: bool = True,
+    max_seed_pages: int = 3,
+    max_well_known: int = 12,
+    max_js_mirror: int = 30,
+) -> dict[str, Any]:
     from hackbot.core.paths import SafePathError, safe_mkdir, safe_read_text, safe_write_text
-    from hackbot.gateway.server import default_http_transport
 
     t = store.get_target(target_id)
     if t is None:
@@ -308,8 +617,14 @@ def collect_live_stage0(
         raise KeyError(f"program for {target_id} not found")
 
     handle = str(p["handle"])
+    anti_ai_status = str(p["anti_ai_status"]).strip().lower() if p["anti_ai_status"] is not None else "unknown"
     scope = safe_json_loads(p["scope_json"], {})
-    checker = ScopeChecker(scope, str(p["approved_scope_hash"]), allow_local_fixture=allow_local_fixture_scope)
+    checker = ScopeChecker(
+        scope,
+        str(p["approved_scope_hash"]),
+        anti_ai_status=anti_ai_status,
+        allow_local_fixture=allow_local_fixture_scope,
+    )
     req_headers = dict(safe_json_loads(p["required_headers_json"], {}) or {})
     shared = Path(str(t["shared_folder"]))
     shared.mkdir(parents=True, exist_ok=True)
@@ -333,40 +648,42 @@ def collect_live_stage0(
     if os.environ.get("HACKBOT_STAGE0_OFFLINE") == "1":
         enable_network = False
 
+    if enable_network and not is_anti_ai_eligible(anti_ai_status, allow_local_fixture=allow_local_fixture_scope):
+        store.append_event(
+            "anti_ai_denied",
+            {
+                "target_id": target_id,
+                "program_id": str(p["program_id"]),
+                "anti_ai_status": anti_ai_status,
+                "via": "stage0",
+            },
+        )
+        unknowns.append(
+            f"anti_ai_denied: program anti_ai_status={anti_ai_status!r} blocks live Stage-0 collection"
+        )
+        enable_network = False
+
     def _safe_http_get(url: str) -> dict[str, Any] | None:
         if not checker.check_url(url).allowed:
             return None
+        resolved_ips: list[str] | None = None
         if not allow_local_fixture_scope:
             try:
-                _verify_host_public(url)
+                _, _, resolved_ips = http_pool.dns_cache.resolve_url(url, allow_local_fixture_scope=False)
             except Exception as exc:
                 unknowns.append(f"blocked non-public host for {url}: {exc}")
                 return None
         try:
             headers = {"User-Agent": cfg.recon_user_agent, **req_headers}
-            if allow_local_fixture_scope:
-                import urllib.error
-                import urllib.request
-
-                req = urllib.request.Request(url, headers=headers, method="GET")
-                try:
-                    with urllib.request.urlopen(req, timeout=min(cfg.http_timeout_seconds, 12.0)) as resp:
-                        raw = resp.read().decode("utf-8", errors="replace")
-                        return {
-                            "status": int(resp.status),
-                            "headers": dict(resp.headers.items()),
-                            "content_type": str(resp.headers.get("Content-Type") or ""),
-                            "body": raw,
-                        }
-                except urllib.error.HTTPError as err:
-                    raw = err.read().decode("utf-8", errors="replace") if err.fp else ""
-                    return {
-                        "status": int(err.code),
-                        "headers": dict(err.headers.items()) if err.headers else {},
-                        "content_type": str(err.headers.get("Content-Type") or "") if err.headers else "",
-                        "body": raw,
-                    }
-            return default_http_transport("GET", url, headers, None, timeout_s=min(cfg.http_timeout_seconds, 12.0))
+            return http_pool.request(
+                "GET",
+                url,
+                headers,
+                None,
+                timeout_s=min(cfg.http_timeout_seconds, 12.0),
+                resolved_ips=resolved_ips,
+                allow_local_fixture_scope=allow_local_fixture_scope,
+            )
         except Exception as exc:
             unknowns.append(f"http GET {url} failed: {exc}")
             return None
@@ -419,7 +736,7 @@ def collect_live_stage0(
                 continue
             if not allow_local_fixture_scope:
                 try:
-                    _verify_host_public(pu)
+                    verify_resolved_host_public(pu)
                 except Exception:
                     continue
             safe_probe_urls.append(pu)
@@ -427,7 +744,13 @@ def collect_live_stage0(
             is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
             rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
             try:
-                live_hosts = _probe_hosts_pd_httpx(pd_httpx, safe_probe_urls, req_headers=req_headers, rate_limit=rl)
+                live_hosts = _probe_hosts_pd_httpx(
+                    pd_httpx,
+                    safe_probe_urls,
+                    req_headers=req_headers,
+                    rate_limit=rl,
+                    allow_local_fixture_scope=allow_local_fixture_scope,
+                )
                 tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
                 tech_stack = sorted(tech_set)[:40]
                 for row in live_hosts:
@@ -503,46 +826,73 @@ def collect_live_stage0(
                     time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
 
         # 2b. Scoped shallow Katana crawl (depth 2, JS endpoint extraction, RPS-capped, 20s duration cap)
+        # Routed through WebScopeProxy (-proxy) AND constrained with explicit -fs/-cs/-cos flags so
+        # ScopeChecker + verify_resolved_host_public enforce scope, self-lockout, and SSRF BEFORE any request is sent.
         katana = _resolve_bin(cfg.katana_bin)
         if katana and seed_urls:
+            katana_bases: list[str] = []
             for base in seed_urls[:2]:
                 if not checker.check_url(base).allowed:
                     continue
-                is_local = _is_loopback_host(urlparse(base).hostname or "")
-                eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
-                k_argv = [
-                    katana,
-                    "-u",
-                    base,
-                    "-d",
-                    "2",
-                    "-jc",
-                    "-ct",
-                    "15s" if is_local else "20s",
-                    "-timeout",
-                    "8",
-                    "-c",
-                    "4" if is_local else "2",
-                    "-rl",
-                    str(eff_rl),
-                    "-ef",
-                    "png,jpg,jpeg,gif,svg,css,ico,woff,woff2",
-                    "-silent",
-                ]
-                for hk, hv in req_headers.items():
-                    k_argv.extend(["-H", f"{hk}: {hv}"])
+                if not allow_local_fixture_scope:
+                    try:
+                        verify_resolved_host_public(base)
+                    except Exception as exc:
+                        unknowns.append(f"blocked non-public host for katana {base}: {exc}")
+                        continue
+                katana_bases.append(base)
+            if katana_bases:
                 try:
-                    for raw_u in _run_passive_cmd(k_argv, timeout_s=30.0)[:200]:
-                        if not checker.check_url(raw_u).allowed:
-                            continue
-                        pu = urlparse(raw_u)
-                        path = pu.path or "/"
-                        if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
-                            discovered_js_urls.append(raw_u)
-                        elif path not in discovered_routes:
-                            discovered_routes.append(path)
+                    with _stage0_katana_proxy(
+                        store,
+                        cfg,
+                        target_id,
+                        allow_local_fixture_scope=allow_local_fixture_scope,
+                    ) as (katana_proxy_url, katana_proxy_env):
+                        for base in katana_bases:
+                            is_local = _is_loopback_host(urlparse(base).hostname or "")
+                            eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+                            k_argv = [
+                                katana,
+                                "-u",
+                                base,
+                                "-d",
+                                "2",
+                                "-jc",
+                                "-ct",
+                                "15s" if is_local else "20s",
+                                "-timeout",
+                                "1" if is_local else "8",  # katana exits only after one full -timeout of queue idleness; loopback answers in ms
+                                "-c",
+                                "4" if is_local else "2",
+                                "-rl",
+                                str(eff_rl),
+                                "-ef",
+                                "png,jpg,jpeg,gif,svg,css,ico,woff,woff2",
+                                "-proxy",
+                                katana_proxy_url,
+                                "-dr",
+                                *([] if is_local else ["-e", "private-ips"]),
+                                *_katana_scope_args(base, checker),
+                                "-silent",
+                            ]
+                            for hk, hv in req_headers.items():
+                                k_argv.extend(["-H", f"{hk}: {hv}"])
+                            try:
+                                k_lines = _run_passive_cmd(k_argv, timeout_s=30.0, env=katana_proxy_env)[:200]
+                                for raw_u in k_lines:
+                                    if not checker.check_url(raw_u).allowed:
+                                        continue
+                                    pu = urlparse(raw_u)
+                                    path = pu.path or "/"
+                                    if path.endswith((".js", ".mjs")) and raw_u not in discovered_js_urls:
+                                        discovered_js_urls.append(raw_u)
+                                    elif path not in discovered_routes:
+                                        discovered_routes.append(path)
+                            except Exception as exc:
+                                unknowns.append(f"katana crawl failed on {base}: {exc}")
                 except Exception as exc:
-                    unknowns.append(f"katana crawl failed on {base}: {exc}")
+                    unknowns.append(f"katana proxy setup failed: {exc}")
 
         # 3. Real Browser A SPA load (captures rendered DOM, HAR 1.2 flows, JS bundles, cookies)
         broker = BrowserABroker(store, config=cfg)
@@ -552,7 +902,7 @@ def collect_live_stage0(
             try:
                 res = broker.run_action(
                     target_id,
-                    "user_a",
+                    "unauth",
                     "goto",
                     {"url": seed},
                     checker,
@@ -666,12 +1016,24 @@ def collect_live_stage0(
                 fname += ".js"
             dest = safe_write_text(shared, js_dir / fname, body, encoding="utf-8", errors="replace")
             entry: dict[str, Any] = {"url": js_u, "file": str(dest), "flow_id": fid, "bytes": len(body.encode("utf-8"))}
-            map_resp = _safe_http_get(js_u + ".map")
-            if map_resp and int(map_resp.get("status") or 0) == 200:
-                map_body = str(map_resp.get("body") or "")
-                if map_body.strip().startswith("{"):
-                    safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
+            resolved_map = js_intel.resolve_sourcemap(
+                js_u,
+                body,
+                resp.get("headers") if isinstance(resp.get("headers"), dict) else {},
+                checker=checker,
+                verify_public=None if allow_local_fixture_scope else verify_resolved_host_public,
+            )
+            if resolved_map is not None:
+                if resolved_map["kind"] == "inline":
+                    safe_write_text(shared, js_dir / (fname + ".map"), resolved_map["map_body"], encoding="utf-8", errors="replace")
                     entry["source_map"] = True
+                elif resolved_map["kind"] == "url":
+                    map_resp = _safe_http_get(resolved_map["url"])
+                    if map_resp and int(map_resp.get("status") or 0) == 200:
+                        map_body = str(map_resp.get("body") or "")
+                        if map_body.strip().startswith("{"):
+                            safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
+                            entry["source_map"] = True
             mirrored_js.append(entry)
 
     # 5. Offline 0-RPS decompile & static extraction over `<shared>/js/`
@@ -693,16 +1055,25 @@ def collect_live_stage0(
             unknowns.append(f"source map {sm.name} unpack failed: {exc}")
 
     wakaru = _resolve_bin(cfg.wakaru_bin)
-    raw_js_files = [f for f in sorted(js_dir.glob("*.js")) if f.is_file()]
+    raw_js_files = [
+        f
+        for f in sorted(js_dir.glob("*.js"))
+        if f.is_file() and not (js_dir / (f.name + ".map")).is_file()
+    ]
     if wakaru and raw_js_files:
+        wakaru_out = decompiled_dir / "wakaru"
+        wakaru_out.mkdir(parents=True, exist_ok=True)
         try:
-            subprocess.run(
-                [wakaru, "unpacker", str(js_dir), "--output", str(decompiled_dir / "wakaru")],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
+            proc = _run_offline_sandboxed(
+                cfg,
+                [os.path.abspath(wakaru), "unpacker", str(js_dir), "--output", str(wakaru_out)],
+                ro_binds=[(str(js_dir), str(js_dir)), *_extra_bin_ro_binds(wakaru, cfg)],
+                rw_binds=[(str(wakaru_out), str(wakaru_out))],
+                timeout_s=60.0,
             )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[:200]
+                unknowns.append(f"wakaru unbundle failed (rc={proc.returncode}): {detail}" if detail else f"wakaru unbundle failed (rc={proc.returncode})")
         except Exception as exc:
             unknowns.append(f"wakaru unbundle failed: {exc}")
 
@@ -715,7 +1086,12 @@ def collect_live_stage0(
     jsluice_urls: list[str] = []
     if jsluice and all_js:
         try:
-            proc = subprocess.run([jsluice, "urls", str(js_dir)], capture_output=True, text=True, timeout=30, check=False)
+            proc = _run_offline_sandboxed(
+                cfg,
+                [os.path.abspath(jsluice), "urls", str(js_dir)],
+                ro_binds=[(str(js_dir), str(js_dir)), *_extra_bin_ro_binds(jsluice, cfg)],
+                timeout_s=30.0,
+            )
             for ln in (proc.stdout or "").splitlines():
                 try:
                     row = json.loads(ln)
@@ -726,6 +1102,9 @@ def collect_live_stage0(
                         discovered_routes.append(u)
                 except ValueError:
                     continue
+            if proc.returncode != 0 and not jsluice_urls:
+                detail = (proc.stderr or "").strip()[:200]
+                unknowns.append(f"jsluice urls failed (rc={proc.returncode}): {detail}" if detail else f"jsluice urls failed (rc={proc.returncode})")
         except Exception as exc:
             unknowns.append(f"jsluice urls failed: {exc}")
 
@@ -762,37 +1141,40 @@ def collect_live_stage0(
     merged_forms = html_forms.read_forms_artifact(shared)
 
     # Merge into twin sidecars + write evidence-index.json + compile surface-dossier.md
+    program_id = str(p["program_id"])
     if discovered_hosts:
-        store.merge_twin_sidecar(handle, "hosts", discovered_hosts)
+        store.merge_twin_sidecar(program_id, "hosts", discovered_hosts)
     if discovered_routes:
-        store.merge_twin_sidecar(handle, "routes", discovered_routes)
+        store.merge_twin_sidecar(program_id, "routes", discovered_routes)
     if gql_ops:
-        store.merge_twin_sidecar(handle, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
+        store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
     if sinks:
-        store.merge_twin_sidecar(handle, "sinks", sinks)
+        store.merge_twin_sidecar(program_id, "sinks", sinks)
 
     idx_path = shared / "evidence-index.json"
-    idx_payload = {
-        "generated_at": utc_now_iso(),
-        "target_id": target_id,
-        "llm_tokens_used": 0,
-        "network_enabled": enable_network,
-        "hosts": discovered_hosts[:100],
-        "live_hosts": live_hosts[:50],
-        "tech_stack": tech_stack,
-        "routes": discovered_routes[:200],
-        "forms_count": len(merged_forms),
-        "forms_path": str(forms_path),
-        "graphql_ops": gql_ops[:100],
-        "sinks": sinks[:100],
-        "well_known_hits": well_known_hits,
-        "browser_pages": browser_pages,
-        "mirrored_js": mirrored_js,
-        "sourcemaps_unpacked": sourcemaps_unpacked,
-        "jsluice_urls": jsluice_urls[:100],
-        "unknowns": unknowns[:40],
-    }
-    safe_write_text(shared, idx_path, json.dumps(idx_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+    merge_evidence_index(
+        idx_path,
+        {
+            "target_id": target_id,
+            "llm_tokens_used": 0,
+            "network_enabled": enable_network,
+            "hosts": discovered_hosts[:100],
+            "live_hosts": live_hosts[:50],
+            "tech_stack": tech_stack,
+            "routes": discovered_routes[:200],
+            "forms_count": len(merged_forms),
+            "forms_path": str(forms_path),
+            "graphql_ops": [f"{o['type']} {o['name']}" for o in gql_ops][:100],
+            "sinks": sinks[:100],
+            "well_known_hits": well_known_hits,
+            "browser_pages": browser_pages,
+            "mirrored_js": mirrored_js,
+            "sourcemaps_unpacked": sourcemaps_unpacked,
+            "jsluice_urls": jsluice_urls[:100],
+            "unknowns": unknowns[:40],
+        },
+        root=shared,
+    )
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
     store.append_event(
