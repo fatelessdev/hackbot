@@ -297,7 +297,34 @@ def collect_live_stage0(
     max_js_mirror: int = 30,
 ) -> dict[str, Any]:
     """Run 0-LLM-token deterministic Stage-0 collection into `<shared>/` + SQLite + twin sidecars."""
-    from hackbot.gateway.server import default_http_transport
+    from hackbot.gateway.http_pool import GatewayHttpPool
+
+    with GatewayHttpPool(allow_local_fixture_scope=allow_local_fixture_scope) as http_pool:
+        return _collect_live_stage0_impl(
+            store,
+            cfg,
+            target_id,
+            http_pool=http_pool,
+            allow_local_fixture_scope=allow_local_fixture_scope,
+            enable_network=enable_network,
+            max_seed_pages=max_seed_pages,
+            max_well_known=max_well_known,
+            max_js_mirror=max_js_mirror,
+        )
+
+
+def _collect_live_stage0_impl(
+    store: "HuntStore",
+    cfg: "HackbotConfig",
+    target_id: str,
+    *,
+    http_pool: Any,
+    allow_local_fixture_scope: bool = False,
+    enable_network: bool = True,
+    max_seed_pages: int = 3,
+    max_well_known: int = 12,
+    max_js_mirror: int = 30,
+) -> dict[str, Any]:
 
     t = store.get_target(target_id)
     if t is None:
@@ -334,37 +361,24 @@ def collect_live_stage0(
     def _safe_http_get(url: str) -> dict[str, Any] | None:
         if not checker.check_url(url).allowed:
             return None
+        resolved_ips: list[str] | None = None
         if not allow_local_fixture_scope:
             try:
-                _verify_host_public(url)
+                _, _, resolved_ips = http_pool.dns_cache.resolve_url(url, allow_local_fixture_scope=False)
             except Exception as exc:
                 unknowns.append(f"blocked non-public host for {url}: {exc}")
                 return None
         try:
             headers = {"User-Agent": cfg.recon_user_agent, **req_headers}
-            if allow_local_fixture_scope:
-                import urllib.error
-                import urllib.request
-
-                req = urllib.request.Request(url, headers=headers, method="GET")
-                try:
-                    with urllib.request.urlopen(req, timeout=min(cfg.http_timeout_seconds, 12.0)) as resp:
-                        raw = resp.read().decode("utf-8", errors="replace")
-                        return {
-                            "status": int(resp.status),
-                            "headers": dict(resp.headers.items()),
-                            "content_type": str(resp.headers.get("Content-Type") or ""),
-                            "body": raw,
-                        }
-                except urllib.error.HTTPError as err:
-                    raw = err.read().decode("utf-8", errors="replace") if err.fp else ""
-                    return {
-                        "status": int(err.code),
-                        "headers": dict(err.headers.items()) if err.headers else {},
-                        "content_type": str(err.headers.get("Content-Type") or "") if err.headers else "",
-                        "body": raw,
-                    }
-            return default_http_transport("GET", url, headers, None, timeout_s=min(cfg.http_timeout_seconds, 12.0))
+            return http_pool.request(
+                "GET",
+                url,
+                headers,
+                None,
+                timeout_s=min(cfg.http_timeout_seconds, 12.0),
+                resolved_ips=resolved_ips,
+                allow_local_fixture_scope=allow_local_fixture_scope,
+            )
         except Exception as exc:
             unknowns.append(f"http GET {url} failed: {exc}")
             return None
