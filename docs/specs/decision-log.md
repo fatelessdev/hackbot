@@ -1569,6 +1569,8 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** (1) `tests/web/test_web_primitives.py` verifies `jsluice <mode> -c 4` 50-file batching with `Semaphore(4)`, `Path(row['filename']).name` basename stripping, 15-rule JS/TS/TSX inline YAML tallying, deleted `_jsluice()`, `"js_extract" in _ASYNC_OPS` and `"js_extract" not in _NETWORK_SYNC_OPS`, and `2 * ceil(400 / 50) + 1 = 17` spawns at 400 files; (2) `tests/gateway/test_rpc_path_confinement.py`, `tests/gateway/test_gateway_web.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and sandbox-compatible test suites pass with zero failures.
   - **FAIL:** Any surviving `_jsluice()` helper, missing `-c 4` flag, leaked full host path in secrets output, dropped `.ts`/`.tsx` sink rule, `js_extract` routing through `_dispatch_sync`/`_network_worker`, any surviving `load_surface_module` reference, any path confinement regression, or any architecture/spec-parity violation.
+
+---
 ## Turn 68 — Consolidate Diff & No-Op Helpers in `ops.py`, Expose `hb obs diff`, and Fix Sweep/Workflow/Race Defects
 - **Primary Evidence:**
   1. `docs/specs/tasks.md` D1 structural flow differ remained unimplemented, while `surfaces/web/ops.py` (`_VOLATILE_JSON_KEY_RE`, `_is_empty_200_noop`), `surfaces/web/sweep.py` (`_VOLATILE_KEY_RE`, `_mask_volatile`, `is_silent_noop`), and `surfaces/web/race.py` (`_is_negative_noop_2xx`) carried three divergent volatile-key/no-op implementations, and `extract_semantic_units()` needed to keep Turn-50 `[0]` delta precision while `diff_flows()` diffs full bounded arrays.
@@ -1623,6 +1625,19 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** (1) `tests/runtime/test_session_lifecycle.py` verifies store merge/delete, JWT `exp` evaluation, host CLI ↔ gateway RPC parity (`list`, `set --merge`, `import`, `check --probe`, `delete`), multi-actor auto-pause + `target_lockouts` recording (no pause while healthy secondary actor remains; pauses when all configured authenticated actors expire; negative checks for `unauth` and `auth_override`), per-actor `Set-Cookie` sliding rotation + `Max-Age=0` deletion + `direct`/`unauth`/`auth_override` exclusion, `hb session login` via `BrowserABroker`, opt-in single-flight cooldown-bounded reauth hooks + immediate CAPTCHA/MFA abort, strict `--probe` (rejecting `--live`), HQ waiting alerts + `session_expired` activity + zero raw secret echo in `target_detail()`/HQ JSON, stdin-only credential passing in `hb hq session-set --stdin` and `hq-plugin/target.luau`, and one-click target resume; (2) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_lockout_ledger_and_control_socket.py`, `tests/core/`, `tests/runtime/`, `tests/gateway/`, and sandbox-compatible `tests/web/` suites pass with 0 failures; (3) `scripts/build-hb-zipapp.sh` builds and self-verifies the `hb` zipapp.
   - **FAIL:** Any red test, any raw secret value echoed in `target_detail()` or HQ responses, any secret passed via argv in `hq-plugin/target.luau`, any auto-pause triggered by `unauth`/`auth_override` or while a healthy secondary actor remains, any `Set-Cookie` rotation leaking to `direct`/`unauth` or across actors, any reauth retry after CAPTCHA/MFA, any `--live` alias, any heartbeat pause dual-write (`record_target_pause`/`clear_target_pause`), or any AST boundary violation.
+
+---
+## Turn 69 — Host-Layer Gateway Desync Engine (`hb desync`) & `bb-web-desync` Micro-Skill
+- **Classification:** Internal host-layer addition (not an external protocol bridge), following the async engine pattern in `src/hackbot/surfaces/web/race.py`. `WebScopeProxy` normalization and sandbox proxy enforcement remain untouched.
+- **Changes Applied:**
+  1. **`pyproject.toml`:** Declared `h2>=4.1` for pure-Python HTTP/2 frame emission.
+  2. **`src/hackbot/surfaces/web/desync.py`:** Implemented bounded, non-destructive timing diagnostics (`cl-te`, `te-cl` over raw host `asyncio`/`ssl` ALPN `http/1.1` sockets; `h2-cl`, `h2-te` over ALPN `h2` using `h2.connection.H2Connection`). Caps traffic at 1 control + `<= 2` probes with `>= 15s` per-host cooldown, enforces `ScopeChecker`, `verify_resolved_host_public`/`resolve_for_pin` DNS pinning, `RateAndWafGuard` WAF freeze, and `assemble_session_headers` safe-harbor/actor headers, and persists immutable `flow_id`s to `flows/*.json.gz` and SQLite `observations` accepted by `WebSurfaceDriver.validate_proof`.
+  3. **`src/hackbot/gateway/ops.py` & `src/hackbot/gateway/server.py`:** Registered `desync` in `_WEB_HUNTER_OPS`, `LIVE_NETWORK_OPS`, `_ASYNC_OPS`, and `_dispatch_async`, loading `surfaces/web/desync.py` via `_surface_module("web", "desync")`.
+  4. **`src/hackbot/cli.py`:** Exposed `hb desync` for web and mobile surfaces only, matching `hb race`.
+  5. **`skills/bb-web-desync/SKILL.md`, `src/hackbot/runtime/prompts.py`, `src/hackbot/surfaces/web/ops.py`, & specs:** Added 20-line micro-skill, registered in `WEB_SKILLS["web_deep"]`, added reverse-proxy/CDN stack-match rule in `recommend_micro_skills`, and updated `tool-and-skill-delivery.md` and `prompts-web.md`.
+- **Turn 69 External Check — PASS:**
+  - **PASS:** `tests/web/test_web_desync.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with zero failures, confirming ACL gating, scope/SSRF/WAF/cooldown enforcement, raw H1.1 and H2 wire framing preservation, timing delta reporting, and `WebSurfaceDriver.validate_proof` acceptance.
+  - **FAIL:** Any boundary import violation, skill budget overflow, weakened `WebScopeProxy` normalization, or missing `flow_id` persistence.
 
 ---
 ## External Check (Pass / Fail Criterion)
