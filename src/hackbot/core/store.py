@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import ActorObject, Fact, Observation, Program, Run, SessionRecord, Target
@@ -322,6 +322,7 @@ CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_obs_target_actor ON observations(target_id, actor_profile);
+CREATE INDEX IF NOT EXISTS idx_obs_target_ts ON observations(target_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_cand_target_status ON candidates(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
@@ -1643,6 +1644,79 @@ class HuntStore:
                 break
             yield from batch
 
+    def count_observations(self, target_id: str) -> int:
+        row = self._one("SELECT COUNT(*) AS cnt FROM observations WHERE target_id=?", (target_id,))
+        return int(row["cnt"]) if row else 0
+
+    def page_observation_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT flow_id, actor_profile, method, host, path_shape, status, body_len "
+            "FROM observations WHERE target_id=? ORDER BY ts DESC LIMIT ? OFFSET ?",
+            (target_id, int(limit), int(offset)),
+        )
+
+    def _filter_projected_rows(
+        self,
+        sql: str,
+        args: tuple[Any, ...],
+        formatter: Callable[[sqlite3.Row], str],
+        matcher: Callable[[str], bool],
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        total = 0
+        page: list[str] = []
+        end = offset + limit
+        if hasattr(self.conn, "_lock") and hasattr(self.conn, "_raw"):
+            with self.conn._lock:
+                cur = self.conn._raw.execute(sql, args)
+                while True:
+                    batch = cur.fetchmany(256)
+                    if not batch:
+                        break
+                    for row in batch:
+                        text = formatter(row)
+                        if matcher(text):
+                            if not count_only and offset <= total < end:
+                                page.append(text)
+                            total += 1
+        else:
+            cur = self.conn.execute(sql, args)
+            while True:
+                batch = cur.fetchmany(256)
+                if not batch:
+                    break
+                for row in batch:
+                    text = formatter(row)
+                    if matcher(text):
+                        if not count_only and offset <= total < end:
+                            page.append(text)
+                        total += 1
+        return total, page
+
+    def filter_observation_summaries(
+        self,
+        target_id: str,
+        formatter: Callable[[sqlite3.Row], str],
+        matcher: Callable[[str], bool],
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        return self._filter_projected_rows(
+            "SELECT flow_id, actor_profile, method, host, path_shape, status, body_len "
+            "FROM observations WHERE target_id=? ORDER BY ts DESC",
+            (target_id,),
+            formatter,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
     def insert_actor_object(self, obj: ActorObject) -> None:
         self.conn.execute(
             """
@@ -1664,6 +1738,38 @@ class HuntStore:
                 "SELECT * FROM actor_objects WHERE target_id=? AND actor=? ORDER BY created_at ASC", (target_id, actor)
             )
         return self._all("SELECT * FROM actor_objects WHERE target_id=? ORDER BY created_at ASC", (target_id,))
+
+    def count_actor_objects(self, target_id: str) -> int:
+        row = self._one("SELECT COUNT(*) AS cnt FROM actor_objects WHERE target_id=?", (target_id,))
+        return int(row["cnt"]) if row else 0
+
+    def page_actor_object_summaries(self, target_id: str, *, offset: int = 0, limit: int = 25) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT actor, entity_type, field_name, value "
+            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+            (target_id, int(limit), int(offset)),
+        )
+
+    def filter_actor_object_summaries(
+        self,
+        target_id: str,
+        formatter: Callable[[sqlite3.Row], str],
+        matcher: Callable[[str], bool],
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        return self._filter_projected_rows(
+            "SELECT actor, entity_type, field_name, value "
+            "FROM actor_objects WHERE target_id=? ORDER BY created_at ASC",
+            (target_id,),
+            formatter,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
 
     # ------------------------------------------------------------ facts & brief
     def insert_fact(self, fact: Fact) -> None:
@@ -1780,11 +1886,20 @@ class HuntStore:
         """`var/candidates/<cand_id>/`: change sets, build output, reports."""
         return self.config.var_dir / "candidates" / str(int(cand_id))
 
+    @staticmethod
+    def normalize_twin_key(raw_key: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]", "_", raw_key).lstrip(".") or "_"
+
+    def twin_key_for_program(self, program: sqlite3.Row | dict[str, Any]) -> str:
+        """Compute the sanitized twin directory key from an already-loaded `programs` row without querying SQLite."""
+        key = str(program["shared_code_family"]) if program["shared_code_family"] else str(program["handle"])
+        return self.normalize_twin_key(key)
+
     def twin_key(self, program_handle: str) -> str:
         """Programs sharing code share twins (`shared_code_family`); a name that could leave the folder never names one."""
         row = self._one("SELECT shared_code_family FROM programs WHERE handle=? AND shared_code_family IS NOT NULL LIMIT 1", (program_handle,))
         key = str(row["shared_code_family"]) if row and row["shared_code_family"] else program_handle
-        return re.sub(r"[^A-Za-z0-9._-]", "_", key).lstrip(".") or "_"
+        return self.normalize_twin_key(key)
 
     def write_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
         if kind not in TWIN_KINDS:
@@ -1796,11 +1911,50 @@ class HuntStore:
         out.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
         return out
 
-    def read_twin_sidecar(self, program_handle: str, kind: str) -> list[str]:
-        out = self.config.twins_dir / self.twin_key(program_handle) / f"{kind}.txt"
+    def read_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> list[str]:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        out = self.config.twins_dir / tkey / f"{kind}.txt"
         if not out.exists():
             return []
         return [l for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def count_twin_sidecar(self, program_handle: str, kind: str, *, twin_key: str | None = None) -> int:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        out = self.config.twins_dir / tkey / f"{kind}.txt"
+        if not out.exists():
+            return 0
+        with out.open("r", encoding="utf-8") as f:
+            return sum(1 for line in f if line.strip())
+
+    def page_twin_sidecar(
+        self,
+        program_handle: str,
+        kind: str,
+        *,
+        offset: int = 0,
+        limit: int = 25,
+        twin_key: str | None = None,
+        matcher: Callable[[str], bool] | None = None,
+        count_only: bool = False,
+    ) -> tuple[int, list[str]]:
+        tkey = twin_key if twin_key is not None else self.twin_key(program_handle)
+        out = self.config.twins_dir / tkey / f"{kind}.txt"
+        if not out.exists():
+            return 0, []
+        total = 0
+        page: list[str] = []
+        end = offset + limit
+        with out.open("r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.rstrip("\n")
+                if not line.strip():
+                    continue
+                if matcher is not None and not matcher(line):
+                    continue
+                if not count_only and offset <= total < end:
+                    page.append(line)
+                total += 1
+        return total, page
 
     def merge_twin_sidecar(self, program_handle: str, kind: str, lines: list[str]) -> Path:
         """Union *lines* into an existing twin sidecar instead of replacing it."""
