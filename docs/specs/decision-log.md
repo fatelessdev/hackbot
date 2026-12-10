@@ -1272,6 +1272,13 @@
 
 ---
 
+## Turn 68 — Single Model-Family Classifier & Relay Fallback Pool (PR #18)
+
+- **Decision:** `core/config.infer_model_family` (with `_MODEL_FAMILY_RULES`) is the only model-family classifier; `variants/relay.py` and `runtime/runner.py` import it, and relay Wave 2+ picks the first `cfg.relay_fallback_models` entry from a different family than the previous wave. Merge follow-ups: the previous wave's `(harness, model_id)` comes from SQLite `runs.wave` (#71, not the retired JSON state) and defaults the harness to `DEFAULT_DROID_HARNESS`; OpenAI `o1`/`o3` match only as whole tokens (a substring test classified `mimo1` as `openai`); tests import the classifier from `core.config`, not via `runtime.runner`.
+- **External Check — PASS:** `tests/core/test_config.py::test_openai_o_series_matches_whole_tokens_only` (`mimo1` → `xiaomi`, `o3-mini`/`openai/o1-preview`/`custom:o3` → `openai`) and `tests/web/test_variant_08_relay.py` pass. **FAIL:** a second family classifier, or `mimo1` classified as `openai`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
