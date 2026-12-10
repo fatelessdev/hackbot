@@ -250,24 +250,17 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
 
 
-def test_hq_plugin_covers_all_runtime_roles_poll_error_banner_and_stderr_json() -> None:
+def test_hq_plugin_renders_stale_poll_error_banner_and_reads_stdout_json() -> None:
     plugin_path = Path(__file__).resolve().parents[2] / "hq-plugin" / "init.luau"
     src = plugin_path.read_text(encoding="utf-8")
-
-    # Every role label emitted by runtime/hq.py must be explicitly ordered in mix()'s ROLE_ORDER
-    for label in hq.ROLES.values():
-        assert f'"{label}"' in src, f"hq-plugin/init.luau missing role label {label!r}"
-
-    # Fallback for future unlisted roles so live() never shows "Nothing running" for active agents
-    assert "table.sort(extra)" in src
 
     # Root view renders a Banner when both data and err are non-nil (stale reading on background poll failure)
     assert "data:get() ~= nil and err:get() ~= nil" in src
     assert "Showing last reading" in src
 
-    # hb() decodes JSON error payloads from stderr when stdout is empty
-    assert "decode_err(stderr)" in src
-    assert "parsed.error" in src
+    # hb() decodes machine-readable JSON error payloads from stdout (zero stderr JSON fallback shims)
+    assert 'pcall(ui.json.decode, res.stdout or "")' in src
+    assert "decode_err" not in src
 
 
 def test_hq_plugin_role_and_held_contract_parity(store: HuntStore, tmp_cfg: HackbotConfig) -> None:

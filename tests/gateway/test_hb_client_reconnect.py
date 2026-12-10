@@ -132,7 +132,7 @@ def test_connect_emits_stderr_waiting_notice_and_hint(
     assert "hint" in exc_info.value.payload
 
 
-def test_main_writes_json_errors_to_stderr(
+def test_main_writes_json_errors_to_stdout_and_hints_to_stderr(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("HB_CAP_TOKEN", raising=False)
@@ -144,13 +144,13 @@ def test_main_writes_json_errors_to_stderr(
     captured = capsys.readouterr()
 
     assert rc == 1
-    assert captured.out == ""
-    err_lines = [line for line in captured.err.splitlines() if line.strip()]
-    assert err_lines
-    payload = json.loads(err_lines[-1])
+    payload = json.loads(captured.out)
     assert payload["ok"] is False
     assert "hb doctor" in payload["error"]
     assert payload["details"]["socket"] == str(sock)
+    assert "waiting for gateway socket" in captured.err
+    assert "[hb] hint:" in captured.err
+    assert "hb doctor" in captured.err
 
 
 def test_load_operator_env_prefixes_comments_and_sandbox_guard(

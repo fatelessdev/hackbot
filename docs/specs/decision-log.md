@@ -1380,6 +1380,17 @@
 
 ---
 
+## Turn 68 — Preflight `hb doctor`, CLI Socket Hints, Env Prefix Loading, Packaging Deps & HQ Poll Error Banner (PR #3)
+- **Primary Evidence:** `src/hackbot/cli.py`, `pyproject.toml`, `deploy/arch/install-arch.sh`, `hq-plugin/init.luau`. Host `hb` callers waited 30s silently on missing sockets, `~/.config/hackbot/env` only loaded `HACKBOT_*` (dropping `HB_*`/`ZERON_*`), `cryptography` and `pyjwt` were omitted from `pyproject.toml` (installed ad hoc in `install-arch.sh`), and background HQ poll failures were hidden once initial `data` existed.
+- **Changes Applied (Zero Fallbacks, Single Contract):**
+  1. **Host-Only `hb doctor` (`src/hackbot/cli.py`):** Added `doctor` to `HOST_ONLY_COMMANDS` and `dispatch()`, probing gateway socket reachability, `~/.config/hackbot/env` keys, required Python imports (`curl_cffi`, `httpx`, `yaml`, `websockets`, `jwt`, `cryptography`, `blackboxprotobuf`), external host tools, and Zeron IPC token presence; emits structured JSON `{ok, checks, hints}` on `stdout` and human `[hb doctor]` remediation hints on `stderr`.
+  2. **Socket Fast-Fail + Clean `stdout`/`stderr` Split (`src/hackbot/cli.py`, `hq-plugin/init.luau`):** Defaulted `HbClient.connect_retry_s` to `2.0s` for host callers without `HB_CAP_TOKEN` while keeping `30.0s` for sandboxed agents (and host `.hb-token` agents) and honoring explicit `HB_CONNECT_RETRY_S`. Kept machine-readable `{"ok": false, "error": ...}` JSON strictly on `stdout` in `main()` (matching `hq-plugin/init.luau:L31-39` with zero stderr-JSON fallback shims), while emitting human `[hb] waiting for gateway socket...` notices and `[hb] hint: ...` remediation lines to `stderr`.
+  3. **Operator Env & Packaging (`src/hackbot/cli.py`, `pyproject.toml`, `deploy/arch/install-arch.sh`):** Loaded `HACKBOT_*`, `HB_*`, and `ZERON_*` prefixes in `_load_operator_env()` (skipping blanks/`#` comments, preserving the `HB_CAP_TOKEN` sandbox guard); declared `blackboxprotobuf>=1.0`, `cryptography>=42.0`, and `pyjwt>=2.8` in `pyproject.toml`; removed the ad hoc `pip install` from `install-arch.sh` and resolved `agent-browser` via `AGENT_BROWSER_BIN`/`PATH` before `$HOME/Projects/daemon`.
+  4. **HQ Stale-Reading Banner (`hq-plugin/init.luau`):** Rendered a warning `Banner` above the root view whenever both `data:get()` and `err:get()` are non-nil (cleared automatically on next successful poll), keeping `mix()`'s `ROLE_ORDER` deduplicated against `latest` (PR #14).
+- **External Check — PASS:** (1) `tests/gateway/test_hb_client_reconnect.py`, `tests/runtime/test_hq.py`, `tests/core/test_program_scoped_handoffs.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass; (2) `uv pip install -e ".[dev]"` and `scripts/build-hb-zipapp.sh` build and verify the `hb` zipapp cleanly; (3) `hb scope` against a missing socket writes single-line JSON `{"ok": false, ...}` to `stdout` and human wait/hint notices to `stderr`. **FAIL:** any non-JSON bytes on `stdout`, any stderr-JSON fallback shim in `hq-plugin/init.luau`, or any undeclared runtime dependency in `pyproject.toml`.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

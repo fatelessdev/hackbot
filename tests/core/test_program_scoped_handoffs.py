@@ -79,7 +79,7 @@ def test_hq_and_cli_program_linking_registers_distinct_targets_under_one_program
         # 4. Missing program fails closed
         rc_bad = cli.main(["hq", "add", str(repo), "--program", "prg_missing"])
         assert rc_bad == 1
-        out_bad = json.loads(capsys.readouterr().err)
+        out_bad = json.loads(capsys.readouterr().out)
         assert out_bad["ok"] is False
         assert "not found" in out_bad["error"]
     finally:

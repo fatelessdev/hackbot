@@ -2191,10 +2191,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(out_json + "\n")
         return 0 if (not isinstance(res, dict) or res.get("ok", True) is not False) else 1
     except HbError as exc:
-        sys.stderr.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
+        if isinstance(exc.payload, dict) and exc.payload.get("hint"):
+            sys.stderr.write(f"[hb] hint: {exc.payload['hint']}\n")
+        sys.stdout.write(safe_json_dumps({"ok": False, "error": exc.message, **({"details": exc.payload} if exc.payload else {})}) + "\n")
         return 1
     except Exception as exc:  # pragma: no cover - defensive CLI JSON guarantee
-        sys.stderr.write(safe_json_dumps({"ok": False, "error": str(exc)}) + "\n")
+        sys.stdout.write(safe_json_dumps({"ok": False, "error": str(exc)}) + "\n")
         return 1
 
 

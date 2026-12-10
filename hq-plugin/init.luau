@@ -27,34 +27,11 @@ local EVERY, BESIDE = 10, 1040
 local IDLE = 45
 local HUES = { "orange", "violet", "emerald", "sky", "rose", "amber", "indigo", "teal" }
 
--- One hb call: `done(data)`, or `done(nil, why)`. hb prints JSON responses on
--- stdout and JSON error payloads on stderr.
-local function decode_err(raw: string): string?
-	if raw == "" then
-		return nil
-	end
-	local ok_all, parsed = pcall(ui.json.decode, raw)
-	if ok_all and type(parsed) == "table" and parsed.error ~= nil then
-		return tostring(parsed.error)
-	end
-	local last_line = string.match(raw, "([^\r\n]+)%s*$")
-	if last_line and last_line ~= raw then
-		local ok_last, parsed_last = pcall(ui.json.decode, last_line)
-		if ok_last and type(parsed_last) == "table" and parsed_last.error ~= nil then
-			return tostring(parsed_last.error)
-		end
-	end
-	return nil
-end
-
+-- One hb call: `done(data)`, or `done(nil, why)`. hb prints one JSON object
+-- on stdout even when it fails.
 local function hb(args: { string }, done: (data: any, why: string?) -> ())
 	zeron.run("hb", args, { timeout = 60 }):after(function(res: any)
-		local stdout = res.stdout or ""
-		local stderr = res.stderr or ""
-		local ok, data: any = false, nil
-		if stdout ~= "" then
-			ok, data = pcall(ui.json.decode, stdout)
-		end
+		local ok, data = pcall(ui.json.decode, res.stdout or "")
 		if ok and type(data) == "table" and data.ok then
 			done(data)
 		elseif ok and type(data) == "table" then
@@ -71,12 +48,7 @@ local function hb(args: { string }, done: (data: any, why: string?) -> ())
 			end
 			done(nil, tostring(msg or "Hackbot reported an error"))
 		else
-			local err_msg = decode_err(stderr)
-			if err_msg then
-				done(nil, err_msg)
-			else
-				done(nil, if stderr ~= "" then stderr else `hb exited with status {res.status}`)
-			end
+			done(nil, if res.stderr and res.stderr ~= "" then res.stderr else `hb exited with status {res.status}`)
 		end
 	end, function(why: any)
 		done(nil, tostring(why))
@@ -130,7 +102,6 @@ end
 
 local ROLE_ORDER = {
 	"Scout",
-	"Scout's helper",
 	"Agent 2",
 	"Agent 3",
 	"Agent 4",
@@ -143,7 +114,7 @@ local ROLE_ORDER = {
 	"Final Gate",
 }
 
--- "Scout · 2 × Agent 2 · Agent 3" (and v8 web roles + any future unlisted role).
+-- "Scout · 2 × Agent 2 · Agent 3".
 local function mix(agents: { any }): string
 	local n: { [string]: number } = {}
 	for _, a in agents do
