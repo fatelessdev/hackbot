@@ -850,10 +850,10 @@ def render_settled_ledger(store: HuntStore, cfg: "HackbotConfig", target_id: str
     gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
     sinks = store.read_twin_sidecar(program_id, "sinks")
     objs = store.list_actor_objects(target_id)
-    workflows = store.list_workflows(target_id)
+    workflows = store.list_workflow_graphs(target_id)
 
     obj_summary = ", ".join(f"{o['actor']}:{o['entity_type']}.{o['field_name']}={o['value']}" for o in objs[:10]) or "none"
-    wf_summary = ", ".join(f"{w['workflow_id']}({w['name']})" for w in workflows[:6]) or "none"
+    wf_summary = ", ".join(f"{w['graph_id']}({w['name']})" for w in workflows[:6]) or "none"
 
     lines: list[str] = [
         f"# Settled Target Ledger — {handle} (`{target_id}`)",

@@ -59,14 +59,13 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_broad": _WEB_HUNTER_OPS,
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
-    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
+    "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
+    "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt", "proto"},
 }
 STANCES = ("real", "drop", "unsure")
 PRIOR_SEVERITIES = ("none", "low", "medium", "high", "critical")
 YES_NO = {"yes": True, "no": False}
-CANDIDATE_READ = ("list", "show")
 BUILD_BEAT_S = 60.0
 OUTPUT_TAIL = 6000  # of each proof's saved output, shown to the agents that check it
 ROLE_NAME = {

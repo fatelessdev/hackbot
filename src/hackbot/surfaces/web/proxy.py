@@ -1099,6 +1099,7 @@ class WebScopeProxy:
                         self.store.insert_actor_object(
                             ActorObject(
                                 obj_id=new_ulid("obj_"),
+                                program_id=str(self.program["program_id"]),
                                 target_id=self.target_id,
                                 actor=actor,
                                 entity_type=entity_hint,

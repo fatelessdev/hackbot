@@ -22,9 +22,10 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
     expected = {
         "programs", "targets", "runs", "sessions", "observations", "actor_objects",
         "facts", "candidates", "verdicts", "reports",
-        "oob_probes", "oob_hits", "workflows",
+        "oob_probes", "oob_hits",
+        "workflow_graphs", "workflow_nodes", "workflow_edges", "workflow_breaks",
     }
-    assert expected <= tables and not {"hypotheses", "claims", "asks", "ag_hypotheses", "ag_primitives"} & tables
+    assert expected <= tables and not {"hypotheses", "claims", "asks", "ag_hypotheses", "ag_primitives", "workflows"} & tables
     assert "facts_fts" in tables
 
     # Seed program and target directly in HuntStore
@@ -63,7 +64,9 @@ def test_store_tables_and_fts5_triggers(store: HuntStore) -> None:
         summary="Superseded note about transfer ledger batch path",
         created_at=utc_now_iso(),
     )
-    store.supersede_fact(f_tgt.fact_id, f_new)
+    store.insert_fact(f_new)
+    store.conn.execute("UPDATE facts SET superseded_by=? WHERE fact_id=?", (f_new.fact_id, f_tgt.fact_id))
+    store.conn.commit()
     active_all = store.search_facts("*", program_id="prg_store")
     assert {r["fact_id"] for r in active_all} == {f_null.fact_id, f_new.fact_id}
 

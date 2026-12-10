@@ -816,7 +816,7 @@ def test_turn47_final_gate_evidence_pack_lint_overlap_and_verdict_errors(
             verdict="proved",
             reason="Proved",
             proof_artifacts_json=json.dumps({"proof_flows": ["flow_proof_1"], "control_flows": ["flow_ctrl_1"]}),
-            severity="high",
+            severity="medium",
             cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
             cwe="CWE-639",
         )
@@ -1826,7 +1826,7 @@ def test_turn52_prefixed_path_watchdog_evidence_redaction_fresh_gate_and_draft_h
     store.set_draft(cand_id=cid1, run_id="run_t52_main", title="Hunter Draft", markdown="# Hunter\nbody")
     store.set_draft(cand_id=cid1, run_id="run_t52_fg", title="Final Gate Draft", markdown="# Gate\nbody")
     assert store.get_draft(cid1)["title"] == "Final Gate Draft"
-    assert len(store.list_drafts(cid1)) == 2
+    assert store.conn.execute("SELECT COUNT(*) FROM drafts WHERE cand_id=?", (cid1,)).fetchone()[0] == 2
 
     # 6. dispatch_fresh_final_gate closes completed idle final_gate and spawns a brand-new run for cand 2
     store.set_candidate_status(cid2, "tiebreak")
@@ -2085,9 +2085,9 @@ def test_turn55_verdict_guard_gate_isolation_coverage_outage_turn_errors_body_ha
         + "\n",
         encoding="utf-8",
     )
-    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", transcript_path=outage_tp)
+    cov_res = web_cov.evaluate_web_coverage(tmp_cfg, store, tid, role="web_deep", run_id="run_t55_hunter", transcript_path=outage_tp)
     assert cov_res["block"] is False and cov_res.get("skipped_provider_error") is True
-    assert not web_cov.state_path(tmp_cfg.var_dir, tid, role="web_deep").exists()
+    assert not web_cov.state_path(tmp_cfg.var_dir, tid, run_id="run_t55_hunter").exists()
     assert store.get_target(tid)["scout_ended_at"] is None
 
     # 4. turn_errors scopes strictly to assistant entries AFTER the last user message
