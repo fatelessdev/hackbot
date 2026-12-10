@@ -2389,12 +2389,14 @@ class HuntStore:
         return int(row["cnt"]) if row else 0
 
     def active_session_secrets(self, target_id: str | None = None) -> list[str]:
-        """Extract non-empty live credential strings (len >= 6) from stored sessions for redaction."""
+        """Extract non-empty live credential strings (>= 12 chars, non-trivial) from stored sessions for redaction."""
+        from hackbot.core.redact import is_extractable_session_secret, is_sensitive_key
+
         secrets: set[str] = set()
 
         def _add(val: Any) -> None:
             s = str(val or "").strip()
-            if len(s) >= 6:
+            if is_extractable_session_secret(s):
                 secrets.add(s)
 
         for row in self.list_sessions(target_id):
@@ -2420,7 +2422,7 @@ class HuntStore:
                             _n, eq, val = seg.strip().partition("=")
                             if eq:
                                 _add(val)
-                    else:
+                    elif is_sensitive_key(str(k)):
                         _add(sv)
         return sorted(secrets, key=len, reverse=True)
 

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from hackbot.core import cvss
 from hackbot.core.models import Fact, is_anti_ai_eligible
 from hackbot.core.paths import notes_path
-from hackbot.core.redact import redact_body_text, redact_headers, redact_text, redact_url
+from hackbot.core.redact import redact_body_text, redact_data, redact_headers, redact_text, redact_url
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, safe_json_loads, utc_now_iso
@@ -433,9 +433,11 @@ def _build_final_gate_evidence_pack(
                 web_ops.strip_cdn_noise_headers(raw.get("response_headers") or raw.get("headers") or {}),
                 extra_secrets=session_secrets,
             )
-        ent = safe_json_loads(obs["entities_json"], {})
-        clean_req = redact_body_text(req_body, extra_secrets=session_secrets)
-        clean_resp = redact_body_text(resp_body, extra_secrets=session_secrets) or ""
+        ent = redact_data(safe_json_loads(obs["entities_json"], {}), extra_secrets=session_secrets)
+        req_ct = next((str(v) for k, v in req_hdrs.items() if str(k).lower() == "content-type"), None)
+        resp_ct = next((str(v) for k, v in resp_hdrs.items() if str(k).lower() == "content-type"), None) or obs["content_type"]
+        clean_req = redact_body_text(req_body, content_type=req_ct, extra_secrets=session_secrets)
+        clean_resp = redact_body_text(resp_body, content_type=resp_ct, extra_secrets=session_secrets) or ""
         return {
             "flow_id": fid,
             "ts": obs["ts"],

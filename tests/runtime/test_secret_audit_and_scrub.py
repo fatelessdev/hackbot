@@ -13,6 +13,8 @@ from hackbot import cli as hb
 from hackbot.core.config import HackbotConfig
 from hackbot.core.models import Observation
 from hackbot.core.redact import (
+    is_sensitive_key,
+    redact_body_text,
     redact_headers,
     redact_text,
     redact_url,
@@ -114,10 +116,18 @@ def test_store_active_session_secrets_and_no_duplicate_lint_patterns(store: Hunt
     store.save_session(
         tid,
         "user_a",
-        cookies={"sid": "cookie_secret_alpha_12345", "short": "abc"},
+        cookies={
+            "sid": "cookie_secret_alpha_12345",
+            "status": "active",
+            "mode": "bearer",
+            "short": "short11char",
+            "repeat": "aaaaaaaaaaaa",
+        },
         headers={
             "Authorization": "Bearer bearer_secret_beta_987654",
             "X-CSRF-Token": "csrf_secret_gamma_555555",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 TestBrowser",
         },
         jwt_raw="eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.sig_delta_9999",
     )
@@ -126,7 +136,12 @@ def test_store_active_session_secrets_and_no_duplicate_lint_patterns(store: Hunt
     assert "bearer_secret_beta_987654" in secrets
     assert "csrf_secret_gamma_555555" in secrets
     assert "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.sig_delta_9999" in secrets
-    assert "abc" not in secrets  # < 6 chars ignored
+    # Short words, low-entropy values, and non-sensitive headers MUST NOT be extracted
+    for excluded in ("active", "bearer", "short11char", "aaaaaaaaaaaa", "application/json", "Mozilla/5.0 TestBrowser"):
+        assert excluded not in secrets
+    # Common prose words remain untouched when redacting with active_session_secrets
+    prose = "The active bearer token uses application/json."
+    assert redact_text(prose, extra_secrets=secrets) == prose
 
     # No legacy lint definitions remain in surfaces/web/ops.py (linting lives in core/report_lint.py)
     assert not hasattr(web_ops, "_LINT_PATTERNS")
@@ -387,3 +402,180 @@ def test_hq_finding_luau_renders_secret_check_and_scrub_and_approve_cta() -> Non
     assert "r.secret_audit" in luau
     assert "P.STUCK" in luau
     assert "OK" in luau
+
+
+def test_empirical_audit_twelve_patterns_form_body_benign_codes_and_home_tmp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Unsigned alg:none JWT + multiline & \n-escaped PEM + Digest auth + modern provider keys + Luhn card + SSN + deterministic email hash
+    alg_none_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9."
+    escaped_pem = '"key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBK\\n-----END PRIVATE KEY-----"'
+    digest_hdr = 'Authorization: Digest username="alice", realm="api", nonce="dcd98b71", response="6629fae49393a05397450978507c4ef1"'
+    anthropic_key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456"
+    gitlab_pat = "glpat-abcdefghijklmnopqrstuvwx"
+    hf_tok = "hf_abcdefghijklmnopqrstuvwxyz1234"
+    card_num = "4532-0151-1283-0366"
+    ssn_num = "123-45-6789"
+    email_a = "Alice@Victim.test"
+    email_b = "bob@victim.test"
+
+    blob = "\n".join(
+        [
+            f"Unsigned JWT: {alg_none_jwt}",
+            escaped_pem,
+            digest_hdr,
+            f"Keys: {anthropic_key} {gitlab_pat} {hf_tok}",
+            f"Card: {card_num} SSN: {ssn_num}",
+            f"Actors: {email_a} and {email_a.lower()} vs {email_b}",
+        ]
+    )
+    audit = scan_secret_leaks(blob)
+    assert audit["clean"] is False
+    kinds = {i["kind"] for i in audit["issues"]}
+    assert {"raw_jwt", "private_key", "raw_bearer", "api_key", "credit_card", "ssn", "pii_email"} <= kinds
+    serialized = json.dumps(audit)
+    for raw_secret in (alg_none_jwt, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBK", "6629fae49393a05397450978507c4ef1", anthropic_key, gitlab_pat, hf_tok, card_num, ssn_num, email_a, email_b):
+        assert raw_secret not in serialized
+
+    cleaned = redact_text(blob)
+    for raw_secret in (alg_none_jwt, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBK", "6629fae49393a05397450978507c4ef1", anthropic_key, gitlab_pat, hf_tok, card_num, ssn_num, email_a, email_a.lower(), email_b):
+        assert raw_secret not in cleaned
+    assert "[REDACTED_JWT]" in cleaned
+    assert "[REDACTED_PRIVATE_KEY]" in cleaned
+    assert "Authorization: Digest [REDACTED]" in cleaned
+    assert "[REDACTED_CARD]" in cleaned
+    assert "[REDACTED_SSN]" in cleaned
+    # Deterministic short-hash email tags preserve identity correlation across case variants
+    import hashlib
+
+    tag_a = f"[REDACTED_EMAIL:{hashlib.sha256(email_a.lower().encode()).hexdigest()[:6]}]"
+    tag_b = f"[REDACTED_EMAIL:{hashlib.sha256(email_b.lower().encode()).hexdigest()[:6]}]"
+    assert cleaned.count(tag_a) == 2
+    assert tag_b in cleaned and tag_a != tag_b
+    assert scan_secret_leaks(cleaned)["clean"] is True
+
+    # 2. Pair-preserving JSON + application/x-www-form-urlencoded body scrubbing
+    dup_json = '{"role": "user", "role": "admin", "password": "secretValue12345", "status_code": 200}'
+    red_json = redact_body_text(dup_json, content_type="application/json")
+    assert red_json is not None
+    assert red_json.count('"role"') == 2
+    assert '"password": "[REDACTED]"' in red_json
+    assert '"status_code": 200' in red_json
+
+    form_body = "role=user&role=admin&password=secretValue12345&email=alice%40victim.test&status_code=200"
+    red_form = redact_body_text(form_body, content_type="application/x-www-form-urlencoded")
+    assert red_form is not None
+    assert "role=user&role=admin" in red_form
+    assert "password=[REDACTED]" in red_form
+    assert "alice" not in red_form
+    assert tag_a in red_form
+    assert "status_code=200" in red_form
+
+    # 3. Benign *_code exemptions in is_sensitive_key()
+    for benign in ("status_code", "country_code", "error_code", "http_code", "auth_error_code", "access_status_code", "currency_code", "postal_code"):
+        assert not is_sensitive_key(benign), f"benign key should not be flagged: {benign}"
+    for sensitive in ("invite_code", "join_code", "verification_code", "reset_code", "otp_code", "mfa_code", "auth_code", "access_code", "passcode"):
+        assert is_sensitive_key(sensitive), f"sensitive key should be flagged: {sensitive}"
+
+    # 4. HOME=/tmp boundary matching skips /, /tmp, /var/tmp, /root without corrupting /tmp paths
+    for skip_home in ("/", "/tmp", "/var/tmp", "/root"):
+        monkeypatch.setenv("HOME", skip_home)
+        sample = "Saved artifact at /tmp/report.txt and /var/tmp/out.log and /tmpfiles/a"
+        assert redact_text(sample) == sample
+
+
+def test_gateway_op_obs_redacts_url_race_burst_entities_brief_and_body_grep_for_final_gate(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_fg_obs", target_id=tid, role="final_gate")
+    seed_run(store, run_id="run_jury_obs", target_id=tid, role="jury")
+    seed_run(store, run_id="run_deep_obs", target_id=tid, role="web_deep")
+
+    sess_secret = "opaque_session_secret_gateway_991122"
+    csrf_secret = "csrf_token_gateway_88223344"
+    victim_email = "victim@acme.test"
+    store.save_session(tid, "user_a", cookies={"sid": sess_secret})
+
+    flow_path = tmp_path / "flow_gw_obs.json.gz"
+    raw_flow = {
+        "url": f"https://app.example.test/api/pay?access_token={csrf_secret}&id=99",
+        "method": "POST",
+        "status": 200,
+        "request_headers": {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": f"sid={sess_secret}",
+        },
+        "response_headers": {
+            "Content-Type": "application/json",
+            "Location": f"https://app.example.test/done?token={csrf_secret}",
+        },
+        "request_body": f"amount=10&password={csrf_secret}&note={sess_secret}",
+        "response_body": json.dumps({"ok": True, "email": victim_email, "token": sess_secret}),
+        "race_burst": {
+            "count": 2,
+            "samples": [
+                {"url": f"https://app.example.test/api/pay?token={csrf_secret}", "email": victim_email, "note": sess_secret}
+            ],
+        },
+    }
+    with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps(raw_flow))
+
+    fid = "flow_01GWOBS000000000001"
+    store.insert_observation(
+        Observation(
+            flow_id=fid,
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_a",
+            host="app.example.test",
+            method="POST",
+            path_shape=f"/api/pay?access_token={csrf_secret}",
+            status=200,
+            content_type="application/json",
+            body_hash="h_gw",
+            body_len=64,
+            flow_file_ref=str(flow_path),
+            entities_json=json.dumps({"emails": [victim_email], "signals": [f"leaked {sess_secret}"]}),
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+
+    gw = GatewayHandler(store, config=tmp_cfg)
+    for role_run_id in ("run_fg_obs", "run_jury_obs"):
+        run = dict(store.get_run(role_run_id))  # type: ignore[arg-type]
+
+        # obs get (full): url, path_shape, race_burst, entities, observation.entities_json, bodies all redacted
+        full = gw._op_obs(run, {"action": "get", "flow_id": fid})
+        full_json = json.dumps(full)
+        for leak in (sess_secret, csrf_secret, victim_email):
+            assert leak not in full_json, f"{role_run_id} obs get leaked {leak}"
+        assert "id=99" in full["flow"]["url"]
+
+        # obs get (brief): url, location, previews, signals all redacted
+        brief = gw._op_obs(run, {"action": "get", "flow_id": fid, "brief": True})
+        brief_json = json.dumps(brief)
+        for leak in (sess_secret, csrf_secret, victim_email):
+            assert leak not in brief_json, f"{role_run_id} obs brief leaked {leak}"
+
+        # obs list without filter redacts path_shape & entities_json
+        listed = gw._op_obs(run, {"action": "list"})
+        listed_json = json.dumps(listed)
+        for leak in (sess_secret, csrf_secret, victim_email):
+            assert leak not in listed_json, f"{role_run_id} obs list leaked {leak}"
+
+        # obs list --body-grep runs against redacted bodies (cannot match raw secret/PII, CAN match benign text)
+        probe_secret = gw._op_obs(run, {"action": "list", "body_grep": sess_secret})
+        assert probe_secret["observations"] == []
+        probe_csrf = gw._op_obs(run, {"action": "list", "body_grep": csrf_secret})
+        assert probe_csrf["observations"] == []
+        probe_email = gw._op_obs(run, {"action": "list", "body_grep": victim_email})
+        assert probe_email["observations"] == []
+        probe_benign = gw._op_obs(run, {"action": "list", "body_grep": "amount=10"})
+        assert len(probe_benign["observations"]) == 1
+
+    # Non-restricted role (web_deep) can still grep raw body for live investigation
+    deep_run = dict(store.get_run("run_deep_obs"))  # type: ignore[arg-type]
+    assert len(gw._op_obs(deep_run, {"action": "list", "body_grep": sess_secret})["observations"]) == 1

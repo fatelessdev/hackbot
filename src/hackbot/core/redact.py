@@ -1,58 +1,121 @@
-"""Secrets and the Operator's home taken out of text that leaves the host (Neon's packet, reports, notifications)."""
+"""Secrets, PII, and the Operator's home taken out of text that leaves the host (Neon's packet, reports, notifications)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote_plus, unquote_plus, urlsplit, urlunsplit
 
-_PLACEHOLDER_RE = re.compile(r"^(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>)$")
+MIN_SESSION_SECRET_LEN = 12
+_SKIP_HOMES: frozenset[str] = frozenset({"", "/", "/tmp", "/var/tmp", "/root"})
+_SKIP_HOME_USERS: frozenset[str] = frozenset({"root", "tmp", "operator", "nobody"})
 
+_PLACEHOLDER_RE = re.compile(r"^(?:\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)$")
+
+# 1. Multiline and \n-escaped PEM private keys (including OpenSSH / PGP / EC / RSA / PKCS8)
 _PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 )
-_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_TRUNCATED_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\\r?\\n|\r?\n)[A-Za-z0-9+/=]{16,})+"
+)
+_PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 
+# 2. Digest Authorization / Proxy-Authorization (spans full challenge/response header line)
+_AUTH_DIGEST_RE = re.compile(
+    r"(?i)((?:proxy-)?authorization\s*[:=]\s*digest\s+)"
+    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)[^\r\n]+"
+)
+# 3. Bearer / Basic / Token Authorization & raw Authorization values
 _AUTH_SCHEME_RE = re.compile(
-    r"(?i)((?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)"
-    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
+    r"(?i)((?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)\s+)"
+    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
 )
 _AUTH_RAW_RE = re.compile(
     r"(?i)((?:proxy-)?authorization\s*[:=]\s*)"
-    r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>)[A-Za-z0-9\-._~+/\u2026]{12,}=*"
+    r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)"
+    r"[A-Za-z0-9\-._~+/\u2026]{12,}=*"
 )
+# 4. Custom auth / CSRF / API-key headers
 _CUSTOM_AUTH_HEADER_RE = re.compile(
     r"(?im)(?:^|(?<=[\s`\"']))("
     r"(?:x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|"
     r"x-access-token|x-session-id|x-secret-key|api-key)"
-    r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|<[^>\r\n]+>))\S[^\r\n`\"']*"
+    r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>))\S[^\r\n`\"']*"
 )
+# 5. Cookie / Set-Cookie headers
 _COOKIE_HEADER_RE = re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)([^\r\n]+)")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
+# 6. Signed and unsigned (alg:none) JWTs
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.(?:[A-Za-z0-9_-]{4,}\b|(?![A-Za-z0-9_-]))"
+)
+# 7. Modern provider & cloud API keys / tokens
 _HB_TOKEN_RE = re.compile(r"\bhb_[A-Za-z0-9_-]{16,}\b")
-_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b")
 _GH_TOKEN_RE = re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
-_STRIPE_KEY_RE = re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")
+_STRIPE_KEY_RE = re.compile(r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{20,})\b")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")
-_SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
-_OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+_SLACK_TOKEN_RE = re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|xapp-\d-[A-Za-z0-9-]{10,})\b")
+_ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b")
+_OPENAI_KEY_RE = re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}\b")
+_MODERN_PROVIDER_KEY_RE = re.compile(
+    r"\b(?:"
+    r"glpat-[A-Za-z0-9_-]{20,}"
+    r"|npm_[A-Za-z0-9]{30,}"
+    r"|pypi-[A-Za-z0-9_-]{30,}"
+    r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r"|gsk_[A-Za-z0-9]{20,}"
+    r"|pplx-[A-Za-z0-9]{20,}"
+    r"|re_[A-Za-z0-9_]{20,}"
+    r"|shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}"
+    r"|dapi[0-9a-f]{32}"
+    r"|lin_api_[A-Za-z0-9]{20,}"
+    r"|sbp_[0-9a-f]{32,}"
+    r")\b"
+)
+# 8. HTML _csrf hidden inputs
 _CSRF_INPUT_1_RE = re.compile(
     r"""(?i)(<input\b[^>]*\bname\s*=\s*["']?_csrf["']?[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'])"""
 )
 _CSRF_INPUT_2_RE = re.compile(
     r"""(?i)(<input\b[^>]*\bvalue\s*=\s*["'])([^"']{8,})(["'][^>]*\bname\s*=\s*["']?_csrf["']?)"""
 )
+# 9. URL query secrets & embedded JSON secrets
 _URL_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&\s\"'<>#]+)")
 _JSON_KV_RE = re.compile(r'(?i)"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]{4,})"')
+# 10. Luhn-validated payment cards (PAN)
+_CARD_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"(?:"
+    r"[2-6]\d{3}(?:[ -]?\d{4}){3}(?:[ -]?\d{3})?"
+    r"|3[47]\d{2}[ -]?\d{6}[ -]?\d{5}"
+    r"|4\d{12}(?:\d{3}){0,2}"
+    r"|3(?:0[0-5]|[68]\d)\d{11,13}"
+    r")"
+    r"(?![A-Za-z0-9_-])"
+)
+# 11. US Social Security Numbers (strictly hyphenated valid SSA ranges)
+_SSN_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![A-Za-z0-9-])"
+)
+# 12. Email addresses (replaced with deterministic short-hash tag [REDACTED_EMAIL:a1b2c3])
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24})(?![A-Za-z0-9._%+-])"
+)
+# Local / internal paths
 _LOCAL_HOME_UNIX_RE = re.compile(r"/home/(?!operator(?:/|$|[^A-Za-z0-9_.-]))[A-Za-z0-9_.-]+")
 _LOCAL_HOME_WIN_RE = re.compile(r"(?i)C:\\Users\\(?!operator(?:\\|$|[^A-Za-z0-9_.-]))[A-Za-z0-9_.-]+")
 _INTERNAL_PATH_RE = re.compile(r"(?:/opt/hb-tools|/var/flows|/tmp/hb-)[^\s\"'`<>]*")
+_FORM_KEY_RE = re.compile(r"^[A-Za-z0-9_.%\[\]-]+$")
 
 CREDENTIAL_HEADERS: frozenset[str] = frozenset({"authorization", "cookie", "proxy-authorization"})
 
+AUTH_DIGEST_SECRET_RE = _AUTH_DIGEST_RE
 AUTH_SCHEME_SECRET_RE = _AUTH_SCHEME_RE
 AUTH_RAW_SECRET_RE = _AUTH_RAW_RE
 COOKIE_HEADER_RE = _COOKIE_HEADER_RE
@@ -62,13 +125,20 @@ HB_TOKEN_RE = _HB_TOKEN_RE
 AWS_ACCESS_KEY_RE = _AWS_KEY_RE
 GITHUB_TOKEN_RE = _GH_TOKEN_RE
 STRIPE_LIVE_KEY_RE = _STRIPE_KEY_RE
+ANTHROPIC_API_KEY_RE = _ANTHROPIC_KEY_RE
 OPENAI_API_KEY_RE = _OPENAI_KEY_RE
 GOOGLE_API_KEY_RE = _GOOGLE_API_KEY_RE
+SLACK_TOKEN_RE = _SLACK_TOKEN_RE
+MODERN_PROVIDER_KEY_RE = _MODERN_PROVIDER_KEY_RE
 PRIVATE_KEY_HEADER_RE = _PEM_HEADER_RE
+SSN_RE = _SSN_RE
+EMAIL_RE = _EMAIL_RE
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_PEM_BLOCK_RE, "[REDACTED_PRIVATE_KEY]"),
+    (_PEM_TRUNCATED_RE, "[REDACTED_PRIVATE_KEY]"),
     (_PEM_HEADER_RE, "[REDACTED_PRIVATE_KEY]"),
+    (_AUTH_DIGEST_RE, r"\1[REDACTED]"),
     (_AUTH_SCHEME_RE, r"\1[REDACTED]"),
     (_AUTH_RAW_RE, r"\1[REDACTED]"),
     (_CUSTOM_AUTH_HEADER_RE, r"\1[REDACTED]"),
@@ -80,9 +150,12 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_STRIPE_KEY_RE, "[REDACTED_API_KEY]"),
     (_GOOGLE_API_KEY_RE, "[REDACTED_API_KEY]"),
     (_SLACK_TOKEN_RE, "[REDACTED_API_KEY]"),
+    (_ANTHROPIC_KEY_RE, "[REDACTED_API_KEY]"),
     (_OPENAI_KEY_RE, "[REDACTED_API_KEY]"),
+    (_MODERN_PROVIDER_KEY_RE, "[REDACTED_API_KEY]"),
     (_CSRF_INPUT_1_RE, r"\1[REDACTED]\3"),
     (_CSRF_INPUT_2_RE, r"\1[REDACTED]\3"),
+    (_SSN_RE, "[REDACTED_SSN]"),
 )
 
 _SENSITIVE_KEY_TOKENS = frozenset(
@@ -90,6 +163,8 @@ _SENSITIVE_KEY_TOKENS = frozenset(
         "password",
         "passwd",
         "passphrase",
+        "passcode",
+        "pincode",
         "secret",
         "token",
         "credential",
@@ -133,6 +208,35 @@ _SENSITIVE_CODE_PREFIXES = frozenset(
         "pass",
     }
 )
+_BENIGN_CODE_PREFIXES = frozenset(
+    {
+        "status",
+        "error",
+        "http",
+        "response",
+        "reason",
+        "exit",
+        "return",
+        "country",
+        "currency",
+        "postal",
+        "zip",
+        "area",
+        "language",
+        "locale",
+        "region",
+        "product",
+        "category",
+        "plan",
+        "tier",
+        "promo",
+        "coupon",
+        "discount",
+        "postal",
+        "state",
+        "city",
+    }
+)
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
@@ -140,7 +244,8 @@ _KEY_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 def is_sensitive_key(key: str) -> bool:
     """Case- and separator-agnostic secret-key classifier (handles snake_case, kebab-case, camelCase).
 
-    Avoids lab-specific field names and false positives on benign `*_code` fields (e.g. `status_code`, `country_code`).
+    Avoids lab-specific field names and false positives on benign `*_code` fields (e.g. `status_code`,
+    `country_code`, `error_code`, `http_code`, `auth_error_code`).
     """
     raw = str(key or "").strip()
     if not raw:
@@ -148,6 +253,8 @@ def is_sensitive_key(key: str) -> bool:
     spaced = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw).lower()
     tokens = [t for t in _KEY_TOKEN_SPLIT_RE.split(spaced) if t]
     if not tokens:
+        return False
+    if tokens[-1] == "code" and len(tokens) >= 2 and tokens[-2] in _BENIGN_CODE_PREFIXES:
         return False
     compact = "".join(tokens)
     if compact in _SENSITIVE_KEY_COMPACT:
@@ -165,6 +272,87 @@ def is_sensitive_key(key: str) -> bool:
 def _is_placeholder(val: str) -> bool:
     s = (val or "").strip()
     return not s or bool(_PLACEHOLDER_RE.fullmatch(s))
+
+
+def is_extractable_session_secret(val: Any) -> bool:
+    """Return True if *val* is a non-trivial session secret (>= 12 chars, >= 4 distinct chars, not a placeholder).
+
+    Prevents common short words in `cookies_json` (e.g. 'active', 'bearer', 'dark', 'en-US') from
+    corrupting report prose.
+    """
+    s = str(val or "").strip()
+    if len(s) < MIN_SESSION_SECRET_LEN:
+        return False
+    if _is_placeholder(s):
+        return False
+    if len(set(s)) < 4:
+        return False
+    return True
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _is_valid_card_iin(digits: str) -> bool:
+    n = len(digits)
+    if digits.startswith("4") and n in (13, 16, 19):
+        return True
+    if n == 15 and digits[:2] in ("34", "37"):
+        return True
+    if n == 16:
+        p2 = int(digits[:2])
+        p4 = int(digits[:4])
+        if 51 <= p2 <= 55 or 2221 <= p4 <= 2720:
+            return True
+        if digits.startswith("6011") or digits.startswith("65") or 644 <= int(digits[:3]) <= 649:
+            return True
+        if 3528 <= p4 <= 3589:
+            return True
+    if 14 <= n <= 16 and (300 <= int(digits[:3]) <= 305 or digits[:2] in ("36", "38")):
+        return True
+    return False
+
+
+def _redact_card_in_text(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    digits = re.sub(r"[ -]", "", raw)
+    if _is_valid_card_iin(digits) and _luhn_valid(digits):
+        return "[REDACTED_CARD]"
+    return raw
+
+
+def _email_tag(email: str) -> str:
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:6]
+    return f"[REDACTED_EMAIL:{digest}]"
+
+
+def _is_url_userinfo_email(text: str, start: int) -> bool:
+    """Return True if *start* sits inside URL authority userinfo (e.g. `https://user:pass@host`)."""
+    prefix = text[max(0, start - 64) : start]
+    scheme_idx = prefix.rfind("://")
+    if scheme_idx < 0:
+        return False
+    between = prefix[scheme_idx + 3 :]
+    return not any(ch in between for ch in (" ", "\t", "\r", "\n", "/", "?", "#"))
+
+
+def _redact_email_in_text(match: re.Match[str]) -> str:
+    if _is_url_userinfo_email(match.string, match.start()):
+        return match.group(0)
+    return _email_tag(match.group(1))
 
 
 def _cookie_value_is_redacted(val: str) -> bool:
@@ -202,30 +390,50 @@ def _redact_json_kv_in_text(match: re.Match[str]) -> str:
     return match.group(0)
 
 
+def _redact_home_paths(text: str) -> str:
+    out = text
+    home = str(Path.home()).rstrip("/\\")
+    if home and home not in _SKIP_HOMES and len(home) > 3:
+        out = re.sub(
+            rf"(?<![A-Za-z0-9_.-]){re.escape(home)}(?=/|\\|$|[^A-Za-z0-9_.-])",
+            "/home/operator",
+            out,
+        )
+        user = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
+        if user and len(user) > 2 and user.lower() not in _SKIP_HOME_USERS:
+            out = re.sub(
+                rf"(?i)/home/{re.escape(user)}(?=/|$|[^A-Za-z0-9_.-])",
+                "/home/operator",
+                out,
+            )
+            out = re.sub(
+                rf"(?i)C:\\Users\\{re.escape(user)}(?=\\|$|[^A-Za-z0-9_.-])",
+                r"C:\\Users\\operator",
+                out,
+            )
+    out = _LOCAL_HOME_UNIX_RE.sub("/home/operator", out)
+    out = _LOCAL_HOME_WIN_RE.sub(r"C:\\Users\\operator", out)
+    out = _INTERNAL_PATH_RE.sub("[REDACTED_PATH]", out)
+    return out
+
+
 def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
     out = text
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
+    out = _CARD_CANDIDATE_RE.sub(_redact_card_in_text, out)
+    out = _EMAIL_RE.sub(_redact_email_in_text, out)
     out = _URL_QUERY_PARAM_RE.sub(_redact_url_query_in_text, out)
     out = _JSON_KV_RE.sub(_redact_json_kv_in_text, out)
-    home = str(Path.home())
-    if home and len(home) > 3:
-        out = out.replace(home, "/home/operator")
-        user = os.environ.get("USERNAME") or os.environ.get("USER")
-        if user and len(user) > 2:
-            out = re.sub(rf"(?i)/home/{re.escape(user)}\b", "/home/operator", out)
-            out = re.sub(rf"(?i)C:\\Users\\{re.escape(user)}\b", r"C:\\Users\\operator", out)
-    out = _LOCAL_HOME_UNIX_RE.sub("/home/operator", out)
-    out = _LOCAL_HOME_WIN_RE.sub(r"C:\\Users\\operator", out)
-    out = _INTERNAL_PATH_RE.sub("[REDACTED_PATH]", out)
+    out = _redact_home_paths(out)
     for sec in extra_secrets or []:
-        if sec and len(sec) >= 6:
+        if is_extractable_session_secret(sec):
             out = out.replace(sec, "[REDACTED]")
     return out
 
 
 def redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
-    """Scrub userinfo credentials, sensitive query parameters, and embedded secrets from a URL."""
+    """Scrub userinfo credentials, sensitive query parameters, and embedded secrets/PII from a URL."""
     raw = str(url or "")
     if not raw:
         return raw
@@ -246,10 +454,16 @@ def redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
         for seg in query.split("&"):
             if "=" in seg:
                 k, v = seg.split("=", 1)
-                if is_sensitive_key(k) and not _is_placeholder(v):
+                decoded_k = unquote_plus(k)
+                decoded_v = unquote_plus(v)
+                if is_sensitive_key(decoded_k) and not _is_placeholder(decoded_v):
                     redacted_pairs.append(f"{k}=[REDACTED]")
                 else:
-                    redacted_pairs.append(f"{k}={redact_text(v, extra_secrets=extra_secrets)}")
+                    red_v = redact_text(decoded_v, extra_secrets=extra_secrets)
+                    if red_v != decoded_v:
+                        redacted_pairs.append(f"{k}={quote_plus(red_v, safe='[]:_-')}")
+                    else:
+                        redacted_pairs.append(f"{k}={redact_text(v, extra_secrets=extra_secrets)}")
             else:
                 redacted_pairs.append(redact_text(seg, extra_secrets=extra_secrets))
         query = "&".join(redacted_pairs)
@@ -299,8 +513,14 @@ def redact_data(obj: Any, *, extra_secrets: list[str] | None = None) -> Any:
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
-            if is_sensitive_key(str(k)):
+            ks = str(k)
+            kl = ks.lower()
+            if kl in ("request_headers", "response_headers", "headers") and isinstance(v, dict):
+                cleaned[k] = redact_headers(v, extra_secrets=extra_secrets)
+            elif is_sensitive_key(ks):
                 cleaned[k] = "[REDACTED]"
+            elif kl in ("url", "location", "referer", "referrer") and isinstance(v, str):
+                cleaned[k] = redact_url(v, extra_secrets=extra_secrets)
             else:
                 cleaned[k] = redact_data(v, extra_secrets=extra_secrets)
         return cleaned
@@ -336,15 +556,60 @@ def _dump_json_pairs(node: Any) -> str:
     return json.dumps(node, ensure_ascii=True)
 
 
-def redact_body_text(body: str | None, *, extra_secrets: list[str] | None = None) -> str | None:
+def _looks_like_form_urlencoded(body: str) -> bool:
+    if not body or "\n" in body or "\r" in body:
+        return False
+    stripped = body.strip()
+    if not stripped or stripped[0] in ("{", "[", "<") or "=" not in stripped:
+        return False
+    segs = stripped.split("&")
+    for seg in segs:
+        if "=" not in seg:
+            return False
+        k, _v = seg.split("=", 1)
+        if not k or not _FORM_KEY_RE.fullmatch(k):
+            return False
+    return True
+
+
+def _redact_form_urlencoded(body: str, *, extra_secrets: list[str] | None = None) -> str:
+    """Pair-preserving `application/x-www-form-urlencoded` body redactor (preserves duplicate keys & order)."""
+    out_segs: list[str] = []
+    for seg in body.split("&"):
+        if "=" not in seg:
+            out_segs.append(redact_text(seg, extra_secrets=extra_secrets))
+            continue
+        k, v = seg.split("=", 1)
+        decoded_k = unquote_plus(k)
+        decoded_v = unquote_plus(v)
+        if is_sensitive_key(decoded_k) and not _is_placeholder(decoded_v):
+            out_segs.append(f"{k}=[REDACTED]")
+        else:
+            red_dec = redact_text(decoded_v, extra_secrets=extra_secrets)
+            if red_dec != decoded_v:
+                out_segs.append(f"{k}={quote_plus(red_dec, safe='[]:_-')}")
+            else:
+                out_segs.append(f"{k}={redact_text(v, extra_secrets=extra_secrets)}")
+    return "&".join(out_segs)
+
+
+def redact_body_text(
+    body: str | None,
+    *,
+    content_type: str | None = None,
+    extra_secrets: list[str] | None = None,
+) -> str | None:
     """Single-source HTTP body redactor for verifier/evidence-pack views.
 
-    Parses JSON with `object_pairs_hook=_JsonObjectPairs` so duplicate keys (e.g. parser-differential
-    PoCs like `{"role":"user","role":"admin"}`) are preserved verbatim while
-    every sensitive key and secret pattern is still scrubbed.
+    - Parses JSON with `object_pairs_hook=_JsonObjectPairs` so duplicate keys (e.g. parser-differential
+      PoCs like `{"role":"user","role":"admin"}`) and `{}` vs `[]` are preserved verbatim while every
+      sensitive key and secret/PII pattern is scrubbed.
+    - Scrubs `application/x-www-form-urlencoded` payloads pair-by-pair (preserving duplicate keys and
+      order) while redacting sensitive keys and embedded secrets/PII in values.
     """
     if not body:
         return body
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
     if body.lstrip().startswith(("{", "[")):
         try:
             parsed = json.loads(body, object_pairs_hook=_JsonObjectPairs)
@@ -352,6 +617,8 @@ def redact_body_text(body: str | None, *, extra_secrets: list[str] | None = None
             return redact_text(body, extra_secrets=extra_secrets)
         if isinstance(parsed, (_JsonObjectPairs, list)):
             return _dump_json_pairs(_redact_json_pairs(parsed, extra_secrets=extra_secrets))
+    if ct == "application/x-www-form-urlencoded" or (not ct and _looks_like_form_urlencoded(body)):
+        return _redact_form_urlencoded(body, extra_secrets=extra_secrets)
     return redact_text(body, extra_secrets=extra_secrets)
 
 
@@ -368,7 +635,7 @@ def _mask_cookie_snippet(prefix: str, value: str) -> str:
 
 
 def _mask_snippet(kind: str, raw_match: str, *, extra_secrets: list[str] | None = None) -> str:
-    """Ensure no raw secret material ever survives in `scan_secret_leaks()` output."""
+    """Ensure no raw secret or PII material ever survives in `scan_secret_leaks()` output."""
     if kind == "private_key":
         return raw_match.strip()[:80]
     if kind == "local_path":
@@ -378,6 +645,10 @@ def _mask_snippet(kind: str, raw_match: str, *, extra_secrets: list[str] | None 
         return masked[:80]
     if kind == "session_secret":
         return "[REDACTED_SESSION_SECRET]"
+    if kind == "credit_card":
+        return "[REDACTED_CARD]"
+    if kind == "ssn":
+        return "[REDACTED_SSN]"
     masked = redact_text(raw_match, extra_secrets=extra_secrets).strip()
     if not masked or masked == raw_match.strip():
         return "[REDACTED_PREVIEW]"
@@ -390,6 +661,7 @@ _SCAN_DIRECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("local_path", _INTERNAL_PATH_RE),
     ("private_key", _PEM_HEADER_RE),
     ("raw_jwt", _JWT_RE),
+    ("raw_bearer", _AUTH_DIGEST_RE),
     ("raw_bearer", _AUTH_SCHEME_RE),
     ("raw_bearer", _AUTH_RAW_RE),
     ("auth_header", _CUSTOM_AUTH_HEADER_RE),
@@ -399,22 +671,25 @@ _SCAN_DIRECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("api_key", _STRIPE_KEY_RE),
     ("api_key", _GOOGLE_API_KEY_RE),
     ("api_key", _SLACK_TOKEN_RE),
+    ("api_key", _ANTHROPIC_KEY_RE),
     ("api_key", _OPENAI_KEY_RE),
+    ("api_key", _MODERN_PROVIDER_KEY_RE),
     ("csrf_input", _CSRF_INPUT_1_RE),
     ("csrf_input", _CSRF_INPUT_2_RE),
+    ("ssn", _SSN_RE),
 )
 
 
 def scan_secret_leaks(text: str, *, extra_secrets: list[str] | None = None) -> dict[str, Any]:
-    """Fail-closed secret & local-path leak scanner.
+    """Fail-closed secret, PII, & local-path leak scanner.
 
     Lives in `hackbot.core.redact` so `runtime/` and `surfaces/` share one source of truth
     without violating architecture boundaries. Every returned `snippet` / `match` is masked so
-    raw secret values never escape into UI payloads or logs.
+    raw secret/PII values never escape into UI payloads or logs.
     """
     raw = text or ""
     issues: list[dict[str, Any]] = []
-    clean_secrets = [s for s in (extra_secrets or []) if s and len(s) >= 6]
+    clean_secrets = [s for s in (extra_secrets or []) if is_extractable_session_secret(s)]
 
     for lineno, line in enumerate(raw.splitlines(), 1):
         seen_on_line: set[tuple[str, str]] = set()
@@ -428,6 +703,15 @@ def scan_secret_leaks(text: str, *, extra_secrets: list[str] | None = None) -> d
         for kind, pat in _SCAN_DIRECT_PATTERNS:
             for m in pat.finditer(line):
                 _add(kind, _mask_snippet(kind, m.group(0), extra_secrets=clean_secrets))
+
+        for m in _CARD_CANDIDATE_RE.finditer(line):
+            digits = re.sub(r"[ -]", "", m.group(0))
+            if _is_valid_card_iin(digits) and _luhn_valid(digits):
+                _add("credit_card", "[REDACTED_CARD]")
+
+        for m in _EMAIL_RE.finditer(line):
+            if not _is_url_userinfo_email(line, m.start()):
+                _add("pii_email", _email_tag(m.group(1)))
 
         for m in _COOKIE_HEADER_RE.finditer(line):
             prefix, val = m.group(1), m.group(2)
