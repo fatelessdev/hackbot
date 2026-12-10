@@ -356,6 +356,161 @@ def test_compact_brief_preserves_operator_steering_and_filters_superseded_primit
     assert "STRUCK_ONE" not in brief
 
 
+def test_compact_brief_scopes_steering_per_run_and_fixes_primitive_filtering(
+    store: HuntStore, tmp_cfg: HackbotConfig
+) -> None:
+    """Multi-run regression: concurrent final_gate + web_deep runs, heading/tag/flow_id primitive filtering,
+    automated prompt exclusion, and run_id forwarding through runner, CLI, and gateway."""
+    from hackbot.cli import HbClient, _compact_brief, build_parser
+    from hackbot.core.util import hash_cap_token
+    from hackbot.runtime.runner import precompact_hook_command
+
+    sid_deep = "sess-web-deep-multi-1"
+    sid_fg = "sess-final-gate-multi-2"
+    tid, rid_deep, tok_deep = _seed_target_and_run(
+        store, tmp_cfg, "https://multi-cb.example/", role="web_deep", session_id=sid_deep
+    )
+    rid_fg = new_ulid("run_")
+    tok_fg = f"cap_{rid_fg}"
+    store.insert_run(
+        Run(
+            run_id=rid_fg,
+            target_id=tid,
+            role="final_gate",
+            harness="acp.daemon-droid",
+            model_id="custom:opencode-go-deepseek-v4.1-flash",
+            model_family="deepseek",
+            script_mode="off",
+            session_id=sid_fg,
+            cap_token_hash=hash_cap_token(tok_fg),
+            status="running",
+            started_at="2099-01-01T00:00:00Z",
+            last_progress_at="2099-01-01T00:00:00Z",
+        )
+    )
+    rid_no_sess = new_ulid("run_")
+    tok_no_sess = f"cap_{rid_no_sess}"
+    store.insert_run(
+        Run(
+            run_id=rid_no_sess,
+            target_id=tid,
+            role="web_broad",
+            harness="acp.daemon-droid",
+            model_id="custom:opencode-go-deepseek-v4.1-flash",
+            model_family="deepseek",
+            script_mode="on",
+            session_id=None,
+            cap_token_hash=hash_cap_token(tok_no_sess),
+            status="running",
+            started_at="2099-01-01T00:01:00Z",
+            last_progress_at="2099-01-01T00:01:00Z",
+        )
+    )
+
+    t = store.get_target(tid)
+    shared = Path(str(t["shared_folder"]))
+    (shared / "primitives.md").write_text(
+        "# Parked Primitives (VERIFIED(flow_id))\n"
+        "- VERIFIED(flow_1): PLAINTEXT_REF_EXPORT — plaintext csv export decoy\n"
+        "- PATCH /api/v2/users/me VERIFIED(flow_2): mass assignment on role\n"
+        "- ADMIN impersonation header VERIFIED(flow_3): bypasses tenant check\n"
+        "- VERIFIED(flow_5): unlabeled decoy referenced only by flow_id\n"
+        "- VERIFIED(flow_6): unrelated surviving primitive\n",
+        encoding="utf-8",
+    )
+
+    gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
+    for summary in (
+        "PLAINTEXT_REF_EXPORT is a honeypot decoy; do not patch or probe admin export endpoints",
+        "flow_5 is a confirmed decoy; ignore it",
+    ):
+        res = gw.handle_rpc({"token": tok_deep, "op": "fact", "action": "add", "kind": "ruled_out", "summary": summary})
+        assert res["ok"], res
+
+    sess_dir = tmp_cfg.droid_sessions_dir / "proj-multi"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    (sess_dir / f"{sid_deep}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "session_start"}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>sys</system-reminder>"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Initial hunter prompt"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Focus on tenant B billing workflow only."}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "[Relay Checkpoint] Elapsed 20.0m / 60m with no new candidate."}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "You have gone quiet. Take the next step."}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Hackbot runs unattended: decide yourself."}]}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (sess_dir / f"{sid_fg}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "session_start"}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Initial final_gate prompt"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Verify candidate 7: `IDOR on /api/v2/invoices`"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Final Gate requested ONE targeted proof clarification"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Review candidate 7 extra note 1"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Review candidate 7 extra note 2"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": "Review candidate 7 extra note 3"}]}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for brief in (store.compact_brief(tid, run_id=rid_deep), store.compact_brief(tid)):
+        assert "# Parked Primitives (VERIFIED(flow_id))" not in brief
+        assert "PRIMITIVE: VERIFIED(flow_1): PLAINTEXT_REF_EXPORT" not in brief
+        assert "PRIMITIVE: PATCH /api/v2/users/me VERIFIED(flow_2)" in brief
+        assert "PRIMITIVE: ADMIN impersonation header VERIFIED(flow_3)" in brief
+        assert "PRIMITIVE: VERIFIED(flow_5)" not in brief
+        assert "PRIMITIVE: VERIFIED(flow_6)" in brief
+        assert "[Relay Checkpoint]" not in brief
+        assert "Verify candidate 7" not in brief
+        assert "Review candidate 7 extra note" not in brief
+        assert "OPERATOR_STEER: Focus on tenant B billing workflow only." in brief
+
+    # Missing session_id on a scoped run skips OPERATOR_STEER cleanly without falling back to other roles.
+    brief_no_sess = store.compact_brief(tid, run_id=rid_no_sess)
+    assert "OPERATOR_STEER:" not in brief_no_sess
+
+    # Hook command, CLI --run-id forwarding, and gateway RPC scoping all propagate run_id.
+    cmd_with_run = precompact_hook_command(tmp_cfg, tid, run_id=rid_deep)
+    assert "--run-id" in cmd_with_run and rid_deep in cmd_with_run
+    assert "--run-id" not in precompact_hook_command(tmp_cfg, tid)
+
+    host_client = HbClient(config=tmp_cfg, cap_token=None)
+    parsed_deep = build_parser().parse_args(["compact-brief", "--target", tid, "--run-id", rid_deep])
+    assert "OPERATOR_STEER: Focus on tenant B billing workflow only." in _compact_brief(parsed_deep, tmp_cfg, host_client)
+    parsed_no_sess = build_parser().parse_args(["compact-brief", "--target", tid, "--run-id", rid_no_sess])
+    assert "OPERATOR_STEER:" not in _compact_brief(parsed_no_sess, tmp_cfg, host_client)
+
+    gw_deep = gw.handle_rpc({"token": tok_deep, "op": "compact_brief"})
+    assert gw_deep["ok"] and "OPERATOR_STEER: Focus on tenant B billing workflow only." in gw_deep["brief"]
+    gw_no_sess = gw.handle_rpc({"token": tok_no_sess, "op": "compact_brief"})
+    assert gw_no_sess["ok"] and "OPERATOR_STEER:" not in gw_no_sess["brief"]
+
+    # PreCompact hook `transcript_path`: read exactly that run's transcript, not every same-sid file under sessions/.
+    stale_dir = tmp_cfg.droid_sessions_dir / "proj-stale-fork"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / f"{sid_deep}.jsonl").write_text(
+        "\n".join(
+            json.dumps({"message": {"role": "user", "content": [{"type": "text", "text": t}]}})
+            for t in ("Initial hunter prompt", "STALE fork steer: go test the admin panel.")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hooked = store.compact_brief(tid, run_id=rid_deep, transcript_path=str(sess_dir / f"{sid_deep}.jsonl"))
+    assert "OPERATOR_STEER: Focus on tenant B billing workflow only." in hooked
+    assert "STALE fork steer" not in hooked
+    # A transcript_path for another session never substitutes for this run's own transcript.
+    foreign = store.compact_brief(tid, run_id=rid_deep, transcript_path=str(sess_dir / f"{sid_fg}.jsonl"))
+    assert "Verify candidate 7" not in foreign
+
+
 # --------------------------------------------------------------------------- 5. Final Gate same-family, overlap pack & idle close
 def test_final_gate_same_family_flag_enriched_overlap_and_idle_close(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     tid, rid_deep, tok_deep = _seed_target_and_run(
