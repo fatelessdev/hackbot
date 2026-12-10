@@ -36,7 +36,7 @@ Apply this on every non-trivial task:
 2. **Build Into Droid, Not Around Droid:**
    - Droid already provides the native agent harness (tool registry, `hackbot-airgap` `bwrap` env/mounts, progressive `Skill` loading, `PreCompact`/`Stop` hooks, Missions 2.0 workstreams, `StructuredOutput`).
    - Whenever a new feature or harness capability belongs inside Droid (e.g., native tool composition, sandbox env injection, hooks, workstream mechanics), **build it directly into `/home/fate1ess/Projects/daemon/droid`**, rebuild with `/usr/bin/bun scripts/build.ts` (Bun 1.4.5), and atomically install to `$(readlink -f /home/fate1ess/.local/opt/daemon/current/bin/droid)` — rather than bolting external wrapper CLIs or shell workarounds onto Hackbot.
-   - When working inside a variant worktree (`/home/fate1ess/hackbot-worktrees/var-*`), respect that variant's scaffolding architecture while keeping shared Template 0 improvements on `exp/v8-template-0` and merged cleanly across all active worktrees.
+   - Active hunting variants live in one unified in-repo package (`src/hackbot/variants/`, selectable via `HACKBOT_WEB_VARIANT` or `hb orchestrator --variant <solo|relay|template-1>` on `exp/v8-template-0`/`latest`) — never create separate git worktrees per variant.
 3. **Spec ↔ Code 1:1 Parity, Full-Stack Ripple Propagation & Decision Logging:**
    - Every architectural, behavioral, tool, CLI op, RPC schema, env var, or flag change MUST be logged in [`docs/specs/decision-log.md`](docs/specs/decision-log.md) (with its External Check) **and** propagated to **every affected consumer in the same change** — grep across `src/`, `skills/`, `docs/specs/` (living specs and affected templates/variants), `tests/`, `evals/`, and `/home/fate1ess/Projects/daemon/droid`, and update all of them at once (plus rebuild `/opt/hb-tools/bin/hb` / `droid` when changed). Code, skills, prompts, tests, and specs stay strictly 1:1 with zero drift.
 4. **Clean Layout, Modularity, Zero Slop:**
@@ -58,8 +58,8 @@ Apply this on every non-trivial task:
 
 ## Quick Verification Reference
 
-- **Hackbot tests:** `/home/fate1ess/hackbot/.venv/bin/python -m pytest -q` (and per-worktree with `PYTHONPATH="$PWD/src"`).
-- **Boundary invariant:** `tests/test_architecture_boundaries.py`.
-- **Sandbox CLI zipapp:** Rebuild `/opt/hb-tools/bin/hb` (`python -m zipapp`) whenever `src/hackbot/` changes.
+- **Hackbot tests:** `/home/fate1ess/hackbot/.venv/bin/python -m pytest -q`.
+- **Boundary & spec-parity invariants:** `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`.
+- **Sandbox CLI zipapp:** Rebuild `/opt/hb-tools/bin/hb` via `scripts/build-hb-zipapp.sh` whenever `src/hackbot/` changes.
 - **Droid binary:** Test with `/usr/bin/bun test`, build with `/usr/bin/bun scripts/build.ts` (Bun 1.4.5), atomically install to `$(readlink -f /home/fate1ess/.local/opt/daemon/current/bin/droid)`, and verify Zeron's persistent `droid daemon` is not still running a `(deleted)` inode (`readlink /proc/$(pgrep -f 'droid daemon')/exe`) — restart it when idle so the new binary takes effect.
 - **Default models:** Testing runs use DeepSeek V4.1 Flash (`max` reasoning); `HACKBOT_PROD_MODELS=1` unlocks Opus 4.8 + Gemini 4 Neon.

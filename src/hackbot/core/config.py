@@ -170,6 +170,45 @@ def _role_from_env(role: str, default: tuple[str, str]) -> tuple[str, str]:
     return (parts[0], parts[1]) if len(parts) == 2 and all(parts) else default
 
 
+TEST_FLASH_MODEL: tuple[str, str] = (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")
+TEST_CROSS_MODEL: tuple[str, str] = (DEFAULT_DROID_HARNESS, "custom:claude-plan-haiku-5-5")
+DEFAULT_WEB_VARIANT: str = "var-04-solo"
+WEB_VARIANT_ALIASES: dict[str, str] = {
+    "solo": "var-04-solo",
+    "var-04": "var-04-solo",
+    "var-04-solo": "var-04-solo",
+    "relay": "var-08-relay",
+    "var-08": "var-08-relay",
+    "var-08-relay": "var-08-relay",
+    "template-1": "template-1",
+    "template1": "template-1",
+    "staged": "template-1",
+}
+
+
+def normalize_web_variant(raw: str | None) -> str:
+    """Resolve canonical web variant name or alias; fail loud on unknown variants."""
+    key = str(raw or "").strip().lower()
+    if not key:
+        return DEFAULT_WEB_VARIANT
+    canonical = WEB_VARIANT_ALIASES.get(key)
+    if canonical is None:
+        valid = ", ".join(sorted(set(WEB_VARIANT_ALIASES.values())))
+        raise ValueError(f"unknown web variant {raw!r} (expected one of: {valid}, or aliases solo, relay)")
+    return canonical
+
+
+def _web_role_default(
+    role: str,
+    prod_default: tuple[str, str],
+    *,
+    test_default: tuple[str, str] = TEST_FLASH_MODEL,
+) -> tuple[str, str]:
+    """Testing mode defaults web roles to cheap models until `HACKBOT_PROD_MODELS=1`."""
+    use_prod = os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
+    return _role_from_env(role, prod_default if use_prod else test_default)
+
+
 V7_ROLES = ("scout_lead", "scout_sub", "prover", "checker", "tiebreaker")
 
 
@@ -242,13 +281,35 @@ class HackbotConfig:
     prover: tuple[str, str] = field(default_factory=lambda: _role_from_env("PROVER", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
     checker: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHECKER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
     tiebreaker: tuple[str, str] = field(default_factory=lambda: _role_from_env("TIEBREAKER", ("agy", "gemini-4-neon-high")))
-    cartographer: tuple[str, str] = field(default_factory=lambda: _role_from_env("CARTOGRAPHER", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
-    web_broad: tuple[str, str] = field(default_factory=lambda: _role_from_env("WEB_BROAD", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
-    web_deep: tuple[str, str] = field(default_factory=lambda: _role_from_env("WEB_DEEP", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
-    verifier: tuple[str, str] = field(default_factory=lambda: _role_from_env("VERIFIER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
-    jury: tuple[str, str] = field(default_factory=lambda: _role_from_env("JURY", (DEFAULT_DROID_HARNESS, "custom:opencode-go-deepseek-v4.1-flash")))
-    chainer: tuple[str, str] = field(default_factory=lambda: _role_from_env("CHAINER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
-    final_gate: tuple[str, str] = field(default_factory=lambda: _role_from_env("FINAL_GATE", ("agy", "gemini-4-neon-high")))
+    cartographer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CARTOGRAPHER", TEST_FLASH_MODEL))
+    web_broad: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_BROAD", TEST_FLASH_MODEL))
+    web_deep: tuple[str, str] = field(default_factory=lambda: _web_role_default("WEB_DEEP", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    jury: tuple[str, str] = field(default_factory=lambda: _web_role_default("JURY", TEST_FLASH_MODEL))
+    chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8")))
+    final_gate: tuple[str, str] = field(default_factory=lambda: _web_role_default("FINAL_GATE", ("agy", "gemini-4-neon-high")))
+    web_variant: str = field(
+        default_factory=lambda: normalize_web_variant(os.environ.get("HACKBOT_WEB_VARIANT", DEFAULT_WEB_VARIANT))
+    )
+    solo_max_bounces: int = 1
+    relay_max_waves: int = field(default_factory=lambda: max(1, int(os.environ.get("HACKBOT_RELAY_MAX_WAVES", "2"))))
+    relay_min_wave2_minutes: float = field(default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_RELAY_MIN_WAVE2_MINUTES", "12"))))
+    relay_wave1_soft_share: float = 0.60
+    relay_wave1_hard_share: float = 0.68
+    relay_stall_window_minutes: float = 20.0
+    relay_wave1_model: tuple[str, str] = field(
+        default_factory=lambda: _role_from_env(
+            "RELAY_WAVE1",
+            _web_role_default("WEB_DEEP", TEST_FLASH_MODEL),
+        )
+    )
+    relay_wave2_model: tuple[str, str] = field(
+        default_factory=lambda: _web_role_default(
+            "RELAY_WAVE2",
+            (DEFAULT_DROID_HARNESS, "custom:claude-plan-opus-4-8"),
+            test_default=TEST_CROSS_MODEL,
+        )
+    )
     role_reasoning: str = field(
         default_factory=lambda: os.environ.get("HACKBOT_ROLE_REASONING", "high").strip().lower() or "high"
     )
@@ -265,9 +326,11 @@ class HackbotConfig:
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
     )
-    # Per-role scriptMode defaults (implementation.md §3.4)
+    # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
     def script_mode_for(self, role: str) -> str:
         if role in ("cartographer", "web_broad"):
+            return "on"
+        if role == "web_deep" and normalize_web_variant(self.web_variant) in ("var-04-solo", "var-08-relay"):
             return "on"
         return self.default_script_mode
 

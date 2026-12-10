@@ -43,7 +43,7 @@ def test_core_is_surface_and_layer_agnostic() -> None:
     violations: list[str] = []
     for py in (SRC_ROOT / "core").rglob("*.py"):
         for mod in _iter_imports(py):
-            if mod.startswith(("hackbot.surfaces", "hackbot.gateway", "hackbot.runtime")):
+            if mod.startswith(("hackbot.surfaces", "hackbot.gateway", "hackbot.runtime", "hackbot.variants")):
                 violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
     assert not violations, "\n".join(violations)
 
@@ -53,7 +53,7 @@ def test_kernel_never_statically_imports_surface_implementations() -> None:
     for layer in ("gateway", "runtime"):
         for py in (SRC_ROOT / layer).rglob("*.py"):
             for mod in _iter_imports(py):
-                if mod.startswith(("hackbot.surfaces.code", "hackbot.surfaces.web", "hackbot.surfaces.mobile")):
+                if mod.startswith(("hackbot.surfaces.code", "hackbot.surfaces.web", "hackbot.surfaces.mobile", "hackbot.variants")):
                     violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
     assert not violations, "\n".join(violations)
 
@@ -62,9 +62,13 @@ def test_surfaces_never_cross_import_each_other() -> None:
     violations: list[str] = []
     for py in (SRC_ROOT / "surfaces" / "code").rglob("*.py"):
         for mod in _iter_imports(py):
-            if mod.startswith(("hackbot.surfaces.web", "hackbot.surfaces.mobile")):
+            if mod.startswith(("hackbot.surfaces.web", "hackbot.surfaces.mobile", "hackbot.variants")):
                 violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
     for py in (SRC_ROOT / "surfaces" / "web").rglob("*.py"):
+        for mod in _iter_imports(py):
+            if mod.startswith(("hackbot.surfaces.code", "hackbot.surfaces.mobile")):
+                violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
+    for py in (SRC_ROOT / "variants").rglob("*.py"):
         for mod in _iter_imports(py):
             if mod.startswith(("hackbot.surfaces.code", "hackbot.surfaces.mobile")):
                 violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
@@ -77,3 +81,17 @@ def test_surface_registry_registers_code_web3_and_web_drivers() -> None:
     assert driver_for("code").surface_types == ("code", "web3")
     assert driver_for("web3").surface_types == ("code", "web3")
     assert driver_for("web").surface_types == ("web",)
+
+
+def test_variant_registry_registers_unified_web_variants() -> None:
+    import pytest
+    from hackbot.variants import list_web_variants, normalize_variant_name, resolve_web_variant
+
+    assert set(list_web_variants()) >= {"var-04-solo", "var-08-relay", "template-1"}
+    assert normalize_variant_name(None) == "var-04-solo"
+    assert normalize_variant_name("solo") == "var-04-solo"
+    assert normalize_variant_name("relay") == "var-08-relay"
+    assert resolve_web_variant("solo").name == "var-04-solo"
+    assert resolve_web_variant("relay").name == "var-08-relay"
+    with pytest.raises(ValueError, match="unknown web variant"):
+        normalize_variant_name("nonexistent-variant")

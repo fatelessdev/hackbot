@@ -193,11 +193,11 @@ def test_6_paused_with_zero_active_runs_skips_list_sessions_and_lazy_web_spawn(s
     tick(orch)
     assert list_calls == 0  # §3.7 #9: paused + 0 active runs skips IPC polling completely!
 
-    # Unpause -> lazy Stage 0 spawns ONLY cartographer (not verifier/final_gate/web_deep at T+0)
+    # Unpause -> default unified web variant (`var-04-solo`) spawns ONLY `web_deep` (no cartographer/verifier at T+0)
     hq.write_settings(tmp_cfg, paused=False, hunting=["tgt_web_1"])
     tick(orch)
     roles = [str(r["role"]) for r in store.list_runs(target_id="tgt_web_1")]
-    assert roles == ["cartographer"]
+    assert roles == ["web_deep"]
 
 
 def test_7_final_gate_nudged_reaped_restarted_with_candidate_and_connection_error_retried(

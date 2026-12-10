@@ -435,24 +435,40 @@ class _FakeIpc:
 
 
 def test_orchestrator_web_run_turn_end_marks_non_candidate_role_done(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
-    store = HuntStore(cfg.db_path, config=cfg)
+    srv, base_url, _hdrs = _start_spa_server()
     try:
-        res = hq.add_web_target(store, cfg, handle="turn-end-app", urls=["https://app.example.com"])
-        tid = res["target"]
-        ipc = _FakeIpc()
-        orch = Orchestrator(store, ipc, config=cfg, target_ids=[tid], notifier=lambda *a: None)
-        asyncio.run(orch.tick())
-        carto = store.live_run(tid, "cartographer")
-        assert carto is not None
-        cid = str(carto["chat_id"])
-        # Mark the cartographer's turn finished cleanly
-        ipc.chats[cid] = {"chatId": cid, "status": "idle", "lastTurnOutcome": {"finishedAt": "2026-11-28T13:10:00Z", "status": "completed"}}
-        asyncio.run(orch.tick())
-        updated = store.get_run(str(carto["run_id"]))
-        assert updated["status"] == "done"
-        # Stage 1 should now have lazily spawned web_broad & web_deep!
-        roles = {str(r["role"]) for r in store.list_runs(target_id=tid)}
-        assert "web_broad" in roles and "web_deep" in roles
+        cfg = _make_cfg(tmp_path)
+        cfg.stage0_live_collect = True
+        cfg.allow_local_fixture_scope = True
+        store = HuntStore(cfg.db_path, config=cfg)
+        try:
+            res = hq.add_web_target(store, cfg, handle="solo-live-app", urls=[base_url], headers={"X-YesWeHack": "solo"})
+            tid = res["target"]
+            ipc = _FakeIpc()
+            orch = Orchestrator(store, ipc, config=cfg, target_ids=[tid], notifier=lambda *a: None)
+            asyncio.run(orch.tick())
+            assert store.live_run(tid, "cartographer") is None
+            broad = store.live_run(tid, "web_broad")
+            assert broad is not None
+            assert broad["model_id"] == "custom:opencode-go-deepseek-v4.1-flash"
+            assert "Offline 0-RPS Factual Surface Map" in ipc.created[0]["prompt"]
+            bcid = str(broad["chat_id"])
+            ipc.chats[bcid] = {"chatId": bcid, "status": "idle", "lastTurnOutcome": {"finishedAt": "2026-11-28T13:05:00Z", "status": "completed"}}
+            asyncio.run(orch.tick())
+            assert store.get_run(str(broad["run_id"]))["status"] == "done"
+
+            deep = store.live_run(tid, "web_deep")
+            assert deep is not None
+            assert deep["model_id"] == "custom:opencode-go-deepseek-v4.1-flash"
+            assert "Variant 04 — Single-Frontier Minimalist Brief" in ipc.created[1]["prompt"]
+            assert "promoteUser" in ipc.created[1]["prompt"]
+            cid = str(deep["chat_id"])
+            ipc.chats[cid] = {"chatId": cid, "status": "idle", "lastTurnOutcome": {"finishedAt": "2026-11-28T13:10:00Z", "status": "completed"}}
+            asyncio.run(orch.tick())
+            assert store.get_run(str(deep["run_id"]))["status"] == "done"
+            assert store.get_target(tid)["status"] == "done"
+        finally:
+            store.close()
     finally:
-        store.close()
+        srv.shutdown()
+        srv.server_close()

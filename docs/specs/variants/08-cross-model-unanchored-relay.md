@@ -1,7 +1,7 @@
 # Variant 08: Cross-Model Unanchored Relay (Fresh-Eyes Multi-Wave Hunter)
 
-> **Git Branch / Worktree:** `exp/v8-var-08-relay` (`/home/fate1ess/hackbot-worktrees/var-08-relay`)  
-> **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **Partial Template 1** (keeps `WebScopeProxy`, 6 native `hb_*` tools, conditional `site-repo/`, `PreCompact`, Stop #1 coverage hook, watchdog, and detached fresh `final_gate` per candidate)
+> **Module Path:** `src/hackbot/variants/relay.py` (selectable via `--variant var-08-relay` / `--variant relay`)  
+> **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **Partial Template 1** (keeps `WebScopeProxy`, single-source `hb` CLI, conditional `site-repo/`, `PreCompact`, Stop #1 coverage hook, watchdog, and detached fresh `final_gate` per candidate)
 
 ---
 
@@ -15,11 +15,11 @@ Variant 08 attacks all three directly with **zero Workstream coordination chatte
 
 ---
 
-## 2. Exact Delta Over Template 0 (`surfaces/web/relay.py`)
+## 2. Exact Delta Over Template 0 (`src/hackbot/variants/relay.py`)
 1. **Step 0 — Shared 0-Token Deterministic Recon + Conditional `site-repo/`:**
    - Identical to Template 0 / `var-04-solo`: runs `collect_live_stage0()` (when live), writes `<= 200`-line `<shared>/surface-dossier.md` + `<shared>/auto-signals.json`, materializes `<shared>/site-repo/`, and runs 0-RPS offline `web_broad` ONLY when `should_run_offline_decompile(repo_meta)` is true.
 2. **Wave 1 — Primary Unbroken Hunter (`web_deep`, Model A):**
-   - Runs identically to `var-04-solo` using `WebScopeProxy`, 6 native `hb_*` tools, `Script` CodeMode, `PreCompact`, watchdog, and Stop #1 coverage hook.
+   - Runs identically to `var-04-solo` using `WebScopeProxy`, single-source `hb` CLI, `Script` CodeMode, `PreCompact`, watchdog, and Stop #1 coverage hook.
    - **Smart Adaptive Handoff (Never kills productive streaks!):**
      - **Natural handoff:** If Wave 1 finishes cleanly (`status == "done"`) and remaining wall-clock budget `>= relay_min_wave2_minutes` (default `12m`), immediately launch Wave 2.
      - **Stall-only soft/hard handoff:** If Wave 1 is still running past `relay_wave1_soft_share` (`0.60` of target budget) **AND** has produced **0 new candidates in the last `relay_stall_window_minutes` (`20m`)**, send ONE graceful wrap-up nudge; if still stalled past `relay_wave1_hard_share` (`0.68`) with `0` recent candidates, interrupt Wave 1 cleanly and start Wave 2. *(A productive wave actively filing bugs keeps running uninterrupted!)*

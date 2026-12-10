@@ -297,6 +297,7 @@ def test_web_pipeline_routing_settled_ledger_filtering_lazy_dispatch_and_neon_id
             self.spawned.append((t_id, role))
             seed_run(store, run_id=f"run_auto_{role}", target_id=t_id, role=role)
 
+    tmp_cfg.web_variant = "template-1"
     orch = FakeOrch()
     dispatch_web_target(orch, tid)
     roles_spawned = [r for _, r in orch.spawned]

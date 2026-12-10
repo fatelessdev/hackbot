@@ -42,25 +42,17 @@
   - **Work:** Add optional `hbPreCompactHook` (`{ command, timeout? }`) to session settings and optional `surface?: "code" | "web3" | "web" | "mobile"` INSIDE `HbSandbox` (so `spawn-agent.ts:406` inherits `hbSandbox` + `HB_SURFACE` to every spawned Workstream child automatically!); ALSO forward `hbPreCompactHook: sessionService.getHbPreCompactHook()` in `spawn-agent.ts:403-407` so long-running child agents inherit `PreCompact` too! Extend `getHackbotSessionHooks()` in `hackbotAirgap.ts` to fire `HookEventName.PreCompact` even when global hooks are disabled; export `HB_SURFACE` inside `airgapEnvironment()` (strictly so `hb --help` and `hb` CLI filter commands per surface inside `bwrap` — NOT for prompt branching in `profile.ts`); pass optional `orchestratorCompactionTokenLimit` (~70k tokens for Workstream leads so leads stay sharp + trigger `readHackbotLeadRosterReminder`); default `droidShieldEnabled=false` on `hackbot-airgap` sessions.
   - **Verify:** `bun test src/sandbox/hackbotAirgapPolicy.test.ts` passes (`PreCompact` fires with global hooks off, `HB_SURFACE` present in `bwrap` argv, `hbSandbox.surface` & `hbPreCompactHook` inherited by spawned child agents, `droidShieldEnabled` defaults `false`).
 
-- [x] **T0.4 — Register 8 Native `hb_*` Droid Tools (`4` Core + `4` Self-Describing Deferred) + Unlock `tool-search-cli` & `structured-output-cli` in Airgap Ceiling** *(DONE: `hackbotTools.test.ts` 5/5 pass)*
+- [x] **T0.4 — Unlock `tool-search-cli` & `structured-output-cli` in Airgap Ceiling (and Retire Dual Droid Wrappers in Turn 63)** *(DONE: single-source `hb` CLI + transparent `WebScopeProxy`; dual TypeScript tool wrappers retired in Turn 63 after `0/5,958` deferred calls)*
   - **Depends On:** `T0.3`
-  - **Reads (Specs):** `docs/specs/templates/tool-and-skill-delivery.md`, `docs/specs/templates/tool-schemas.md`, `docs/specs/decision-log.md` (Turn 10)
-  - **Files (Create / Modify):**
-    - **Create:** `/home/fate1ess/Projects/daemon/droid/src/tools/hackbot/definitions.ts`
-    - **Create:** `/home/fate1ess/Projects/daemon/droid/src/tools/hackbot/executor.ts`
-    - **Create:** `/home/fate1ess/Projects/daemon/droid/src/tools/hackbot/index.ts`
-    - **Create:** `/home/fate1ess/Projects/daemon/droid/src/tools/hackbot/hackbotTools.test.ts`
-    - **Modify:** `/home/fate1ess/Projects/daemon/droid/src/tools/tui.ts` (1-line conditional registration when `isHackbotAirgapSession()`)
-    - **Modify:** `/home/fate1ess/Projects/daemon/droid/src/sandbox/hackbotAirgapPolicy.ts` (add the 8 `hb_*` tool IDs PLUS `'tool-search-cli'` (`ToolSearch`) AND `'structured-output-cli'` (`StructuredOutput`) to `AIRGAP_BASE_TOOL_IDS` ceiling so `resolveAirgapRestrictToolIds` never silently strips `ToolSearch` or `StructuredOutput` from airgap roles that request them!)
-  - **Work:** Copy-paste & wire exact flat Zod schemas + descriptions from `tool-schemas.md` (`hb_http`, `hb_browse`, `hb_state` w/ `evidence_index`, `hb_finding` as `deferred: false`; `hb_sweep_authz_fk_workflow`, `hb_race_burst`, `hb_oob_canary`, `hb_recon_js_subdomains` as `deferred: true`). Executor connects directly to `/run/hackbot/hb.sock` with `sessionService.getHbCapToken()` (zero `bwrap`/Python fork per probe; `Execute` stays locked inside `bwrap --unshare-all`).
-  - **Verify:** `bun test src/tools/hackbot/hackbotTools.test.ts` passes (non-airgap sessions see `0` `hb_*` tools; `resolveAirgapRestrictToolIds` keeps `'tool-search-cli'`, `'structured-output-cli'`, and requested `hb_*` tools while blocking unrequested ones; `nestedToolDeclarations.ts` compiles clean `declare const tools` bindings).
+  - **Reads (Specs):** `docs/specs/templates/tool-and-skill-delivery.md`, `docs/specs/decision-log.md` (Turns 10, 63)
+  - **Files (Modify):** `/home/fate1ess/Projects/daemon/droid/src/sandbox/hackbotAirgapPolicy.ts` (keep `'tool-search-cli'`, `'structured-output-cli'`, `'script-cli'`, and `'web_search'` inside `AIRGAP_BASE_TOOL_IDS`).
+  - **Verify:** Droid `bun test` (`22/22` pass) confirms clean airgap policy and zero duplicate wrapper surfaces.
 
-- [x] **T0.5 — Rebuild `droid.exe` & Run Parity + CodeMode Smoke Gate** *(DONE: built `/home/fate1ess/Projects/daemon/droid/dist/droid` w/ Bun 1.4.4; `parity.ts` 4/4 wire formats `identical`)*
+- [x] **T0.5 — Rebuild `droid` Binary & Run Parity + Airgap Smoke Gate** *(DONE: built `/home/fate1ess/Projects/daemon/droid/dist/droid` w/ Bun 1.4.5; `parity.ts` 4/4 wire formats `identical`)*
   - **Depends On:** `T0.2`, `T0.4`
-  - **Reads (Specs):** `/home/fate1ess/Projects/daemon/droid/README.md`, `docs/specs/templates/tool-schemas.md` (External Check)
-  - **Files (Build Output):** `/home/fate1ess/Projects/daemon/droid/dist/droid.exe` (and stage binary as configured by local daemon)
-  - **Work:** Run `bun scripts/build.ts` (Bun 1.4.4) and run `parity.ts` against non-Hackbot baseline + smoke test `Script` CodeMode calling `tools.hb_state({ op: "status" })`, `tools.ToolSearch` loading `hb_race_burst`, and `StructuredOutput`.
-  - **Verify:** `parity.ts` reports `0` drift on non-Hackbot sessions; airgap smoke confirms `tools.hb_state` + deferred `ToolSearch` + `StructuredOutput` succeed cleanly.
+  - **Reads (Specs):** `/home/fate1ess/Projects/daemon/droid/README.md`, `docs/specs/templates/tool-and-skill-delivery.md`
+  - **Work:** Run `/usr/bin/bun scripts/build.ts`, atomically install to `$(readlink -f /home/fate1ess/.local/opt/daemon/current/bin/droid)`, and verify `parity.ts` + airgap smoke (`hb status`, `Script` CodeMode, `StructuredOutput`).
+  - **Verify:** `parity.ts` reports `0` drift on non-Hackbot sessions; airgap smoke succeeds cleanly.
 
 ---
 
@@ -208,16 +200,16 @@
 
 ---
 
-## Milestone 6 — Git Worktree A/B Variants → Ultimate v8 → Add-Ons B, C & D → First Live Hunt
+## Milestone 6 — Unified In-Repo A/B Variants (`src/hackbot/variants/`) → Ultimate v8 → Add-Ons B, C & D → First Live Hunt
 
-- [ ] **T6.1 — Implement Active Scaffolding Variants in Separate Git Worktrees (`exp/v8-var-*`) off Verified Template 0**
+- [ ] **T6.1 — Implement Active Scaffolding Variants Inside `src/hackbot/variants/` (Selectable via `--variant` / `HACKBOT_WEB_VARIANT`)**
   - **Depends On:** `T0.5`, `T1.2`, `T4.3`
   - **Reads (Specs):** `docs/specs/variants/README.md` + `docs/specs/variants/{03,04,08}-*.md`
-  - **Worktree Sub-Tickets (each modifies ONLY its lean orchestration/config delta; retired `01`, `02`, `05`, `06`, `07` removed in Turn 57 — with `05`'s 2-Tier Jury preserved as pluggable Add-On D in `T6.3c`):**
-    - [ ] **T6.1c (`exp/v8-var-03-mission`):** `driver.py` / `pipeline.py` — Droid Missions 2.0 Workstream Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`, tenant-partitioned actors) + detached fresh `final_gate` (`03-droid-native-mission-lead.md`).
-    - [x] **T6.1d (`exp/v8-var-04-solo`):** `src/hackbot/surfaces/web/solo.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_04_solo.py` — 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate` (`04-single-frontier-minimalist.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-04-solo`, active baseline.)*
-    - [x] **T6.1h (`exp/v8-var-08-relay`):** `src/hackbot/surfaces/web/relay.py`, `config.py`, `pipeline.py`, `tests/web/test_variant_08_relay.py` — 0-token Step 0 + conditional `site-repo/` → Wave 1 (`Model A`) → strict unanchored SQLite-only handoff (0 `ruled_out` facts, 0 narrative, fresh Stop #1 counter) → Wave 2 (`Model B != Model A`) → detached fresh `final_gate` (`08-cross-model-unanchored-relay.md`). *(DONE in `/home/fate1ess/hackbot-worktrees/var-08-relay`.)*
-  - **Verify:** Each worktree's unit/integration tests pass before benchmarking.
+  - **Variant Sub-Tickets (retired `01`, `02`, `05`, `06`, `07` removed in Turn 57 — with `05`'s 2-Tier Jury preserved as pluggable Add-On D in `T6.3c`; separate git worktrees retired & unified onto `latest` in Turn 67):**
+    - [ ] **T6.1c (`var-03-mission`):** `src/hackbot/variants/mission.py` — Droid Missions 2.0 Workstream Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`, tenant-partitioned actors) + detached fresh `final_gate` (`03-droid-native-mission-lead.md`).
+    - [x] **T6.1d (`var-04-solo`):** `src/hackbot/variants/solo.py`, `src/hackbot/variants/__init__.py`, `tests/web/test_variant_04_solo.py` — 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate` (`04-single-frontier-minimalist.md`). *(DONE in-repo on `latest`, active baseline.)*
+    - [x] **T6.1h (`var-08-relay`):** `src/hackbot/variants/relay.py`, `src/hackbot/variants/__init__.py`, `tests/web/test_variant_08_relay.py` — 0-token Step 0 + conditional `site-repo/` → Wave 1 (`Model A`) → strict unanchored SQLite-only handoff (0 `ruled_out` facts, 0 narrative, fresh Stop #1 counter) → Wave 2 (`Model B != Model A`) → detached fresh `final_gate` (`08-cross-model-unanchored-relay.md`). *(DONE in-repo on `latest`.)*
+  - **Verify:** All variant unit/integration tests + `tests/test_architecture_boundaries.py` + `tests/test_spec_parity.py` pass before benchmarking.
 
 - [ ] **T6.2 — Run Head-to-Head BB Arena CTF Benchmark (`evals/bbarena-ctf/`) & Merge Winning Pieces into Ultimate v8**
   - **Depends On:** `T6.1`

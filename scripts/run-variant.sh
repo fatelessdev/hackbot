@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Isolated launcher for running any Hackbot v8 experiment worktree without colliding with
-# systemd's ~/.local/share/hackbot/hunt.sqlite or /run/hackbot/hb.sock.
+# Isolated launcher for running any in-repo Hackbot v8 web variant directly from this repository
+# without colliding with systemd's ~/.local/share/hackbot/hunt.sqlite or /run/hackbot/hb.sock.
 #
 # Usage:
-#   scripts/run-variant.sh <var-03-mission|var-04-solo|var-08-relay> <hb subcommand...>
+#   scripts/run-variant.sh <var-04-solo|solo|var-08-relay|relay|template-1> <hb subcommand...>
 # Example:
 #   scripts/run-variant.sh var-08-relay hq add-web --handle acme --url https://app.acme.test -H "X-YesWeHack: handle"
 #   scripts/run-variant.sh var-08-relay stage0 tgt_acme
@@ -13,49 +13,46 @@
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-    echo "Usage: $0 <var-03-mission|var-04-solo|var-08-relay> <hb args...>" >&2
+    echo "Usage: $0 <var-04-solo|solo|var-08-relay|relay|template-1> <hb args...>" >&2
     exit 2
 fi
 
-VARIANT="$1"
+RAW_VARIANT="$1"
 shift
 
-case "$VARIANT" in
-    var-03-mission|var-04-solo|var-08-relay) ;;
+case "$RAW_VARIANT" in
+    solo|var-04|var-04-solo) VARIANT="var-04-solo" ;;
+    relay|var-08|var-08-relay) VARIANT="var-08-relay" ;;
+    template-1|template1|staged) VARIANT="template-1" ;;
     *)
-        echo "Unknown variant '$VARIANT' (expected var-03-mission, var-04-solo, or var-08-relay)" >&2
+        echo "Unknown variant '$RAW_VARIANT' (expected var-04-solo|solo, var-08-relay|relay, or template-1)" >&2
         exit 2
         ;;
 esac
 
-WORKTREE_ROOT="${HACKBOT_WORKTREES_DIR:-$HOME/hackbot-worktrees}/$VARIANT"
-if [[ ! -d "$WORKTREE_ROOT/src/hackbot" ]]; then
-    echo "Worktree not found: $WORKTREE_ROOT/src/hackbot" >&2
-    exit 1
-fi
-
-VENV_PY="${HACKBOT_VENV_PY:-$HOME/hackbot/.venv/bin/python}"
-EXP_DATA="$HOME/.local/share/hackbot-exp/$VARIANT"
-mkdir -p "$EXP_DATA" "$WORKTREE_ROOT/var/logs" "$WORKTREE_ROOT/var/flows" "$WORKTREE_ROOT/var/twins" "$WORKTREE_ROOT/work"
+REPO_ROOT="${HACKBOT_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+VENV_PY="${HACKBOT_VENV_PY:-$REPO_ROOT/.venv/bin/python}"
+EXP_ROOT="${HACKBOT_EXP_DIR:-$HOME/.local/share/hackbot-exp}/$VARIANT"
+EXP_DATA="$EXP_ROOT/data"
+mkdir -p "$EXP_DATA" "$EXP_ROOT/var/logs" "$EXP_ROOT/var/flows" "$EXP_ROOT/var/twins" "$EXP_ROOT/work"
 # Share read-only synced bounty catalog cache while keeping hunt.sqlite strictly isolated per variant.
 if [[ -d "$HOME/.local/share/hackbot/catalog" && ! -e "$EXP_DATA/catalog" ]]; then
     ln -s "$HOME/.local/share/hackbot/catalog" "$EXP_DATA/catalog"
 fi
 
-export PYTHONPATH="$WORKTREE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
-export HACKBOT_REPO_ROOT="$WORKTREE_ROOT"
+export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+export HACKBOT_REPO_ROOT="$REPO_ROOT"
+export HACKBOT_WEB_VARIANT="$VARIANT"
 export HACKBOT_DATA_DIR="$EXP_DATA"
-export HACKBOT_VAR_DIR="$WORKTREE_ROOT/var"
-export HACKBOT_WORK_DIR="$WORKTREE_ROOT/work"
+export HACKBOT_VAR_DIR="$EXP_ROOT/var"
+export HACKBOT_WORK_DIR="$EXP_ROOT/work"
 export HB_SOCKET="${HB_SOCKET:-/tmp/hackbot-$VARIANT.sock}"
 export HACKBOT_STAGE0_LIVE="${HACKBOT_STAGE0_LIVE:-1}"
 export HACKBOT_WEB_PROXY="${HACKBOT_WEB_PROXY:-1}"
-# Keep DeepSeek V4.1 Flash High testing mode unless HACKBOT_PROD_MODELS=1 is explicitly set by the operator.
+# Keep DeepSeek V4.1 Flash testing mode unless HACKBOT_PROD_MODELS=1 is explicitly set by the operator.
 export HACKBOT_PROD_MODELS="${HACKBOT_PROD_MODELS:-0}"
 
 # Convenience subcommand: `run-variant.sh <variant> web-shell <target_id> <cmd...>`
-# Exports HTTP_PROXY/HTTPS_PROXY/SSL_CERT_FILE from `<work>/<tid>/shared/proxy.json` so native curl/python3/browser
-# run transparently through Hackbot's Scope/Rate/Header/Flow Proxy!
 if [[ "$1" == "web-shell" ]]; then
     shift
     if [[ $# -lt 2 ]]; then

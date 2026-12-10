@@ -591,6 +591,14 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     from hackbot.core.store import HuntStore
 
     _configure_service_logging("orchestrator")
+    if getattr(args, "variant", None):
+        from hackbot.core.config import normalize_web_variant
+
+        try:
+            cfg.web_variant = normalize_web_variant(args.variant)
+        except ValueError as exc:
+            raise HbError(str(exc)) from exc
+        os.environ["HACKBOT_WEB_VARIANT"] = cfg.web_variant
     cfg.ensure_dirs()
     # Live orchestrator enables 0-token Stage-0 live collection & local transparent web proxy unless disabled via env.
     cfg.stage0_live_collect = os.environ.get("HACKBOT_STAGE0_LIVE", "1").strip() != "0"
@@ -1051,6 +1059,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     orc.add_argument("--max-parallel", type=int, default=1)
     orc.add_argument("--interval", type=float, default=10.0)
     orc.add_argument("--once", action="store_true", help="One pass, then exit")
+    orc.add_argument("--variant", default="", help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1; default HACKBOT_WEB_VARIANT or var-04-solo)")
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)

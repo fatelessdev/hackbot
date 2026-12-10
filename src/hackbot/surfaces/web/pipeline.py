@@ -851,8 +851,8 @@ def candidate_priority_key(store: HuntStore, cand: sqlite3.Row) -> tuple[int, in
     return (score, int(cand["cand_id"]))
 
 
-def start_web_target(orch: Any, target_id: str) -> None:
-    """Template 0/1 startup: optional 0-token live Stage-0 collection -> lazy Stage-0 cartographer."""
+def _start_template1_web_target(orch: Any, target_id: str) -> None:
+    """Template 1 staged startup: optional 0-token live Stage-0 collection -> lazy Stage-0 cartographer."""
     if getattr(orch.cfg, "stage0_live_collect", False):
         from hackbot.surfaces.web.stage0 import collect_live_stage0
 
@@ -865,8 +865,15 @@ def start_web_target(orch: Any, target_id: str) -> None:
     orch.new_run(target_id, "cartographer")
 
 
+def start_web_target(orch: Any, target_id: str) -> None:
+    """Dispatch web target startup through the active in-repo variant (`cfg.web_variant`)."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(orch.cfg, "web_variant", None)).start_target(orch, target_id)
+
+
 def on_web_run_turn_end(orch: Any, run: Any, assistant_output: str) -> None:
-    """Mark non-candidate Template-0/1 web runs (`cartographer`, `web_broad`, `web_deep`, `chainer`) done on clean turn end."""
+    """Mark non-candidate web runs (`cartographer`, `web_broad`, `web_deep`, `chainer`) done on clean turn end."""
     del assistant_output
     rid = str(run["run_id"])
     orch.store.update_run_status(rid, "done", ended=True)
@@ -882,9 +889,13 @@ def variant_first_message(
     work_path: Path | None = None,
     notes_path: Path | None = None,
 ) -> str | None:
-    """Template 0 uses the standard `prompts-web.md` opening prompt unmodified."""
-    del cfg, store, run, target, base_text, work_path, notes_path
-    return None
+    """Delegate opening prompt customization to the active in-repo web variant."""
+    del work_path, notes_path
+    from hackbot.variants import resolve_web_variant
+
+    return resolve_web_variant(getattr(cfg, "web_variant", None)).build_first_message(
+        cfg, store, run=run, target=target, base_text=base_text
+    )
 
 
 def variant_role_options(
@@ -894,12 +905,22 @@ def variant_role_options(
     run: Any,
     target: Any,
 ) -> dict[str, Any]:
-    """Template 0 role options hook (variants may override, e.g., Var 06 offline `web_broad`)."""
-    del cfg, store, run, target
-    return {}
+    """Delegate per-role launcher options to the active in-repo web variant."""
+    from hackbot.variants import resolve_web_variant
+
+    return resolve_web_variant(getattr(cfg, "web_variant", None)).role_options(
+        cfg, store, run=run, target=target
+    )
 
 
 def dispatch_web_target(orch: Any, target_id: str) -> None:
+    """Dispatch web target progression through the active in-repo variant (`cfg.web_variant`)."""
+    from hackbot.variants import resolve_web_variant
+
+    resolve_web_variant(getattr(orch.cfg, "web_variant", None)).dispatch_target(orch, target_id)
+
+
+def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
     """Template 1 lazy stage-gated dispatch for web targets (implementation.md §3.5, §3.7 #6-#7)."""
     store: HuntStore = orch.store
     cfg = orch.cfg

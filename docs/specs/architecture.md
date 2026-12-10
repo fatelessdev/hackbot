@@ -132,12 +132,12 @@ Until Bounty #1 funds a `\$5/mo` Mullvad VPN, all live web traffic flows nativel
 
 ---
 
-## 3.4 Modular Templates, Separated Add-Ons & Git-Worktree A/B Scaffolding Variants (`ADR-0018`)
+## 3.4 Modular Templates, Separated Add-Ons & Unified In-Repo A/B Scaffolding Variants (`ADR-0018`)
 
 To avoid guessing which agent scaffolding extracts maximum intelligence from frontier models, v8 cleanly separates:
-- **Common Templates (`docs/specs/templates/`):** [`core-foundation.md`](templates/core-foundation.md) (**Template 0**, shared by all active variants, including `WebScopeProxy`, 6 native `hb_*` tools, Stage 0, and conditional `site-repo/` decompilation) and [`conversational-pipeline.md`](templates/conversational-pipeline.md) (**Template 1**, partially inherited for `PreCompact`, Settled Ledger, and detached fresh `final_gate`).
+- **Common Templates (`docs/specs/templates/`):** [`core-foundation.md`](templates/core-foundation.md) (**Template 0**, shared by all active variants, including `WebScopeProxy`, single-source `hb` CLI, Stage 0, and conditional `site-repo/` decompilation) and [`conversational-pipeline.md`](templates/conversational-pipeline.md) (**Template 1**, partially inherited for `PreCompact`, Settled Ledger, and detached fresh `final_gate`).
 - **Pluggable Add-On Modules (`docs/specs/addons/`):** Independent host/offline modules that plug into ANY variant — [Workflow State-Machine Breaker](addons/workflow-state-breaker.md), [Hot-Drop / Diff-First Watcher via Local Droid Listener](addons/hot-drop-diff-watcher.md), and [Offline Failure Ratchet](addons/failure-ratchet.md).
-- **3 Active Scaffolding Variants (`docs/specs/variants/`):** Built on top of Template 0 in separate **git branches / worktrees** (`exp/v8-var-03-mission`, `exp/v8-var-04-solo`, `exp/v8-var-08-relay`) and benchmarked head-to-head on Hard BB Arena CTF targets to lock **Ultimate v8** (`01`, `02`, `05`, `06`, `07` retired/removed).
+- **Active Scaffolding Variants (`src/hackbot/variants/`, `docs/specs/variants/`):** Built on top of Template 0 inside one unified in-repo package selectable at runtime via `--variant` / `HACKBOT_WEB_VARIANT` (`var-04-solo`, `var-08-relay`, spec-ready `var-03-mission`) and benchmarked head-to-head on Hard BB Arena CTF targets to lock **Ultimate v8** (`01`, `02`, `05`, `06`, `07` retired/removed).
 
 ---
 

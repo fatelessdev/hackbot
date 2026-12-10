@@ -932,6 +932,20 @@
 
 ---
 
+## Turn 67 — Unify Active Variants Into In-Repo `src/hackbot/variants/`, Retire Variant Git Worktrees & Enforce Zero-Drift Spec Parity
+- **Primary Evidence (Worktree Visibility & Drift Audit):**
+  1. `git ls-tree --name-only latest src/hackbot/surfaces/web/` confirmed neither `solo.py` (`exp/v8-var-04-solo`) nor `relay.py` (`exp/v8-var-08-relay`) existed on `latest` (`exp/v8-template-0`), blinding automated repo tools/loops to active variant code and incurring 20+ manual merge commits across sibling worktrees.
+  2. `grep` across active `docs/specs/` surfaced `>15` stale references to the Turn-63-deleted `6 native hb_*` Droid tools (`hb_state`, `hb_finding`, `hb_sweep_authz_fk_workflow`, `hb_race_burst`, `hb_oob_canary`, `hb_js_decompile`, `tool-schemas.md`) and `/home/fate1ess/hackbot-worktrees`.
+- **Changes Applied (Zero Fallbacks, Full-Stack Ripple):**
+  1. **Unified In-Repo Variant Package (`src/hackbot/variants/{__init__,common,solo,relay}.py`):** Deduplicated shared 0-token Step 0 + 12 KB surface-dossier brief helpers into `variants/common.py` (cutting ~230 LOC of duplicated boilerplate across `solo.py` and `relay.py`), added `VARIANT_REGISTRY` (`var-04-solo` / `solo` default, `var-08-relay` / `relay`, `template-1`), and wired runtime dispatch cleanly through `surfaces/web/pipeline.py`, `core/config.py` (`HACKBOT_WEB_VARIANT`, `normalize_web_variant`), and `cli.py` (`hb orchestrator --variant`).
+  2. **Worktree-Free Launchers (`scripts/run-variant.sh`, `evals/bbarena-ctf/run_ctf.py`):** Run directly from the main repo checkout (`PYTHONPATH=/home/fate1ess/hackbot/src`, `HACKBOT_WEB_VARIANT=<variant>`) with isolated per-variant runtime dirs under `~/.local/share/hackbot-exp/<variant>/`.
+  3. **Zero-Drift Spec & Boundary Gates (`tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_variant_{04_solo,08_relay}.py`, `docs/specs/**`, `AGENTS.md`, `README.md`):** Enforced AST boundary rules for `src/hackbot/variants/`, purged all stale retired `hb_*` native wrapper and worktree refs across active docs, and added `tests/test_spec_parity.py` to keep specs and skills permanently 1:1.
+- **Turn 67 External Check — PASS:**
+  - **PASS:** (1) `tests/test_architecture_boundaries.py` + `tests/test_spec_parity.py` + `tests/web/test_variant_04_solo.py` + `tests/web/test_variant_08_relay.py` + full `pytest` + `evals/bbarena-ctf/test_harness.py` pass cleanly; (2) `grep` across active docs/skills confirms `0` stale `hb_*` wrapper or `hackbot-worktrees` refs; (3) `/opt/hb-tools/bin/hb` rebuilt via `scripts/build-hb-zipapp.sh` and verified; (4) `exp/v8-template-0` and `latest` pushed to private `fatelessdev/hackbot` with identical commit SHA.
+  - **FAIL:** Any red test, any stale retired ref in active specs, any AST boundary violation, any broken zipapp entrypoint, or any diverged `latest` ref.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
