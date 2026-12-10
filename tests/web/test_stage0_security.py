@@ -265,7 +265,7 @@ print(json.dumps({{"url": "/api/from-jsluice"}}))
         assert res["ok"] is True
 
         records = [json.loads(ln) for ln in bwrap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        assert len(records) == 3
+        assert len(records) >= 3  # wakaru + jsluice urls/secrets (+ ast-grep when installed)
 
         js_dir = str(shared / "js")
         wakaru_out = str(shared / "js" / "decompiled" / "wakaru")
@@ -276,7 +276,7 @@ print(json.dumps({{"url": "/api/from-jsluice"}}))
         assert len(jsluice_recs) == 2
         assert {r["tool_argv"][1] for r in jsluice_recs} == {"urls", "secrets"}
 
-        for rec in (wakaru_rec, *jsluice_recs):
+        for rec in records:
             assert "--unshare-all" in rec["bwrap_opts"]
             assert "--clearenv" in rec["bwrap_opts"]
             assert "--share-net" not in rec["bwrap_opts"]

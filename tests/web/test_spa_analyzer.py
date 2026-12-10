@@ -179,6 +179,9 @@ def test_stage0_and_site_repo_full_spa_fixture_with_sandboxed_tools(tmp_path: Pa
         cfg.jsluice_bin = _dummy_bin(tmp_path, "jsluice")
         cfg.ast_grep_bin = _dummy_bin(tmp_path, "ast-grep")
         cfg.wasm_decompile_bin = _dummy_bin(tmp_path, "wasm-decompile")
+        cfg.katana_bin = str(tmp_path / "no-katana")
+        cfg.agent_browser_bin = str(tmp_path / "no-browser")
+        cfg.pd_httpx_bin = str(tmp_path / "no-pd-httpx")
 
         # Spy on wrap_offline_argv and intercept wrapped execution to assert bwrap --unshare-all & ro-binds
         wrap_calls: list[tuple[list[str], list[tuple[str, str]]]] = []
