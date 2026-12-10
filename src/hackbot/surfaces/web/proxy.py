@@ -690,7 +690,8 @@ class WebScopeProxy:
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
     ) -> None:
-        from hackbot.gateway.server import RateAndWafGuard, send_discord_webhook
+        from hackbot.core.notify import dispatch_webhooks
+        from hackbot.gateway.server import RateAndWafGuard
 
         self.store = store
         self.cfg = cfg
@@ -701,8 +702,8 @@ class WebScopeProxy:
         self.allow_local_fixture_scope = allow_local_fixture_scope
         self.dns_resolver = dns_resolver
         self.upstream_verify_tls = upstream_verify_tls
-        self.notifier: Callable[[str, dict[str, Any]], None] = notifier or (
-            lambda title, detail: send_discord_webhook(cfg.discord_webhook_url, title, detail)
+        self.notifier: Callable[[str, dict[str, Any]], Any] = notifier or (
+            lambda title, detail: dispatch_webhooks(cfg, title, detail, store=store)
         )
         self.stream_idle_timeout_s = max(0.05, float(stream_idle_timeout_s))
 

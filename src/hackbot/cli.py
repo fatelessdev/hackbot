@@ -1725,7 +1725,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         store = HuntStore(config.db_path, config=config)
 
         async def _serve_proxy() -> dict[str, Any]:
-            from hackbot.gateway.server import send_discord_webhook
+            from hackbot.core.notify import dispatch_webhooks
 
             proxy = proxy_mod.WebScopeProxy(
                 store,
@@ -1734,7 +1734,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
                 host=str(args.host),
                 port=int(args.port),
                 allow_local_fixture_scope=bool(args.allow_local_scope or config.allow_local_fixture_scope),
-                notifier=lambda title, detail: send_discord_webhook(config.discord_webhook_url, title, detail),
+                notifier=lambda title, detail: dispatch_webhooks(config, title, detail, store=store),
             )
             info = await proxy.start()
             print(json.dumps({**info, "env": proxy.env()}, sort_keys=True), flush=True)
