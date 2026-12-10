@@ -1298,13 +1298,7 @@
 - **Turn 68 External Check — PASS:**
   - **PASS:** (1) `pytest -q tests/runtime/test_hq.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with assertions covering fresh-install defaults, atomic `set_hunting` auto-resume + `resumed` flag, `target_detail` `hq_paused`/`hunting` fields, and `"Stopped"` fallback copy; (2) grep across `hq-plugin/{init,target,running}.luau` and `src/hackbot/runtime/hq.py` confirms zero overloaded `"Pause"` / `"Paused"` labels; (3) end-to-end `hb hq` CLI smoke test verifies JSON contracts for `add`, `target`, `hunt`, `show`, `rest`, `pause`, and `resume`.
   - **FAIL:** Any red test, any silent stall on first-run Start, any fresh-install idle regression, or any overloaded `"Pause"` / `"Paused"` label remaining.
-
----
-
-## Turn 68 — HQ Start Auto-Resumes & Distinct Paused/Stopped Vocabulary (PR #32)
-
-- **Decision:** Starting a target in HQ (`hb hq hunt <id> --on`) also clears the global HQ pause (`resumed: true` in the reply), because a Start that silently waits behind a global pause read as a stall. Per-target pauses read "Stopped"; the global pause reads "HQ paused". Audit follow-up: when HQ is paused and any target is set to hunt, the overview's `held()` banner leads with "All hunting is paused" and a "Resume all" action (`hq resume`, same as the header button), ahead of cooldown/loop banners. Merge follow-up: the waiting-list rank keeps #12's `handoff` kind.
-- **External Check — PASS:** `tests/runtime/test_hq.py` (auto-resume on Start, vocabulary, and `test_hq_plugin_paused_banner_offers_resume_all_before_other_holds`, which fails on the pre-change plugin). **Not verified here:** a live render of the installed HQ plugin (`plugin_status`); the installed copy loads from the operator's checkout. **FAIL:** a Start that leaves HQ paused, or a paused HQ with queued targets and no inline Resume.
+- **Merge follow-ups (PR #32):** when HQ is paused and any target is set to hunt, the overview's `held()` banner leads with "All hunting is paused" and a "Resume all" action (`hq resume`, same as the header button), ahead of cooldown/loop banners (`tests/runtime/test_hq.py::test_hq_plugin_paused_banner_offers_resume_all_before_other_holds`, fails on the pre-change plugin); the waiting-list rank keeps #12's `handoff` kind. Not verified here: a live render of the installed plugin (`plugin_status`), which loads from the operator's checkout.
 
 ---
 
