@@ -138,18 +138,24 @@ async def run_bounded_subprocess(
 
 
 # ---------------------------------------------------------------------------- shared bwrap
-def bwrap_base_argv(cfg: HackbotConfig, *, share_net: bool) -> list[str]:
-    argv = [cfg.bwrap_bin, "--unshare-all"]
-    if share_net:
-        argv.append("--share-net")
-    argv += ["--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+def bwrap_base_argv(cfg: HackbotConfig) -> list[str]:
+    argv = [
+        cfg.bwrap_bin,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
     for path in _SYSTEM_RO_PATHS:
         argv += ["--ro-bind-try", path, path]
     for target, link in _SYSTEM_SYMLINKS:
         argv += ["--symlink", target, link]
-    if share_net:
-        for path in _NETWORK_RO_PATHS:
-            argv += ["--ro-bind-try", path, path]
     tools_root = str(cfg.hb_tools_root)
     argv += ["--ro-bind-try", tools_root, tools_root]
     return argv
@@ -284,7 +290,7 @@ def build_static_argv(
     if tool not in STATIC_TOOLS:
         raise ValueError(f"unsupported static tool {tool!r}")
     env = static_sandbox_env()
-    argv = [cfg.prlimit_bin, f"--as={cfg.static_memory_limit_bytes}", *bwrap_base_argv(cfg, share_net=False)]
+    argv = [cfg.prlimit_bin, f"--as={cfg.static_memory_limit_bytes}", *bwrap_base_argv(cfg)]
     argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]  # forge for slither, read-only
     for name in STATIC_CACHE_MOUNTS:
         argv += ["--ro-bind-try", str((cfg.hb_cache_root / name).resolve()), f"{HB_CACHE_ROOT}/{name}"]
@@ -435,7 +441,7 @@ def wrap_offline_argv(
     A hostile bundle cannot reach the network, the Operator's home, or hackbot state (ADR-0011/ADR-0014).
     """
     env = _offline_sandbox_env()
-    argv = bwrap_base_argv(cfg, share_net=False)
+    argv = bwrap_base_argv(cfg)
     argv += ["--ro-bind-try", str(cfg.hb_tools_root), "/opt/hb-tools"]
     exe = Path(tool_argv[0]) if tool_argv else None
     if exe is not None and exe.is_absolute() and not exe.is_relative_to(cfg.hb_tools_root) and not exe.is_relative_to("/usr"):
