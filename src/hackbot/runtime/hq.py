@@ -118,6 +118,34 @@ def write_heartbeat(cfg: HackbotConfig, **state: Any) -> None:
     tmp.replace(path)
 
 
+def record_target_pause(cfg: HackbotConfig, target_id: str, reason: str) -> None:
+    """Persist a structured pause reason for *target_id* in `hq_heartbeat.json` without faking a loop beat."""
+    hb = read_heartbeat(cfg)
+    paused = dict(hb.get("paused") or {}) if isinstance(hb.get("paused"), dict) else {}
+    paused[str(target_id)] = str(reason)
+    hb["paused"] = paused
+    path = heartbeat_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(hb), encoding="utf-8")
+    tmp.replace(path)
+
+
+def clear_target_pause(cfg: HackbotConfig, target_id: str) -> None:
+    """Remove any stored pause reason for *target_id* from `hq_heartbeat.json`."""
+    hb = read_heartbeat(cfg)
+    paused = dict(hb.get("paused") or {}) if isinstance(hb.get("paused"), dict) else {}
+    if str(target_id) not in paused:
+        return
+    paused.pop(str(target_id), None)
+    hb["paused"] = paused
+    path = heartbeat_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(hb), encoding="utf-8")
+    tmp.replace(path)
+
+
 # ---------------------------------------------------------------- helpers
 def _age(ts: str | None) -> int | None:
     return None if not ts else max(0, int((parse_iso_ts(utc_now_iso()) - parse_iso_ts(str(ts))).total_seconds()))
@@ -237,6 +265,7 @@ _EVENTS = {
     "candidate": ("pen-new-square", "New candidate"),
     "run_replaced": ("danger-triangle", "Replaced a stuck agent"),
     "waf_freeze": ("clock-circle", "Cooling down"),
+    "session_expired": ("danger-triangle", "Session expired"),
     "filed": ("check", "Filed a report"),
     "not_filed": ("danger-triangle", "Couldn't file a report"),
     "file_error": ("danger-triangle", "Couldn't file a report"),
@@ -340,7 +369,21 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
         waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Paused"), "age": _age(t["updated_at"])})
-    rank = {"captcha": 0, "report": 0, "split": 1, "paused": 2}
+    from hackbot.runtime import sessions as session_svc
+
+    for srow in store.list_sessions():
+        smeta = session_svc.describe_session_row(srow)
+        if smeta["status"] == "expired" or smeta["jwt_expired"]:
+            actor = str(smeta["actor"])
+            tid = str(smeta["target_id"])
+            waiting.append({
+                "kind": "session_expired",
+                "target": tid,
+                "actor": actor,
+                "title": f"{actor} session expired",
+                "age": _age(srow["updated_at"]),
+            })
+    rank = {"captcha": 0, "report": 0, "session_expired": 1, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
     beat = _age(hb.get("at"))
@@ -358,10 +401,12 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     }
 
 
-def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
+def target_detail(store: HuntStore, target_id: str, cfg: HackbotConfig | None = None) -> dict[str, Any]:
     t = store.get_target(target_id)
     if not t:
         raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
     gaps = safe_json_loads(t["coverage_gaps_json"], {}) or {}
     order = {"tiebreak": 0, "checking": 1, "proving": 2, "queued": 3, "held": 4, "reported": 5, "unproved": 6, "closed": 7}
     cands = sorted((_candidate_row(store, c) for c in store.list_candidates(target_id)), key=lambda c: (order.get(str(c["status"]), 9), -int(c["id"])))
@@ -371,11 +416,19 @@ def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
         text = str(f["summary"])
         item = {"id": f["fact_id"], "text": text.removeprefix(NOTE), "age": _age(f["created_at"])}
         (notes if text.startswith(NOTE) else learned).append(item)
+    hb = read_heartbeat(cfg or store.config)
+    paused_map = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
+    paused_reason = (str(paused_map.get(target_id) or "") or "Paused") if t["status"] == "paused" else ""
+    sess_items = [
+        {**s, "age": _age(s.get("updated_at"))}
+        for s in session_svc.list_sessions(store, target_id)["sessions"]
+    ]
     return {
         "ok": True,
         "id": target_id,
         "surface": str(t["surface_type"]),
         "status": t["status"],
+        "paused": paused_reason,
         "scout": {
             "ended": _age(t["scout_ended_at"]),
             "unread": (gaps.get("unread") or []) if isinstance(gaps, dict) else [],
@@ -385,6 +438,7 @@ def target_detail(store: HuntStore, target_id: str) -> dict[str, Any]:
         "agents": [{**_agent(r), "status": r["status"]} for r in runs],
         "notes": notes,
         "learned": learned,
+        "sessions": sess_items,
     }
 
 
@@ -470,8 +524,83 @@ def set_hunting(store: HuntStore, cfg: HackbotConfig, target_id: str, on: bool) 
         raise KeyError(f"target {target_id} not found")
     if on and t["status"] == "done":  # Start on a finished target hunts it again, as a rerun
         store.set_target_status(target_id, "queued")
+    elif on and t["status"] == "paused":
+        clear_target_pause(cfg, target_id)
+        next_status = "verifying" if t["scout_ended_at"] else ("scouting" if store.list_runs(target_id=target_id) else "queued")
+        store.set_target_status(target_id, next_status)
+        store.append_event("target_resumed", {"target_id": target_id})
     now = [x for x in read_settings(cfg)["hunting"] if x != target_id]
     return {"ok": True, "settings": write_settings(cfg, hunting=[*now, target_id] if on else now)}
+
+
+def session_set(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    actor: str,
+    *,
+    cookies: Any = None,
+    headers: dict[str, str] | None = None,
+    jwt_raw: str | None = None,
+    merge: bool = False,
+    probe: bool = False,
+    probe_url: str | None = None,
+) -> dict[str, Any]:
+    """Update or create an actor session from Hackbot HQ (never echoes raw secret values)."""
+    if not store.get_target(target_id):
+        raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
+    res = session_svc.set_session(
+        store,
+        target_id,
+        actor,
+        cookies_raw=cookies,
+        headers_raw=headers,
+        jwt_raw=jwt_raw,
+        merge=merge,
+    )
+    if not res.get("ok"):
+        raise ValueError(str(res.get("error") or "failed to save session"))
+    if probe:
+        chk = session_svc.check_sessions(store, target_id, actor=str(res["actor"]), probe=True, probe_url=probe_url, cfg=cfg)
+        if chk.get("sessions"):
+            s0 = chk["sessions"][0]
+            res["status"] = s0["status"]
+            if "probe" in s0:
+                res["probe"] = s0["probe"]
+    _mark(store, f"You updated {res['actor']} credentials", target_id=target_id, actor=res["actor"])
+    return res
+
+
+def session_check(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    target_id: str,
+    actor: str | None = None,
+    *,
+    probe: bool = False,
+    probe_url: str | None = None,
+) -> dict[str, Any]:
+    """Inspect (and optionally live-probe) actor sessions for a target from Hackbot HQ."""
+    if not store.get_target(target_id):
+        raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
+    return session_svc.check_sessions(store, target_id, actor=actor, probe=probe, probe_url=probe_url, cfg=cfg)
+
+
+def session_delete(store: HuntStore, cfg: HackbotConfig, target_id: str, actor: str) -> dict[str, Any]:
+    """Delete an actor session from Hackbot HQ."""
+    if not store.get_target(target_id):
+        raise KeyError(f"target {target_id} not found")
+    from hackbot.runtime import sessions as session_svc
+
+    res = session_svc.delete_session(store, target_id, actor)
+    if not res.get("ok"):
+        raise ValueError(str(res.get("error") or "session not found"))
+    _mark(store, f"You deleted {res['actor']} session", target_id=target_id, actor=res["actor"])
+    return res
 
 
 def set_auto_submit(store: HuntStore, cfg: HackbotConfig, on: bool) -> dict[str, Any]:

@@ -239,6 +239,11 @@ class Orchestrator:
             self._recover_starts()
             self._recovered = True
         self._follow()
+        disk_paused = hq.read_heartbeat(self.cfg).get("paused")
+        if isinstance(disk_paused, dict):
+            for tid, reason in disk_paused.items():
+                if reason and not self.paused_why.get(str(tid)):
+                    self.paused_why[str(tid)] = str(reason)
         paused = {str(t["target_id"]): self.paused_why.get(str(t["target_id"]), "") for t in self.store.list_targets(status="paused")}
         hq.write_heartbeat(self.cfg, paused=paused)
         # §3.7 #9: skip `list_sessions()` when paused with 0 active runs.
@@ -440,13 +445,18 @@ class Orchestrator:
                 await self.ipc.command(str(run["chat_id"]), {"kind": "interrupt"})
 
     def resume(self) -> None:
-        """HQ's "Try again": paused source targets go on where they stopped. A role whose session failed to start gets
-        a new one; an agent that was holding a candidate is told to go on with it."""
+        """HQ's "Try again": paused targets go on where they stopped. Source targets re-nudge or restart roles;
+        web targets return to scouting/verifying so the web dispatcher restores their proxy and resumes."""
         for t in self.store.list_targets(status="paused"):
             tid = str(t["target_id"])
+            self.paused_why.pop(tid, None)
+            hq.clear_target_pause(self.cfg, tid)
+            if t["surface_type"] in WEB_SURFACES:
+                self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
+                self.store.append_event("target_resumed", {"target_id": tid})
+                continue
             if t["surface_type"] not in SOURCE_SURFACES:
                 continue
-            self.paused_why.pop(tid, None)
             self.store.set_target_status(tid, "verifying" if t["scout_ended_at"] else "scouting")
             roles = ("prover", "checker", "tiebreaker") if t["scout_ended_at"] else ("scout_lead", "prover", "checker", "tiebreaker")
             for role in roles:

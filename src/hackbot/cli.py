@@ -305,7 +305,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             counters = _gateway_counters(client)
             return hq.snapshot(store, cfg, frozen=counters.get("frozen_hosts"), gateway=bool(counters))
         if what == "target":
-            return hq.target_detail(store, args.id)
+            return hq.target_detail(store, args.id, cfg)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "log":
@@ -348,6 +348,65 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
             )
+        if what == "session-set":
+            cookies_val: Any = args.cookies_json
+            headers_val: dict[str, str] = _parse_headers(args.header)
+            jwt_val: str | None = None
+            merge_val = bool(args.merge)
+            probe_val = bool(args.probe)
+            probe_url_val: str | None = args.url
+            if getattr(args, "stdin", False):
+                raw_in = sys.stdin.read().strip()
+                if raw_in:
+                    try:
+                        payload = json.loads(raw_in)
+                    except ValueError as exc:
+                        raise HbError(f"invalid --stdin JSON payload: {exc}") from exc
+                    if not isinstance(payload, dict):
+                        raise HbError("--stdin payload must be a JSON object")
+                    if payload.get("cookies") is not None:
+                        cookies_val = payload["cookies"]
+                    elif payload.get("cookies_json") is not None and str(payload["cookies_json"]).strip():
+                        cookies_val = str(payload["cookies_json"]).strip()
+                    if isinstance(payload.get("headers"), dict):
+                        headers_val.update({str(k): str(v) for k, v in payload["headers"].items()})
+                    raw_hdr = payload.get("header")
+                    if isinstance(raw_hdr, str) and raw_hdr.strip():
+                        headers_val.update(_parse_headers([ln for ln in raw_hdr.splitlines() if ln.strip()]))
+                    elif isinstance(raw_hdr, list):
+                        headers_val.update(_parse_headers([str(x) for x in raw_hdr if str(x).strip()]))
+                    if payload.get("jwt_raw"):
+                        jwt_val = str(payload["jwt_raw"]).strip()
+                    if "merge" in payload:
+                        merge_val = bool(payload["merge"])
+                    if "probe" in payload:
+                        probe_val = bool(payload["probe"])
+                    if payload.get("url"):
+                        probe_url_val = str(payload["url"]).strip()
+            return hq.session_set(
+                store,
+                cfg,
+                args.id,
+                args.actor,
+                cookies=cookies_val,
+                headers=headers_val or None,
+                jwt_raw=jwt_val,
+                merge=merge_val,
+                probe=probe_val,
+                probe_url=probe_url_val,
+            )
+        if what == "session-check":
+            actor_name = getattr(args, "actor_opt", None) or getattr(args, "actor", None)
+            return hq.session_check(
+                store,
+                cfg,
+                args.id,
+                actor=actor_name,
+                probe=bool(args.probe),
+                probe_url=args.url,
+            )
+        if what == "session-delete":
+            return hq.session_delete(store, cfg, args.id, args.actor)
         raise HbError(f"unknown: {what}")
     except (KeyError, ValueError) as exc:
         raise HbError(str(exc.args[0]) if exc.args else str(exc)) from exc
@@ -907,10 +966,22 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
         if args.sub == "list":
             return cl.call("session_list")
         if args.sub == "import":
-            return cl.call("session_import", actor=args.actor, flow_id=args.from_flow)
-        if args.sub == "set":
             if args.actor is not None:
                 target_hint: str | None = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            return cl.call(
+                "session_import",
+                target_id=target_hint,
+                actor=actor,
+                flow_id=args.from_flow,
+                merge=bool(getattr(args, "merge", False)),
+            )
+        if args.sub == "set":
+            if args.actor is not None:
+                target_hint = args.target_or_actor
                 actor = args.actor
             else:
                 target_hint = None
@@ -929,6 +1000,7 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 actor=actor,
                 cookies=cookies,
                 headers=headers,
+                merge=bool(getattr(args, "merge", False)),
             )
         if args.sub == "check":
             target_hint = args.target
@@ -940,83 +1012,77 @@ def _session_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> 
                 "session_check",
                 target_id=target_hint,
                 actor=actor,
+                probe=bool(getattr(args, "probe", False)),
+                url=getattr(args, "url", None),
+            )
+        if args.sub == "delete":
+            if args.actor is not None:
+                target_hint = args.target_or_actor
+                actor = args.actor
+            else:
+                target_hint = None
+                actor = args.target_or_actor
+            return cl.call(
+                "session_delete",
+                target_id=target_hint,
+                actor=actor,
             )
         raise HbError(f"unknown session subcommand {args.sub!r}")
 
-    from hackbot.core.store import HuntStore, validate_actor_profile
-    from hackbot.gateway.server import normalize_session_credentials
+    from hackbot.core.store import HuntStore
+    from hackbot.runtime import sessions as session_svc
 
     cfg.ensure_dirs()
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         if args.sub == "list":
-            rows = store.list_sessions(args.target)
-            return {
-                "ok": True,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "expires_at": r["expires_at"],
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+            return session_svc.list_sessions(store, args.target)
         if args.sub == "set":
             if not args.actor:
-                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value]")
-            target_id = args.target_or_actor
-            try:
-                actor = validate_actor_profile(args.actor)
-            except ValueError as exc:
-                raise HbError(str(exc)) from exc
+                raise HbError("usage on host: hb session set <target> <actor> [--cookies-json ...] [-H Key:Value] [--merge]")
             raw_cookies = sys.stdin.read().strip() if getattr(args, "cookies_stdin", False) else args.cookies_json
-            try:
-                cookies, headers, jwt_raw = normalize_session_credentials(
-                    raw_cookies,
-                    _parse_headers(args.header),
-                )
-            except (ValueError, json.JSONDecodeError) as exc:
-                raise HbError(f"invalid session credentials: {exc}") from exc
-            store.save_session(
-                target_id,
-                actor,
-                cookies=cookies,
-                headers=headers,
-                jwt_raw=jwt_raw,
-                status="valid",
+            res = session_svc.set_session(
+                store,
+                args.target_or_actor,
+                args.actor,
+                cookies_raw=raw_cookies,
+                headers_raw=_parse_headers(args.header),
+                merge=bool(getattr(args, "merge", False)),
             )
-            return {
-                "ok": True,
-                "target_id": target_id,
-                "actor": actor,
-                "status": "valid",
-                "cookie_names": sorted(cookies.keys()),
-                "header_names": sorted(headers.keys()),
-                "has_jwt": bool(jwt_raw),
-            }
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session set failed"))
+            return res
+        if args.sub == "import":
+            if not args.actor:
+                raise HbError("usage on host: hb session import <target> <actor> --from-flow <flow_id> [--merge]")
+            res = session_svc.import_session(
+                store,
+                args.target_or_actor,
+                args.actor,
+                args.from_flow,
+                merge=bool(getattr(args, "merge", False)),
+            )
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session import failed"))
+            return res
         if args.sub == "check":
             if not args.target:
-                raise HbError("usage on host: hb session check <target> [--actor ...]")
-            rows = store.list_sessions(args.target)
-            if args.actor:
-                want = str(args.actor).strip().lower()
-                rows = [r for r in rows if str(r["actor_profile"]).lower() == want]
-            return {
-                "ok": True,
-                "target_id": args.target,
-                "sessions": [
-                    {
-                        "actor": r["actor_profile"],
-                        "actor_profile": r["actor_profile"],
-                        "status": r["status"] if "status" in r.keys() else "valid",
-                        "updated_at": r["updated_at"],
-                    }
-                    for r in rows
-                ],
-            }
+                raise HbError("usage on host: hb session check <target> [--actor ...] [--probe] [--url ...]")
+            return session_svc.check_sessions(
+                store,
+                args.target,
+                actor=args.actor,
+                probe=bool(getattr(args, "probe", False)),
+                probe_url=getattr(args, "url", None),
+                cfg=cfg,
+            )
+        if args.sub == "delete":
+            if not args.actor:
+                raise HbError("usage on host: hb session delete <target> <actor>")
+            res = session_svc.delete_session(store, args.target_or_actor, args.actor)
+            if not res.get("ok"):
+                raise HbError(str(res.get("error") or "session delete failed"))
+            return res
         raise HbError(f"unknown session subcommand {args.sub!r}")
     finally:
         store.close()
@@ -1096,6 +1162,24 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
+    hq_ss = hq_sub.add_parser("session-set", help="Set or refresh actor credentials for a target (supports --stdin JSON so secrets never appear in argv)")
+    hq_ss.add_argument("id", help="Target id")
+    hq_ss.add_argument("actor", help="Actor profile name (e.g. user_a)")
+    hq_ss.add_argument("--stdin", action="store_true", help="Read JSON payload ({cookies_json, header, headers, jwt_raw, merge, probe, url}) from stdin")
+    hq_ss.add_argument("--cookies-json", default=None)
+    hq_ss.add_argument("-H", "--header", action="append", default=[])
+    hq_ss.add_argument("--merge", action="store_true", help="Merge with existing stored cookies/headers instead of replacing")
+    hq_ss.add_argument("--probe", action="store_true", help="Run a live verification probe after saving")
+    hq_ss.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    hq_sc = hq_sub.add_parser("session-check", help="Inspect or live-probe actor sessions for a target")
+    hq_sc.add_argument("id", help="Target id")
+    hq_sc.add_argument("actor", nargs="?", default=None, help="Optional actor profile name")
+    hq_sc.add_argument("--actor", dest="actor_opt", default=None)
+    hq_sc.add_argument("--probe", action="store_true", help="Send a live GET probe with stored credentials")
+    hq_sc.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    hq_sd = hq_sub.add_parser("session-delete", help="Delete an actor session from a target")
+    hq_sd.add_argument("id", help="Target id")
+    hq_sd.add_argument("actor", help="Actor profile name")
 
     s0 = _add("stage0", help="Run 0-token deterministic Stage-0 recon/browser/JS collector (host only)")
     s0.add_argument("target_id", help="Registered web target id (e.g. tgt_acme)")
@@ -1287,7 +1371,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     itk_s.add_argument("--query", default=None)
     itk_s.add_argument("--limit", type=int, default=25)
 
-    ses = _add("session", help="Manage actor sessions (set/import/check/list; works in sandbox via gateway and on host)")
+    ses = _add("session", help="Manage actor sessions (list/set/import/check/delete; works in sandbox via gateway and on host)")
     ses_sub = ses.add_subparsers(dest="sub", required=True)
     ses_l = ses_sub.add_parser("list")
     ses_l.add_argument("--target", default=None)
@@ -1297,12 +1381,20 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ses_s.add_argument("--cookies-json", default=None)
     ses_s.add_argument("--cookies-stdin", action="store_true", help="Read cookies JSON object from stdin (zero shell quoting)")
     ses_s.add_argument("-H", "--header", action="append", default=[])
-    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (zero secrets on argv)")
-    ses_i.add_argument("actor", help="Named actor profile (e.g. user_a, user_b, admin)")
+    ses_s.add_argument("--merge", action="store_true", help="Merge incoming cookies/headers with existing stored credentials")
+    ses_i = ses_sub.add_parser("import", help="Import actor cookies/bearer token directly from a captured flow_id (sandbox: <actor>; host: <target> <actor>)")
+    ses_i.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
+    ses_i.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
     ses_i.add_argument("--from-flow", required=True, help="Captured login/auth flow_id from hb req / hb obs")
-    ses_c = ses_sub.add_parser("check", help="Inspect stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
+    ses_i.add_argument("--merge", action="store_true", help="Merge imported credentials with existing stored session")
+    ses_c = ses_sub.add_parser("check", help="Inspect or live-probe stored actor session health (sandbox: hb session check [actor]; host: hb session check <target> [--actor ...])")
     ses_c.add_argument("target", nargs="?", default=None, help="Actor name in sandbox (optional), or target_id on host")
     ses_c.add_argument("--actor", default=None)
+    ses_c.add_argument("--probe", action="store_true", help="Send a live GET probe with stored credentials")
+    ses_c.add_argument("--url", default=None, help="Explicit URL to probe when --probe is set")
+    ses_d = ses_sub.add_parser("delete", help="Delete a stored actor session (sandbox: hb session delete <actor>; host: hb session delete <target> <actor>)")
+    ses_d.add_argument("target_or_actor", help="Actor name in sandbox, or target_id when 2 positional args are given")
+    ses_d.add_argument("actor", nargs="?", default=None, help="Actor name when target_id is also passed")
 
     # fact
     fc = _add("fact", help="Read Target Brief, search, or record durable facts (incl. ruled_out / gate dead-ends)")

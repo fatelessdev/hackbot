@@ -1050,6 +1050,12 @@ class WebScopeProxy:
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
         # so multi-auth realms and manual JWT probes never brick a valid stored session.
         if not has_auth_override and actor not in ("direct", "unauth") and not actor.startswith("auth_"):
+            sess_row = self.store.get_session(self.target_id, actor)
+            sess_updated = str(sess_row["updated_at"] or "") if sess_row is not None else ""
+            if not hasattr(self, "_auth_fail_updated_at"):
+                self._auth_fail_updated_at: dict[str, str] = {}
+            if sess_updated and self._auth_fail_updated_at.get(actor) not in (None, sess_updated):
+                self._auth_fail_streak[actor] = 0
             loc = resp.headers.get("location", "")
             is_auth_fail = status == 401 or (status in (301, 302, 303, 307, 308) and "/login" in loc.lower())
             if is_auth_fail:
@@ -1060,13 +1066,16 @@ class WebScopeProxy:
                     (self.target_id, actor, path_shape),
                 ).fetchone()
                 if prior_ok is not None:
+                    self._auth_fail_updated_at[actor] = sess_updated
                     streak = self._auth_fail_streak.get(actor, 0) + 1
                     self._auth_fail_streak[actor] = streak
                     if streak >= 3:
-                        self.store.set_session_status(self.target_id, actor, "expired")
-                        self.store.append_event("session_expired", {"target_id": self.target_id, "actor": actor, "via": "proxy"})
+                        from hackbot.runtime.sessions import handle_session_expired
+
+                        handle_session_expired(self.store, self.cfg, self.target_id, actor, streak=streak, via="proxy")
             elif 200 <= status < 400:
                 self._auth_fail_streak[actor] = 0
+                self._auth_fail_updated_at.pop(actor, None)
         elif actor.startswith("auth_") and 200 <= status < 300:
             self._auto_register_inferred_actor(actor, fwd_headers)
 
