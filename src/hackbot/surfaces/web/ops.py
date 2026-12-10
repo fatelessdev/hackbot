@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -869,6 +871,188 @@ def build_compact_receipt(
     }
 
 
+_EVIDENCE_COLLECTIONS: tuple[str, ...] = (
+    "routes",
+    "forms",
+    "pages",
+    "graphql_ops",
+    "feature_flags",
+    "sinks",
+    "flows",
+    "objects",
+    "unknowns",
+)
+
+
+@dataclass(frozen=True)
+class _EvidenceIndexContext:
+    store: "HuntStore"
+    target_id: str
+    target: Any
+    program: Any
+    twin_key: str | None
+    shared_dir: Path
+    matcher: Callable[[str], bool] | None
+
+
+def _compile_evidence_filter(filter_str: str | None) -> Callable[[str], bool] | None:
+    if not filter_str:
+        return None
+    try:
+        pat = re.compile(filter_str, re.I)
+        return lambda s: pat.search(s) is not None
+    except re.error:
+        needle = filter_str.lower()
+        return lambda s: needle in s.lower()
+
+
+def _filter_and_page(
+    items_iter: Iterable[str],
+    matcher: Callable[[str], bool],
+    offset: int,
+    limit: int,
+    *,
+    count_only: bool = False,
+) -> tuple[int, list[str]]:
+    total = 0
+    page: list[str] = []
+    end = offset + limit
+    for item in items_iter:
+        if matcher(item):
+            if not count_only and offset <= total < end:
+                page.append(item)
+            total += 1
+    return total, page
+
+
+def _format_flow_row(r: Any) -> str:
+    return f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
+
+
+def _format_object_row(r: Any) -> str:
+    return f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}"
+
+
+def _format_form_entry(f: dict[str, Any]) -> str:
+    return (
+        f"{f.get('method', 'GET')} {f.get('action_path', '/')} fields=["
+        + ",".join(str(x.get("name") or "") for x in (f.get("fields") or []) if isinstance(x, dict) and x.get("name"))
+        + "]"
+        + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
+    )
+
+
+def _format_page_entry(pg: dict[str, Any]) -> str:
+    return f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
+
+
+def _page_single_collection(
+    ctx: _EvidenceIndexContext,
+    collection: str,
+    *,
+    offset: int,
+    limit: int,
+    count_only: bool = False,
+) -> tuple[int, list[str]] | None:
+    store = ctx.store
+    matcher = ctx.matcher
+
+    if collection == "flows":
+        # Full SQL-backed count & pagination (no silent 500-row cap!)
+        if matcher is None:
+            total = store.count_observations(ctx.target_id)
+            if count_only or offset >= total:
+                return total, []
+            rows = store.page_observation_summaries(ctx.target_id, offset=offset, limit=limit)
+            return total, [_format_flow_row(r) for r in rows]
+        return store.filter_observation_summaries(
+            ctx.target_id,
+            _format_flow_row,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
+    if collection == "objects":
+        if matcher is None:
+            total = store.count_actor_objects(ctx.target_id)
+            if count_only or offset >= total:
+                return total, []
+            rows = store.page_actor_object_summaries(ctx.target_id, offset=offset, limit=limit)
+            return total, [_format_object_row(r) for r in rows]
+        return store.filter_actor_object_summaries(
+            ctx.target_id,
+            _format_object_row,
+            matcher,
+            offset=offset,
+            limit=limit,
+            count_only=count_only,
+        )
+
+    if collection == "unknowns":
+        rows = store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
+            (ctx.target["program_id"], ctx.target_id),
+        ).fetchall()
+        items = [str(r["summary"]) for r in rows]
+        idx_path = ctx.shared_dir / "evidence-index.json"
+        if idx_path.is_file():
+            data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
+            raw_unknowns = data.get("unknowns") if isinstance(data, dict) else None
+            if raw_unknowns:
+                seen = set(items)
+                for u in raw_unknowns:
+                    s = str(u).strip()
+                    if s and s not in seen:
+                        seen.add(s)
+                        items.append(s)
+        if matcher is not None:
+            return _filter_and_page(items, matcher, offset, limit, count_only=count_only)
+        total = len(items)
+        return (total, []) if count_only else (total, items[offset : offset + limit])
+
+    if collection in ("routes", "graphql_ops", "feature_flags", "sinks") and ctx.program is not None:
+        sidecar_key = "flags" if collection == "feature_flags" else collection
+        handle = str(ctx.program["handle"])
+        if matcher is None and count_only:
+            return store.count_twin_sidecar(handle, sidecar_key, twin_key=ctx.twin_key), []
+        return store.page_twin_sidecar(
+            handle,
+            sidecar_key,
+            offset=offset,
+            limit=limit,
+            twin_key=ctx.twin_key,
+            matcher=matcher,
+            count_only=count_only,
+        )
+
+    if collection == "forms":
+        from hackbot.surfaces.web import html_forms
+
+        forms = html_forms.read_forms_artifact(ctx.shared_dir)
+        if matcher is not None:
+            return _filter_and_page((_format_form_entry(f) for f in forms), matcher, offset, limit, count_only=count_only)
+        total = len(forms)
+        if count_only:
+            return total, []
+        return total, [_format_form_entry(f) for f in forms[offset : offset + limit]]
+
+    if collection == "pages":
+        pages_idx = ctx.shared_dir / "site-repo" / "pages" / "index.json"
+        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
+        raw_pages = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
+        pages_list = [pg for pg in raw_pages if isinstance(pg, dict)]
+        if matcher is not None:
+            return _filter_and_page((_format_page_entry(pg) for pg in pages_list), matcher, offset, limit, count_only=count_only)
+        total = len(pages_list)
+        if count_only:
+            return total, []
+        return total, [_format_page_entry(pg) for pg in pages_list[offset : offset + limit]]
+
+    return None
+
+
 def page_evidence_index(
     store: "HuntStore",
     target_id: str,
@@ -883,14 +1067,24 @@ def page_evidence_index(
     if t is None:
         return {"ok": False, "error": f"target {target_id} not found"}
     p = store.get_program(str(t["program_id"]))
+    twin_key = store.twin_key_for_program(p) if p is not None else None
+    ctx = _EvidenceIndexContext(
+        store=store,
+        target_id=target_id,
+        target=t,
+        program=p,
+        twin_key=twin_key,
+        shared_dir=Path(str(t["shared_folder"])),
+        matcher=_compile_evidence_filter(filter_str),
+    )
     lim = max(1, min(int(limit), 100))
     off = max(0, int(offset))
 
     if collection == "all":
         summary: dict[str, int] = {}
-        for col_name in ("routes", "forms", "pages", "graphql_ops", "feature_flags", "sinks", "flows", "objects", "unknowns"):
-            sub = page_evidence_index(store, target_id, col_name, filter_str=filter_str, offset=0, limit=1)
-            summary[col_name] = int(sub.get("total") or 0) if sub.get("ok") else 0
+        for col_name in _EVIDENCE_COLLECTIONS:
+            res = _page_single_collection(ctx, col_name, offset=0, limit=1, count_only=True)
+            summary[col_name] = int(res[0]) if res is not None else 0
         return {
             "ok": True,
             "collection": "all",
@@ -899,67 +1093,13 @@ def page_evidence_index(
             "hint": "Pass a collection name (e.g. `hb evidence-index routes|forms|pages|flows|objects|unknowns`) to inspect items.",
         }
 
-    if collection == "flows":
-        # Full SQL-backed count & pagination (no silent 500-row cap!)
-        all_rows = list(store.iter_observations(target_id))
-        items = [
-            f"{r['flow_id']} {r['actor_profile']} {r['method']} {r['host']}{r['path_shape']} -> {r['status']} ({r['body_len']}B)"
-            for r in all_rows
-        ]
-    elif collection == "unknowns":
-        rows = store.conn.execute(
-            "SELECT summary FROM facts WHERE program_id=? AND (target_id IS NULL OR target_id=?) AND fact_kind='unknown' AND superseded_by IS NULL ORDER BY created_at DESC",
-            (t["program_id"], target_id),
-        ).fetchall()
-        items = [str(r["summary"]) for r in rows]
-        idx_path = Path(str(t["shared_folder"])) / "evidence-index.json"
-        if idx_path.is_file():
-            data = safe_json_loads(idx_path.read_text(encoding="utf-8"), {})
-            for u in data.get("unknowns") or []:
-                s = str(u).strip()
-                if s and s not in items:
-                    items.append(s)
-    elif collection in ("routes", "graphql_ops", "feature_flags", "sinks") and p is not None:
-        sidecar_key = "flags" if collection == "feature_flags" else collection
-        items = store.read_twin_sidecar(str(p["handle"]), sidecar_key)
-    elif collection == "objects":
-        objs = store.list_actor_objects(target_id)
-        items = [f"{r['actor']}:{r['entity_type']}.{r['field_name']}={r['value']}" for r in objs]
-    elif collection == "forms":
-        from hackbot.surfaces.web import html_forms
-
-        forms = html_forms.read_forms_artifact(Path(str(t["shared_folder"])))
-        items = [
-            f"{f.get('method', 'GET')} {f.get('action_path', '/')} fields=["
-            + ",".join(str(x.get("name") or "") for x in (f.get("fields") or []) if isinstance(x, dict) and x.get("name"))
-            + "]"
-            + (f" hidden={f.get('hidden_fields')}" if f.get("hidden_fields") else "")
-            for f in forms
-        ]
-    elif collection == "pages":
-        pages_idx = Path(str(t["shared_folder"])) / "site-repo" / "pages" / "index.json"
-        data = safe_json_loads(pages_idx.read_text(encoding="utf-8", errors="replace"), {}) if pages_idx.is_file() else {}
-        pages_list = data.get("pages") if isinstance(data, dict) and isinstance(data.get("pages"), list) else []
-        items = [
-            f"{pg.get('path', '/')} [{pg.get('status', 200)}, {pg.get('bytes', 0)}B] -> {pg.get('file', '')}"
-            for pg in pages_list
-            if isinstance(pg, dict)
-        ]
-    else:
+    res = _page_single_collection(ctx, collection, offset=off, limit=lim, count_only=False)
+    if res is None:
         return {
             "ok": False,
             "error": f"invalid collection {collection!r}; choose from all, routes, graphql_ops, feature_flags, sinks, flows, objects, unknowns, forms, pages",
         }
-
-    if filter_str:
-        try:
-            pat = re.compile(filter_str, re.I)
-            items = [x for x in items if pat.search(x)]
-        except re.error:
-            needle = filter_str.lower()
-            items = [x for x in items if needle in x.lower()]
-    total = len(items)
-    page = items[off : off + lim]
+    total, page = res
     return {
         "ok": True,
         "collection": collection,
