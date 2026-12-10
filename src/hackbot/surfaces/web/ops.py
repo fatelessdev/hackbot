@@ -1286,6 +1286,25 @@ _OAUTH_PATH_RE = re.compile(
     re.I,
 )
 _GRAPHQL_PATH_RE = re.compile(r"(?:^|/)(?:graphql|gql)(?:/|$)", re.I)
+_REVERSE_PROXY_HEADERS: frozenset[str] = frozenset(
+    {
+        "via",
+        "cf-ray",
+        "x-amz-cf-id",
+        "x-amz-cf-pop",
+        "x-fastly-request-id",
+        "x-served-by",
+        "x-varnish",
+        "x-akamai-transformed",
+        "x-envoy-upstream-service-time",
+        "x-haproxy-server",
+        "x-nginx-proxy",
+    }
+)
+_REVERSE_PROXY_SERVER_RE = re.compile(
+    r"\b(?:nginx|haproxy|envoy|cloudflare|cloudfront|varnish|akamai|fastly|apache|trafficserver|ats|caddy|traefik|openresty|awselb|alb)\b",
+    re.I,
+)
 
 
 def recommend_micro_skills(
@@ -1462,6 +1481,45 @@ def recommend_micro_skills(
         cache_reasons.append(f"cache headers ({', '.join(cache_hdr_seen[:3])})")
     if cache_reasons:
         recs.append({"skill": "bb-web-cache", "reason": "; ".join(cache_reasons[:2])})
+
+    # Skill 8: bb-web-desync (only when observed wire headers confirm a reverse-proxy or CDN layer)
+    proxy_reasons: list[str] = []
+    proxy_hdrs_seen: list[str] = []
+    proxy_servers_seen: list[str] = []
+    inspected_proxy = 0
+    for r in obs_rows:
+        if inspected_proxy >= 100 or (proxy_hdrs_seen and proxy_servers_seen):
+            break
+        fref = str(r["flow_file_ref"] or "").strip()
+        if not fref:
+            continue
+        fpath = Path(fref)
+        if not fpath.is_file():
+            continue
+        inspected_proxy += 1
+        try:
+            with gzip.open(fpath, "rt", encoding="utf-8", errors="replace") as gz:
+                raw_flow = json.loads(gz.read())
+            rh = raw_flow.get("response_headers") or raw_flow.get("headers") or {}
+            if isinstance(rh, dict):
+                for hk, hv in rh.items():
+                    low_k = str(hk).lower()
+                    if low_k in _REVERSE_PROXY_HEADERS and low_k not in proxy_hdrs_seen:
+                        proxy_hdrs_seen.append(low_k)
+                    elif low_k == "server":
+                        m = _REVERSE_PROXY_SERVER_RE.search(str(hv or ""))
+                        if m:
+                            srv = m.group(0).lower()
+                            if srv not in proxy_servers_seen:
+                                proxy_servers_seen.append(srv)
+        except Exception:
+            continue
+    if proxy_hdrs_seen:
+        proxy_reasons.append(f"reverse-proxy/CDN headers ({', '.join(proxy_hdrs_seen[:3])})")
+    if proxy_servers_seen:
+        proxy_reasons.append(f"proxy Server header ({', '.join(proxy_servers_seen[:2])})")
+    if proxy_reasons:
+        recs.append({"skill": "bb-web-desync", "reason": "; ".join(proxy_reasons[:2])})
 
     return recs
 

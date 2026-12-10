@@ -32,7 +32,7 @@ SKILLS = {
 WEB_SKILLS: dict[str, tuple[str, ...]] = {
     "cartographer": ("bb-web-hunt",),
     "web_broad": ("bb-web-hunt", "bb-web-spa-xss", "bb-web-graphql"),
-    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime"),
+    "web_deep": ("bb-web-hunt", "bb-web-chain", "bb-web-graphql", "bb-web-oauth", "bb-web-spa-xss", "bb-web-races-ssrf", "bb-web-jwt-proto", "bb-web-cache", "bb-web-realtime", "bb-web-desync"),
     "verifier": ("bb-web-verify",),
     "jury": ("bb-web-verify",),
     "chainer": ("bb-web-chain",),
@@ -78,8 +78,9 @@ _WEB_HUNTER_EXAMPLES = [
     'hb fact add ruled_out "<mechanism> — <why it holds>" --flow <flow_id>   # dead-end notebook (survives compaction; requires --flow)',
     'hb jwt inspect --actor user_a && hb jwt tamper --actor user_a --mode hs256 --pubkey-file <pem> --claims-json \'{"role":"admin"}\'   # modes: all|alg_none|hs256|kid|jku|claim',
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
+    'hb desync "<url>" --mode cl-te|te-cl|h2-cl|h2-te --actor user_a   # bounded host-layer HTTP/1.1 & HTTP/2 framing timing diagnostic',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
-    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime',
+    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime | reverse-proxy/CDN framing -> bb-web-desync',
     'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter (or bare key: value): title, at, version: live, then body story',
     'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason',
 ]

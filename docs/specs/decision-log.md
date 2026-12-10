@@ -1394,6 +1394,19 @@
   - **FAIL:** Any red test, `status`/`fact_list` `>= 10 ms` under concurrent sweeps/crawls, any leaked executor thread after `close()`, or any surviving `_sync_worker` reference in `src/`.
 
 ---
+## Turn 69 — Host-Layer Gateway Desync Engine (`hb desync`) & `bb-web-desync` Micro-Skill
+- **Classification:** Internal host-layer addition (not an external protocol bridge), following the async engine pattern in `src/hackbot/surfaces/web/race.py`. `WebScopeProxy` normalization and sandbox proxy enforcement remain untouched.
+- **Changes Applied:**
+  1. **`pyproject.toml`:** Declared `h2>=4.1` for pure-Python HTTP/2 frame emission.
+  2. **`src/hackbot/surfaces/web/desync.py`:** Implemented bounded, non-destructive timing diagnostics (`cl-te`, `te-cl` over raw host `asyncio`/`ssl` ALPN `http/1.1` sockets; `h2-cl`, `h2-te` over ALPN `h2` using `h2.connection.H2Connection`). Caps traffic at 1 control + `<= 2` probes with `>= 15s` per-host cooldown, enforces `ScopeChecker`, `verify_resolved_host_public`/`resolve_for_pin` DNS pinning, `RateAndWafGuard` WAF freeze, and `assemble_session_headers` safe-harbor/actor headers, and persists immutable `flow_id`s to `flows/*.json.gz` and SQLite `observations` accepted by `WebSurfaceDriver.validate_proof`.
+  3. **`src/hackbot/gateway/ops.py` & `src/hackbot/gateway/server.py`:** Registered `desync` in `_WEB_HUNTER_OPS`, `LIVE_NETWORK_OPS`, `_ASYNC_OPS`, and `_dispatch_async`, loading `surfaces/web/desync.py` via `load_surface_module("web", "desync")`.
+  4. **`src/hackbot/cli.py`:** Exposed `hb desync` for web and mobile surfaces only, matching `hb race`.
+  5. **`skills/bb-web-desync/SKILL.md`, `src/hackbot/runtime/prompts.py`, `src/hackbot/surfaces/web/ops.py`, & specs:** Added 20-line micro-skill, registered in `WEB_SKILLS["web_deep"]`, added reverse-proxy/CDN stack-match rule in `recommend_micro_skills`, and updated `tool-and-skill-delivery.md` and `prompts-web.md`.
+- **Turn 69 External Check — PASS:**
+  - **PASS:** `tests/web/test_web_desync.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with zero failures, confirming ACL gating, scope/SSRF/WAF/cooldown enforcement, raw H1.1 and H2 wire framing preservation, timing delta reporting, and `WebSurfaceDriver.validate_proof` acceptance.
+  - **FAIL:** Any boundary import violation, skill budget overflow, weakened `WebScopeProxy` normalization, or missing `flow_id` persistence.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

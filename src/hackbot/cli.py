@@ -26,16 +26,16 @@ from hackbot.core.models import ANTI_AI_STATUSES, FACT_KINDS, normalize_fact_kin
 from hackbot.core.util import safe_json_dumps
 
 
-OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
+OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
     "candidate", "verdict", "prior", "scope", "fact", "static", "build",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
-    "race", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
+    "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session",
 })
 CODE_ONLY_COMMANDS = frozenset({"build", "static", "prior"})
 WEB_ONLY_COMMANDS = frozenset({
-    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "oob",
+    "req", "probe", "crawl", "report", "sweep", "obs", "obj", "race", "desync", "oob",
     "js", "jwt", "proto", "evidence-index", "session",
 })
 HOST_ONLY_COMMANDS = frozenset({"daemon", "orchestrator", "hq", "intake", "stage0", "proxy", "coverage-hook"})
@@ -1329,6 +1329,16 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     rc_race.add_argument("--json-stdin", action="store_true")
     rc_race.add_argument("--count", type=int, default=8)
 
+    # desync
+    ds = _add("desync", help="Bounded HTTP/1.1 & HTTP/2 protocol framing timing diagnostic (<=2 probes)")
+    ds.add_argument("url")
+    ds.add_argument("--mode", choices=("cl-te", "te-cl", "h2-cl", "h2-te"), default="cl-te")
+    ds.add_argument("-X", "--method", default="POST")
+    ds.add_argument("--actor", default="user_a")
+    ds.add_argument("-H", "--header", action="append", default=[])
+    ds.add_argument("--timeout", type=float, default=None, help="Bounded socket timeout in seconds (0.2..15.0)")
+    ds.add_argument("--probes", type=int, default=1, choices=(1, 2), help="Number of diagnostic probes (1 or 2)")
+
     # oob
     oob = _add("oob", help="Host-managed Interactsh OOB canary allocator, lister & poller")
     oob_sub = oob.add_subparsers(dest="sub", required=True)
@@ -1723,6 +1733,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             headers=_parse_headers(args.header) or None,
             body=body,
             count=args.count,
+        )
+    if cmd == "desync":
+        return cl.call(
+            "desync",
+            url=args.url,
+            mode=args.mode,
+            method=args.method,
+            actor=args.actor,
+            headers=_parse_headers(args.header) or None,
+            timeout=args.timeout,
+            probes=args.probes,
         )
     if cmd == "oob":
         if args.sub == "new":
