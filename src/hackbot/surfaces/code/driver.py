@@ -5,8 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hackbot.core.paths import notes_path, work_path
-from hackbot.surfaces.code import cache, coverage, seeds, submodules, workcopy
+from hackbot.core.paths import (
+    BUILD_SLICE,
+    build_targets_dir,
+    ensure_program_cache,
+    notes_path,
+    program_of,
+    role_cache_dir,
+    run_sandbox,
+    work_path,
+)
+from hackbot.surfaces.code import coverage, seeds, submodules, workcopy
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -40,10 +49,26 @@ class CodeSurfaceDriver:
         role: str,
         run_id: str | None = None,
     ) -> dict[str, object]:
-        return cache.role_sandbox(cfg, store, target_id, role, run_id=run_id)
+        tgt = store.get_target(target_id)
+        if tgt is None:
+            raise KeyError(f"target {target_id} not found")
+        agent = role in CODE_AGENT_ROLES
+        out = run_sandbox(cfg, store, target_id, hunter=agent)
+        out["readOnlyRoots"] = [str(tgt["source_path"])] + ([str(tgt["shared_folder"])] if role == "prover" else [])
+        out["writableRoots"] = (
+            [str(work_path(cfg, target_id, role)), str(notes_path(cfg, target_id, role, run_id=run_id))]
+            if agent
+            else [str(tgt["shared_folder"])]
+        )
+        if agent:
+            program_id = program_of(store, target_id)
+            out["cgroupSlice"] = BUILD_SLICE
+            out["cargoTargetDir"] = str(build_targets_dir(cfg.var_dir, program_id) / role)
+            out["cacheDir"] = str(ensure_program_cache(role_cache_dir(cfg.var_dir, program_id, role), Path(cfg.hb_tools_root)))
+        return out
 
     def sync_role_cache(self, cfg: "HackbotConfig", store: "HuntStore", target_id: str, cache_dir: Path) -> str | None:
-        return seeds.sync_role_cache(cfg.var_dir, cache.program_of(store, target_id), cache_dir)
+        return seeds.sync_role_cache(cfg.var_dir, program_of(store, target_id), cache_dir)
 
     def validate_proof(
         self,

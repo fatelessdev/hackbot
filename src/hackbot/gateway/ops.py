@@ -60,7 +60,7 @@ ROLE_OPS: dict[str, frozenset[str]] = {
     "web_deep": _WEB_HUNTER_OPS | {"verdict"},
     "chainer": _WEB_HUNTER_OPS | {"verdict"},
     "verifier": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
-    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "obj", "obj_list", "jwt"},
+    "jury": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
     "final_gate": _COMMON | {"candidate", "candidate_list", "candidate_show", "verdict", "oob_poll", "obj", "obj_list", "jwt"},
 }
 STANCES = ("real", "drop", "unsure")
@@ -564,10 +564,15 @@ class V7Ops:
         out: dict[str, Any] = {"ok": True, "applied": applied, "candidate": self._candidate_view(cand, full=True, run=run)}
         draft = self.store.get_draft(cid)
         if role == "tiebreaker" and draft is not None:
-            path = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"])) / f"report-{cid}.md"
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from hackbot.core.paths import SafePathError, safe_write_text
+
+            notes_root = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"]))
+            notes_root.mkdir(parents=True, exist_ok=True)
+            path = notes_root / f"report-{cid}.md"
+            if path.is_symlink():
+                raise SafePathError(f"refusing to write through symlink: {path}")
             if first or not path.exists():  # later calls keep agent 4's edits
-                path.write_text(draft["markdown"], encoding="utf-8")
+                safe_write_text(notes_root, path, draft["markdown"], encoding="utf-8")
             out["draft"] = (
                 f"Agent 3's report is in {path}. Check it against your own reading and the code, edit it (wording, "
                 "severity, CVSS, CWE, anything wrong), and pass it with --report when you prove the candidate."
