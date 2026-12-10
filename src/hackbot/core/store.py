@@ -318,6 +318,20 @@ CREATE TABLE IF NOT EXISTS workflows (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS handoffs (
+    handoff_id TEXT PRIMARY KEY,
+    target_id TEXT REFERENCES targets(target_id),
+    actor_profile TEXT,
+    report_id TEXT REFERENCES reports(report_id),
+    browser TEXT NOT NULL CHECK (browser IN ('browser_a','browser_b')),
+    url TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'waiting_human'
+        CHECK (status IN ('waiting_human','completed','cancelled')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
@@ -327,6 +341,7 @@ CREATE INDEX IF NOT EXISTS idx_verdicts_cand ON verdicts(cand_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_oob_probes_target ON oob_probes(target_id);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_probe ON oob_hits(probe_id);
 CREATE INDEX IF NOT EXISTS idx_workflows_target ON workflows(target_id);
+CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
 """
 
 
@@ -1767,6 +1782,103 @@ class HuntStore:
         if by_status:
             lines.append("CANDIDATES: " + ", ".join(f"{k}={v}" for k, v in sorted(by_status.items())))
         return lines[:max_lines]
+
+    # --------------------------------------------------------------- handoffs
+    def create_handoff(
+        self,
+        *,
+        browser: str,
+        url: str = "",
+        message: str = "",
+        target_id: str | None = None,
+        actor_profile: str | None = None,
+        report_id: str | None = None,
+        status: str = "waiting_human",
+        handoff_id: str | None = None,
+    ) -> dict[str, Any]:
+        if browser not in ("browser_a", "browser_b"):
+            raise ValueError(f"invalid handoff browser {browser!r}; expected 'browser_a' or 'browser_b'")
+        if status not in ("waiting_human", "completed", "cancelled"):
+            raise ValueError(f"invalid handoff status {status!r}")
+        hid = handoff_id or new_ulid("hoff_")
+        now = utc_now_iso()
+        resolved_at = now if status != "waiting_human" else None
+        self.conn.execute(
+            """
+            INSERT INTO handoffs(
+                handoff_id, target_id, actor_profile, report_id, browser,
+                url, message, status, created_at, resolved_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                hid,
+                target_id,
+                actor_profile,
+                report_id,
+                browser,
+                str(url or ""),
+                str(message or ""),
+                status,
+                now,
+                resolved_at,
+            ),
+        )
+        self.conn.commit()
+        return {
+            "handoff_id": hid,
+            "target_id": target_id,
+            "actor_profile": actor_profile,
+            "report_id": report_id,
+            "browser": browser,
+            "url": str(url or ""),
+            "message": str(message or ""),
+            "status": status,
+            "created_at": now,
+            "resolved_at": resolved_at,
+        }
+
+    def get_handoff(self, handoff_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,))
+
+    def list_handoffs(
+        self,
+        *,
+        status: str | None = None,
+        target_id: str | None = None,
+        browser: str | None = None,
+        report_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        if target_id is not None:
+            clauses.append("target_id=?")
+            params.append(target_id)
+        if browser is not None:
+            clauses.append("browser=?")
+            params.append(browser)
+        if report_id is not None:
+            clauses.append("report_id=?")
+            params.append(report_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return self._all(f"SELECT * FROM handoffs{where} ORDER BY created_at DESC", tuple(params))
+
+    def resolve_handoff(self, handoff_id: str, *, status: str = "completed") -> sqlite3.Row:
+        if status not in ("completed", "cancelled"):
+            raise ValueError(f"invalid resolved handoff status {status!r}")
+        now = utc_now_iso()
+        cur = self.conn.execute(
+            "UPDATE handoffs SET status=?, resolved_at=? WHERE handoff_id=?",
+            (status, now, handoff_id),
+        )
+        self.conn.commit()
+        if not cur.rowcount:
+            raise KeyError(f"handoff {handoff_id} not found")
+        row = self.get_handoff(handoff_id)
+        assert row is not None
+        return row
 
     # --------------------------------------------------------------- sidecars
     def append_event(self, event_kind: str, payload: dict[str, Any]) -> None:

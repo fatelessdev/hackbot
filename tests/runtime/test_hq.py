@@ -173,3 +173,69 @@ def test_hq_renders_web_roles_and_web_proof_artifacts_without_keyerrors(store: H
     assert v["web_proof"]["proof_flows"] == ["flow_p1"]
     assert v["web_proof"]["oob_hits"] == ["hit_1"]
     assert v["web_proof"]["artifacts"] == ["/tmp/shot.png"]
+
+
+def test_hq_waiting_surfaces_browser_a_and_b_handoffs_and_completes_them(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
+    import json
+    import subprocess
+    from typing import Any
+    from hackbot.surfaces.web.browse import AgentBrowserDriver, BrowserABroker
+
+    rid = _report(store, minutes=0)
+    store.set_operator_status(rid, "captcha_paused", note="Turnstile on HackerOne")
+    hb_hoff = store.create_handoff(
+        browser="browser_b",
+        target_id=TID,
+        report_id=rid,
+        url="https://hackerone.com/acme-sec/reports/new",
+        message="Turnstile on HackerOne",
+    )
+    ha_hoff = store.create_handoff(
+        browser="browser_a",
+        target_id=TID,
+        actor_profile="user_a",
+        url="https://app.acme.test/login",
+        message="Log in as user_a in Browser A",
+    )
+
+    snap = hq.snapshot(store, tmp_cfg)
+    waiting = snap["waiting"]
+    # Browser B handoff is attached to the captcha report item (not duplicated); Browser A handoff is its own item
+    captcha_items = [w for w in waiting if w["kind"] == "captcha"]
+    handoff_items = [w for w in waiting if w["kind"] == "handoff"]
+    assert len(captcha_items) == 1 and captcha_items[0]["handoff"] == hb_hoff["handoff_id"]
+    assert len(handoff_items) == 1 and handoff_items[0]["handoff"] == ha_hoff["handoff_id"]
+    assert handoff_items[0]["browser"] == "browser_a" and handoff_items[0]["actor"] == "user_a"
+
+    # CLI parser accepts `hb hq complete-handoff <id> [--url ...]`
+    parsed = hb.build_parser(sandboxed=False).parse_args(["hq", "complete-handoff", hb_hoff["handoff_id"], "--url", "https://hackerone.com/reports/99"])
+    assert parsed.sub == "complete-handoff" and parsed.id == hb_hoff["handoff_id"] and parsed.url == "https://hackerone.com/reports/99"
+
+    # Complete Browser B handoff with URL -> marks report approved with URL & resolves handoff
+    res_b = hq.complete_handoff(store, tmp_cfg, hb_hoff["handoff_id"], url="https://hackerone.com/reports/99")
+    assert res_b["ok"] is True and res_b["status"] == "completed"
+    assert store.get_handoff(hb_hoff["handoff_id"])["status"] == "completed"
+    assert store.get_report(rid)["submission_url"] == "https://hackerone.com/reports/99"
+
+    # Complete Browser A handoff -> pulls live HttpOnly cookies and saves to sessions
+    def fake_ab(argv: list[str], *, env: dict[str, str] | None = None, timeout: float = 45.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"success": True, "data": {"cookies": [{"name": "sid", "value": "fresh_cookie", "httpOnly": True}]}}),
+            "",
+        )
+
+    broker = BrowserABroker(
+        store,
+        config=tmp_cfg,
+        driver=AgentBrowserDriver(binary="/opt/hb-tools/bin/agent-browser", executable_path="/usr/bin/chromium", cmd_runner=fake_ab),
+    )
+    res_a = hq.complete_handoff(store, tmp_cfg, ha_hoff["handoff_id"], broker=broker)
+    assert res_a["ok"] is True and res_a["synced_cookie_names"] == ["sid"]
+    assert store.get_handoff(ha_hoff["handoff_id"])["status"] == "completed"
+    assert json.loads(store.get_session(TID, "user_a")["cookies_json"])["sid"] == "fresh_cookie"
+
+    # Waiting queue is now clear of both handoffs
+    snap_after = hq.snapshot(store, tmp_cfg)
+    assert not [w for w in snap_after["waiting"] if w["kind"] in ("captcha", "handoff")]

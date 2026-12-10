@@ -114,16 +114,35 @@ class Filer:
             click_submit=True,
         )
         if sub["status"] == "captcha_paused":
-            self.store.set_operator_status(rid, "captcha_paused", note=str(sub.get("reason") or ""))
-            self.store.set_submit_note(rid, "Stopped at a CAPTCHA, anti-bot check, 2FA or login: the draft is open for you.")
-            self.notifier("Hackbot paused filing at a CAPTCHA or login", {"report_id": rid, "reason": sub.get("reason")})
-            return {"report_id": rid, "operator_status": "captcha_paused", **sub}
-        if sub["status"] != "auto_submitted_neon":
-            note = (
-                "The bounty browser isn't connected yet, so nothing was sent."
-                if sub["status"] == "draft_staged_pending_cdp"
-                else "Nothing was sent: " + str(sub.get("reason") or sub["status"])
+            cand = self.store.get_candidate(int(rep["cand_id"]))
+            target_id = str(cand["target_id"]) if cand is not None else None
+            reason = str(sub.get("reason") or "CAPTCHA, anti-bot check, 2FA, or login wall detected")
+            handoff = self.store.create_handoff(
+                browser="browser_b",
+                target_id=target_id,
+                report_id=rid,
+                url=str(sub.get("target_url") or sub.get("submission_url") or ""),
+                message=reason,
             )
+            self.store.set_operator_status(rid, "captcha_paused", note=reason)
+            self.store.set_submit_note(rid, "Stopped at a CAPTCHA, anti-bot check, 2FA or login: the draft is open for you.")
+            self.store.append_event(
+                "handoff_waiting",
+                {
+                    "handoff_id": handoff["handoff_id"],
+                    "browser": "browser_b",
+                    "target_id": target_id,
+                    "report_id": rid,
+                    "reason": reason,
+                },
+            )
+            self.notifier(
+                "Hackbot paused filing at a CAPTCHA or login",
+                {"report_id": rid, "handoff_id": handoff["handoff_id"], "reason": reason},
+            )
+            return {"report_id": rid, "operator_status": "captcha_paused", "handoff_id": handoff["handoff_id"], **sub}
+        if sub["status"] != "auto_submitted_neon":
+            note = "Nothing was sent: " + str(sub.get("reason") or sub["status"])
             self.store.set_submit_note(rid, note)
             self.store.append_event("not_filed", {"report_id": rid, "reason": note})
             self.notifier("Hackbot couldn't file a report", {"report_id": rid, "reason": note})
@@ -147,5 +166,8 @@ class Filer:
         if action == "submitted" and not url:
             raise ValueError("Submitted needs the report's URL")
         self.store.set_operator_status(report_id, status, note=note, submission_url=url)
+        resolved_status = "completed" if action in ("submitted", "approve") else "cancelled"
+        for hoff in self.store.list_handoffs(status="waiting_human", report_id=report_id):
+            self.store.resolve_handoff(str(hoff["handoff_id"]), status=resolved_status)
         self.store.append_event("operator_action", {"report_id": report_id, "action": action})
         return {"report_id": report_id, "operator_status": status}
