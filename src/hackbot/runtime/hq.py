@@ -156,6 +156,8 @@ def filing(store: HuntStore, cfg: HackbotConfig, rep: Any) -> dict[str, Any]:
         return out("filed", "Filed for you after agent 4 cleared it.")
     if status == "captcha_paused":
         return out("captcha", "The platform wants a person: finish it in the bounty browser.")
+    if status == "approved" and rep["submit_note"]:
+        return out("stopped", str(rep["submit_note"]))
     if status != "pending":
         return out("none", "")
     cand = store.get_candidate(int(rep["cand_id"]))
@@ -240,6 +242,9 @@ _EVENTS = {
     "filed": ("check", "Filed a report"),
     "not_filed": ("danger-triangle", "Couldn't file a report"),
     "file_error": ("danger-triangle", "Couldn't file a report"),
+    "filing_retry_requested": ("working", "Retrying filing"),
+    "handoff_waiting": ("danger-triangle", "Waiting for human browser action"),
+    "handoff_completed": ("check", "Completed browser handoff"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -322,7 +327,8 @@ def _target_row(store: HuntStore, t: Any, running: list[Any], settings: dict[str
         "scout": {"ended": _age(t["scout_ended_at"]), "unread": len(gaps.get("unread") or []) if isinstance(gaps, dict) else 0},
         "queue": {s: sum(1 for c in cands if c["status"] == s) for s in ("queued", "proving", "checking", "tiebreak", "closed", "reported", "held", "unproved")},
         "agents": sum(1 for r in running if r["target_id"] == tid),
-        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "captcha_paused")),
+        "for_you": sum(1 for r in reports if r["operator_status"] in ("pending", "approved", "captcha_paused"))
+        + len(store.list_handoffs(status="waiting_human", target_id=tid, browser="browser_a")),
         "age": _age(t["updated_at"]),
     }
 
@@ -332,15 +338,54 @@ def snapshot(store: HuntStore, cfg: HackbotConfig, *, frozen: dict[str, float] |
     hb = read_heartbeat(cfg)
     running = [r for r in store.list_runs(status="running") if r["role"] != "scout_sub"]
     waiting: list[dict[str, Any]] = []
-    for rep in [*store.list_reports(operator_status="pending"), *store.list_reports(operator_status="captcha_paused")]:
+    open_handoffs = store.list_handoffs(status="waiting_human")
+    handoff_by_report = {str(h["report_id"]): h for h in open_handoffs if h["report_id"]}
+    attached_handoffs: set[str] = set()
+    for rep in [
+        *store.list_reports(operator_status="pending"),
+        *store.list_reports(operator_status="approved"),
+        *store.list_reports(operator_status="captcha_paused"),
+    ]:
         kind = "captcha" if rep["operator_status"] == "captcha_paused" else "split" if _split(rep) else "report"
         c = store.get_candidate(int(rep["cand_id"]))
-        waiting.append({"kind": kind, "report": rep["report_id"], "candidate": rep["cand_id"], "target": c["target_id"], "severity": _severity(store, rep),
-                        "title": rep["polished_title"] or rep["title"], "age": _age(rep["created_at"]), "filing": filing(store, cfg, rep)})
+        item: dict[str, Any] = {
+            "kind": kind,
+            "report": rep["report_id"],
+            "candidate": rep["cand_id"],
+            "target": c["target_id"],
+            "severity": _severity(store, rep),
+            "title": rep["polished_title"] or rep["title"],
+            "age": _age(rep["created_at"]),
+            "filing": filing(store, cfg, rep),
+        }
+        hoff = handoff_by_report.get(str(rep["report_id"]))
+        if hoff is not None:
+            item["handoff"] = hoff["handoff_id"]
+            item["browser"] = hoff["browser"]
+            item["url"] = hoff["url"]
+            attached_handoffs.add(str(hoff["handoff_id"]))
+        waiting.append(item)
+    for h in open_handoffs:
+        if str(h["handoff_id"]) in attached_handoffs:
+            continue
+        waiting.append(
+            {
+                "kind": "handoff",
+                "handoff": h["handoff_id"],
+                "browser": h["browser"],
+                "target": h["target_id"],
+                "actor": h["actor_profile"],
+                "report": h["report_id"],
+                "url": h["url"],
+                "title": h["message"]
+                or ("Human action required in Browser A" if h["browser"] == "browser_a" else "Human action required in Browser B"),
+                "age": _age(h["created_at"]),
+            }
+        )
     paused = hb.get("paused") if isinstance(hb.get("paused"), dict) else {}
     for t in store.list_targets(status="paused"):
         waiting.append({"kind": "paused", "target": t["target_id"], "title": str(paused.get(str(t["target_id"])) or "Paused"), "age": _age(t["updated_at"])})
-    rank = {"captcha": 0, "report": 0, "split": 1, "paused": 2}
+    rank = {"captcha": 0, "handoff": 0, "report": 0, "split": 1, "paused": 2}
     sev = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     waiting.sort(key=lambda w: (rank[w["kind"]], sev.get(str(w.get("severity")), 9)))
     beat = _age(hb.get("at"))
@@ -526,6 +571,67 @@ def decide(store: HuntStore, cfg: HackbotConfig, cand_id: int, action: str, reas
     return {**done, "ok": True}
 
 
+def retry_filing(store: HuntStore, cfg: HackbotConfig, cand_id: int) -> dict[str, Any]:
+    """Clear a stopped or CAPTCHA-paused filing state and re-queue auto-submit."""
+    rep = store.report_for(int(cand_id))
+    if rep is None:
+        raise ValueError("that candidate has no report")
+    done = Filer(store, cfg).retry_filing(str(rep["report_id"]))
+    _mark(store, "You retried auto-submit", cand_id=int(cand_id))
+    return {**done, "ok": True}
+
+
+def complete_handoff(
+    store: HuntStore,
+    cfg: HackbotConfig,
+    handoff_id: str,
+    *,
+    url: str | None = None,
+    broker: Any | None = None,
+) -> dict[str, Any]:
+    """Complete a pending Browser A or Browser B human handoff."""
+    hoff = store.get_handoff(handoff_id)
+    if hoff is None:
+        raise KeyError(f"handoff {handoff_id} not found")
+    if str(hoff["status"]) != "waiting_human":
+        raise ValueError(f"handoff {handoff_id} is already {hoff['status']}")
+    if str(hoff["browser"]) == "browser_a":
+        if broker is None:
+            from hackbot.surfaces.registry import load_surface_module
+
+            broker = load_surface_module("web", "browse").BrowserABroker(store, config=cfg)
+        res = broker.complete_handoff(handoff_id)
+        if res.get("ok"):
+            _mark(store, "You completed a browser handoff", handoff_id=handoff_id, target_id=hoff["target_id"])
+        return res
+
+    # Browser B handoff (CAPTCHA / login / 2FA during report filing)
+    report_id = str(hoff["report_id"]) if hoff["report_id"] else None
+    if report_id and url:
+        Filer(store, cfg).operator_action(report_id, "submitted", url=url)
+    else:
+        store.resolve_handoff(handoff_id, status="completed")
+    store.append_event(
+        "handoff_completed",
+        {
+            "handoff_id": handoff_id,
+            "browser": "browser_b",
+            "target_id": hoff["target_id"],
+            "report_id": report_id,
+            **({"submission_url": url} if url else {}),
+        },
+    )
+    _mark(store, "You completed a report handoff", handoff_id=handoff_id, report_id=report_id)
+    return {
+        "ok": True,
+        "handoff_id": handoff_id,
+        "status": "completed",
+        "browser": "browser_b",
+        "report_id": report_id,
+        **({"submission_url": url} if url else {}),
+    }
+
+
 def open_path(store: HuntStore, cfg: HackbotConfig, what: str) -> dict[str, Any]:
     """Opens a candidate's folder (change sets, outputs, reports), or the log, in the desktop's own app."""
     path = cfg.events_log_path if what == "log" else store.candidate_dir(int(what)) if what.isdigit() else None
@@ -592,8 +698,11 @@ def add_web_target(
 
     intake = load_surface_module("web", "intake")
     in_scope = [u.strip() for u in (urls or []) if u.strip()]
-    out_scope = [e.strip() for e in (excludes or []) if e.strip()]
+    operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
+    out_scope = list(dict.fromkeys(operator_excludes))
+    operator_policy = (policy_text or "").strip()
     stale_warning: str | None = None
+    classifications: list[tuple[str, list[str]]] = []
 
     if from_catalog:
         stale, age_h = intake.catalog_staleness(cfg)
@@ -605,8 +714,18 @@ def add_web_target(
         platform = str(entry["platform"])
         handle = str(entry["handle"])
         in_scope = in_scope or list(entry.get("in_scope") or [])
-        out_scope = out_scope or list(entry.get("out_of_scope") or [])
-        policy_text = policy_text or str(entry.get("policy_text") or "")
+        catalog_out_scope = [str(e).strip() for e in (entry.get("out_of_scope") or []) if str(e).strip()]
+        out_scope = list(dict.fromkeys([*catalog_out_scope, *operator_excludes]))
+        catalog_policy = str(entry.get("policy_text") or "")
+        policy_text = policy_text or catalog_policy
+        classifications.append(
+            (str(entry.get("anti_ai_status") or "unknown"), list(entry.get("anti_ai_hits") or []))
+        )
+        if catalog_policy:
+            classifications.append(intake.classify_anti_ai(catalog_policy))
+
+    if operator_policy:
+        classifications.append(intake.classify_anti_ai(operator_policy))
 
     clean_handle = "-".join((name or handle or "").split()).strip()
     if not clean_handle:
@@ -614,7 +733,7 @@ def add_web_target(
     if not in_scope:
         raise ValueError("add-web requires at least one in-scope --url (or a catalog entry with in_scope assets)")
 
-    anti_ai, anti_ai_hits = intake.classify_anti_ai(policy_text)
+    anti_ai, anti_ai_hits = intake.merge_anti_ai_status(*classifications)
     if anti_ai == "prohibited" and not allow_prohibited:
         raise ValueError(
             f"program {clean_handle!r} policy prohibits AI/automated testing ({'; '.join(anti_ai_hits)}); refused"
