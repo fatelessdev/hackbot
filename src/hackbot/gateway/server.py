@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - depends on the host install
 
 from hackbot.core.config import HackbotConfig, get_config
 from hackbot.core.models import CLOSURE_FACT_KINDS, FACT_KINDS, ActorObject, Fact, Observation, is_anti_ai_eligible, normalize_fact_kind
+from hackbot.core.redact import redact_body_text, redact_data
 from hackbot.core.store import HuntStore, validate_actor_profile
 from hackbot.gateway import hostexec
 from hackbot.gateway.ops import LIVE_NETWORK_OPS, ROLE_OPS, V7Ops
@@ -1618,9 +1619,13 @@ class GatewayHandler(V7Ops):
                 return True
         return False
 
+    _OBS_MAX_PATTERN_LEN = 256
+    _OBS_MAX_BODY_CHARS = 32_768
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
+        redact_secrets = str(run["role"]) in ("final_gate", "jury")
         if action == "jwt":
             fid = str(payload.get("flow_id") or "").strip()
             if not fid:
@@ -1639,7 +1644,6 @@ class GatewayHandler(V7Ops):
             brief = bool(payload.get("brief"))
             body_only = bool(payload.get("body_only"))
             raw_headers = bool(payload.get("raw_headers"))
-            redact_secrets = str(run["role"]) in ("final_gate", "jury")
             flow_ids = payload.get("flow_ids")
             if isinstance(flow_ids, list) and len(flow_ids) > 1:
                 items: list[dict[str, Any]] = []
@@ -1674,13 +1678,26 @@ class GatewayHandler(V7Ops):
         body_grep = str(payload.get("body_grep") or "").strip()
         summary_mode = bool(payload.get("summary"))
 
+        for field_name, pat_val in (("filter", flt), ("path", path_flt), ("body_grep", body_grep)):
+            if len(pat_val) > self._OBS_MAX_PATTERN_LEN:
+                return {
+                    "ok": False,
+                    "error": f"obs list {field_name} pattern exceeds maximum length ({self._OBS_MAX_PATTERN_LEN} chars)",
+                }
+
         def _compile(pattern: str) -> Callable[[str], bool]:
-            try:
-                rx = re.compile(pattern, re.I)
-                return lambda hay: rx.search(hay) is not None
-            except re.error:
-                low = pattern.lower()
-                return lambda hay: low in hay.lower()
+            low = pattern.lower()
+            if "|" in low:
+                terms = tuple(t for t in low.split("|") if t)
+                if len(terms) > 1:
+                    def _match_any(hay: str) -> bool:
+                        hl = hay.lower()
+                        return any(t in hl for t in terms)
+                    return _match_any
+                if len(terms) == 1:
+                    term = terms[0]
+                    return lambda hay: term in hay.lower()
+            return lambda hay: low in hay.lower()
 
         flt_fn = _compile(flt) if flt else None
         path_fn = _compile(path_flt) if path_flt else None
@@ -1728,6 +1745,13 @@ class GatewayHandler(V7Ops):
                             req_b = raw.get("request_body")
                             resp_s = rb if isinstance(rb, str) else (json.dumps(rb) if rb is not None else "")
                             req_s = req_b if isinstance(req_b, str) else (json.dumps(req_b) if req_b is not None else "")
+                            if redact_secrets:
+                                if req_s:
+                                    req_s = redact_body_text(req_s) or ""
+                                if resp_s:
+                                    resp_s = redact_body_text(resp_s) or ""
+                            req_s = req_s[: self._OBS_MAX_BODY_CHARS]
+                            resp_s = resp_s[: self._OBS_MAX_BODY_CHARS]
                             body_text = f"{req_s}\n{resp_s}" if req_s else resp_s
                     except (OSError, ValueError):
                         body_text = ""
