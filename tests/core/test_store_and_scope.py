@@ -107,3 +107,45 @@ def test_scope_checker_hash_tamper_blocklists_and_aliases() -> None:
     bad_h1, _ = validate_researcher_alias("dashi@gmail.com", "hackerone", "dashi")
     assert not bad_h1
 
+
+def test_scope_checker_check_connect_host_path_scoped_and_exclusions() -> None:
+    scope_obj = {
+        "include": [
+            "https://example.com/api/v1",
+            "https://app.example.com/app/*",
+            "*.sub.example.org",
+        ],
+        "exclude": [
+            "https://example.com/api/v1/admin",
+            "blocked.sub.example.org",
+            "https://whole.sub.example.org/",
+        ],
+    }
+    good_hash = compute_scope_hash(scope_obj)
+    checker = ScopeChecker(scope_obj, good_hash)
+
+    # Path-scoped includes allow CONNECT on the host, while check_url enforces paths
+    assert checker.check_connect_host("example.com").allowed
+    assert checker.check_connect_host("app.example.com").allowed
+    assert checker.check_connect_host("api.sub.example.org").allowed
+    assert checker.check_url("https://example.com/api/v1/users").allowed
+    assert not checker.check_url("https://example.com/").allowed
+    assert not checker.check_url("https://example.com/other").allowed
+    assert not checker.check_url("https://example.com/api/v1/admin").allowed
+    assert not checker.check_url("https://example.com/logout").allowed
+
+    # Whole-host exclusions reject CONNECT before TLS MITM
+    assert not checker.check_connect_host("blocked.sub.example.org").allowed
+    assert not checker.check_connect_host("whole.sub.example.org").allowed
+
+    # Hardcoded blocklist, private/metadata IPs, and out-of-scope hosts reject CONNECT
+    assert not checker.check_connect_host("169.254.169.254").allowed
+    assert not checker.check_connect_host("127.0.0.1").allowed
+    assert not checker.check_connect_host("10.0.0.1").allowed
+    assert not checker.check_connect_host("::1").allowed
+    assert not checker.check_connect_host("accounts.google.com").allowed
+    assert not checker.check_connect_host("s3.amazonaws.com").allowed
+    assert not checker.check_connect_host("evil.com").allowed
+    assert not checker.check_connect_host("").allowed
+
+

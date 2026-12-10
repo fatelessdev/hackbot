@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from hackbot.core.paths import CACHE, CACHE_ENV, SANDBOX_PATH, TOOLS
+from hackbot.gateway.proxy_bridge import BRIDGE_INLINE_SCRIPT
 
 HB_SOCKET_PATH = "/run/hackbot/hb.sock"
 
@@ -66,6 +67,9 @@ def sandbox_environment(
     cargo_target_dir: str | None = None,
     surface: str | None = None,
     socket_path: str = HB_SOCKET_PATH,
+    proxy_socket_path: str | None = None,
+    proxy_ca_file: str | None = None,
+    proxy_no_proxy: Any = None,
 ) -> list[tuple[str, str]]:
     env: list[tuple[str, str]] = [("PATH", SANDBOX_PATH), ("HOME", "/tmp"), ("HB_SOCKET", socket_path)]
     for name, value in (
@@ -79,7 +83,27 @@ def sandbox_environment(
     env.extend(CACHE_ENV.items())
     if cargo_target_dir:
         env.append(("CARGO_TARGET_DIR", cargo_target_dir))
-    if not allow_network:
+    if proxy_socket_path:
+        env.append(("HB_PROXY_SOCKET", proxy_socket_path))
+        no_proxy = "" if proxy_no_proxy == "" else (str(proxy_no_proxy) if proxy_no_proxy is not None else "127.0.0.1,localhost,::1")
+        ab_bypass = "<-loopback>" if no_proxy == "" else no_proxy
+        env.extend(
+            (
+                ("NO_PROXY", no_proxy),
+                ("no_proxy", no_proxy),
+                ("AGENT_BROWSER_PROXY_BYPASS", ab_bypass),
+            )
+        )
+        if proxy_ca_file:
+            env.extend(
+                (
+                    ("SSL_CERT_FILE", proxy_ca_file),
+                    ("REQUESTS_CA_BUNDLE", proxy_ca_file),
+                    ("CURL_CA_BUNDLE", proxy_ca_file),
+                    ("NODE_EXTRA_CA_CERTS", proxy_ca_file),
+                )
+            )
+    elif not allow_network:
         env.extend(OFFLINE_ENV)
     return env
 
@@ -102,24 +126,28 @@ def bwrap_argv(
     after the sandbox's (`extra_env`); left at their defaults, the command is Daemon's."""
     sb = dict(hb_sandbox or {})
     allow_network = sb.get("allowNetwork") is True
+    proxy_socket_path = str(sb.get("proxySocketPath") or "").strip() or None
+    proxy_ca_file = str(sb.get("proxyCaFile") or "").strip() or None
+    proxy_no_proxy = sb.get("proxyNoProxy")
+    share_net = allow_network and not proxy_socket_path
     argv: list[str] = []
     if sb.get("cgroupSlice"):
         argv += [system_binary("systemd-run"), "--user", "--scope", "--collect", "--quiet", f"--slice={sb['cgroupSlice']}", "--property=OOMPolicy=continue"]
         argv += ([f"--unit={unit}"] if unit else []) + [f"--property={p}" for p in properties] + ["--"]
     argv += [system_binary("bwrap"), "--unshare-all"]
-    if allow_network:
+    if share_net:
         argv.append("--share-net")
     argv += ["--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
     for d in SYSTEM_RO_BINDS:
         argv += ["--ro-bind-try", d, d]
-    if allow_network:
+    if share_net:
         for f in NETWORK_RO_BINDS:
             argv += ["--ro-bind-try", f, f]
     if sb.get("toolsDir"):
         argv += ["--ro-bind-try", str(sb["toolsDir"]), TOOLS]
     if sb.get("cacheDir"):
         Path(sb["cacheDir"]).mkdir(parents=True, exist_ok=True)
-        argv += ["--bind" if allow_network else "--ro-bind", str(sb["cacheDir"]), CACHE]
+        argv += ["--bind" if share_net else "--ro-bind", str(sb["cacheDir"]), CACHE]
     else:
         argv += ["--tmpfs", CACHE]
     argv += ["--symlink", f"{CACHE}/svm", "/tmp/.svm"]
@@ -141,20 +169,39 @@ def bwrap_argv(
         Path(sb["cargoTargetDir"]).mkdir(parents=True, exist_ok=True)
         argv += ["--bind", str(sb["cargoTargetDir"]), str(sb["cargoTargetDir"])]
     socket_path = sandbox_socket_path(sb)
-    argv += ["--bind-try", socket_path, socket_path, "--chdir", cwd]
+    argv += ["--bind-try", socket_path, socket_path]
+    if proxy_socket_path:
+        argv += ["--bind", proxy_socket_path, proxy_socket_path]
+    if proxy_ca_file:
+        argv += ["--ro-bind-try", proxy_ca_file, proxy_ca_file]
+    argv += ["--chdir", cwd]
     for name, value in sandbox_environment(
         cap_token,
-        allow_network,
+        share_net,
         session_id=session_id,
         session_title=session_title,
         cargo_target_dir=sb.get("cargoTargetDir") or None,
         surface=sb.get("surface") or None,
         socket_path=socket_path,
+        proxy_socket_path=proxy_socket_path,
+        proxy_ca_file=proxy_ca_file,
+        proxy_no_proxy=proxy_no_proxy,
     ):
         argv += ["--setenv", name, value]
     for name, value in extra_env:
         argv += ["--setenv", name, value]
-    return argv + ["--", *command]
+    if proxy_socket_path:
+        final_command: Sequence[str] = [
+            system_binary("python3"),
+            "-c",
+            BRIDGE_INLINE_SCRIPT,
+            proxy_socket_path,
+            "--",
+            *command,
+        ]
+    else:
+        final_command = command
+    return argv + ["--", *final_command]
 
 
 def find_token_file(start: Path) -> Path | None:

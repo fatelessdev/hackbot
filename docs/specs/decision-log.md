@@ -946,6 +946,17 @@
 
 ---
 
+## Turn 68 — Unshared netns with AF_UNIX Proxy Bridge & HTTPS CONNECT Host Pre-Check
+- **Changes Applied:**
+  1. **Per-Target `AF_UNIX` Proxy Listener (`surfaces/web/proxy.py`):** `WebScopeProxy.start()` binds `<shared>/proxy.sock` (`0600`) alongside its loopback TCP listener, records `proxy_socket` in `proxy.json`, and removes the socket on `stop()`.
+  2. **Kernel-Enforced Unshared netns Bridge (`surfaces/web/driver.py`, `gateway/airgap.py`, `gateway/proxy_bridge.py`, `runtime/runner.py`):** `WebSurfaceDriver.role_sandbox()` sets `allowNetwork=False` for all web roles and passes surface-neutral `proxySocketPath`, `proxyUrl`, and `proxyCaFile`. `bwrap_argv()` keeps `--unshare-all` without `--share-net` and without `NETWORK_RO_BINDS` when `proxySocketPath` is set, bind-mounts `proxySocketPath`, and runs the stdlib loopback TCP-to-UNIX bridge (`gateway/proxy_bridge.py`) inside the unshared namespace exporting `HTTP_PROXY`/`HTTPS_PROXY`/`HB_PROXY_URL`. `runner.py` updates its live web prompt note to describe kernel-enforced proxy-only networking.
+  3. **Path-Scoped HTTPS `CONNECT` Pre-Check (`surfaces/web/scope.py`, `surfaces/web/proxy.py`):** Added `ScopeChecker.check_connect_host(host)` blocking private/metadata IPs, `HARDCODED_BLOCKED_HOSTS`, and whole-host exclusions while allowing path-scoped HTTPS targets through `CONNECT` so `_forward_http` enforces full `ScopeChecker.check_url(full_url)` on every decrypted request.
+- **Turn 68 External Check — PASS:**
+  - **PASS:** Direct TCP/UDP/TLS sockets inside an unshared network namespace fail in the kernel (`ENETUNREACH`/`ECONNREFUSED`); native `curl` and `httpx` succeed through the loopback-to-UNIX bridge with `X-HB-Flow-Id` persisted in SQLite; path-scoped HTTPS targets allow in-scope paths and block out-of-scope/excluded/self-lockout paths with HTTP 403; whole-host exclusions and `HARDCODED_BLOCKED_HOSTS` reject `CONNECT` before TLS MITM; `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and `tests/gateway/test_airgap.py` pass with zero violations.
+  - **FAIL:** Any direct egress escaping the unshared netns, any path-scoped HTTPS target failing `CONNECT`, any out-of-scope path bypassing `_forward_http`, or any AST/spec parity violation.
+
+---
+
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

@@ -444,10 +444,12 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
     shared = Path(store.get_target(tid)["shared_folder"])
+    sock_path = str(shared / "proxy.sock")
     (shared / "proxy.json").write_text(
         json.dumps(
             {
                 "proxy_url": "http://127.0.0.1:18080",
+                "proxy_socket": sock_path,
                 "ca_bundle": str(shared / "proxy-ca-bundle.pem"),
                 "allow_local_fixture_scope": True,
             }
@@ -456,10 +458,12 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
     )
 
     seen_ds: list[dict[str, Any]] = []
+    seen_prompts: list[str] = []
 
     class _FakeIpc:
-        async def create_chat(self, _proj, _cwd, _harness, _model, _r, _prompt, **kw):
+        async def create_chat(self, _proj, _cwd, _harness, _model, _r, prompt, **kw):
             seen_ds.append(dict(kw.get("droid_session") or {}))
+            seen_prompts.append(prompt)
             return {"chatId": "chat_v8_proxy"}
 
         async def list_sessions(self):
@@ -471,11 +475,14 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
 
     assert len(seen_ds) == 1
     sb = seen_ds[0]["hbSandbox"]
-    assert sb["allowNetwork"] is True
+    assert sb["allowNetwork"] is False
+    assert sb["proxySocketPath"] == sock_path
     assert sb["proxyUrl"] == "http://127.0.0.1:18080"
     assert sb["proxyCaFile"] == str(shared / "proxy-ca-bundle.pem")
     assert sb["proxyNoProxy"] == ""
     assert sb["surface"] == "web"
+    assert "unshared network namespace" in seen_prompts[0]
+    assert "(`--share-net`" not in seen_prompts[0]
 
 
 def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(

@@ -73,16 +73,24 @@ def _normal_path(raw: str) -> str:
     return p if p.startswith("/") else "/" + p
 
 
-def _entry_matches(host: str, path: str, entry: str) -> bool:
-    """A scope entry: a host glob, or a URL whose host and path (a prefix, or a glob) both have to match."""
+def _split_entry(entry: str) -> tuple[str, str]:
+    """Split a scope entry into ``(host_pattern, normalized_path)`` (empty path means whole-host)."""
     e = entry.strip()
     if "://" in e:
         p = urlparse(e)
-        e_host, e_path = (p.hostname or "").lower(), _normal_path(p.path) if p.path not in ("", "/") else ""
+        e_host = (p.hostname or "").lower()
+        e_path = _normal_path(p.path) if p.path not in ("", "/") else ""
     else:
         e_host, _, rest = e.partition("/")
+        e_host = e_host.strip("[]").lower()
         e_path = _normal_path(rest) if rest else ""
-    if not e_host or not _host_matches(host, e_host.lower()):
+    return e_host, e_path
+
+
+def _entry_matches(host: str, path: str, entry: str) -> bool:
+    """A scope entry: a host glob, or a URL whose host and path (a prefix, or a glob) both have to match."""
+    e_host, e_path = _split_entry(entry)
+    if not e_host or not _host_matches(host, e_host):
         return False
     if not e_path:
         return True
@@ -155,6 +163,37 @@ class ScopeChecker:
             if allow_self_lockout
             else list(dict.fromkeys([*DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, *custom_blocked]))
         )
+
+    def check_connect_host(self, host: str) -> ScopeDecision:
+        """Host-level pre-check for HTTPS CONNECT tunnels before TLS MITM decryption.
+
+        Blocks private/loopback/metadata IPs, ``HARDCODED_BLOCKED_HOSTS``, and whole-host
+        ``exclude`` entries (entries with no path). Allows ``CONNECT`` only if at least one
+        ``include`` entry matches ``host``; path-level rules and self-lockout protections are
+        enforced post-MITM on every decrypted HTTP request via :meth:`check_url`.
+        """
+        h = (host or "").strip().strip("[]").lower().rstrip(".")
+        if not h:
+            return ScopeDecision(False, "missing hostname")
+
+        if not self.allow_local_fixture and _is_private_or_metadata_ip(h):
+            return ScopeDecision(False, f"private/loopback/metadata IP blocked: {h}")
+
+        for pat in HARDCODED_BLOCKED_HOSTS:
+            if _host_matches(h, pat):
+                return ScopeDecision(False, f"hardcoded CDN/cloud/SSO blocklist hit: {pat}", pat)
+
+        for ex in self.exclude:
+            e_host, e_path = _split_entry(ex)
+            if e_host and not e_path and _host_matches(h, e_host):
+                return ScopeDecision(False, f"explicit program exclusion matched: {ex}", ex)
+
+        for inc in self.include:
+            e_host, _e_path = _split_entry(inc)
+            if e_host and _host_matches(h, e_host):
+                return ScopeDecision(True, "in_scope_connect_host", inc)
+
+        return ScopeDecision(False, f"host {h!r} is outside approved scope")
 
     def check_url(self, url: str) -> ScopeDecision:
         parsed = urlparse(url)

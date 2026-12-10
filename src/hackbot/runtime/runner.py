@@ -276,16 +276,22 @@ class Launcher:
             if role_opts.get("allow_live_web_tools") is False:
                 # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
                 sandbox["allowNetwork"] = False
+                sandbox.pop("proxySocketPath", None)
                 sandbox.pop("proxyUrl", None)
                 sandbox.pop("proxyCaFile", None)
-            elif sandbox.get("allowNetwork") and str(t["surface_type"]) in ("web", "mobile") and sandbox.get("proxyUrl"):
+                sandbox.pop("proxyNoProxy", None)
+            elif str(t["surface_type"]) in ("web", "mobile") and (
+                sandbox.get("proxySocketPath") or (sandbox.get("allowNetwork") and sandbox.get("proxyUrl"))
+            ):
                 prog = self.store.get_program(str(t["program_id"]))
                 eff_rps = self.cfg.effective_host_rps(float(prog["max_rps"]) if prog else self.cfg.max_rps_per_host)
                 text += (
                     "\n\n---\n"
-                    "## Native Web Network via Local Transparent Scope Proxy\n"
-                    "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
-                    "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
+                    "## Native Web Network via Kernel-Enforced Local Scope Proxy\n"
+                    "- Your sandbox runs in an **unshared network namespace** (`--unshare-all`, no `--share-net`, `$HOME` secrets hidden) "
+                    "bridged strictly over a bind-mounted `AF_UNIX` socket to `WebScopeProxy`. "
+                    "`HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
+                    "are **automatically exported** in every shell command pointing to the in-sandbox loopback bridge. "
                     "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
                     "- **Multi-actor sessions (works inside your sandbox):** Register as many distinct named test accounts as needed via "
                     "`hb session set <actor> --cookies-json '{\"session\":\"...\"}'` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
@@ -293,7 +299,8 @@ class Launcher:
                     "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
                     f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
                     "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
-                    "- **Never bypass the proxy** (never unset proxy env vars, pass proxy-bypass flags, or open direct socket/TLS connections such as `openssl`): if the proxy refuses connections, report the failure immediately and stop.\n"
+                    "- **Direct egress is kernel-blocked** (`ENETUNREACH`/`ECONNREFUSED` for any socket bypassing the proxy, including raw TCP/UDP/DNS/TLS): "
+                    "if the proxy refuses connections, report the failure immediately and stop.\n"
                 )
             if str(t["surface_type"]) in ("code", "web3"):
                 seeds = load_surface_module("code", "seeds")

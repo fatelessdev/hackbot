@@ -491,8 +491,11 @@ class Orchestrator:
                 await proxy.stop()
         t = self.store.get_target(tid)
         if t is not None and t["shared_folder"]:
+            shared_p = Path(str(t["shared_folder"]))
             with contextlib.suppress(OSError):
-                (Path(str(t["shared_folder"])) / "proxy.json").unlink(missing_ok=True)
+                (shared_p / "proxy.json").unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                (shared_p / "proxy.sock").unlink(missing_ok=True)
         self.store.append_event(
             "web_proxy_dead",
             {"target_id": tid, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},

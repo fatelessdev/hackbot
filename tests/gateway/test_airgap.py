@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from hackbot.gateway.airgap import HB_SOCKET_PATH, bwrap_argv, find_token_file, sandbox_socket_path
+from hackbot.gateway.airgap import HB_SOCKET_PATH, NETWORK_RO_BINDS, bwrap_argv, find_token_file, sandbox_socket_path
+from hackbot.gateway.proxy_bridge import BRIDGE_INLINE_SCRIPT
 
 DAEMON_POLICY = Path(
     os.environ.get("HACKBOT_DAEMON_REPO", str(Path.home() / "Documents/Projects/daemon"))
@@ -112,3 +113,43 @@ def test_token_file_found_from_inside_the_work_folder(tmp_path: Path) -> None:
     assert find_token_file(deep) is None
     (role / ".hb-token").write_text("tok")
     assert find_token_file(deep) == role / ".hb-token"
+
+
+def test_proxy_socket_path_keeps_unshared_netns_and_launches_bridge(tmp_path: Path) -> None:
+    psock = str(tmp_path / "proxy.sock")
+    ca_file = str(tmp_path / "proxy-ca-bundle.pem")
+    for allow_net in (False, True):
+        argv = bwrap_argv(
+            {
+                "allowNetwork": allow_net,
+                "proxySocketPath": psock,
+                "proxyCaFile": ca_file,
+                "proxyNoProxy": "",
+                "readOnlyRoots": [str(tmp_path)],
+                "writableRoots": [str(tmp_path / "notes")],
+            },
+            str(tmp_path / "notes"),
+            ["curl", "-sS", "https://example.com/api/v1"],
+            "tok_web",
+        )
+        assert "--unshare-all" in argv
+        assert "--share-net" not in argv
+        ro_binds = _pairs(argv, "--ro-bind-try")
+        for net_file in NETWORK_RO_BINDS:
+            assert (net_file, net_file) not in ro_binds
+        assert (psock, psock) in _pairs(argv, "--bind")
+        assert (ca_file, ca_file) in ro_binds
+        envs = dict(_pairs(argv, "--setenv"))
+        assert envs["HB_PROXY_SOCKET"] == psock
+        assert envs["SSL_CERT_FILE"] == ca_file
+        assert envs["CURL_CA_BUNDLE"] == ca_file
+        assert envs["REQUESTS_CA_BUNDLE"] == ca_file
+        assert envs["NODE_EXTRA_CA_CERTS"] == ca_file
+        assert envs["NO_PROXY"] == ""
+        assert envs["AGENT_BROWSER_PROXY_BYPASS"] == "<-loopback>"
+        sep = argv.index("--")
+        wrapped = argv[sep + 1 :]
+        assert wrapped[0].endswith("python3")
+        assert wrapped[1:5] == ["-c", BRIDGE_INLINE_SCRIPT, psock, "--"]
+        assert wrapped[5:] == ["curl", "-sS", "https://example.com/api/v1"]
+

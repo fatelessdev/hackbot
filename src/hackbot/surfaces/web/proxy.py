@@ -192,6 +192,37 @@ def _parse_cookie_header(raw: str) -> dict[str, str]:
     return out
 
 
+def probe_proxy_socket_sync(socket_path: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """Synchronously verify the local scope proxy AF_UNIX listener is accepting connections."""
+    sp = (socket_path or "").strip()
+    if not sp:
+        return False, "empty proxy_socket"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout_s)
+        sock.connect(sp)
+        return True, "ok"
+    except OSError as exc:
+        return False, f"{sp} unreachable ({exc})"
+    finally:
+        sock.close()
+
+
+async def probe_proxy_socket(socket_path: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """Asynchronously verify the local scope proxy AF_UNIX listener is accepting connections."""
+    sp = (socket_path or "").strip()
+    if not sp:
+        return False, "empty proxy_socket"
+    try:
+        _r, writer = await asyncio.wait_for(asyncio.open_unix_connection(sp), timeout=timeout_s)
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        return True, "ok"
+    except Exception as exc:
+        return False, f"{sp} unreachable ({exc})"
+
+
 def probe_proxy_url_sync(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
     """Synchronously verify the local scope proxy TCP listener is accepting connections."""
     parsed = urlparse(proxy_url or "")
@@ -463,6 +494,20 @@ def proxy_state_path(shared_folder: Path) -> Path:
     return shared_folder / "proxy.json"
 
 
+def proxy_socket_path(shared_folder: Path) -> Path:
+    """Per-target AF_UNIX proxy socket path (defaults to ``<shared>/proxy.sock``).
+
+    Linux enforces a 108-byte ``sun_path`` limit for ``AF_UNIX`` sockets; if ``<shared>/proxy.sock``
+    exceeds 104 UTF-8 bytes (e.g., deep temp paths in tests), fall back to a deterministic short
+    socket path under ``tempfile.gettempdir()``.
+    """
+    candidate = shared_folder / "proxy.sock"
+    if len(str(candidate).encode("utf-8")) <= 104:
+        return candidate
+    digest = sha256_text(str(shared_folder.resolve()))[:16]
+    return Path(tempfile.gettempdir()) / f"hb-proxy-{digest}.sock"
+
+
 # --------------------------------------------------------------------------- WebScopeProxy
 class WebScopeProxy:
     """Async local HTTP/HTTPS MITM forward proxy enforcing scope, SSRF, RPS/WAF, headers, and immutable flows."""
@@ -515,15 +560,20 @@ class WebScopeProxy:
         self._path_baselines: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(cfg.data_dir / "proxy-ca")
         self._server: asyncio.AbstractServer | None = None
+        self._unix_server: asyncio.AbstractServer | None = None
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
+        self.socket_path: Path = proxy_socket_path(self.shared_folder)
 
     def is_alive(self) -> bool:
-        """True only while the proxy's asyncio TCP server is actively bound and serving."""
+        """True only while both TCP and AF_UNIX proxy servers are actively bound and serving."""
         return (
             self._server is not None
             and self._server.is_serving()
             and bool(self._server.sockets)
+            and self._unix_server is not None
+            and self._unix_server.is_serving()
+            and bool(self._unix_server.sockets)
             and self._client is not None
             and not self._client.is_closed
         )
@@ -552,8 +602,13 @@ class WebScopeProxy:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.requested_port)
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            self.socket_path.unlink(missing_ok=True)
+        self._unix_server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
         # Copy CA bundle into `<shared>/proxy-ca-bundle.pem` (always visible inside sandbox writableRoots)
-        # and persist `proxy.json` so `WebSurfaceDriver.role_sandbox()` passes proxyUrl/proxyCaFile to v8 droid.
+        # and persist `proxy.json` so `WebSurfaceDriver.role_sandbox()` passes proxySocketPath/proxyUrl/proxyCaFile.
         shared_ca = self.shared_folder / "proxy-ca-bundle.pem"
         shutil.copyfile(self.ca_bundle, shared_ca)
         os.chmod(shared_ca, 0o644)
@@ -561,6 +616,7 @@ class WebScopeProxy:
             "ok": True,
             "target_id": self.target_id,
             "proxy_url": self.url,
+            "proxy_socket": str(self.socket_path),
             "pid": os.getpid(),
             "ca_cert": str(self.ca.cert_path),
             "ca_bundle": str(shared_ca),
@@ -568,24 +624,33 @@ class WebScopeProxy:
             "started_at": utc_now_iso(),
         }
         proxy_state_path(self.shared_folder).write_text(json.dumps(info, indent=2, sort_keys=True), encoding="utf-8")
-        self.store.append_event("web_proxy_started", {"target_id": self.target_id, "proxy_url": self.url, "pid": os.getpid()})
-        log.info("web_proxy_started target=%s url=%s pid=%d", self.target_id, self.url, os.getpid())
+        self.store.append_event(
+            "web_proxy_started",
+            {"target_id": self.target_id, "proxy_url": self.url, "proxy_socket": str(self.socket_path), "pid": os.getpid()},
+        )
+        log.info("web_proxy_started target=%s url=%s socket=%s pid=%d", self.target_id, self.url, self.socket_path, os.getpid())
         return info
 
     async def stop(self) -> None:
-        was_running = self._server is not None
+        was_running = self._server is not None or self._unix_server is not None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        if self._unix_server is not None:
+            self._unix_server.close()
+            await self._unix_server.wait_closed()
+            self._unix_server = None
         if self._client is not None:
             await self._client.aclose()
             self._client = None
         with contextlib.suppress(OSError):
+            self.socket_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
             proxy_state_path(self.shared_folder).unlink(missing_ok=True)
         self.ca.cleanup()
         if was_running:
-            log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
+            log.info("web_proxy_stopped target=%s url=%s socket=%s", self.target_id, self.url, self.socket_path)
 
     def _check_scope_and_ssrf(self, url: str) -> tuple[bool, str]:
         dec = self.checker.check_url(url)
@@ -597,6 +662,19 @@ class WebScopeProxy:
                 _verify_host_public(url, resolver=self.dns_resolver)
             except Exception as exc:
                 self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": url, "reason": str(exc), "via": "proxy"})
+                return False, f"ssrf_denied: {exc}"
+        return True, "ok"
+
+    def _check_connect_scope_and_ssrf(self, host: str, probe_url: str) -> tuple[bool, str]:
+        dec = self.checker.check_connect_host(host)
+        if not dec.allowed:
+            self.store.append_event("scope_denied", {"target_id": self.target_id, "url": probe_url, "reason": dec.reason, "via": "proxy_connect"})
+            return False, f"scope_denied: {dec.reason}"
+        if not self.allow_local_fixture_scope:
+            try:
+                _verify_host_public(probe_url, resolver=self.dns_resolver)
+            except Exception as exc:
+                self.store.append_event("ssrf_denied", {"target_id": self.target_id, "url": probe_url, "reason": str(exc), "via": "proxy_connect"})
                 return False, f"ssrf_denied: {exc}"
         return True, "ok"
 
@@ -1143,14 +1221,20 @@ class WebScopeProxy:
         return True
 
     async def _handle_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str) -> None:
-        host, sep, port_str = target.rpartition(":")
-        if not sep:
-            host, port = target, 443
-        else:
-            host = host.strip("[]")
+        if target.startswith("["):
+            host, _, rest = target[1:].partition("]")
+            port_str = rest[1:] if rest.startswith(":") else ""
             port = int(port_str) if port_str.isdigit() else 443
-        probe_url = f"https://{host}:{port}/" if port != 443 else f"https://{host}/"
-        ok, err = self._check_scope_and_ssrf(probe_url)
+        else:
+            host, sep, port_str = target.rpartition(":")
+            if not sep:
+                host, port = target, 443
+            else:
+                host = host.strip("[]")
+                port = int(port_str) if port_str.isdigit() else 443
+        host_fmt = f"[{host}]" if ":" in host else host
+        probe_url = f"https://{host_fmt}:{port}/" if port != 443 else f"https://{host_fmt}/"
+        ok, err = self._check_connect_scope_and_ssrf(host, probe_url)
         if not ok:
             writer.write(_build_json_response(403, "Forbidden", {"ok": False, "error": err, "url": probe_url}))
             await writer.drain()
@@ -1190,7 +1274,7 @@ class WebScopeProxy:
 
         # Serve HTTP/1.1 requests inside the decrypted TLS tunnel
         scheme = "https"
-        authority = f"{host}:{port}" if port != 443 else host
+        authority = f"{host_fmt}:{port}" if port != 443 else host_fmt
         while True:
             req = await _read_http_request(reader)
             if req is None:

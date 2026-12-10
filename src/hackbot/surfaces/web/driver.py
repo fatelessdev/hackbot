@@ -274,9 +274,9 @@ class WebSurfaceDriver:
         if t is None:
             raise KeyError(f"target {target_id} not found")
         out = run_sandbox(cfg, store, target_id, hunter=False)
-        # Web proxy architecture: retire `--unshare-net` airgap for live web roles so agents can run native
-        # curl/python3/httpx/websockets/agent-browser while bwrap still hides operator $HOME secrets and routes
-        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (`proxy.json`).
+        # Kernel-enforced proxy-only networking: keep `--unshare-all` (allowNetwork=False) for all web roles
+        # and route live web traffic exclusively through a bind-mounted AF_UNIX socket (`proxySocketPath`)
+        # bridged to a local loopback listener inside the unshared network namespace.
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
@@ -286,30 +286,39 @@ class WebSurfaceDriver:
                 opts = web_pipe.variant_role_options(cfg, store, run={"role": role, "target_id": target_id}, target=t) or {}
                 if opts.get("allow_live_web_tools") is False:
                     live_web_role = False
-        out["allowNetwork"] = bool(live_web_role)
+        out["allowNetwork"] = False
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
         shared = str(t["shared_folder"])
         pjson = Path(shared) / "proxy.json"
         if live_web_role and pjson.is_file():
             pdata = safe_json_loads(pjson.read_text(encoding="utf-8", errors="replace"), {})
-            if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                out["proxyUrl"] = str(pdata["proxy_url"])
+            if isinstance(pdata, dict):
+                if pdata.get("proxy_socket"):
+                    out["proxySocketPath"] = str(pdata["proxy_socket"])
+                if pdata.get("proxy_url"):
+                    out["proxyUrl"] = str(pdata["proxy_url"])
                 if pdata.get("ca_bundle"):
                     out["proxyCaFile"] = str(pdata["ca_bundle"])
                 if pdata.get("allow_local_fixture_scope"):
                     out["proxyNoProxy"] = ""
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
-            # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
+            # Fail closed: never launch a live web sandbox without a live, reachable scope proxy
             # (NO silent direct-egress fallback).
+            proxy_socket = str(out.get("proxySocketPath") or "").strip()
             proxy_url = str(out.get("proxyUrl") or "").strip()
-            if not proxy_url:
+            if not proxy_socket and not proxy_url:
                 raise RuntimeError(f"web_proxy_dead: missing live proxy.json for target {target_id} (refusing direct egress)")
-            from hackbot.surfaces.web.proxy import probe_proxy_url_sync
+            from hackbot.surfaces.web.proxy import probe_proxy_socket_sync, probe_proxy_url_sync
 
-            alive, reason = probe_proxy_url_sync(proxy_url)
-            if not alive:
-                raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
+            if proxy_socket:
+                alive, reason = probe_proxy_socket_sync(proxy_socket)
+                if not alive:
+                    raise RuntimeError(f"web_proxy_dead: scope proxy socket {proxy_socket} for target {target_id} is not reachable ({reason})")
+            if proxy_url:
+                alive, reason = probe_proxy_url_sync(proxy_url)
+                if not alive:
+                    raise RuntimeError(f"web_proxy_dead: scope proxy {proxy_url} for target {target_id} is not reachable ({reason})")
         notes = str(notes_path(cfg, target_id, role))
         if role in ("cartographer", "web_broad", "web_deep"):
             out["readOnlyRoots"] = []
