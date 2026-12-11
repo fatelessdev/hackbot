@@ -392,27 +392,14 @@ def _build_final_gate_evidence_pack(
             "chains_on" if ocid in cand_chain_of else ("chained_by" if cid in other_chain_of else None)
         )
         if shared_locs or shared_flows or shared_objs or chain_relation:
-            latest_ov = other_verdicts[-1] if other_verdicts else None
-            story_prev = " ".join(str(other["attacker_story"] or "").split())[:240]
+            # Zero-trust blind prior: include ONLY neutral structural overlap metadata — never sibling
+            # hunter `attacker_story` (`story_preview`) or verdicts (`latest_verdict`) prior to `hb prior`.
             overlaps.append(
                 {
                     "cand_id": ocid,
                     "title": str(other["title"]),
                     "status": str(other["status"]),
                     "locations": sorted(olocs)[:6],
-                    **({"story_preview": story_prev} if story_prev else {}),
-                    **(
-                        {
-                            "latest_verdict": {
-                                "verdict": str(latest_ov["verdict"]),
-                                "severity": str(latest_ov["severity"] or ""),
-                                "cvss": str(latest_ov["cvss_vector"] or ""),
-                                "cwe": str(latest_ov["cwe"] or ""),
-                            }
-                        }
-                        if latest_ov is not None
-                        else {}
-                    ),
                     **({"chain_relation": chain_relation} if chain_relation else {}),
                     **({"shared_locations": shared_locs} if shared_locs else {}),
                     **({"shared_flows": shared_flows} if shared_flows else {}),

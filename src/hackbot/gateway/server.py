@@ -769,22 +769,60 @@ class GatewayHandler(V7Ops):
         executor = self._network_worker if op in _NETWORK_SYNC_OPS else self._fast_worker
         return await asyncio.get_running_loop().run_in_executor(executor, self._dispatch_sync, run, op, payload)
 
+    _HUNTER_BUDGET_ROLES: frozenset[str] = frozenset({"cartographer", "web_broad", "web_deep", "chainer"})
+
+    def _attach_hunter_budget(self, run: dict[str, Any], op: str, res: dict[str, Any]) -> dict[str, Any]:
+        """Surface authoritative `budget_remaining_m` on hunter tool responses so models never
+        hallucinate elapsed wall time during long hunts."""
+        if not isinstance(res, dict) or op == "status":
+            return res
+        if str(run.get("role") or "") not in self._HUNTER_BUDGET_ROLES:
+            return res
+        if "budget_remaining_m" in res:
+            return res
+        budget = self._run_budget_info(run)
+        if isinstance(budget, dict) and budget.get("remaining_m") is not None:
+            res["budget_remaining_m"] = round(float(budget["remaining_m"]), 1)
+        return res
+
+    def _persist_large_sweep_output(self, run: dict[str, Any], mode: str, res: dict[str, Any]) -> dict[str, Any]:
+        """Save full JSON of large sweep results (> 8 KiB) into the sandbox-readable `<notes>/scratch/`
+        folder so Droid's 16 KiB stdout truncation never conceals sweep rows behind unreadable host paths."""
+        if not isinstance(res, dict):
+            return res
+        try:
+            serialized = json.dumps(res, ensure_ascii=True, indent=2)
+        except (TypeError, ValueError):
+            return res
+        if len(serialized.encode("utf-8")) <= 8_000:
+            return res
+        try:
+            scratch = self.notes_path(str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"])) / "scratch"
+            scratch.mkdir(parents=True, exist_ok=True)
+            safe_mode = re.sub(r"[^A-Za-z0-9._-]+", "_", mode or "sweep").strip("_") or "sweep"
+            out_path = scratch / f"sweep-{safe_mode}-{new_ulid('swp_')}.json"
+            out_path.write_text(serialized + "\n", encoding="utf-8")
+            res["full_output_file"] = str(out_path)
+        except OSError:
+            pass
+        return res
+
     async def _dispatch_async(
         self, run: dict[str, Any], op: str, payload: dict[str, Any], conn: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         try:
             if op == "static":
-                return await self._op_static(run, payload)
+                return self._attach_hunter_budget(run, op, await self._op_static(run, payload))
             if op == "race":
-                return await self._op_race(run, payload)
+                return self._attach_hunter_budget(run, op, await self._op_race(run, payload))
             if op == "desync":
-                return await self._op_desync(run, payload)
+                return self._attach_hunter_budget(run, op, await self._op_desync(run, payload))
             if op == "build_start":
                 return await self._op_build_start(run, payload)
             if op == "build_poll":
                 return await self._op_build_poll(run, payload)
             if op == "js_extract":
-                return await self._op_js_extract(run, payload)
+                return self._attach_hunter_budget(run, op, await self._op_js_extract(run, payload))
             return {"ok": False, "error": f"unknown async op {op!r}"}
         except Exception as exc:
             log.error("gateway_error (async) op=%s run=%s: %s", op, run["run_id"], exc)
@@ -796,19 +834,22 @@ class GatewayHandler(V7Ops):
             if op == "status":
                 return self._op_status(payload, run=run)
             if op in self.V7_SYNC_OPS:
-                return getattr(self, f"_op_{op}")(run, payload)
+                return self._attach_hunter_budget(run, op, getattr(self, f"_op_{op}")(run, payload))
             if op == "sweep":
-                return self._op_sweep(run, payload)
+                mode = str(payload.get("mode") or payload.get("kind") or "id_swap").strip()
+                res = self._op_sweep(run, payload)
+                res = self._persist_large_sweep_output(run, mode, res)
+                return self._attach_hunter_budget(run, op, res)
             if op == "probe":
-                return self._op_probe(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_probe(run, payload))
             if op == "crawl":
-                return self._op_crawl(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_crawl(run, payload))
             if op == "obs":
-                return self._op_obs(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_obs(run, payload))
             if op == "fact":
-                return self._op_fact(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_fact(run, payload))
             if op == "obj":
-                return self._op_obj(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_obj(run, payload))
             if op == "session_list":
                 return self._op_session_list(run, payload)
             if op == "session_set":
@@ -820,13 +861,13 @@ class GatewayHandler(V7Ops):
             if op == "session_delete":
                 return self._op_session_delete(run, payload)
             if op in ("oob_new", "oob_poll", "oob_list"):
-                return self._op_oob(run, op, payload)
+                return self._attach_hunter_budget(run, op, self._op_oob(run, op, payload))
             if op in ("js_mirror", "js_decompile"):
-                return self._op_js(run, op, payload)
+                return self._attach_hunter_budget(run, op, self._op_js(run, op, payload))
             if op == "jwt":
-                return self._op_jwt(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_jwt(run, payload))
             if op == "proto":
-                return self._op_proto(run, payload)
+                return self._attach_hunter_budget(run, op, self._op_proto(run, payload))
             if op == "oracle_replay":
                 return self._op_oracle_replay(run, payload)
             return {"ok": False, "error": f"unknown op {op!r}"}

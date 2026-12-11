@@ -1832,6 +1832,26 @@
   - **FAIL:** Any red test, any `httpx` `verify=<str>` deprecation warning, any `via=None`/`"body"` flow emitted by `_execute_scoped_http`, or `git_sha == "unknown"`.
 
 ---
+
+## Turn 76 — Gen 7 Tarnblisset Forensic Fixes (Real `jsluice` File-Chunk Invocation, Markdown-Safe Cookie Redaction, Blind Overlap Pack Hygiene, Unreserved Percent-Decoding, Full-History 404 Pruning, Complete Canonical Flow Schema, CDN Desync Filter & Hunter Budget/Sweep Artifacts)
+- **Primary Evidence (Gen 7 Tarnblisset `var-04-solo` `0/4` 4-Agent Haiku 5.5 High Forensic Audit + Live Source Verification):**
+  1. `spa_analyzer.py::_run_jsluice_mode()` passed `js_dir` (a directory) to `/opt/hb-tools/bin/jsluice urls`, which prints `error: read js: is a directory` and exits `0`, silently yielding `jsluice_urls: []` with 0 unknowns (even though file invocation extracted 20 real API endpoints from `app.js`).
+  2. `core/redact.py::_COOKIE_HEADER_RE` (`([^\r\n]+)`) consumed to EOL inside markdown prose, truncating `reports.markdown` for Candidate #4 after `set-cookie: [REDACTED]` and erasing the closing backtick + `(no Secure attribute)` evidence.
+  3. `surfaces/web/pipeline.py:403` embedded sibling candidate's `story_preview` (240 chars of hunter narrative) and `latest_verdict` into `final_gate`'s `evidence-<N>.json` before `hb prior`.
+  4. `core/util.py::canonical_path_shape()` never decoded unreserved percent-encodings (`/%63ases` ≠ `/cases`), causing `/%63ases@...` (`%` < `a`) to dominate 4/5 watchdog advisories and both Stop gates (`703 → 738` pairs).
+  5. `site_repo.py:229` scanned only `list_observations(limit=500)` and wrote back via `merge_twin_sidecar` (missing 580/838 dead 404s and keeping `/api/openapi.json` alive); `race.py`, `desync.py`, and `browse.py` still wrote non-canonical `"body"`/`"headers"` with `via=None`; `desync.py` emitted Stop-blocking `DESYNC_*` signals on plain Cloudflare `400 Bad Request` pages; hunters hallucinated elapsed budget by `+20–26m` across two consecutive runs; and 36 KiB `hb sweep` outputs were middle-cut by Droid's 16 KiB stdout cap with unreadable `$HOME/.factory/artifacts` shell paths.
+- **Changes Applied (Zero Fallbacks, Real-World Generalizable Fixes Only):**
+  1. **`surfaces/web/spa_analyzer.py`:** Fixed `_run_jsluice_mode()` to pass bounded chunks of individual JS files (`-c 4`), surfacing real stderr/rc errors into `unknowns`.
+  2. **`core/redact.py`:** Scoped `_COOKIE_HEADER_RE` to stop at `` ` ``/`"` boundaries and added `_redact_cookie_header_in_text()` so raw cookie values are redacted while preserving `Set-Cookie` attributes (`HttpOnly; Path=/; SameSite=...`), already-redacted snippets, and trailing markdown prose.
+  3. **`surfaces/web/pipeline.py`:** Stripped `story_preview` and `latest_verdict` from `overlapping_candidates` in `_build_final_gate_evidence_pack()` so blind `final_gate` receives only neutral structural overlap metadata pre-`hb prior`.
+  4. **`core/util.py`:** Added `_decode_unreserved_segment()` inside `canonical_path_shape()` to decode percent-encoded ASCII letters/digits/`-`/`_`/`~` before placeholder matching while preserving reserved/traversal encodings (`%2F`, `%2E`, `%25`, `%3F`).
+  5. **`surfaces/web/site_repo.py`, `race.py`, `desync.py`, `browse.py`:** Computed `dead_404_paths` across full target history (`SELECT DISTINCT path_shape, status`) and wrote back via `write_twin_sidecar()` (pruning stale 404 routes); aligned `race.py` (`via="race_burst"`), `desync.py` (`via="desync_probe"`), and `browse.py` (`via="browser"`) to canonical `response_headers`/`response_body`; added `_is_cdn_framing_rejection()` in `desync.py` to suppress `DESYNC_*` on plain CDN `400/408/413/414/431` rejections.
+  6. **`gateway/server.py`:** Attached `budget_remaining_m` onto hunter tool responses (`_attach_hunter_budget`) and persisted large sweep JSON (`> 8 KiB`) into sandbox-readable `<notes>/scratch/sweep-<mode>-<id>.json` (`full_output_file`).
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_gen7_tarnblisset_regressions.py` proves all 6 fixes including real `/opt/hb-tools/bin/jsluice` binary URL extraction; (2) full `pytest` suite (`968+ passed, 3 skipped, 0 warnings`) passes with 0 failures; (3) `/opt/hb-tools/bin/hb` rebuilt and `hackbot-gateway.service` restarted cleanly.
+  - **FAIL:** Any red test, `jsluice` returning `[]` on valid JS URLs, `redact_text` truncating prose after `set-cookie:`, `story_preview` appearing in `evidence-<N>.json`, `/%63ases` failing to canonicalize to `/cases`, any non-canonical flow writer emitting `"body"`/`via=None`, or any test warning.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

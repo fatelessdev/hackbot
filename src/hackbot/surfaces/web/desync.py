@@ -507,14 +507,14 @@ def _persist_desync_flow(
                     "url": url,
                     "method": method,
                     "actor": actor,
+                    "via": "desync_probe",
                     "request_headers": dict(headers),
                     "request_body": exchange.get("wire_request_escaped"),
                     "source": "desync",
                     "desync": desync_meta,
                     "status": int(exchange.get("status") or 0),
-                    "headers": dict(exchange.get("headers") or {}),
                     "response_headers": dict(exchange.get("headers") or {}),
-                    "body": resp_body,
+                    "response_body": resp_body,
                     "content_type": exchange.get("content_type"),
                     "elapsed_ms": int(exchange.get("elapsed_ms") or 0),
                     "negotiated_protocol": exchange.get("negotiated_protocol"),
@@ -543,6 +543,30 @@ def _persist_desync_flow(
         )
     )
     return flow_id
+
+
+def _is_cdn_framing_rejection(exchange: dict[str, Any]) -> bool:
+    """True when a CDN/reverse-proxy edge cleanly rejected malformed framing with a standard
+    400/408/413/414/431 error page (e.g. Cloudflare 400 Bad Request) rather than desynchronizing."""
+    status = int(exchange.get("status") or 0)
+    if status not in (400, 408, 413, 414, 431):
+        return False
+    hdrs = {str(k).lower(): str(v).lower() for k, v in (exchange.get("headers") or {}).items()}
+    server = hdrs.get("server", "")
+    is_edge = any(tok in server for tok in ("cloudflare", "akamai", "fastly", "cloudfront", "varnish", "awselb")) or (
+        "cf-ray" in hdrs
+    )
+    if not is_edge:
+        return False
+    body_low = str(exchange.get("body") or "").lower()
+    return (
+        not body_low.strip()
+        or "400 bad request" in body_low
+        or "cloudflare" in body_low
+        or "request timeout" in body_low
+        or "<title>400" in body_low
+        or "<title>408" in body_low
+    )
 
 
 async def execute_desync_probe(
@@ -672,15 +696,17 @@ async def execute_desync_probe(
         delta_ms = probe_ms - control_ms
         probe_status = int(probe_ex.get("status") or 0)
         p_signals: list[str] = []
+        cdn_rejected = _is_cdn_framing_rejection(probe_ex)
 
-        if probe_ex.get("timed_out") and not control_ex.get("timed_out"):
-            p_signals.append(f"DESYNC_PROBE_TIMEOUT:{mode}")
-        if delta_ms >= TIMING_DELTA_THRESHOLD_MS and not control_ex.get("timed_out"):
-            p_signals.append(f"DESYNC_TIMING_DELTA:{mode}:{delta_ms}ms")
-        if probe_ex.get("reset_error_code") is not None:
-            p_signals.append(f"H2_STREAM_RESET:{probe_ex['reset_error_code']}")
-        if control_status and probe_status and probe_status != control_status:
-            p_signals.append(f"DESYNC_STATUS_DIFF:{control_status}->{probe_status}")
+        if not cdn_rejected:
+            if probe_ex.get("timed_out") and not control_ex.get("timed_out"):
+                p_signals.append(f"DESYNC_PROBE_TIMEOUT:{mode}")
+            if delta_ms >= TIMING_DELTA_THRESHOLD_MS and not control_ex.get("timed_out"):
+                p_signals.append(f"DESYNC_TIMING_DELTA:{mode}:{delta_ms}ms")
+            if probe_ex.get("reset_error_code") is not None:
+                p_signals.append(f"H2_STREAM_RESET:{probe_ex['reset_error_code']}")
+            if control_status and probe_status and probe_status != control_status:
+                p_signals.append(f"DESYNC_STATUS_DIFF:{control_status}->{probe_status}")
 
         for sig in p_signals:
             if sig not in all_signals:

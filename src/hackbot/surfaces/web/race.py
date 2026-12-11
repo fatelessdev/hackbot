@@ -1136,6 +1136,7 @@ def _persist_race_flow(
     handler.config.flows_dir.mkdir(parents=True, exist_ok=True)
     flow_path = handler.config.flows_dir / f"{flow_id}.json.gz"
     resp_body = str(resp.get("body", ""))
+    resp_headers = dict(resp.get("headers") or {})
     meta = dict(burst_meta or {"source": "race"})
     with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
         gz.write(
@@ -1144,11 +1145,16 @@ def _persist_race_flow(
                     "url": url,
                     "method": method,
                     "actor": actor,
+                    "via": "race_burst",
+                    "status": int(resp.get("status", 0)),
+                    "content_type": resp.get("content_type"),
                     "request_headers": dict(headers),
                     "request_body": body,
+                    "response_headers": resp_headers,
+                    "response_body": resp_body,
+                    "elapsed_ms": int(resp.get("elapsed_ms") or 0),
                     "race_burst": meta,
                     "source": "race",
-                    **resp,
                 },
                 ensure_ascii=True,
             )

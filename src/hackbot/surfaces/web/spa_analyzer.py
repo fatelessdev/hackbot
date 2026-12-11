@@ -1025,17 +1025,47 @@ def _run_jsluice_mode(
     mode: str,
     target: Path,
     *,
+    files: list[Path] | None = None,
     runner: OfflineRunner | None = None,
     timeout_s: float = DEFAULT_JSLUICE_TIMEOUT_S,
-) -> tuple[list[dict[str, Any]], bool]:
-    stdout, _err, _rc, timed_out = run_offline_tool(
-        cfg,
-        [jsluice_bin, mode, str(target)],
-        ro_binds=[(str(target), str(target))],
-        timeout_s=timeout_s,
-        runner=runner,
-    )
-    return _parse_jsluice_rows(stdout), timed_out
+) -> tuple[list[dict[str, Any]], bool, str | None]:
+    """Run `jsluice <mode>` on individual files (real `jsluice` rejects directory arguments with
+    `error: read <dir>: is a directory` while still exiting 0). Returns `(rows, timed_out, err_msg)`."""
+    if files is not None:
+        targets = [p for p in files if p.is_file() and not p.is_symlink()]
+        base = target if target.is_dir() else target.parent
+    elif target.is_dir():
+        targets = collect_files(target, SPA_SOURCE_SUFFIXES, max_files=_MAX_FILES)
+        base = target
+    else:
+        targets = [target]
+        base = target.parent
+
+    if not targets:
+        return [], False, None
+
+    all_rows: list[dict[str, Any]] = []
+    any_err: str | None = None
+    for i in range(0, len(targets), JSLUICE_BATCH_SIZE):
+        chunk = targets[i : i + JSLUICE_BATCH_SIZE]
+        argv = [jsluice_bin, mode, "-c", str(JSLUICE_INNER_CONCURRENCY), *(str(p) for p in chunk)]
+        stdout, stderr, rc, timed_out = run_offline_tool(
+            cfg,
+            argv,
+            ro_binds=[(str(base), str(base))],
+            timeout_s=timeout_s,
+            runner=runner,
+        )
+        if timed_out:
+            return all_rows, True, None
+        parsed = _parse_jsluice_rows(stdout)
+        all_rows.extend(parsed)
+        if rc not in (None, 0):
+            detail = (stderr or stdout or "").strip()[:160]
+            any_err = f"jsluice {mode} failed (rc={rc}): {detail}" if detail else f"jsluice {mode} failed (rc={rc})"
+        elif not parsed and stderr and "error:" in stderr.lower():
+            any_err = f"jsluice {mode} error: {stderr.strip()[:160]}"
+    return all_rows, False, any_err
 
 
 async def _run_jsluice_batch_async(
@@ -1372,16 +1402,20 @@ def analyze_offline_spa(
     secrets: list[dict[str, str]] = []
     secrets_seen: set[tuple[str, str]] = set()
 
-    # 1. jsluice urls + jsluice secrets (sandboxed via wrap_offline_argv)
+    # 1. jsluice urls + jsluice secrets (sandboxed via wrap_offline_argv, per-file chunks)
     jsluice_bin = resolve_tool_bin(cfg.jsluice_bin)
     if jsluice_bin:
         if files:
             for mode in ("urls", "secrets"):
                 try:
-                    rows, timed_out = _run_jsluice_mode(cfg, jsluice_bin, mode, js_dir, runner=runner)
+                    rows, timed_out, js_err = _run_jsluice_mode(
+                        cfg, jsluice_bin, mode, js_dir, files=files, runner=runner
+                    )
                     if timed_out:
                         unknowns.append(f"jsluice {mode} timed out after {int(DEFAULT_JSLUICE_TIMEOUT_S)}s")
                         continue
+                    if js_err:
+                        unknowns.append(js_err)
                     _ingest_jsluice_rows(
                         mode,
                         rows,

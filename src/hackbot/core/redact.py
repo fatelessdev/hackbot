@@ -47,8 +47,8 @@ _CUSTOM_AUTH_HEADER_RE = re.compile(
     r"x-access-token|x-session-id|x-secret-key|api-key)"
     r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>))\S[^\r\n`\"']*"
 )
-# 5. Cookie / Set-Cookie headers
-_COOKIE_HEADER_RE = re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)([^\r\n]+)")
+# 5. Cookie / Set-Cookie headers (stop at backtick/double-quote boundaries so markdown prose survives)
+_COOKIE_HEADER_RE = re.compile(r'(?i)((?:set-)?cookie\s*[:=]\s*)([^\r\n`"]+)')
 # 6. Signed and unsigned (alg:none) JWTs
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.(?:[A-Za-z0-9_-]{4,}\b|(?![A-Za-z0-9_-]))"
@@ -146,7 +146,6 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_AUTH_SCHEME_RE, r"\1[REDACTED]"),
     (_AUTH_RAW_RE, r"\1[REDACTED]"),
     (_CUSTOM_AUTH_HEADER_RE, r"\1[REDACTED]"),
-    (_COOKIE_HEADER_RE, r"\1[REDACTED]"),
     (_JWT_RE, "[REDACTED_JWT]"),
     (_HB_TOKEN_RE, "[REDACTED_HB_TOKEN]"),
     (_AWS_KEY_RE, "[REDACTED_AWS_KEY]"),
@@ -422,10 +421,40 @@ def _redact_home_paths(text: str) -> str:
     return out
 
 
+def _redact_cookie_header_in_text(m: re.Match[str]) -> str:
+    """Redact raw cookie values inside `Cookie:` / `Set-Cookie:` header snippets while preserving
+    cookie attribute flags (`HttpOnly`, `Path`, `SameSite`, `Secure`, `Max-Age`) and trailing prose."""
+    prefix, raw_val = m.group(1), m.group(2)
+    if _cookie_value_is_redacted(raw_val):
+        return m.group(0)
+    is_set_cookie = prefix.strip().lower().startswith("set-cookie")
+    if is_set_cookie:
+        segs = raw_val.split(";")
+        first_name, eq, first_val = segs[0].strip().partition("=")
+        attrs = "; ".join(s.strip() for s in segs[1:] if s.strip())
+        if eq and first_name:
+            red_first = f"{first_name}={first_val}" if _is_placeholder(first_val) else f"{first_name}=[REDACTED]"
+        else:
+            red_first = "[REDACTED]"
+        return f"{prefix}{red_first}; {attrs}" if attrs else f"{prefix}{red_first}"
+    parts: list[str] = []
+    for seg in raw_val.split(";"):
+        s = seg.strip()
+        if not s:
+            continue
+        name, eq, val = s.partition("=")
+        if eq and name:
+            parts.append(f"{name}={val}" if _is_placeholder(val) else f"{name}=[REDACTED]")
+        else:
+            parts.append("[REDACTED]")
+    return f"{prefix}{'; '.join(parts)}" if parts else f"{prefix}[REDACTED]"
+
+
 def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
     out = scrub_proxy_credentials_in_text(text)
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
+    out = _COOKIE_HEADER_RE.sub(_redact_cookie_header_in_text, out)
     out = _CARD_CANDIDATE_RE.sub(_redact_card_in_text, out)
     out = _EMAIL_RE.sub(_redact_email_in_text, out)
     out = _URL_QUERY_PARAM_RE.sub(_redact_url_query_in_text, out)

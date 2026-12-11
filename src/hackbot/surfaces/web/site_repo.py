@@ -226,12 +226,18 @@ def materialize_site_repo(
     hosts = sorted(set(store.read_twin_sidecar(program_id, "hosts")))
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
     obs_statuses_by_path: dict[str, set[int]] = {}
+    for row in store.conn.execute(
+        "SELECT DISTINCT path_shape, status FROM observations WHERE target_id = ? AND status > 0",
+        (target_id,),
+    ).fetchall():
+        p_shape = str(row["path_shape"] or "")
+        st = int(row["status"] or 0)
+        if p_shape and st > 0:
+            obs_statuses_by_path.setdefault(p_shape, set()).add(st)
     for obs in store.list_observations(target_id, limit=500):
         ep = f"{obs['method']} {obs['path_shape']}"
         st = int(obs["status"] or 0)
         p_shape = str(obs["path_shape"] or "")
-        if p_shape and st > 0:
-            obs_statuses_by_path.setdefault(p_shape, set()).add(st)
         routes_set = set(routes)
         # Never promote confirmed-absent 404/0/5xx probe paths into discovered routes (prevents permanent
         # untouched-route churn in coverage gates and surface dossiers).
@@ -240,11 +246,11 @@ def materialize_site_repo(
         flows_by_ep.setdefault(ep, []).append(
             {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": st, "host": str(obs["host"])}
         )
-    # Also prune stale twin/manifest routes whose every recorded observation returned 404.
+    # Prune stale twin/manifest routes whose EVERY recorded observation across full target history returned 404,
+    # and write back the pruned set so `merge_twin_sidecar` cannot resurrect dead 404 paths in surface-dossier.md.
     dead_404_paths = {p for p, sts in obs_statuses_by_path.items() if sts == {404}}
     routes = sorted(r for r in set(routes) if r not in dead_404_paths)
-    if routes:
-        store.merge_twin_sidecar(program_id, "routes", routes)
+    store.write_twin_sidecar(program_id, "routes", routes)
     if gql_ops:
         store.merge_twin_sidecar(program_id, "graphql_ops", [f"{o['type']} {o['name']}" for o in gql_ops])
     safe_write_text(shared, api_dir / "routes.json", json.dumps({"routes": routes, "count": len(routes)}, indent=2), encoding="utf-8")

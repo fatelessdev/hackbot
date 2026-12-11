@@ -152,13 +152,34 @@ PATH_PLACEHOLDERS: tuple[str, ...] = (
 )
 
 
+_UNRESERVED_PCT_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _decode_unreserved_segment(seg: str) -> str:
+    """Decode percent-encoded ASCII letters/digits/`-`/`_`/`~` while preserving reserved/traversal
+    encodings (`%2F`, `%2E`, `%25`, `%3F`, `%20`, etc.) so `/%63ases/%63ase_<id>` canonicalizes
+    cleanly to `/cases/:id` without collapsing path-traversal probes."""
+    if "%" not in seg:
+        return seg
+
+    def _repl(m: re.Match[str]) -> str:
+        code = int(m.group(1), 16)
+        ch = chr(code)
+        if ch.isalnum() or ch in ("-", "_", "~"):
+            return ch
+        return m.group(0)
+
+    return _UNRESERVED_PCT_RE.sub(_repl, seg)
+
+
 def canonical_path_shape(url_or_path: str) -> str:
     parsed = urlparse(url_or_path)
     path = parsed.path if (parsed.scheme or parsed.netloc) else url_or_path.split("?", 1)[0]
     segs = []
-    for seg in path.split("/"):
-        if not seg:
+    for raw_seg in path.split("/"):
+        if not raw_seg:
             continue
+        seg = _decode_unreserved_segment(raw_seg)
         if _INT_RE.match(seg):
             segs.append(PATH_PLACEHOLDER_NUM)
         elif _UUID_RE.match(seg):
