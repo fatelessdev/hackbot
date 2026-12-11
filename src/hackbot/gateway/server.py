@@ -2072,6 +2072,7 @@ class GatewayHandler(V7Ops):
                         run_id=rid,
                         fact_id=fact.fact_id,
                         closure_check=True,
+                        fact_summary=summary_text,
                     )
                     out_fact["oracle_check"] = check
             return out_fact

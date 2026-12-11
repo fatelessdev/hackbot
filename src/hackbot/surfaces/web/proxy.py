@@ -1393,14 +1393,16 @@ class WebScopeProxy:
 
     # Mutating auth/registration/session endpoints mint credentials for arbitrary identities (e.g. testing
     # another user's login or signing up a throwaway account under X-HB-Actor: user_a). Never let their
-    # Set-Cookie overwrite the named actor's stored SQLite session jar (preserves sliding-session renewal
-    # on normal app routes while closing cross-actor session poisoning).
+    # Set-Cookie add/overwrite the named actor's stored SQLite session jar (preserves sliding-session
+    # renewal on normal app routes while closing cross-actor session poisoning). Explicit logout /
+    # session-DELETE responses (2xx/3xx) still apply `Max-Age=0` cookie deletions only.
     _AUTH_TRANSITION_PATH_RE = re.compile(
         r"(?:^|/)(?:login|log-in|signin|sign-in|signup|sign-up|register|registration|"
         r"logout|log-out|signout|sign-out|sessions?|accounts?|"
         r"auth(?:/(?:login|signin|signup|register|token|session))?|oauth/token)(?:/|$)",
         re.IGNORECASE,
     )
+    _LOGOUT_PATH_RE = re.compile(r"(?:^|/)(?:logout|log-out|signout|sign-out)(?:/|$)", re.IGNORECASE)
 
     def _rotate_actor_cookies(
         self,
@@ -1416,11 +1418,21 @@ class WebScopeProxy:
         """Persist per-actor `Set-Cookie` sliding-session updates and `Max-Age=0` deletions into SQLite.
 
         Strictly excludes `direct`, `unauth`, ephemeral `auth_*`, manual `auth_override` requests,
-        5xx responses, and mutating auth/login/signup/session endpoints (prevents cross-account rebinding).
+        5xx responses, and cookie additions/overwrites on mutating auth/login/signup/session endpoints
+        (prevents cross-account rebinding while still honoring `Max-Age=0` deletions on explicit logout
+        or `DELETE` session revocation).
         """
         if has_auth_override or actor in ("direct", "unauth") or actor.startswith("auth_") or status >= 500:
             return
-        if method.upper() in ("POST", "PUT", "PATCH", "DELETE") and self._AUTH_TRANSITION_PATH_RE.search(path_shape or ""):
+        m_upper = method.upper()
+        p_norm = path_shape or ""
+        is_auth_transition = m_upper in ("POST", "PUT", "PATCH", "DELETE") and bool(
+            self._AUTH_TRANSITION_PATH_RE.search(p_norm)
+        )
+        allow_delete_only = is_auth_transition and (200 <= status < 400) and (
+            m_upper == "DELETE" or bool(self._LOGOUT_PATH_RE.search(p_norm))
+        )
+        if is_auth_transition and not allow_delete_only:
             return
         set_cookies = resp_headers.get_list("set-cookie")
         if not set_cookies:
@@ -1443,6 +1455,11 @@ class WebScopeProxy:
             set_cookies,
             request_host=host,
         )
+        if allow_delete_only:
+            if not deleted_names:
+                return
+            updated_cookies = {k: v for k, v in existing_cookies.items() if k not in set(deleted_names)}
+            updated_names = []
         if not updated_names and not deleted_names:
             return
         self.store.save_session(

@@ -2853,6 +2853,35 @@ def _host_doctor(config: HackbotConfig, cl: HbClient) -> dict[str, Any]:
         ),
     }
 
+    # 6. Registered Droid web skill symlinks (`~/.factory/skills/<name>/SKILL.md`)
+    from hackbot.runtime.prompts import WEB_SKILLS
+
+    skills_dir = Path.home() / ".factory" / "skills"
+    expected_skills = sorted({s for skills in WEB_SKILLS.values() for s in skills})
+    present_skills = [s for s in expected_skills if (skills_dir / s / "SKILL.md").is_file()]
+    missing_skills = [s for s in expected_skills if s not in present_skills]
+    checks["web_skills"] = {
+        "ok": not missing_skills,
+        "path": str(skills_dir),
+        "present": present_skills,
+        "missing": missing_skills,
+        "detail": (
+            f"all {len(present_skills)} registered web skills installed in {skills_dir}"
+            if not missing_skills
+            else f"missing registered web skills in {skills_dir}: {', '.join(missing_skills)}"
+        ),
+        "hint": (
+            None
+            if not missing_skills
+            else (
+                "Symlink missing skills: "
+                + " && ".join(
+                    f"ln -sfn {config.repo_root / 'skills' / s} {skills_dir / s}" for s in missing_skills
+                )
+            )
+        ),
+    }
+
     hints: list[str] = []
     for name, check in checks.items():
         if not check["ok"]:

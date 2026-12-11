@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hackbot.core import cvss, fs_safe
+from hackbot.core.config import MAX_REPLAYS_PER_DOCKET
 from hackbot.core.models import Fact, is_anti_ai_eligible
 from hackbot.core.paths import notes_path, safe_mkdir
 from hackbot.core.redact import redact_body_text, redact_data, redact_headers, redact_text, redact_url
@@ -761,7 +762,7 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} --stance <real|drop|unsure> --severity <none|low|medium|high|critical> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= 5` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
+        f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} --stance <real|drop|unsure> --severity <none|low|medium|high|critical> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= {MAX_REPLAYS_PER_DOCKET}` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
         f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
         f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "

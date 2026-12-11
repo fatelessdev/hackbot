@@ -10,12 +10,14 @@ from __future__ import annotations
 import difflib
 import gzip
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
+from hackbot.core.config import MAX_REPLAYS_PER_DOCKET
 from hackbot.core.redact import redact_body_text
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, sha256_text, utc_now_iso
@@ -26,7 +28,13 @@ if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
     from hackbot.core.store import HuntStore
 
-MAX_REPLAYS_PER_DOCKET = 5
+_AUTH_CLAIM_RE = re.compile(
+    r"\b(?:auth(?:enticat(?:ed|ion)|oriz(?:ed|ation))?|unauth(?:enticated|orized)?|"
+    r"login|logged[- ]?in|session|cookie|token|bearer|jwt|"
+    r"401|403|forbidden|denied|require[sd]?\s+(?:auth|login|session|token|role|permission)|"
+    r"permission|protected|private|staff[- ]?only|admin[- ]?only|role[- ]?gate)\b",
+    re.IGNORECASE,
+)
 _FORBIDDEN_OVERRIDE_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "proxy-authorization", "x-hb-run-id"})
 
 
@@ -242,6 +250,7 @@ class OracleVerifier:
         cand_id: int | None = None,
         fact_id: str | None = None,
         closure_check: bool = False,
+        fact_summary: str = "",
     ) -> dict[str, Any]:
         """Execute one deterministic replay through `WebScopeProxy` and persist its `oracle_replays` record."""
         t = self.store.get_target(target_id)
@@ -362,12 +371,19 @@ class OracleVerifier:
         body_diff = _compute_body_diff(parent_body, replay_body)
 
         # Closure refutation: a `ruled_out` claim (or 401/403 negative control) is refuted when
-        # the oracle replay returns an unexpected 2xx response with non-empty data.
+        # the oracle replay returns an unexpected 2xx response with non-empty data. For an already-2xx
+        # parent flow whose `unauth` replay returns the identical body, only refute if the closure claim
+        # actually asserted auth/access-control enforcement (never falsely refute static public 200 pages).
+        auth_claimed = bool(_AUTH_CLAIM_RE.search(fact_summary or ""))
         refuted = bool(
             closure_check
             and 200 <= replay_status < 300
             and len(replay_body.strip()) > 0
-            and (parent_status >= 400 or clean_spec["actor"] == "unauth" or not body_diff["same_body"])
+            and (
+                parent_status >= 400
+                or not body_diff["same_body"]
+                or (clean_spec["actor"] == "unauth" and auth_claimed)
+            )
         )
 
         replay_id = new_ulid("orep_")

@@ -231,13 +231,15 @@ def test_hb_doctor_pass_fail_and_sandbox_guard(
             "python_imports",
             "external_tools",
             "zeron_ipc_token",
+            "web_skills",
         }
         assert report["checks"]["gateway_socket"]["ok"] is False
         assert report["checks"]["operator_env"]["ok"] is False
         assert report["checks"]["python_imports"]["ok"] is True
         assert report["checks"]["external_tools"]["ok"] is False
         assert report["checks"]["zeron_ipc_token"]["ok"] is False
-        assert len(report["hints"]) >= 4
+        assert report["checks"]["web_skills"]["ok"] is False
+        assert len(report["hints"]) >= 5
         assert "[hb doctor]" in captured.err
 
         # 2. Pass case: live socket, valid env file, stub executables, valid Zeron IPC token
@@ -255,6 +257,14 @@ def test_hb_doctor_pass_fail_and_sandbox_guard(
 
         token_file = tmp_path / "ipc-token"
         token_file.write_text("secret-ipc-token\n", encoding="utf-8")
+
+        from hackbot.runtime.prompts import WEB_SKILLS
+
+        skills_dir = tmp_path / ".factory" / "skills"
+        for skill_name in sorted({s for skills in WEB_SKILLS.values() for s in skills}):
+            sd = skills_dir / skill_name
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / "SKILL.md").write_text(f"---\nname: {skill_name}\ndescription: ok\n---\n", encoding="utf-8")
 
         stub = _make_stub_exe(tmp_path / "tool-stub")
         pass_cfg = HackbotConfig(

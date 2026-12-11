@@ -62,6 +62,7 @@ def daemon_route(harness: str, model: str, effort: str | None = None) -> tuple[s
     base, _, tail = model.rpartition("-")
     return (name, base, tail) if tail in EFFORTS else (name, model, effort)
 HACKBOT_HQ_SECTION = "Hackbot HQ"
+MAX_REPLAYS_PER_DOCKET = 5
 
 HB_CACHE_ROOT = "/opt/hb-cache"
 HB_TOOLS_BIN = "/opt/hb-tools/bin"

@@ -1793,6 +1793,26 @@
   - **FAIL:** Any red test, `ast-grep`/`wakaru` CLI error, `POST /api/v1/sessions` overwriting `user_a`'s stored cookie, dead 404 route sticking in `untouched_groups`, or `final_gate` refusing `hb obs get` on a flow listed in its own host-generated `evidence-<N>.json`.
 
 ---
+
+## Turn 74 — Gen 7 Thornquist Forensic Fixes & Structural Guardrails (Logout Deletion Preservation, Leading-Placeholder Route Grouping, Clean `OBSERVED_2XX`, Public-200 Closure Oracle, Post-Union 404 Pruning, Single-Source Replay Cap & `hb doctor` Skill Check)
+- **Primary Evidence (Gen 7 Thornquist `var-04-solo` `2/4` 4-Agent Haiku 5.5 High Forensic Audit + Live Source Verification):**
+  1. Turn-73 Fix #1 (`proxy.py:1423`) returned early on `DELETE /api/v1/sessions/current` (`204` + `Set-Cookie: session=; Max-Age=0`), skipping `apply_set_cookie_rotation()`'s `deleted_names` removal so revoked cookies stayed in SQLite (`user_a` at `01:43:26Z` and `sc2` at `01:48:06Z` kept sending revoked cookies → `401`).
+  2. `coverage.py::_route_group("/:id/index.json")` stripped placeholder-leading paths down to `"/"` while `_is_meaningful_route("/")` returned `False`, producing unclearable `route_actor:/@<actor>` gaps (up to 1,000 capped) that fired 7 Stop gates (`L753–L919`).
+  3. `store.py::compact_brief` queried `OBSERVED_2XX` with `ORDER BY c ASC` without excluding `OPTIONS`/`HEAD`, letting 1-hit wildcard `OPTIONS 204` probes crowd out real 2xx endpoints after compaction (`L515`).
+  4. `oracle.py::OracleVerifier.replay` marked `orep_01M9HC0ETJ5JSANGNTP51XKRP8` (`GET /staff-join`, static public `200` → `unauth` `200`, identical body) as `refuted = 1` even though the hunter's `ruled_out` summary did not claim auth enforcement.
+  5. `site_repo.py` still emitted stale twin/manifest 404-only routes (`/api/openapi.json`, `/releases/`) after the union and labeled `< 50 KB` SPAs as `"Decompiled SPA White-Box Audit"`; `prompts.py:94,102` hardcoded `<= 10 per candidate` while `oracle.py` (`MAX_REPLAYS_PER_DOCKET = 5`) and `pipeline.py:764` enforced `<= 5`; and `hb doctor` did not check `~/.factory/skills/<name>/SKILL.md` symlinks.
+- **Changes Applied (Zero Fallbacks, Real-World Generalizable Fixes + Structural Guardrails):**
+  1. **`surfaces/web/proxy.py`:** On mutating auth-transition paths (`_AUTH_TRANSITION_PATH_RE`), keep blocking all cookie additions/overwrites (`POST /sessions`, `POST /accounts`, failed `401` logins), while allowing explicit `2xx`/`3xx` `DELETE` or `logout`/`signout` (`_LOGOUT_PATH_RE`) responses to apply `deleted_names` (`Max-Age=0`) ONLY.
+  2. **`surfaces/web/coverage.py`:** Updated `_route_group()` to preserve a leading placeholder plus the following static segment (`/:id/index.json` → `/:id/index.json`, `/:id/v1/docs/:num` → `/:id/v1/docs`), and excluded bare `"/"` from `discovered_groups`/`probed_groups` so `route_actor:/@...` can never be emitted.
+  3. **`core/store.py`:** Excluded `OPTIONS`/`HEAD` from `compact_brief`'s `OBSERVED_2XX` query and ordered by `COUNT(*) DESC, MAX(ts) DESC`.
+  4. **`surfaces/web/oracle.py` & `gateway/server.py`:** Passed `fact_summary` into `closure_check=True` replays; when `parent_status < 400` and `replay` returns the identical `2xx` body under `unauth`, only set `refuted=True` if the closure summary actually asserted auth/access-control (`_AUTH_CLAIM_RE`), preserving 100% refutation on `>= 400 → 2xx`, divergent bodies, and claimed-auth endpoints.
+  5. **`surfaces/web/site_repo.py`:** Pruned confirmed 404-only paths (`statuses == {404}`) after unioning twin/manifest/observation routes, and labeled `< 50 KB` non-sourcemap SPAs accurately as `"Small-Script SPA / API Audit"` in `attack-targets.md`.
+  6. **`core/config.py`, `surfaces/web/oracle.py`, `surfaces/web/pipeline.py`, `runtime/prompts.py`, `cli.py`:** Centralized `MAX_REPLAYS_PER_DOCKET = 5` in `core/config.py` (single source of truth with zero architecture-boundary violations) and added a `web_skills` symlink check to `hb doctor` verifying every registered `WEB_SKILLS` entry exists in `~/.factory/skills/<name>/SKILL.md`.
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_gen7_thornquist_regressions.py` + `tests/gateway/test_hb_client_reconnect.py` prove all 6 fixes + `hb doctor` `web_skills` check; (2) full `pytest` suite (`tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and all 960+ tests) passes with 0 failures; (3) `/opt/hb-tools/bin/hb` rebuilt, `hackbot-gateway.service` restarted, and live `hb doctor` reports `ok: true` with `web_skills.ok == true`.
+  - **FAIL:** Any red test, any `route_actor:/@...` emitted on `/:id/...` paths, `DELETE /api/v1/sessions/current` leaving a revoked cookie in SQLite, `OPTIONS 204` appearing in `OBSERVED_2XX`, static public `200 → 200` falsely refuted, or missing `~/.factory/skills/` symlinks passing `hb doctor`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

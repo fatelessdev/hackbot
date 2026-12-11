@@ -71,13 +71,21 @@ _GQL_OP_RE = re.compile(r"\b(query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9
 
 
 def _route_group(path: str) -> str:
-    """Group `/api/partner/v1/orders/:num/items` -> `/api/partner/v1/orders` for coverage summaries."""
+    """Group `/api/partner/v1/orders/:num/items` -> `/api/partner/v1/orders` for coverage summaries.
+
+    Preserves a leading placeholder segment plus the first static segment after it (e.g.
+    `/:id/index.json` -> `/:id/index.json`) so bucket/tenant-prefixed routes never collapse into
+    the un-clearable `/` root pseudo-group.
+    """
     parts = [seg for seg in canonical_path_shape(path).strip("/").split("/") if seg]
     if not parts:
         return "/"
     keep: list[str] = []
     for seg in parts:
         if seg in PATH_PLACEHOLDERS:
+            if not keep:
+                keep.append(seg)
+                continue
             break
         keep.append(seg)
     return "/" + "/".join(keep) if keep else "/"
@@ -404,11 +412,11 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
                 if base_name in js_bundles_set:
                     inspected_js_bundles.add(base_name)
 
-    # Exclude SPA catch-all HTML shells and standard frontend nav/auth shell routes (`/app`, `/login`, `/signup`)
-    # from untouched API route groups so coverage never wastes a turn chasing HTML shells.
+    # Exclude SPA catch-all HTML shells, standard frontend nav/auth shell routes (`/app`, `/login`, `/signup`),
+    # and the bare `/` root pseudo-group so coverage never emits un-clearable `route_actor:/@...` gates.
     shell_groups = (spa_catchall_groups - non_html_groups) | {
         g for g in discovered_groups if _SPA_UI_SHELL_GROUP_RE.match(g) and g not in non_html_groups
-    }
+    } | {"/"}
     discovered_groups -= shell_groups
     probed_groups -= shell_groups
     for sg in shell_groups:
