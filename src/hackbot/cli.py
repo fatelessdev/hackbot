@@ -801,6 +801,11 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     if unknown := sorted(set(args.target) - set(targets)):
         store.close()
         raise HbError(f"unknown target(s): {unknown}")
+    if getattr(args, "variant", None):
+        for tid in targets:
+            t_row = store.get_target(tid)
+            if t_row is not None and str(t_row["surface_type"]) == "web" and not t_row["web_variant"]:
+                store.set_target_variant(tid, cfg.web_variant)
 
     async def go() -> None:
         async with DaemonIpcClient(cfg) as ipc:

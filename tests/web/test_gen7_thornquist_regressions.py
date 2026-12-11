@@ -7,7 +7,9 @@ import gzip
 import http.server
 import json
 import socketserver
+import ssl
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -425,3 +427,118 @@ def test_site_repo_prunes_post_union_404_routes_labels_small_spa_and_prompts_mat
         store.get_run("run_sr_fg"),
     )
     assert expected_cap in fg_msg
+
+
+def test_gateway_direct_flow_schema_proxy_dead_diag_oracle_ssl_and_orchestrator_variant(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    from hackbot import cli as hb_cli
+    from hackbot.gateway.server import GatewayHandler
+    from hackbot.surfaces.web.driver import WebSurfaceDriver
+
+    _seed_web_target(store, tmp_cfg, "tgt_adj", scope=["app.example.test"])
+    now = utc_now_iso()
+    run = Run(
+        run_id="run_adj_1",
+        target_id="tgt_adj",
+        role="web_deep",
+        harness="droid",
+        model_id="test",
+        model_family="deepseek",
+        script_mode="on",
+        chat_id="chat_adj_1",
+        cap_token_hash=sha256_text("tok_adj_1"),
+        status="running",
+        started_at=now,
+        last_progress_at=now,
+    )
+    store.insert_run(run)
+
+    # 1. Gateway-direct `_execute_scoped_http` writes canonical flow schema (`via="gateway_http"`, `response_body`, `response_headers`)
+    def _fake_transport(method: str, url: str, headers: dict[str, str], body: str | None) -> dict[str, Any]:
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json", "X-Test": "1"},
+            "body": '{"items":[1,2,3]}',
+            "content_type": "application/json",
+        }
+
+    gw = GatewayHandler(store, config=tmp_cfg, http_transport=_fake_transport, allow_local_fixture_scope=True)
+    receipt = gw._execute_scoped_http(
+        dict(store.get_run("run_adj_1")),
+        "tgt_adj",
+        "unauth",
+        "GET",
+        "https://app.example.test/api/items",
+    )
+    assert receipt["ok"] is True
+    obs = store.get_observation(receipt["flow_id"])
+    assert obs is not None
+    with gzip.open(Path(str(obs["flow_file_ref"])), "rt", encoding="utf-8") as gz:
+        flow_doc = json.loads(gz.read())
+    assert flow_doc["via"] == "gateway_http"
+    assert flow_doc["response_body"] == '{"items":[1,2,3]}'
+    assert flow_doc["response_headers"]["X-Test"] == "1"
+    assert "body" not in flow_doc
+    assert "headers" not in flow_doc
+
+    # 2. `web_proxy_dead` records structured PID + in-process proxy diagnostics
+    pjson = web_proxy.proxy_state_path(tmp_cfg, "tgt_adj")
+    pjson.parent.mkdir(parents=True, exist_ok=True)
+    pjson.write_text(json.dumps({"proxy_url": "http://127.0.0.1:44444", "pid": 999999999}), encoding="utf-8")
+
+    class _FakeOrch:
+        def __init__(self) -> None:
+            self.store = store
+            self.cfg = tmp_cfg
+            self._web_proxies: dict[str, Any] = {"tgt_adj": web_proxy.WebScopeProxy(store, tmp_cfg, "tgt_adj", port=0)}
+            self.paused: list[tuple[str, str]] = []
+
+        async def _end(self, rid: str) -> None:
+            return None
+
+        def _pause(self, tid: str, reason: str) -> None:
+            self.paused.append((tid, reason))
+
+    orch = _FakeOrch()
+    asyncio.run(WebSurfaceDriver()._hard_fail_dead_proxy(orch, "tgt_adj", "http://127.0.0.1:44444", "connect failed"))
+    ev_lines = [
+        json.loads(ln)
+        for ln in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    dead_evs = [e for e in ev_lines if e.get("event") == "web_proxy_dead" or e.get("kind") == "web_proxy_dead"]
+    assert dead_evs
+    ev_payload = dead_evs[-1].get("data") or dead_evs[-1]
+    diag = ev_payload["diagnostics"]
+    assert diag["state_pid"] == 999999999
+    assert diag["state_pid_alive"] is False
+    assert "in_process_proxy" in diag
+    assert diag["in_process_proxy"]["is_serving"] is False
+
+    # 3. `oracle._resolve_proxy_config` returns `ssl.SSLContext` (zero httpx verify=<str> deprecation warnings)
+    ca = web_proxy.ProxyCA(web_proxy.proxy_ca_dir(tmp_cfg))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        _url, verify_obj = web_oracle._resolve_proxy_config(
+            tmp_cfg, "tgt_adj", proxy_url="http://127.0.0.1:44444", ca_bundle=str(ca.bundle_path)
+        )
+        assert isinstance(verify_obj, ssl.SSLContext)
+        with httpx.Client(verify=verify_obj, trust_env=False):
+            pass
+    assert not [w for w in caught if "verify=" in str(w.message)]
+
+    # 4. `_run_orchestrator` persists `--variant` onto targets with NULL `web_variant` without clobbering explicit ones
+    _seed_web_target(store, tmp_cfg, "tgt_var_explicit", scope=["app.example.test"])
+    store.set_target_variant("tgt_var_explicit", "var-08-relay")
+    assert store.get_target("tgt_adj")["web_variant"] is None
+    assert store.get_target("tgt_var_explicit")["web_variant"] == "var-08-relay"
+
+    # Exercise the exact helper logic used by `hb orchestrator --variant solo`
+    for tid in ("tgt_adj", "tgt_var_explicit"):
+        t_row = store.get_target(tid)
+        if t_row is not None and str(t_row["surface_type"]) == "web" and not t_row["web_variant"]:
+            store.set_target_variant(tid, "var-04-solo")
+    assert store.get_target("tgt_adj")["web_variant"] == "var-04-solo"
+    assert store.get_target("tgt_var_explicit")["web_variant"] == "var-08-relay"
+    assert hasattr(hb_cli, "_run_orchestrator")

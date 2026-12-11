@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -618,11 +619,64 @@ class WebSurfaceDriver:
         orch._web_proxies[target_id] = proxy
         return proxy
 
-    async def _hard_fail_dead_proxy(self, orch: Any, target_id: str, proxy_url: str, reason: str) -> None:
+    @staticmethod
+    def _probe_proxy_pid_diag(pjson: Path) -> dict[str, Any]:
+        """Inspect persisted proxy state JSON to report whether the owning PID is alive or gone."""
+        diag: dict[str, Any] = {"state_file_exists": pjson.is_file(), "orch_pid": os.getpid()}
+        if not (pjson.is_file() and not pjson.is_symlink()):
+            return diag
+        try:
+            pdata = json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            diag["state_parse_error"] = str(exc)[:200]
+            return diag
+        if not isinstance(pdata, dict):
+            return diag
+        raw_pid = pdata.get("pid")
+        if isinstance(raw_pid, int) and raw_pid > 0:
+            diag["state_pid"] = raw_pid
+            diag["same_process"] = raw_pid == os.getpid()
+            try:
+                os.kill(raw_pid, 0)
+                diag["state_pid_alive"] = True
+            except ProcessLookupError:
+                diag["state_pid_alive"] = False
+            except PermissionError:
+                diag["state_pid_alive"] = True
+            except OSError as exc:
+                diag["state_pid_alive"] = False
+                diag["state_pid_probe_error"] = str(exc)[:120]
+        if pdata.get("started_at"):
+            diag["state_started_at"] = str(pdata["started_at"])
+        return diag
+
+    async def _hard_fail_dead_proxy(
+        self,
+        orch: Any,
+        target_id: str,
+        proxy_url: str,
+        reason: str,
+        *,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
         """Hard-fail every active run and halt the target when its local scope proxy dies.
         Never allow silent direct-egress fallback."""
+        from hackbot.surfaces.web import proxy as proxy_mod
+
+        pjson = proxy_mod.proxy_state_path(orch.cfg, target_id)
+        diag: dict[str, Any] = self._probe_proxy_pid_diag(pjson)
+        proxy_obj = orch._web_proxies.get(target_id)
+        if proxy_obj is not None and hasattr(proxy_obj, "diagnostic_state"):
+            with contextlib.suppress(Exception):
+                diag["in_process_proxy"] = proxy_obj.diagnostic_state()
+        if diagnostics:
+            diag.update(diagnostics)
         logging.getLogger("hackbot.orchestrator").error(
-            "web_proxy_dead target=%s proxy=%s reason=%s — hard-failing active runs", target_id, proxy_url, reason
+            "web_proxy_dead target=%s proxy=%s reason=%s diag=%s — hard-failing active runs",
+            target_id,
+            proxy_url,
+            reason,
+            json.dumps(diag, sort_keys=True),
         )
         failed_runs: list[str] = []
         for run in orch.store.list_runs(target_id=target_id, status="running"):
@@ -637,13 +691,18 @@ class WebSurfaceDriver:
         if proxy is not None:
             with contextlib.suppress(Exception):
                 await proxy.stop()
-        from hackbot.surfaces.web import proxy as proxy_mod
 
         with contextlib.suppress(OSError, ValueError):
-            proxy_mod.proxy_state_path(orch.cfg, target_id).unlink(missing_ok=True)
+            pjson.unlink(missing_ok=True)
         orch.store.append_event(
             "web_proxy_dead",
-            {"target_id": target_id, "proxy_url": proxy_url, "reason": reason, "failed_runs": failed_runs},
+            {
+                "target_id": target_id,
+                "proxy_url": proxy_url,
+                "reason": reason,
+                "failed_runs": failed_runs,
+                "diagnostics": diag,
+            },
         )
         orch._pause(target_id, f"web_proxy_dead: scope proxy {proxy_url} died ({reason}); halted {len(failed_runs)} active run(s)")
 

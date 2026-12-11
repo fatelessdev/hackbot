@@ -865,6 +865,8 @@ class WebScopeProxy:
         self._ctl_token_path: Path = proxy_control_token_path(cfg, target_id)
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
+        self._last_error: str | None = None
+        self._stopped_at: str | None = None
 
     def is_alive(self) -> bool:
         """True only while the proxy's asyncio TCP server is actively bound and serving."""
@@ -875,6 +877,21 @@ class WebScopeProxy:
             and self._client is not None
             and not self._client.is_closed
         )
+
+    def diagnostic_state(self) -> dict[str, Any]:
+        """Structured runtime diagnostics attached to `web_proxy_dead` logs and events."""
+        return {
+            "pid": os.getpid(),
+            "port": int(self.port),
+            "server_present": self._server is not None,
+            "is_serving": bool(self._server is not None and self._server.is_serving()),
+            "sockets_count": len(self._server.sockets) if (self._server is not None and self._server.sockets) else 0,
+            "client_present": self._client is not None,
+            "client_closed": bool(self._client is not None and self._client.is_closed),
+            "active_connections": len(self._active_writers),
+            "last_error": self._last_error,
+            "stopped_at": self._stopped_at,
+        }
 
     @property
     def url(self) -> str:
@@ -994,6 +1011,7 @@ class WebScopeProxy:
 
     async def stop(self) -> None:
         was_running = self._server is not None or self._ctl_server is not None
+        self._stopped_at = utc_now_iso()
         if self._ctl_server is not None:
             self._ctl_server.close()
             await self._ctl_server.wait_closed()

@@ -11,6 +11,7 @@ import difflib
 import gzip
 import json
 import re
+import ssl
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -81,9 +82,11 @@ def _resolve_proxy_config(
     *,
     proxy_url: str | None = None,
     ca_bundle: str | None = None,
-) -> tuple[str, str | bool]:
+) -> tuple[str, ssl.SSLContext | bool]:
     if proxy_url:
-        verify: str | bool = ca_bundle if (ca_bundle and Path(ca_bundle).is_file()) else False
+        verify: ssl.SSLContext | bool = (
+            ssl.create_default_context(cafile=ca_bundle) if (ca_bundle and Path(ca_bundle).is_file()) else False
+        )
         return proxy_url, verify
     pfile = proxy_state_path(cfg, target_id)
     if pfile.is_symlink() or not pfile.is_file():
@@ -103,7 +106,7 @@ def _resolve_proxy_config(
             validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
     except ValueError as exc:
         raise RuntimeError(f"oracle_proxy_unavailable: invalid proxy state for target {target_id} ({exc})") from exc
-    verify = str(validated_ca) if validated_ca is not None else False
+    verify = ssl.create_default_context(cafile=str(validated_ca)) if validated_ca is not None else False
     return raw_url, verify
 
 

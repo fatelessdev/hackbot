@@ -1813,6 +1813,25 @@
   - **FAIL:** Any red test, any `route_actor:/@...` emitted on `/:id/...` paths, `DELETE /api/v1/sessions/current` leaving a revoked cookie in SQLite, `OPTIONS 204` appearing in `OBSERVED_2XX`, static public `200 → 200` falsely refuted, or missing `~/.factory/skills/` symlinks passing `hb doctor`.
 
 ---
+
+## Turn 75 — Adjacent Hygiene Sweep (`web_proxy_dead` Diagnostics, Canonical Gateway Flow Schema, `targets.web_variant` Persistence, `httpx` `SSLContext` & Eval Harness Archive Fixes)
+- **Primary Evidence (Observed Adjacent Issues from Gen 7 Tarnbuckle & Thornquist Audits):**
+  1. `WebSurfaceDriver._hard_fail_dead_proxy()` logged only `[Errno 111]` on `web_proxy_dead` without recording proxy PID liveness or in-process `WebScopeProxy` server state.
+  2. `GatewayHandler._execute_scoped_http()` spread raw transport dict (`**resp`), writing `"body"` / `"headers"` with `via=None` instead of the canonical flow schema (`via: "gateway_http"`, `response_body`, `response_headers`).
+  3. `hb orchestrator --variant <v>` set `cfg.web_variant` in memory without persisting it onto `targets.web_variant` when `NULL`.
+  4. `surfaces/web/oracle.py::_resolve_proxy_config()` returned `str(ca_bundle)` to `httpx.Client(verify=...)`, triggering 18 Python 3.14 `httpx` deprecation warnings across the test suite.
+  5. Local gitignored `evals/bbarena-ctf/run_ctf.py` passed `wt` instead of `REPO_ROOT` to `_git_head_sha()` (logging `git_sha: "unknown"`), only globbed 1 level deep under `notes/` (missing `notes/final_gate/<run_id>/*`), and did not stamp `inherited_writes` on `--resume`.
+- **Changes Applied:**
+  1. **`surfaces/web/proxy.py` & `surfaces/web/driver.py`:** Added `WebScopeProxy.diagnostic_state()` and `_probe_proxy_pid_diag()` so `web_proxy_dead` logs and SQLite events capture owning PID liveness (`state_pid`, `state_pid_alive`, `same_process`) plus in-process proxy server state (`is_serving`, `sockets_count`, `client_closed`, `active_connections`, `stopped_at`).
+  2. **`gateway/server.py`:** Emitted canonical flow schema keys (`via: "gateway_http"`, `response_headers`, `response_body`, `status`, `content_type`) in `_execute_scoped_http()`.
+  3. **`cli.py`:** Persisted `--variant` onto `targets.web_variant` in `_run_orchestrator()` for web targets where `web_variant` is `NULL` (preserving explicit per-target overrides).
+  4. **`surfaces/web/oracle.py`:** Switched `_resolve_proxy_config()` to `ssl.create_default_context(cafile=...)` (eliminating all 18 `httpx` `verify=<str>` deprecation warnings).
+  5. **`evals/bbarena-ctf/run_ctf.py` (gitignored local harness):** Switched `_git_head_sha(REPO_ROOT)`, updated `notes/` archiving to `rglob()` preserving `notes/final_gate/<run_id>/*`, and stamped `inherited_writes` on `--resume`.
+- **External Check — PASS:**
+  - **PASS:** (1) Full `pytest` suite passes with **0 failures AND 0 warnings** (`962 passed, 3 skipped`); (2) `tests/web/test_gen7_thornquist_regressions.py` proves canonical `gateway_http` flow schema, `web_proxy_dead` PID/proxy diagnostics, `ssl.SSLContext` zero-warning verify, and `targets.web_variant` persistence; (3) `python -m py_compile evals/bbarena-ctf/run_ctf.py` + `_git_head_sha(REPO_ROOT)` returns real SHA; (4) `/opt/hb-tools/bin/hb` rebuilt and `hackbot-gateway.service` restarted cleanly.
+  - **FAIL:** Any red test, any `httpx` `verify=<str>` deprecation warning, any `via=None`/`"body"` flow emitted by `_execute_scoped_http`, or `git_sha == "unknown"`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:
