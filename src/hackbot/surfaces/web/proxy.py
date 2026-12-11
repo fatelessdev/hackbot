@@ -31,6 +31,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -934,6 +935,8 @@ class WebScopeProxy:
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
         self.socket_path: Path = proxy_socket_path(cfg, target_id)
+        self._last_error: str | None = None
+        self._stopped_at: str | None = None
 
     def is_alive(self) -> bool:
         """True only while both TCP and AF_UNIX proxy servers are actively bound and serving."""
@@ -947,6 +950,21 @@ class WebScopeProxy:
             and self._client is not None
             and not self._client.is_closed
         )
+
+    def diagnostic_state(self) -> dict[str, Any]:
+        """Structured runtime diagnostics attached to `web_proxy_dead` logs and events."""
+        return {
+            "pid": os.getpid(),
+            "port": int(self.port),
+            "server_present": self._server is not None,
+            "is_serving": bool(self._server is not None and self._server.is_serving()),
+            "sockets_count": len(self._server.sockets) if (self._server is not None and self._server.sockets) else 0,
+            "client_present": self._client is not None,
+            "client_closed": bool(self._client is not None and self._client.is_closed),
+            "active_connections": len(self._active_writers),
+            "last_error": self._last_error,
+            "stopped_at": self._stopped_at,
+        }
 
     @property
     def url(self) -> str:
@@ -1074,6 +1092,7 @@ class WebScopeProxy:
 
     async def stop(self) -> None:
         was_running = self._server is not None or self._unix_server is not None or self._ctl_server is not None
+        self._stopped_at = utc_now_iso()
         if self._ctl_server is not None:
             self._ctl_server.close()
             await self._ctl_server.wait_closed()
@@ -1477,6 +1496,19 @@ class WebScopeProxy:
             out[rk] = str(rv)
         return out, actor, None
 
+    # Mutating auth/registration/session endpoints mint credentials for arbitrary identities (e.g. testing
+    # another user's login or signing up a throwaway account under X-HB-Actor: user_a). Never let their
+    # Set-Cookie add/overwrite the named actor's stored SQLite session jar (preserves sliding-session
+    # renewal on normal app routes while closing cross-actor session poisoning). Explicit logout /
+    # session-DELETE responses (2xx/3xx) still apply `Max-Age=0` cookie deletions only.
+    _AUTH_TRANSITION_PATH_RE = re.compile(
+        r"(?:^|/)(?:login|log-in|signin|sign-in|signup|sign-up|register|registration|"
+        r"logout|log-out|signout|sign-out|sessions?|accounts?|"
+        r"auth(?:/(?:login|signin|signup|register|token|session))?|oauth/token)(?:/|$)",
+        re.IGNORECASE,
+    )
+    _LOGOUT_PATH_RE = re.compile(r"(?:^|/)(?:logout|log-out|signout|sign-out)(?:/|$)", re.IGNORECASE)
+
     def _rotate_actor_cookies(
         self,
         actor: str,
@@ -1485,12 +1517,27 @@ class WebScopeProxy:
         resp_headers: httpx.Headers,
         *,
         has_auth_override: bool,
+        method: str = "GET",
+        path_shape: str = "",
     ) -> None:
         """Persist per-actor `Set-Cookie` sliding-session updates and `Max-Age=0` deletions into SQLite.
 
-        Strictly excludes `direct`, `unauth`, ephemeral `auth_*`, manual `auth_override` requests, and 5xx responses.
+        Strictly excludes `direct`, `unauth`, ephemeral `auth_*`, manual `auth_override` requests,
+        5xx responses, and cookie additions/overwrites on mutating auth/login/signup/session endpoints
+        (prevents cross-account rebinding while still honoring `Max-Age=0` deletions on explicit logout
+        or `DELETE` session revocation).
         """
         if has_auth_override or actor in ("direct", "unauth") or actor.startswith("auth_") or status >= 500:
+            return
+        m_upper = method.upper()
+        p_norm = path_shape or ""
+        is_auth_transition = m_upper in ("POST", "PUT", "PATCH", "DELETE") and bool(
+            self._AUTH_TRANSITION_PATH_RE.search(p_norm)
+        )
+        allow_delete_only = is_auth_transition and (200 <= status < 400) and (
+            m_upper == "DELETE" or bool(self._LOGOUT_PATH_RE.search(p_norm))
+        )
+        if is_auth_transition and not allow_delete_only:
             return
         set_cookies = resp_headers.get_list("set-cookie")
         if not set_cookies:
@@ -1513,6 +1560,11 @@ class WebScopeProxy:
             set_cookies,
             request_host=host,
         )
+        if allow_delete_only:
+            if not deleted_names:
+                return
+            updated_cookies = {k: v for k, v in existing_cookies.items() if k not in set(deleted_names)}
+            updated_names = []
         if not updated_names and not deleted_names:
             return
         self.store.save_session(
@@ -1993,7 +2045,15 @@ class WebScopeProxy:
                                 await writer.drain()
 
                         sse_body = b"".join(captured_chunks)[:_MAX_BODY_BYTES]
-                        self._rotate_actor_cookies(actor, host, status, resp.headers, has_auth_override=has_auth_override)
+                        self._rotate_actor_cookies(
+                            actor,
+                            host,
+                            status,
+                            resp.headers,
+                            has_auth_override=has_auth_override,
+                            method=method,
+                            path_shape=path_shape,
+                        )
                         if actor.startswith("auth_") and 200 <= status < 300:
                             self._auto_register_inferred_actor(actor, fwd_headers)
                         self._persist_flow(
@@ -2098,8 +2158,16 @@ class WebScopeProxy:
                     },
                 )
 
-        # Per-actor Set-Cookie sliding-session rotation (strictly excludes direct/unauth/auth_*/auth_override).
-        self._rotate_actor_cookies(actor, host, status, resp_headers_obj, has_auth_override=has_auth_override)
+        # Per-actor Set-Cookie sliding-session rotation (strictly excludes direct/unauth/auth_*/auth_override/auth-mint).
+        self._rotate_actor_cookies(
+            actor,
+            host,
+            status,
+            resp_headers_obj,
+            has_auth_override=has_auth_override,
+            method=method,
+            path_shape=path_shape,
+        )
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),

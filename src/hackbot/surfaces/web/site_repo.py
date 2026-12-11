@@ -225,15 +225,24 @@ def materialize_site_repo(
         store.merge_twin_sidecar(program_id, "routes", manifest_info["routes"])
     hosts = sorted(set(store.read_twin_sidecar(program_id, "hosts")))
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
+    obs_statuses_by_path: dict[str, set[int]] = {}
     for obs in store.list_observations(target_id, limit=500):
         ep = f"{obs['method']} {obs['path_shape']}"
+        st = int(obs["status"] or 0)
+        p_shape = str(obs["path_shape"] or "")
+        if p_shape and st > 0:
+            obs_statuses_by_path.setdefault(p_shape, set()).add(st)
         routes_set = set(routes)
-        if obs["path_shape"] and obs["path_shape"] not in routes_set:
-            routes.append(str(obs["path_shape"]))
+        # Never promote confirmed-absent 404/0/5xx probe paths into discovered routes (prevents permanent
+        # untouched-route churn in coverage gates and surface dossiers).
+        if p_shape and p_shape not in routes_set and ((200 <= st < 400) or st in (401, 403, 405, 422)):
+            routes.append(p_shape)
         flows_by_ep.setdefault(ep, []).append(
-            {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": int(obs["status"]), "host": str(obs["host"])}
+            {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": st, "host": str(obs["host"])}
         )
-    routes = sorted(set(routes))
+    # Also prune stale twin/manifest routes whose every recorded observation returned 404.
+    dead_404_paths = {p for p, sts in obs_statuses_by_path.items() if sts == {404}}
+    routes = sorted(r for r in set(routes) if r not in dead_404_paths)
     if routes:
         store.merge_twin_sidecar(program_id, "routes", routes)
     if gql_ops:
@@ -345,7 +354,13 @@ def materialize_site_repo(
     }
     merge_evidence_index(shared / "evidence-index.json", evidence_patch, root=shared)
 
-    attack_targets_path = write_attack_targets_md(shared, findings, unknowns, ssr_fallback=ssr_fallback)
+    attack_targets_path = write_attack_targets_md(
+        shared,
+        findings,
+        unknowns,
+        ssr_fallback=ssr_fallback,
+        decompiled=bool(recovered_files or total_src_bytes >= MIN_OFFLINE_DECOMPILE_BYTES or wasm_files or gql_ops),
+    )
 
     if init_git_repo and not (repo / ".git").exists():
         subprocess.run(["git", "init", "-q"], cwd=repo, check=False)
@@ -414,6 +429,7 @@ def write_attack_targets_md(
     unknowns: list[str],
     *,
     ssr_fallback: bool = False,
+    decompiled: bool = True,
 ) -> Path:
     capped_findings, omitted_findings = spa_analyzer.cap_whitebox_leads(findings)
     lead_lines = [
@@ -429,10 +445,16 @@ def write_attack_targets_md(
         if omitted_findings > 0
         else str(len(findings))
     )
+    if ssr_fallback:
+        mode_label = "SSR / API-First Fallback (`site-repo/api/`)"
+    elif decompiled:
+        mode_label = "Decompiled SPA White-Box Audit (`site-repo/src/`)"
+    else:
+        mode_label = "Small-Script SPA / API Audit (`site-repo/src/`, offline `web_broad` skipped < 50 KB)"
     lines = [
         "# White-Box Offline Attack Targets (`site-repo/`, 0 RPS)",
         "",
-        f"- **Mode:** {'SSR / API-First Fallback (`site-repo/api/`)' if ssr_fallback else 'Decompiled SPA White-Box Audit (`site-repo/src/`)'}",
+        f"- **Mode:** {mode_label}",
         f"- **Offline Leads Indexed:** {indexed_summary}",
         "",
         "## Priority Code-Backed Leads (`site-repo/src/<file>:<line>`)",

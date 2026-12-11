@@ -1783,6 +1783,64 @@
   - **FAIL:** Any red test, any AST boundary violation, any `send_discord_webhook`/`load_surface_module`/`jury` leftover, any orphaned `observations_fts` row after `delete_target()`, any `final_gate` redaction or `scoped_flows` isolation bypass, any unredacted secret in `--redact` HAR/cURL export, or any broken zipapp entrypoint.
 
 ---
+
+## Turn 73 — Gen 7 Tarnbuckle Forensic Regression Fixes (Proxy Session Isolation, Real `ast-grep`/`wakaru`, 404 Coverage Clearing, Tamper-Proof `final_gate` Pack Allowlist, FTS5 Transparency & `fk-graft` Self-Mutation Warning)
+- **Primary Evidence (Gen 7 Tarnbuckle `var-04-solo` 4-Agent Haiku 5.5 High Forensic Audit + Live Binary Verification):**
+  1. `proxy.py::_rotate_actor_cookies` (PR #66) persisted upstream `Set-Cookie` from mutating login/signup requests (`POST /api/v1/sessions`, `POST /api/v1/accounts`) sent under `X-HB-Actor: user_a` straight into `user_a`'s stored SQLite session, silently rebinding `user_a` to `bob.wendell` for 111 flows (`22:27:46Z–22:31:07Z`).
+  2. `ast_grep_rules/rules/framework-sinks.yml` (PR #37) lacked `kind:` on its two HTML `regex:` rules, aborting `/opt/hb-tools/bin/ast-grep scan --config sgconfig.yml` (`ast-grep 0.51.3`) and silently disabling all 20 bundled rules; `spa_analyzer.py:949` invoked nonexistent `wakaru unpacker <dir>` instead of `wakaru --unpack --force <dir> --output <out>`.
+  3. `site_repo.py` (PR #62) promoted 404-only paths into twin `routes` while `coverage.py` (PR #59) only cleared `200–399`/`403` responses, causing all 5 Stop gates to repeat the exact same 8 dead 404 routes forever.
+  4. `pipeline.py::_build_final_gate_evidence_pack` scanned only the first 1,200 observations chronologically (missing later `actor_objects.read_verify_flow_id` GET flows), `GatewayHandler._judge_allowed_flows` (PR #76) refused `hb obs get` on flows listed in `evidence-<N>.json`'s own `related_entity_flows`, and `pipeline.py:713` printed stale positional `hb prior` syntax (`<real|false_positive|uncertain>`) instead of `--stance <real|drop|unsure> --severity <...>`.
+  5. `list_obs_flows` (PR #25) returned `bodies_scanned: 0` on FTS5 zero-match queries without `fts_used: true`, misleading hunters into assuming `--body-grep` was broken; `fk-graft` (`sweep.py`) silently mutated `as_actor`'s own record on 2xx writes without warning; and `~/.factory/skills/` was missing symlinks for `bb-web-cache`, `bb-web-desync`, and `bb-web-realtime`.
+- **Changes Applied (Zero Fallbacks, Generalizable Real-World Fixes Only — No CSRF Overfitting):**
+  1. **`surfaces/web/proxy.py`:** Excluded mutating auth/registration/session endpoints (`_AUTH_TRANSITION_PATH_RE`) from `_rotate_actor_cookies()`, preserving sliding-session renewal on normal routes while eliminating cross-actor session poisoning.
+  2. **`surfaces/web/ast_grep_rules/rules/framework-sinks.yml` & `surfaces/web/spa_analyzer.py`:** Added `kind: attribute` / `kind: text` to the Vue/Svelte HTML rules, switched `wakaru` to `["--unpack", "--force", base_dir, "--output", wakaru_out]`, and treated `"no bundle or chunk files detected"` as a clean no-op instead of an error unknown.
+  3. **`surfaces/web/site_repo.py` & `surfaces/web/coverage.py`:** Stopped `site_repo.py` from persisting 404/0/5xx probe paths into twin `routes`, and excluded live-probed 404-only route groups (`dead_404_groups - probed_groups`) from `untouched_groups` in `coverage.py`.
+  4. **`surfaces/web/pipeline.py` & `gateway/server.py`:** Prioritized `actor_objects.read_verify_flow_id` flows before the 1,200-row scan in `_build_final_gate_evidence_pack()`, persisted a strictly host-only allowlist (`<var_dir>/candidates/<tid>-cand-<cid>-pack-flows.json`) consumed by `_judge_allowed_flows()` (never trusting agent-writable `notes/final_gate/`), and aligned `pipeline.py:713` with `hb prior <cid> --stance <real|drop|unsure> --severity <...> --view "..."`.
+  5. **`gateway/server.py` & `surfaces/web/sweep.py`:** Added `fts_used` and `fts_candidate_count` to `list_obs_flows` grep outputs, and added `self_mutated_warning` to `fk-graft` when a 2xx write succeeds as `as_actor` with `cross_tenant_write=False`. Symlinked `bb-web-{cache,desync,realtime}` into `~/.factory/skills/`.
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_gen7_tarnbuckle_regressions.py` proves every fix (including real `/opt/hb-tools/bin/ast-grep` scan across all 5 rule packs and real `/opt/hb-tools/bin/wakaru --unpack --force` on a Webpack 5 bundle); (2) full `pytest` suite (`tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and all 950+ tests) passes with 0 failures; (3) `/opt/hb-tools/bin/hb` rebuilt and `hackbot-gateway.service` restarted cleanly.
+  - **FAIL:** Any red test, `ast-grep`/`wakaru` CLI error, `POST /api/v1/sessions` overwriting `user_a`'s stored cookie, dead 404 route sticking in `untouched_groups`, or `final_gate` refusing `hb obs get` on a flow listed in its own host-generated `evidence-<N>.json`.
+
+---
+
+## Turn 74 — Gen 7 Thornquist Forensic Fixes & Structural Guardrails (Logout Deletion Preservation, Leading-Placeholder Route Grouping, Clean `OBSERVED_2XX`, Public-200 Closure Oracle, Post-Union 404 Pruning, Single-Source Replay Cap & `hb doctor` Skill Check)
+- **Primary Evidence (Gen 7 Thornquist `var-04-solo` `2/4` 4-Agent Haiku 5.5 High Forensic Audit + Live Source Verification):**
+  1. Turn-73 Fix #1 (`proxy.py:1423`) returned early on `DELETE /api/v1/sessions/current` (`204` + `Set-Cookie: session=; Max-Age=0`), skipping `apply_set_cookie_rotation()`'s `deleted_names` removal so revoked cookies stayed in SQLite (`user_a` at `01:43:26Z` and `sc2` at `01:48:06Z` kept sending revoked cookies → `401`).
+  2. `coverage.py::_route_group("/:id/index.json")` stripped placeholder-leading paths down to `"/"` while `_is_meaningful_route("/")` returned `False`, producing unclearable `route_actor:/@<actor>` gaps (up to 1,000 capped) that fired 7 Stop gates (`L753–L919`).
+  3. `store.py::compact_brief` queried `OBSERVED_2XX` with `ORDER BY c ASC` without excluding `OPTIONS`/`HEAD`, letting 1-hit wildcard `OPTIONS 204` probes crowd out real 2xx endpoints after compaction (`L515`).
+  4. `oracle.py::OracleVerifier.replay` marked `orep_01M9HC0ETJ5JSANGNTP51XKRP8` (`GET /staff-join`, static public `200` → `unauth` `200`, identical body) as `refuted = 1` even though the hunter's `ruled_out` summary did not claim auth enforcement.
+  5. `site_repo.py` still emitted stale twin/manifest 404-only routes (`/api/openapi.json`, `/releases/`) after the union and labeled `< 50 KB` SPAs as `"Decompiled SPA White-Box Audit"`; `prompts.py:94,102` hardcoded `<= 10 per candidate` while `oracle.py` (`MAX_REPLAYS_PER_DOCKET = 5`) and `pipeline.py:764` enforced `<= 5`; and `hb doctor` did not check `~/.factory/skills/<name>/SKILL.md` symlinks.
+- **Changes Applied (Zero Fallbacks, Real-World Generalizable Fixes + Structural Guardrails):**
+  1. **`surfaces/web/proxy.py`:** On mutating auth-transition paths (`_AUTH_TRANSITION_PATH_RE`), keep blocking all cookie additions/overwrites (`POST /sessions`, `POST /accounts`, failed `401` logins), while allowing explicit `2xx`/`3xx` `DELETE` or `logout`/`signout` (`_LOGOUT_PATH_RE`) responses to apply `deleted_names` (`Max-Age=0`) ONLY.
+  2. **`surfaces/web/coverage.py`:** Updated `_route_group()` to preserve a leading placeholder plus the following static segment (`/:id/index.json` → `/:id/index.json`, `/:id/v1/docs/:num` → `/:id/v1/docs`), and excluded bare `"/"` from `discovered_groups`/`probed_groups` so `route_actor:/@...` can never be emitted.
+  3. **`core/store.py`:** Excluded `OPTIONS`/`HEAD` from `compact_brief`'s `OBSERVED_2XX` query and ordered by `COUNT(*) DESC, MAX(ts) DESC`.
+  4. **`surfaces/web/oracle.py` & `gateway/server.py`:** Passed `fact_summary` into `closure_check=True` replays; when `parent_status < 400` and `replay` returns the identical `2xx` body under `unauth`, only set `refuted=True` if the closure summary actually asserted auth/access-control (`_AUTH_CLAIM_RE`), preserving 100% refutation on `>= 400 → 2xx`, divergent bodies, and claimed-auth endpoints.
+  5. **`surfaces/web/site_repo.py`:** Pruned confirmed 404-only paths (`statuses == {404}`) after unioning twin/manifest/observation routes, and labeled `< 50 KB` non-sourcemap SPAs accurately as `"Small-Script SPA / API Audit"` in `attack-targets.md`.
+  6. **`core/config.py`, `surfaces/web/oracle.py`, `surfaces/web/pipeline.py`, `runtime/prompts.py`, `cli.py`:** Centralized `MAX_REPLAYS_PER_DOCKET = 5` in `core/config.py` (single source of truth with zero architecture-boundary violations) and added a `web_skills` symlink check to `hb doctor` verifying every registered `WEB_SKILLS` entry exists in `~/.factory/skills/<name>/SKILL.md`.
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_gen7_thornquist_regressions.py` + `tests/gateway/test_hb_client_reconnect.py` prove all 6 fixes + `hb doctor` `web_skills` check; (2) full `pytest` suite (`tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and all 960+ tests) passes with 0 failures; (3) `/opt/hb-tools/bin/hb` rebuilt, `hackbot-gateway.service` restarted, and live `hb doctor` reports `ok: true` with `web_skills.ok == true`.
+  - **FAIL:** Any red test, any `route_actor:/@...` emitted on `/:id/...` paths, `DELETE /api/v1/sessions/current` leaving a revoked cookie in SQLite, `OPTIONS 204` appearing in `OBSERVED_2XX`, static public `200 → 200` falsely refuted, or missing `~/.factory/skills/` symlinks passing `hb doctor`.
+
+---
+
+## Turn 75 — Adjacent Hygiene Sweep (`web_proxy_dead` Diagnostics, Canonical Gateway Flow Schema, `targets.web_variant` Persistence, `httpx` `SSLContext` & Eval Harness Archive Fixes)
+- **Primary Evidence (Observed Adjacent Issues from Gen 7 Tarnbuckle & Thornquist Audits):**
+  1. `WebSurfaceDriver._hard_fail_dead_proxy()` logged only `[Errno 111]` on `web_proxy_dead` without recording proxy PID liveness or in-process `WebScopeProxy` server state.
+  2. `GatewayHandler._execute_scoped_http()` spread raw transport dict (`**resp`), writing `"body"` / `"headers"` with `via=None` instead of the canonical flow schema (`via: "gateway_http"`, `response_body`, `response_headers`).
+  3. `hb orchestrator --variant <v>` set `cfg.web_variant` in memory without persisting it onto `targets.web_variant` when `NULL`.
+  4. `surfaces/web/oracle.py::_resolve_proxy_config()` returned `str(ca_bundle)` to `httpx.Client(verify=...)`, triggering 18 Python 3.14 `httpx` deprecation warnings across the test suite.
+  5. Local gitignored `evals/bbarena-ctf/run_ctf.py` passed `wt` instead of `REPO_ROOT` to `_git_head_sha()` (logging `git_sha: "unknown"`), only globbed 1 level deep under `notes/` (missing `notes/final_gate/<run_id>/*`), and did not stamp `inherited_writes` on `--resume`.
+- **Changes Applied:**
+  1. **`surfaces/web/proxy.py` & `surfaces/web/driver.py`:** Added `WebScopeProxy.diagnostic_state()` and `_probe_proxy_pid_diag()` so `web_proxy_dead` logs and SQLite events capture owning PID liveness (`state_pid`, `state_pid_alive`, `same_process`) plus in-process proxy server state (`is_serving`, `sockets_count`, `client_closed`, `active_connections`, `stopped_at`).
+  2. **`gateway/server.py`:** Emitted canonical flow schema keys (`via: "gateway_http"`, `response_headers`, `response_body`, `status`, `content_type`) in `_execute_scoped_http()`.
+  3. **`cli.py`:** Persisted `--variant` onto `targets.web_variant` in `_run_orchestrator()` for web targets where `web_variant` is `NULL` (preserving explicit per-target overrides).
+  4. **`surfaces/web/oracle.py`:** Switched `_resolve_proxy_config()` to `ssl.create_default_context(cafile=...)` (eliminating all 18 `httpx` `verify=<str>` deprecation warnings).
+  5. **`evals/bbarena-ctf/run_ctf.py` (gitignored local harness):** Switched `_git_head_sha(REPO_ROOT)`, updated `notes/` archiving to `rglob()` preserving `notes/final_gate/<run_id>/*`, and stamped `inherited_writes` on `--resume`.
+- **External Check — PASS:**
+  - **PASS:** (1) Full `pytest` suite passes with **0 failures AND 0 warnings** (`962 passed, 3 skipped`); (2) `tests/web/test_gen7_thornquist_regressions.py` proves canonical `gateway_http` flow schema, `web_proxy_dead` PID/proxy diagnostics, `ssl.SSLContext` zero-warning verify, and `targets.web_variant` persistence; (3) `python -m py_compile evals/bbarena-ctf/run_ctf.py` + `_git_head_sha(REPO_ROOT)` returns real SHA; (4) `/opt/hb-tools/bin/hb` rebuilt and `hackbot-gateway.service` restarted cleanly.
+  - **FAIL:** Any red test, any `httpx` `verify=<str>` deprecation warning, any `via=None`/`"body"` flow emitted by `_execute_scoped_http`, or `git_sha == "unknown"`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

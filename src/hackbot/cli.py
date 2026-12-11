@@ -801,6 +801,11 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     if unknown := sorted(set(args.target) - set(targets)):
         store.close()
         raise HbError(f"unknown target(s): {unknown}")
+    if getattr(args, "variant", None):
+        for tid in targets:
+            t_row = store.get_target(tid)
+            if t_row is not None and str(t_row["surface_type"]) == "web" and not t_row["web_variant"]:
+                store.set_target_variant(tid, cfg.web_variant)
 
     async def go() -> None:
         async with DaemonIpcClient(cfg) as ipc:
@@ -2850,6 +2855,35 @@ def _host_doctor(config: HackbotConfig, cl: HbClient) -> dict[str, Any]:
             None
             if token_ok
             else f"Start Zeron daemon-v2 or set ZERON_IPC_TOKEN_PATH / ZERON_DATA_DIR (expected token at {token_path})."
+        ),
+    }
+
+    # 6. Registered Droid web skill symlinks (`~/.factory/skills/<name>/SKILL.md`)
+    from hackbot.runtime.prompts import WEB_SKILLS
+
+    skills_dir = Path.home() / ".factory" / "skills"
+    expected_skills = sorted({s for skills in WEB_SKILLS.values() for s in skills})
+    present_skills = [s for s in expected_skills if (skills_dir / s / "SKILL.md").is_file()]
+    missing_skills = [s for s in expected_skills if s not in present_skills]
+    checks["web_skills"] = {
+        "ok": not missing_skills,
+        "path": str(skills_dir),
+        "present": present_skills,
+        "missing": missing_skills,
+        "detail": (
+            f"all {len(present_skills)} registered web skills installed in {skills_dir}"
+            if not missing_skills
+            else f"missing registered web skills in {skills_dir}: {', '.join(missing_skills)}"
+        ),
+        "hint": (
+            None
+            if not missing_skills
+            else (
+                "Symlink missing skills: "
+                + " && ".join(
+                    f"ln -sfn {config.repo_root / 'skills' / s} {skills_dir / s}" for s in missing_skills
+                )
+            )
         ),
     }
 

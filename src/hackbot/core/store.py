@@ -2557,7 +2557,8 @@ class HuntStore:
         ok_eps = self._all(
             "SELECT method, path_shape, COUNT(*) AS c FROM observations "
             "WHERE target_id=? AND status BETWEEN 200 AND 299 "
-            "GROUP BY method, path_shape ORDER BY c ASC, MAX(ts) DESC LIMIT 8",
+            "  AND UPPER(method) NOT IN ('OPTIONS', 'HEAD') "
+            "GROUP BY method, path_shape ORDER BY c DESC, MAX(ts) DESC LIMIT 8",
             (target_id,),
         )
         if ok_eps:

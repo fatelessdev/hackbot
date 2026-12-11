@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from hackbot.core.config import HackbotConfig
+from hackbot.core.config import MAX_REPLAYS_PER_DOCKET, HackbotConfig
 
 PROMPTS_DOC = "docs/specs/prompts.md"
 PROMPTS_WEB_DOC = "docs/specs/prompts-web.md"
@@ -79,7 +79,7 @@ _WEB_HUNTER_EXAMPLES = [
     'hb race "<url>" -X POST --actor user_a --count 8 --body \'{"code":"WELCOME50"}\'',
     'hb desync "<url>" --mode cl-te|te-cl|h2-cl|h2-te --actor user_a   # bounded host-layer HTTP/1.1 & HTTP/2 framing timing diagnostic',
     'hb oob new --label ssrf && hb oob list && hb oob poll --wait 10',
-    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | WebSocket/SSE -> bb-web-realtime | reverse-proxy/CDN framing -> bb-web-desync',
+    'Specialist micro-skills — load via Skill() when matched: JWT/PEM/JWKS -> bb-web-jwt-proto | async/webhook/SSRF/race -> bb-web-races-ssrf | GraphQL -> bb-web-graphql | OAuth/SSO -> bb-web-oauth | SPA/XSS -> bb-web-spa-xss | CDN/cache headers -> bb-web-cache | WebSocket/SSE -> bb-web-realtime | reverse-proxy/CDN framing -> bb-web-desync',
     'hb cvss "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" && hb candidate add <notes folder>/cand-<slug>.md   # YAML frontmatter (or bare key: value): title, at, version: live, then body story',
     'hb report lint <notes folder>/report-<slug>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<slug>.md   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason',
 ]
@@ -91,7 +91,7 @@ HB_EXAMPLES["verifier"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief && hb obs jwt <flow_id>   # batch flow summary + host-side sealed-token JWT header/claims/signature check (never read var/flows/ or /opt/hb-tools/bin/hb)",
     'hb prior <N> --stance real|drop|unsure --severity none|low|medium|high|critical --view "..."   # record blind reading of raw flows before unlocking hunter story',
-    'hb oracle replay <flow_id> --actor unauth   # host-executed deterministic replay through WebScopeProxy (<= 10 per candidate)',
+    f'hb oracle replay <flow_id> --actor unauth   # host-executed deterministic replay through WebScopeProxy (<= {MAX_REPLAYS_PER_DOCKET} per candidate)',
     'hb cvss "CVSS:3.1/..."   # authoritative CVSS 3.1 calculator (copy its exact score; never hand-compute)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md   # YAML (fenced --- or bare key: value): verdict, proof_flows, control_flows, severity, cvss ("CVSS:3.1/..."), cwe, reason; attach --report <notes folder>/report-<N>.md if proved',
 ]
@@ -99,7 +99,7 @@ HB_EXAMPLES["final_gate"] = [
     "hb scope && hb candidate list && hb candidate show <N> && hb evidence-index",
     "hb obs get <flow_id1> <flow_id2> --brief && hb obs jwt <flow_id> [--pubkey-flow <pk_flow_id>]   # batch flow inspection (secrets auto-redacted) + host-side sealed-token JWT header/claims/signature oracle (never read var/flows/, var/twins/, or /opt/hb-tools/bin/hb)",
     'hb prior <N> --stance real|drop|unsure --severity none|low|medium|high|critical --view "..."   # record blind reading of raw proof/control flows before unlocking hunter story & draft report',
-    'hb oracle replay <flow_id> --actor unauth   # host-executed deterministic negative control / parameter replay through WebScopeProxy (<= 10 per candidate)',
+    f'hb oracle replay <flow_id> --actor unauth   # host-executed deterministic negative control / parameter replay through WebScopeProxy (<= {MAX_REPLAYS_PER_DOCKET} per candidate)',
     'hb cvss "CVSS:3.1/..."   # authoritative CVSS 3.1 calculator (copy its exact score verbatim; bind every non-None C/I/A/S:C metric to a verified flow_id)',
     'hb report lint <notes folder>/report-<N>.md && hb verdict <N> <notes folder>/verdict-<N>.md --report <notes folder>/report-<N>.md --file approve   # YAML (fenced --- or bare key: value): verdict: proved, proof_flows: [...], control_flows: [...], severity, cvss, cwe, reason (or --file hold --hold-reason "..." / drop --rule ... --reason "...")',
 ]

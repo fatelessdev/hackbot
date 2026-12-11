@@ -27,6 +27,7 @@ language: html
 severity: warning
 message: "Vue v-html unsafe HTML binding sink"
 rule:
+  kind: attribute
   regex: "\\bv-html\\s*="
 ---
 id: svelte-at-html-template
@@ -34,4 +35,5 @@ language: html
 severity: warning
 message: "Svelte {@html ...} unsafe HTML rendering sink"
 rule:
+  kind: text
   regex: "\\{@html\\b"

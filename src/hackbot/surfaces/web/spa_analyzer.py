@@ -946,7 +946,7 @@ def decompile_offline_artifacts(
                 wakaru_out = safe_mkdir(eff_root, out_dir / "wakaru")
                 _out, _err, rc, timed_out = run_offline_tool(
                     cfg,
-                    [os.path.abspath(wakaru_bin), "unpacker", str(base_dir), "--output", str(wakaru_out)],
+                    [os.path.abspath(wakaru_bin), "--unpack", "--force", str(base_dir), "--output", str(wakaru_out)],
                     ro_binds=[(str(base_dir), str(base_dir))],
                     rw_binds=[(str(wakaru_out), str(wakaru_out))],
                     timeout_s=wakaru_timeout_s,
@@ -956,7 +956,8 @@ def decompile_offline_artifacts(
                     unknowns.append(f"wakaru unbundle timed out after {int(wakaru_timeout_s)}s")
                 elif rc not in (None, 0):
                     detail = (_err or _out or "").strip()[:200]
-                    unknowns.append(f"wakaru unbundle failed (rc={rc}): {detail}" if detail else f"wakaru unbundle failed (rc={rc})")
+                    if "no bundle or chunk files detected" not in detail.lower():
+                        unknowns.append(f"wakaru unbundle failed (rc={rc}): {detail}" if detail else f"wakaru unbundle failed (rc={rc})")
                 else:
                     unbundled = True
             except SafePathError:
