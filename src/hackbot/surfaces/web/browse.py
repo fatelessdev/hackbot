@@ -507,7 +507,13 @@ class AgentBrowserDriver:
             ca_path = Path(eff_ca) if eff_ca else Path("")
             p_env = proxy_env_vars(eff_proxy, ca_path, allow_local_fixture_scope=eff_local)
             if not eff_ca:
-                for k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+                for k in (
+                    "SSL_CERT_FILE",
+                    "REQUESTS_CA_BUNDLE",
+                    "CURL_CA_BUNDLE",
+                    "NODE_EXTRA_CA_CERTS",
+                    "AGENT_BROWSER_CA_CERT",
+                ):
                     p_env.pop(k, None)
             if eff_bypass is not None:
                 p_env["AGENT_BROWSER_PROXY_BYPASS"] = eff_bypass

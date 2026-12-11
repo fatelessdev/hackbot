@@ -1852,6 +1852,20 @@
   - **FAIL:** Any red test, `jsluice` returning `[]` on valid JS URLs, `redact_text` truncating prose after `set-cookie:`, `story_preview` appearing in `evidence-<N>.json`, `/%63ases` failing to canonicalize to `/cases`, any non-canonical flow writer emitting `"body"`/`via=None`, or any test warning.
 
 ---
+
+## Turn 77 — Live `agent-browser` Airgap HTTPS MITM Fix (`AGENT_BROWSER_CA_CERT` + `/etc/fonts` in Droid `hackbot-airgap` & Hackbot Proxy Env)
+- **Primary Evidence (Live `bwrap` + `/opt/hb-tools/bin/agent-browser` + `WebScopeProxy` HTTPS MITM Smoke Test):**
+  1. Earlier proxy browser tests (`tests/web/test_web_proxy.py:289`) only tested plain HTTP outside `bwrap`. Running `/opt/hb-tools/bin/agent-browser` inside Droid's exact `hackbot-airgap` `bwrap` environment against a live HTTPS MITM `WebScopeProxy` failed 100% with `net::ERR_CERT_AUTHORITY_INVALID` (`rc=1`, `0` observations) because Chromium on Linux ignores `SSL_CERT_FILE` and Droid's `airgapEnvironment()` / Hackbot's `proxy_env_vars()` omitted `AGENT_BROWSER_CA_CERT`.
+  2. Exporting `AGENT_BROWSER_CA_CERT=<proxyCaFile>` (which `agent-browser` loads strictly via `certutil` into the sandbox's `/tmp` NSS store, failing closed against any untrusted CA) made HTTPS MITM, authenticated `HB_PROXY_URL`, `--headers '{"X-HB-Actor":"user_a"}'` session cookie injection, JS `eval`, and screenshots succeed cleanly inside `bwrap` (`rc=0`, `2` recorded `observations` under `actor_profile='user_a'`). Adding read-only `/etc/fonts` to Droid's `SYSTEM_RO_BINDS` restored proportional font rendering in headless screenshots without exposing host secrets.
+- **Changes Applied (Droid-First, Zero Fallbacks, 1:1 Parity):**
+  1. **Droid (`/home/fate1ess/Projects/daemon/droid/src/sandbox/hackbotAirgapPolicy.ts` & `.test.ts`):** Exported `AGENT_BROWSER_CA_CERT` = `proxyCaFile` alongside `SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS`, added read-only `'/etc/fonts'` to `SYSTEM_RO_BINDS`, tested (`bun test`: `13 pass`), rebuilt (`/usr/bin/bun scripts/build.ts`), atomically installed to `/home/fate1ess/.local/opt/daemon/0.3.26/bin/droid`, and stopped the idle `(deleted)` `droid daemon` so the next session runs the new binary.
+  2. **Hackbot (`surfaces/web/proxy.py`, `surfaces/web/browse.py`, `core/transport.py`, `runtime/prompts.py`):** Exported `AGENT_BROWSER_CA_CERT` in `proxy_env_vars()` and `build_agent_browser_env()`, popped it in `AgentBrowserDriver._env()` when `eff_ca` is absent, and clarified `agent-browser` command chaining + `--headers '{"X-HB-Actor":"user_a"}'` in `_WEB_HUNTER_EXAMPLES`.
+  3. **Live Regression Test (`tests/web/test_web_proxy.py`, `tests/core/test_transport.py`):** Added `test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection` executing real `bwrap` + `/opt/hb-tools/bin/agent-browser` + `WebScopeProxy` HTTPS MITM (both positive authenticated pass and negative `ERR_CERT_AUTHORITY_INVALID` fail-closed control).
+- **External Check — PASS:**
+  - **PASS:** (1) Droid `bun test src/sandbox/hackbotAirgapPolicy.test.ts` (`13 pass`), rebuilt & installed, zero `(deleted)` `droid daemon`; (2) `tests/web/test_web_proxy.py::test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection` + `tests/core/test_transport.py` + full Hackbot `pytest` (`0` failures, `0` warnings); (3) `/opt/hb-tools/bin/hb` rebuilt and `hackbot-gateway.service` restarted cleanly.
+  - **FAIL:** Any red test, `agent-browser` failing HTTPS MITM inside `bwrap`, `AGENT_BROWSER_CA_CERT` accepting an untrusted CA, or `droid daemon` still on a `(deleted)` inode.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

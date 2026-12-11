@@ -354,6 +354,7 @@ def build_agent_browser_env(cfg: UpstreamTransportConfig) -> dict[str, str]:
         env["NODE_EXTRA_CA_CERTS"] = ca
         env["REQUESTS_CA_BUNDLE"] = ca
         env["CURL_CA_BUNDLE"] = ca
+        env["AGENT_BROWSER_CA_CERT"] = ca
     if not cfg.upstream_verify_tls:
         env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"
     return env

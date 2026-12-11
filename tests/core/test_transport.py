@@ -255,6 +255,7 @@ def test_pure_builder_helpers(tmp_path: Path) -> None:
     ab_env = build_agent_browser_env(full)
     assert ab_env["SSL_CERT_FILE"] == str(pems["ca"])
     assert ab_env["NODE_EXTRA_CA_CERTS"] == str(pems["ca"])
+    assert ab_env["AGENT_BROWSER_CA_CERT"] == str(pems["ca"])
 
     insecure = UpstreamTransportConfig(upstream_verify_tls=False)
     ctx_insec = build_ssl_context(insecure)

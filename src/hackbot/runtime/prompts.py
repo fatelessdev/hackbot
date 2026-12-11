@@ -70,7 +70,7 @@ _WEB_HUNTER_EXAMPLES = [
     "hb status   # check exact remaining hunt budget (elapsed_m/budget_m/remaining_m) and filed candidate counts",
     'hb req GET "<in-scope-url>" --actor user_a -H "Accept: application/json"   # clean JSON via WebScopeProxy (also --body \'...\' | --json \'...\' | --form \'...\' | --stdin | --csrf-from)',
     'hb session import user_a --from-flow <login_flow_id> && hb crawl --actor user_a   # import creds zero-argv (or hb session set <actor> --cookies-stdin) + map logged-in pages, HTML forms, and OpenAPI schemas',
-    'agent-browser --proxy "$HB_PROXY_URL" open "<in-scope-url>" && agent-browser snapshot -i   # JS-rendered / SPA / font / visual inspection (also `agent-browser screenshot <notes folder>/scratch/shot.png` + Read)',
+    'agent-browser --proxy "$HB_PROXY_URL" open "<in-scope-url>" && agent-browser snapshot -i   # JS-rendered / SPA / visual inspection (auto-trusts ProxyCA; chain commands in one shell call; pass `--headers \'{"X-HB-Actor":"user_a"}\'` for auth; `screenshot <notes folder>/scratch/shot.png` + Read)',
     "hb scope && hb session list && hb obj list && hb evidence-index && hb obs list --summary   # obs list supports --path, --status, --actor, --body-grep; use `hb obs jwt <flow_id>` for decoded JWTs",
     'hb sweep --mode authz-matrix --actors unauth,user_a,user_b   # auto-sweeps top 2xx endpoints when URL omitted (also `--mode autorize --actor-owner user_a --actor-probe user_b`, `--mode fk-graft`, `--mode workflow`, or `<url|flow_id> --mode soft404|error-precedence`)',
     'hb probe "<url>" --actor user_a --mine-params both|form|all   # Target-vocab-first, stability-gated param miner (check `incomplete`/`stopped_reason`; or --paths admin,debug)',

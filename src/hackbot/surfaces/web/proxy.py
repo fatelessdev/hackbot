@@ -650,6 +650,7 @@ def proxy_env_vars(proxy_url: str, ca_bundle: Path, *, allow_local_fixture_scope
         "REQUESTS_CA_BUNDLE": ca,
         "CURL_CA_BUNDLE": ca,
         "NODE_EXTRA_CA_CERTS": ca,
+        "AGENT_BROWSER_CA_CERT": ca,
     }
 
 

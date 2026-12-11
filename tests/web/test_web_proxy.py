@@ -1889,3 +1889,179 @@ def test_proxy_waf_freeze_uses_redacted_core_notify_and_records_target_lockout(t
     finally:
         store.close()
 
+
+def test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection(tmp_path: Path) -> None:
+    """Real bwrap + /opt/hb-tools/bin/agent-browser + WebScopeProxy HTTPS MITM end-to-end check.
+
+    Proves:
+    1. `proxy_env_vars()` exports `AGENT_BROWSER_CA_CERT` alongside `AGENT_BROWSER_PROXY` / `AGENT_BROWSER_PROXY_BYPASS`.
+    2. Inside a `hackbot-airgap`-equivalent `bwrap` sandbox, `agent-browser` opens an HTTPS MITM page through
+       `WebScopeProxy`, injects `X-HB-Actor` session cookies, evaluates JS, writes a valid PNG screenshot, and
+       records `observations` under `actor_profile='user_a'`.
+    3. Negative control: omitting `AGENT_BROWSER_CA_CERT` fails closed with `ERR_CERT_AUTHORITY_INVALID`.
+    """
+    import http.server
+    import shutil
+    import threading
+    import pytest
+    from hackbot.core.models import SessionRecord
+    from hackbot.core.transport import UpstreamTransportConfig
+    from hackbot.core.util import utc_now_iso
+    from hackbot.surfaces.web.proxy import ProxyCA, proxy_env_vars
+
+    cfg = _make_cfg(tmp_path)
+    p_env = proxy_env_vars("http://127.0.0.1:18080", tmp_path / "ca-bundle.pem", allow_local_fixture_scope=True)
+    assert p_env["AGENT_BROWSER_PROXY"] == "http://127.0.0.1:18080"
+    assert p_env["AGENT_BROWSER_PROXY_BYPASS"] == "<-loopback>"
+    assert p_env["AGENT_BROWSER_CA_CERT"] == str(tmp_path / "ca-bundle.pem")
+
+    bwrap_bin = shutil.which("bwrap")
+    ab_bin = Path(cfg.agent_browser_bin)
+    if not bwrap_bin or not ab_bin.is_file():
+        pytest.skip("bwrap or /opt/hb-tools/bin/agent-browser not installed")
+
+    class _HttpsHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            cookie = self.headers.get("Cookie", "")
+            body = (
+                "<!doctype html><html><head><title>AirgapHttps</title></head>"
+                f"<body><h1>AirgapHttpsOK</h1><script>window.__CK={json.dumps(cookie)};</script></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    upstream_ca = ProxyCA(tmp_path / "upstream_ca")
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HttpsHandler)
+    srv.socket = upstream_ca.ssl_context_for_host("127.0.0.1").wrap_socket(srv.socket, server_side=True)
+    https_port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    store = HuntStore(cfg.db_path, config=cfg)
+    notes_dir = tmp_path / "notes"
+    (notes_dir / "scratch").mkdir(parents=True)
+    sandbox_tmp = notes_dir / ".tmp"
+    sandbox_tmp.mkdir(parents=True)
+
+    def _run_in_bwrap(cmd: str, env_map: dict[str, str], ca_file: str) -> subprocess.CompletedProcess[str]:
+        argv = [
+            bwrap_bin,
+            "--unshare-all",
+            "--share-net",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--bind",
+            str(sandbox_tmp),
+            "/tmp",
+        ]
+        for ro_dir in (
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/ld.so.cache",
+            "/etc/alternatives",
+            "/etc/localtime",
+            "/etc/fonts",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/gai.conf",
+            "/opt/hb-tools",
+            ca_file,
+        ):
+            argv.extend(["--ro-bind-try", ro_dir, ro_dir])
+        argv.extend(["--bind", str(notes_dir), str(notes_dir), "--chdir", str(notes_dir)])
+        base_env = {
+            "PATH": "/opt/hb-tools/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/tmp",
+            "PYTHONUNBUFFERED": "1",
+            **env_map,
+        }
+        for k, v in base_env.items():
+            argv.extend(["--setenv", k, v])
+        argv.extend(["--", "/bin/bash", "-lc", cmd])
+        return subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+
+    async def _run_test() -> None:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="ab-airgap-https",
+            urls=[f"https://127.0.0.1:{https_port}"],
+        )["target"]
+        pid = str(store.get_target(tid)["program_id"])
+        store.upsert_session(
+            SessionRecord(
+                session_id="sess_ab_https",
+                program_id=pid,
+                target_id=tid,
+                actor_profile="user_a",
+                cookies_json=json.dumps({"sid": "alice_airgap_https"}),
+                headers_json="{}",
+                status="active",
+                updated_at=utc_now_iso(),
+            )
+        )
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
+        await proxy.start()
+        try:
+            full_env = proxy_env_vars(proxy.url, proxy.ca_bundle, allow_local_fixture_scope=True)
+            shot = notes_dir / "scratch" / "https-ok.png"
+
+            # Positive: AGENT_BROWSER_CA_CERT trusts WebScopeProxy CA -> HTTPS MITM + X-HB-Actor + screenshot succeed
+            pos_cmd = (
+                f'agent-browser --session abpos --headers \'{{"X-HB-Actor":"user_a"}}\' '
+                f'open "https://127.0.0.1:{https_port}/" '
+                f'&& agent-browser --session abpos eval "window.__CK" '
+                f'&& agent-browser --session abpos screenshot "{shot}" '
+                f'; rc=$?; agent-browser --session abpos close >/dev/null 2>&1 || true; exit $rc'
+            )
+            pos = await asyncio.to_thread(_run_in_bwrap, pos_cmd, full_env, str(proxy.ca_bundle))
+            assert pos.returncode == 0, f"stdout={pos.stdout!r} stderr={pos.stderr!r}"
+            assert "alice_airgap_https" in pos.stdout
+            assert shot.is_file() and shot.stat().st_size > 1000
+            obs = store.list_observations(tid, limit=50)
+            assert any(r["actor_profile"] == "user_a" and r["status"] == 200 and r["path_shape"] == "/" for r in obs)
+
+            # Negative: removing AGENT_BROWSER_CA_CERT fails closed on HTTPS MITM
+            no_ca_env = {k: v for k, v in full_env.items() if k != "AGENT_BROWSER_CA_CERT"}
+            neg_cmd = (
+                f'agent-browser --session abneg open "https://127.0.0.1:{https_port}/" '
+                f'; rc=$?; agent-browser --session abneg close >/dev/null 2>&1 || true; exit $rc'
+            )
+            neg = await asyncio.to_thread(_run_in_bwrap, neg_cmd, no_ca_env, str(proxy.ca_bundle))
+            assert neg.returncode != 0
+            assert "ERR_CERT_AUTHORITY_INVALID" in (neg.stderr + neg.stdout)
+        finally:
+            await proxy.stop()
+
+    try:
+        asyncio.run(_run_test())
+    finally:
+        store.close()
+        srv.shutdown()
+
+
