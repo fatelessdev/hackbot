@@ -1231,6 +1231,12 @@ def test_turn48_verdict_report_handoff_warning_budget_and_held_status(
     )
     prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(c1["cand_id"]), store.get_run("run_t48_fg"))
     fg_rep = tmp_cfg.work_dir / tid / "notes" / "final_gate" / "run_t48_fg" / f"report-{c1['cand_id']}.md"
+    assert not fg_rep.exists(), "draft report must stay withheld before hb prior"
+    pr = gw.handle_rpc({
+        "token": fg_tok, "op": "prior", "cand_id": c1["cand_id"], "stance": "unsure", "severity": "medium",
+        "view": "Independent check of proof flow and negative control before reading the draft report.",
+    })
+    assert pr["ok"] is True
     assert "## Steps to Reproduce" in fg_rep.read_text(encoding="utf-8")
 
     fg_v = gw.handle_rpc({

@@ -1370,7 +1370,18 @@ def _req_cmd(args: argparse.Namespace, cfg: HackbotConfig | None = None, cl: HbC
                 content=body.encode("utf-8") if body is not None else None,
             )
     except httpx.HTTPError as exc:
-        return {"ok": False, "error": f"request failed: {exc}"}
+        msg = str(exc)
+        if isinstance(exc, httpx.ProxyError) or "429 Too Many Requests" in msg:
+            m_code = re.search(r"\b(403|407|429|502|503)\b", msg)
+            err_status = int(m_code.group(1)) if m_code else None
+            return {
+                "ok": False,
+                "proxy_blocked": True,
+                **({"status": err_status} if err_status is not None else {}),
+                **({"retry_after_s": 15} if err_status == 429 else {}),
+                "error": f"proxy_blocked: {msg}",
+            }
+        return {"ok": False, "error": f"request failed: {msg}"}
 
     raw_hdrs: dict[str, str] = {}
     for k, v in resp.headers.items():
@@ -2362,10 +2373,17 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return {"ok": True, "vector": norm, "score": score, "severity": sev}
     if cmd == "probe":
         paths_list: list[str] | None = None
+        combined_paths: list[str] = []
         if args.paths_file:
-            paths_list = [ln.strip() for ln in Path(args.paths_file).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        elif args.paths:
-            paths_list = [p.strip() for p in str(args.paths).split(",") if p.strip()]
+            combined_paths.extend(
+                ln.strip()
+                for ln in Path(args.paths_file).read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            )
+        if args.paths:
+            combined_paths.extend(p.strip() for p in str(args.paths).split(",") if p.strip())
+        if combined_paths:
+            paths_list = list(dict.fromkeys(combined_paths))
         mutations_val = json.loads(args.mutations_json) if args.mutations_json else None
         base_body_val = json.loads(args.base_body_json) if args.base_body_json else None
         values_list = [v.strip() for v in str(args.values).split(",") if v.strip()] if args.values else None

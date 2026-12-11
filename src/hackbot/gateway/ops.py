@@ -616,11 +616,26 @@ class V7Ops:
         missing = [n for n, v in (("--title", title), ("--at", locations), ("--version", version), ("--story", story)) if not v]
         if missing:
             return {"ok": False, "error": f"missing {', '.join(missing)}"}
+        raw_chain = payload.get("chain_of")
+        chain_items: list[Any]
+        if raw_chain is None or raw_chain == "":
+            chain_items = []
+        elif isinstance(raw_chain, str):
+            chain_items = [tok.strip() for tok in re.split(r"[\s,]+", raw_chain) if tok.strip()]
+        elif isinstance(raw_chain, (list, tuple, set)):
+            chain_items = list(raw_chain)
+        else:
+            chain_items = [raw_chain]
         chain = []
-        for c in payload.get("chain_of") or []:
-            if self._own_candidate(run, c) is None:
-                return {"ok": False, "error": f"--chain-of names candidate {c}, which isn't on this target"}
-            chain.append(int(c))
+        for c in chain_items:
+            try:
+                cid_val = int(str(c).strip())
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"--chain-of names invalid candidate id {c!r}"}
+            if self._own_candidate(run, cid_val) is None:
+                return {"ok": False, "error": f"--chain-of names candidate {cid_val}, which isn't on this target"}
+            if cid_val not in chain:
+                chain.append(cid_val)
         new_evidence = str(payload.get("new_evidence") or "")
         refused = pipeline.rerun_check(self.store, tid, locations, new_evidence)
         if refused:
@@ -762,7 +777,7 @@ class V7Ops:
             applied = "Your reading was already recorded; the earlier work is below."
         out: dict[str, Any] = {"ok": True, "applied": applied, "candidate": self._candidate_view(cand, full=True, run=run)}
         draft = self.store.get_draft(cid)
-        if role in ("tiebreaker", "final_gate") and draft is not None:
+        if role in ("tiebreaker", "final_gate") and (draft is not None or role == "final_gate"):
             from hackbot.core.paths import SafePathError, safe_write_text
 
             notes_root = self.notes_path(str(run["target_id"]), role, run_id=str(run["run_id"]))
@@ -770,8 +785,16 @@ class V7Ops:
             path = notes_root / f"report-{cid}.md"
             if path.is_symlink():
                 raise SafePathError(f"refusing to write through symlink: {path}")
+            if draft is not None and str(draft["markdown"] or "").strip():
+                draft_md = str(draft["markdown"])
+            else:
+                locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
+                draft_md = (
+                    f"# {cand['title']}\n\n- **Target:** `{run['target_id']}`\n- **Locations:** {locs}\n\n"
+                    f"{cand['attacker_story']}\n"
+                )
             if first or not path.exists():  # later calls keep judge's edits
-                safe_write_text(notes_root, path, draft["markdown"], encoding="utf-8")
+                safe_write_text(notes_root, path, draft_md, encoding="utf-8")
             who = "Agent 3's" if role == "tiebreaker" else "The draft"
             out["draft"] = (
                 f"{who} report is in {path}. Check it against your own reading and raw evidence, edit it (wording, "
@@ -848,14 +871,15 @@ class V7Ops:
 
         if is_web:
             web_pipeline = _surface_module("web", "pipeline")
+            is_fg_hold = verdict == "proved" and role == "final_gate" and payload.get("file") == "hold"
             if verdict == "drop":
                 fields["drop_rule"] = payload.get("rule") or payload.get("drop_rule")
-                if payload.get("duplicate_of") is not None:
-                    if self._own_candidate(run, payload["duplicate_of"]) is None:
-                        return {"ok": False, "error": f"--duplicate-of {payload['duplicate_of']} isn't a candidate on this target"}
-                    if int(payload["duplicate_of"]) == cand_id:
-                        return {"ok": False, "error": "--duplicate-of names this candidate itself: name the earlier one it repeats"}
-                    fields["duplicate_of"] = int(payload["duplicate_of"])
+            if (verdict == "drop" or is_fg_hold) and payload.get("duplicate_of") is not None:
+                if self._own_candidate(run, payload["duplicate_of"]) is None:
+                    return {"ok": False, "error": f"--duplicate-of {payload['duplicate_of']} isn't a candidate on this target"}
+                if int(payload["duplicate_of"]) == cand_id:
+                    return {"ok": False, "error": "--duplicate-of names this candidate itself: name the earlier one it repeats"}
+                fields["duplicate_of"] = int(payload["duplicate_of"])
             report: tuple[str, str] | None = None
             report_path: Path | None = None
             filing: tuple[str, str | None] | None = None

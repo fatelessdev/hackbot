@@ -343,7 +343,7 @@ def test_web_deep_draft_report_handoff_and_final_gate_approval(store: HuntStore,
 
     prompt_msg = prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), fg_run)
     rep_path = tmp_cfg.work_dir / tid / "notes" / "final_gate" / str(fg_run["run_id"]) / f"report-{cid}.md"
-    assert rep_path.is_file()
+    assert not rep_path.exists(), "draft report must stay withheld until hb prior"
     assert str(rep_path) in prompt_msg
 
     msg2, route2 = record_web_verdict(

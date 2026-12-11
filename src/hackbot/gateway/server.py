@@ -575,7 +575,9 @@ class GatewayHandler(V7Ops):
         """Merge the program's required (safe-harbor) headers with the actor's stored session (cookies / JWT /
         headers). Returns ``(headers, expired_error)``; ``expired_error`` is set when the actor's session is expired.
         Caller-supplied ``extra_headers`` never override the program's required safe-harbor marks."""
-        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
+        has_auth_override = bool(
+            extra_headers and any(str(k).lower() in CREDENTIAL_HEADERS and str(v).strip() for k, v in extra_headers.items())
+        )
         headers: dict[str, str] = dict(safe_json_loads(prog.get("required_headers_json"), {}))
         sess = self.store.get_session(target_id, actor)
         if sess:
@@ -916,7 +918,9 @@ class GatewayHandler(V7Ops):
         if not ok:
             return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
 
-        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
+        has_auth_override = bool(
+            extra_headers and any(str(k).lower() in CREDENTIAL_HEADERS and str(v).strip() for k, v in extra_headers.items())
+        )
         headers, expired_err = self.assemble_session_headers(prog, target_id, actor, extra_headers)
         if expired_err:
             return {"ok": False, "error": expired_err}
@@ -1049,7 +1053,18 @@ class GatewayHandler(V7Ops):
             if hasattr(self, "_auth_fail_updated_at"):
                 self._auth_fail_updated_at.pop(streak_key, None)
 
-        sanitized_req_headers = {k: v for k, v in (extra_headers or {}).items() if k.lower() not in CREDENTIAL_HEADERS}
+        sanitized_req_headers = {
+            k: ("[REDACTED]" if str(k).lower() in CREDENTIAL_HEADERS else v)
+            for k, v in (extra_headers or {}).items()
+        }
+        recorded_actor = actor
+        if has_auth_override and str(actor).strip().lower() in ("unauth", "direct"):
+            cred_sig = "|".join(
+                f"{str(k).lower()}={str(v).strip()}"
+                for k, v in sorted((extra_headers or {}).items(), key=lambda kv: str(kv[0]).lower())
+                if str(k).lower() in CREDENTIAL_HEADERS and str(v).strip()
+            )
+            recorded_actor = f"auth_{sha256_text(cred_sig)[:8]}"
         web_ops = _surface_module("web", "ops")
         extra_ent: dict[str, Any] = {"elapsed_ms": elapsed_ms}
         if has_auth_override:
@@ -1058,7 +1073,7 @@ class GatewayHandler(V7Ops):
             self.store,
             self.config.flows_dir,
             target_id=target_id,
-            actor=actor,
+            actor=recorded_actor,
             method=method.upper(),
             url=cur_url,
             req_headers=headers,
@@ -1070,7 +1085,7 @@ class GatewayHandler(V7Ops):
             flow_payload={
                 "url": url,
                 "method": method.upper(),
-                "actor": actor,
+                "actor": recorded_actor,
                 "via": "gateway_http",
                 "status": status,
                 "content_type": resp.get("content_type"),
@@ -1398,7 +1413,9 @@ class GatewayHandler(V7Ops):
         raw_actor = str(payload.get("actor") or "").strip()
         base_body = payload.get("base_body")
         extra_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else None
-        has_auth_override = bool(extra_headers and any(str(k).lower() == "authorization" for k in extra_headers))
+        has_auth_override = bool(
+            extra_headers and any(str(k).lower() in CREDENTIAL_HEADERS and str(v).strip() for k, v in extra_headers.items())
+        )
         actor = raw_actor if raw_actor else ("unauth" if has_auth_override else "user_a")
         actor_label = "custom_header" if (has_auth_override and not raw_actor) else actor
 

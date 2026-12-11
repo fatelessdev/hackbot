@@ -1795,10 +1795,13 @@ class HuntStore:
 
     def update_run_status(self, run_id: str, status: str, *, ended: bool = False) -> None:
         now = utc_now_iso()
+        terminal = ended or str(status or "").strip().lower() in ("done", "errored", "failed", "killed", "stopped")
         self.conn.execute(
             "UPDATE runs SET status=?, last_progress_at=?, ended_at=CASE WHEN ? THEN COALESCE(ended_at, ?) ELSE ended_at END WHERE run_id=?",
             (status, now, int(ended), now, run_id),
         )
+        if terminal:
+            self.conn.execute("DELETE FROM actor_leases WHERE owner_run_id=?", (run_id,))
         self.conn.commit()
 
     # --------------------------------------------------------------- candidates

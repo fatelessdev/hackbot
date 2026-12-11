@@ -412,6 +412,31 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
                 if base_name in js_bundles_set:
                     inspected_js_bundles.add(base_name)
 
+    # Also credit reliable non-OPTIONS/HEAD live actor probes that returned 401/404/405/422
+    # (e.g., an actor legitimately lacking a seeded resource or hitting a role/validation gate)
+    # against ALREADY-discovered `probed_groups`, so Stop gates never loop forever demanding a 2xx
+    # from an actor whose legitimate response on that route is 401/404/405/422.
+    for obs in store.conn.execute(
+        """
+        SELECT DISTINCT actor_profile, path_shape
+        FROM observations
+        WHERE target_id = ?
+          AND unreliable = 0
+          AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
+          AND LOWER(COALESCE(actor_profile, '')) NOT IN ('', 'recon')
+          AND status IN (401, 404, 405, 422)
+        """,
+        (target_id,),
+    ).fetchall():
+        actor = str(obs["actor_profile"] or "").lower()
+        path = str(obs["path_shape"] or "")
+        if not actor or not _is_meaningful_route(path):
+            continue
+        grp = _route_group(path)
+        if grp in probed_groups:
+            probed_actors_by_group.setdefault(grp, set()).add(actor)
+            probed_actors.add(actor)
+
     # Exclude SPA catch-all HTML shells, standard frontend nav/auth shell routes (`/app`, `/login`, `/signup`),
     # and the bare `/` root pseudo-group so coverage never emits un-clearable `route_actor:/@...` gates.
     shell_groups = (spa_catchall_groups - non_html_groups) | {
@@ -469,14 +494,40 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         grp for grp, statuses in non_recon_statuses_by_group.items() if statuses == {404}
     } - probed_groups
 
+    # Honor recorded `gate` facts (matching Stop hook instructions to log blocked routes via `hb fact add gate`):
+    # a gate fact naming a route group (optionally scoped to an actor) clears that group/pair from Stop gaps.
+    gate_fact_summaries = [
+        str(r["summary"] or "").lower()
+        for r in store.conn.execute(
+            "SELECT summary FROM facts WHERE program_id = ? AND (target_id IS NULL OR target_id = ?) "
+            "AND fact_kind = 'gate' AND superseded_by IS NULL",
+            (program_id, target_id),
+        ).fetchall()
+    ]
+
+    def _gate_fact_covers(grp: str, actor: str | None = None) -> bool:
+        g_low = grp.lower()
+        a_low = actor.lower() if actor else None
+        for summary in gate_fact_summaries:
+            if g_low not in summary:
+                continue
+            if a_low is None:
+                return True
+            if a_low in summary or not any(ca in summary for ca in configured_actors):
+                return True
+        return False
+
     untouched_hosts = sorted(discovered_hosts - probed_hosts)
-    untouched_groups = sorted(discovered_groups - probed_groups - dead_404_groups)
+    untouched_groups = sorted(
+        g for g in (discovered_groups - probed_groups - dead_404_groups) if not _gate_fact_covers(g)
+    )
     untouched_actors = sorted(expected_actors - probed_actors)
     untouched_route_actors: list[str] = []
     for grp in sorted(probed_groups):
         seen_for_grp = probed_actors_by_group.get(grp, set())
         for actor in sorted(configured_actors - seen_for_grp):
-            untouched_route_actors.append(f"{grp}@{actor}")
+            if not _gate_fact_covers(grp, actor):
+                untouched_route_actors.append(f"{grp}@{actor}")
 
     observed_graphql_ops = [
         op for op in discovered_gql if op in observed_gql_tokens or op.split()[-1] in observed_gql_tokens

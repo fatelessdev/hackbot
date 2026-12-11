@@ -1881,6 +1881,27 @@
   - **FAIL:** Any `AF_UNIX path too long` under Zeron's default `TMPDIR`, any `407` missing `Proxy-Authenticate`, or multi-hunter Chromium recording `run_id=None`.
 
 ---
+
+## Turn 79 — Gen 7 Ferrymoor 4/4 Forensic Fixes (Coverage Stop-Gate 404/Gate-Fact Clearing, Scalar `chain_of`, `duplicate_of` on Hold, `jwt_inspections` Allowlist, Physical Pre-Prior Report Blindness, Honest `gateway_http` Auth-Override Attribution, Lease Cleanup & Archive Hygiene)
+- **Primary Evidence (Gen 7 Ferrymoor `var-04-solo` `4/4` Clear on `a7d340d3`, 4-Agent Parallel Haiku 5.5 High Forensic Audit + Primary Source Verification):**
+  1. `coverage.py:371,475-479` only credited `200–399` and `403` into `probed_actors_by_group` and ignored `fact_kind='gate'` facts even though Stop prompts tell hunters to log gates via `hb fact add gate`, causing 14 consecutive Stop-hook continuations (~15m) over 8 legitimately `404` `(route_group, actor)` pairs.
+  2. `gateway/ops.py:620` iterated scalar YAML `chain_of: 1,2` character-by-character (`--chain-of names candidate ,`), breaking 3 candidate adds (`L1355–L1366`) and stripping chain links (`chain_of_json=[]`) across all 8 candidates.
+  3. `gateway/ops.py:851-858` only parsed `duplicate_of` inside `if verdict == "drop":`, silently dropping `verdicts.duplicate_of` to `NULL` on `final_gate` `proved --file hold --duplicate-of <N>`.
+  4. `surfaces/web/pipeline.py:671-684` allowlisted `related_entity_flows` and `value_lineage` in the host-only `pack-flows.json` but omitted `jwt_inspections` `flow_...` IDs (`pubkey_sources_checked`, `matched_pubkey_source`), causing 7 `hb obs get` denials across 4/5 `final_gate` runs.
+  5. `gateway/server.py:1052-1089` stripped `CREDENTIAL_HEADERS` from `request_headers` and kept `actor="unauth"` on `hb probe -H "Authorization: Bearer ..."` requests, mislabeling 65/109 `unauth` rows (including 15 partner-200 responses).
+  6. `core/store.py` `release_run_leases()` had 0 call sites, leaving `actor_leases` orphaned until TTL expiry; `pipeline.py:706-717` staged `report-<N>.md` before `hb prior` (enabling Cand #3's pre-prior draft read); `cli.py:2365-2368` dropped `--paths` whenever `--paths-file` was set; `cli.py:1372` hid `CONNECT` proxy `429` freezes behind generic `request failed`; `prompts-web.md:34` contradicted inline dossier delivery; `AGENTS.md:39` listed non-canonical variant slugs; and `evals/bbarena-ctf/run_ctf.py:1124` left the `hb_v2` cap token unredacted inside `hbSandbox.proxyUrl` (mode `0644`).
+- **Changes Applied (Zero Fallbacks, Real-World Generalizable Fixes):**
+  1. **`surfaces/web/coverage.py`:** Credited reliable non-`OPTIONS`/`HEAD` `401/404/405/422` live actor probes against already-probed route groups and honored active `fact_kind='gate'` facts in `inventory_web_surface()`.
+  2. **`gateway/ops.py`:** Normalized scalar `str`/`int` and sequence `chain_of` inputs cleanly; persisted `duplicate_of` on `final_gate` `proved --file hold`; and materialized `report-<cid>.md` (draft or candidate stub) inside `_op_prior()` upon recording the blind prior.
+  3. **`surfaces/web/pipeline.py`:** Included all `jwt_inspections` `flow_...` IDs in `<var_dir>/candidates/<tid>-cand-<cid>-pack-flows.json`, and stopped writing (and scrubbed any stale) `report-<cid>.md` in `prepare_final_gate_candidate()` prior to `hb prior`.
+  4. **`gateway/server.py`:** Recorded `auth_<sha256[:8]>` (never `"unauth"`) and redacted credential header keys (`"[REDACTED]"`) in `_execute_scoped_http()` whenever `extra_headers` supplies a credential override.
+  5. **`core/store.py`:** Released `actor_leases` owned by `run_id` inside `update_run_status()` on terminal transitions (`ended=True` or `status in ("done","errored","failed","killed","stopped")`).
+  6. **`cli.py`, `docs/specs/prompts-web.md`, `AGENTS.md`, `evals/bbarena-ctf/run_ctf.py`:** Unioned `--paths-file` + `--paths`; structured `proxy_blocked: True, status: 429, retry_after_s: 15` on `hb req` `httpx.ProxyError`; resolved Turn-1 dossier wording; updated canonical variant names in `AGENTS.md`; and redacted `hbSandbox.proxyUrl` + `chmod 0o600` on archived `*.settings.json`.
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/web/test_gen7_ferrymoor_regressions.py` + updated blind-prior assertions in `test_final_gate_isolation_and_dispatch.py`, `test_gen4_regressions.py`, `test_pipeline_web.py` + full `pytest -q` (`974+ passed, 3 skipped, 0 warnings`) pass with 0 failures; (2) `tests/test_architecture_boundaries.py` & `tests/test_spec_parity.py` pass; (3) `/opt/hb-tools/bin/hb` rebuilt, `hackbot-gateway.service` restarted, `hb doctor` `ok: true`.
+  - **FAIL:** Any red test, any `route_actor` stuck on 404 or `gate` fact, scalar `chain_of: "1,2"` failing, `duplicate_of` dropped on hold, `jwt_inspections` flow denied by `hb obs get`, `report-<N>.md` present before `hb prior`, `Authorization` override recorded as `actor="unauth"`, or orphaned `actor_leases` after `done`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

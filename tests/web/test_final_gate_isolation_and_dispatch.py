@@ -130,10 +130,24 @@ def test_final_gate_per_run_notes_zero_shared_mount_and_isolated_verdict_report(
 
     web_pipe.prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), store.get_run("run_fg_1"))
     rep1 = n1 / f"report-{cid}.md"
-    assert rep1.is_file()
+    # Physical pre-prior blindness: draft report stays withheld until final_gate records its independent prior.
+    assert not rep1.exists()
     assert not (n2 / f"report-{cid}.md").exists()
 
     gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
+    pr1 = gw.handle_rpc(
+        {
+            "token": tok1,
+            "op": "prior",
+            "cand_id": cid,
+            "stance": "real",
+            "severity": "medium",
+            "view": "Independent reading of raw proof and control flows confirms cross-tenant read on export.",
+        }
+    )
+    assert pr1["ok"] is True
+    assert rep1.is_file()
+    assert not (n2 / f"report-{cid}.md").exists()
     # run_fg_2 cannot submit run_fg_1's report path
     bad_v = gw.handle_rpc(
         {
@@ -341,7 +355,7 @@ def test_prepare_final_gate_candidate_overwrites_stale_report_from_sqlite_draft(
     driver_for("web").prepare(tmp_cfg, store, tid)
 
     seed_run(store, run_id="run_deep_ow", target_id=tid, role="web_deep")
-    seed_run(store, run_id="run_fg_ow", target_id=tid, role="final_gate")
+    fg_tok = seed_run(store, run_id="run_fg_ow", target_id=tid, role="final_gate")
     clean_draft = "# Clean Draft From SQLite\n\nAuthoritative proof body."
     cid = _seed_tiebreak_candidate(
         store,
@@ -360,6 +374,19 @@ def test_prepare_final_gate_candidate_overwrites_stale_report_from_sqlite_draft(
     rep_file.write_text("# STALE CORRUPTED DRAFT FROM EARLIER ATTEMPT\n", encoding="utf-8")
 
     web_pipe.prepare_final_gate_candidate(store, tmp_cfg, tid, store.get_candidate(cid), store.get_run("run_fg_ow"))
+    assert not rep_file.exists(), "stale report must be scrubbed before hb prior"
+    gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
+    pr = gw.handle_rpc(
+        {
+            "token": fg_tok,
+            "op": "prior",
+            "cand_id": cid,
+            "stance": "real",
+            "severity": "medium",
+            "view": "Independent reading of raw proof and control flows confirms clean export issue.",
+        }
+    )
+    assert pr["ok"] is True
     assert rep_file.read_text(encoding="utf-8") == clean_draft
 
 

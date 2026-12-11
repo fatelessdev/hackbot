@@ -277,6 +277,7 @@ def _build_final_gate_evidence_pack(
     fg_notes: Path,
     *,
     oob_hits: list[str] | None = None,
+    draft_text: str | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Deterministically pre-assemble `<notes/final_gate>/evidence-<N>.json` so `final_gate`
     reads all cited flows, lint precheck, and potential duplicate overlap in ONE file read."""
@@ -455,7 +456,8 @@ def _build_final_gate_evidence_pack(
             **({"flow_file_missing": True} if raw is None else {}),
         }
 
-    draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
+    if draft_text is None:
+        draft_text = rep_file.read_text(encoding="utf-8", errors="replace") if rep_file.is_file() else ""
     target_flow_ids = {
         str(r["flow_id"])
         for r in store.conn.execute("SELECT flow_id FROM observations WHERE target_id=?", (target_id,)).fetchall()
@@ -665,7 +667,7 @@ def _build_final_gate_evidence_pack(
         json.dumps(pack, indent=2, ensure_ascii=True) + "\n",
         encoding="utf-8",
     )
-    # Persist host-only allowlist of evidence-pack related/lineage flow IDs under `<var_dir>/candidates/`
+    # Persist host-only allowlist of evidence-pack related/lineage/jwt flow IDs under `<var_dir>/candidates/`
     # (never writable by sandboxed agents) so `GatewayHandler._judge_allowed_flows` allows `hb obs get`
     # on every flow the host itself surfaced in `evidence-<cid>.json`.
     pack_flow_ids: set[str] = {str(item["flow_id"]) for item in related_entity_flows if item.get("flow_id")}
@@ -673,6 +675,9 @@ def _build_final_gate_evidence_pack(
         for ev in ev_list:
             if ev.get("flow_id"):
                 pack_flow_ids.add(str(ev["flow_id"]))
+    if jwt_inspections:
+        for fid_m in re.findall(r"\bflow_[A-Za-z0-9_-]{8,}\b", json.dumps(jwt_inspections, ensure_ascii=True)):
+            pack_flow_ids.add(fid_m)
     if pack_flow_ids:
         host_cand_dir = store.config.var_dir / "candidates"
         host_cand_dir.mkdir(parents=True, exist_ok=True)
@@ -703,23 +708,25 @@ def prepare_final_gate_candidate(
     rep_file = fg_notes / f"report-{cid}.md"
     if rep_file.is_symlink():
         raise SafePathError(f"refusing to write through symlink: {rep_file}")
+    # Blind prior enforcement: NEVER materialize the hunter's narrative draft (`report-<cid>.md`) on disk before
+    # `final_gate` records its independent prior via `hb prior` (which unlocks and writes `report-<cid>.md`).
+    # Scrub any stale `report-<cid>.md` left from a prior crashed attempt so it cannot leak pre-prior.
+    if rep_file.exists():
+        rep_file.unlink()
     draft = store.get_draft(cid)
     if draft is not None and str(draft["markdown"] or "").strip():
-        safe_write_text(fg_notes, rep_file, str(draft["markdown"]), encoding="utf-8")
+        draft_md = str(draft["markdown"])
     else:
         locs = ", ".join(str(x) for x in safe_json_loads(cand["locations_json"], []))
-        safe_write_text(
-            fg_notes,
-            rep_file,
+        draft_md = (
             f"# {cand['title']}\n\n- **Target:** `{target_id}`\n- **Locations:** {locs}\n\n"
-            f"{cand['attacker_story']}\n",
-            encoding="utf-8",
+            f"{cand['attacker_story']}\n"
         )
     staged_artifacts, proof_flows, control_flows, oob_hits = _stage_final_gate_artifacts(
         store, cfg, target_id, cid, fg_notes
     )
     pack_path, overlaps = _build_final_gate_evidence_pack(
-        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes, oob_hits=oob_hits
+        store, target_id, cand, rep_file, proof_flows, control_flows, fg_notes, oob_hits=oob_hits, draft_text=draft_md
     )
     extras: list[str] = [f"Pre-assembled evidence pack (all cited proof/control flows + OOB hits + lint + overlap check): `{pack_path}`."]
     if proof_flows:
@@ -748,7 +755,7 @@ def prepare_final_gate_candidate(
     label = final_gate_variant_label(cfg, target=store.get_target(target_id))
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
-        f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
+        f"{prefix}: `{cand['title']}`. Draft report unlocks at `{rep_file}` once you record your blind prior via `hb prior {cid}`.{extra_str} "
         f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} --stance <real|drop|unsure> --severity <none|low|medium|high|critical> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= {MAX_REPLAYS_PER_DOCKET}` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
         f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
