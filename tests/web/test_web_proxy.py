@@ -1908,6 +1908,7 @@ def test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection(tmp_path: Pat
     from hackbot.core.transport import UpstreamTransportConfig
     from hackbot.core.util import utc_now_iso
     from hackbot.surfaces.web.proxy import ProxyCA, proxy_env_vars
+    from tests.seed import seed_run
 
     cfg = _make_cfg(tmp_path)
     p_env = proxy_env_vars("http://127.0.0.1:18080", tmp_path / "ca-bundle.pem", allow_local_fixture_scope=True)
@@ -2028,10 +2029,17 @@ def test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection(tmp_path: Pat
         )
         await proxy.start()
         try:
-            full_env = proxy_env_vars(proxy.url, proxy.ca_bundle, allow_local_fixture_scope=True)
+            # Seed TWO concurrent running web_deep runs so single-run inference cannot disambiguate:
+            # WebScopeProxy MUST issue a 407 Proxy-Authenticate challenge on CONNECT so Chromium sends
+            # Proxy-Authorization: Basic <run_id>:<cap_token> and attributes flows to run_ab_1.
+            tok_a = seed_run(store, target_id=tid, run_id="run_ab_1", role="web_deep")
+            seed_run(store, target_id=tid, run_id="run_ab_2", role="web_deep")
+            scheme, rest = proxy.url.split("://", 1)
+            auth_proxy_url = f"{scheme}://run_ab_1:{tok_a}@{rest}"
+            full_env = proxy_env_vars(auth_proxy_url, proxy.ca_bundle, allow_local_fixture_scope=True)
             shot = notes_dir / "scratch" / "https-ok.png"
 
-            # Positive: AGENT_BROWSER_CA_CERT trusts WebScopeProxy CA -> HTTPS MITM + X-HB-Actor + screenshot succeed
+            # Positive: AGENT_BROWSER_CA_CERT + 407 Proxy-Authorization -> HTTPS MITM + X-HB-Actor + run_id + screenshot succeed
             pos_cmd = (
                 f'agent-browser --session abpos --headers \'{{"X-HB-Actor":"user_a"}}\' '
                 f'open "https://127.0.0.1:{https_port}/" '
@@ -2044,7 +2052,13 @@ def test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection(tmp_path: Pat
             assert "alice_airgap_https" in pos.stdout
             assert shot.is_file() and shot.stat().st_size > 1000
             obs = store.list_observations(tid, limit=50)
-            assert any(r["actor_profile"] == "user_a" and r["status"] == 200 and r["path_shape"] == "/" for r in obs)
+            assert any(
+                r["actor_profile"] == "user_a"
+                and r["run_id"] == "run_ab_1"
+                and r["status"] == 200
+                and r["path_shape"] == "/"
+                for r in obs
+            ), obs
 
             # Negative: removing AGENT_BROWSER_CA_CERT fails closed on HTTPS MITM
             no_ca_env = {k: v for k, v in full_env.items() if k != "AGENT_BROWSER_CA_CERT"}

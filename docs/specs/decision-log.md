@@ -1866,6 +1866,21 @@
   - **FAIL:** Any red test, `agent-browser` failing HTTPS MITM inside `bwrap`, `AGENT_BROWSER_CA_CERT` accepting an untrusted CA, or `droid daemon` still on a `(deleted)` inode.
 
 ---
+
+## Turn 78 — Multi-Run Chromium `407 Proxy-Authenticate` Attribution, Long-`TMPDIR` `AF_UNIX` Test Safety & Droid Push
+- **Primary Evidence:**
+  1. Under Zeron's default `TMPDIR=/tmp/zeron-agy-acp-server-<pid>-<n>`, 5 gateway `AF_UNIX` socket tests failed with `OSError: AF_UNIX path too long` (>108-byte `sun_path`) unless `TMPDIR=/tmp` was manually prepended.
+  2. Live wire capture proved Headless Chromium never sends `Proxy-Authorization` preemptively on `CONNECT` unless challenged with RFC 9110 `407 Proxy Authentication Required` + `Proxy-Authenticate: Basic realm="hackbot"` (at which point Chromium immediately retries `CONNECT` with `Proxy-Authorization: Basic <run_id>:<cap_token>`). Furthermore, existing `407` responses in `proxy.py` omitted the mandatory `Proxy-Authenticate` header.
+- **Changes Applied:**
+  1. **`tests/conftest.py`:** Added short `/tmp/hbpt-*` `basetemp` override in `pytest_configure()` (controller-only, cleaned up automatically via `config.add_cleanup`) whenever `len(tempfile.gettempdir()) > 20` and `--basetemp` is unset, keeping all `AF_UNIX` socket paths well under 108 bytes under `pytest-xdist`.
+  2. **`src/hackbot/surfaces/web/proxy.py`:** Added RFC 9110 `Proxy-Authenticate: Basic realm="hackbot"` to all `407` responses and added `require_proxy_auth: bool = False` + `_should_challenge_connect_auth()` so `WebScopeProxy._handle_connect()` issues a `407` challenge when `require_proxy_auth=True` or `>= 2` concurrent running web hunters exist on the target (preserving zero-auth Stage 0 / host tools while giving multi-hunter Chromium sessions exact `run_id` attribution).
+  3. **`tests/web/test_web_proxy.py`:** Extended `test_agent_browser_airgap_bwrap_https_mitm_and_actor_injection` with two concurrent `web_deep` runs (`run_ab_1`, `run_ab_2`), proving live Chromium handles the `407` challenge and records `observations.run_id == "run_ab_1"`.
+  4. **Droid:** Pushed `daemon/droid` (`6083aa040`) to `origin/daemon/droid`.
+- **External Check — PASS:**
+  - **PASS:** (1) Plain `/home/fate1ess/hackbot/.venv/bin/python -m pytest -q` (WITHOUT `TMPDIR=/tmp`, using Zeron's real long `TMPDIR`) passes 100% (`969 passed, 3 skipped, 0 warnings`) including multi-hunter Chromium `407` → `run_id == "run_ab_1"`; (2) `/opt/hb-tools/bin/hb` rebuilt, `hackbot-gateway.service` restarted, `hb doctor` `ok: true`; (3) both `origin/latest` and `origin/daemon/droid` synced.
+  - **FAIL:** Any `AF_UNIX path too long` under Zeron's default `TMPDIR`, any `407` missing `Proxy-Authenticate`, or multi-hunter Chromium recording `run_id=None`.
+
+---
 ## External Check (Pass / Fail Criterion)
 
 Run a deterministic Python validator over `/home/fate1ess/hackbot/skills/bb-web-*/SKILL.md` and `/home/fate1ess/hackbot/docs/specs/templates/tool-schemas.md`:

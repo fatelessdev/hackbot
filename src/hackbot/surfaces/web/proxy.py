@@ -802,6 +802,7 @@ class WebScopeProxy:
         run_id: str | None = None,
         stream_idle_timeout_s: float = 30.0,
         reauth_coordinator: Any = None,
+        require_proxy_auth: bool = False,
     ) -> None:
         from hackbot.core.notify import dispatch_webhooks
         from hackbot.gateway.server import RateAndWafGuard
@@ -811,6 +812,7 @@ class WebScopeProxy:
         self.cfg = cfg
         self.target_id = target_id
         self.run_id = run_id
+        self.require_proxy_auth = bool(require_proxy_auth)
         self.host = host
         self.requested_port = port
         self.allow_local_fixture_scope = allow_local_fixture_scope
@@ -1593,6 +1595,31 @@ class WebScopeProxy:
         except Exception:
             pass
 
+    def _count_running_web_hunters(self) -> int:
+        try:
+            row = self.store.conn.execute(
+                "SELECT COUNT(*) AS c FROM runs WHERE target_id = ? AND status = 'running' "
+                "AND role IN ('cartographer', 'web_broad', 'web_deep', 'chainer')",
+                (self.target_id,),
+            ).fetchone()
+            return int(row["c"]) if row is not None else 0
+        except Exception:
+            return 0
+
+    def _should_challenge_connect_auth(self, connect_headers: list[tuple[str, str]]) -> bool:
+        """Issue RFC 9110 `407 Proxy-Authenticate: Basic` on unauthenticated `CONNECT` when run attribution requires it.
+
+        Browsers (Chromium/`agent-browser`) never send `Proxy-Authorization` preemptively on `CONNECT` until challenged
+        with `407`. Challenging only when `require_proxy_auth=True` or when `>= 2` concurrent web hunters are active
+        (so `_resolve_request_run_id` cannot disambiguate a single run) preserves zero-auth Stage 0 / host tools while
+        giving multi-hunter Chromium sessions exact per-run attribution.
+        """
+        if self.require_proxy_auth:
+            return True
+        if self._count_running_web_hunters() >= 2:
+            return True
+        return False
+
     def _resolve_request_run_id(self, incoming: list[tuple[str, str]]) -> str | None:
         for k, v in incoming:
             if k.lower() == "x-hb-run-id":
@@ -1794,7 +1821,10 @@ class WebScopeProxy:
                     407,
                     "Proxy Authentication Required",
                     {"ok": False, "error": auth_err},
-                    extra_headers={"X-HB-Proxy-Error": str(auth_err)},
+                    extra_headers={
+                        "Proxy-Authenticate": 'Basic realm="hackbot"',
+                        "X-HB-Proxy-Error": str(auth_err),
+                    },
                 )
             )
             await writer.drain()
@@ -2242,7 +2272,10 @@ class WebScopeProxy:
                     407,
                     "Proxy Authentication Required",
                     {"ok": False, "error": auth_err, "url": url},
-                    extra_headers={"X-HB-Proxy-Error": str(auth_err)},
+                    extra_headers={
+                        "Proxy-Authenticate": 'Basic realm="hackbot"',
+                        "X-HB-Proxy-Error": str(auth_err),
+                    },
                 )
             )
             await writer.drain()
@@ -2555,7 +2588,24 @@ class WebScopeProxy:
                     407,
                     "Proxy Authentication Required",
                     {"ok": False, "error": auth_err},
-                    extra_headers={"X-HB-Proxy-Error": str(auth_err)},
+                    extra_headers={
+                        "Proxy-Authenticate": 'Basic realm="hackbot"',
+                        "X-HB-Proxy-Error": str(auth_err),
+                    },
+                )
+            )
+            await writer.drain()
+            return
+        if tunnel_run_id is None and self._should_challenge_connect_auth(connect_headers or []):
+            writer.write(
+                _build_json_response(
+                    407,
+                    "Proxy Authentication Required",
+                    {"ok": False, "error": "proxy_auth_required: authenticate CONNECT with run_id:cap_token"},
+                    extra_headers={
+                        "Proxy-Authenticate": 'Basic realm="hackbot"',
+                        "X-HB-Proxy-Error": "proxy_auth_required",
+                    },
                 )
             )
             await writer.drain()

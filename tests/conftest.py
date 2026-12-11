@@ -1,15 +1,34 @@
 from __future__ import annotations
 
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Iterator
 
 import pytest
+from _pytest.tmpdir import TempPathFactory
 
 from hackbot.core.config import HackbotConfig, set_config
 from hackbot.core.models import Program, Target
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_scope_hash, utc_now_iso
-from tests.virtual_pacing import pytest_configure, pytest_terminal_summary  # noqa: F401  (suite hooks)
+from tests.virtual_pacing import pytest_configure as _virtual_pacing_configure
+from tests.virtual_pacing import pytest_terminal_summary  # noqa: F401  (suite hooks)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Keep AF_UNIX socket paths under Linux's 108-byte `sun_path` cap even under long `TMPDIR` prefixes."""
+    _virtual_pacing_configure(config)
+    if (
+        not getattr(config.option, "basetemp", None)
+        and not hasattr(config, "workerinput")
+        and len(tempfile.gettempdir()) > 20
+        and Path("/tmp").is_dir()
+    ):
+        short_base = tempfile.mkdtemp(prefix="hbpt-", dir="/tmp")
+        config.option.basetemp = short_base
+        config._tmp_path_factory = TempPathFactory.from_config(config, _ispytest=True)
+        config.add_cleanup(lambda: shutil.rmtree(short_base, ignore_errors=True))
 
 
 def _cfg_in(root: Path) -> HackbotConfig:
