@@ -441,8 +441,28 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             configured_actors.add(ap)
     expected_actors = configured_actors | ({"unauth"} if probed_hosts else set())
 
+    # Route groups already probed by a live hunter (actor != 'recon') where EVERY reliable
+    # non-OPTIONS/HEAD probe returned 404 (no 2xx/3xx/401/403/405/422/429/5xx) are confirmed
+    # absent — exclude them from untouched_groups so Stop gates never loop on dead 404 routes.
+    non_recon_statuses_by_group: dict[str, set[int]] = {}
+    for obs in store.conn.execute(
+        """
+        SELECT path_shape, status FROM observations
+        WHERE target_id = ? AND unreliable = 0
+          AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
+          AND LOWER(COALESCE(actor_profile, '')) != 'recon'
+        """,
+        (target_id,),
+    ).fetchall():
+        path = str(obs["path_shape"] or "")
+        if _is_meaningful_route(path):
+            non_recon_statuses_by_group.setdefault(_route_group(path), set()).add(int(obs["status"] or 0))
+    dead_404_groups = {
+        grp for grp, statuses in non_recon_statuses_by_group.items() if statuses == {404}
+    } - probed_groups
+
     untouched_hosts = sorted(discovered_hosts - probed_hosts)
-    untouched_groups = sorted(discovered_groups - probed_groups)
+    untouched_groups = sorted(discovered_groups - probed_groups - dead_404_groups)
     untouched_actors = sorted(expected_actors - probed_actors)
     untouched_route_actors: list[str] = []
     for grp in sorted(probed_groups):

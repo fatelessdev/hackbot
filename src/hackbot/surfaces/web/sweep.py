@@ -752,6 +752,11 @@ class ParameterSweeper:
             else:
                 # Fail closed: require either a verified cross-actor canary leak or a confirmed read-back diff.
                 out["cross_tenant_write"] = bool(canary_signals) or (is_write_2xx and bool(readback_changed))
+            if is_write_2xx and not silent_noop and not out["cross_tenant_write"]:
+                out["self_mutated_warning"] = (
+                    f"HTTP {status} {base_method.upper()} sent as {as_actor!r} succeeded with no cross-tenant "
+                    f"impact on {from_actor!r} — the server may have modified {as_actor!r}'s own record."
+                )
         return out
 
     # --------------------------------------------------------- v8 soft404

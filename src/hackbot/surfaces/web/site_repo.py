@@ -227,11 +227,14 @@ def materialize_site_repo(
     flows_by_ep: dict[str, list[dict[str, Any]]] = {}
     for obs in store.list_observations(target_id, limit=500):
         ep = f"{obs['method']} {obs['path_shape']}"
+        st = int(obs["status"] or 0)
         routes_set = set(routes)
-        if obs["path_shape"] and obs["path_shape"] not in routes_set:
+        # Never promote confirmed-absent 404/0/5xx probe paths into discovered routes (prevents permanent
+        # untouched-route churn in coverage gates and surface dossiers).
+        if obs["path_shape"] and obs["path_shape"] not in routes_set and ((200 <= st < 400) or st in (401, 403, 405, 422)):
             routes.append(str(obs["path_shape"]))
         flows_by_ep.setdefault(ep, []).append(
-            {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": int(obs["status"]), "host": str(obs["host"])}
+            {"flow_id": str(obs["flow_id"]), "actor": str(obs["actor_profile"]), "status": st, "host": str(obs["host"])}
         )
     routes = sorted(set(routes))
     if routes:

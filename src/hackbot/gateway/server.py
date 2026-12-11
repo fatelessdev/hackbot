@@ -1795,6 +1795,15 @@ class GatewayHandler(V7Ops):
             for rep in self.store.list_oracle_replays(tid, cand_id=cid):
                 allowed.add(str(rep["parent_flow_id"]))
                 allowed.add(str(rep["replay_flow_id"]))
+            # Host-only evidence-pack flow allowlist (written by host `pipeline.py` under `<var_dir>/candidates/`):
+            # lets `final_gate` inspect flows the host itself surfaced in `evidence-<cid>.json` without ever
+            # trusting agent-writable files inside `notes/final_gate/`.
+            pack_allow = self.config.var_dir / "candidates" / f"{tid}-cand-{cid}-pack-flows.json"
+            if pack_allow.is_file():
+                for fid in safe_json_loads(pack_allow.read_text(encoding="utf-8", errors="replace"), []) or []:
+                    s = str(fid).strip()
+                    if s:
+                        allowed.add(s)
         for rep in self.store.list_oracle_replays(tid, run_id=rid):
             allowed.add(str(rep["parent_flow_id"]))
             allowed.add(str(rep["replay_flow_id"]))
@@ -2881,6 +2890,8 @@ def list_obs_flows(
         if header_fn or body_fn:
             out["bodies_scanned"] = scanned_bodies
             out["scanned_truncated"] = scanned_truncated
+            out["fts_used"] = fts_candidates is not None
+            out["fts_candidate_count"] = len(fts_candidates) if fts_candidates is not None else None
         return out
 
     total = len(matched)
@@ -2896,5 +2907,7 @@ def list_obs_flows(
     if header_fn or body_fn:
         out["bodies_scanned"] = scanned_bodies
         out["scanned_truncated"] = scanned_truncated
+        out["fts_used"] = fts_candidates is not None
+        out["fts_candidate_count"] = len(fts_candidates) if fts_candidates is not None else None
     return out
 

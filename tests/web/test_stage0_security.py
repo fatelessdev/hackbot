@@ -109,7 +109,7 @@ def test_wrap_offline_argv_supports_rw_binds_after_ro_binds(tmp_path: Path) -> N
 
     argv_rw, env_rw = hostexec.wrap_offline_argv(
         cfg,
-        ["/opt/hb-tools/bin/wakaru", "unpacker", js_dir, "--output", out_dir],
+        ["/opt/hb-tools/bin/wakaru", "--unpack", "--force", js_dir, "--output", out_dir],
         ro_binds=[(js_dir, js_dir)],
         rw_binds=[(out_dir, out_dir)],
     )
@@ -126,7 +126,7 @@ def test_wrap_offline_argv_supports_rw_binds_after_ro_binds(tmp_path: Path) -> N
 def test_wrap_offline_argv_binds_custom_tool_outside_hb_tools(tmp_path: Path) -> None:
     cfg = HackbotConfig(data_dir=tmp_path / "data", var_dir=tmp_path / "var", work_dir=tmp_path / "work")
     custom = str(tmp_path / "home" / ".local" / "bin" / "wakaru")
-    argv, _env = hostexec.wrap_offline_argv(cfg, [custom, "unpacker", "x"])
+    argv, _env = hostexec.wrap_offline_argv(cfg, [custom, "--unpack", "x"])
     assert any(argv[i : i + 3] == ["--ro-bind-try", custom, custom] for i in range(len(argv) - 2))
     sys_argv, _ = hostexec.wrap_offline_argv(cfg, ["/usr/bin/wasm-decompile", "x"])
     assert "/usr/bin/wasm-decompile" not in sys_argv[: sys_argv.index("--")]

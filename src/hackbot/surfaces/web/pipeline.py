@@ -475,11 +475,41 @@ def _build_final_gate_evidence_pack(
 
     # Full-entity evidence-pack selection & value-lineage: surface OTHER target flows touching the same object IDs
     # so final_gate sees creation/write/read history across the whole entity (never blind to uncited flows).
+    # Always inspect provenance-linked `actor_objects.read_verify_flow_id` rows first so read-back disclosures
+    # are never truncated out by the 1,200-row chronological scan cap.
     related_entity_flows: list[dict[str, Any]] = []
     value_lineage: dict[str, list[dict[str, Any]]] = {}
     tracked_objs = sorted(cand_objs)[:12]
     if tracked_objs:
-        all_obs = store.conn.execute(
+        placeholders = ",".join("?" for _ in tracked_objs)
+        prov_fids = [
+            str(r["read_verify_flow_id"])
+            for r in store.conn.execute(
+                f"SELECT DISTINCT read_verify_flow_id FROM actor_objects "
+                f"WHERE target_id = ? AND value IN ({placeholders}) AND read_verify_flow_id IS NOT NULL",
+                (target_id, *tracked_objs),
+            ).fetchall()
+            if r["read_verify_flow_id"]
+        ]
+        prioritized_obs: list[sqlite3.Row] = []
+        seen_obs_fids: set[str] = set()
+        if prov_fids:
+            pf_ph = ",".join("?" for _ in prov_fids)
+            for prow in store.conn.execute(
+                f"""
+                SELECT flow_id, ts, actor_profile, method, host, path_shape, status, flow_file_ref
+                FROM observations
+                WHERE target_id = ? AND flow_id IN ({pf_ph})
+                ORDER BY ts ASC
+                """,
+                (target_id, *prov_fids),
+            ).fetchall():
+                pfid = str(prow["flow_id"])
+                if pfid not in seen_obs_fids:
+                    seen_obs_fids.add(pfid)
+                    prioritized_obs.append(prow)
+        all_obs = list(prioritized_obs)
+        for row in store.conn.execute(
             """
             SELECT flow_id, ts, actor_profile, method, host, path_shape, status, flow_file_ref
             FROM observations
@@ -488,7 +518,11 @@ def _build_final_gate_evidence_pack(
             LIMIT 1200
             """,
             (target_id,),
-        ).fetchall()
+        ).fetchall():
+            rfid = str(row["flow_id"])
+            if rfid not in seen_obs_fids:
+                seen_obs_fids.add(rfid)
+                all_obs.append(row)
         for row in all_obs:
             if len(related_entity_flows) >= 25 and all(len(value_lineage.get(oid, ())) >= 12 for oid in tracked_objs):
                 break
@@ -643,6 +677,23 @@ def _build_final_gate_evidence_pack(
         json.dumps(pack, indent=2, ensure_ascii=True) + "\n",
         encoding="utf-8",
     )
+    # Persist host-only allowlist of evidence-pack related/lineage flow IDs under `<var_dir>/candidates/`
+    # (never writable by sandboxed agents) so `GatewayHandler._judge_allowed_flows` allows `hb obs get`
+    # on every flow the host itself surfaced in `evidence-<cid>.json`.
+    pack_flow_ids: set[str] = {str(item["flow_id"]) for item in related_entity_flows if item.get("flow_id")}
+    for ev_list in value_lineage.values():
+        for ev in ev_list:
+            if ev.get("flow_id"):
+                pack_flow_ids.add(str(ev["flow_id"]))
+    if pack_flow_ids:
+        host_cand_dir = store.config.var_dir / "candidates"
+        host_cand_dir.mkdir(parents=True, exist_ok=True)
+        safe_write_text(
+            host_cand_dir,
+            host_cand_dir / f"{target_id}-cand-{cid}-pack-flows.json",
+            json.dumps(sorted(pack_flow_ids), ensure_ascii=True) + "\n",
+            encoding="utf-8",
+        )
     return pack_path, overlaps
 
 
@@ -710,7 +761,7 @@ def prepare_final_gate_candidate(
     prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
     return (
         f"{prefix}: `{cand['title']}`. Draft report is at `{rep_file}`.{extra_str} "
-        f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} <real|false_positive|uncertain> <severity> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= 5` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
+        f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} --stance <real|drop|unsure> --severity <none|low|medium|high|critical> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= 5` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
         f"Verify strictly from raw gateway flows: (1) distinct non-duplicate root cause (check `overlapping_candidates` shared locations/flows/objects and `related_entity_flows`/`value_lineage`), (2) proof vs negative control (zero overlap), (3) observed-impact CVSS 3.1 (`hb cvss` is authoritative — copy its exact score verbatim, never hand-compute; bind every non-None `C`/`I`/`A`/`S:C` metric to a specific observed `flow_id` in your verdict reason), (4) `hb report lint {rep_file}` clean (zero leaked paths/tokens, zero truncated hex ellipses, coherent CVSS score & Severity). "
         f"Stay focused on this candidate (`<= 12` tool calls): if borderline, under-evidenced, or lacking demonstrated impact, record `--file hold --hold-reason \"...\"` immediately instead of chasing unrelated endpoints. "
         f"Write `{fg_notes}/verdict-{cid}.md` with YAML frontmatter "
