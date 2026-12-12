@@ -72,8 +72,6 @@ MASS_CREATE_WINDOW_SECONDS = 240.0
 MASS_CREATE_MIN_201S = 25
 MASS_CREATE_MIN_TOTAL = 35
 MASS_CREATE_MIN_RATIO = 0.70
-SOFT_404_SPRAY_MIN_COUNT = 40
-SOFT_404_SPRAY_MIN_RATIO = 0.70
 
 CHECKPOINT_MIN_ELAPSED_SECONDS = 900.0
 CHECKPOINT_MIN_OBS = 150
@@ -664,7 +662,8 @@ def evaluate_web_hunter_steer(
 
     # ------------------------------------------------------------------ Fixation lane guards
     steer_count = int(state.get("steer_count") or 0)
-    if steer_count >= MAX_WATCHDOG_STEERS_PER_RUN:
+    max_steers = max(MAX_WATCHDOG_STEERS_PER_RUN, int(round(budget_min / 15.0))) if budget_min is not None else MAX_WATCHDOG_STEERS_PER_RUN
+    if steer_count >= max_steers:
         return None
     last_steer_ts = float(state.get("last_steer_ts") or 0.0)
     if last_steer_ts and (now - last_steer_ts) < STEER_COOLDOWN_SECONDS:

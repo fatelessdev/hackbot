@@ -2290,6 +2290,17 @@ class GatewayHandler(V7Ops):
                 if proxy_mod.proxy_state_path(self.config, tid).is_file():
                     oracle_mod = _surface_module("web", "oracle")
                     obs = self.store.get_observation(flow)
+                    parent_method = str(obs["method"] or "GET").upper() if obs is not None else "GET"
+                    if parent_method not in ("GET", "HEAD", "OPTIONS"):
+                        out_fact["oracle_check"] = {
+                            "ok": True,
+                            "skipped": True,
+                            "refuted": False,
+                            "reason": "mutating_method_not_auto_replayed",
+                            "method": parent_method,
+                            "flow_id": flow,
+                        }
+                        return out_fact
                     parent_actor = str(obs["actor_profile"]) if obs is not None else "direct"
                     swap_actor: str | None = None
                     if parent_actor not in ("unauth", "direct"):
@@ -2990,7 +3001,7 @@ def list_obs_flows(
     scoped_flows: set[str] | None = None,
     flow_reader: Callable[[Any], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
-    """List/search observations for *tid* with FTS5-backed `--header-grep` and `--body-grep` (no 1,500 cap)."""
+    """List/search observations for *tid* with FTS5-backed `--header-grep` and `--body-grep` (bounded to `_OBS_MAX_BODY_SCANS` = 1,500 scanned candidates per call)."""
     limit = max(1, min(int(payload.get("limit", 50)), 200))
     offset = max(0, int(payload.get("offset", 0)))
     flt = str(payload.get("filter") or "").strip()

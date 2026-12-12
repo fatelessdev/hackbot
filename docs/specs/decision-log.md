@@ -1936,6 +1936,25 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q` (including new Turn-81 rate/burst/static-bucket/AIMD/4-path tests in `tests/web/test_gen7_tarnbuckle_turn80_upgrades.py`) + `evals/bbarena-ctf/test_harness.py` pass with `0` failures; `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any regression in strict `<= 0.5 RPS` burst clamping, static assets bypassing `waf_frozen`, false 15-min freeze on 2 plain `429` endpoints, or failure to freeze on WAF challenge signatures or `>= 4` `429` paths.
 
+## Turn 82 — Gen 8 Gablewrick (`d53621e0`) Generalizable Safety & Signal Fixes + Permanent Post-Eval Audit Protocol
+
+- **Primary Evidence (`evals/bbarena-ctf/archive/gen8-v8-turn81/gablewrick-var04-solo-deepseek-v4.1-flash-20261212-144158`):** 4-agent parallel Claude Haiku 5.5 (`high`) forensic audit cross-checked directly against `src/hackbot/` and SQLite. Promoted run from `gen7-v8-stitch/` into `gen8-v8-turn81/`.
+- **Real-World Generalizability Filter Applied (Zero CTF Overfitting):**
+  - **Shipped (generalizes across all real-world bug bounties):**
+    1. **P0 — `oracle_replay` read-only method & self-lockout guard (`surfaces/web/oracle.py`, `gateway/server.py`):** Automatic `ruled_out` (`closure_check=True`) replays now execute strictly on safe read-only methods (`GET`, `HEAD`, `OPTIONS`) and skip session-destruction/self-lockout paths (`DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS`, `*/sessions/current*`), preventing live state deletion or session revocation (`orep_01M9MXNRS6ZWFT93GP01SWB4P6` had auto-replayed `DELETE /api/v1/sessions/current` as `user_a` -> `204`).
+    2. **P2 — `oracle_replay` self-scoped collection refutation fix (`surfaces/web/oracle.py`):** Already-`2xx` sibling-actor swaps only refute when the URL/query addresses a specific resource ID (`_url_targets_specific_object`) and returns identical owner data — stopping false `refuted=1` on tenant-scoped listings like `GET /api/v1/certificates` or `/me`.
+    3. **P2 — `parser-diff` `415 -> 201` on `ct_switch_json` false positive (`surfaces/web/sweep.py`):** Excluded `(b1_status == 415 and mut.get("encoding") == "json")` from `status_bypass`/`redirect_bypass` so JSON-only APIs rejecting form-encoding (`415`) and accepting JSON (`201`) aren't misreported as bypasses.
+    4. **P2 — `UNKEYED_HEADER_REFLECTED` cache false positive (`surfaces/web/ops.py`):** Treated explicit non-cached status headers (`cf-cache-status: DYNAMIC`, `BYPASS`, `PRIVATE`, `NO-CACHE`) as non-cacheable in `_is_cacheable_response()`, and tightened passive unkeyed reflection to `len(val) >= 6` with non-word-interior boundary matching (`(?<![A-Za-z0-9_])`).
+    5. **P2 — Stage-0 Browser A error visibility (`surfaces/web/stage0.py`):** Logged `res.get("error")` to `unknowns[]` and a `stage0_browser_error` event whenever `broker.run_action()` returns `ok: False`.
+    6. **P2 — Credential hygiene in session hints (`surfaces/web/driver.py`):** Updated dossier & proxy prompt hints to prefer `hb session import <actor> --from-flow <flow_id>` / `--cookies-stdin` over passing raw cookies on CLI argv.
+    7. **P1/P2 + Adjacent — Watchdog multi-hour steer budget & duplicate-constant cleanup (`surfaces/web/watchdog.py`):** Removed duplicate `SOFT_404_SPRAY_MIN_COUNT`/`SOFT_404_SPRAY_MIN_RATIO` definitions and scaled per-run steer cap cleanly with `budget_min` (`max(6, round(budget_min / 15))`) so 240-min real-world hunts don't lose watchdog protection after hour 1.
+    8. **P3 — Eval archive & docstring parity (`evals/bbarena-ctf/run_ctf.py`, `gateway/server.py`):** Archived `var/events.jsonl` into `dbs/events.jsonl` (`0o600`) and aligned `list_obs_flows` docstring with `_OBS_MAX_BODY_SCANS = 1500`.
+    9. **Permanent Post-Eval Audit Protocol (`docs/specs/eval-audit-protocol.md`, `AGENTS.md` §5):** Codified the 4-Haiku fan-out, direct source cross-check, previous-turn fix survival table, and strict real-world generalizability filter.
+  - **Explicitly Rejected (CTF Overfitting):** Kept `coverage.py` `MAX_ZERO_PROGRESS_STOPS = 1` (preventing wasted token burn on genuinely hardened real apps), kept `unfiled_advisory` gated on `cands_count == 0`, and added zero target-specific `X-Estate-Peer` rules.
+- **External Check — PASS:**
+  - **PASS:** Full `pytest -p no:cacheprovider -q` (including Turn-82 regression tests in `tests/web/test_gen7_tarnbuckle_turn80_upgrades.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`) + `evals/bbarena-ctf/test_harness.py` pass with `0` failures; `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
+  - **FAIL:** Any automatic `ruled_out` replay sending `DELETE`/`POST`/`PUT`/`PATCH`, false `refuted=1` on self-scoped `GET /certificates`, `415 -> 201` JSON retry flagged as `status_bypass`, or `cf-cache-status: DYNAMIC` + 4-char substring emitting `UNKEYED_HEADER_REFLECTED`.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

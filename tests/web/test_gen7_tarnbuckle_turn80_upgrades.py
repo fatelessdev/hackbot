@@ -1039,3 +1039,188 @@ def test_turn81_no_vpn_rps_defaults_burst_static_bucket_and_aimd(
     assert e_guard.frozen_remaining("burst.example.com") > 0.0
     e_guard.unfreeze("burst.example.com")
     assert e_guard.aimd_multiplier("burst.example.com") == pytest.approx(1.0)
+
+
+def test_turn82_oracle_readonly_guard_collection_refutation_parser_415_cache_dynamic_and_watchdog_budget(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hackbot.core.util import sha256_text
+    from hackbot.runtime import hq
+    from hackbot.surfaces.web import oracle as web_oracle
+
+    # 1. P0: Automatic ruled_out oracle_replay MUST skip mutating methods (DELETE/POST/PUT/PATCH) and self-lockout paths
+    tid = hq.add_web_target(store, tmp_cfg, handle="t82-app", urls=["https://app.example.com/"])["target"]
+    store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={}, status="valid")
+    store.save_session(tid, "user_b", cookies={"sid": "b"}, headers={}, status="valid")
+
+    def _seed_local_flow(flow_id: str, method: str, url: str, path_shape: str, actor: str, status: int, body: str) -> None:
+        fpath = tmp_path / f"{flow_id}.json.gz"
+        with gzip.open(fpath, "wt", encoding="utf-8") as gz:
+            json.dump(
+                {
+                    "flow_id": flow_id,
+                    "method": method,
+                    "url": url,
+                    "actor": actor,
+                    "request_headers": {"Cookie": "sid=b"},
+                    "request_body": "",
+                    "status": status,
+                    "response_headers": {"Content-Type": "application/json"},
+                    "response_body": body,
+                },
+                gz,
+            )
+        store.insert_observation(
+            Observation(
+                flow_id=flow_id,
+                target_id=tid,
+                ts="2026-12-12T10:00:00Z",
+                actor_profile=actor,
+                method=method,
+                host="app.example.com",
+                path_shape=path_shape,
+                status=status,
+                content_type="application/json",
+                body_len=len(body),
+                body_hash=sha256_text(body),
+                scope_status="in_scope",
+                flow_file_ref=str(fpath),
+            )
+        )
+
+    _seed_local_flow("flow_del_sess", "DELETE", "https://app.example.com/api/v1/sessions/current", "/api/v1/sessions/current", "user_b", 204, "")
+    _seed_local_flow("flow_get_logout", "GET", "https://app.example.com/logout", "/logout", "user_b", 200, '{"ok":true}')
+
+    verifier = web_oracle.OracleVerifier(store, tmp_cfg, allow_local_fixture_scope=True)
+    res_del = verifier.replay(tid, {"flow_id": "flow_del_sess", "actor": "user_a"}, closure_check=True)
+    assert res_del["ok"] is True and res_del["skipped"] is True and res_del["reason"] == "mutating_method_not_auto_replayed"
+    assert res_del["refuted"] is False
+
+    res_logout = verifier.replay(tid, {"flow_id": "flow_get_logout", "actor": "user_a"}, closure_check=True)
+    assert res_logout["ok"] is True and res_logout["skipped"] is True and res_logout["reason"] == "self_lockout_path_not_auto_replayed"
+
+    # GatewayHandler._op_fact skips mutating parent flows without invoking OracleVerifier
+    pstate = web_proxy.proxy_state_path(tmp_cfg, tid)
+    pstate.parent.mkdir(parents=True, exist_ok=True)
+    pstate.write_text('{"proxy_url":"http://127.0.0.1:9"}', encoding="utf-8")
+    tok = seed_run(store, run_id="run_t82_del", target_id=tid, role="web_deep")
+    gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
+    called_oracle: list[int] = []
+    monkeypatch.setattr(web_oracle.OracleVerifier, "replay", lambda *a, **k: called_oracle.append(1) or {"ok": True})
+    fres = gw.handle_rpc(
+        {
+            "token": tok,
+            "op": "fact",
+            "action": "add",
+            "fact_kind": "ruled_out",
+            "summary": "Cross-user session revocation ruled out on DELETE /api/v1/sessions/current",
+            "proof_flow_id": "flow_del_sess",
+        }
+    )
+    assert fres["ok"] is True
+    assert fres["oracle_check"]["skipped"] is True
+    assert fres["oracle_check"]["reason"] == "mutating_method_not_auto_replayed"
+    assert called_oracle == []
+
+    # 2. P2: _url_targets_specific_object distinguishes self-scoped collections vs specific object IDs
+    assert web_oracle._url_targets_specific_object("https://app.example.com/api/v1/certificates", "/api/v1/certificates") is False
+    assert web_oracle._url_targets_specific_object("https://app.example.com/api/v1/me", "/api/v1/me") is False
+    assert web_oracle._url_targets_specific_object("https://app.example.com/api/v1/certificates/crt_abc12345", "/api/v1/certificates/:id") is True
+    assert web_oracle._url_targets_specific_object("https://app.example.com/api/v1/items?account_id=acct_999", "/api/v1/items") is True
+
+    # 3. P2: parser-diff MUST NOT label 415 form baseline -> 201 JSON retry as status_bypass
+    def _json_only_api(actor: str, method: str, url: str, body: Any, headers: dict[str, str] | None = None) -> dict[str, Any]:
+        ct = next((str(v).lower() for k, v in (headers or {}).items() if str(k).lower() == "content-type"), "")
+        if "application/json" in ct:
+            return {"ok": True, "status": 201, "flow_id": "flow_json_201", "headers": {"Content-Type": "application/json"}, "body": '{"id":"acct_1"}'}
+        return {"ok": True, "status": 415, "flow_id": "flow_form_415", "headers": {"Content-Type": "application/json"}, "body": '{"error":"unsupported_media_type"}'}
+
+    pdiff = web_sweep.ParameterSweeper(store).parser_diff(
+        tid,
+        "https://app.example.com/api/v1/accounts",
+        _json_only_api,
+        method="POST",
+        actor="unauth",
+        body="email=a@example.com&password=secret",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert pdiff["ok"] is True
+    assert not any(f.get("classification") == "status_bypass" for f in pdiff.get("findings") or [])
+
+    # 4. P2: cf-cache-status: DYNAMIC is NOT cacheable, and 4-char substring inside peer_not_enrolled does NOT emit UNKEYED
+    sigs_dyn = web_ops.compute_cache_signals(
+        actor="unauth",
+        method="GET",
+        url="https://estate.example.com/configuration",
+        req_headers={"X-Estate-Peer": "peer"},
+        status=403,
+        resp_headers={"CF-Cache-Status": "DYNAMIC", "Content-Type": "application/json"},
+        resp_body='{"error":"peer_not_enrolled"}',
+    )
+    assert sigs_dyn == []
+
+    sigs_short = web_ops.compute_cache_signals(
+        actor="unauth",
+        method="GET",
+        url="https://estate.example.com/configuration",
+        req_headers={"X-Estate-Peer": "peer"},
+        status=200,
+        resp_headers={"CF-Cache-Status": "MISS", "Content-Type": "application/json"},
+        resp_body='{"error":"peer_not_enrolled"}',
+    )
+    assert sigs_short == []
+
+    sigs_real = web_ops.compute_cache_signals(
+        actor="unauth",
+        method="GET",
+        url="https://app.example.com/page",
+        req_headers={"X-Forwarded-Host": "evil-canary.invalid"},
+        status=200,
+        resp_headers={"CF-Cache-Status": "MISS", "Content-Type": "text/html"},
+        resp_body='<a href="https://evil-canary.invalid/x">hi</a>',
+    )
+    assert "UNKEYED_HEADER_REFLECTED:x-forwarded-host" in sigs_real
+
+    # 5. P2: Surface dossier prefers --from-flow / --cookies-stdin over argv --cookies-json
+    tid_empty = hq.add_web_target(store, tmp_cfg, handle="t82-empty", urls=["https://empty.example.com/"])["target"]
+    shared_dir = Path(str(store.get_target(tid_empty)["shared_folder"]))
+    dossier_txt = web_driver.compile_surface_dossier(store, tid_empty, shared_dir).read_text(encoding="utf-8")
+    assert "--from-flow" in dossier_txt and "--cookies-stdin" in dossier_txt
+    assert "--cookies-json" not in dossier_txt
+
+    # 6. P1/P2: Watchdog scales steer budget for 240-min real-world hunts (fires at steer_count=6, blocked at budget_min=60)
+    tid_wd = hq.add_web_target(store, tmp_cfg, handle="t82-wd", urls=["https://wd.example.com/"])["target"]
+    seed_run(store, run_id="run_t82_wd", target_id=tid_wd, role="web_deep")
+    for i in range(45):
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_wd403_{i}",
+                target_id=tid_wd,
+                ts=f"2026-12-12T10:00:{i % 60:02d}Z",
+                actor_profile="user_a",
+                method="GET",
+                host="wd.example.com",
+                path_shape="/gated",
+                status=403,
+                content_type="application/json",
+                body_len=18,
+                body_hash=sha256_text('{"error":"denied"}'),
+                scope_status="in_scope",
+                flow_file_ref=str(tmp_path / "dummy.json.gz"),
+                run_id="run_t82_wd",
+            )
+        )
+    run_row = dict(store.get_run("run_t82_wd") or {})
+    run_row["started_at"] = "2026-12-12T09:50:00Z"
+    from hackbot.core.util import parse_iso_ts
+    now_ts = parse_iso_ts("2026-12-12T10:01:00Z").timestamp()
+    cfg_60 = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir, max_hunt_minutes=60)
+    res_60 = web_watchdog.evaluate_web_hunter_steer(
+        store, cfg_60, run_row, now=now_ts, state={"steer_count": 6, "last_steer_ts": 0.0}
+    )
+    assert res_60 is None
+    cfg_240 = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir, max_hunt_minutes=240)
+    res_240 = web_watchdog.evaluate_web_hunter_steer(
+        store, cfg_240, run_row, now=now_ts, state={"steer_count": 6, "last_steer_ts": 0.0}
+    )
+    assert res_240 is not None and res_240[0] in ("static_gate_fixation", "blind_403_spray")

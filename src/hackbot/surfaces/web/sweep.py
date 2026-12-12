@@ -1702,9 +1702,20 @@ class ParameterSweeper:
             m_units = extract_semantic_units(m_body, m_ct)
 
             classification: str | None = None
-            if b1_status in (400, 401, 403, 404, 415, 422) and 200 <= m_status < 300 and not m_noop and not m_json_err:
+            is_expected_json_415_recovery = b1_status == 415 and mut.get("encoding") == "json"
+            if (
+                b1_status in (400, 401, 403, 404, 415, 422)
+                and not is_expected_json_415_recovery
+                and 200 <= m_status < 300
+                and not m_noop
+                and not m_json_err
+            ):
                 classification = "status_bypass"
-            elif b1_status in (400, 401, 403, 404, 415, 422) and m_status in (301, 302, 303, 307, 308):
+            elif (
+                b1_status in (400, 401, 403, 404, 415, 422)
+                and not is_expected_json_415_recovery
+                and m_status in (301, 302, 303, 307, 308)
+            ):
                 loc = _resp_header(reply, "location").lower()
                 if loc and not any(tok in loc for tok in ("/login", "/signin", "/auth")):
                     classification = "redirect_bypass"

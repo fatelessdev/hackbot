@@ -87,6 +87,7 @@ _CACHE_STATUS_HEADERS: tuple[str, ...] = (
     "fastly-cache-status",
 )
 _CACHE_HIT_RE = re.compile(r"(?:^|[^a-z0-9])(?:hit|revalidated|tcp_hit|mem_hit|refresh_hit)(?:$|[^a-z0-9])", re.I)
+_CACHE_NON_CACHEABLE_RE = re.compile(r"(?:^|[^a-z0-9])(?:dynamic|bypass|private|no-cache)(?:$|[^a-z0-9])", re.I)
 _STATIC_EXT_RE = re.compile(
     r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip|wasm)(?:$)",
     re.I,
@@ -828,6 +829,11 @@ def _is_cacheable_response(resp_headers: dict[str, Any]) -> tuple[bool, bool]:
     if is_hit:
         return True, True
 
+    for hname in _CACHE_STATUS_HEADERS:
+        hv = _hdr_lookup(resp_headers, hname)
+        if hv and _CACHE_NON_CACHEABLE_RE.search(hv):
+            return False, False
+
     if has_caching_evidence(resp_headers):
         return True, False
     if "public" in cc:
@@ -898,7 +904,7 @@ def compute_cache_signals(
                 if not hdr_low.startswith("x-") or hdr_low in _IGNORED_UNKEYED_HEADERS:
                     continue
             val = str(rv or "").strip()
-            if len(val) < 4:
+            if len(val) < 6:
                 continue
             val_low = val.lower()
             if val_low == req_host:
@@ -908,7 +914,8 @@ def compute_cache_signals(
                 if req_scheme and val_low != req_scheme and loc.lower().startswith(f"{val_low}://"):
                     reflected = True
             elif val_low not in _TRIVIAL_REFLECT_VALUES:
-                if (loc and val in loc) or (body_sample and val in body_sample):
+                boundary_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(val)}(?![A-Za-z0-9_])")
+                if (loc and boundary_re.search(loc)) or (body_sample and boundary_re.search(body_sample)):
                     reflected = True
             if reflected:
                 tag = f"UNKEYED_HEADER_REFLECTED:{hdr_low}"

@@ -8,6 +8,7 @@ headers, shared host RPS/WAF cooldowns, and immutable `X-HB-Flow-Id` recording).
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import gzip
 import json
 import re
@@ -21,9 +22,9 @@ import httpx
 from hackbot.core.config import MAX_REPLAYS_PER_DOCKET
 from hackbot.core.redact import redact_body_text
 from hackbot.core.store import validate_actor_profile
-from hackbot.core.util import new_ulid, safe_json_dumps, safe_json_loads, sha256_text, utc_now_iso
+from hackbot.core.util import PATH_PLACEHOLDERS, new_ulid, safe_json_dumps, safe_json_loads, sha256_text, utc_now_iso
 from hackbot.surfaces.web.proxy import proxy_state_path, validate_proxy_ca_bundle, validate_proxy_url
-from hackbot.surfaces.web.scope import ScopeChecker
+from hackbot.surfaces.web.scope import DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS, ScopeChecker, _normal_path
 
 if TYPE_CHECKING:
     from hackbot.core.config import HackbotConfig
@@ -37,6 +38,39 @@ _AUTH_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _FORBIDDEN_OVERRIDE_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "proxy-authorization", "x-hb-run-id"})
+_SAFE_AUTO_REPLAY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+_ORACLE_LOCKOUT_PATTERNS: tuple[str, ...] = (
+    *DEFAULT_PROTECTED_SELF_LOCKOUT_PATHS,
+    "*/sessions/current*",
+    "*/session/current*",
+)
+_OBJECT_QUERY_KEY_RE = re.compile(
+    r"(?:^|_)(?:id|uuid|ulid|ref|account|org|user|tenant|owner|record|cert|certificate|endpoint|order|doc|document|file|item|key|token|code|target)$",
+    re.IGNORECASE,
+)
+_OBJECT_VALUE_RE = re.compile(
+    r"^(?:\d{2,}|[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{2,10}_[a-z0-9_-]{4,})$",
+    re.IGNORECASE,
+)
+
+
+def _is_auto_replay_lockout_url(url: str) -> bool:
+    norm = _normal_path(urlparse(url).path or "/")
+    return any(fnmatch.fnmatch(norm, pat) for pat in _ORACLE_LOCKOUT_PATTERNS)
+
+
+def _url_targets_specific_object(url: str, path_shape: str) -> bool:
+    """Return True when the path template or query explicitly identifies a target object/resource."""
+    segs = [s for s in (path_shape or "").split("/") if s]
+    if any(seg in PATH_PLACEHOLDERS or (seg.startswith("{") and seg.endswith("}")) for seg in segs):
+        return True
+    parsed = urlparse(url)
+    for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+        kl = (k or "").strip().lower()
+        vl = (v or "").strip()
+        if _OBJECT_QUERY_KEY_RE.search(kl) or _OBJECT_VALUE_RE.match(vl):
+            return True
+    return False
 
 
 def _candidate_has_verified_controls(store: "HuntStore", target_id: str, cand_id: int) -> bool:
@@ -294,6 +328,25 @@ class OracleVerifier:
 
         method = str(parent_flow.get("method") or parent_obs["method"] or "GET").upper()
         url = str(parent_flow.get("url") or f"https://{parent_obs['host']}{parent_obs['path_shape']}")
+        if closure_check:
+            if method not in _SAFE_AUTO_REPLAY_METHODS:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "refuted": False,
+                    "reason": "mutating_method_not_auto_replayed",
+                    "method": method,
+                    "flow_id": clean_spec["flow_id"],
+                }
+            if _is_auto_replay_lockout_url(url):
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "refuted": False,
+                    "reason": "self_lockout_path_not_auto_replayed",
+                    "url": url,
+                    "flow_id": clean_spec["flow_id"],
+                }
         checker = ScopeChecker(
             str(p["scope_json"]),
             str(p["approved_scope_hash"]),
@@ -375,18 +428,26 @@ class OracleVerifier:
 
         # Closure refutation: a `ruled_out` claim (or 401/403 negative control) is refuted when
         # the oracle replay returns an unexpected 2xx response with non-empty data. For an already-2xx
-        # parent flow whose `unauth` replay returns the identical body, only refute if the closure claim
-        # actually asserted auth/access-control enforcement (never falsely refute static public 200 pages).
+        # parent flow:
+        # - `unauth` replay refutes only when the claim asserted auth/access-control enforcement;
+        # - sibling-actor replay refutes only when the URL/query addresses a specific object ID
+        #   (never falsely refute self-scoped collection/profile routes like GET /certificates or /me
+        #   where two actors legitimately see their own different lists).
         auth_claimed = bool(_AUTH_CLAIM_RE.search(fact_summary or ""))
+        targets_specific_object = _url_targets_specific_object(url, str(parent_obs["path_shape"] or ""))
+        if parent_status >= 400:
+            body_or_auth_refutes = True
+        elif clean_spec["actor"] == "unauth":
+            body_or_auth_refutes = auth_claimed
+        elif clean_spec["actor"] is not None:
+            body_or_auth_refutes = targets_specific_object and body_diff["same_body"]
+        else:
+            body_or_auth_refutes = not body_diff["same_body"]
         refuted = bool(
             closure_check
             and 200 <= replay_status < 300
             and len(replay_body.strip()) > 0
-            and (
-                parent_status >= 400
-                or not body_diff["same_body"]
-                or (clean_spec["actor"] == "unauth" and auth_claimed)
-            )
+            and body_or_auth_refutes
         )
 
         replay_id = new_ulid("orep_")

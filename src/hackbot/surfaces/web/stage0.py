@@ -1221,7 +1221,15 @@ def collect_live_stage0(
                         proxy_bypass=active_proxy_env.get("AGENT_BROWSER_PROXY_BYPASS"),
                         ca_bundle=active_ca_bundle,
                     )
-                    browser_pages.append({"url": seed, "ok": bool(res.get("ok")), "flows": len(res.get("flow_ids") or []), "real_browser": True})
+                    ok_browser = bool(res.get("ok"))
+                    browser_pages.append({"url": seed, "ok": ok_browser, "flows": len(res.get("flow_ids") or []), "real_browser": True})
+                    if not ok_browser:
+                        err_msg = str(res.get("error") or "unknown error").strip()
+                        unknowns.append(f"Browser A open {seed} failed: {err_msg}")
+                        store.append_event(
+                            "stage0_browser_error",
+                            {"target_id": target_id, "url": seed, "error": err_msg[:240]},
+                        )
                     dom_text = str(res.get("dom_text") or "")
                     for js_u in _extract_script_urls(seed, dom_text):
                         if checker.check_url(js_u).allowed and js_u not in discovered_js_urls:

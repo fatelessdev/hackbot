@@ -56,6 +56,13 @@ Apply this on every non-trivial task:
 
 ---
 
+## 5. Post-Eval Forensic Audit Protocol & Real-World Generalizability Rule
+
+- After **every** completed eval run, follow [`docs/specs/eval-audit-protocol.md`](docs/specs/eval-audit-protocol.md) without shortcuts: check/promote archive generation, spawn 4 parallel **Claude Haiku 5.5 (`high`)** subagent chats over raw transcripts/SQLite/logs (`summaries/part1..4_*.md` + `00_consolidated_audit.md`), cross-check every finding against `src/hackbot/` and SQLite, and report all 6 mandatory sections (Preflight, Multi-Run Differential + Timeline, Previous-Turn Fix-by-Fix Survival Audit, Verified P0–P3 Bugs with `file:line`, 10-Min Time Decomposition, and Observed Adjacent Issues).
+- **Strict Real-World Generalizability Filter:** Never overfit or hill-climb on CTF labs (some labs are intentionally near-impossible). Only ship fixes that genuinely improve real-world bug bounties (safety, correctness, signal precision, multi-hour hunt resilience, credential hygiene) — explicitly reject any tweak that only helps a specific CTF puzzle or degrades performance on hardened real targets.
+
+---
+
 ## Quick Verification Reference
 
 - **Hackbot tests:** `/home/fate1ess/hackbot/.venv/bin/python -m pytest -q`.

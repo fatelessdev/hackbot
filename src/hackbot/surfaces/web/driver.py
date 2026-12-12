@@ -246,7 +246,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
                 else []
             )
             if (sessions or inferred_sessions)
-            else ["- *(no sessions stored — register test accounts and run `hb session set user_a --cookies-json '{\"session\":\"...\"}'` inside your sandbox)*"]
+            else ["- *(no sessions stored — register test accounts via `hb session import user_a --from-flow <flow_id>` or `hb session set user_a --cookies-stdin` inside your sandbox)*"]
         ),
         *(
             [
@@ -592,7 +592,7 @@ class WebSurfaceDriver:
                 "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
                 "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
                 "- **Multi-actor sessions (works inside your sandbox):** Register as many distinct named test accounts as needed via "
-                "`hb session set <actor> --cookies-json '{\"session\":\"...\"}'` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; or `-H 'Authorization: Bearer ...'`), verify via `hb session check`, "
+                "`hb session import <actor> --from-flow <flow_id>` or `hb session set <actor> --cookies-stdin` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; keeping raw cookies off argv), verify via `hb session check`, "
                 "then pass `-H 'X-HB-Actor: <actor>'` or `-H 'X-HB-Actor: unauth'`. "
                 "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
                 f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
