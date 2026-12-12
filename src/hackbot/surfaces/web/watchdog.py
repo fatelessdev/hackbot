@@ -52,6 +52,7 @@ FIXATION_STEER_TRIGGERS: frozenset[str] = frozenset({
     "blind_403_spray",
     "blind_404_spray",
     "spa_soft_404_spray",
+    "mass_creation_spray",
     "stalled_progress_checkpoint",
 })
 
@@ -64,6 +65,13 @@ FORBIDDEN_SPRAY_MIN_403S = 40
 FORBIDDEN_SPRAY_MIN_RATIO = 0.70
 
 SOFT_404_SPRAY_WINDOW_SECONDS = 300.0
+SOFT_404_SPRAY_MIN_COUNT = 40
+SOFT_404_SPRAY_MIN_RATIO = 0.70
+
+MASS_CREATE_WINDOW_SECONDS = 240.0
+MASS_CREATE_MIN_201S = 25
+MASS_CREATE_MIN_TOTAL = 35
+MASS_CREATE_MIN_RATIO = 0.70
 SOFT_404_SPRAY_MIN_COUNT = 40
 SOFT_404_SPRAY_MIN_RATIO = 0.70
 
@@ -978,6 +986,70 @@ def evaluate_web_hunter_steer(
                 sample_flow_id=sample_flow,
             )
             return "spa_soft_404_spray", prompt
+
+    # ------------------------------------------------------------------ 2d. Bulk creation / signup-spray loop
+    mc_since_iso = _iso_from_ts(max(run_start_ts, now - MASS_CREATE_WINDOW_SECONDS))
+    mc_row = store.conn.execute(
+        f"""
+        SELECT host, method, path_shape, COUNT(*) AS tot,
+               SUM(CASE WHEN status = 201 THEN 1 ELSE 0 END) AS c201,
+               SUM(CASE WHEN status IN (201, 409) THEN 1 ELSE 0 END) AS c_create
+        FROM observations
+        WHERE target_id = ? AND ts >= ? AND ts <= ?{run_sql}
+          AND UPPER(method) IN ('POST', 'PUT')
+        GROUP BY host, method, path_shape
+        ORDER BY c_create DESC, tot DESC
+        LIMIT 1
+        """,
+        (tid, mc_since_iso, now_iso, *run_args),
+    ).fetchone()
+    if mc_row is not None:
+        mc_tot = int(mc_row["tot"] or 0)
+        mc_201 = int(mc_row["c201"] or 0)
+        mc_create = int(mc_row["c_create"] or 0)
+        mc_host = str(mc_row["host"] or "")
+        mc_method = str(mc_row["method"] or "POST")
+        mc_path = str(mc_row["path_shape"] or "/")
+        mc_key = f"{mc_host}|{mc_path}|mass_creation_spray"
+        if (
+            mc_201 >= MASS_CREATE_MIN_201S
+            and mc_create >= MASS_CREATE_MIN_TOTAL
+            and mc_tot > 0
+            and (mc_create / mc_tot) >= MASS_CREATE_MIN_RATIO
+            and not (mc_key in steered_gates and (now - float(steered_gates[mc_key])) < GATE_DEDUP_SECONDS)
+            and not _has_recent_candidates_or_facts(store, tid, program_id, since_iso=mc_since_iso, until_iso=now_iso, run_id=rid)
+        ):
+            ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
+            untouched = inventory_web_surface(store, tid).get("unread") or []
+            sample_flow = _latest_flow_id(
+                store, tid, since_iso=mc_since_iso, until_iso=now_iso, run_id=rid, host=mc_host, path_shape=mc_path
+            )
+            prompt = _format_steer_prompt(
+                headline=(
+                    f"{mc_method} {mc_path} returned {mc_create} creation/conflict responses ({mc_201}x 201) "
+                    f"in the last 4m with no new findings — stop bulk account/resource creation and test existing seeded objects, "
+                    f"cross-actor authz, input parsing differentials, or state transitions."
+                ),
+                elapsed_min=elapsed_s / 60.0,
+                budget_min=budget_min,
+                total_obs=total_obs,
+                cands_total=cands_total,
+                facts_total=facts_total,
+                ok_eps=ok_eps,
+                untouched=list(untouched),
+                sample_flow_id=sample_flow,
+            )
+            _record_fixation_steer_state(
+                state,
+                now=now,
+                total_obs=total_obs,
+                dedup_key=mc_key,
+                trigger="mass_creation_spray",
+                host=mc_host,
+                path_shape=mc_path,
+                sample_flow_id=sample_flow,
+            )
+            return "mass_creation_spray", prompt
 
     # ------------------------------------------------------------------ 3. Stalled progress / unfiled-findings checkpoint
     last_cp_ts = float(state.get("last_checkpoint_ts") or run_start_ts)

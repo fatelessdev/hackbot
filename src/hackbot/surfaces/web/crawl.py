@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
-from hackbot.core.util import canonical_path_shape, safe_json_loads
+from hackbot.core.util import PATH_PLACEHOLDERS, canonical_path_shape, safe_json_loads
 from hackbot.surfaces.web import driver as web_driver
 from hackbot.surfaces.web import html_forms, schema
 
@@ -19,7 +19,7 @@ _SKIP_EXT = (
     ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".pdf", ".zip", ".gz", ".mp4", ".webm",
 )
-_PLACEHOLDER_SEGMENTS = frozenset({":num", ":uuid", ":ulid", ":hex", ":id", ":token", ":slug"})
+_PLACEHOLDER_SEGMENTS = frozenset(PATH_PLACEHOLDERS)
 _MAX_QUERY_VARIANTS_PER_SHAPE = 2
 
 

@@ -16,6 +16,7 @@ from hackbot.core.redact import (
     CREDENTIAL_HEADERS,
     is_sensitive_key,
     redact_body_text,
+    redact_headers,
     redact_text,
 )
 
@@ -166,11 +167,18 @@ def extract_fts_fields(
     content_type: str | None = None,
     max_body_chars: int = FTS_MAX_BODY_CHARS,
 ) -> tuple[str, str, str, str]:
-    """Extract bounded `(req_headers, resp_headers, req_body, resp_body)` text for SQLite FTS5 indexing."""
+    """Extract bounded `(req_headers, resp_headers, req_body, resp_body)` text for SQLite FTS5 indexing.
+
+    Credential headers (`Authorization`, `Cookie`, `Set-Cookie`, API keys, etc.) are scrubbed via
+    `redact_headers()` before SQLite indexing so raw bearer tokens and session cookies remain
+    exclusively inside `0600` host flow `.json.gz` files.
+    """
     req_hdrs = raw_flow.get("request_headers") if isinstance(raw_flow, dict) else None
     resp_hdrs = raw_flow.get("response_headers") if isinstance(raw_flow, dict) else None
-    req_hdrs_txt = format_headers_text(req_hdrs)[:FTS_MAX_HEADERS_CHARS]
-    resp_hdrs_txt = format_headers_text(resp_hdrs)[:FTS_MAX_HEADERS_CHARS]
+    clean_req_hdrs = redact_headers(req_hdrs) if isinstance(req_hdrs, dict) and req_hdrs else req_hdrs
+    clean_resp_hdrs = redact_headers(resp_hdrs) if isinstance(resp_hdrs, dict) and resp_hdrs else resp_hdrs
+    req_hdrs_txt = format_headers_text(clean_req_hdrs)[:FTS_MAX_HEADERS_CHARS]
+    resp_hdrs_txt = format_headers_text(clean_resp_hdrs)[:FTS_MAX_HEADERS_CHARS]
 
     req_ct = ""
     if isinstance(req_hdrs, dict):

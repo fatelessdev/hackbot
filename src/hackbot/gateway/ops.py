@@ -641,6 +641,32 @@ class V7Ops:
         if refused:
             self.store.append_event("candidate_refused", {"run_id": run["run_id"], "error": refused})
             return {"ok": False, "error": refused}
+        # Block redundant re-filing when a candidate cites a non-empty flow set that introduces zero new flows beyond an already finalized candidate.
+        if is_web:
+            web_pipe = _surface_module("web", "pipeline")
+            flow_re = web_pipe._FLOW_ID_REF_RE
+
+            cand_text_flows = set(flow_re.findall(f"{story}\n{new_evidence}"))
+            if cand_text_flows:
+                for existing in self.store.list_candidates(tid):
+                    if str(existing["status"]) not in ("closed", "unproved", "held", "reported"):
+                        continue
+                    ex_flows = set(
+                        flow_re.findall(
+                            f"{existing['attacker_story'] or ''}\n{existing['new_evidence'] or ''}"
+                        )
+                    )
+                    for vr in self.store.list_verdicts(int(existing["cand_id"])):
+                        if vr["proof_artifacts_json"]:
+                            ex_flows.update(flow_re.findall(str(vr["proof_artifacts_json"])))
+                    if ex_flows and cand_text_flows <= ex_flows:
+                        msg = (
+                            f"candidate repeats flow set already covered by finalized candidate #{existing['cand_id']} "
+                            f"({', '.join(sorted(cand_text_flows)[:4])}) with zero new evidence flows — "
+                            f"capture new proof/control flow(s) before filing"
+                        )
+                        self.store.append_event("candidate_refused", {"run_id": run["run_id"], "error": msg})
+                        return {"ok": False, "error": msg}
         # Non-blocking same-run endpoint/location overlap advisory (implementation.md §3.4)
         advisory: list[str] = []
         loc_set = set(locations)
@@ -915,6 +941,17 @@ class V7Ops:
                 )
             except pipeline.VerdictRefused as exc:
                 return {"ok": False, "error": str(exc)}
+            # Sync enriched/redacted final report markdown back to disk `report_path` so disk report-<N>.md matches SQLite reports.markdown.
+            if report_path is not None and verdict == "proved" and role == "final_gate":
+                latest_rep = self.store.conn.execute(
+                    "SELECT markdown FROM reports WHERE cand_id=? ORDER BY report_id DESC LIMIT 1",
+                    (cand_id,),
+                ).fetchone()
+                if latest_rep is not None and latest_rep["markdown"]:
+                    try:
+                        report_path.write_text(str(latest_rep["markdown"]), encoding="utf-8")
+                    except OSError:
+                        pass
             # Keep web report markdown files on disk so hunters and final_gate never hit missing/vanished draft files.
             out_v: dict[str, Any] = {"ok": True, "message": message}
             if verdict == "proved" and role in ("web_deep", "chainer", "verifier") and report is None:

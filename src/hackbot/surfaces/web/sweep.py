@@ -13,10 +13,11 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from hackbot.core.redact import CREDENTIAL_HEADERS
 from hackbot.core.store import HuntStore
-from hackbot.core.util import sha256_text
+from hackbot.core.util import canonical_path_shape, sha256_text
 from hackbot.surfaces.web.discovery import discover_2xx_get_endpoints
 from hackbot.surfaces.web.ops import (
     diff_flows,
+    extract_semantic_units,
     has_genuine_state_change,
     is_privileged_actor,
     is_silent_noop,
@@ -1494,6 +1495,884 @@ class ParameterSweeper:
             )
         return out
 
+    # ----------------------------------------------------- v8 parser differential sweep
+    def parser_diff(
+        self,
+        target_id: str,
+        url: str,
+        http_caller: HttpCallFn,
+        *,
+        method: str = "POST",
+        actor: str = "user_a",
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        max_probes: int = 16,
+        resume_checkpoint_id: str | None = None,
+        checkpoint_out: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Deterministic bounded parser-differential sweep for real-world Web/API validation bypasses:
+        - Content-Type switching (`application/json` <-> `application/x-www-form-urlencoded` / `multipart/form-data`)
+        - Express/PHP/Rails bracket & array coercion (`field[]=v`, `field[0]=v`)
+        - JSON type confusion (`[v]`, `{}`, `null`)
+        - HTTP Parameter Pollution (`field=hb-hpp-probe&field=v`)
+        Enforces 2-baseline idempotency/stability checks, volatile-key masking, and checkpoint resume.
+        """
+        eff_method = method.upper()
+        spec = _extract_parser_diff_inputs(url, eff_method, body, headers)
+        base_kind = str(spec["kind"])
+        base_url = str(spec["base_url"])
+        base_body = spec["base_body"]
+        base_headers = dict(spec["base_headers"])
+        mutable_keys: list[str] = list(spec["mutable_keys"])
+        probe_cap = max(4, min(int(max_probes), 20))
+
+        mutations = _build_parser_diff_mutations(spec, max_mutations=probe_cap)
+        op_kind = "parser_diff"
+        params_hash = compute_sweep_params_hash(
+            op_kind,
+            url=url,
+            method=eff_method,
+            actor=actor,
+            kind=base_kind,
+            keys=mutable_keys,
+            count=len(mutations),
+        )
+        start_idx = 0
+        saved_probes: list[dict[str, Any]] = []
+        saved_diffs: list[dict[str, Any]] = []
+        saved_crashes: list[dict[str, Any]] = []
+        base_meta: dict[str, Any] = {}
+        if resume_checkpoint_id:
+            start_idx, saved = _load_resume_checkpoint(
+                self.store,
+                resume_checkpoint_id,
+                target_id=target_id,
+                op_kind=op_kind,
+                params_hash=params_hash,
+            )
+            if isinstance(saved, dict):
+                saved_probes = [p for p in (saved.get("probes") or []) if isinstance(p, dict)]
+                saved_diffs = [d for d in (saved.get("differentials") or []) if isinstance(d, dict)]
+                saved_crashes = [c for c in (saved.get("crash_anomalies") or []) if isinstance(c, dict)]
+                base_meta = dict(saved.get("baseline") or {})
+
+        requests_sent = 0
+        # Always establish/refresh 2-request baseline stability before executing mutations.
+        b1 = _call_with_headers(http_caller, actor, eff_method, url, base_body, base_headers or None)
+        requests_sent += 1
+        stop1 = _is_hard_stop_error(b1)
+        if stop1 or (b1.get("ok") is False and b1.get("flow_id") is None):
+            err1 = stop1 or str(b1.get("error") or "baseline_failed")
+            return {
+                "ok": False if stop1 is None else True,
+                "mode": "parser-diff",
+                "url": url,
+                "method": eff_method,
+                "actor": actor,
+                "requests_sent": requests_sent,
+                "differentials": saved_diffs,
+                "crash_anomalies": saved_crashes,
+                "probes": saved_probes,
+                "incomplete": True,
+                "stopped_reason": err1,
+                **({"error": err1} if stop1 is None else {}),
+            }
+
+        b1_status = int(b1.get("status") or 0)
+        b1_body = receipt_body(b1)
+        b1_sig = body_signature(b1_body)
+
+        b2 = _call_with_headers(http_caller, actor, eff_method, url, base_body, base_headers or None)
+        requests_sent += 1
+        stop2 = _is_hard_stop_error(b2)
+        if stop2 or (b2.get("ok") is False and b2.get("flow_id") is None):
+            err2 = stop2 or str(b2.get("error") or "baseline_2_failed")
+            return {
+                "ok": True,
+                "mode": "parser-diff",
+                "url": url,
+                "method": eff_method,
+                "actor": actor,
+                "requests_sent": requests_sent,
+                "baseline": {"status": b1_status, "flow_id": b1.get("flow_id"), "encoding": base_kind},
+                "differentials": saved_diffs,
+                "crash_anomalies": saved_crashes,
+                "probes": saved_probes,
+                "incomplete": True,
+                "stopped_reason": err2,
+            }
+
+        b2_status = int(b2.get("status") or 0)
+        b2_body = receipt_body(b2)
+        if b2_status != b1_status:
+            return {
+                "ok": True,
+                "mode": "parser-diff",
+                "url": url,
+                "method": eff_method,
+                "actor": actor,
+                "requests_sent": requests_sent,
+                "stable": False,
+                "aborted_reason": f"non_idempotent_baseline_{b1_status}_to_{b2_status}",
+                "baseline": {
+                    "status": b1_status,
+                    "status_2": b2_status,
+                    "flow_id": b1.get("flow_id"),
+                    "flow_id_2": b2.get("flow_id"),
+                    "encoding": base_kind,
+                },
+                "differentials": saved_diffs,
+                "crash_anomalies": saved_crashes,
+                "probes": saved_probes,
+            }
+
+        volatile_keys, eff_b1_sig, unstable_body = _stabilize_two_baselines(b1_body, b2_body, b1_sig)
+        units_b1 = extract_semantic_units(b1_body, _resp_header(b1, "content-type"))
+        units_b2 = extract_semantic_units(b2_body, _resp_header(b2, "content-type"))
+        b1_json_keys = _top_json_keys(b1_body)
+        baseline_info = base_meta or {
+            "status": b1_status,
+            "flow_id": b1.get("flow_id"),
+            "flow_id_2": b2.get("flow_id"),
+            "encoding": base_kind,
+            "mutable_params": mutable_keys,
+            "unstable_body": unstable_body,
+        }
+
+        probes_out: list[dict[str, Any]] = list(saved_probes)
+        diffs_out: list[dict[str, Any]] = list(saved_diffs)
+        crashes_out: list[dict[str, Any]] = list(saved_crashes)
+        seen_diff_keys = {(str(d.get("variant")), str(d.get("param")), str(d.get("classification"))) for d in diffs_out}
+        stopped_reason: str | None = None
+        stopped_idx: int | None = None
+        checkpoint_id: str | None = None
+
+        for idx, mut in enumerate(mutations):
+            if idx < start_idx:
+                continue
+            reply = _call_with_headers(
+                http_caller,
+                actor,
+                mut["method"],
+                mut["url"],
+                mut["body"],
+                mut["headers"] or None,
+            )
+            requests_sent += 1
+            stop = _is_hard_stop_error(reply)
+            if stop:
+                checkpoint_id = self.store.save_sweep_checkpoint(
+                    target_id=target_id,
+                    op_kind=op_kind,
+                    params_hash=params_hash,
+                    cursor_index=idx,
+                    completed_json=json.dumps(
+                        {
+                            "probes": probes_out,
+                            "differentials": diffs_out,
+                            "crash_anomalies": crashes_out,
+                            "baseline": baseline_info,
+                        },
+                        ensure_ascii=True,
+                    ),
+                    stopped_reason=stop,
+                    status="incomplete",
+                    checkpoint_id=resume_checkpoint_id,
+                )
+                stopped_reason = stop
+                stopped_idx = idx
+                break
+            if reply.get("ok") is False and reply.get("flow_id") is None:
+                probes_out.append(
+                    {
+                        "variant": mut["variant"],
+                        "kind": mut["kind"],
+                        "param": mut.get("param"),
+                        "error": reply.get("error"),
+                    }
+                )
+                continue
+
+            m_status = int(reply.get("status") or 0)
+            m_body = receipt_body(reply)
+            m_ct = _resp_header(reply, "content-type")
+            m_sig = _effective_body_sig(m_body, volatile_keys)
+            m_noop = is_silent_noop(mut["method"], m_status, m_body)
+            m_json_err = _looks_like_json_error(m_body)
+            m_units = extract_semantic_units(m_body, m_ct)
+
+            classification: str | None = None
+            if b1_status in (400, 401, 403, 404, 415, 422) and 200 <= m_status < 300 and not m_noop and not m_json_err:
+                classification = "status_bypass"
+            elif b1_status in (400, 401, 403, 404, 415, 422) and m_status in (301, 302, 303, 307, 308):
+                loc = _resp_header(reply, "location").lower()
+                if loc and not any(tok in loc for tok in ("/login", "/signin", "/auth")):
+                    classification = "redirect_bypass"
+            elif (
+                200 <= b1_status < 300
+                and 200 <= m_status < 300
+                and mut["kind"] == "ct_switch"
+                and mut.get("encoding") != base_kind
+                and not m_noop
+                and not m_json_err
+            ):
+                if base_kind == "json" and mut.get("encoding") in ("form", "multipart"):
+                    classification = "ct_switch_csrf_surface"
+                elif base_kind == "form" and mut.get("encoding") == "json":
+                    classification = "ct_switch_json_accepted"
+            elif (
+                200 <= b1_status < 300
+                and 200 <= m_status < 300
+                and mut["kind"] != "ct_switch"
+                and not m_noop
+                and not m_json_err
+                and m_sig != eff_b1_sig
+                and not unstable_body
+                and (m_units != units_b1 and m_units != units_b2 or _top_json_keys(m_body) > b1_json_keys)
+            ):
+                classification = "semantic_body_diff"
+            elif b1_status < 500 and 500 <= m_status < 600:
+                crashes_out.append(
+                    {
+                        "variant": mut["variant"],
+                        "kind": mut["kind"],
+                        "param": mut.get("param"),
+                        "encoding": mut.get("encoding"),
+                        "status": m_status,
+                        "flow_id": reply.get("flow_id"),
+                    }
+                )
+
+            probe_rec: dict[str, Any] = {
+                "variant": mut["variant"],
+                "kind": mut["kind"],
+                "param": mut.get("param"),
+                "encoding": mut.get("encoding"),
+                "status": m_status,
+                "flow_id": reply.get("flow_id"),
+                "classification": classification,
+            }
+            probes_out.append(probe_rec)
+            if classification:
+                dkey = (str(mut["variant"]), str(mut.get("param")), classification)
+                if dkey not in seen_diff_keys:
+                    seen_diff_keys.add(dkey)
+                    diffs_out.append(
+                        {
+                            **probe_rec,
+                            "url": mut["url"],
+                            "method": mut["method"],
+                            "baseline_status": b1_status,
+                            "baseline_flow_id": b1.get("flow_id"),
+                        }
+                    )
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "mode": "parser-diff",
+            "url": url,
+            "method": eff_method,
+            "actor": actor,
+            "stable": True,
+            "requests_sent": requests_sent,
+            "baseline": baseline_info,
+            "differentials": diffs_out,
+            "findings": diffs_out,
+            "crash_anomalies": crashes_out,
+            "probes": probes_out,
+        }
+        if stopped_reason:
+            out["incomplete"] = True
+            out["stopped_reason"] = stopped_reason
+            out["checkpoint_id"] = checkpoint_id
+            out["cursor_index"] = stopped_idx
+            self.last_checkpoint = {
+                "incomplete": True,
+                "stopped_reason": stopped_reason,
+                "checkpoint_id": checkpoint_id,
+                "cursor_index": stopped_idx,
+            }
+        elif resume_checkpoint_id:
+            self.store.complete_sweep_checkpoint(
+                resume_checkpoint_id,
+                cursor_index=len(mutations),
+                completed_json=json.dumps(
+                    {
+                        "probes": probes_out,
+                        "differentials": diffs_out,
+                        "crash_anomalies": crashes_out,
+                        "baseline": baseline_info,
+                    },
+                    ensure_ascii=True,
+                ),
+            )
+            out["resumed_from"] = resume_checkpoint_id
+            out["checkpoint_completed"] = True
+            self.last_checkpoint = {"resumed_from": resume_checkpoint_id, "checkpoint_completed": True}
+        else:
+            self.last_checkpoint = {}
+        if checkpoint_out is not None:
+            checkpoint_out.update(self.last_checkpoint)
+        return out
+
+    def parser_diff_auto_surface(
+        self,
+        target_id: str,
+        http_caller: HttpCallFn,
+        *,
+        actor: str = "user_a",
+        limit: int = 8,
+        max_total_requests: int = 96,
+        path_filter: str | None = None,
+        discovered_forms: list[dict[str, Any]] | None = None,
+        openapi_specs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Auto-discover safe input-accepting endpoints from forms, OpenAPI ops, and observed flows, then run `parser_diff`."""
+        lim = max(1, min(int(limit), 20))
+        req_cap = max(8, min(int(max_total_requests), 180))
+        flt_rx = re.compile(path_filter, re.I) if path_filter else None
+
+        t = self.store.get_target(target_id)
+        shared = Path(str(t["shared_folder"])) if (t is not None and t["shared_folder"]) else None
+        candidates = _collect_parser_diff_targets(
+            self.store,
+            target_id,
+            shared=shared,
+            limit=lim,
+            path_filter_re=flt_rx,
+            discovered_forms=discovered_forms,
+            openapi_specs=openapi_specs,
+        )
+        if not candidates:
+            return {
+                "ok": True,
+                "auto_surface": True,
+                "mode": "parser-diff",
+                "actor": actor,
+                "endpoints_discovered": 0,
+                "endpoints_checked": 0,
+                "requests_sent": 0,
+                "differentials": [],
+                "findings": [],
+                "crash_anomalies": [],
+                "results": [],
+            }
+
+        results: list[dict[str, Any]] = []
+        all_diffs: list[dict[str, Any]] = []
+        all_crashes: list[dict[str, Any]] = []
+        stopped_reason: str | None = None
+        total_reqs = 0
+        for cand in candidates:
+            remaining_reqs = req_cap - total_reqs
+            if remaining_reqs < 4:
+                break
+            res = self.parser_diff(
+                target_id,
+                str(cand["url"]),
+                http_caller,
+                method=str(cand["method"]),
+                actor=actor,
+                body=cand.get("body"),
+                headers=cand.get("headers"),
+                max_probes=min(14, max(4, remaining_reqs - 2)),
+            )
+            total_reqs += int(res.get("requests_sent") or 0)
+            results.append(res)
+            all_diffs.extend(res.get("differentials") or [])
+            all_crashes.extend(res.get("crash_anomalies") or [])
+            if res.get("stopped_reason"):
+                stopped_reason = str(res["stopped_reason"])
+                break
+
+        return {
+            "ok": True,
+            "auto_surface": True,
+            "mode": "parser-diff",
+            "actor": actor,
+            "endpoints_discovered": len(candidates),
+            "endpoints_checked": len(results),
+            "requests_sent": total_reqs,
+            "differential_count": len(all_diffs),
+            "differentials": all_diffs,
+            "findings": all_diffs,
+            "crash_anomalies": all_crashes,
+            "results": results,
+            **(
+                {
+                    "stopped_reason": stopped_reason,
+                    "incomplete": True,
+                    "warning": (
+                        f"INCOMPLETE: auto parser-diff stopped early ({stopped_reason}) "
+                        f"after {len(results)}/{len(candidates)} endpoints"
+                    ),
+                }
+                if stopped_reason
+                else {}
+            ),
+        }
+
+
+def _stabilize_two_baselines(body1: str, body2: str, sig1: str) -> tuple[set[str], str, bool]:
+    """Compare two baseline responses, returning `(volatile_json_keys, effective_sig1, unstable_non_json_body)`."""
+    volatile_keys: set[str] = set()
+    sig2 = body_signature(body2)
+    if sig2 == sig1:
+        return volatile_keys, sig1, False
+    try:
+        j1 = json.loads(body1)
+        j2 = json.loads(body2)
+    except ValueError:
+        j1 = j2 = None
+    if isinstance(j1, dict) and isinstance(j2, dict):
+        _find_volatile_json_keys(j1, j2, volatile_keys)
+        s1 = body_signature(json.dumps(_strip_json_keys(j1, volatile_keys), sort_keys=True))
+        s2 = body_signature(json.dumps(_strip_json_keys(j2, volatile_keys), sort_keys=True))
+        if s1 == s2:
+            return volatile_keys, s1, False
+    return volatile_keys, sig1, True
+
+
+def _effective_body_sig(raw_body: str, volatile_keys: set[str]) -> str:
+    if volatile_keys:
+        try:
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict):
+                return body_signature(json.dumps(_strip_json_keys(parsed, volatile_keys), sort_keys=True))
+        except ValueError:
+            pass
+    return body_signature(raw_body)
+
+
+def _top_json_keys(raw_body: str) -> set[str]:
+    s = (raw_body or "").strip()
+    if not s.startswith("{"):
+        return set()
+    try:
+        parsed = json.loads(s)
+    except ValueError:
+        return set()
+    return {str(k) for k in parsed.keys()} if isinstance(parsed, dict) else set()
+
+
+_PARSER_DIFF_PRIORITY_RE = re.compile(
+    r"(?:code|token|key|id|role|tier|plan|org|tenant|team|user|owner|email|invite|partner|coupon|status|state|type|mode)",
+    re.I,
+)
+_PARSER_DIFF_SKIP_PATH_RE = re.compile(
+    r"(?:^|/)(?:logout|signout|sign[-_]?out|log[-_]?out|delete|destroy|remove|deactivate|cancel)(?:/|$)",
+    re.I,
+)
+_PARSER_DIFF_CSRF_FIELDS = frozenset(
+    {"_csrf", "csrf", "csrf_token", "xsrf_token", "_xsrf", "authenticity_token", "__requestverificationtoken"}
+)
+
+
+def _looks_like_json_error(body: str) -> bool:
+    s = (body or "").strip()
+    if not s.startswith("{"):
+        return False
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("ok") is False or str(obj.get("status") or "").lower() == "error":
+        return True
+    err_keys = {"error", "errors", "error_description"}
+    return bool(err_keys & {str(k).lower() for k in obj.keys()}) and not any(
+        k in obj for k in ("token", "data", "user", "id", "account", "created", "updated")
+    )
+
+
+def _multipart_encode(pairs: list[tuple[str, str]], boundary: str = "----hbParserDiffBoundary7f3a") -> tuple[str, str]:
+    chunks: list[str] = []
+    for k, v in pairs:
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n"
+        )
+    chunks.append(f"--{boundary}--\r\n")
+    return f"multipart/form-data; boundary={boundary}", "".join(chunks)
+
+
+def _extract_parser_diff_inputs(
+    url: str,
+    method: str,
+    body: Any,
+    headers: dict[str, str] | None,
+) -> dict[str, Any]:
+    base_headers = dict(_strip_credential_headers(headers) or {})
+    ct_val = ""
+    for k, v in base_headers.items():
+        if k.lower() == "content-type":
+            ct_val = v.lower()
+            break
+
+    kind = "empty"
+    pairs: list[tuple[str, str]] = []
+    json_obj: dict[str, Any] | None = None
+    eff_method = method.upper()
+    parsed_u = urlsplit(url)
+    q_pairs = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True)]
+
+    if isinstance(body, dict):
+        kind = "json"
+        json_obj = dict(body)
+        if "content-type" not in {k.lower() for k in base_headers}:
+            base_headers["Content-Type"] = "application/json"
+        base_body: Any = json_obj
+    elif isinstance(body, str) and body.strip():
+        s = body.strip()
+        parsed_j: Any = None
+        if "application/json" in ct_val or s.startswith("{"):
+            try:
+                parsed_j = json.loads(s)
+            except ValueError:
+                parsed_j = None
+        if isinstance(parsed_j, dict):
+            kind = "json"
+            json_obj = parsed_j
+            if "content-type" not in {k.lower() for k in base_headers}:
+                base_headers["Content-Type"] = "application/json"
+            base_body = json_obj
+        elif "application/x-www-form-urlencoded" in ct_val or ("=" in s and "\n" not in s and not s.startswith("<")):
+            kind = "form"
+            pairs = [(k, v) for k, v in parse_qsl(s, keep_blank_values=True)]
+            if "content-type" not in {k.lower() for k in base_headers}:
+                base_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            base_body = s
+        else:
+            base_body = body
+    elif eff_method in ("GET", "HEAD") or q_pairs:
+        kind = "query" if q_pairs else "empty"
+        pairs = list(q_pairs)
+        base_body = None
+    else:
+        base_body = body
+
+    if kind == "json" and json_obj is not None:
+        for k, v in json_obj.items():
+            if isinstance(v, (str, int, float, bool)):
+                s_val = ("true" if v else "false") if isinstance(v, bool) else str(v)
+                pairs.append((str(k), s_val))
+
+    indexed_candidates: list[tuple[int, int, str]] = []
+    seen_k: set[str] = set()
+    for idx, (k, _v) in enumerate(pairs):
+        low = k.lower()
+        if not k or low in _PARSER_DIFF_CSRF_FIELDS or k in seen_k:
+            continue
+        seen_k.add(k)
+        prio = 0 if _PARSER_DIFF_PRIORITY_RE.search(k) else 1
+        indexed_candidates.append((prio, idx, k))
+    indexed_candidates.sort(key=lambda item: (item[0], item[1]))
+    mutable_keys = [item[2] for item in indexed_candidates[:3]]
+
+    return {
+        "kind": kind,
+        "base_url": url,
+        "method": eff_method,
+        "base_body": base_body,
+        "base_headers": base_headers,
+        "pairs": pairs,
+        "json_obj": json_obj,
+        "query_pairs": q_pairs,
+        "mutable_keys": mutable_keys,
+    }
+
+
+def _build_parser_diff_mutations(spec: dict[str, Any], *, max_mutations: int = 16) -> list[dict[str, Any]]:
+    kind = str(spec["kind"])
+    url = str(spec["base_url"])
+    eff_method = str(spec["method"])
+    base_hdrs = {k: v for k, v in dict(spec["base_headers"]).items() if k.lower() != "content-type"}
+    pairs: list[tuple[str, str]] = list(spec["pairs"])
+    json_obj: dict[str, Any] | None = spec["json_obj"]
+    mutable_keys: list[str] = list(spec["mutable_keys"])
+
+    muts: list[dict[str, Any]] = []
+    seen_sig: set[tuple[str, str, str, str]] = set()
+
+    def _add(variant: str, m_kind: str, encoding: str, param: str | None, m_url: str, m_body: Any, m_ct: str | None) -> None:
+        if len(muts) >= max_mutations:
+            return
+        hdrs = dict(base_hdrs)
+        if m_ct:
+            hdrs["Content-Type"] = m_ct
+        body_key = json.dumps(m_body, sort_keys=True, ensure_ascii=True) if isinstance(m_body, (dict, list)) else str(m_body or "")
+        sig = (eff_method, m_url, m_ct or "", body_key)
+        if sig in seen_sig:
+            return
+        seen_sig.add(sig)
+        muts.append(
+            {
+                "variant": variant,
+                "kind": m_kind,
+                "encoding": encoding,
+                "param": param,
+                "method": eff_method,
+                "url": m_url,
+                "body": m_body,
+                "headers": hdrs,
+            }
+        )
+
+    if kind == "json" and json_obj is not None:
+        if pairs:
+            _add("ct_switch_form", "ct_switch", "form", None, url, urlencode(pairs), "application/x-www-form-urlencoded")
+            if eff_method in ("POST", "PUT", "PATCH"):
+                mp_ct, mp_body = _multipart_encode(pairs)
+                _add("ct_switch_multipart", "ct_switch", "multipart", None, url, mp_body, mp_ct)
+        for p_idx, mk in enumerate(mutable_keys):
+            cur_val = next((v for k, v in pairs if k == mk), "hb_probe")
+            b_pairs = [(f"{k}[]" if k == mk else k, v) for k, v in pairs]
+            _add(f"form_bracket:{mk}", "bracket_array", "form", mk, url, urlencode(b_pairs), "application/x-www-form-urlencoded")
+            arr_obj = dict(json_obj)
+            arr_obj[mk] = [json_obj.get(mk, cur_val)]
+            _add(f"json_array:{mk}", "json_type", "json", mk, url, arr_obj, "application/json")
+            if p_idx == 0:
+                idx_pairs = [(f"{k}[0]" if k == mk else k, v) for k, v in pairs]
+                _add(f"form_indexed_bracket:{mk}", "bracket_array", "form", mk, url, urlencode(idx_pairs), "application/x-www-form-urlencoded")
+            if p_idx < 2:
+                obj_mut = dict(json_obj)
+                obj_mut[mk] = {}
+                _add(f"json_object:{mk}", "json_type", "json", mk, url, obj_mut, "application/json")
+                null_mut = dict(json_obj)
+                null_mut[mk] = None
+                _add(f"json_null:{mk}", "json_type", "json", mk, url, null_mut, "application/json")
+                hpp_pairs: list[tuple[str, str]] = []
+                for k, v in pairs:
+                    if k == mk:
+                        hpp_pairs.append((k, "hb-hpp-probe"))
+                        hpp_pairs.append((k, v))
+                    else:
+                        hpp_pairs.append((k, v))
+                _add(f"hpp_duplicate:{mk}", "hpp", "form", mk, url, urlencode(hpp_pairs), "application/x-www-form-urlencoded")
+    elif kind == "form" and pairs:
+        flat_dict = {k: v for k, v in pairs}
+        _add("ct_switch_json", "ct_switch", "json", None, url, flat_dict, "application/json")
+        if eff_method in ("POST", "PUT", "PATCH"):
+            mp_ct, mp_body = _multipart_encode(pairs)
+            _add("ct_switch_multipart", "ct_switch", "multipart", None, url, mp_body, mp_ct)
+        for p_idx, mk in enumerate(mutable_keys):
+            cur_val = next((v for k, v in pairs if k == mk), "hb_probe")
+            b_pairs = [(f"{k}[]" if k == mk else k, v) for k, v in pairs]
+            _add(f"form_bracket:{mk}", "bracket_array", "form", mk, url, urlencode(b_pairs), "application/x-www-form-urlencoded")
+            arr_obj: dict[str, Any] = dict(flat_dict)
+            arr_obj[mk] = [cur_val]
+            _add(f"json_array:{mk}", "json_type", "json", mk, url, arr_obj, "application/json")
+            if p_idx == 0:
+                idx_pairs = [(f"{k}[0]" if k == mk else k, v) for k, v in pairs]
+                _add(f"form_indexed_bracket:{mk}", "bracket_array", "form", mk, url, urlencode(idx_pairs), "application/x-www-form-urlencoded")
+            if p_idx < 2:
+                hpp_pairs = []
+                for k, v in pairs:
+                    if k == mk:
+                        hpp_pairs.append((k, "hb-hpp-probe"))
+                        hpp_pairs.append((k, v))
+                    else:
+                        hpp_pairs.append((k, v))
+                _add(f"hpp_duplicate:{mk}", "hpp", "form", mk, url, urlencode(hpp_pairs), "application/x-www-form-urlencoded")
+                obj_mut = dict(flat_dict)
+                obj_mut[mk] = {}
+                _add(f"json_object:{mk}", "json_type", "json", mk, url, obj_mut, "application/json")
+    elif kind == "query" and pairs:
+        u_parts = urlsplit(url)
+        for p_idx, mk in enumerate(mutable_keys):
+            b_pairs = [(f"{k}[]" if k == mk else k, v) for k, v in pairs]
+            b_url = urlunsplit((u_parts.scheme, u_parts.netloc, u_parts.path, urlencode(b_pairs), u_parts.fragment))
+            _add(f"query_bracket:{mk}", "bracket_array", "query", mk, b_url, None, None)
+            if p_idx < 2:
+                hpp_pairs = []
+                for k, v in pairs:
+                    if k == mk:
+                        hpp_pairs.append((k, "hb-hpp-probe"))
+                        hpp_pairs.append((k, v))
+                    else:
+                        hpp_pairs.append((k, v))
+                h_url = urlunsplit((u_parts.scheme, u_parts.netloc, u_parts.path, urlencode(hpp_pairs), u_parts.fragment))
+                _add(f"hpp_duplicate:{mk}", "hpp", "query", mk, h_url, None, None)
+    elif eff_method in ("POST", "PUT", "PATCH"):
+        _add("ct_switch_empty_json", "ct_switch", "json", None, url, {}, "application/json")
+        _add("ct_switch_empty_form", "ct_switch", "form", None, url, "", "application/x-www-form-urlencoded")
+
+    return muts[:max_mutations]
+
+
+def _synth_field_value(name: str, ftype: str = "text", options: list[str] | None = None, value_preview: str = "") -> str:
+    if ftype == "hidden" and value_preview:
+        return value_preview
+    if options:
+        return str(options[0])
+    low_n = name.lower()
+    low_t = ftype.lower()
+    if low_t == "email" or "email" in low_n:
+        return "hb-probe@example.invalid"
+    if low_t in ("number", "range") or low_n in ("id", "count", "qty", "quantity", "amount", "limit"):
+        return "1"
+    if low_t == "url" or low_n.endswith("_url"):
+        return "https://example.invalid/"
+    if low_t == "password" or "password" in low_n:
+        return "HbProbePass!9a"
+    if low_t == "checkbox":
+        return "on"
+    return "hb_probe_val"
+
+
+def _collect_parser_diff_targets(
+    store: HuntStore,
+    target_id: str,
+    *,
+    shared: Path | None,
+    limit: int,
+    path_filter_re: re.Pattern[str] | None = None,
+    discovered_forms: list[dict[str, Any]] | None = None,
+    openapi_specs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen_eps: set[tuple[str, str]] = set()
+
+    def _maybe_add(url: str, method: str, body: Any, headers: dict[str, str] | None = None) -> None:
+        if len(candidates) >= limit:
+            return
+        pu = urlsplit(url)
+        ps = canonical_path_shape(pu.path or "/")
+        if _PARSER_DIFF_SKIP_PATH_RE.search(ps):
+            return
+        if path_filter_re and not path_filter_re.search(ps):
+            return
+        ekey = (method.upper(), ps)
+        if ekey in seen_eps:
+            return
+        seen_eps.add(ekey)
+        candidates.append({"url": url, "method": method.upper(), "body": body, "headers": headers})
+
+    # 1. Observed target flows with JSON/form request bodies (400/403/404/415/422 gates first, then 2xx mutators) or query params
+    for row in store.conn.execute(
+        """
+        SELECT flow_id, host, method, path_shape, status, flow_file_ref
+        FROM observations
+        WHERE target_id = ?
+          AND unreliable = 0
+          AND UPPER(method) IN ('POST', 'PUT', 'PATCH', 'GET')
+        ORDER BY CASE WHEN status IN (400, 403, 404, 415, 422) THEN 0 ELSE 1 END, ts DESC
+        LIMIT 250
+        """,
+        (target_id,),
+    ).fetchall():
+        if len(candidates) >= limit:
+            break
+        ref = str(row["flow_file_ref"] or "").strip()
+        if not ref:
+            continue
+        fp = Path(ref)
+        if not fp.is_file():
+            continue
+        try:
+            with gzip.open(fp, "rt", encoding="utf-8", errors="replace") as gz:
+                raw = json.loads(gz.read())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        u = str(raw.get("url") or "")
+        m = str(raw.get("method") or row["method"] or "GET").upper()
+        rb = raw.get("request_body")
+        rh = _strip_credential_headers(raw.get("request_headers") if isinstance(raw.get("request_headers"), dict) else None)
+        if m == "GET" and "?" not in u:
+            continue
+        if m in ("POST", "PUT", "PATCH") and not rb and "?" not in u:
+            continue
+        _maybe_add(u, m, rb, rh)
+
+    # 2. Discovered HTML forms (mutating forms first, then parameterized GET forms)
+    forms_src: list[dict[str, Any]] = list(discovered_forms or [])
+    if not forms_src and shared is not None:
+        from hackbot.surfaces.web import html_forms
+
+        forms_src = html_forms.read_forms_artifact(shared)
+    forms_sorted = sorted(
+        forms_src,
+        key=lambda f: (0 if str(f.get("method") or "GET").upper() in ("POST", "PUT", "PATCH") else 1),
+    )
+    for frm in forms_sorted:
+        if len(candidates) >= limit:
+            break
+        action_u = str(frm.get("action") or "").strip()
+        fm = str(frm.get("method") or "GET").upper()
+        fields = [fld for fld in (frm.get("fields") or []) if isinstance(fld, dict) and fld.get("name")]
+        if not action_u or not fields:
+            continue
+        pairs: list[tuple[str, str]] = []
+        has_non_csrf = False
+        for fld in fields:
+            fn = str(fld["name"])
+            if fn.lower() not in _PARSER_DIFF_CSRF_FIELDS and str(fld.get("type") or "") != "hidden":
+                has_non_csrf = True
+            pairs.append(
+                (
+                    fn,
+                    _synth_field_value(
+                        fn,
+                        str(fld.get("type") or "text"),
+                        [str(o) for o in (fld.get("options") or []) if o] or None,
+                        str(fld.get("value_preview") or ""),
+                    ),
+                )
+            )
+        if not has_non_csrf or not pairs:
+            continue
+        if fm == "GET":
+            pu = urlsplit(action_u)
+            _maybe_add(
+                urlunsplit((pu.scheme, pu.netloc, pu.path, urlencode(pairs), "")),
+                "GET",
+                None,
+                None,
+            )
+        else:
+            enctype = str(frm.get("enctype") or "application/x-www-form-urlencoded")
+            if "json" in enctype.lower():
+                _maybe_add(action_u, fm, {k: v for k, v in pairs}, {"Content-Type": "application/json"})
+            else:
+                _maybe_add(action_u, fm, urlencode(pairs), {"Content-Type": "application/x-www-form-urlencoded"})
+
+    # 3. OpenAPI specifications (`site-repo/api/openapi*.json`) with mutating JSON/form endpoints
+    base_target_u = str(store.get_target(target_id)["source_path"] or "") if store.get_target(target_id) else ""
+    if "://" in base_target_u:
+        specs_list: list[dict[str, Any]] = list(openapi_specs or [])
+        if shared is not None:
+            for spec_fn in ("openapi-stage0.json", "openapi.json", "openapi-inferred.json"):
+                sp = shared / "site-repo" / "api" / spec_fn
+                if sp.is_file():
+                    try:
+                        loaded = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(loaded, dict):
+                            specs_list.append(loaded)
+                    except ValueError:
+                        pass
+        base_root = f"{urlsplit(base_target_u).scheme}://{urlsplit(base_target_u).netloc}"
+        for sp_obj in specs_list:
+            for op in sp_obj.get("operations") or []:
+                if len(candidates) >= limit:
+                    break
+                if not isinstance(op, dict):
+                    continue
+                om = str(op.get("method") or "GET").upper()
+                op_path = str(op.get("path") or "").strip()
+                if om not in ("POST", "PUT", "PATCH") or not op_path or "{" in op_path:
+                    continue
+                params = [str(p) for p in (op.get("params") or []) if str(p).strip()]
+                if not params:
+                    continue
+                syn = {pn: _synth_field_value(pn) for pn in params[:5]}
+                _maybe_add(base_root + op_path, om, syn, {"Content-Type": "application/json"})
+
+    return candidates
+
 
 # Curated high-signal general web parameter wordlist for Arjun-style batched parameter mining.
 CURATED_PARAM_NAMES: tuple[str, ...] = (
@@ -1857,34 +2736,10 @@ def mine_parameters(
             requests_sent=requests_sent,
         )
 
-    volatile_json_keys: set[str] = set()
-    status_reflection_only = False
-    if base_sig_2 != base_sig:
-        try:
-            j1 = json.loads(base_body_text)
-            j2 = json.loads(base_body_text_2)
-        except ValueError:
-            j1 = j2 = None
-        if isinstance(j1, dict) and isinstance(j2, dict):
-            _find_volatile_json_keys(j1, j2, volatile_json_keys)
-            s1 = body_signature(json.dumps(_strip_json_keys(j1, volatile_json_keys), sort_keys=True))
-            s2 = body_signature(json.dumps(_strip_json_keys(j2, volatile_json_keys), sort_keys=True))
-            if s1 == s2:
-                base_sig = s1
-            else:
-                status_reflection_only = True
-        else:
-            status_reflection_only = True
+    volatile_json_keys, base_sig, status_reflection_only = _stabilize_two_baselines(base_body_text, base_body_text_2, base_sig)
 
     def _effective_sig(raw_body: str) -> str:
-        if volatile_json_keys:
-            try:
-                parsed = json.loads(raw_body)
-                if isinstance(parsed, dict):
-                    return body_signature(json.dumps(_strip_json_keys(parsed, volatile_json_keys), sort_keys=True))
-            except ValueError:
-                pass
-        return body_signature(raw_body)
+        return _effective_body_sig(raw_body, volatile_json_keys)
 
     discovered: list[dict[str, Any]] = list(saved_discovered)
     seen_discovered: set[tuple[str, str]] = {

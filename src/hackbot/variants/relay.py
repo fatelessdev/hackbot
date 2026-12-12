@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from hackbot.core.config import DEFAULT_DROID_HARNESS, infer_model_family
 from hackbot.core.paths import notes_path, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import (
+    canonical_path_shape,
     parse_iso_ts,
     resolve_hunt_budget_minutes,
     safe_json_loads,
@@ -534,10 +535,12 @@ def compile_unanchored_handoff(
     cands = store.list_candidates(target_id)
     cand_lines: list[str] = []
     for c in cands:
+        cid_num = int(c["cand_id"])
         locs = safe_json_loads(c["locations_json"], [])
         loc_str = ", ".join(str(x) for x in locs[:4]) if isinstance(locs, list) else ""
-        verdicts = store.list_verdicts(int(c["cand_id"]))
+        verdicts = store.list_verdicts(cid_num)
         proof_flows: list[str] = []
+        fg_feedback = ""
         for v in verdicts:
             pa = safe_json_loads(v["proof_artifacts_json"], {})
             if isinstance(pa, dict):
@@ -545,12 +548,113 @@ def compile_unanchored_handoff(
                     s = str(fid).strip()
                     if s and s not in proof_flows:
                         proof_flows.append(s)
+            if str(c["status"]) in ("held", "unproved") and (
+                str(v["role"] or "") == "final_gate" or not fg_feedback
+            ):
+                if v["reason"]:
+                    fg_feedback = " ".join(str(v["reason"]).split())[:150]
+        if str(c["status"]) == "held" and not fg_feedback:
+            rep_row = store.conn.execute(
+                "SELECT hold_reason FROM reports WHERE cand_id=? AND hold_reason IS NOT NULL ORDER BY report_id DESC LIMIT 1",
+                (cid_num,),
+            ).fetchone()
+            if rep_row is not None and rep_row["hold_reason"]:
+                fg_feedback = " ".join(str(rep_row["hold_reason"]).split())[:150]
         pf_str = f" | proof_flows: {', '.join(proof_flows[:3])}" if proof_flows else ""
+        gap_str = f" | missing/gate note: {fg_feedback}" if (str(c["status"]) in ("held", "unproved") and fg_feedback) else ""
         cand_lines.append(
-            f"- **Candidate #{c['cand_id']}** [{c['status']}]: {c['title']}"
+            f"- **Candidate #{cid_num}** [{c['status']}]: {c['title']}"
             + (f" ({loc_str})" if loc_str else "")
             + pf_str
+            + gap_str
         )
+
+    # Observed shapes, high-signal / new_links deltas, unprobed routes/forms, and OOB callbacks (zero facts/prose)
+    observed_shapes: set[str] = {
+        str(r["path_shape"] or "/")
+        for r in store.conn.execute(
+            "SELECT DISTINCT path_shape FROM observations WHERE target_id = ?",
+            (target_id,),
+        ).fetchall()
+    }
+    discovered_links: list[tuple[str, str]] = []
+    seen_disc: set[str] = set()
+    high_signal_lines: list[str] = []
+    for obs in store.conn.execute(
+        """
+        SELECT flow_id, actor_profile, method, path_shape, entities_json
+        FROM observations
+        WHERE target_id = ?
+          AND (entities_json LIKE '%"signals"%' OR entities_json LIKE '%"delta"%')
+        ORDER BY ts DESC
+        LIMIT 150
+        """,
+        (target_id,),
+    ).fetchall():
+        ent = safe_json_loads(obs["entities_json"], {})
+        if not isinstance(ent, dict):
+            continue
+        sigs = [
+            str(s)
+            for s in (ent.get("signals") or [])
+            if str(s) and not str(s).startswith(("SAME_BODY_AS_OWNER:", "COOKIE_MISSING_FLAGS:"))
+        ]
+        delta = ent.get("delta") if isinstance(ent.get("delta"), dict) else {}
+        new_links = [str(lnk).strip() for lnk in (delta.get("new_links") or []) if str(lnk).strip()]
+        for lnk in new_links:
+            shp = canonical_path_shape(lnk)
+            if shp and shp != "/" and not any(shp.lower().endswith(ext) for ext in _STATIC_EXTS):
+                if shp not in observed_shapes and shp not in seen_disc:
+                    seen_disc.add(shp)
+                    discovered_links.append((shp, f"`GET {shp}` (unlocked via `{obs['flow_id']}`)"))
+        if (sigs or new_links) and len(high_signal_lines) < 12:
+            bits: list[str] = []
+            if sigs:
+                bits.append("signals=" + ",".join(sigs[:3]))
+            if new_links:
+                bits.append("new_links=" + ",".join(new_links[:3]))
+            high_signal_lines.append(
+                f"- `{obs['flow_id']}` `{obs['method']} {obs['path_shape']}` ({obs['actor_profile']}): {'; '.join(bits)}"
+            )
+
+    from hackbot.surfaces.web import html_forms
+
+    unprobed_routes: list[str] = [item[1] for item in discovered_links[:10]]
+    forms_list = html_forms.read_forms_artifact(shared) if shared.is_dir() else []
+    for frm in forms_list:
+        ap = canonical_path_shape(str(frm.get("action_path") or frm.get("action") or "/"))
+        fm = str(frm.get("method") or "GET").upper()
+        if not ap or ap == "/" or any(ap.lower().endswith(ext) for ext in _STATIC_EXTS):
+            continue
+        if ap not in observed_shapes and ap not in seen_disc:
+            seen_disc.add(ap)
+            fnames = [str(f.get("name") or "") for f in (frm.get("fields") or []) if isinstance(f, dict) and f.get("name")]
+            fprev = f" fields={','.join(fnames[:4])}" if fnames else ""
+            unprobed_routes.append(f"`{fm} {ap}` (form{fprev})")
+    for rt in store.read_twin_sidecar(program_id, "routes"):
+        shp = canonical_path_shape(str(rt))
+        if not shp or shp == "/" or any(shp.lower().endswith(ext) for ext in _STATIC_EXTS):
+            continue
+        if shp not in observed_shapes and shp not in seen_disc:
+            seen_disc.add(shp)
+            unprobed_routes.append(f"`{shp}` (discovered route)")
+
+    probes_by_id = {str(pr["probe_id"]): pr for pr in store.list_oob_probes(target_id)}
+    oob_lines: list[str] = []
+    for hit in store.list_oob_hits(target_id=target_id):
+        if "source_status" in hit.keys() and str(hit["source_status"] or "") == "false_positive":
+            continue
+        pid = str(hit["probe_id"] or "")
+        pr = probes_by_id.get(pid)
+        lbl = str(pr["label"] or "") if (pr is not None and "label" in pr.keys()) else ""
+        chost = str(pr["canary_host"] or "") if pr is not None else ""
+        oob_lines.append(
+            f"- `{hit['hit_id']}` ({hit['protocol']} from {hit['remote_ip']})"
+            + (f" label=`{lbl}`" if lbl else "")
+            + (f" canary=`{chost}`" if chost else "")
+        )
+        if len(oob_lines) >= 10:
+            break
 
     if verified_primitives is not None:
         prim_lines = list(verified_primitives)
@@ -589,11 +693,20 @@ def compile_unanchored_handoff(
         *(obj_lines or ["- None harvested yet (`hb obj list`)."]),
         "",
         "## 5. Observed Endpoints (Sample Wire Map)",
-        *(endpoints[:55] or ["- None observed yet."]),
+        *(endpoints[:40] or ["- None observed yet."]),
+        "",
+        "## 6. Unprobed Discovered Routes & HTML Forms (0 Observations)",
+        *(unprobed_routes[:15] or ["- None detected in sidecars/forms/delta links."]),
+        "",
+        "## 7. High-Signal & Newly Unlocked Delta Flows",
+        *(high_signal_lines[:12] or ["- None recorded yet."]),
+        "",
+        "## 8. Verified OOB Callbacks",
+        *(oob_lines[:10] or ["- None recorded yet (`hb oob list`)."]),
         "",
     ]
-    if len(lines) > 220:
-        lines = lines[:219] + ["- *(truncated; query `hb obs list` / `hb evidence-index` for more)*"]
+    if len(lines) > 260:
+        lines = lines[:259] + ["- *(truncated; query `hb obs list` / `hb evidence-index` for more)*"]
     return safe_write_text(shared, out_path, "\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -609,8 +722,48 @@ def _prepare_next_wave_handoff(
     budget_m: float,
 ) -> Path:
     """Archive prior wave notes & raw primitives outside `notes/web_deep/`, rewrite `primitives.md`,
-    compile the unanchored handoff markdown, and reset Stop #1 coverage state."""
+    refresh `evidence-index.json` + `surface-dossier.md`, compile the unanchored handoff markdown,
+    and reset Stop #1 coverage state."""
+    from hackbot.surfaces.web import html_forms
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+    from hackbot.surfaces.web.evidence_index import merge_evidence_index
+
     verified_prims = sanitize_and_archive_primitives(shared, prev_wave)
+    t = store.get_target(target_id)
+    if t is not None:
+        obs_routes = [
+            str(r["path_shape"])
+            for r in store.conn.execute(
+                "SELECT DISTINCT path_shape FROM observations WHERE target_id=? AND status BETWEEN 200 AND 399 ORDER BY path_shape LIMIT 200",
+                (target_id,),
+            ).fetchall()
+            if str(r["path_shape"] or "") and not any(str(r["path_shape"]).lower().endswith(ext) for ext in _STATIC_EXTS)
+        ]
+        if obs_routes:
+            store.merge_twin_sidecar(str(t["program_id"]), "routes", obs_routes)
+        forms_now = html_forms.read_forms_artifact(shared) if shared.is_dir() else []
+        idx_path = shared / "evidence-index.json"
+        if shared.is_dir():
+            merge_evidence_index(
+                idx_path,
+                {
+                    "target_id": target_id,
+                    "routes": store.read_twin_sidecar(str(t["program_id"]), "routes")[:200],
+                    "forms_count": len(forms_now),
+                    "forms_preview": [
+                        {
+                            "action_path": str(f.get("action_path") or "/"),
+                            "method": str(f.get("method") or "GET"),
+                            "fields": [str(fld.get("name") or "") for fld in (f.get("fields") or []) if isinstance(fld, dict) and fld.get("name")][:12],
+                            "csrf_fields": list(f.get("csrf_fields") or [])[:6],
+                        }
+                        for f in forms_now[:25]
+                    ],
+                    "wave_refreshed": next_wave,
+                },
+                root=shared,
+            )
+        compile_surface_dossier(store, target_id, shared)
     out = compile_unanchored_handoff(
         store,
         cfg,

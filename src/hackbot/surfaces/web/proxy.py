@@ -8,7 +8,7 @@ Transparently enforces all 5 security & integrity invariants on every HTTP, HTTP
 redirect hop, and WebSocket upgrade:
 1. Fail-closed `ScopeChecker(scope_json, approved_scope_hash, anti_ai_status=...)` (blocks out-of-scope hosts/paths
    AND self-lockout paths like `/logout*` with HTTP 403 JSON).
-2. Per-host `<= 0.8 RPS` pacing + `RateAndWafGuard` 900s WAF freeze (returns HTTP 429 + Retry-After).
+2. Per-host `<= 2.0 RPS` active pacing (`<= 8.0 RPS` static/browser assets) + `RateAndWafGuard` AIMD 429 step-down and 900s WAF freeze (returns HTTP 429 + Retry-After).
 3. Auto-injected `programs.required_headers_json` (e.g. `X-YesWeHack`) + optional `X-HB-Actor`
    session header injection (stripped before upstream) + `>= 3` consecutive 401 `session_expired` breaker.
 4. DNS/IP SSRF guard (`verify_resolved_host_public`) blocking RFC1918, loopback, link-local,
@@ -64,6 +64,7 @@ from websockets.exceptions import PayloadTooBig, ProtocolError as WsProtocolErro
 from websockets.frames import Frame as WsFrame, Opcode as WsOpcode
 
 from hackbot.core.models import Fact, Observation, is_anti_ai_eligible
+from hackbot.core.redact import is_placeholder
 from hackbot.core.store import validate_actor_profile
 from hackbot.core.transport import (
     UpstreamTransportConfig,
@@ -1572,14 +1573,19 @@ class WebScopeProxy:
             for k, v in hdrs.items():
                 kl = k.lower()
                 sv = v.strip()
-                if not sv:
+                if not sv or is_placeholder(sv):
                     continue
                 if kl == "cookie":
-                    cookies.update(_parse_cookie_header(sv))
+                    for ck, cv in _parse_cookie_header(sv).items():
+                        if not is_placeholder(cv):
+                            cookies[ck] = cv
                 elif kl == "authorization":
+                    tok_part = sv[7:].strip() if sv.lower().startswith("bearer ") else sv
+                    if is_placeholder(tok_part):
+                        continue
                     saved_hdrs["Authorization"] = sv
                     if sv.lower().startswith("bearer "):
-                        jwt_raw = sv[7:].strip() or None
+                        jwt_raw = tok_part or None
                 elif kl in _EXTRA_AUTH_HEADERS:
                     saved_hdrs[k] = sv
             if not cookies and not saved_hdrs and not jwt_raw:
@@ -1878,11 +1884,19 @@ class WebScopeProxy:
             await writer.drain()
             return False
 
-        # Smoothly pace requests to stay <= effective_host_rps (skips delay on local loopback fixtures for fast labs).
+        # Smoothly pace requests to stay <= effective_host_rps (static/browser GET/HEAD uses a dedicated 8 RPS / burst-20 bucket; skips delay on local loopback fixtures).
         is_local = host in ("127.0.0.1", "localhost", "::1")
         if not is_local:
+            from hackbot.gateway.server import is_static_asset_request
+
+            static_req = is_static_asset_request(method, pu.path or "/")
             for _ in range(30):
-                allowed, reason, wait_s = self.guard.check_and_consume(host, self.program_max_rps, path_shape=path_shape)
+                allowed, reason, wait_s = self.guard.check_and_consume(
+                    host,
+                    self.program_max_rps,
+                    path_shape=path_shape,
+                    is_static_asset=static_req,
+                )
                 if allowed:
                     break
                 if reason in ("waf_frozen", "endpoint_rate_limited"):
@@ -2046,7 +2060,7 @@ class WebScopeProxy:
         if orig_ce and decoded_ok:
             resp_hdrs["X-HB-Upstream-Content-Encoding"] = orig_ce
 
-        # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=2 distinct 429 paths in 60s)
+        # Feed RateAndWafGuard (triggers 900s waf_freeze on WAF signatures or >=4 distinct 429 paths in 60s; AIMD halves host RPS on plain 429)
         from hackbot.core.models import Fact
         from hackbot.gateway.server import classify_rate_or_waf
 
@@ -2101,6 +2115,8 @@ class WebScopeProxy:
                         "via": "proxy",
                     },
                 )
+        else:
+            self.guard.record_clean_response(host)
 
         # Per-actor Set-Cookie sliding-session rotation (strictly excludes direct/unauth/auth_*/auth_override/auth-mint).
         self._rotate_actor_cookies(

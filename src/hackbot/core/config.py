@@ -371,10 +371,12 @@ class HackbotConfig:
     web_proxy_enabled: bool = field(default_factory=lambda: os.environ.get("HACKBOT_WEB_PROXY", "0") == "1")
     allow_local_fixture_scope: bool = field(default_factory=lambda: os.environ.get("HACKBOT_ALLOW_LOCAL_SCOPE", "0") == "1")
 
-    # Raw home-ISP network safety limits (vpn_mode=True unlocks higher max_rps post-Bounty #1)
+    # Raw home-ISP network safety limits (no-VPN active ceiling 2.0 RPS/host + 8.0 RPS static/browser assets;
+    # vpn_mode=True unlocks up to 10.0 RPS/host when program policy allows)
     vpn_mode: bool = field(default_factory=lambda: os.environ.get("HACKBOT_VPN_MODE", "0") == "1")
-    max_rps_per_host: float = 0.8
-    max_rps_global: float = 2.5
+    max_rps_per_host: float = 2.0
+    max_rps_global: float = 5.0
+    max_rps_static_per_host: float = 8.0
     max_rps_vpn_ceiling: float = 10.0
     waf_freeze_seconds: int = field(
         default_factory=lambda: max(1, int(os.environ.get("HACKBOT_WAF_FREEZE_SECONDS", "900")))

@@ -51,6 +51,8 @@ _AUTOMATED_TRANSCRIPT_PREFIXES: tuple[str, ...] = (
     "[Progress & Pivot Advisory]",
     "[Relay Checkpoint]",
     "Soft web coverage advisory",
+    "Web coverage gate (",
+    "Script Output from call_",
     "Conversation history has been compacted",
     "Final Gate requested ONE targeted proof clarification",
     "Verify candidate ",
@@ -89,7 +91,7 @@ CREATE TABLE IF NOT EXISTS programs (
     handle TEXT NOT NULL,
     signal_gated INTEGER NOT NULL DEFAULT 0 CHECK (signal_gated IN (0,1)),
     auto_signup_allowed INTEGER NOT NULL DEFAULT 1 CHECK (auto_signup_allowed IN (0,1)),
-    max_rps REAL NOT NULL DEFAULT 0.8 CHECK (max_rps > 0 AND max_rps <= 10.0),
+    max_rps REAL NOT NULL DEFAULT 2.0 CHECK (max_rps > 0 AND max_rps <= 10.0),
     shared_code_family TEXT,
     required_headers_json TEXT NOT NULL DEFAULT '{}',
     scope_json TEXT NOT NULL,
@@ -1800,9 +1802,9 @@ class HuntStore:
             "UPDATE runs SET status=?, last_progress_at=?, ended_at=CASE WHEN ? THEN COALESCE(ended_at, ?) ELSE ended_at END WHERE run_id=?",
             (status, now, int(ended), now, run_id),
         )
-        if terminal:
-            self.conn.execute("DELETE FROM actor_leases WHERE owner_run_id=?", (run_id,))
         self.conn.commit()
+        if terminal:
+            self.release_run_leases(run_id)
 
     # --------------------------------------------------------------- candidates
     def add_candidate(

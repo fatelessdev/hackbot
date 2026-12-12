@@ -654,21 +654,23 @@ def test_workflow_breaker_refuses_self_lockout_and_respects_rate_limit(
     assert "self-lockout" in res["error"]
     assert called == []
 
-    # Verify RateAndWafGuard enforces <= 0.8 RPS on the gateway
+    # Verify RateAndWafGuard enforces per-host RPS + proportional burst capacity on the gateway
     tok = seed_run(store, run_id="run_rl", target_id=tid, role="web_deep")
     gw = GatewayHandler(
         store,
         config=tmp_cfg,
         http_transport=lambda m, u, h, b: {"status": 200, "headers": {}, "body": '{"ok":true}', "content_type": "application/json"},
-        clock=lambda: 1000.0,  # frozen clock: burst capacity is 1.6 tokens -> 2nd request must be rate-limited!
+        clock=lambda: 1000.0,  # frozen clock: at max_rps=0.8 burst capacity is 2.0 tokens -> 3rd request must be rate-limited!
         allow_local_fixture_scope=True,
         notifier=lambda *a: None,
     )
     run_row = dict(store.get_run("run_rl") or {})
     r1 = gw._execute_scoped_http(run_row, tid, "user_a", "GET", f"{base_url}/api/orders/ord_1")
     r2 = gw._execute_scoped_http(run_row, tid, "user_a", "GET", f"{base_url}/api/orders/ord_2")
+    r3 = gw._execute_scoped_http(run_row, tid, "user_a", "GET", f"{base_url}/api/orders/ord_3")
     assert r1["ok"] is True
-    assert r2["ok"] is False and r2["error"] == "host_rate_limit"
+    assert r2["ok"] is True
+    assert r3["ok"] is False and r3["error"] == "host_rate_limit"
     _ = tok
 
 

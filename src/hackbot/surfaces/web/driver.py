@@ -89,7 +89,10 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     routes = store.read_twin_sidecar(program_id, "routes")
     gql_ops = store.read_twin_sidecar(program_id, "graphql_ops")
     sinks = store.read_twin_sidecar(program_id, "sinks")
-    sessions = store.list_sessions(target_id)
+    all_sessions = store.list_sessions(target_id)
+    named_sessions = [s for s in all_sessions if not str(s["actor_profile"]).startswith("auth_")]
+    inferred_sessions = [s for s in all_sessions if str(s["actor_profile"]).startswith("auth_")]
+    sessions = named_sessions if named_sessions else all_sessions
     auth_facts = [
         str(row["summary"]).strip()
         for row in store.conn.execute(
@@ -119,6 +122,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     tech_stack: list[str] = []
     secrets_count = 0
     wasm_decompiled: list[str] = []
+    parser_diff_hits: list[dict[str, Any]] = []
     idx_path = shared / "evidence-index.json"
     if shared.is_dir():
         try:
@@ -133,6 +137,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
                     tech_stack.append(s_fw)
             secrets_count = int(idx.get("secrets_count") or 0)
             wasm_decompiled = [Path(str(w)).name for w in (idx.get("wasm_decompiled") or []) if str(w).strip()][:15]
+            parser_diff_hits = [d for d in (idx.get("parser_diff_hits") or []) if isinstance(d, dict)][:10]
             for u in idx.get("unknowns") or []:
                 s = str(u).strip()
                 if s and s not in unknowns:
@@ -203,7 +208,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"# Surface Dossier — {handle} (`{target_id}`)",
         "",
         f"- **Generated:** {utc_now_iso()}",
-        f"- **Platform:** `{platform}` | **Anti-AI Status:** `{anti_ai}` | **Max RPS/host:** `{p['max_rps'] if p else 0.8}`",
+        f"- **Platform:** `{platform}` | **Anti-AI Status:** `{anti_ai}` | **Max RPS/host:** `{p['max_rps'] if p else 2.0}`",
         f"- **Required Safe-Harbor Headers:** `{json.dumps(req_headers, sort_keys=True)}`",
     ]
     in_scope_lines = [f"- `{x}`" for x in in_scope[:40]] or ["- *(none recorded)*"]
@@ -215,12 +220,33 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
     if omitted_sinks > 0:
         sinks_preview += f" *(+{omitted_sinks} omitted by per-file/per-category caps — see `evidence-index.json`)*"
 
+    parser_diff_line = (
+        [
+            "- **Stage-0 Parser-Diff Hits ({n}):** ".format(n=len(parser_diff_hits))
+            + "; ".join(
+                f"`{d.get('method', 'POST')} {urlparse(str(d.get('url') or '')).path or '/'}` "
+                f"[{d.get('classification')}: `{d.get('variant')}` -> status {d.get('status')}, "
+                f"flow `{d.get('flow_id')}`]"
+                for d in parser_diff_hits[:5]
+            )
+        ]
+        if parser_diff_hits
+        else []
+    )
     sec2_3_lines: list[str] = [
         "",
         "## 2. Auth Sessions & Seeded Actor Objects",
         *(
             [_fmt_session(s) for s in sessions]
-            or ["- *(no sessions stored — register test accounts and run `hb session set user_a --cookies-json '{\"session\":\"...\"}'` inside your sandbox)*"]
+            + (
+                [
+                    f"- Inferred script credentials: {len(inferred_sessions)} ephemeral `auth_*` session(s) captured (`hb session list` for details)"
+                ]
+                if (named_sessions and inferred_sessions)
+                else []
+            )
+            if (sessions or inferred_sessions)
+            else ["- *(no sessions stored — register test accounts and run `hb session set user_a --cookies-json '{\"session\":\"...\"}'` inside your sandbox)*"]
         ),
         *(
             [
@@ -243,6 +269,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         f"- **JS Sinks ({len(sinks)}):** {sinks_preview}",
         f"- **Offline Secrets & WASM:** `secrets_count={secrets_count}` | **WASM Decompiled ({len(wasm_decompiled)}):** {', '.join(f'`{w}`' for w in wasm_decompiled) or '*(none)*'}",
         f"- **Stitched Workflows ({len(workflows)}):** {wf_line}",
+        *parser_diff_line,
     ]
     sec4_5_lines: list[str] = [
         "",
@@ -253,7 +280,7 @@ def compile_surface_dossier(store: "HuntStore", target_id: str, shared: Path) ->
         *rec_skill_line,
         "- After login, run `hb crawl --actor user_a` to map all authenticated pages, links, `<form>` inputs, and learned OpenAPI schemas in 1 call.",
         "- Multi-tenant AuthZ & Autorize diffing (`hb sweep --mode autorize --actor-owner user_a --actor-probe user_b`, `hb sweep --mode authz-matrix`, `fk-graft`, and `hb req --actor user_b`).",
-        "- Parameter & route discovery (`hb probe <url> --actor user_a --mine-params both` / `--paths ...`).",
+        "- Parameter & parser-differential probing (`hb probe <url> --actor user_a --mine-params both` and `hb sweep [<url|flow_id>] --mode parser-diff --actor user_a` for Content-Type/bracket/HPP/JSON-type bypasses).",
         (
             "- Auth/OAuth/SSO/JWT token validation (`hb jwt inspect|tamper --actor user_a`), bounded TOCTOU races (`hb race`), and blind OOB callbacks (`hb oob new` + `hb oob poll --wait 10`)."
             if any(r["skill"] == "bb-web-jwt-proto" for r in rec_items)
@@ -891,7 +918,7 @@ class WebSurfaceDriver:
         policy_text: str = str(kwargs.get("policy_text") or "")
         policy_file: str | Path | None = kwargs.get("policy_file")
         campaign_mode: str = str(kwargs.get("campaign_mode") or "bounty")
-        max_rps: float = float(kwargs.get("max_rps", 0.8))
+        max_rps: float = float(kwargs.get("max_rps", 2.0))
         allow_self_lockout: bool = bool(kwargs.get("allow_self_lockout", False))
         ev_score: float | None = kwargs.get("ev_score")
         freshness_tier: str | None = kwargs.get("freshness_tier")

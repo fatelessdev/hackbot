@@ -273,9 +273,12 @@ def is_sensitive_key(key: str) -> bool:
     return False
 
 
-def _is_placeholder(val: str) -> bool:
+def is_placeholder(val: str) -> bool:
     s = (val or "").strip()
     return not s or bool(_PLACEHOLDER_RE.fullmatch(s))
+
+
+_is_placeholder = is_placeholder
 
 
 def is_extractable_session_secret(val: Any) -> bool:

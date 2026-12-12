@@ -36,7 +36,7 @@ class Program:
     updated_at: str
     signal_gated: int = 0
     auto_signup_allowed: int = 1
-    max_rps: float = 0.8
+    max_rps: float = 2.0
     shared_code_family: str | None = None
     required_headers_json: str = "{}"
     anti_ai_status: str = "unknown"  # allowed | restricted | prohibited | unknown

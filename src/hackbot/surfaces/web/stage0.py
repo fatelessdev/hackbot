@@ -549,6 +549,7 @@ def _probe_hosts_pd_httpx(
     timeout_s: float = 25.0,
     allow_local_fixture_scope: bool = False,
     upstream_transport: UpstreamTransportConfig | None = None,
+    diagnostics_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run ProjectDiscovery `pd-httpx` (`-fr=false`, no redirect following) on pre-validated in-scope URLs
     through `WebScopeProxy` to collect live status, title, server, content-length, and Wappalyzer tech fingerprints."""
@@ -557,6 +558,7 @@ def _probe_hosts_pd_httpx(
     argv = [
         pd_bin,
         "-silent",
+        "-duc",
         "-json",
         "-td",
         "-title",
@@ -571,7 +573,10 @@ def _probe_hosts_pd_httpx(
         "-timeout",
         "8",
     ]
-    if not allow_local_fixture_scope:
+    # When routing through local WebScopeProxy (-http-proxy http://127.0.0.1:<port>), do NOT pass
+    # `-deny 127.0.0.0/8,...` to pd-httpx: pd-httpx applies `-deny` to the proxy dial itself and
+    # silently drops every probe! WebScopeProxy + verify_resolved_host_public enforce SSRF upstream.
+    if not allow_local_fixture_scope and not proxy_url:
         argv.extend(["-deny", _PD_HTTPX_DENY_CIDRS])
     if proxy_url:
         argv.extend(["-http-proxy", proxy_url])
@@ -589,6 +594,11 @@ def _probe_hosts_pd_httpx(
         env=env,
         check=False,
     )
+    if diagnostics_out is not None:
+        diagnostics_out["returncode"] = int(proc.returncode)
+        err_txt = " ".join((proc.stderr or "").split()).strip()
+        if err_txt:
+            diagnostics_out["stderr"] = err_txt[:300]
     out: list[dict[str, Any]] = []
     for ln in (proc.stdout or "").splitlines():
         if not ln.strip():
@@ -739,6 +749,72 @@ def collect_live_stage0(
             unknowns.append(f"http GET {url} failed: {exc}")
             return None
 
+    def _stage0_http_call(
+        actor: str,
+        method: str,
+        url: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if not checker.check_url(url).allowed:
+            return {"ok": False, "error": "scope denied"}
+        target_host = (urlparse(url).hostname or "").strip().strip("[]")
+        if is_metadata_or_link_local_host(target_host):
+            return {"ok": False, "error": f"ssrf denied: link-local/metadata host {target_host}"}
+        if not active_allow_local:
+            if transport_cfg.uses_remote_proxy_dns:
+                if is_literal_private_or_metadata_host(target_host):
+                    return {"ok": False, "error": f"ssrf denied: private literal host {target_host}"}
+            else:
+                try:
+                    verify_resolved_host_public(url)
+                except Exception as exc:
+                    return {"ok": False, "error": f"ssrf denied: {exc}"}
+        if proxy_http_client is None:
+            return {"ok": False, "error": "web_proxy_dead"}
+        is_local = active_allow_local or _is_loopback_host(target_host)
+        if not is_local and ephemeral_proxy is None:
+            # External non-ephemeral proxy fallback: space requests per effective_host_rps without double-sleeping WebScopeProxy.
+            time.sleep(max(0.05, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 2.0)), 0.05)))
+        req_hdrs: dict[str, str] = {"User-Agent": cfg.recon_user_agent, "X-HB-Actor": actor or "unauth", **req_headers}
+        raw_content: bytes | None = None
+        if body is not None:
+            if isinstance(body, (dict, list)):
+                raw_content = json.dumps(body).encode("utf-8")
+                if "content-type" not in {k.lower() for k in (headers or {})}:
+                    req_hdrs["Content-Type"] = "application/json"
+            else:
+                raw_content = str(body).encode("utf-8")
+        if headers:
+            for hk, hv in headers.items():
+                low = str(hk).lower()
+                if low == "content-type":
+                    req_hdrs = {k: v for k, v in req_hdrs.items() if k.lower() != "content-type"}
+                if low not in ("host", "content-length", "transfer-encoding"):
+                    req_hdrs[str(hk)] = str(hv)
+        try:
+            resp = proxy_http_client.request(method.upper(), url, headers=req_hdrs, content=raw_content)
+            st = int(resp.status_code)
+            rbody = resp.text
+            fid = str(resp.headers.get("x-hb-flow-id") or "").strip() or None
+            if st == 429:
+                low_b = rbody.lower()
+                err_tok = "waf_frozen" if ("waf" in low_b or "freeze" in low_b) else "rate_limit"
+                return {"ok": False, "status": st, "flow_id": fid, "error": err_tok, "body": rbody}
+            return {
+                "ok": True,
+                "status": st,
+                "headers": dict(resp.headers.items()),
+                "body": rbody,
+                "flow_id": fid,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"transport_error: {exc}"}
+
+    parser_diff_hits: list[dict[str, Any]] = []
+    parser_diff_crashes: list[dict[str, Any]] = []
+    parser_diff_checked = 0
+
     try:
         if enable_network:
             pstate = read_proxy_state(cfg, target_id)
@@ -868,8 +944,9 @@ def collect_live_stage0(
                 safe_probe_urls.append(pu)
             if pd_httpx and safe_probe_urls:
                 is_local_probe = all(_is_loopback_host(urlparse(u).hostname or "") for u in safe_probe_urls)
-                rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+                rl = 15 if is_local_probe else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 2.0))))
                 try:
+                    httpx_diag: dict[str, Any] = {}
                     live_hosts = _probe_hosts_pd_httpx(
                         pd_httpx,
                         safe_probe_urls,
@@ -878,9 +955,32 @@ def collect_live_stage0(
                         proxy_url=active_proxy_url,
                         proxy_env=active_proxy_env,
                         allow_local_fixture_scope=active_allow_local,
+                        diagnostics_out=httpx_diag,
                     )
                     tech_set = {t_name for row in live_hosts for t_name in (row.get("tech") or [])}
                     tech_stack = sorted(tech_set)[:40]
+                    if not live_hosts or int(httpx_diag.get("returncode") or 0) != 0:
+                        rc = httpx_diag.get("returncode")
+                        err_snip = str(httpx_diag.get("stderr") or "").strip()
+                        if not live_hosts:
+                            detail = f" (rc={rc}" + (f", stderr={err_snip}" if err_snip else "") + ")" if rc not in (None, 0) or err_snip else ""
+                            unknowns.append(
+                                f"pd-httpx returned 0 live hosts for {len(safe_probe_urls)} in-scope URL(s) via {active_proxy_url or 'direct'}{detail}"
+                            )
+                            store.append_event(
+                                "stage0_pd_httpx_empty",
+                                {
+                                    "target_id": target_id,
+                                    "urls": len(safe_probe_urls),
+                                    "proxied": bool(active_proxy_url),
+                                    **({"returncode": rc} if rc is not None else {}),
+                                    **({"stderr": err_snip} if err_snip else {}),
+                                },
+                            )
+                        elif rc not in (None, 0):
+                            unknowns.append(
+                                f"pd-httpx exited rc={rc} after partial results" + (f": {err_snip}" if err_snip else "")
+                            )
                     for row in live_hosts:
                         lu = str(row.get("url") or "").rstrip("/")
                         if lu and lu not in seed_urls and checker.check_url(lu).allowed and 200 <= int(row.get("status") or 0) < 400:
@@ -1036,8 +1136,8 @@ def collect_live_stage0(
                             for lk in parsed_wk["links"]:
                                 if checker.check_url(lk).allowed and lk not in robots_entrypages:
                                     robots_entrypages.append(lk)
-                    if not is_local:
-                        time.sleep(max(0.25, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 0.8)), 0.2)))
+                    if not is_local and ephemeral_proxy is None:
+                        time.sleep(max(0.05, 1.0 / max(cfg.effective_host_rps(float(p["max_rps"] or 2.0)), 0.05)))
 
             # 2b. Scoped shallow Katana crawl (depth 2, JS endpoint extraction, RPS-capped, 20s duration cap)
             # Routed through WebScopeProxy (-proxy) AND constrained with explicit -fs/-cs/-cos flags so
@@ -1055,11 +1155,12 @@ def collect_live_stage0(
                             unknowns.append(f"blocked non-public host for katana {base}: {exc}")
                             continue
                     is_local = _is_loopback_host(urlparse(base).hostname or "")
-                    eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 0.8))))
+                    eff_rl = 10 if is_local else max(1, int(cfg.effective_host_rps(float(p["max_rps"] or 2.0))))
                     k_argv = [
                         katana,
                         "-u",
                         base,
+                        "-duc",
                         "-d",
                         "2",
                         "-jc",
@@ -1249,6 +1350,23 @@ def collect_live_stage0(
                                 safe_write_text(shared, js_dir / (fname + ".map"), map_body, encoding="utf-8", errors="replace")
                                 entry["source_map"] = True
                 mirrored_js.append(entry)
+
+            # 4c. Bounded deterministic parser-differential sweep over safe discovered forms & OpenAPI write ops.
+            if discovered_forms or parsed_openapi_specs:
+                from hackbot.surfaces.web.sweep import ParameterSweeper
+
+                pdiff_res = ParameterSweeper(store).parser_diff_auto_surface(
+                    target_id,
+                    _stage0_http_call,
+                    actor="unauth",
+                    limit=6,
+                    max_total_requests=48,
+                    discovered_forms=discovered_forms,
+                    openapi_specs=parsed_openapi_specs,
+                )
+                parser_diff_checked = int(pdiff_res.get("endpoints_checked") or 0)
+                parser_diff_hits = list(pdiff_res.get("differentials") or [])
+                parser_diff_crashes = list(pdiff_res.get("crash_anomalies") or [])
     finally:
         if proxy_http_client is not None:
             proxy_http_client.close()
@@ -1333,12 +1451,23 @@ def collect_live_stage0(
             "mirrored_js": mirrored_js,
             "sourcemaps_unpacked": sourcemaps_unpacked,
             "jsluice_urls": jsluice_urls[:100],
+            "parser_diff_endpoints_checked": parser_diff_checked,
+            "parser_diff_hits": parser_diff_hits[:20],
+            "parser_diff_crashes": parser_diff_crashes[:10],
             "unknowns": unknowns[:40],
         },
         root=shared,
     )
 
     dossier_path = compile_surface_dossier(store, target_id, shared)
+    turn1_snapshot = shared / "surface-dossier.turn1.md"
+    if not turn1_snapshot.exists() and dossier_path.is_file():
+        safe_write_text(
+            shared,
+            turn1_snapshot,
+            dossier_path.read_text(encoding="utf-8", errors="replace"),
+            encoding="utf-8",
+        )
     store.append_event(
         "stage0_collected",
         {
@@ -1353,6 +1482,7 @@ def collect_live_stage0(
             "graphql_ops": len(gql_ops),
             "secrets": len(secrets),
             "wasm_decompiled": len(wasm_decompiled),
+            "parser_diff_hits": len(parser_diff_hits),
             "llm_tokens_used": 0,
         },
     )

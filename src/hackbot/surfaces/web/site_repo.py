@@ -366,6 +366,7 @@ def materialize_site_repo(
         unknowns,
         ssr_fallback=ssr_fallback,
         decompiled=bool(recovered_files or total_src_bytes >= MIN_OFFLINE_DECOMPILE_BYTES or wasm_files or gql_ops),
+        total_js_bytes=total_src_bytes,
     )
 
     if init_git_repo and not (repo / ".git").exists():
@@ -436,6 +437,7 @@ def write_attack_targets_md(
     *,
     ssr_fallback: bool = False,
     decompiled: bool = True,
+    total_js_bytes: int | None = None,
 ) -> Path:
     capped_findings, omitted_findings = spa_analyzer.cap_whitebox_leads(findings)
     lead_lines = [
@@ -456,7 +458,8 @@ def write_attack_targets_md(
     elif decompiled:
         mode_label = "Decompiled SPA White-Box Audit (`site-repo/src/`)"
     else:
-        mode_label = "Small-Script SPA / API Audit (`site-repo/src/`, offline `web_broad` skipped < 50 KB)"
+        kb_note = f"{total_js_bytes / 1024:.1f} KB" if total_js_bytes is not None else f"< {MIN_OFFLINE_DECOMPILE_BYTES // 1024} KB"
+        mode_label = f"Small-Script SPA / API Audit (`site-repo/src/`, offline `web_broad` skipped; {kb_note} JS)"
     lines = [
         "# White-Box Offline Attack Targets (`site-repo/`, 0 RPS)",
         "",

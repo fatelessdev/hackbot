@@ -185,10 +185,19 @@ def _resolve_single_spec(
     if parsed.query:
         path_and_query = f"{path_and_query}?{parsed.query}"
 
-    # Auto-infer JSON Content-Type when caller passes a structured body or JSON string without explicit Content-Type
+    # Auto-infer Content-Type when caller passes a structured/JSON or form-encoded body without explicit Content-Type
     if isinstance(body, (dict, list)) or (isinstance(body, str) and body.lstrip().startswith(("{", "["))):
         if not any(k.lower() == "content-type" for k in extra_headers):
             extra_headers["Content-Type"] = "application/json"
+    elif (
+        isinstance(body, str)
+        and body.strip()
+        and "=" in body
+        and "\n" not in body
+        and not body.lstrip().startswith("<")
+    ):
+        if not any(k.lower() == "content-type" for k in extra_headers):
+            extra_headers["Content-Type"] = "application/x-www-form-urlencoded"
 
     return (
         _RaceRequestSpec(
@@ -487,8 +496,9 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     )
     err_or_5xx = sum(1 for r in results if ("error" in r) or (int(r.get("status") or 0) >= 500))
     all_unavailable = count > 0 and err_or_5xx == count
+    all_invalid_media = count > 0 and sum(1 for r in results if int(r.get("status") or 0) == 415) == count
     out: dict[str, Any] = {
-        "ok": not all_unavailable,
+        "ok": not all_unavailable and not all_invalid_media,
         "url": primary.url,
         "method": primary.method,
         "count": count,
@@ -508,6 +518,11 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         out["error"] = (
             f"race_target_unavailable: all {count} burst requests returned 5xx or transport errors "
             f"(statuses={statuses}); target may be restarting or rate-shedding"
+        )
+    elif all_invalid_media:
+        out["error"] = (
+            f"race_invalid_media_type: all {count} burst requests returned HTTP 415 Unsupported Media Type "
+            f"(statuses={statuses}); set an explicit Content-Type header matching the endpoint"
         )
     return out
 

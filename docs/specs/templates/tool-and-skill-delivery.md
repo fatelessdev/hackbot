@@ -64,8 +64,8 @@ Droid renders allowed skills as 1-line `name: <trigger>` entries in `<system-rem
 
 | Skill Name | Size Cap | Loaded When? | Roles Allowed | Focus |
 |---|---:|---|---|---|
-| **`bb-web-hunt`** *(Core)* | `<= 55` lines | Start of any live Web/API hunt | `cartographer`, `web_broad`, `web_deep` | Transparent `WebScopeProxy`, single-source `hb` CLI workflow, multi-actor verification, immediate filing |
-| **`bb-web-verify`** *(Core)* | `<= 55` lines | Verification & filing gates (inlined on `final_gate`) | `verifier`, `final_gate` | Triager kill checklist, `Judged by its Patch`, negative control proof, authoritative `hb cvss`, `hb report lint` |
+| **`bb-web-hunt`** *(Core)* | `<= 55` lines | Start of any live Web/API hunt | `cartographer`, `web_broad`, `web_deep` | Transparent `WebScopeProxy`, single-source `hb` CLI workflow (`parser-diff`, `authz-matrix`, `fk-graft`), multi-actor verification, immediate filing |
+| **`bb-web-verify`** *(Core)* | `<= 55` lines | Verification & filing gates (inlined on `final_gate`) | `verifier`, `final_gate` | Triager kill checklist, `Judged by its Patch`, negative control proof (`hb oracle replay`), bot-CSRF state readback bar, authoritative `hb cvss`, `hb report lint` |
 | **`bb-web-chain`** *(Core)* | `<= 55` lines | Chaining leaks/tokens/primitives or sweeping guard-holds | `web_deep`, `chainer` | `primitives.md`, Settled Target Ledger, `--chain-of`, sibling-endpoint/router/encoding sweeps |
 | **`bb-web-graphql`** *(Micro)* | `<= 30` lines | `/graphql`, GraphQL AST ops, or Apollo/Relay clients | `web_broad`, `web_deep`, `chainer` | Offline GraphQL schema, `hb sweep fk-graft` on GraphQL variables, batching/alias & nested authz gaps |
 | **`bb-web-oauth`** *(Micro)* | `<= 30` lines | OAuth2/OIDC/SSO/SAML, `.well-known/openid-configuration`, magic links | `web_deep`, `chainer` | `redirect_uri` chains, `state`/PKCE fixation, code/token reuse (`hb race`), cross-tenant SSO linking |

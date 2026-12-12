@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 WEB_VERDICT_ROLES = frozenset({"web_deep", "verifier", "chainer", "final_gate"})
 _VERIFIED_PRIM_RE = re.compile(r"VERIFIED\((flow_[A-Za-z0-9_-]+)\)")
+_FLOW_ID_REF_RE = re.compile(r"\bflow_[A-Za-z0-9_-]{8,}\b")
 _CVSS_IN_TEXT_RE = re.compile(r"CVSS:3\.1/[A-Za-z0-9:/]+")
 
 
@@ -89,6 +90,11 @@ def record_web_verdict(
     role = str(run["role"])
     if role not in WEB_VERDICT_ROLES:
         raise pipeline.VerdictRefused(f"a {role} session can't record web verdicts")
+    if verdict.strip().lower() == "hold":
+        raise pipeline.VerdictRefused(
+            "verdict 'hold' is not a status — to hold a candidate for review, set `verdict: proved` "
+            "with `--report <report.md> --file hold --hold-reason \"...\"` (plus proof_flows, control_flows, severity, cvss, cwe)"
+        )
     if verdict not in ("drop", "proved", "unproved"):
         raise pipeline.VerdictRefused(f"unknown verdict {verdict!r}: use drop, proved or unproved")
     if not reason.strip():
@@ -639,6 +645,26 @@ def _build_final_gate_evidence_pack(
         }
 
     oob_hit_ids = [str(h).strip() for h in (oob_hits or []) if str(h).strip()]
+    already_packed = set(cand_flows) | {str(item["flow_id"]) for item in related_entity_flows if item.get("flow_id")}
+    cited_text_blobs: list[str] = [
+        str(cand["attacker_story"] or ""),
+        str(cand["new_evidence"] or ""),
+        *(str(vr["reason"] or "") for vr in store.list_verdicts(cid)),
+        str(draft_text or ""),
+    ]
+    cited_extra_ids: list[str] = []
+    seen_cited_extra: set[str] = set()
+    for blob in cited_text_blobs:
+        for fid_m in _FLOW_ID_REF_RE.findall(blob):
+            if fid_m not in already_packed and fid_m not in seen_cited_extra and fid_m in target_flow_ids:
+                seen_cited_extra.add(fid_m)
+                cited_extra_ids.append(fid_m)
+                if len(cited_extra_ids) >= 30:
+                    break
+        if len(cited_extra_ids) >= 30:
+            break
+    cited_extra_flows = [_load_flow(fid) for fid in cited_extra_ids]
+
     pack = {
         "cand_id": cid,
         "title": str(cand["title"]),
@@ -656,6 +682,7 @@ def _build_final_gate_evidence_pack(
         "control_flows": [_load_flow(fid) for fid in control_flows],
         **({"oob_hits": [_load_oob_hit(hid) for hid in oob_hit_ids]} if oob_hit_ids else {}),
         **({"related_entity_flows": related_entity_flows} if related_entity_flows else {}),
+        **({"cited_extra_flows": cited_extra_flows} if cited_extra_flows else {}),
         **({"value_lineage": value_lineage} if value_lineage else {}),
     }
     from hackbot.core.paths import safe_write_text
@@ -671,6 +698,7 @@ def _build_final_gate_evidence_pack(
     # (never writable by sandboxed agents) so `GatewayHandler._judge_allowed_flows` allows `hb obs get`
     # on every flow the host itself surfaced in `evidence-<cid>.json`.
     pack_flow_ids: set[str] = {str(item["flow_id"]) for item in related_entity_flows if item.get("flow_id")}
+    pack_flow_ids.update(cited_extra_ids)
     for ev_list in value_lineage.values():
         for ev in ev_list:
             if ev.get("flow_id"):

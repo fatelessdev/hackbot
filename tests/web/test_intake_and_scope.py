@@ -146,7 +146,7 @@ def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore
             return
 
         def do_GET(self) -> None:
-            if self.path in ("/ep1", "/ep2"):
+            if self.path in ("/ep1", "/ep2", "/ep3", "/ep4"):
                 self.send_response(429)
                 self.send_header("Content-Length", "22")
                 self.end_headers()
@@ -219,10 +219,17 @@ def test_proxy_401_session_breaker_and_multipath_429_waf_freeze(store: HuntStore
                 assert blocked.status_code == 401 and "session_expired" in blocked.text
                 assert blocked.headers.get("x-hb-proxy-error")
 
-                # 2. Two distinct paths returning 429 within 60s escalate to 15-min host WAF freeze!
+                # 2. First 3 distinct 429 paths step AIMD backoff without premature host lockout;
+                #    4th distinct path within 60s escalates to 15-min host WAF freeze!
                 assert client.get(f"{base_url}/ep1").status_code == 429
                 assert proxy.guard.frozen_remaining("127.0.0.1") == 0.0
+                assert proxy.guard.aimd_multiplier("127.0.0.1") == pytest.approx(0.5)
                 assert client.get(f"{base_url}/ep2").status_code == 429
+                assert proxy.guard.frozen_remaining("127.0.0.1") == 0.0
+                assert proxy.guard.aimd_multiplier("127.0.0.1") == pytest.approx(0.25)
+                assert client.get(f"{base_url}/ep3").status_code == 429
+                assert proxy.guard.frozen_remaining("127.0.0.1") == 0.0
+                assert client.get(f"{base_url}/ep4").status_code == 429
                 assert proxy.guard.frozen_remaining("127.0.0.1") > 800.0
                 frozen = client.get(f"{base_url}/orders")
                 assert frozen.status_code == 429 and "waf_frozen" in frozen.text

@@ -4,7 +4,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 UMask=0077
 Environment=HOME=%h
 Environment=HB_SOCKET=/run/hackbot/hb.sock

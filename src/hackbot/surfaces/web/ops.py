@@ -1676,12 +1676,14 @@ def find_unreviewed_proxy_alerts(
         ent = safe_json_loads(r["entities_json"], {})
         if not isinstance(ent, dict):
             continue
-        # SAME_BODY_AS_OWNER is a low-precision informational hint (fires on identical
-        # public/error pages across actors) and must not create blocking Stop-hook alerts.
+        # SAME_BODY_AS_OWNER and bare COOKIE_MISSING_FLAGS are low-precision informational hints
+        # (never standalone exploitable proof alerts) and must not trigger blocking Stop-hook gates.
         raw_sigs = [
             str(s)
             for s in (ent.get("signals") or [])
-            if str(s) and not str(s).startswith("SAME_BODY_AS_OWNER:") and str(s) not in covered_signals
+            if str(s)
+            and not str(s).startswith(("SAME_BODY_AS_OWNER:", "COOKIE_MISSING_FLAGS:"))
+            and str(s) not in covered_signals
         ]
         fresh_sigs = [s for s in raw_sigs if s not in seen_sigs]
         delta = ent.get("delta") if isinstance(ent.get("delta"), dict) else None

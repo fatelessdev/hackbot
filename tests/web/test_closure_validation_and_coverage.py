@@ -180,7 +180,26 @@ def test_brief_compilers_display_closure_proof_flow_metadata(store: HuntStore, t
 
 
 def test_route_group_separates_deep_sub_apis_and_stops_at_canonical_placeholders() -> None:
-    assert PATH_PLACEHOLDERS == (PATH_PLACEHOLDER_NUM, PATH_PLACEHOLDER_UUID, PATH_PLACEHOLDER_HEX, PATH_PLACEHOLDER_ID)
+    from hackbot.core.util import (
+        PATH_PLACEHOLDER_HEX,
+        PATH_PLACEHOLDER_ID,
+        PATH_PLACEHOLDER_NUM,
+        PATH_PLACEHOLDER_SLUG,
+        PATH_PLACEHOLDER_TOKEN,
+        PATH_PLACEHOLDER_ULID,
+        PATH_PLACEHOLDER_UUID,
+        PATH_PLACEHOLDERS,
+    )
+
+    assert PATH_PLACEHOLDERS == (
+        PATH_PLACEHOLDER_NUM,
+        PATH_PLACEHOLDER_UUID,
+        PATH_PLACEHOLDER_ULID,
+        PATH_PLACEHOLDER_HEX,
+        PATH_PLACEHOLDER_ID,
+        PATH_PLACEHOLDER_TOKEN,
+        PATH_PLACEHOLDER_SLUG,
+    )
     assert coverage._route_group("/api/partner/v1/export") == "/api/partner/v1/export"
     assert coverage._route_group("/api/partner/v1/billing") == "/api/partner/v1/billing"
     assert coverage._route_group("/api/partner/v1/export") != coverage._route_group("/api/partner/v1/billing")
@@ -192,6 +211,8 @@ def test_route_group_separates_deep_sub_apis_and_stops_at_canonical_placeholders
     assert coverage._route_group("/api/v1/blobs/:hex/raw") == "/api/v1/blobs"
     assert coverage._route_group("/api/v1/users/usr_deadbeef1234/profile") == "/api/v1/users"
     assert coverage._route_group("/api/v1/users/:id/profile") == "/api/v1/users"
+    assert coverage._route_group("/projects/acme-corp-9a8b7c/settings") == "/projects"
+    assert coverage._route_group("/orgs/01ARZ3NDEKTSV4RRFFQ69G5FAV/settings") == "/orgs"
 
 
 def test_inventory_web_surface_filters_failed_probes_tracks_route_actors_and_surfaces_graphql_and_js(

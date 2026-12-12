@@ -39,6 +39,8 @@ _OBJ_LIST_FIELDS: tuple[str, ...] = (
     "browser_pages",
     "mirrored_js",
     "meta_csrf",
+    "parser_diff_hits",
+    "parser_diff_crashes",
 )
 
 _SCALAR_FIELDS: tuple[str, ...] = (
@@ -54,6 +56,8 @@ _SCALAR_FIELDS: tuple[str, ...] = (
     "urls_count",
     "secrets_count",
     "event_listeners_count",
+    "parser_diff_endpoints_checked",
+    "wave_refreshed",
 )
 
 _OPTIONAL_DICT_FIELDS: tuple[str, ...] = (
@@ -80,6 +84,8 @@ _LIST_CAPS: dict[str, int] = {
     "browser_pages": 100,
     "mirrored_js": 200,
     "meta_csrf": 50,
+    "parser_diff_hits": 40,
+    "parser_diff_crashes": 25,
     "jsluice_urls": 200,
     "unknowns": 100,
 }
@@ -116,10 +122,14 @@ def empty_evidence_index() -> dict[str, Any]:
         "mirrored_js": [],
         "sourcemaps_unpacked": 0,
         "jsluice_urls": [],
+        "parser_diff_endpoints_checked": 0,
+        "parser_diff_hits": [],
+        "parser_diff_crashes": [],
         "files_scanned": 0,
         "urls_count": 0,
         "secrets_count": 0,
         "event_listeners_count": 0,
+        "wave_refreshed": None,
         "unknowns": [],
     }
 

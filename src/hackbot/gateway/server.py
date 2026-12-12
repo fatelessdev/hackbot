@@ -196,8 +196,46 @@ class _TokenBucket:
         return False, wait_s
 
 
+_STATIC_ASSET_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".map",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".ico",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".otf",
+    }
+)
+_AIMD_MIN_MULTIPLIER = 0.25
+_AIMD_RECOVERY_STEP = 0.1
+_AIMD_RECOVERY_INTERVAL_S = 60.0
+_ENDPOINT_429_ESCALATION_PATHS = 4
+
+
+def is_static_asset_request(method: str, path: str) -> bool:
+    """Return True for GET/HEAD requests to static/browser subresource extensions."""
+    if str(method or "").upper() not in ("GET", "HEAD"):
+        return False
+    clean = str(path or "").split("?", 1)[0].split("#", 1)[0]
+    seg = clean.rsplit("/", 1)[-1].lower()
+    if "." not in seg:
+        return False
+    return f".{seg.rsplit('.', 1)[-1]}" in _STATIC_ASSET_SUFFIXES
+
+
 class RateAndWafGuard:
-    """Enforces raw-ISP <= 0.8 RPS/host, <= 2.5 RPS global, and 15-min WAF cooldowns."""
+    """Enforces no-VPN <= 2.0 RPS/host active (<= 5.0 global), <= 8.0 RPS static/browser assets, AIMD 429 step-down, and 15-min WAF freezes."""
 
     def __init__(
         self,
@@ -214,15 +252,53 @@ class RateAndWafGuard:
         eff_global = config.effective_global_rps()
         self._global = _TokenBucket(
             rate=eff_global,
-            capacity=max(2.5, eff_global),
-            tokens=max(2.5, eff_global),
+            capacity=max(5.0, eff_global),
+            tokens=max(5.0, eff_global),
             last_ts=self.clock(),
         )
         self._hosts: dict[str, _TokenBucket] = {}
+        self._static_hosts: dict[str, _TokenBucket] = {}
+        self._aimd_mult: dict[str, float] = {}
+        self._aimd_last_429: dict[str, float] = {}
+        self._aimd_last_recovery: dict[str, float] = {}
         self._frozen_until: dict[str, float] = {}
         self._endpoint_cooldown: dict[tuple[str, str], float] = {}
         self._recent_429_paths: dict[str, list[tuple[float, str]]] = {}
         self._lock = threading.RLock()
+
+    def aimd_multiplier(self, host: str) -> float:
+        with self._lock:
+            return self._aimd_mult.get(host.lower(), 1.0)
+
+    def effective_host_rps(self, host: str, program_max_rps: float) -> float:
+        base = self.config.effective_host_rps(program_max_rps)
+        mult = self._aimd_mult.get(host.lower(), 1.0)
+        if mult >= 1.0:
+            return base
+        return max(0.05, min(base, max(0.2, base * mult)))
+
+    def record_clean_response(self, host: str) -> float:
+        """Gradually step AIMD multiplier back toward 1.0 (+0.1 per 60s of clean non-429/non-WAF traffic)."""
+        with self._lock:
+            h = host.lower()
+            cur = self._aimd_mult.get(h, 1.0)
+            if cur >= 1.0:
+                return 1.0
+            now = self.clock()
+            last_429 = self._aimd_last_429.get(h, 0.0)
+            last_rec = self._aimd_last_recovery.get(h, last_429)
+            if (now - last_429) < _AIMD_RECOVERY_INTERVAL_S or (now - last_rec) < _AIMD_RECOVERY_INTERVAL_S:
+                return cur
+            steps = max(1, int((now - last_rec) // _AIMD_RECOVERY_INTERVAL_S))
+            nxt = min(1.0, round(cur + _AIMD_RECOVERY_STEP * steps, 2))
+            if nxt >= 1.0:
+                self._aimd_mult.pop(h, None)
+                self._aimd_last_429.pop(h, None)
+                self._aimd_last_recovery.pop(h, None)
+                return 1.0
+            self._aimd_mult[h] = nxt
+            self._aimd_last_recovery[h] = now
+            return nxt
 
     def frozen_remaining(self, host: str) -> float:
         h = host.lower()
@@ -238,11 +314,30 @@ class RateAndWafGuard:
                 store_rem = max(0.0, round(db_until - now_epoch, 2))
         return max(local_rem, store_rem)
 
-    def check_and_consume(self, host: str, program_max_rps: float, *, path_shape: str | None = None) -> tuple[bool, str, float]:
+    def check_and_consume(
+        self,
+        host: str,
+        program_max_rps: float,
+        *,
+        path_shape: str | None = None,
+        is_static_asset: bool = False,
+    ) -> tuple[bool, str, float]:
         with self._lock:
-            return self._check_and_consume(host, program_max_rps, path_shape=path_shape)
+            return self._check_and_consume(
+                host,
+                program_max_rps,
+                path_shape=path_shape,
+                is_static_asset=is_static_asset,
+            )
 
-    def _check_and_consume(self, host: str, program_max_rps: float, *, path_shape: str | None = None) -> tuple[bool, str, float]:
+    def _check_and_consume(
+        self,
+        host: str,
+        program_max_rps: float,
+        *,
+        path_shape: str | None = None,
+        is_static_asset: bool = False,
+    ) -> tuple[bool, str, float]:
         now = self.clock()
         h = host.lower()
         frozen_at = self._frozen_until.get(h)
@@ -259,16 +354,48 @@ class RateAndWafGuard:
             if ep_until is not None and now >= ep_until:
                 del self._endpoint_cooldown[ep_key]
 
-        eff_rps = self.config.effective_host_rps(program_max_rps)
+        eff_rps = self.effective_host_rps(h, program_max_rps)
+        if is_static_asset:
+            mult = self._aimd_mult.get(h, 1.0)
+            static_base = max(self.config.max_rps_static_per_host, eff_rps)
+            static_rate = max(1.0, static_base * mult)
+            static_cap = max(2.0, 20.0 * mult)
+            sbucket = self._static_hosts.get(h)
+            if sbucket is None:
+                sbucket = _TokenBucket(
+                    rate=static_rate,
+                    capacity=static_cap,
+                    tokens=static_cap,
+                    last_ts=now,
+                )
+                self._static_hosts[h] = sbucket
+            elif abs(sbucket.rate - static_rate) > 1e-6 or abs(sbucket.capacity - static_cap) > 1e-6:
+                elapsed = max(0.0, now - sbucket.last_ts)
+                sbucket.tokens = min(static_cap, sbucket.tokens + elapsed * sbucket.rate)
+                sbucket.rate = static_rate
+                sbucket.capacity = static_cap
+                sbucket.last_ts = now
+            ok_s, wait_s = sbucket.consume(now)
+            if not ok_s:
+                return False, "host_rate_limit", round(wait_s, 2)
+            return True, "ok", 0.0
+
+        cap = max(1.0, min(6.0, eff_rps * 2.5))
         bucket = self._hosts.get(h)
-        if bucket is None or abs(bucket.rate - eff_rps) > 1e-6:
+        if bucket is None:
             bucket = _TokenBucket(
                 rate=eff_rps,
-                capacity=max(1.0, eff_rps * 2.0),
-                tokens=max(1.0, eff_rps * 2.0),
+                capacity=cap,
+                tokens=cap,
                 last_ts=now,
             )
             self._hosts[h] = bucket
+        elif abs(bucket.rate - eff_rps) > 1e-6 or abs(bucket.capacity - cap) > 1e-6:
+            elapsed = max(0.0, now - bucket.last_ts)
+            bucket.tokens = min(cap, bucket.tokens + elapsed * bucket.rate)
+            bucket.rate = eff_rps
+            bucket.capacity = cap
+            bucket.last_ts = now
 
         # The host's own limit first: a request it refuses costs the global budget nothing.
         ok_h, wait_h = bucket.consume(now)
@@ -315,17 +442,22 @@ class RateAndWafGuard:
         status: int | None = None,
         source: str = "http",
     ) -> tuple[str, float]:
-        """Apply a 60s single-endpoint cooldown; escalate to 15-min host WAF freeze if >=2 distinct endpoints hit 429 in 60s."""
+        """Apply single-endpoint cooldown + AIMD host step-down (halve RPS); escalate to 15-min freeze if >=4 distinct paths hit 429 in 60s."""
         with self._lock:
             now = self.clock()
             h = host.lower()
             until = now + cooldown_s
             self._endpoint_cooldown[(h, path_shape)] = until
-            recent = [(ts, p) for ts, p in self._recent_429_paths.get(h, []) if now - ts <= cooldown_s]
+            cur_mult = self._aimd_mult.get(h, 1.0)
+            self._aimd_mult[h] = max(_AIMD_MIN_MULTIPLIER, cur_mult * 0.5)
+            self._aimd_last_429[h] = now
+            self._aimd_last_recovery[h] = now
+            window_s = max(60.0, cooldown_s)
+            recent = [(ts, p) for ts, p in self._recent_429_paths.get(h, []) if now - ts <= window_s]
             recent.append((now, path_shape))
             self._recent_429_paths[h] = recent
             distinct_paths = {p for _, p in recent}
-            if len(distinct_paths) >= 2:
+            if len(distinct_paths) >= _ENDPOINT_429_ESCALATION_PATHS:
                 return "waf_freeze", self.trigger_waf_freeze(h, target_id=target_id, status=status, source=source)
             return "endpoint_429", until
 
@@ -338,13 +470,17 @@ class RateAndWafGuard:
         return out
 
     def unfreeze(self, host: str | None = None) -> list[str]:
-        """Clear active WAF freeze(s) and endpoint 429 cooldowns for *host* (or all hosts if None)."""
+        """Clear active WAF freeze(s), endpoint 429 cooldowns, and AIMD backoff for *host* (or all hosts if None)."""
         with self._lock:
             now = self.clock()
             if host is not None and str(host).strip():
                 h = str(host).strip().lower()
                 until = self._frozen_until.pop(h, None)
                 self._recent_429_paths.pop(h, None)
+                self._aimd_mult.pop(h, None)
+                self._aimd_last_429.pop(h, None)
+                self._aimd_last_recovery.pop(h, None)
+                self._static_hosts.pop(h, None)
                 for k in [k for k in self._endpoint_cooldown if k[0] == h]:
                     self._endpoint_cooldown.pop(k, None)
                 cleared_db = (
@@ -357,6 +493,10 @@ class RateAndWafGuard:
             self._frozen_until.clear()
             self._endpoint_cooldown.clear()
             self._recent_429_paths.clear()
+            self._aimd_mult.clear()
+            self._aimd_last_429.clear()
+            self._aimd_last_recovery.clear()
+            self._static_hosts.clear()
             if self.store is not None:
                 unfrozen.update(self.store.clear_waf_freeze(None, now_epoch=self.wall_clock()))
             return sorted(unfrozen)
@@ -914,7 +1054,12 @@ class GatewayHandler(V7Ops):
 
         host = urlparse(url).hostname or ""
         req_path_shape = canonical_path_shape(url)
-        ok, rl_reason, retry_s = self.guard.check_and_consume(host, float(prog["max_rps"]), path_shape=req_path_shape)
+        ok, rl_reason, retry_s = self.guard.check_and_consume(
+            host,
+            float(prog["max_rps"]),
+            path_shape=req_path_shape,
+            is_static_asset=is_static_asset_request(method, urlparse(url).path or "/"),
+        )
         if not ok:
             return {"ok": False, "error": rl_reason, "retry_after_s": retry_s}
 
@@ -953,11 +1098,12 @@ class GatewayHandler(V7Ops):
                 else:
                     resp = self.http_transport(cur_method, cur_url, headers, cur_body)
             except Exception as exc:
+                elapsed_ms = int(round((time.perf_counter() - req_t0) * 1000))
                 self.store.append_event(
                     "http_transport_error",
-                    {"target_id": target_id, "actor": actor, "url": cur_url, "error": str(exc)[:240]},
+                    {"target_id": target_id, "actor": actor, "url": cur_url, "elapsed_ms": elapsed_ms, "error": str(exc)[:240]},
                 )
-                return {"ok": False, "error": f"transport_error: {exc}", "redirect_chain": chain}
+                return {"ok": False, "error": f"transport_error: {exc}", "elapsed_ms": elapsed_ms, "redirect_chain": chain}
             status = int(resp.get("status", 0))
             if is_waf_response(status, str(resp.get("body", ""))) or not follow_redirects or status not in _REDIRECT_STATUSES:
                 break
@@ -976,7 +1122,12 @@ class GatewayHandler(V7Ops):
             next_host = urlparse(next_url).hostname or ""
             # A rate-limited hop is not followed now; the 3xx is
             # returned with the pending Location so the agent can fetch it later.
-            ok, rl_reason, retry_s = self.guard.check_and_consume(next_host, float(prog["max_rps"]), path_shape=canonical_path_shape(next_url))
+            ok, rl_reason, retry_s = self.guard.check_and_consume(
+                next_host,
+                float(prog["max_rps"]),
+                path_shape=canonical_path_shape(next_url),
+                is_static_asset=is_static_asset_request(cur_method, urlparse(next_url).path or "/"),
+            )
             if not ok:
                 deferred = {"location": next_url, "reason": rl_reason, "retry_after_s": retry_s}
                 break
@@ -1004,6 +1155,8 @@ class GatewayHandler(V7Ops):
             else:
                 endpoint_429 = True
                 self.store.append_event("endpoint_429_cooldown", {"target_id": target_id, "host": hop_host, "path_shape": canonical_path_shape(cur_url)})
+        else:
+            self.guard.record_clean_response(hop_host)
 
         # Only trip `session_expired` when >= 3 consecutive 401/login-redirects occur on paths where
         # this actor's own stored session (never a manual Authorization override) previously succeeded (2xx),
@@ -1175,6 +1328,7 @@ class GatewayHandler(V7Ops):
         mode = {
             "authz_matrix": "authz-matrix",
             "fk_graft": "fk-graft",
+            "parser_diff": "parser-diff",
             "error_precedence": "error-precedence",
             "cache_poison": "cache-poison",
             "cache_deception": "cache-deception",
@@ -1219,7 +1373,7 @@ class GatewayHandler(V7Ops):
         req_headers: dict[str, str] | None = req_headers_acc or None
 
         # A raw-string body (e.g. error-precedence's malformed JSON) is sent verbatim; a dict is JSON-encoded.
-        # Pace smoothly on normal <= 0.8 RPS host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
+        # Pace smoothly on normal host_rate_limit spacing (never retrying waf_frozen or endpoint_429).
         follow_redirs = mode not in ("cache-poison", "cache-deception")
 
         def caller(
@@ -1397,6 +1551,26 @@ class GatewayHandler(V7Ops):
         if mode == "cache-deception":
             eff_owner = str((payload.get("actors") or [None])[0] or owner).strip() or owner
             return self.sweeper.cache_deception_probe(tid, url, caller, actor_owner=eff_owner, actor_unauth="unauth", method=method)
+        if mode == "parser-diff":
+            eff_actor = str((payload.get("actors") or [None])[0] or owner).strip() or owner
+            if not url.strip():
+                return self.sweeper.parser_diff_auto_surface(
+                    tid,
+                    caller,
+                    actor=eff_actor,
+                    limit=int(payload.get("limit") or 10),
+                    path_filter=str(payload.get("path_filter") or "").strip() or None,
+                )
+            return self.sweeper.parser_diff(
+                tid,
+                url,
+                caller,
+                method=method,
+                actor=eff_actor,
+                body=req_body,
+                headers=req_headers,
+                resume_checkpoint_id=resume_id,
+            )
         return {"ok": False, "error": f"unknown sweep mode {mode!r}"}
 
     def _op_crawl(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
@@ -2117,7 +2291,31 @@ class GatewayHandler(V7Ops):
                     oracle_mod = _surface_module("web", "oracle")
                     obs = self.store.get_observation(flow)
                     parent_actor = str(obs["actor_profile"]) if obs is not None else "direct"
-                    swap_actor = "unauth" if parent_actor not in ("unauth", "direct") else None
+                    swap_actor: str | None = None
+                    if parent_actor not in ("unauth", "direct"):
+                        low_sum = summary_text.lower()
+                        unauth_claim = any(
+                            tok in low_sum
+                            for tok in ("unauth", "without auth", "no auth", "anonymous", "logged out", "requires auth", "public")
+                        )
+                        cross_actor_claim = (
+                            (obs is not None and int(obs["status"] or 0) in (401, 403))
+                            or any(
+                                tok in low_sum
+                                for tok in ("cross", "tenant", "org", "idor", "bola", "role", "admin", "officer", "other user", "another", "user_b", "different")
+                            )
+                        )
+                        named_peers = sorted(
+                            str(s["actor_profile"])
+                            for s in self.store.list_sessions(tid)
+                            if not str(s["actor_profile"]).startswith("auth_")
+                            and (str(s["status"]) if "status" in s.keys() else "valid") != "expired"
+                            and str(s["actor_profile"]) != parent_actor
+                        )
+                        if not unauth_claim and cross_actor_claim and named_peers:
+                            swap_actor = "user_b" if "user_b" in named_peers else ("user_a" if "user_a" in named_peers else named_peers[0])
+                        else:
+                            swap_actor = "unauth"
                     verifier = oracle_mod.OracleVerifier(
                         self.store,
                         self.config,
@@ -2460,6 +2658,24 @@ class GatewayHandler(V7Ops):
         return hostexec.bound_json_payload(out, self.config.static_max_output_bytes)
 
 
+def _sd_notify(state: str) -> bool:
+    """Send a systemd readiness/lifecycle datagram to $NOTIFY_SOCKET when supervised under Type=notify."""
+    addr = os.environ.get("NOTIFY_SOCKET", "").strip()
+    if not addr:
+        return False
+    sock_addr: str | bytes = ("\0" + addr[1:]) if addr.startswith("@") else addr
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(1.0)
+        sock.connect(sock_addr)
+        sock.sendall(state.encode("utf-8"))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 class GatewayServer:
     """Arch Linux AF_UNIX daemon hosting GatewayHandler strictly on /run/hackbot/hb.sock (0600)."""
 
@@ -2500,6 +2716,7 @@ class GatewayServer:
         self.handler.build_jobs.clear_leftovers()
         self._seed_loop = asyncio.get_running_loop().create_task(self._check_seeds())
         log.info("gateway daemon listening on %s", self.socket_path)
+        _sd_notify("READY=1")
 
     async def _check_seeds(self) -> None:
         seeds = _surface_module("code", "seeds")
@@ -2519,6 +2736,7 @@ class GatewayServer:
             await self._server.serve_forever()
 
     async def stop(self) -> None:
+        _sd_notify("STOPPING=1")
         if self._seed_loop is not None:
             self._seed_loop.cancel()
             self._seed_loop = None

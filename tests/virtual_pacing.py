@@ -1,6 +1,6 @@
 """Suite plugin (wired from `tests/conftest.py`): virtual monotonic clock for Hackbot's polite-pacing sleeps.
 
-Hackbot's live rate limiter (max_rps_per_host=0.8 -> 1.25 s/request) is designed for real
+Hackbot's live rate limiter (max_rps_per_host=2.0 -> 0.5 s/request) is designed for real
 bug-bounty targets; against loopback fixtures it dominates suite wall time (~79 s of an 80 s
 test was pacing sleep, 0.4 s was HTTP). This plugin keeps the limiter's logic fully live but
 makes time advance instead of blocking:

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from hackbot.core.store import HuntStore
 
 _STATIC_SUFFIXES = (
-    ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+    ".js", ".mjs", ".cjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
     ".woff", ".woff2", ".ttf", ".eot", ".ico", ".map", ".mp4", ".webm",
 )
 _NOISE_PATH_RE = re.compile(
@@ -411,6 +411,15 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
                 base_name = Path(path.split("?", 1)[0]).name
                 if base_name in js_bundles_set:
                     inspected_js_bundles.add(base_name)
+        ent_raw = str(obs["entities_json"] or "")
+        if '"new_links"' in ent_raw:
+            ent_obj = safe_json_loads(ent_raw, None)
+            delta_obj = ent_obj.get("delta") if isinstance(ent_obj, dict) else None
+            if isinstance(delta_obj, dict):
+                for lnk in delta_obj.get("new_links") or ():
+                    s_lnk = str(lnk or "").strip()
+                    if s_lnk and _is_meaningful_route(s_lnk):
+                        discovered_groups.add(_route_group(s_lnk))
 
     # Also credit reliable non-OPTIONS/HEAD live actor probes that returned 401/404/405/422
     # (e.g., an actor legitimately lacking a seeded resource or hitting a role/validation gate)
@@ -508,12 +517,18 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
     def _gate_fact_covers(grp: str, actor: str | None = None) -> bool:
         g_low = grp.lower()
         a_low = actor.lower() if actor else None
+        g_pat = re.compile(rf"(?<![A-Za-z0-9_/:.-]){re.escape(g_low)}(?![A-Za-z0-9_/-])")
+        a_pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(a_low)}(?![A-Za-z0-9_])") if a_low else None
+        actor_pats = [
+            re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ca)}(?![A-Za-z0-9_])")
+            for ca in configured_actors
+        ]
         for summary in gate_fact_summaries:
-            if g_low not in summary:
+            if not g_pat.search(summary):
                 continue
-            if a_low is None:
+            if a_pat is None:
                 return True
-            if a_low in summary or not any(ca in summary for ca in configured_actors):
+            if a_pat.search(summary) or not any(cp.search(summary) for cp in actor_pats):
                 return True
         return False
 

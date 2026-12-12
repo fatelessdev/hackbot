@@ -1766,7 +1766,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--policy-text", default="")
     adw.add_argument("--policy-file", default=None, help="Path to local file containing full live program policy text")
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
-    adw.add_argument("--max-rps", type=float, default=0.8, help="Per-host RPS ceiling (0.05..10.0; >0.8 requires HACKBOT_VPN_MODE=1)")
+    adw.add_argument("--max-rps", type=float, default=2.0, help="Per-host RPS ceiling (0.05..10.0; >2.0 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
     adw.add_argument("--variant", default=None, help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1)")
     adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
@@ -1902,24 +1902,26 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     cv.add_argument("vector", help="CVSS 3.1 vector string (e.g. CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)")
 
     # sweep
-    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, soft404, cache, or workflow sweep")
+    sw = _add("sweep", help="Multi-actor authorization, Autorize replay, FK-graft, parser-diff, soft404, cache, or workflow sweep")
     sw.add_argument(
         "target",
         nargs="?",
         default="",
-        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence, cache-poison, cache-deception; omit for auto-surface autorize/authz-matrix/fk-graft/workflow)",
+        help="URL or flow_id (required for id_swap, matrix, soft404, error-precedence, cache-poison, cache-deception; omit URL for auto-surface autorize/authz-matrix/fk-graft/parser-diff/workflow)",
     )
     sw.add_argument(
         "--mode",
         default="id_swap",
-        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "soft404", "error-precedence", "workflow", "cache-poison", "cache-deception"),
+        choices=("id_swap", "matrix", "authz-matrix", "autorize", "fk-graft", "parser-diff", "soft404", "error-precedence", "workflow", "cache-poison", "cache-deception"),
     )
     sw.add_argument("-X", "--method", default="GET")
     sw.add_argument("--actor-owner", "--actor", dest="actor_owner", default="user_a")
     sw.add_argument("--actor-probe", default="user_b")
     sw.add_argument("--actors", default=None, help="Comma-separated actors for matrix/authz-matrix/autorize (e.g. unauth,user_b)")
-    sw.add_argument("--limit", type=int, default=25, help="Max observed endpoints for auto-surface autorize/authz-matrix/fk-graft")
+    sw.add_argument("--limit", type=int, default=25, help="Max observed endpoints for auto-surface autorize/authz-matrix/fk-graft/parser-diff")
     sw.add_argument("--path-filter", default=None, help="Optional regex path filter for auto-surface sweeps")
+    sw.add_argument("-H", "--header", action="append", default=[], help="Optional header override (Key: Value) for targeted sweeps")
+    sw.add_argument("--body", default=None, help="Optional raw JSON or form request body for targeted sweeps (e.g. parser-diff)")
     sw.add_argument("--flow-id", default=None)
     sw.add_argument("--field", default=None)
     sw.add_argument("--canary", default=None)
@@ -2414,6 +2416,7 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
     if cmd == "sweep":
         is_flow = str(args.target or "").startswith("flow_")
         actors_list = [a.strip() for a in str(args.actors).split(",") if a.strip()] if getattr(args, "actors", None) else None
+        sw_headers = _parse_headers(getattr(args, "header", None)) or None
         return cl.call(
             "sweep",
             url="" if is_flow else args.target,
@@ -2421,6 +2424,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
             flow_id=args.flow_id or (args.target if is_flow else None),
             mode=args.mode,
             method=args.method,
+            body=getattr(args, "body", None),
+            headers=sw_headers,
             actor_owner=args.actor_owner,
             actor_probe=args.actor_probe,
             actors=actors_list,

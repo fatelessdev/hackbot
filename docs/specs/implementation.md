@@ -115,7 +115,7 @@ hb hq add-web --platform yeswehack|intigriti|hackerone|bugcrowd --handle <slug> 
   --include "https://app.target.com/*" --include "*.api.target.com" \
   --exclude "https://status.target.com/*" --blocked-path "/logout" \
   --variant solo|relay|template-1 \
-  --header "X-YesWeHack=user" --max-rps 0.8 [--auto-signup|--no-auto-signup] [--policy-file policy.txt]
+  --header "X-YesWeHack=user" --max-rps 2.0 [--auto-signup|--no-auto-signup] [--policy-file policy.txt]
 hb hq variant <target_id> <solo|relay|template-1>
 hb hq default-variant <solo|relay|template-1>
 
@@ -298,4 +298,4 @@ Run the selected variant worktrees + **bare Opus 4.8 control** against:
 - Any `code`-surface error or command leaking into a `web` session.
 - Any unlogged browser traffic escaping scope/SSRF/header guard, any fabricated `flow_id` accepted by `_op_verdict`, or Browser A touching `chromium-dumbass`.
 - Any `SUBMIT_APPROVED` false positive on a hardened decoy app (`>= 1/2`), or scoring worse than bare Opus 4.8.
-- Any Browser A SPA page load failing due to `0.8 RPS` self-throttling.
+- Any Browser A SPA page load failing due to active-probe RPS self-throttling.
