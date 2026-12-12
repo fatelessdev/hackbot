@@ -330,11 +330,22 @@ def _format_steer_prompt(
     ok_eps: list[str],
     untouched: list[str],
     sample_flow_id: str | None = None,
+    reveal_time: bool = False,
 ) -> str:
-    budget_str = f"{budget_min}m" if budget_min is not None else "unlimited"
+    if reveal_time:
+        budget_str = f"{budget_min}m" if budget_min is not None else "unlimited"
+        status_line = (
+            f"Status: elapsed={elapsed_min:.1f}m/{budget_str} | observations={total_obs} | "
+            f"candidates_filed={cands_total} | facts_logged={facts_total}."
+        )
+    else:
+        status_line = (
+            f"Status: observations={total_obs} | candidates_filed={cands_total} | facts_logged={facts_total}. "
+            "Hunt budget is not low — do not rush or wrap up early."
+        )
     lines = [
         f"[Progress & Pivot Advisory] {headline}",
-        f"Status: elapsed={elapsed_min:.1f}m/{budget_str} | observations={total_obs} | candidates_filed={cands_total} | facts_logged={facts_total}.",
+        status_line,
     ]
     if ok_eps:
         lines.append("Under-explored 2xx endpoints already observed: " + ", ".join(ok_eps) + ".")
@@ -629,25 +640,33 @@ def evaluate_web_hunter_steer(
     _maybe_reset_unrecovered_on_progress(store, tid, program_id, rid, now_iso=now_iso, state=state)
 
     # ------------------------------------------------------------------ 0. Independent low-budget lane (once per run)
-    # Evaluated BEFORE fixation steer caps and cooldowns so budget warnings are never starved.
+    # Evaluated BEFORE fixation steer caps and cooldowns so final wrap-up time is revealed cleanly once <= 15m remain.
     if budget_min is not None:
         remaining_s = (budget_min * 60.0) - elapsed_s
         if (
             budget_min >= 30
             and 0.0 < remaining_s <= LOW_BUDGET_REMAINING_SECONDS
-            and cands_total == 0
             and total_obs >= 20
             and not state.get("low_budget_steered")
         ):
             ok_eps = _underexplored_2xx_endpoints(store, tid, until_iso=now_iso)
             untouched = inventory_web_surface(store, tid).get("unread") or []
             sample_flow = _latest_flow_id(store, tid, since_iso=run_start_iso, until_iso=now_iso, run_id=rid)
-            prompt = _format_steer_prompt(
-                headline=(
-                    f"Only ~{max(1, int(round(remaining_s / 60.0)))}m remaining of your {budget_min}m budget "
+            rem_min = max(1, int(round(remaining_s / 60.0)))
+            if cands_total == 0:
+                lb_headline = (
+                    f"Only ~{rem_min}m remaining of your {budget_min}m budget "
                     f"with 0 candidates filed — avoid long sleeps, test your highest-leverage untested seam, "
                     f"and file any proved finding immediately."
-                ),
+                )
+            else:
+                lb_headline = (
+                    f"Only ~{rem_min}m remaining of your {budget_min}m budget "
+                    f"({cands_total} candidate(s) filed) — avoid long sleeps, file any unfiled proved finding immediately, "
+                    f"and complete remaining verification controls."
+                )
+            prompt = _format_steer_prompt(
+                headline=lb_headline,
                 elapsed_min=elapsed_s / 60.0,
                 budget_min=budget_min,
                 total_obs=total_obs,
@@ -656,6 +675,7 @@ def evaluate_web_hunter_steer(
                 ok_eps=ok_eps,
                 untouched=list(untouched),
                 sample_flow_id=sample_flow,
+                reveal_time=True,
             )
             state["low_budget_steered"] = True
             return "low_budget_checkpoint", prompt

@@ -1224,3 +1224,110 @@ def test_turn82_oracle_readonly_guard_collection_refutation_parser_415_cache_dyn
         store, cfg_240, run_row, now=now_ts, state={"steer_count": 6, "last_steer_ts": 0.0}
     )
     assert res_240 is not None and res_240[0] in ("static_gate_fixation", "blind_403_spray")
+
+
+def test_turn83_hide_midrun_clock_and_reveal_only_at_final_15m(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from hackbot.core.util import parse_iso_ts, sha256_text
+    from hackbot.runtime import hq
+
+    tid = hq.add_web_target(store, tmp_cfg, handle="t83-clock", urls=["https://clock.example.com/"])["target"]
+    store.save_session(tid, "user_a", cookies={"sid": "a"}, headers={}, status="valid")
+    seed_run(store, run_id="run_t83", target_id=tid, role="web_deep")
+    store.merge_twin_sidecar(str(store.get_target(tid)["program_id"]), "routes", ["/api/v1/a", "/api/v1/b", "/api/v1/c"])
+
+    for i in range(45):
+        store.insert_observation(
+            Observation(
+                flow_id=f"flow_t83_{i}",
+                target_id=tid,
+                ts=f"2026-12-12T10:00:{i % 60:02d}Z",
+                actor_profile="user_a",
+                method="GET",
+                host="clock.example.com",
+                path_shape="/gated",
+                status=403,
+                content_type="application/json",
+                body_len=18,
+                body_hash=sha256_text('{"error":"denied"}'),
+                scope_status="in_scope",
+                flow_file_ref=str(tmp_path / "dummy.json.gz"),
+                run_id="run_t83",
+            )
+        )
+
+    # 1. Mid-run watchdog steer (> 15m remaining) MUST hide exact elapsed/budget numbers
+    run_row = dict(store.get_run("run_t83") or {})
+    run_row["started_at"] = "2026-12-12T09:50:00Z"
+    cfg_90 = HackbotConfig(data_dir=tmp_cfg.data_dir, var_dir=tmp_cfg.var_dir, work_dir=tmp_cfg.work_dir, max_hunt_minutes=90)
+    now_mid = parse_iso_ts("2026-12-12T10:01:00Z").timestamp()  # 11m elapsed, 79m remaining
+    mid_steer = web_watchdog.evaluate_web_hunter_steer(
+        store, cfg_90, run_row, now=now_mid, state={"steer_count": 0, "last_steer_ts": 0.0}
+    )
+    assert mid_steer is not None and mid_steer[0] != "low_budget_checkpoint"
+    assert "elapsed=" not in mid_steer[1]
+    assert "Hunt budget is not low" in mid_steer[1]
+
+    # 2. Final <= 15m checkpoint reveals exact time EVEN WHEN candidates are already filed (cands_total > 0)
+    cand_id = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_t83"),
+        title="Already filed bug",
+        locations=["/api/v1/a"],
+        shipped_version="live",
+        attacker_story="Proved cross-tenant read on /api/v1/a.",
+    )
+    store.conn.execute("UPDATE candidates SET created_at='2026-12-12T10:05:00Z' WHERE cand_id=?", (cand_id,))
+    store.conn.commit()
+    now_low = parse_iso_ts("2026-12-12T11:10:00Z").timestamp()  # 80m elapsed, 10m remaining
+    lb_steer = web_watchdog.evaluate_web_hunter_steer(
+        store, cfg_90, run_row, now=now_low, state={"steer_count": 6, "last_steer_ts": now_low - 5.0}
+    )
+    assert lb_steer is not None and lb_steer[0] == "low_budget_checkpoint"
+    assert "Only ~10m remaining of your 90m budget" in lb_steer[1]
+    assert "elapsed=80.0m/90m" in lb_steer[1]
+
+    # 3. Coverage stop & compact_brief hide exact clock when remaining > 15m and reveal when <= 15m
+    tmp_cfg.max_hunt_minutes = 90
+    iso_mid = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id='run_t83'", (iso_mid,))
+    store.conn.commit()
+    cov_mid = web_cov.evaluate_web_coverage(cfg_90, store, tid, role="web_deep", run_id="run_t83")
+    assert cov_mid["block"] is True
+    assert "m remaining" not in cov_mid["reason"]
+    assert "budget not low" in cov_mid["reason"]
+
+    brief_mid = store.compact_brief(tid)
+    assert "BUDGET: active (not low" in brief_mid
+    assert "remaining=" not in brief_mid
+
+    # Record 1 new observation so stop #2 is progress-bearing (not zero-progress exit) with ~12m remaining (>10m floor, <=15m reveal)
+    store.insert_observation(
+        Observation(
+            flow_id="flow_t83_prog",
+            target_id=tid,
+            ts="2026-12-12T10:02:00Z",
+            actor_profile="user_a",
+            method="GET",
+            host="clock.example.com",
+            path_shape="/api/v1/a",
+            status=200,
+            content_type="application/json",
+            body_len=11,
+            body_hash=sha256_text('{"ok":true}'),
+            scope_status="in_scope",
+            flow_file_ref=str(tmp_path / "dummy.json.gz"),
+            run_id="run_t83",
+        )
+    )
+    iso_low = (datetime.now(timezone.utc) - timedelta(minutes=78)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id='run_t83'", (iso_low,))
+    store.conn.commit()
+    cov_low = web_cov.evaluate_web_coverage(cfg_90, store, tid, role="web_deep", run_id="run_t83")
+    assert cov_low["block"] is True
+    assert "m remaining" in cov_low["reason"]
+
+    brief_low = store.compact_brief(tid)
+    assert "BUDGET: elapsed=" in brief_low and "remaining=" in brief_low

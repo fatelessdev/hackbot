@@ -1955,6 +1955,17 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q` (including Turn-82 regression tests in `tests/web/test_gen7_tarnbuckle_turn80_upgrades.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`) + `evals/bbarena-ctf/test_harness.py` pass with `0` failures; `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any automatic `ruled_out` replay sending `DELETE`/`POST`/`PUT`/`PATCH`, false `refuted=1` on self-scoped `GET /certificates`, `415 -> 201` JSON retry flagged as `status_bypass`, or `cf-cache-status: DYNAMIC` + 4-char substring emitting `UNKEYED_HEADER_REFLECTED`.
 
+## Turn 83 — Hide Mid-Run Countdown Clock Until Final `<= 15m` Across Watchdog, Coverage & Compaction
+
+- **Rationale (Strictly Generalizable Across Real Bounties & Evals):** Repeatedly printing `elapsed=X/Ym` and `~Xm remaining` on mid-run steers, coverage blocks, and `compact_brief` induced countdown anxiety and premature wrap-up (e.g. Gablewrick quitting ~25m early), while showing *zero* budget status caused Gen 4 to hallucinate running out of time at 47m/85m.
+- **Changes Applied:**
+  1. **`surfaces/web/watchdog.py`:** `_format_steer_prompt(..., reveal_time=False)` omits `elapsed=X/Ym` on all mid-run steers and prints `"Hunt budget is not low — do not rush or wrap up early."`; `low_budget_checkpoint` (`<= 15m` remaining) now fires once regardless of `cands_total` (so already-proved findings get filed cleanly) with `reveal_time=True`.
+  2. **`surfaces/web/coverage.py`:** Added `LOW_BUDGET_REVEAL_MINUTES = 15.0`; Stop-hook `reason` omits `~Xm remaining` while `remaining_m > 15m` (printing `stop #N, budget not low — do not wrap up early`), revealing the exact countdown only once `<= 15m` remain.
+  3. **`core/store.py` (`compact_brief`):** Prints `BUDGET: active (not low — do not rush or wrap up early)` while `remaining_m > 15m`, switching to exact `BUDGET: elapsed=... / ... (remaining=...)` once `<= 15m` remain. (`hb status` / JSON telemetry stay exact.)
+- **External Check — PASS:**
+  - **PASS:** Full `pytest -p no:cacheprovider -q` (including `test_turn83_hide_midrun_clock_and_reveal_only_at_final_15m`) + `evals/bbarena-ctf/test_harness.py` pass with `0` failures; `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
+  - **FAIL:** Any mid-run (`> 15m`) steer, coverage block, or `compact_brief` leaking exact remaining minutes, or `low_budget_checkpoint` failing to reveal remaining time at `<= 15m`.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

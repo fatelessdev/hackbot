@@ -43,6 +43,7 @@ _SPA_UI_SHELL_GROUP_RE = re.compile(
 _AUXILIARY_WEB_ROLES = frozenset({"cartographer", "web_broad"})
 _FAIL_OPEN_TARGET_STATUSES = frozenset({"paused", "captcha_paused", "done"})
 EXIT_BUDGET_FLOOR_MINUTES = 10.0
+LOW_BUDGET_REVEAL_MINUTES = 15.0
 MAX_ZERO_PROGRESS_STOPS = 1
 MIN_ROUTE_GROUP_PROBES = 2
 
@@ -868,14 +869,19 @@ def evaluate_web_coverage(
                 "recorded primitive(s) remain unchained with 0 approved reports — revisit parked primitives "
                 "and cross-tenant / secondary-actor seams before ending the hunt"
             )
+        reveal_clock = remaining_m is not None and remaining_m <= LOW_BUDGET_REVEAL_MINUTES
         if open_todos:
             todo_preview = "; ".join(f"[{td['status']}] {td['content']}" for td in open_todos[:3])
-            budget_note = f" (~{remaining_m:.0f}m remaining in hunt budget)" if remaining_m is not None and remaining_m >= 2.0 else ""
+            budget_note = f" (~{remaining_m:.0f}m remaining in hunt budget)" if (reveal_clock and remaining_m >= 2.0) else ""
             parts.append(
                 f"{len(open_todos)} open todo(s){budget_note}: {todo_preview} — "
                 "keep probing or explicitly complete/cancel open todos with the verified blocker"
             )
-        budget_hdr = f"stop #{stops}, ~{remaining_m:.0f}m remaining" if remaining_m is not None else f"stop #{stops}"
+        budget_hdr = (
+            f"stop #{stops}, ~{remaining_m:.0f}m remaining"
+            if reveal_clock
+            else f"stop #{stops}, budget not low — do not wrap up early"
+        )
         reason = (
             f"Web coverage gate ({budget_hdr}): "
             + "; ".join(parts)

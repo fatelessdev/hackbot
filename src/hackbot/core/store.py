@@ -2522,9 +2522,12 @@ class HuntStore:
                 )
                 b = compute_run_budget(self.config, earliest_iso, excluded_seconds=lockout_s)
                 if b is not None:
-                    lines.append(
-                        f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
-                    )
+                    if float(b["remaining_m"]) <= 15.0:
+                        lines.append(
+                            f"BUDGET: elapsed={b['elapsed_m']:.1f}m / {b['budget_m']:.1f}m (remaining={b['remaining_m']:.1f}m)"
+                        )
+                    else:
+                        lines.append("BUDGET: active (not low — do not rush or wrap up early)")
         sess = self.list_sessions(target_id)
         if sess:
             named = [r for r in sess if not str(r["actor_profile"]).startswith("auth_")]

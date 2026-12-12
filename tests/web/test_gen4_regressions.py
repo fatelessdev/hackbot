@@ -2003,9 +2003,11 @@ def test_turn54_unified_budget_helper_exposed_on_authenticated_status_and_candid
     assert cand_list["budget"]["budget_m"] == 85.0
     assert 64.5 <= cand_list["budget"]["remaining_m"] <= 65.2
 
-    # 3. compact_brief() & coverage._remaining_hunt_minutes() agree on the live 85m override
+    # 3. compact_brief() hides exact clock while remaining > 15m (preventing mid-run countdown panic)
+    #    and coverage._remaining_hunt_minutes() still reports the exact live 85m override
     brief = store.compact_brief(tid)
-    assert "/ 85.0m (remaining=" in brief
+    assert "BUDGET: active (not low" in brief
+    assert "remaining=" not in brief
     rem = _remaining_hunt_minutes(tmp_cfg, store, tid, role="web_deep")
     assert rem is not None and 64.5 <= rem <= 65.2
 
