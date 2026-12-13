@@ -277,11 +277,14 @@ def test_final_gate_blind_until_prior_and_obs_scoped(store: HuntStore, tmp_cfg: 
 
     gw = GatewayHandler(store, config=tmp_cfg)
 
-    # Before `hb prior`: candidate show hides attacker_story, checked, draft_report, and earlier verdicts
+    # Before `hb prior`: candidate show hides title, locations, reported_by, attacker_story, draft_report, and earlier verdicts
     blind_view = gw.handle_rpc({"token": tok_fg, "op": "candidate", "action": "show", "cand_id": cid})
     assert blind_view["ok"] is True
     blind_cand = blind_view["candidate"]
     assert "earlier_work" in blind_cand and "hb prior" in blind_cand["earlier_work"]
+    assert "IDOR on /api/invoice/{id}" not in blind_cand["title"]
+    assert blind_cand["locations"] == []
+    assert blind_cand["reported_by"] == "hidden"
     assert "story" not in blind_cand
     assert "draft_report" not in blind_cand
     assert "history" not in blind_cand
@@ -316,13 +319,22 @@ def test_final_gate_blind_until_prior_and_obs_scoped(store: HuntStore, tmp_cfg: 
     )
     assert prior_res["ok"] is True
 
-    # After `hb prior`: candidate show reveals attacker_story, draft_report, and prior verdicts
+    # After `hb prior`: candidate show reveals title, locations, attacker_story, draft_report, and prior verdicts,
+    # AND target-wide redacted HTTP observations unlock so `final_gate` can verify negative controls.
     unlocked_view = gw.handle_rpc({"token": tok_fg, "op": "candidate", "action": "show", "cand_id": cid})
     assert unlocked_view["ok"] is True
     unlocked_cand = unlocked_view["candidate"]
+    assert unlocked_cand["title"] == "IDOR on /api/invoice/{id}"
+    assert unlocked_cand["locations"] == ["GET /api/invoice/42"]
     assert "HUNTER_SECRET_NARRATIVE" in unlocked_cand["story"]
     assert "HUNTER_DRAFT_SECRET_TEXT" in unlocked_cand["draft_report"]["markdown"]
     assert len(unlocked_cand["history"]) >= 1
+
+    post_prior_list = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "list", "limit": 20})
+    assert post_prior_list["ok"] is True
+    assert "flow_unrelated_99" in {r["flow_id"] for r in post_prior_list["observations"]}
+    post_prior_get = gw.handle_rpc({"token": tok_fg, "op": "obs", "action": "get", "flow_id": "flow_unrelated_99"})
+    assert post_prior_get["ok"] is True
 
 
 # ---------------------------------------------------------------------------

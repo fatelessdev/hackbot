@@ -1330,9 +1330,14 @@ def collect_live_stage0(
             # 4. Scoped JS + .js.map mirror into `<shared>/js/`
             for js_u in discovered_js_urls[:max_js_mirror]:
                 resp = _safe_http_get(js_u)
-                if not resp or not (200 <= int(resp.get("status") or 0) < 300):
+                if not resp:
                     continue
                 body = str(resp.get("body") or "")
+                resp_hdrs = resp.get("headers") if isinstance(resp.get("headers"), dict) else {}
+                ct = next((str(v) for k, v in resp_hdrs.items() if str(k).lower() == "content-type"), "")
+                valid_js, _ = js_intel.is_valid_js_response(int(resp.get("status") or 0), ct, body)
+                if not valid_js:
+                    continue
                 fid = str(resp.get("flow_id") or "").strip() or _persist_http_obs(store, cfg, target_id, js_u, "GET", req_headers, resp)
                 fname = js_intel._slug(js_u)
                 if not fname.endswith((".js", ".mjs")):

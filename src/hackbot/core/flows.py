@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import http.cookies
 import json
+import os
 import re
 import shlex
 from http import HTTPStatus
@@ -134,6 +135,23 @@ def normalize_raw_flow(raw: Any) -> dict[str, Any]:
         "response_body": "" if resp_body is None else resp_body,
         **({"race_burst": raw["race_burst"]} if isinstance(raw.get("race_burst"), dict) else {}),
     }
+
+
+def write_flow_gz(flow_path: Path, payload: dict[str, Any]) -> None:
+    """Persist a flow JSON document gzip-compressed with strict `0600` owner-only permissions."""
+    flow_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+    fd = os.open(flow_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh) as gz:
+                gz.write(raw_bytes)
+    except Exception:
+        raise
+    try:
+        os.chmod(flow_path, 0o600)
+    except OSError:
+        pass
 
 
 def load_raw_flow(flow_file_ref: str | Path | None) -> dict[str, Any]:

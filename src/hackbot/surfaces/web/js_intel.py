@@ -188,6 +188,32 @@ def _shared_js_dir(handler: "GatewayHandler", target_id: str) -> Path:
     return safe_mkdir(shared, shared / "js")
 
 
+def is_valid_js_response(status: int, content_type: str | None, body: str) -> tuple[bool, str | None]:
+    """Return ``(True, None)`` only when an HTTP response is a real 2xx non-HTML JavaScript payload.
+
+    Rejects 4xx/5xx error pages and SPA catch-all ``text/html`` shells so ``shared/js/`` never
+    accumulates phantom ``.js`` files that block coverage gates.
+    """
+    if not (200 <= int(status) < 300):
+        return False, f"non_2xx_status_{int(status)}"
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct in ("text/html", "application/xhtml+xml"):
+        return False, f"html_content_type_{ct}"
+    head = (body or "").lstrip()[:64].lower()
+    if head.startswith(("<!doctype html", "<html", "<?xml")):
+        return False, "html_body_prefix"
+    if not (body or "").strip():
+        return False, "empty_body"
+    return True, None
+
+
+def _flow_resp_content_type(headers: dict[str, Any]) -> str:
+    for k, v in headers.items():
+        if str(k).lower() == "content-type":
+            return str(v or "")
+    return ""
+
+
 def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     target_id = str(run["target_id"])
     actor = str(payload.get("actor", "user_a"))
@@ -203,6 +229,8 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
         urls.append(str(payload["url"]))
     if not urls:
         for obs in handler.store.list_observations(target_id, limit=500):
+            if not (200 <= int(obs["status"] or 0) < 300):
+                continue
             path = str(obs["path_shape"] or "")
             ct = str(obs["content_type"] or "")
             if path.endswith(".js") or path.endswith(".mjs") or "javascript" in ct:
@@ -246,10 +274,16 @@ def _mirror(handler: "GatewayHandler", run: dict[str, Any], payload: dict[str, A
                 errors.append({"url": u, "error": reply.get("error")})
                 continue
             body = receipt_body(reply)
+            resp_hdrs = _flow_resp_headers(reply)
+            status_code = int(reply.get("status") or 0)
+            ct = str(reply.get("content_type") or _flow_resp_content_type(resp_hdrs) or "")
+            valid_js, skip_reason = is_valid_js_response(status_code, ct, body)
+            if not valid_js:
+                errors.append({"url": u, "status": status_code, "error": skip_reason})
+                continue
             name = _slug(u) + ".js"
             dest_js = safe_write_text(shared, jsdir / name, body, encoding="utf-8", errors="replace")
             entry: dict[str, Any] = {"url": u, "file": str(dest_js), "flow_id": reply.get("flow_id"), "bytes": len(body.encode("utf-8"))}
-            resp_hdrs = _flow_resp_headers(reply)
             resolved_map = resolve_sourcemap(
                 str(reply.get("final_url") or u),
                 body,

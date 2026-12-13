@@ -497,8 +497,9 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
     err_or_5xx = sum(1 for r in results if ("error" in r) or (int(r.get("status") or 0) >= 500))
     all_unavailable = count > 0 and err_or_5xx == count
     all_invalid_media = count > 0 and sum(1 for r in results if int(r.get("status") or 0) == 415) == count
+    all_validation_rejected = count > 0 and sum(1 for r in results if int(r.get("status") or 0) in (400, 422)) == count
     out: dict[str, Any] = {
-        "ok": not all_unavailable and not all_invalid_media,
+        "ok": not all_unavailable and not all_invalid_media and not all_validation_rejected,
         "url": primary.url,
         "method": primary.method,
         "count": count,
@@ -523,6 +524,11 @@ async def execute_race_burst(handler: "GatewayHandler", run: dict[str, Any], pay
         out["error"] = (
             f"race_invalid_media_type: all {count} burst requests returned HTTP 415 Unsupported Media Type "
             f"(statuses={statuses}); set an explicit Content-Type header matching the endpoint"
+        )
+    elif all_validation_rejected:
+        out["error"] = (
+            f"race_invalid_request: all {count} burst requests returned HTTP 400/422 validation error "
+            f"(statuses={statuses}); fix the request body/schema before racing — this is NOT a valid negative race test"
         )
     return out
 
@@ -1153,27 +1159,26 @@ def _persist_race_flow(
     resp_body = str(resp.get("body", ""))
     resp_headers = dict(resp.get("headers") or {})
     meta = dict(burst_meta or {"source": "race"})
-    with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-        gz.write(
-            json.dumps(
-                {
-                    "url": url,
-                    "method": method,
-                    "actor": actor,
-                    "via": "race_burst",
-                    "status": int(resp.get("status", 0)),
-                    "content_type": resp.get("content_type"),
-                    "request_headers": dict(headers),
-                    "request_body": body,
-                    "response_headers": resp_headers,
-                    "response_body": resp_body,
-                    "elapsed_ms": int(resp.get("elapsed_ms") or 0),
-                    "race_burst": meta,
-                    "source": "race",
-                },
-                ensure_ascii=True,
-            )
-        )
+    from hackbot.core.flows import write_flow_gz
+
+    write_flow_gz(
+        flow_path,
+        {
+            "url": url,
+            "method": method,
+            "actor": actor,
+            "via": "race_burst",
+            "status": int(resp.get("status", 0)),
+            "content_type": resp.get("content_type"),
+            "request_headers": dict(headers),
+            "request_body": body,
+            "response_headers": resp_headers,
+            "response_body": resp_body,
+            "elapsed_ms": int(resp.get("elapsed_ms") or 0),
+            "race_burst": meta,
+            "source": "race",
+        },
+    )
     handler.store.insert_observation(
         Observation(
             flow_id=flow_id,

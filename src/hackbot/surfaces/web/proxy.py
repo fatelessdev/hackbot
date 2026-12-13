@@ -2035,7 +2035,30 @@ class WebScopeProxy:
         except Exception as exc:
             err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             log.warning("upstream_error target=%s method=%s url=%s error=%s", self.target_id, method, url, err_detail)
-            writer.write(_build_json_response(502, "Bad Gateway", {"ok": False, "error": f"upstream_error: {err_detail}"}))
+            err_payload = {"ok": False, "error": f"upstream_error: {err_detail}"}
+            err_bytes = json.dumps(err_payload, ensure_ascii=True).encode("utf-8")
+            err_flow_id: str | None = None
+            try:
+                err_flow_id, _, _ = self._persist_flow(
+                    actor=actor,
+                    method=method,
+                    url=url,
+                    req_headers=fwd_headers,
+                    req_body=body,
+                    status=502,
+                    resp_headers={"Content-Type": "application/json", "X-HB-Proxy-Error": f"upstream_error: {err_detail}"},
+                    resp_body=err_bytes,
+                    auth_override=has_auth_override,
+                    run_id=run_id,
+                    extra_flow_fields={"upstream_error": err_detail},
+                    unreliable=1,
+                )
+            except Exception:
+                err_flow_id = None
+            extra_err_hdrs = {"X-HB-Proxy-Error": f"upstream_error: {err_detail}"}
+            if err_flow_id:
+                extra_err_hdrs["X-HB-Flow-Id"] = err_flow_id
+            writer.write(_build_json_response(502, "Bad Gateway", err_payload, extra_headers=extra_err_hdrs))
             await writer.drain()
             return False
 

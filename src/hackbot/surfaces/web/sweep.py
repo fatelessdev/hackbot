@@ -1837,11 +1837,13 @@ class ParameterSweeper:
         path_filter: str | None = None,
         discovered_forms: list[dict[str, Any]] | None = None,
         openapi_specs: list[dict[str, Any]] | None = None,
+        skip_account_creation: bool | None = None,
     ) -> dict[str, Any]:
         """Auto-discover safe input-accepting endpoints from forms, OpenAPI ops, and observed flows, then run `parser_diff`."""
         lim = max(1, min(int(limit), 20))
         req_cap = max(8, min(int(max_total_requests), 180))
         flt_rx = re.compile(path_filter, re.I) if path_filter else None
+        eff_skip_signup = (str(actor or "").strip().lower() == "unauth") if skip_account_creation is None else bool(skip_account_creation)
 
         t = self.store.get_target(target_id)
         shared = Path(str(t["shared_folder"])) if (t is not None and t["shared_folder"]) else None
@@ -1853,6 +1855,7 @@ class ParameterSweeper:
             path_filter_re=flt_rx,
             discovered_forms=discovered_forms,
             openapi_specs=openapi_specs,
+            skip_account_creation=eff_skip_signup,
         )
         if not candidates:
             return {
@@ -1972,6 +1975,14 @@ _PARSER_DIFF_PRIORITY_RE = re.compile(
 )
 _PARSER_DIFF_SKIP_PATH_RE = re.compile(
     r"(?:^|/)(?:logout|signout|sign[-_]?out|log[-_]?out|delete|destroy|remove|deactivate|cancel)(?:/|$)",
+    re.I,
+)
+_PARSER_DIFF_UNAUTH_CREATE_SKIP_RE = re.compile(
+    r"(?:^|/)(?:accounts|account|signup|sign[-_]?up|register|registration|users)(?:/|$)",
+    re.I,
+)
+_PARSER_DIFF_SIGNUP_GATE_FIELD_RE = re.compile(
+    r"(?:invite|introducer|referral|code|token|key|role|tier|plan|org|tenant|partner|coupon|access|secret)",
     re.I,
 )
 _PARSER_DIFF_CSRF_FIELDS = frozenset(
@@ -2242,9 +2253,25 @@ def _collect_parser_diff_targets(
     path_filter_re: re.Pattern[str] | None = None,
     discovered_forms: list[dict[str, Any]] | None = None,
     openapi_specs: list[dict[str, Any]] | None = None,
+    skip_account_creation: bool = False,
 ) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     seen_eps: set[tuple[str, str]] = set()
+
+    def _extract_body_field_names(raw_body: Any) -> list[str]:
+        if isinstance(raw_body, dict):
+            return [str(k) for k in raw_body.keys()]
+        if isinstance(raw_body, str) and raw_body.strip():
+            s = raw_body.strip()
+            if s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        return [str(k) for k in parsed.keys()]
+                except ValueError:
+                    pass
+            return [k for k, _ in parse_qsl(s, keep_blank_values=True)]
+        return []
 
     def _maybe_add(url: str, method: str, body: Any, headers: dict[str, str] | None = None) -> None:
         if len(candidates) >= limit:
@@ -2253,6 +2280,10 @@ def _collect_parser_diff_targets(
         ps = canonical_path_shape(pu.path or "/")
         if _PARSER_DIFF_SKIP_PATH_RE.search(ps):
             return
+        if skip_account_creation and method.upper() in ("POST", "PUT", "PATCH") and _PARSER_DIFF_UNAUTH_CREATE_SKIP_RE.search(ps):
+            fnames = _extract_body_field_names(body)
+            if not any(_PARSER_DIFF_SIGNUP_GATE_FIELD_RE.search(fn) for fn in fnames):
+                return
         if path_filter_re and not path_filter_re.search(ps):
             return
         ekey = (method.upper(), ps)

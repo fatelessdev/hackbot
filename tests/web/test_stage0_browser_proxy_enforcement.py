@@ -308,7 +308,10 @@ print("http://app.example.test:{upstream_port}/logout")
             open_argv, open_env = open_cmds[0]
             assert "--proxy" in open_argv and open_argv[open_argv.index("--proxy") + 1] == proxy.url
             assert "--proxy-bypass" in open_argv and open_argv[open_argv.index("--proxy-bypass") + 1] == "<-loopback>"
-            assert "--ignore-https-errors" in open_argv
+            # When AGENT_BROWSER_CA_CERT / ca_bundle is set, --ignore-https-errors MUST be omitted
+            # (agent-browser refuses combining --ca-cert with --ignore-https-errors).
+            assert "--ignore-https-errors" not in open_argv
+            assert open_env["AGENT_BROWSER_CA_CERT"] == str(cfg.data_dir / "proxy-ca" / "ca-bundle.pem")
             assert open_env["HTTP_PROXY"] == proxy.url
             assert open_env["HTTPS_PROXY"] == proxy.url
             assert open_env["AGENT_BROWSER_PROXY"] == proxy.url
@@ -349,6 +352,11 @@ def test_agent_browser_driver_ignore_https_errors_only_for_local_loopback_proxy(
     assert "--proxy" in argv_local
     assert "--proxy-bypass" in argv_local
     assert "--ignore-https-errors" in argv_local
+
+    # With a CA bundle configured, --ignore-https-errors must NOT be appended (collides with AGENT_BROWSER_CA_CERT).
+    argv_local_ca = drv_local._base_argv("hb-t1-user_a", ["app.example.com"], ca_bundle="/tmp/ca-bundle.pem")
+    assert "--proxy" in argv_local_ca
+    assert "--ignore-https-errors" not in argv_local_ca
 
     drv_remote = AgentBrowserDriver(
         binary="/opt/hb-tools/bin/agent-browser",

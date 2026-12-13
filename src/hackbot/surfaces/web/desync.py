@@ -500,28 +500,27 @@ def _persist_desync_flow(
         "wire_body_len": int(exchange.get("wire_body_len") or 0),
         "signals": list(signals),
     }
-    with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-        gz.write(
-            json.dumps(
-                {
-                    "url": url,
-                    "method": method,
-                    "actor": actor,
-                    "via": "desync_probe",
-                    "request_headers": dict(headers),
-                    "request_body": exchange.get("wire_request_escaped"),
-                    "source": "desync",
-                    "desync": desync_meta,
-                    "status": int(exchange.get("status") or 0),
-                    "response_headers": dict(exchange.get("headers") or {}),
-                    "response_body": resp_body,
-                    "content_type": exchange.get("content_type"),
-                    "elapsed_ms": int(exchange.get("elapsed_ms") or 0),
-                    "negotiated_protocol": exchange.get("negotiated_protocol"),
-                },
-                ensure_ascii=True,
-            )
-        )
+    from hackbot.core.flows import write_flow_gz
+
+    write_flow_gz(
+        flow_path,
+        {
+            "url": url,
+            "method": method,
+            "actor": actor,
+            "via": "desync_probe",
+            "request_headers": dict(headers),
+            "request_body": exchange.get("wire_request_escaped"),
+            "source": "desync",
+            "desync": desync_meta,
+            "status": int(exchange.get("status") or 0),
+            "response_headers": dict(exchange.get("headers") or {}),
+            "response_body": resp_body,
+            "content_type": exchange.get("content_type"),
+            "elapsed_ms": int(exchange.get("elapsed_ms") or 0),
+            "negotiated_protocol": exchange.get("negotiated_protocol"),
+        },
+    )
     handler.store.insert_observation(
         Observation(
             flow_id=flow_id,

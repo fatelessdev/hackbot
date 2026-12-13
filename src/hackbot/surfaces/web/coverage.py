@@ -424,26 +424,29 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
 
     # Also credit reliable non-OPTIONS/HEAD live actor probes that returned 401/404/405/422
     # (e.g., an actor legitimately lacking a seeded resource or hitting a role/validation gate)
-    # against ALREADY-discovered `probed_groups`, so Stop gates never loop forever demanding a 2xx
-    # from an actor whose legitimate response on that route is 401/404/405/422.
+    # against ALREADY-discovered `probed_groups`, counting both actor coverage and route-group
+    # probe depth so Stop gates never loop forever on a 1x-200 + Nx-404/422 shallow route.
     for obs in store.conn.execute(
         """
-        SELECT DISTINCT actor_profile, path_shape
+        SELECT actor_profile, path_shape, COUNT(*) AS hit_count
         FROM observations
         WHERE target_id = ?
           AND unreliable = 0
           AND UPPER(method) NOT IN ('OPTIONS', 'HEAD')
           AND LOWER(COALESCE(actor_profile, '')) NOT IN ('', 'recon')
           AND status IN (401, 404, 405, 422)
+        GROUP BY actor_profile, path_shape
         """,
         (target_id,),
     ).fetchall():
         actor = str(obs["actor_profile"] or "").lower()
         path = str(obs["path_shape"] or "")
+        hit_count = int(obs["hit_count"] or 0)
         if not actor or not _is_meaningful_route(path):
             continue
         grp = _route_group(path)
         if grp in probed_groups:
+            route_group_hits[grp] = route_group_hits.get(grp, 0) + hit_count
             probed_actors_by_group.setdefault(grp, set()).add(actor)
             probed_actors.add(actor)
 
@@ -515,6 +518,8 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
         ).fetchall()
     ]
 
+    _GATE_PATH_TOKEN_RE = re.compile(r"/[A-Za-z0-9_.:@%+-]+(?:/[A-Za-z0-9_.:@%+-]+)*")
+
     def _gate_fact_covers(grp: str, actor: str | None = None) -> bool:
         g_low = grp.lower()
         a_low = actor.lower() if actor else None
@@ -525,7 +530,14 @@ def inventory_web_surface(store: "HuntStore", target_id: str) -> dict[str, Any]:
             for ca in configured_actors
         ]
         for summary in gate_fact_summaries:
-            if not g_pat.search(summary):
+            matched_grp = bool(g_pat.search(summary))
+            if not matched_grp:
+                for raw_tok in _GATE_PATH_TOKEN_RE.findall(summary):
+                    cand_grp = _route_group(canonical_path_shape(raw_tok)).lower()
+                    if cand_grp == g_low:
+                        matched_grp = True
+                        break
+            if not matched_grp:
                 continue
             if a_pat is None:
                 return True

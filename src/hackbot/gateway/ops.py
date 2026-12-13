@@ -58,9 +58,8 @@ class RoleProjection:
     role: str
     allowed_ops: frozenset[str]
     fact_projection: str = "all"  # "all" | "epoch_unanchored" | "policy_only"
-    obs_scope: str = "target"  # "target" | "assigned_candidate"
+    obs_scope: str = "target"  # "target" | "assigned_candidate" (pre-prior blind scope for final_gate)
     blind_until_prior: bool = False
-    oracle_replay_allowed: bool = False
 
 
 _BASE_READ_OPS = frozenset({"status", "scope", "compact_brief"})
@@ -147,7 +146,6 @@ ROLE_PROJECTIONS: dict[str, RoleProjection] = {
         fact_projection="policy_only",
         obs_scope="target",
         blind_until_prior=True,
-        oracle_replay_allowed=True,
     ),
     "final_gate": RoleProjection(
         "final_gate",
@@ -155,7 +153,6 @@ ROLE_PROJECTIONS: dict[str, RoleProjection] = {
         fact_projection="policy_only",
         obs_scope="assigned_candidate",
         blind_until_prior=True,
-        oracle_replay_allowed=True,
     ),
 }
 ROLE_OPS: dict[str, frozenset[str]] = {role: proj.allowed_ops for role, proj in ROLE_PROJECTIONS.items()}
@@ -397,6 +394,10 @@ class V7Ops:
             n = int(cand["cand_id"])
             out["earlier_work"] = f"hidden until you record your own reading with `hb prior {n}`"
             if str(run["role"]) in ("final_gate", "verifier"):
+                # Prevent pre-prior anchoring on hunter-authored title/locations/reporter metadata.
+                out["title"] = f"Candidate #{n} (hidden until `hb prior {n}`)"
+                out["reported_by"] = "hidden"
+                out["locations"] = []
                 proof_ids, control_ids = self._candidate_raw_flow_ids(n)
                 out["proof_flows"] = proof_ids
                 out["control_flows"] = control_ids

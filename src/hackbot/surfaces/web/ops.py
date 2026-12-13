@@ -1111,8 +1111,9 @@ def persist_observation(
             "response_body": body_text,
         }
     )
-    with gzip.open(flow_path, "wt", encoding="utf-8") as gz:
-        gz.write(json.dumps(payload_to_write, ensure_ascii=True))
+    from hackbot.core.flows import write_flow_gz
+
+    write_flow_gz(flow_path, payload_to_write)
 
     body_hash = sha256_text(body_text)
     is_binary = is_binary_response(ct, body_bytes)

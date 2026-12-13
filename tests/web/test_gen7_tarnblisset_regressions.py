@@ -296,10 +296,14 @@ def test_hunter_responses_attach_budget_remaining_and_persist_large_sweeps(
     tmp_cfg.max_hunt_minutes = 85.0
     gw = GatewayHandler(store, config=tmp_cfg, allow_local_fixture_scope=True)
 
-    # 1. Hunter tool responses include `budget_remaining_m`
-    out = gw._attach_hunter_budget(run_dict, "probe", {"ok": True})
-    assert isinstance(out.get("budget_remaining_m"), float)
-    assert 80.0 <= out["budget_remaining_m"] <= 85.0
+    # 1. Hunter tool responses HIDE `budget_remaining_m` while > 15m remain (Turn 83/84 clock-hiding)
+    #    and surface it once <= 15m remain.
+    out_mid = gw._attach_hunter_budget(run_dict, "probe", {"ok": True})
+    assert "budget_remaining_m" not in out_mid
+    tmp_cfg.max_hunt_minutes = 12.0
+    out_low = gw._attach_hunter_budget(run_dict, "probe", {"ok": True})
+    assert isinstance(out_low.get("budget_remaining_m"), float)
+    assert 0.0 <= out_low["budget_remaining_m"] <= 12.0
 
     # 2. Large sweep outputs (> 8 KiB) persist full JSON into sandbox-readable `<notes>/scratch/`
     big_sweep = {"ok": True, "mode": "authz-matrix", "rows": [{"endpoint": f"/ep/{i}", "pad": "x" * 400} for i in range(30)]}

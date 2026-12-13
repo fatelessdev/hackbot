@@ -435,8 +435,16 @@ class OracleVerifier:
         #   where two actors legitimately see their own different lists).
         auth_claimed = bool(_AUTH_CLAIM_RE.search(fact_summary or ""))
         targets_specific_object = _url_targets_specific_object(url, str(parent_obs["path_shape"] or ""))
+        replay_actor_is_owner = False
+        if parent_status in (401, 403) and clean_spec["actor"] and clean_spec["actor"] not in ("unauth", "direct"):
+            replay_act = str(clean_spec["actor"]).strip()
+            for aobj in self.store.list_actor_objects(target_id):
+                oid = str(aobj["value"] or "").strip()
+                if oid and len(oid) >= 3 and oid in url and str(aobj["actor"] or "").strip() == replay_act:
+                    replay_actor_is_owner = True
+                    break
         if parent_status >= 400:
-            body_or_auth_refutes = True
+            body_or_auth_refutes = not replay_actor_is_owner
         elif clean_spec["actor"] == "unauth":
             body_or_auth_refutes = auth_claimed
         elif clean_spec["actor"] is not None:

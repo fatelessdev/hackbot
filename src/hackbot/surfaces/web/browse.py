@@ -452,6 +452,7 @@ class AgentBrowserDriver:
         json_output: bool = True,
         proxy_url: str | None = None,
         proxy_bypass: str | None = None,
+        ca_bundle: str | Path | None = None,
     ) -> list[str]:
         if not allowed_domains:
             raise ValueError("Browser A refuses to start without non-empty --allowed-domains")
@@ -466,11 +467,14 @@ class AgentBrowserDriver:
         ]
         eff_proxy = proxy_url if proxy_url is not None else self.proxy_url
         eff_bypass = proxy_bypass if proxy_bypass is not None else self.proxy_bypass
+        eff_ca = ca_bundle if ca_bundle is not None else self.ca_bundle
         if eff_proxy:
             argv.extend(["--proxy", eff_proxy])
             if eff_bypass:
                 argv.extend(["--proxy-bypass", eff_bypass])
-            if self._is_local_loopback_proxy(eff_proxy):
+            # agent-browser rejects combining --ca-cert / AGENT_BROWSER_CA_CERT with --ignore-https-errors.
+            # When a local proxy CA bundle is configured, trust that CA instead of passing --ignore-https-errors.
+            if self._is_local_loopback_proxy(eff_proxy) and not eff_ca:
                 argv.append("--ignore-https-errors")
         if self.executable_path:
             argv.extend(["--executable-path", self.executable_path])
@@ -547,6 +551,7 @@ class AgentBrowserDriver:
             json_output=json_output,
             proxy_url=proxy_url,
             proxy_bypass=proxy_bypass,
+            ca_bundle=ca_bundle,
         ) + cmd_args
         return self.cmd_runner(
             argv,

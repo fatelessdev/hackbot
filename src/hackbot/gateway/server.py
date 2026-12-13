@@ -912,10 +912,12 @@ class GatewayHandler(V7Ops):
         return await asyncio.get_running_loop().run_in_executor(executor, self._dispatch_sync, run, op, payload)
 
     _HUNTER_BUDGET_ROLES: frozenset[str] = frozenset({"cartographer", "web_broad", "web_deep", "chainer"})
+    _BUDGET_REVEAL_THRESHOLD_M: float = 15.0
 
     def _attach_hunter_budget(self, run: dict[str, Any], op: str, res: dict[str, Any]) -> dict[str, Any]:
-        """Surface authoritative `budget_remaining_m` on hunter tool responses so models never
-        hallucinate elapsed wall time during long hunts."""
+        """Surface authoritative `budget_remaining_m` on hunter tool responses ONLY once the final
+        15-minute wrap-up window is reached (matching Turn-83 clock-hiding across steers, coverage,
+        and compaction briefs; `hb status` still reports exact telemetry)."""
         if not isinstance(res, dict) or op == "status":
             return res
         if str(run.get("role") or "") not in self._HUNTER_BUDGET_ROLES:
@@ -924,7 +926,9 @@ class GatewayHandler(V7Ops):
             return res
         budget = self._run_budget_info(run)
         if isinstance(budget, dict) and budget.get("remaining_m") is not None:
-            res["budget_remaining_m"] = round(float(budget["remaining_m"]), 1)
+            rem = round(float(budget["remaining_m"]), 1)
+            if rem <= self._BUDGET_REVEAL_THRESHOLD_M:
+                res["budget_remaining_m"] = rem
         return res
 
     def _persist_large_sweep_output(self, run: dict[str, Any], mode: str, res: dict[str, Any]) -> dict[str, Any]:
@@ -2050,14 +2054,26 @@ class GatewayHandler(V7Ops):
             allowed.add(str(obs["flow_id"]))
         return allowed
 
+    def _judge_is_blind(self, run: dict[str, Any]) -> bool:
+        cid = run.get("current_cand_id")
+        if cid is None:
+            return True
+        cand = self.store.get_candidate(int(cid))
+        if cand is None:
+            return True
+        return self._blind(run, cand)
+
     def _op_obs(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "list"))
         tid = str(run["target_id"])
         role = str(run["role"])
         proj = ROLE_PROJECTIONS.get(role)
+        # Keep `final_gate` candidate-flow-scoped while blind (before `hb prior`), then unlock
+        # target-wide redacted HTTP observations post-prior so the judge can empirically verify
+        # negative controls and target-wide evidence without breaking narrative isolation.
         scoped_flows: set[str] | None = (
             self._allowed_judge_flow_ids(run)
-            if (proj is not None and proj.obs_scope == "assigned_candidate")
+            if (proj is not None and proj.obs_scope == "assigned_candidate" and self._judge_is_blind(run))
             else None
         )
         redact_secrets = role == "final_gate"
@@ -2323,8 +2339,30 @@ class GatewayHandler(V7Ops):
                             and (str(s["status"]) if "status" in s.keys() else "valid") != "expired"
                             and str(s["actor_profile"]) != parent_actor
                         )
-                        if not unauth_claim and cross_actor_claim and named_peers:
-                            swap_actor = "user_b" if "user_b" in named_peers else ("user_a" if "user_a" in named_peers else named_peers[0])
+                        parent_status = int(obs["status"] or 0) if obs is not None else 0
+                        # When replaying a 401/403 access denial, NEVER swap to the object's owner
+                        # (e.g., swapping user_b's 403 to owner user_a produces a legitimate 200 and
+                        # falsely marks a valid cross-tenant denial as refuted).
+                        eligible_peers = list(named_peers)
+                        if parent_status in (401, 403):
+                            owner_actors: set[str] = set()
+                            flow_url = ""
+                            if obs is not None and obs["flow_file_ref"]:
+                                rf = self._read_flow_json(str(obs["flow_file_ref"]))
+                                if isinstance(rf, dict):
+                                    flow_url = str(rf.get("url") or "")
+                            haystack = f"{flow_url} {obs['path_shape'] if obs is not None else ''}"
+                            for aobj in self.store.list_actor_objects(tid):
+                                oid = str(aobj["value"] or "").strip()
+                                if oid and len(oid) >= 3 and oid in haystack:
+                                    owner_actors.add(str(aobj["actor"] or "").strip())
+                            if not owner_actors and parent_actor != "user_a":
+                                # In standard 2-actor (user_a owner / user_b attacker) hunts, user_a
+                                # is the default resource owner when ownership wasn't explicitly registered.
+                                owner_actors.add("user_a")
+                            eligible_peers = [p for p in eligible_peers if p not in owner_actors]
+                        if not unauth_claim and cross_actor_claim and eligible_peers:
+                            swap_actor = "user_b" if "user_b" in eligible_peers else ("user_a" if "user_a" in eligible_peers else eligible_peers[0])
                         else:
                             swap_actor = "unauth"
                     verifier = oracle_mod.OracleVerifier(
