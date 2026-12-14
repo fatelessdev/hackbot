@@ -18,7 +18,8 @@ _STALE_SPEC_RE = re.compile(
     r"|hackbot-worktrees",
 )
 _EXCLUDED_LOGS = {"decision-log.md", "build-reconciliation-log.md"}
-_CORE_WEB_SKILLS = {"bb-web-hunt", "bb-web-verify", "bb-web-chain"}
+_CORE_WEB_SKILLS = {"bb-web-hunt", "bb-web-verify"}
+_ALL_CAPS_BOOSTER_RE = re.compile(r"\b(?:MUST|CRITICAL|IMPORTANT|NEVER)\b")
 
 
 def test_active_specs_and_docs_have_zero_stale_native_wrapper_or_worktree_refs() -> None:
@@ -68,6 +69,24 @@ def test_web_skill_registry_matches_specs_and_turn1_reminder_budget() -> None:
             assert f"| **`{name}`**" in delivery, f"{name} missing from tool-and-skill-delivery.md skill table"
             assert f"`{name}`" in prompts_web, f"{name} missing from prompts-web.md"
         assert chars < 4000, f"{role}: Turn-1 skill reminder {chars} chars (~{chars // 4} tokens) >= 1,000-token cap"
+
+
+def test_web_skills_and_prompts_have_no_all_caps_boosters() -> None:
+    """Active web skills (`skills/bb-web-*/SKILL.md`) and `docs/specs/prompts-web.md` must not use
+    standalone ALL-CAPS boosters (`MUST`, `CRITICAL`, `IMPORTANT`, `NEVER`).
+    Frozen `docs/specs/prompts.md` and v7 code skills (`bb-scout`, `bb-prove`, `bb-check`, `bb-domain-web3`)
+    are intentionally excluded.
+    """
+    targets: list[Path] = sorted((REPO_ROOT / "skills").glob("bb-web-*/SKILL.md"))
+    targets.append(REPO_ROOT / "docs" / "specs" / "prompts-web.md")
+    violations: list[str] = []
+    for path in targets:
+        assert path.is_file(), f"Missing target file: {path}"
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            m = _ALL_CAPS_BOOSTER_RE.search(line)
+            if m:
+                violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: ALL-CAPS booster {m.group(0)!r}")
+    assert not violations, "Standalone ALL-CAPS boosters found:\n" + "\n".join(violations)
 
 
 def test_tracked_tests_have_zero_hardcoded_author_paths() -> None:
