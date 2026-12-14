@@ -2008,6 +2008,31 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — Clean-Checkout Test Path Portability, `evals/` Skip Guards & Isolated Config Teardown
+
+- **Root Cause:** Tracked web tests hardcoded `/home/fate1ess` paths (including a vacuous 0-file skill budget glob in `tests/web/test_turn62_hardening.py`), loaded gitignored `evals/bbarena-ctf/run_ctf.py` without `pytest.skip` guards, and called `set_config(None)` in `finally` blocks (`tests/conftest.py`, `tests/core/test_program_scoped_handoffs.py`, `tests/gateway/test_hb_client_reconnect.py`), clearing `_isolated_default_config` so subsequent `get_config()` calls fell back to `~/.local/share/hackbot/hunt.sqlite`.
+- **Fixes Shipped (Tests + Parity Invariants Only; Zero Runtime / Frozen-Zone Edits):**
+  1. **Repo-relative test paths & non-vacuous skill checks (`tests/web/{test_gen4_regressions,test_gen8_turn85_fixes,test_turn62_hardening,test_web_coverage_watchdog_actors,test_browser_a_and_b,test_harness_overhaul_v8}.py`):** Replaced all hardcoded `/home/fate1ess` literals with `Path(__file__).resolve().parents[2]`, `tmp_path`, or `/home/alice/secret`, and asserted `len(skill_files) >= 8` in `test_turn62_hardening.py`.
+  2. **Guarded gitignored `evals/` tests (`tests/web/{test_gen4_regressions,test_gen7_tarnbuckle_turn80_upgrades,test_gen8_turn84_fixes,test_gen8_turn85_fixes}.py`):** Added `if not run_ctf_path.is_file(): pytest.skip(...)` guards using `importlib.util.spec_from_file_location` (removing `sys.path.insert`), and split `run_ctf` archive checks into dedicated guarded test functions so live FTS5 redaction, `compact_brief`, and `--cookies-json` parity assertions always execute on clean checkouts.
+  3. **Airtight config teardown (`tests/conftest.py`, `tests/core/test_program_scoped_handoffs.py`, `tests/gateway/test_hb_client_reconnect.py`):** Captured `prev = get_config()` and restored `set_config(prev)` in `finally`, and passed explicit `data_dir`/`var_dir`/`work_dir` under `tmp_path` to `fail_cfg`/`pass_cfg`.
+  4. **Parity & negative-control guards (`tests/test_spec_parity.py`):** Added static checks banning `/home/fate1ess` literals in `tests/**/*.py` and `set_config(None)` outside `tests/conftest.py`, plus a runtime teardown check verifying `get_config().db_path` remains under pytest `basetemp` and never falls back to `~/.local/share/hackbot/hunt.sqlite`.
+- **External Check — PASS:**
+  - **PASS:** `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/test_architecture_boundaries.py tests/test_spec_parity.py` and full `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q` pass on a clean checkout with `0` failures, `0` hardcoded author paths, `>= 8` web skills validated in `test_turn62_hardening.py`, and `0` host DB touches.
+  - **FAIL:** Any clean-checkout failure, any hardcoded `/home/fate1ess` literal in `tests/`, any `set_config(None)` outside `tests/conftest.py`, or any `get_config().db_path` escaping pytest `basetemp`.
+## Turn 86 — JS Auto-Mirror Raw URL Resolution, Crawl `js_urls` Sidecar Persistence & `js_extract --diff-prev`
+
+- **Primary Evidence:**
+  1. `src/hackbot/surfaces/web/js_intel.py` (`_mirror`) hardcoded `f"https://{obs['host']}{obs['path_shape']}"` and checked `"javascript" in ct` case-sensitively, breaking HTTP targets, parameterized script paths (`:num`, `:uuid`, `:hex`), and mixed-case `Content-Type` headers.
+  2. `src/hackbot/surfaces/web/crawl.py` (`crawl_authenticated`) collected `discovered_js` only in memory without persisting it to a twin sidecar for `js_intel._mirror()` auto-discovery.
+  3. `src/hackbot/surfaces/web/js_intel.py` (`extract_async`) ignored `payload.get("diff_prev")` forwarded by `src/hackbot/cli.py`.
+- **Changes Applied:**
+  1. **`core/store.py` & `surfaces/web/crawl.py`:** Added `"js_urls"` to `TWIN_KINDS` and persisted non-empty `discovered_js` via `handler.store.merge_twin_sidecar(program_id, "js_urls", discovered_js)`.
+  2. **`surfaces/web/js_intel.py` (`_mirror`):** Lowercased `obs["content_type"]` before `"javascript"` matching, resolved raw recorded `url` from gzipped flow archives via `load_raw_flow(obs["flow_file_ref"])` (skipping missing/unreadable entries whose `path_shape` contains `PATH_PLACEHOLDERS`), and merged persisted `js_urls` twin sidecar entries into auto-discovery when callers omit explicit `url`/`urls`.
+  3. **`surfaces/web/js_intel.py` (`extract_async`):** Read prior `<shared>/evidence-index.json` via `read_evidence_index(..., root=shared)` before `_persist_extract_outputs` when `diff_prev` is true, returning newly added `routes`, `graphql_ops`, `sink_tags`, and `secrets` under `diff` (treating all extracted items as newly added when no prior index exists).
+- **External Check — PASS:**
+  - **PASS:** `tests/web/test_spa_analyzer.py` (HTTP/parameterized raw URL auto-mirroring, mixed-case `Content-Type`, corrupt placeholder flow skip, crawl-to-mirror `js_urls` sidecar handoff, and `extract_async` `diff_prev=True` first/repeat/incremental runs), `tests/core/test_twin_isolation.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with `0` failures.
+  - **FAIL:** Any `:num`/`:uuid`/`:hex` placeholder URL requested by `_mirror`, any dropped `discovered_js` after crawl, any ignored `diff_prev=True` flag, or any twin-isolation/boundary/spec-parity violation.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

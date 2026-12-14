@@ -18,7 +18,7 @@ import pytest
 
 from hackbot import cli as hb
 from hackbot.cli import HbClient, HbError
-from hackbot.core.config import HackbotConfig, set_config
+from hackbot.core.config import HackbotConfig, get_config, set_config
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX requires POSIX")
 
@@ -203,6 +203,9 @@ def test_hb_doctor_pass_fail_and_sandbox_guard(
     missing_bin = str(tmp_path / "missing-bin")
     fail_cfg = HackbotConfig(
         gateway_socket_path=tmp_path / "missing.sock",
+        data_dir=tmp_path / "data",
+        var_dir=tmp_path / "var",
+        work_dir=tmp_path / "work",
         ipc_token_path=tmp_path / "missing-ipc-token",
         bwrap_bin=missing_bin,
         prlimit_bin=missing_bin,
@@ -218,6 +221,7 @@ def test_hb_doctor_pass_fail_and_sandbox_guard(
         semgrep_bin=missing_bin,
         slither_bin=missing_bin,
     )
+    prev = get_config()
     set_config(fail_cfg)
     try:
         rc = hb.main(["--socket", str(tmp_path / "missing.sock"), "doctor"])
@@ -269,6 +273,9 @@ def test_hb_doctor_pass_fail_and_sandbox_guard(
         stub = _make_stub_exe(tmp_path / "tool-stub")
         pass_cfg = HackbotConfig(
             gateway_socket_path=sock_path,
+            data_dir=tmp_path / "data",
+            var_dir=tmp_path / "var",
+            work_dir=tmp_path / "work",
             ipc_token_path=token_file,
             bwrap_bin=stub,
             prlimit_bin=stub,
@@ -305,5 +312,5 @@ def test_hb_doctor_pass_fail_and_sandbox_guard(
         with pytest.raises(HbError, match="host"):
             hb.dispatch(hb.build_parser(sandboxed=False).parse_args(["doctor"]), sandbox_cl, pass_cfg)
     finally:
-        set_config(None)
+        set_config(prev)
 
