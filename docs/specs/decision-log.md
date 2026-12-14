@@ -2008,6 +2008,17 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## HQ Plugin Lifecycle, Refresh Queueing & Presence Stabilization (`hq-plugin/`)
+
+- **Decision:** Fix all three lifecycle/reactivity defects in the Zeron HQ Luau plugin directly in place (zero compatibility shims, zero `src/hackbot/runtime/hq.py` or `hq-plugin/zeron.luau` changes):
+  1. **Timer cleanup (`init.luau`, `target.luau`, `finding.luau`):** Capture `local stop = zeron.every(...)` on all 4 polling timers and register `ui.on_cleanup` inside each `ui.effect` block so unmounted views never leak background `hb` subprocesses.
+  2. **Unmount & out-of-order callback guards (`target.luau`, `finding.luau`, `init.luau`):** Add `alive` (cleared in `ui.on_cleanup`) and monotonic `req_seq` guards in `target.luau` and `finding.luau`, plus an `alive` guard in `init.luau:log_view()`, discarding late or superseded `hb` responses.
+  3. **Queued overlapping refreshes (`init.luau`):** Add `pending_reload` and `load_seq` beside `reading` in `load()` so user-triggered `Show archived` toggles or post-action reloads during an in-flight poll immediately run one follow-up `hb hq show` call on completion.
+  4. **Stable `Finding` presence key + FNV-1a markdown hash (`finding.luau`, `parts.luau`):** Remove volatile `r.filing.words` from the outer `ui.presence` key (keeping `is_stopped` caption and `interrupted` retry check reactive via `said()`), and replace `#(r.markdown or "")` with deterministic 32-bit FNV-1a `P.hash(r.markdown or "")` in `hq-plugin/parts.luau` so minute-by-minute countdown ticks never remount open forms/cards while same-length markdown edits still refresh.
+- **External Check — PASS:**
+  - **PASS:** (1) `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/runtime/test_hq.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with `0` failures, including static contract tests verifying all 4 `zeron.every(` calls pair with `ui.on_cleanup`, `finding.luau` outer `ui.presence` excludes `r.filing.words` and uses `P.hash`, `init.luau` defines `pending_reload`, and all modified `hq-plugin/*.luau` files start with `--!strict`; (2) `git diff --name-only` touches zero frozen-zone files (`docs/specs/prompts.md`, `skills/bb-{scout,prove,check,domain-web3}/`).
+  - **FAIL:** Any uncleaned `zeron.every(` call in `hq-plugin/*.luau`, any `r.filing.words` or `#(r.markdown` regression in `finding.luau`'s outer `ui.presence` key, any missing `--!strict` header, or any test failure.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

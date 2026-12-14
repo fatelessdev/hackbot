@@ -94,6 +94,18 @@ function M.join(list: { string }): string
 	return table.concat(list, " · ")
 end
 
+-- Deterministic FNV-1a 32-bit hash over string bytes (16-bit split avoids 53-bit float overflow).
+function M.hash(s: string): number
+	local h = 2166136261
+	for i = 1, #s do
+		h = bit32.bxor(h, string.byte(s, i))
+		local lo = bit32.band(h, 0xFFFF) * 16777619
+		local hi = (bit32.rshift(h, 16) * 16777619) % 65536
+		h = (lo + hi * 65536) % 4294967296
+	end
+	return h
+end
+
 function M.caption(t: any, tone: any?): Node
 	return Text { t, style = "caption", tone = tone or "tertiary", truncate = true, min_w = 0 }
 end
