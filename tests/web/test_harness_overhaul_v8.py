@@ -367,7 +367,7 @@ def test_cli_exit_code_1_sandbox_hidden_choices_report_lint_and_final_gate_sync(
 
     # 2. hb report lint returns exit code 1 on dirty report and exit code 0 on clean report
     dirty = tmp_path / "dirty.md"
-    dirty.write_text("# Bug\nPath: /home/fate1ess/secret\nX-HB-Actor: user_a\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef123456\n", encoding="utf-8")
+    dirty.write_text("# Bug\nPath: /home/alice/secret\nX-HB-Actor: user_a\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef123456\n", encoding="utf-8")
     assert hb.main(["report", "lint", str(dirty)]) == 1
     out_dirty = json.loads(capsys.readouterr().out)
     assert out_dirty["ok"] is False and out_dirty["issue_count"] >= 3

@@ -419,10 +419,13 @@ def test_t85_9_race_pure_queue_ack_and_status_counts_and_report_lint_mask(
         assert "[REDACTED]" in str(issue.get("match") or "")
 
 
-def test_t85_10_archive_transcript_scrub_and_no_cookies_json_advertised(tmp_path: Path) -> None:
+def test_t85_10_archive_transcript_scrub(tmp_path: Path) -> None:
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("run_ctf_t85", Path("/home/fate1ess/hackbot/evals/bbarena-ctf/run_ctf.py"))
+    run_ctf_path = Path(__file__).resolve().parents[2] / "evals" / "bbarena-ctf" / "run_ctf.py"
+    if not run_ctf_path.is_file():
+        pytest.skip("gitignored evals/bbarena-ctf/run_ctf.py not present")
+    spec = importlib.util.spec_from_file_location("run_ctf_t85", run_ctf_path)
     assert spec and spec.loader
     run_ctf = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(run_ctf)
@@ -440,8 +443,10 @@ def test_t85_10_archive_transcript_scrub_and_no_cookies_json_advertised(tmp_path
     assert "supersecretcookieval123456" not in scrubbed_txt
     assert raw_jwt not in scrubbed_txt
 
+
+def test_t85_10_no_cookies_json_advertised() -> None:
     # Verify zero stale `--cookies-json` advertisements in hunter skill, proxy hint, and web prompts spec
-    repo = Path("/home/fate1ess/hackbot")
+    repo = Path(__file__).resolve().parents[2]
     skill_text = (repo / "skills/bb-web-hunt/SKILL.md").read_text(encoding="utf-8")
     assert len(skill_text.splitlines()) <= 55
     assert "--cookies-json" not in skill_text

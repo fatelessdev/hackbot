@@ -318,9 +318,12 @@ def test_run_ctf_flag_scanner_ignores_request_body_and_dummy_flags(tmp_path: Pat
     import gzip
     import importlib.util
 
+    run_ctf_path = Path(__file__).resolve().parents[2] / "evals" / "bbarena-ctf" / "run_ctf.py"
+    if not run_ctf_path.is_file():
+        pytest.skip("gitignored evals/bbarena-ctf/run_ctf.py not present")
     spec = importlib.util.spec_from_file_location(
         "run_ctf_mod",
-        Path("/home/fate1ess/hackbot/evals/bbarena-ctf/run_ctf.py"),
+        run_ctf_path,
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
