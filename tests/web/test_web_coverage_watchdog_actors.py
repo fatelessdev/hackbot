@@ -117,7 +117,7 @@ def test_item_a_launcher_wires_web_stop_hook_and_respects_variant_opt_out(
     from hackbot.surfaces.web import pipeline as web_pipe
 
     # 1. Under default live-hunter role options, web_deep and web_broad receive role-scoped hbStopHook
-    monkeypatch.setattr(web_pipe, "variant_role_options", lambda cfg, st, *, run, target: {})
+    monkeypatch.setattr(web_pipe, "offline_web_broad_role_options", lambda cfg, st, *, run, target: {})
     for role in ("web_deep", "web_broad"):
         run, tok = launcher.new_run(tid, role, "acp.daemon-droid", "custom:opencode-go-deepseek-v4.1-flash")
         cid = asyncio.run(launcher.launch(run, tok))
@@ -133,10 +133,10 @@ def test_item_a_launcher_wires_web_stop_hook_and_respects_variant_opt_out(
         ds = daemon.chats[cid]["droid_session"]
         assert "hbStopHook" not in ds, f"{role} must not get hbStopHook"
 
-    # 3. Variant opt-out: offline web_broad (var-06) and short sprints (var-07 enable_stop_hook=False) skip hbStopHook
+    # 3. Role opt-out: offline web_broad and enable_stop_hook=False skip hbStopHook
     monkeypatch.setattr(
         web_pipe,
-        "variant_role_options",
+        "offline_web_broad_role_options",
         lambda cfg, st, *, run, target: {"allow_live_web_tools": False} if str(run["role"]) == "web_broad" else {"enable_stop_hook": False},
     )
     for role in ("web_broad", "web_deep"):

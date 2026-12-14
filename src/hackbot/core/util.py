@@ -96,7 +96,6 @@ def generate_cap_token(
     *,
     run_id: str | None = None,
     role: str | None = None,
-    wave_epoch: int = 1,
     cand_id: int | None = None,
     allowed_ops: Iterable[str] | None = None,
 ) -> tuple[str, str]:
@@ -108,7 +107,6 @@ def generate_cap_token(
     claims: dict[str, Any] = {
         "run_id": run_id,
         "role": role,
-        "wave_epoch": max(1, int(wave_epoch or 1)),
         "cand_id": int(cand_id) if cand_id is not None else None,
         "allowed_ops": sorted({str(op) for op in allowed_ops}) if allowed_ops is not None else None,
     }

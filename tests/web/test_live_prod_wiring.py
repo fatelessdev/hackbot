@@ -290,14 +290,13 @@ def test_native_codemode_payload_contracts_and_gateway_offline_enforcement(
         })
         assert verd["ok"], verd
 
-        # 6. Gateway-level offline boundary: when variant_role_options disables live web tools,
+        # 6. Gateway-level offline boundary: when offline_web_broad_role_options disables live web tools,
         # ALL live network ops (js_mirror, sweep, race, oob_new) are refused with 0 HTTP hits,
         # while offline js_decompile & js_extract STILL succeed!
         monkeypatch.setattr(
             web_pipe,
-            "variant_role_options",
+            "offline_web_broad_role_options",
             lambda _cfg, _store, *, run, target: {"allow_live_web_tools": False} if run["role"] == "web_broad" else {},
-            raising=False,
         )
         calls_before = len(http_calls)
         for blocked in (

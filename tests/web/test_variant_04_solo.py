@@ -1,6 +1,6 @@
 """Variant 04 (`var-04-solo`) tests: DeepSeek V4.1 Flash testing default + prod toggle,
 0-token deterministic Step 0 (`<= 200`-line dossier + `auto-signals.json`), single unbroken `web_deep`
-session, detached `final_gate` dispatch, error retry cap, and CLI `--variant` selection."""
+session, detached `final_gate` dispatch, and error retry cap."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ import pytest
 from hackbot.cli import build_parser
 from hackbot.core.config import HackbotConfig
 from hackbot.core.store import HuntStore
-from hackbot.variants.common import run_deterministic_step0
-from hackbot.variants.solo import (
+from hackbot.surfaces.web.pipeline import (
     dispatch_solo_target,
+    run_deterministic_step0,
     start_solo_target,
 )
 from tests.seed import seed_run, seed_web_target
@@ -22,11 +22,9 @@ from tests.seed import seed_run, seed_web_target
 
 def test_var04_defaults_to_deepseek_v41_flash_high_until_prod_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HACKBOT_PROD_MODELS", raising=False)
-    monkeypatch.delenv("HACKBOT_WEB_VARIANT", raising=False)
     monkeypatch.delenv("HACKBOT_WEB_DEEP", raising=False)
     monkeypatch.delenv("HACKBOT_FINAL_GATE", raising=False)
     test_cfg = HackbotConfig()
-    assert test_cfg.web_variant == "var-04-solo"
     assert test_cfg.role_reasoning == "high"
     assert test_cfg.web_deep[1] == "custom:opencode-go-deepseek-v4.1-flash"
     assert test_cfg.final_gate[1] == "custom:opencode-go-deepseek-v4.1-flash"
@@ -38,10 +36,9 @@ def test_var04_defaults_to_deepseek_v41_flash_high_until_prod_flag(monkeypatch: 
     assert prod_cfg.final_gate == ("agy", "gemini-4-neon-high")
 
 
-def test_cli_orchestrator_accepts_variant_flag() -> None:
+def test_cli_orchestrator_parses_target_and_once_without_variant() -> None:
     parser = build_parser(sandboxed=False)
-    ns = parser.parse_args(["orchestrator", "--variant", "relay", "--target", "tgt_x", "--once"])
-    assert ns.variant == "relay"
+    ns = parser.parse_args(["orchestrator", "--target", "tgt_x", "--once"])
     assert ns.target == ["tgt_x"]
     assert ns.once is True
 
@@ -52,7 +49,6 @@ def test_var04_step0_single_hunter_and_final_gate_dispatch(store: HuntStore, tmp
         store,
         tmp_cfg,
         tid,
-        variant_name="var-04-solo",
         extra_signals=[{"flow_id": "flow_s0", "signals": ["CORS_REFLECTS_ORIGIN_WITH_CREDS"]}],
     )
     assert step0["ok"] is True and step0["llm_tokens_used"] == 0

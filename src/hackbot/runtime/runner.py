@@ -17,7 +17,7 @@ from typing import Any
 from hackbot.core.paths import notes_path, run_token_file, work_path
 from hackbot.runtime import prompts
 from hackbot.surfaces.registry import driver_for
-from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family, resolve_target_web_variant
+from hackbot.core.config import DAEMON_HARNESS, HackbotConfig, infer_model_family
 from hackbot.runtime.ipc import (
     DEFAULT_SANDBOX_LEVEL,
     assign_session_to_hackbot_hq,
@@ -52,7 +52,6 @@ def precompact_hook_command(
     run_id: str | None = None,
     *,
     role: str | None = None,
-    wave_epoch: int = 1,
 ) -> str:
     dirs = {"HACKBOT_DATA_DIR": cfg.data_dir, "HACKBOT_VAR_DIR": cfg.var_dir, "HACKBOT_WORK_DIR": cfg.work_dir}
     cmd = ["env", *(f"{k}={v}" for k, v in dirs.items()), hb_command(), "compact-brief", "--target", target_id]
@@ -60,8 +59,6 @@ def precompact_hook_command(
         cmd.extend(["--run-id", str(run_id)])
     if role:
         cmd.extend(["--role", role])
-    if int(wave_epoch or 1) > 1:
-        cmd.extend(["--wave-epoch", str(int(wave_epoch))])
     return shlex.join(cmd)
 
 
@@ -165,24 +162,19 @@ class Launcher:
         harness: str,
         model: str,
         *,
-        wave: int | None = None,
-        wave_epoch: int | None = None,
         cand_id: int | None = None,
     ) -> tuple[Any, str]:
         from hackbot.gateway.ops import ROLE_OPS
 
         rid = new_ulid("run_")
-        epoch = max(1, int(wave_epoch if wave_epoch is not None else (wave if wave is not None else 1)))
         token, token_hash = generate_cap_token(
             run_id=rid,
             role=role,
-            wave_epoch=epoch,
             cand_id=cand_id,
             allowed_ops=ROLE_OPS.get(role),
         )
         now = utc_now_iso()
         t = self.store.get_target(target_id)
-        web_variant = resolve_target_web_variant(t, self.cfg)
         hunt_epoch = int(t["hunt_epoch"]) if (t is not None and t["hunt_epoch"] is not None) else 1
         run = Run(
             run_id=rid,
@@ -191,14 +183,12 @@ class Launcher:
             harness=harness,
             model_id=model,
             model_family=infer_model_family(model),
-            script_mode=self.cfg.script_mode_for(role, web_variant=web_variant),
+            script_mode=self.cfg.script_mode_for(role),
             last_progress_at=now,
             started_at=now,
             cap_token_hash=token_hash,
             current_cand_id=cand_id,
             hunt_epoch=hunt_epoch,
-            wave=epoch,
-            wave_epoch=epoch,
         )
         self.store.insert_run(run)
         return self.store.get_run(run.run_id), token
@@ -208,13 +198,7 @@ class Launcher:
         t = self.store.get_target(str(run["target_id"]))
         role, tid = str(run["role"]), str(run["target_id"])
         drv = driver_for(str(t["surface_type"]))
-        run_keys = run.keys() if hasattr(run, "keys") else ()
-        wave_epoch = max(
-            1,
-            int(run["wave_epoch"] or 1) if "wave_epoch" in run_keys else 1,
-            int(run["wave"] or 1) if "wave" in run_keys else 1,
-        )
-        brief = self.store.compile_target_brief(tid, role=role, wave_epoch=wave_epoch, run_id=str(run["run_id"]))
+        brief = self.store.compile_target_brief(tid, role=role, run_id=str(run["run_id"]))
         shared = Path(str(t["shared_folder"])) if t["shared_folder"] else (self.cfg.work_dir / tid / "shared")
         title = f"[Hackbot] {TITLES[role]} {tid}"
         reasoning = self.cfg.reasoning_for(role)
@@ -235,7 +219,7 @@ class Launcher:
             )
             opts["droidSession"]["hbStopHook"] = {"command": coverage_hook_command(self.cfg, tid), "timeout": STOP_HOOK_TIMEOUT_S}
             opts["droidSession"]["hbPreCompactHook"] = {
-                "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"]), role=role, wave_epoch=wave_epoch),
+                "command": precompact_hook_command(self.cfg, tid, run_id=str(run["run_id"]), role=role),
                 "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
             }
             res = await self.ipc.launch_workstream(
@@ -318,7 +302,7 @@ class Launcher:
                     if role == "final_gate"
                     else {
                         "command": precompact_hook_command(
-                            self.cfg, tid, run_id=str(run["run_id"]), role=role, wave_epoch=wave_epoch
+                            self.cfg, tid, run_id=str(run["run_id"]), role=role
                         ),
                         "timeout": PRECOMPACT_HOOK_TIMEOUT_S,
                     }

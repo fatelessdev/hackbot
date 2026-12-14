@@ -379,10 +379,8 @@ def test_agent_browser_driver_ignore_https_errors_only_for_local_loopback_proxy(
 
 
 # --------------------------------------------------------------------------- 3. Orchestrator.start_targets off event loop (no deadlock)
-@pytest.mark.parametrize("variant", ["var-04-solo", "template-1"])
 def test_orchestrator_start_targets_stage0_through_proxy_without_deadlock(
     tmp_path: Path,
-    variant: str,
 ) -> None:
     async def _run() -> None:
         srv, port, upstream_hits = _start_recording_server()
@@ -392,7 +390,6 @@ def test_orchestrator_start_targets_stage0_through_proxy_without_deadlock(
             stage0_live_collect=True,
             web_proxy_enabled=True,
             allow_local_fixture_scope=True,
-            web_variant=variant,
             katana_bin="",
             pd_httpx_bin="",
             subfinder_bin="",
@@ -408,7 +405,7 @@ def test_orchestrator_start_targets_stage0_through_proxy_without_deadlock(
                 return {"ok": True}
 
         try:
-            tid = f"tgt_orch_{variant.replace('-', '_')}"
+            tid = "tgt_orch_solo"
             shared = _seed_target(
                 store,
                 cfg,
@@ -765,7 +762,6 @@ def test_orchestrator_dispatches_start_target_via_surface_driver_with_thread_saf
             stage0_live_collect=True,
             web_proxy_enabled=True,
             allow_local_fixture_scope=True,
-            web_variant="var-04-solo",
             katana_bin="",
             pd_httpx_bin="",
             subfinder_bin="",

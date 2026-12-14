@@ -257,7 +257,6 @@ def test_hq_set_hunting_and_orchestrator_pause_ineligible_targets(
 
     # 2. Orchestrator.start_targets also refuses even if target is re-queued directly in DB
     store.set_target_status(tid, "queued")
-    tmp_cfg.web_variant = "template-1"
     tmp_cfg.web_proxy_enabled = True
     proxy_started = False
 
@@ -333,7 +332,6 @@ def test_verify_policy_cli_unlocks_unknown_and_restricted_inserts_policy_fact(
         def __init__(self) -> None:
             self.store = store
             self.cfg = tmp_cfg
-            self.cfg.web_variant = "template-1"
             self.cfg.stage0_live_collect = False
 
         def new_run(self, target_id: str, role: str) -> None:
@@ -343,7 +341,7 @@ def test_verify_policy_cli_unlocks_unknown_and_restricted_inserts_policy_fact(
     start_web_target(orch, tid)
     start_web_target(orch, tid)  # idempotent check
 
-    assert spawned == ["cartographer", "cartographer"]
+    assert spawned == ["web_deep", "web_deep"]
     prog_id = str(store.get_target(tid)["program_id"])
     facts = [
         f

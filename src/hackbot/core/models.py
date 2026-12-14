@@ -11,7 +11,6 @@ class ProjectionContext:
 
     run_id: str | None = None
     role: str | None = None
-    wave_epoch: int = 1
     cand_id: int | None = None
     allowed_ops: frozenset[str] = frozenset()
 
@@ -63,7 +62,6 @@ class Target:
     paused_from_status: str | None = None
     scout_ended_at: str | None = None
     coverage_gaps_json: str | None = None
-    web_variant: str | None = None
     hunt_epoch: int = 1
 
 
@@ -102,14 +100,6 @@ class Run:
     status: str = "running"
     ended_at: str | None = None
     hunt_epoch: int = 1
-    wave: int = 1
-    wave_epoch: int = 1
-
-    def __post_init__(self) -> None:
-        if self.wave_epoch != 1 and self.wave == 1:
-            self.wave = int(self.wave_epoch)
-        elif self.wave != 1 and self.wave_epoch == 1:
-            self.wave_epoch = int(self.wave)
 
 
 @dataclass(slots=True)
@@ -173,14 +163,6 @@ class Fact:
     proof_flow_id: str | None = None
     superseded_by: str | None = None
     run_id: str | None = None
-    wave: int = 1
-    wave_epoch: int = 1
-
-    def __post_init__(self) -> None:
-        if self.wave_epoch != 1 and self.wave == 1:
-            self.wave = int(self.wave_epoch)
-        elif self.wave != 1 and self.wave_epoch == 1:
-            self.wave_epoch = int(self.wave)
 
 
 import re
@@ -209,8 +191,6 @@ FACT_KINDS: tuple[str, ...] = (
     "unknown",
     "primitive",
 )
-# Prior-wave facts of these kinds are hidden from Wave 2+ callers to prevent cognitive anchoring.
-WAVE_ISOLATED_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "unknown")
 CLOSURE_FACT_KINDS: tuple[str, ...] = ("ruled_out", "gate", "patched")
 FACT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 

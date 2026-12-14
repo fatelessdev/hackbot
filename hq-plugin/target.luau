@@ -601,17 +601,13 @@ return function(zeron: any, hb: any, P: any): any
 				if not x then
 					return ""
 				end
-				local rel = x.relay
-				local rkey = if type(rel) == "table"
-					then `{rel.current_wave or 0}/{rel.max_waves or 2}:{rel.wave_state or ""}:{rel.model or ""}:{rel.handoff_reason or ""}:{rel.completed_waves or 0}:{#(rel.waves or {})}`
-					else ""
 				local active_agents = 0
 				for _, a in (x.agents or {}) do
 					if a.status == "running" then
 						active_agents += 1
 					end
 				end
-				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.hunting == true}|{x.hq_paused == true}|{active_agents}|{x.web_variant or ""}|{rkey}`
+				return `{x.scout.ended ~= nil}|{#x.scout.unread}|{x.status}|{x.hunting == true}|{x.hq_paused == true}|{active_agents}`
 			end, function(key: string): Node
 				local x = d:peek()
 				if not x then
@@ -620,82 +616,6 @@ return function(zeron: any, hb: any, P: any): any
 				local s = x.scout
 				local is_web = x.surface == "web"
 				local rows: { Node } = {}
-				if x.surface == "web" then
-					local vlabel = x.web_variant_label or x.web_variant or "Solo"
-					local has_active_run = false
-					for _, a in (x.agents or {}) do
-						if a.status == "running" then
-							has_active_run = true
-							break
-						end
-					end
-					local is_mid_run = has_active_run or x.status == "scouting" or x.status == "verifying" or x.status == "chaining"
-					local is_paused = x.status == "paused" or x.hq_paused == true
-					local is_resting = not (x.hunting == true)
-					local can_switch = (not is_mid_run) or is_paused or (is_resting and not has_active_run)
-					local vbuttons: { Node } = {}
-					for _, v in (x.web_variants or {}) do
-						local active = v.name == x.web_variant
-						table.insert(vbuttons, Button {
-							v.label or v.name,
-							tone = if active then "primary" else "secondary",
-							size = "sm",
-							disabled = active or not can_switch,
-							busy = is_busy,
-							on_click = function()
-								if not active and can_switch then
-									act({ "hq", "variant", props.id, v.name }, `Switched strategy to {v.label or v.name}`)
-								end
-							end,
-						})
-					end
-					table.insert(rows, Settings.Row {
-						label = "Web strategy",
-						description = if can_switch then (x.web_variant or "") else `{x.web_variant or ""} — rest or pause before switching`,
-						badge = Badge { vlabel, tone = "info" },
-						control = if #vbuttons > 0 then ui.row { gap = "$space.2", items = "center", flex_wrap = true, table.unpack(vbuttons) } else nil,
-					})
-					if type(x.relay) == "table" then
-						local rel = x.relay
-						local rparts: { string } = {}
-						if type(rel.model) == "string" and rel.model ~= "" then
-							table.insert(rparts, rel.model)
-						end
-						if type(rel.handoff_reason) == "string" and rel.handoff_reason ~= "" then
-							table.insert(rparts, rel.handoff_reason)
-						end
-						local done_n = tonumber(rel.completed_waves) or 0
-						if done_n > 0 then
-							table.insert(rparts, `{P.count(done_n, "wave")} completed`)
-						end
-						table.insert(rows, Settings.Row {
-							label = if (rel.current_wave or 0) > 0
-								then `Relay wave {rel.current_wave} of {rel.max_waves or 2}`
-								else "Relay waves",
-							description = if #rparts > 0 then P.join(rparts) else "Waiting for Wave 1",
-							badge = Badge { `Wave {rel.current_wave or 0}/{rel.max_waves or 2}`, tone = "info" },
-						})
-						if type(rel.waves) == "table" and #rel.waves > 0 then
-							local hist: { string } = {}
-							for _, w in rel.waves do
-								local wparts: { string } = { `Wave {w.wave or 0}` }
-								if type(w.model) == "string" and w.model ~= "" then
-									table.insert(wparts, w.model)
-								end
-								if type(w.handoff_reason) == "string" and w.handoff_reason ~= "" then
-									table.insert(wparts, w.handoff_reason)
-								end
-								table.insert(wparts, if w.completed then "done" else "active")
-								table.insert(hist, P.join(wparts))
-							end
-							table.insert(rows, Settings.Row {
-								label = "Wave history",
-								stacked = true,
-								control = Text { table.concat(hist, "\n"), literal = true, style = "mono", tone = "secondary", wrap = true },
-							})
-						end
-					end
-				end
 				if s.ended == nil then
 					table.insert(rows, Settings.Row {
 						label = if x.status == "scouting" or x.status == "chaining"
@@ -1310,13 +1230,6 @@ return function(zeron: any, hb: any, P: any): any
 							local parts: { string } = {}
 							if type(r.about) == "string" and r.about ~= "" then
 								table.insert(parts, r.about)
-							end
-							local vlabel = if x and type(x.web_variant_label) == "string" and x.web_variant_label ~= ""
-								then x.web_variant_label
-								elseif type(r.web_variant_label) == "string" and r.web_variant_label ~= "" then r.web_variant_label
-								else nil
-							if vlabel then
-								table.insert(parts, vlabel)
 							end
 							if state ~= "" then
 								table.insert(parts, state)

@@ -267,12 +267,6 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
             )
         if what == "target":
             return hq.target_detail(store, args.id, cfg)
-        if what == "variants":
-            return hq.list_variants(cfg)
-        if what == "variant":
-            return hq.set_target_variant(store, cfg, args.id, args.variant)
-        if what == "default-variant":
-            return hq.set_default_variant(store, cfg, args.variant)
         if what == "finding":
             return hq.finding_detail(store, args.id, cfg)
         if what == "evidence":
@@ -353,7 +347,6 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
                 campaign_mode=args.campaign_mode,
                 max_rps=args.max_rps,
                 allow_self_lockout=bool(args.allow_self_lockout),
-                variant=getattr(args, "variant", None),
                 ev_score=args.ev_score,
                 freshness_tier=args.freshness_tier,
                 program_id=args.program,
@@ -788,14 +781,6 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     from hackbot.core.store import HuntStore
 
     _configure_service_logging("orchestrator")
-    if getattr(args, "variant", None):
-        from hackbot.core.config import normalize_web_variant
-
-        try:
-            cfg.web_variant = normalize_web_variant(args.variant)
-        except ValueError as exc:
-            raise HbError(str(exc)) from exc
-        os.environ["HACKBOT_WEB_VARIANT"] = cfg.web_variant
     cfg.ensure_dirs()
     # Live orchestrator enables 0-token Stage-0 live collection & local transparent web proxy unless disabled via env.
     cfg.stage0_live_collect = os.environ.get("HACKBOT_STAGE0_LIVE", "1").strip() != "0"
@@ -805,11 +790,6 @@ def _run_orchestrator(args: argparse.Namespace, cfg: HackbotConfig) -> dict[str,
     if unknown := sorted(set(args.target) - set(targets)):
         store.close()
         raise HbError(f"unknown target(s): {unknown}")
-    if getattr(args, "variant", None):
-        for tid in targets:
-            t_row = store.get_target(tid)
-            if t_row is not None and str(t_row["surface_type"]) == "web" and not t_row["web_variant"]:
-                store.set_target_variant(tid, cfg.web_variant)
 
     async def go() -> None:
         async with DaemonIpcClient(cfg) as ipc:
@@ -862,7 +842,6 @@ def _compact_brief(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -
             return store.compact_brief(
                 str(args.target),
                 role=getattr(args, "role", None),
-                wave_epoch=getattr(args, "wave_epoch", None),
                 run_id=getattr(args, "run_id", None) or getattr(args, "run", None),
                 transcript_path=str(hook.get("transcript_path") or "") if isinstance(hook, dict) else "",
             )
@@ -1681,23 +1660,17 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     orc.add_argument("--max-parallel", type=int, default=1)
     orc.add_argument("--interval", type=float, default=10.0)
     orc.add_argument("--once", action="store_true", help="One pass, then exit")
-    orc.add_argument("--variant", default="", help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1; default HACKBOT_WEB_VARIANT or var-04-solo)")
 
     hqp = _add("hq", help="Hackbot HQ: what it shows, and the operator's actions (host only)")
     hq_sub = hqp.add_subparsers(dest="sub", required=True)
     shw = hq_sub.add_parser("show")
     shw.add_argument("--include-archived", action="store_true", help="Include archived targets in the snapshot")
-    for name in ("log", "pause", "resume", "start", "variants"):
+    for name in ("log", "pause", "resume", "start"):
         hq_sub.add_parser(name)
     rt = hq_sub.add_parser("retry", help="Resume paused target(s) without pausing everything first")
     rt.add_argument("target", nargs="?", default=None, help="Optional target_id to resume (default: all paused targets)")
     for name in ("target", "rest", "stop", "abort", "forget", "open", "archive", "unarchive"):
         hq_sub.add_parser(name).add_argument("id")
-    vr = hq_sub.add_parser("variant", help="Set the web hunting variant for a web target (refused mid-run unless resting/paused)")
-    vr.add_argument("id")
-    vr.add_argument("variant")
-    dv = hq_sub.add_parser("default-variant", help="Set the default web hunting variant in var/hq.json")
-    dv.add_argument("variant")
     uf = hq_sub.add_parser("unfreeze", help="Immediately clear WAF cooldown freeze(s) on a target's live proxy")
     uf.add_argument("id", help="Target ID (e.g. tgt_acme)")
     uf.add_argument("--host", default=None, help="Specific hostname to unfreeze (default: all frozen hosts)")
@@ -1772,7 +1745,6 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--campaign-mode", default="bounty", choices=("vdp", "bounty"))
     adw.add_argument("--max-rps", type=float, default=2.0, help="Per-host RPS ceiling (0.05..10.0; >2.0 requires HACKBOT_VPN_MODE=1)")
     adw.add_argument("--allow-self-lockout", action="store_true", help="Permit /logout* and account-switch paths in ScopeChecker")
-    adw.add_argument("--variant", default=None, help="Web hunting variant (var-04-solo|solo, var-08-relay|relay, template-1)")
     adw.add_argument("--ev-score", type=float, default=None, help="Explicit EV score override (0.0..10.0); pins target against catalog rescoring")
     adw.add_argument(
         "--freshness-tier",
@@ -2086,10 +2058,9 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
         "--run",
         dest="run_id",
         default=None,
-        help="Run id for wave-scoped fact filtering and PreCompact hook steering",
+        help="Run id for PreCompact hook steering",
     )
     cb.add_argument("--role", default=None, help="Agent role for zero-trust projection filtering")
-    cb.add_argument("--wave-epoch", dest="wave_epoch", type=int, default=None, help="Wave epoch for cross-wave fact isolation")
 
     # oracle (bounded host-executed deterministic replay for verifiers/final_gate)
     orc = _add("oracle", help="Deterministic host-executed replay of captured flows through WebScopeProxy")

@@ -77,7 +77,6 @@ def _seed_run(store: HuntStore, target_id: str, role: str, run_id: str, *, cand_
             started_at=now,
             last_progress_at=now,
             current_cand_id=cand_id,
-            wave_epoch=1,
         )
     )
     return store.get_run(run_id), tok

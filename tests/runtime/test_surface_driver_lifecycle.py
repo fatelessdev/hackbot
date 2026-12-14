@@ -31,7 +31,6 @@ def test_orchestrator_tick_offloads_1200_gzip_flow_scan_without_stalling_event_l
     """Seeding 1,200 gzipped flow files + a tiebreak candidate must not stall
     the asyncio event loop during Orchestrator.tick()."""
     tmp_cfg.web_proxy_enabled = False
-    tmp_cfg.web_variant = "var-04-solo"
     _pid, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
     store.set_target_status(tid, "scouting")
@@ -246,39 +245,19 @@ def test_empty_shared_folder_writes_program_policy_without_typeerror(
     assert "Strictly no automated DoS" in expected_policy.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("variant", ["var-04-solo", "var-08-relay", "template-1"])
-def test_unified_completion_across_solo_relay_and_template1(
-    store: HuntStore, tmp_cfg: HackbotConfig, variant: str
+def test_unified_completion_for_solo_web_pipeline(
+    store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
-    """Solo, relay, and template-1 drain scenarios must each emit exactly one target_done event
+    """Solo web drain scenario must emit exactly one target_done event
     via complete_target and leave zero live final_gate runs."""
     tmp_cfg.web_proxy_enabled = False
-    tmp_cfg.web_variant = variant
     _pid, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
     store.set_target_status(tid, "scouting")
 
-    # Seed completed producer run(s) appropriate to the variant, plus one live idle final_gate run.
-    if variant == "template-1":
-        for role in ("cartographer", "web_broad", "web_deep", "chainer"):
-            rid = f"run_{role}_1"
-            seed_run(store, run_id=rid, target_id=tid, role=role)
-            store.update_run_status(rid, "done", ended=True)
-        reporter = store.get_run("run_web_deep_1")
-    else:
-        seed_run(store, run_id="run_web_deep_1", target_id=tid, role="web_deep")
-        store.update_run_status("run_web_deep_1", "done", ended=True)
-        reporter = store.get_run("run_web_deep_1")
-        if variant == "var-08-relay":
-            now = utc_now_iso()
-            store.upsert_relay_state(
-                tid,
-                current_wave=2,
-                wave_state="running",
-                started_at=now,
-                wave_started_at=now,
-                active_run_id="run_web_deep_1",
-            )
+    seed_run(store, run_id="run_web_deep_1", target_id=tid, role="web_deep")
+    store.update_run_status("run_web_deep_1", "done", ended=True)
+    reporter = store.get_run("run_web_deep_1")
     assert reporter is not None
 
     # Seed a finalized candidate so there is no pending verification work left.

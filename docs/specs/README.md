@@ -1,7 +1,7 @@
-# Hackbot v8 Specification Suite (Modular Templates + Separated Add-Ons + Unified In-Repo Variants)
+# Hackbot v8 Specification Suite (Modular Templates + Separated Add-Ons + Direct Solo Web Pipeline)
 
-> **Status:** Active v8 Specification (2026-12-10)  
-> **Build Strategy:** Build **Template 0 (Shared Foundation)** ONCE, keep all active scaffolding variants (`var-04-solo`, `var-08-relay`, optional `var-03-mission`) cleanly in-repo under **`src/hackbot/variants/`** selectable via `--variant` / `HACKBOT_WEB_VARIANT`, benchmark them side-by-side on BB Arena CTF (`evals/bbarena-ctf/`), and promote the empirically winning combination to **Ultimate v8**.
+> **Status:** Active v8 Specification (2026-12-14)  
+> **Build Strategy:** Build **Template 0 (Shared Foundation)** ONCE and run the single empirically winning **`var-04-solo`** web pipeline directly inside **`src/hackbot/surfaces/web/pipeline.py`** (`template-1`, `var-08-relay`, `relay_state`/`wave_epoch` plumbing, and the `src/hackbot/variants/` registry package were retired and deleted).
 
 ---
 
@@ -30,17 +30,16 @@
 - [`addons/hot-drop-diff-watcher.md`](addons/hot-drop-diff-watcher.md) — **Add-On B:** Hot-Drop / Diff-First Continuous Watcher (Local Droid Listener + AST JS/Route Diffing).
 - [`addons/failure-ratchet.md`](addons/failure-ratchet.md) — **Add-On C:** Offline Transcript/Rejection Failure Ratchet (deterministic Auto-Signal / micro-skill / regression test upgrades).
 
-### 4. Active Scaffolding Variants (`variants/` — Runtime-Selectable In-Repo Package `src/hackbot/variants/`)
-- [`variants/README.md`](variants/README.md) — Active 3-Contender Comparison Matrix (`03`, `04`, `08`), retired-variant record (`01`/`02`/`05`/`06`/`07`), and paired BB Arena CTF A/B Protocol.
-- [`variants/03-droid-native-mission-lead.md`](variants/03-droid-native-mission-lead.md) — Droid-Native Mission Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`) + detached fresh `final_gate`.
-- [`variants/04-single-frontier-minimalist.md`](variants/04-single-frontier-minimalist.md) — Single-Frontier Minimalist (`var-04-solo`, active baseline in `src/hackbot/variants/solo.py`: 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate`).
-- [`variants/08-cross-model-unanchored-relay.md`](variants/08-cross-model-unanchored-relay.md) — Cross-Model Unanchored Relay (`var-08-relay`, active contender in `src/hackbot/variants/relay.py`: Wave 1 `Model A` → strict unanchored SQLite-only handoff stripping `ruled_out` facts/narrative → Wave 2 `Model B != Model A` → detached fresh `final_gate`).
+### 4. Web Hunting Pipeline & Variant Specs (`variants/`)
+- [`variants/README.md`](variants/README.md) — Active direct `var-04-solo` pipeline summary, planned `03-droid-native-mission-lead` spec, and retired-variant record (`01`/`02`/`05`/`06`/`07`/`08`/`template-1`).
+- [`variants/03-droid-native-mission-lead.md`](variants/03-droid-native-mission-lead.md) — Droid-Native Mission Lead (`workstreamProfile="hackbot-hq"`, `SpawnAgent` heterogeneous subagents, `max_agents <= 4`) + detached fresh `final_gate` *(spec-only future contender)*.
+- [`variants/04-single-frontier-minimalist.md`](variants/04-single-frontier-minimalist.md) — Single-Frontier Minimalist (`var-04-solo`, active direct web pipeline in `src/hackbot/surfaces/web/pipeline.py`: 0-token Step 0 + conditional `site-repo/` → 1 unbroken `web_deep` CodeMode session → detached fresh `final_gate`).
 
 ---
 
 ## External Check (Pass / Fail Criterion for Spec Completeness & A/B Selection)
 
-1. **Structural Spec Verification:** Every locked decision (`SurfaceDriver`, 9 resilience fixes, `agent-browser` Browser A, `@opencode/browse` Browser B, pruned toolkit with `nuclei` dropped, single-source `hb` CLI, unified in-repo `src/hackbot/variants/`, separated `templates/` + `addons/` + `variants/`) has exactly **one** canonical home with zero contradictions across files, `tests/test_spec_parity.py` passes with `0` stale refs, and `docs/specs/prompts.md` remains untouched so existing `pytest` stays green.
-2. **Empirical Selection Gate (Before Live Paid Hunts):** Run active variants (`--variant var-04-solo`, `--variant var-08-relay`, optional `var-03-mission`) on BB Arena CTF (`evals/bbarena-ctf/`):
+1. **Structural Spec Verification:** Every locked decision (`SurfaceDriver`, 9 resilience fixes, `agent-browser` Browser A, `@opencode/browse` Browser B, pruned toolkit with `nuclei` dropped, single-source `hb` CLI, direct `var-04-solo` pipeline in `src/hackbot/surfaces/web/pipeline.py`, separated `templates/` + `addons/` + `variants/`) has exactly **one** canonical home with zero contradictions across files, `tests/test_spec_parity.py` passes with `0` stale refs, and `docs/specs/prompts.md` remains untouched so existing `pytest` stays green.
+2. **Empirical Verification Gate (Before Live Paid Hunts):** Run the direct `var-04-solo` pipeline on BB Arena CTF (`evals/bbarena-ctf/`):
    - **PASS:** Ultimate v8 improves real-flag recall over the `var-04-solo` baseline with unforgeable gateway artifacts, approves **0** false positives, leaks **0** out-of-scope/RFC1918 traffic, and hits **0** shell-quoting or turn-sync harness errors.
    - **FAIL:** Any variant or add-on that lowers recall, approves false positives, or adds complexity without measurable yield/cost improvement stays disabled before live YesWeHack/Intigriti hunting.

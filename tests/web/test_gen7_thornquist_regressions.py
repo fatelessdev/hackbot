@@ -527,18 +527,4 @@ def test_gateway_direct_flow_schema_proxy_dead_diag_oracle_ssl_and_orchestrator_
         with httpx.Client(verify=verify_obj, trust_env=False):
             pass
     assert not [w for w in caught if "verify=" in str(w.message)]
-
-    # 4. `_run_orchestrator` persists `--variant` onto targets with NULL `web_variant` without clobbering explicit ones
-    _seed_web_target(store, tmp_cfg, "tgt_var_explicit", scope=["app.example.test"])
-    store.set_target_variant("tgt_var_explicit", "var-08-relay")
-    assert store.get_target("tgt_adj")["web_variant"] is None
-    assert store.get_target("tgt_var_explicit")["web_variant"] == "var-08-relay"
-
-    # Exercise the exact helper logic used by `hb orchestrator --variant solo`
-    for tid in ("tgt_adj", "tgt_var_explicit"):
-        t_row = store.get_target(tid)
-        if t_row is not None and str(t_row["surface_type"]) == "web" and not t_row["web_variant"]:
-            store.set_target_variant(tid, "var-04-solo")
-    assert store.get_target("tgt_adj")["web_variant"] == "var-04-solo"
-    assert store.get_target("tgt_var_explicit")["web_variant"] == "var-08-relay"
     assert hasattr(hb_cli, "_run_orchestrator")

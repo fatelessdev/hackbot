@@ -43,7 +43,6 @@ def test_legacy_targets_table_migration_adds_archived_status(tmp_path: Path, tmp
         assert "hunt_epoch" in cols
         assert "ev_pinned" in cols
         assert "paused_from_status" in cols
-        assert "web_variant" in cols
 
         s0.upsert_program(make_program("prg_ep", handle="ep"))
         s0.upsert_target(make_target("tgt_ep", "prg_ep", status="scouting"))
@@ -108,12 +107,6 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
             last_progress_at=now,
             started_at=now,
         )
-    )
-
-    # Seed relay_state
-    store.conn.execute(
-        "INSERT INTO relay_state(target_id, started_at, current_wave, active_run_id, updated_at) VALUES (?,?,?,?,?)",
-        (tid, now, 1, "run_parent", now),
     )
 
     # Seed session
@@ -267,7 +260,6 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
     assert res["deleted_counts"]["target_lockouts"] == 1
     assert res["deleted_counts"]["sweep_checkpoints"] == 1
     assert res["deleted_counts"]["future_surface_notes"] == 1
-    assert res["deleted_counts"]["relay_state"] == 1
     assert res["deleted_counts"]["handoffs"] == 1
     assert store.get_target(tid) is None
     assert store.get_program(pid) is None
@@ -289,7 +281,6 @@ def test_transactional_delete_target_clears_all_child_tables_including_dynamic_a
         "workflow_edges",
         "workflow_nodes",
         "workflow_graphs",
-        "relay_state",
         "target_lockouts",
         "sweep_checkpoints",
         "future_surface_notes",

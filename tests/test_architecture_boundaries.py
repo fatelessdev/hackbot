@@ -68,10 +68,6 @@ def test_surfaces_never_cross_import_each_other() -> None:
         for mod in _iter_imports(py):
             if mod.startswith(("hackbot.surfaces.code", "hackbot.surfaces.mobile")):
                 violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
-    for py in (SRC_ROOT / "variants").rglob("*.py"):
-        for mod in _iter_imports(py):
-            if mod.startswith(("hackbot.surfaces.code", "hackbot.surfaces.mobile")):
-                violations.append(f"{py.relative_to(SRC_ROOT)} -> {mod}")
     assert not violations, "\n".join(violations)
 
 
@@ -117,18 +113,25 @@ def test_runtime_has_no_dynamic_surface_loader_or_surface_tuple_branching() -> N
     assert not violations, "\n".join(violations)
 
 
-def test_variant_registry_registers_unified_web_variants() -> None:
-    import pytest
-    from hackbot.variants import list_web_variants, normalize_variant_name, resolve_web_variant
+def test_no_retired_variant_modules_or_registry_refs() -> None:
+    """Enforce that `src/hackbot/variants/`, `template-1`, `var-08-relay`, `relay_state`, `wave_epoch`,
+    and `VARIANT_REGISTRY` remain completely deleted from `src/hackbot/`."""
+    import re
 
-    assert set(list_web_variants()) >= {"var-04-solo", "var-08-relay", "template-1"}
-    assert normalize_variant_name(None) == "var-04-solo"
-    assert normalize_variant_name("solo") == "var-04-solo"
-    assert normalize_variant_name("relay") == "var-08-relay"
-    assert resolve_web_variant("solo").name == "var-04-solo"
-    assert resolve_web_variant("relay").name == "var-08-relay"
-    with pytest.raises(ValueError, match="unknown web variant"):
-        normalize_variant_name("nonexistent-variant")
+    assert not (SRC_ROOT / "variants").exists(), "Retired src/hackbot/variants/ package must not exist"
+    retired_pattern = re.compile(
+        r"\b(?:template-1|var-08-relay|relay_state|wave_epoch|VARIANT_REGISTRY)\b"
+    )
+    violations: list[str] = []
+    for py in sorted(SRC_ROOT.rglob("*.py")):
+        for mod in _iter_imports(py):
+            if mod == "hackbot.variants" or mod.startswith("hackbot.variants."):
+                violations.append(f"{py.relative_to(SRC_ROOT)} imports retired {mod}")
+        for lineno, line in enumerate(py.read_text(encoding="utf-8").splitlines(), start=1):
+            m = retired_pattern.search(line)
+            if m:
+                violations.append(f"{py.relative_to(SRC_ROOT)}:{lineno}: retired ref {m.group(0)}")
+    assert not violations, "Retired variant/relay refs remain in src/hackbot:\n" + "\n".join(violations)
 
 
 RETIRED_ENV_VARS: tuple[str, ...] = (

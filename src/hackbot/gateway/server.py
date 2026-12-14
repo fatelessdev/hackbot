@@ -665,7 +665,6 @@ class GatewayHandler(V7Ops):
         proj = ROLE_PROJECTIONS.get(role)
         base_ops = proj.allowed_ops if proj is not None else frozenset()
         claims = parse_cap_token_claims(raw_token)
-        wave_epoch = max(1, int(run_dict.get("wave_epoch") or 1), int(run_dict.get("wave") or 1))
         cand_id = int(run_dict["current_cand_id"]) if run_dict.get("current_cand_id") is not None else None
         allowed_ops = base_ops
         if claims is not None:
@@ -675,8 +674,6 @@ class GatewayHandler(V7Ops):
             c_role = claims.get("role")
             if c_role and str(c_role) != role:
                 return None, "capability token role mismatch"
-            if claims.get("wave_epoch") is not None:
-                wave_epoch = max(1, int(claims["wave_epoch"]))
             if claims.get("cand_id") is not None and cand_id is None:
                 cand_id = int(claims["cand_id"])
             if isinstance(claims.get("allowed_ops"), list):
@@ -684,7 +681,6 @@ class GatewayHandler(V7Ops):
         run_dict["_cap"] = ProjectionContext(
             run_id=str(run_dict["run_id"]),
             role=role,
-            wave_epoch=wave_epoch,
             cand_id=cand_id,
             allowed_ops=allowed_ops,
         )
@@ -823,7 +819,6 @@ class GatewayHandler(V7Ops):
             run["_cap"] = ProjectionContext(
                 run_id=str(run["run_id"]),
                 role=role,
-                wave_epoch=max(1, int(run.get("wave_epoch") or 1), int(run.get("wave") or 1)),
                 cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
                 allowed_ops=proj.allowed_ops if proj is not None else frozenset(),
             )
@@ -885,8 +880,8 @@ class GatewayHandler(V7Ops):
         if str(run["role"]) == "final_gate":
             return True
         web_pipe = _surface_module("web", "pipeline")
-        if hasattr(web_pipe, "variant_role_options"):
-            opts = web_pipe.variant_role_options(self.config, self.store, run=run, target=t) or {}
+        if hasattr(web_pipe, "offline_web_broad_role_options"):
+            opts = web_pipe.offline_web_broad_role_options(self.config, self.store, run=run, target=t) or {}
             if opts.get("allow_live_web_tools") is False:
                 return True
         return False
@@ -2220,7 +2215,6 @@ class GatewayHandler(V7Ops):
         tid = str(run["target_id"])
         cap = self._run_cap(run)
         rid = str(run["run_id"])
-        run_wave = max(cap.wave_epoch, int(run.get("wave") or 1))
         t = self.store.get_target(tid)
         if not t:
             return {"ok": False, "error": "target not found"}
@@ -2293,8 +2287,8 @@ class GatewayHandler(V7Ops):
                             }
             summary_text = str(payload["summary"]).strip()
             existing = self.store.conn.execute(
-                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? AND COALESCE(wave, 1)=? LIMIT 1",
-                (str(t["program_id"]), tid, kind, summary_text, run_wave),
+                "SELECT fact_id FROM facts WHERE program_id=? AND target_id=? AND fact_kind=? AND summary=? LIMIT 1",
+                (str(t["program_id"]), tid, kind, summary_text),
             ).fetchone()
             if existing is not None:
                 return {"ok": True, "fact_id": str(existing["fact_id"]), "deduplicated": True}
@@ -2308,8 +2302,6 @@ class GatewayHandler(V7Ops):
                 proof_flow_id=flow,
                 created_at=utc_now_iso(),
                 run_id=rid,
-                wave=run_wave,
-                wave_epoch=run_wave,
             )
             self.store.insert_fact(fact)
             out_fact: dict[str, Any] = {"ok": True, "fact_id": fact.fact_id}

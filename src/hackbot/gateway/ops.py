@@ -486,7 +486,6 @@ class V7Ops:
         return ProjectionContext(
             run_id=str(run.get("run_id") or "") or None,
             role=role or None,
-            wave_epoch=max(1, int(run.get("wave_epoch") or 1)),
             cand_id=int(run["current_cand_id"]) if run.get("current_cand_id") is not None else None,
             allowed_ops=ROLE_OPS.get(role, frozenset()),
         )

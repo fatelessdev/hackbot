@@ -1,13 +1,11 @@
-"""Unit tests for centralized model family classification and relay fallback pool in core.config."""
+"""Unit tests for centralized model family classification and prod model gating in core.config."""
 
 from __future__ import annotations
 
 import pytest
 
 from hackbot.core.config import (
-    PROD_GLM_MODEL,
     PROD_OPUS_MODEL,
-    TEST_CROSS_MODEL,
     TEST_FLASH_MODEL,
     HackbotConfig,
     infer_model_family,
@@ -56,32 +54,22 @@ def test_runner_reexports_canonical_infer_model_family() -> None:
     assert runner.infer_model_family is infer_model_family
 
 
-def test_prod_models_enabled_and_relay_fallback_models(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prod_models_enabled_and_web_deep_model_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HACKBOT_PROD_MODELS", raising=False)
     assert prod_models_enabled() is False
     test_cfg = HackbotConfig()
-    assert test_cfg.relay_fallback_models == (
-        TEST_FLASH_MODEL,
-        TEST_CROSS_MODEL,
-        PROD_GLM_MODEL,
-    )
+    assert test_cfg.web_deep == TEST_FLASH_MODEL
+    assert test_cfg.script_mode_for("web_deep") == "on"
 
     monkeypatch.setenv("HACKBOT_PROD_MODELS", "0")
     assert prod_models_enabled() is False
-    assert HackbotConfig().relay_fallback_models == (
-        TEST_FLASH_MODEL,
-        TEST_CROSS_MODEL,
-        PROD_GLM_MODEL,
-    )
+    assert HackbotConfig().web_deep == TEST_FLASH_MODEL
 
     monkeypatch.setenv("HACKBOT_PROD_MODELS", "1")
     assert prod_models_enabled() is True
     prod_cfg = HackbotConfig()
-    assert prod_cfg.relay_fallback_models == (
-        TEST_FLASH_MODEL,
-        PROD_OPUS_MODEL,
-        PROD_GLM_MODEL,
-    )
+    assert prod_cfg.web_deep == PROD_OPUS_MODEL
+    assert prod_cfg.script_mode_for("web_deep") == "on"
 
 
 @pytest.mark.parametrize(

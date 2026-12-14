@@ -17,8 +17,7 @@ from hackbot.core.util import parse_iso_ts, utc_now_iso
 from hackbot.runtime import pipeline as rt_pipeline
 from hackbot.runtime.orchestrator import MAX_SEND_TRIES, NUDGE_SILENT_WEB, Orchestrator
 from hackbot.surfaces.registry import driver_for
-from hackbot.surfaces.web.pipeline import _dispatch_template1_web_target
-from hackbot.variants.relay import dispatch_relay_target
+from hackbot.surfaces.web.pipeline import dispatch_solo_target
 from tests.conftest import make_program, make_target
 from tests.runtime.test_orchestrator import FakeDaemon
 from tests.seed import seed_run
@@ -397,41 +396,23 @@ def test_req6_410_breaker_calls_pause_and_keeps_proxy_alive_during_wrapup(
     assert tid not in orch._web_proxies and proxy2.stopped
 
 
-# ------------------------------------------------------------------ Req 7 & 8: held in FINAL_STATUSES + template1 & relay error caps
-def test_req7_and_req8_held_is_final_and_template1_and_relay_pause_on_error_cap(
+# ------------------------------------------------------------------ Req 7 & 8: held in FINAL_STATUSES + solo error cap
+def test_req7_and_req8_held_is_final_and_solo_pauses_on_error_cap(
     store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
 ) -> None:
     assert "held" in FINAL_STATUSES
     assert rt_pipeline.is_final("held") is True
 
-    # Template-1 stage respawn cap
-    tid, _ = _make_web_target(store, tmp_path, program_id="prg_t1", target_id="tgt_t1", status="scouting")
+    # Solo web_deep pauses when all attempts errored without any completed run
+    tid, _ = _make_web_target(store, tmp_path, program_id="prg_solo", target_id="tgt_solo", status="scouting")
     tmp_cfg.max_role_error_retries = 2
     for i in range(2):
-        rid = f"run_carto_err_{i}"
-        seed_run(store, run_id=rid, target_id=tid, role="cartographer")
+        rid = f"run_solo_err_{i}"
+        seed_run(store, run_id=rid, target_id=tid, role="web_deep")
         store.update_run_status(rid, "errored", ended=True)
 
     daemon = FakeDaemon()
     orch = Orchestrator(store, daemon, config=tmp_cfg, target_ids=[tid], notifier=lambda *a: None)
-    _dispatch_template1_web_target(orch, tid)
+    dispatch_solo_target(orch, tid)
     assert store.get_target(tid)["status"] == "paused"
-    assert "cartographer errored 2 times" in orch.paused_why.get(tid, "")
-
-    # Relay variant pauses when all waves errored without any done web_deep
-    tid2, shared_rel = _make_web_target(store, tmp_path, program_id="prg_rel", target_id="tgt_rel", status="scouting")
-    tmp_cfg.relay_max_waves = 2
-    for i in range(2):
-        rid = f"run_rel_err_{i}"
-        seed_run(store, run_id=rid, target_id=tid2, role="web_deep")
-        store.update_run_status(rid, "errored", ended=True)
-    store.upsert_relay_state(
-        tid2,
-        started_at=utc_now_iso(),
-        current_wave=2,
-        wave_state="running",
-        active_run_id="run_rel_err_1",
-    )
-    dispatch_relay_target(orch, tid2)
-    assert store.get_target(tid2)["status"] == "paused"
-    assert "errored" in orch.paused_why.get(tid2, "")
+    assert "errored" in orch.paused_why.get(tid, "")

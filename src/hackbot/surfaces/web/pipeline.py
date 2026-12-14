@@ -1,4 +1,4 @@
-"""Web surface candidate verdict routing, Settled Target Ledger, Pass B Chainer, Neon Ideation & Template 1 dispatch."""
+"""Web surface candidate verdict routing, Settled Target Ledger, Step 0 recon & direct var-04-solo pipeline dispatch."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 
 from hackbot.core import cvss, fs_safe
 from hackbot.core.config import MAX_REPLAYS_PER_DOCKET
 from hackbot.core.flows import load_raw_flow
 from hackbot.core.models import Fact, is_anti_ai_eligible
-from hackbot.core.paths import notes_path, safe_mkdir
+from hackbot.core.paths import notes_path, safe_mkdir, safe_write_text
 from hackbot.core.redact import redact_body_text, redact_data, redact_headers, redact_text, redact_url
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import HuntStore
@@ -922,8 +922,7 @@ def prepare_final_gate_candidate(
             f"SAME_MODEL_FAMILY_GATE WARNING: this gate run shares model/family `{sf_label}` with the reporter — apply heightened adversarial skepticism and verify every premise strictly from raw flows."
         )
     extra_str = (" " + " ".join(extras)) if extras else ""
-    label = final_gate_variant_label(cfg, target=store.get_target(target_id))
-    prefix = f"Final Gate review for {label} candidate {cid}" if label else f"Final gate review for proved candidate {cid}"
+    prefix = f"Final Gate review for solo candidate {cid}"
     return (
         f"{prefix}. Candidate title, locations, sibling overlap titles, and draft report at `{rep_file}` stay blind until you record your independent prior via `hb prior {cid}`.{extra_str} "
         f"Start by inspecting raw proof/control flows (`{pack_path}`, `hb scope`, and `hb candidate show {cid}` — narrative/draft fields stay blind until you record your independent prior via `hb prior {cid} --stance <real|drop|unsure> --severity <none|low|medium|high|critical> --view \"...\"`; use `hb obs jwt <flow_id>` for sealed-token JWT verification; if negative controls are missing, use `hb oracle replay <flow_id> [--actor ... | --idempotency]` — strictly gated to `<= {MAX_REPLAYS_PER_DOCKET}` declarative replays for missing controls; fetch cited flows via `hb obs get <flow_id>` ONLY if needed; do NOT anchor on hunter `shared/attack-targets.md`; never inspect `var/flows/` or `/opt/hb-tools/bin/hb`; put helper files in `{fg_notes}/scratch/`). "
@@ -982,18 +981,6 @@ def run_borderline_oracle_check(
         },
     )
     return res
-
-
-def final_gate_variant_label(cfg: "HackbotConfig", *, target: Any | None = None) -> str:
-    """Return the prompt label (`solo`, `relay`, or ``) for the target's active web variant."""
-    from hackbot.core.config import resolve_target_web_variant
-
-    variant = resolve_target_web_variant(target, cfg)
-    if variant == "var-04-solo":
-        return "solo"
-    if variant == "var-08-relay":
-        return "relay"
-    return ""
 
 
 def dispatch_fresh_final_gate(
@@ -1265,8 +1252,83 @@ def candidate_priority_key(store: HuntStore, cand: sqlite3.Row) -> tuple[int, in
     return (score, int(cand["cand_id"]))
 
 
-def _start_template1_web_target(orch: Any, target_id: str) -> None:
-    """Template 1 staged startup: optional 0-token live Stage-0 collection -> lazy Stage-0 cartographer."""
+def run_deterministic_step0(
+    store: HuntStore,
+    cfg: "HackbotConfig",
+    target_id: str,
+    *,
+    extra_signals: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """0-token deterministic Step 0: writes `<= 200`-line `surface-dossier.md` + `auto-signals.json`."""
+    del cfg
+    from hackbot.surfaces.web.driver import compile_surface_dossier
+
+    t = store.get_target(target_id)
+    if t is None:
+        raise KeyError(f"target {target_id} not found")
+    shared = Path(str(t["shared_folder"]))
+    shared.mkdir(parents=True, exist_ok=True)  # host-owned root; hunter-writable symlinks can only exist beneath it
+    for sub in ("scratch", "js", "har", "artifacts"):
+        safe_mkdir(shared, shared / sub)
+    prim = shared / "primitives.md"
+    if not prim.exists() and not prim.is_symlink():
+        safe_write_text(shared, prim, "# Parked Primitives (VERIFIED(flow_id))\n\n", encoding="utf-8")
+
+    p = store.get_program(str(t["program_id"]))
+    scope = safe_json_loads(p["scope_json"], {}) if p else {}
+    seed_hosts: list[str] = []
+    for inc in scope.get("include") or []:
+        raw = str(inc).strip()
+        h = (urlparse(raw).hostname or "").lower() if "://" in raw else raw.split("/", 1)[0].split(":", 1)[0].lower()
+        if h and "*" not in h and h not in seed_hosts:
+            seed_hosts.append(h)
+    if p is not None and seed_hosts:
+        store.merge_twin_sidecar(str(p["program_id"]), "hosts", seed_hosts)
+
+    signals: list[dict[str, Any]] = list(extra_signals or [])
+    for obs in store.list_observations(target_id, limit=500):
+        ent = safe_json_loads(obs["entities_json"], {})
+        obs_sigs = ent.get("signals") if isinstance(ent, dict) else None
+        if obs_sigs:
+            signals.append(
+                {
+                    "flow_id": str(obs["flow_id"]),
+                    "actor": str(obs["actor_profile"]),
+                    "method": str(obs["method"]),
+                    "host": str(obs["host"]),
+                    "path_shape": str(obs["path_shape"]),
+                    "status": int(obs["status"]),
+                    "signals": list(obs_sigs),
+                }
+            )
+
+    sig_path = shared / "auto-signals.json"
+    sig_payload = {
+        "generated_at": utc_now_iso(),
+        "variant": "var-04-solo",
+        "llm_tokens_used": 0,
+        "hosts": seed_hosts,
+        "signal_count": len(signals),
+        "signals": signals[:100],
+    }
+    safe_write_text(shared, sig_path, json.dumps(sig_payload, indent=2, ensure_ascii=True), encoding="utf-8")
+
+    dossier_path = compile_surface_dossier(store, target_id, shared)
+
+    return {
+        "ok": True,
+        "llm_tokens_used": 0,
+        "dossier_path": str(dossier_path),
+        "auto_signals_path": str(sig_path),
+        "signal_count": len(signals),
+    }
+
+
+def start_step0_and_optional_decompile(orch: Any, target_id: str) -> bool:
+    """Run live Stage 0 (if enabled), 0-token Step 0, and conditional offline `web_broad` decompile.
+
+    Returns ``True`` if offline ``web_broad`` was spawned (caller should wait for it before launching ``web_deep``).
+    """
     if getattr(orch.cfg, "stage0_live_collect", False):
         from hackbot.surfaces.web.stage0 import collect_live_stage0
 
@@ -1277,7 +1339,133 @@ def _start_template1_web_target(orch: Any, target_id: str) -> None:
             allow_local_fixture_scope=bool(getattr(orch.cfg, "allow_local_fixture_scope", False)),
             require_existing_proxy=bool(getattr(orch.cfg, "web_proxy_enabled", False)),
         )
-    orch.new_run(target_id, "cartographer")
+    from hackbot.surfaces.web import site_repo
+
+    repo_meta = site_repo.materialize_site_repo(orch.store, orch.cfg, target_id)
+    run_deterministic_step0(orch.store, orch.cfg, target_id)
+    if site_repo.should_run_offline_decompile(repo_meta):
+        orch.new_run(target_id, "web_broad")
+        return True
+    return False
+
+
+def load_dossier_brief_parts(shared: Path) -> tuple[str, str, str, Path]:
+    """Load capped `surface-dossier.md`, `auto-signals.json` summary line, and optional `attack-targets.md`."""
+    dossier = shared / "surface-dossier.md"
+    auto_sig = shared / "auto-signals.json"
+    attack_targets = shared / "attack-targets.md"
+    full_dossier = dossier.read_text(encoding="utf-8", errors="replace") if dossier.is_file() else ""
+    dossier_truncated = len(full_dossier) > 12_000
+    snippet = full_dossier[:12_000]
+    targets_snippet = (
+        "\n\n### Offline White-Box Leads (`attack-targets.md`)\n"
+        + attack_targets.read_text(encoding="utf-8", errors="replace")[:3500]
+        if attack_targets.is_file()
+        else ""
+    )
+    sig_meta = ""
+    if auto_sig.is_file():
+        data = safe_json_loads(auto_sig.read_text(encoding="utf-8", errors="replace"), {})
+        if isinstance(data, dict):
+            sig_meta = f"Auto-signals indexed: {data.get('signal_count', 0)} (hosts: {', '.join(data.get('hosts') or []) or 'none'})."
+    dossier_line = (
+        f"- Surface dossier inlined below (truncated at 12 KB — read `{dossier}` for the tail) and `{auto_sig}` ({sig_meta}).\n"
+        if dossier_truncated
+        else f"- Full surface dossier is already inlined below (no need to re-read `{dossier}`); see `{auto_sig}` for auto-signals ({sig_meta}).\n"
+    )
+    return dossier_line, snippet, targets_snippet, dossier
+
+
+def offline_web_broad_role_options(
+    cfg: "HackbotConfig",
+    store: HuntStore,
+    *,
+    run: Any,
+    target: Any,
+) -> dict[str, Any]:
+    """Conditional offline `web_broad` decompiler runs strictly 0-RPS with zero live HTTP/browser tools."""
+    del cfg, store, target
+    if str(run["role"]) == "web_broad":
+        return {"allow_live_web_tools": False}
+    return {}
+
+
+def reset_solo_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
+    """Solo web pipeline has no variant-local sidecar files; run history is isolated via SQLite `hunt_epoch`."""
+    del cfg, store, target_id
+
+
+def start_solo_target(orch: Any, target_id: str) -> None:
+    """Solo startup: 0-token Step 0 + conditional 0-RPS `site-repo/` offline audit -> `web_deep`."""
+    if not start_step0_and_optional_decompile(orch, target_id):
+        orch.new_run(target_id, "web_deep")
+
+
+def build_solo_first_message(
+    cfg: "HackbotConfig",
+    store: HuntStore,
+    *,
+    run: Any,
+    target: Any,
+    base_text: str,
+) -> str | None:
+    """Solo opening brief: conditional 0-RPS offline `web_broad` brief or unbroken `web_deep` brief."""
+    role = str(run["role"])
+    if role == "web_broad":
+        from hackbot.surfaces.web.site_repo import build_decompile_first_message
+
+        return build_decompile_first_message(cfg, store, run=run, target=target, base_text=base_text)
+    if role != "web_deep":
+        return None
+    shared = Path(str(target["shared_folder"])) if target["shared_folder"] else (cfg.work_dir / str(target["target_id"]) / "shared")
+    dossier_line, snippet, targets_snippet, _dossier = load_dossier_brief_parts(shared)
+    extra = (
+        "\n\n---\n"
+        "## Variant 04 — Single-Frontier Minimalist Brief\n"
+        f"{dossier_line}"
+        "- You are the ONLY live hunter on this target. "
+        "Drive discovery, multi-actor verification, and negative-control proof directly with `curl`/`python3`/`agent-browser` "
+        "(`HTTP_PROXY`/`HTTPS_PROXY`/`SSL_CERT_FILE`/`HB_PROXY_URL` are auto-exported) and `hb` CLI tools (`hb status`, `hb req`, `hb crawl`, `hb probe`, `hb session import`, `hb evidence-index`, `hb sweep`, `hb race`, `hb oob`, `hb jwt`, `hb cvss`, `hb report lint`). "
+        "**File each proved bug immediately** via `hb candidate add` + `hb verdict <N> <notes>/verdict-<N>.md --report <notes>/report-<slug>.md` "
+        "before moving to the next seam (never batch filings at the end).\n\n"
+        f"{snippet}{targets_snippet}\n"
+    )
+    return base_text + extra
+
+
+def dispatch_solo_target(orch: Any, target_id: str) -> None:
+    """Solo minimalist dispatch: ONE unbroken `web_deep` -> Fresh `final_gate` on `tiebreak` candidates."""
+    store: HuntStore = orch.store
+    t = store.get_target(target_id)
+    if t is None:
+        return
+
+    analyst_live = store.live_run(target_id, "web_broad")
+    deep_live = store.live_run(target_id, "web_deep")
+    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
+    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
+    has_done_deep = any(r["role"] == "web_deep" and str(r["status"]) == "done" for r in runs)
+    if analyst_live is None and deep_live is None and not has_done_deep:
+        max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
+        errored_deep = sum(1 for r in runs if str(r["role"]) == "web_deep" and str(r["status"]) == "errored")
+        if errored_deep >= max_retries:
+            why = f"web_deep errored {errored_deep} times (limit {max_retries}); pausing target"
+            if hasattr(orch, "_pause"):
+                orch._pause(target_id, why)
+            else:
+                store.set_target_status(target_id, "paused")
+                store.append_event("target_paused", {"target_id": target_id, "why": why})
+            return
+        orch.new_run(target_id, "web_deep")
+        deep_live = store.live_run(target_id, "web_deep")
+
+    advance_web_verification(
+        orch,
+        target_id,
+        producers_done=(analyst_live is None and deep_live is None and has_done_deep),
+        label="solo",
+        meta={"variant": "var-04-solo"},
+    )
 
 
 def _ensure_restricted_policy_fact(store: HuntStore, target_id: str, prog: Any) -> None:
@@ -1304,10 +1492,7 @@ def _ensure_restricted_policy_fact(store: HuntStore, target_id: str, prog: Any) 
 
 
 def start_web_target(orch: Any, target_id: str) -> None:
-    """Dispatch web target startup through the target's resolved in-repo variant."""
-    from hackbot.core.config import resolve_target_web_variant
-    from hackbot.variants import resolve_web_variant
-
+    """Start a web target directly through the `var-04-solo` pipeline after verifying Anti-AI eligibility."""
     t = orch.store.get_target(target_id)
     p = orch.store.get_program(str(t["program_id"])) if t is not None else None
     anti_ai = str(p["anti_ai_status"]).strip().lower() if p is not None else "unknown"
@@ -1325,7 +1510,7 @@ def start_web_target(orch: Any, target_id: str) -> None:
         orch.store.set_target_status(target_id, "paused")
         return
     _ensure_restricted_policy_fact(orch.store, target_id, p)
-    resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).start_target(orch, target_id)
+    start_solo_target(orch, target_id)
 
 
 def on_web_run_turn_end(orch: Any, run: Any, assistant_output: str) -> None:
@@ -1335,150 +1520,6 @@ def on_web_run_turn_end(orch: Any, run: Any, assistant_output: str) -> None:
     orch.store.update_run_status(rid, "done", ended=True)
 
 
-def variant_first_message(
-    cfg: "HackbotConfig",
-    store: HuntStore,
-    *,
-    run: Any,
-    target: Any,
-    base_text: str,
-    work_path: Path | None = None,
-    notes_path: Path | None = None,
-) -> str | None:
-    """Delegate opening prompt customization to the target's resolved in-repo web variant."""
-    del work_path, notes_path
-    from hackbot.core.config import resolve_target_web_variant
-    from hackbot.variants import resolve_web_variant
-
-    return resolve_web_variant(resolve_target_web_variant(target, cfg)).build_first_message(
-        cfg, store, run=run, target=target, base_text=base_text
-    )
-
-
-def variant_role_options(
-    cfg: "HackbotConfig",
-    store: HuntStore,
-    *,
-    run: Any,
-    target: Any,
-) -> dict[str, Any]:
-    """Delegate per-role launcher options to the target's resolved in-repo web variant."""
-    from hackbot.core.config import resolve_target_web_variant
-    from hackbot.variants import resolve_web_variant
-
-    return resolve_web_variant(resolve_target_web_variant(target, cfg)).role_options(
-        cfg, store, run=run, target=target
-    )
-
-
-def reset_web_variant_state(cfg: "HackbotConfig", store: HuntStore, target_id: str) -> None:
-    """Delegate per-hunt variant state reset to the target's resolved in-repo web variant."""
-    from hackbot.core.config import resolve_target_web_variant
-    from hackbot.variants import resolve_web_variant
-
-    target = store.get_target(target_id)
-    resolve_web_variant(resolve_target_web_variant(target, cfg)).reset_state(cfg, store, target_id)
-
-
 def dispatch_web_target(orch: Any, target_id: str) -> None:
-    """Dispatch web target progression through the target's resolved in-repo variant."""
-    from hackbot.core.config import resolve_target_web_variant
-    from hackbot.variants import resolve_web_variant
-
-    target = orch.store.get_target(target_id)
-    resolve_web_variant(resolve_target_web_variant(target, orch.cfg)).dispatch_target(orch, target_id)
-
-
-def _can_spawn_web_role(orch: Any, target_id: str, runs: list[Any], role: str) -> bool:
-    """Enforce per-role `errored` retry cap (`cfg.max_role_error_retries`); pause the target when exhausted."""
-    max_retries = int(getattr(orch.cfg, "max_role_error_retries", 3))
-    errored = sum(1 for r in runs if str(r["role"]) == role and str(r["status"]) == "errored")
-    if errored >= max_retries:
-        why = f"{role} errored {errored} times (limit {max_retries}); pausing target"
-        if hasattr(orch, "_pause"):
-            orch._pause(target_id, why)
-        else:
-            orch.store.set_target_status(target_id, "paused")
-            orch.store.append_event("target_paused", {"target_id": target_id, "why": why})
-        return False
-    return True
-
-
-def _dispatch_template1_web_target(orch: Any, target_id: str) -> None:
-    """Template 1 lazy stage-gated dispatch for web targets (implementation.md §3.5, §3.7 #6-#7)."""
-    store: HuntStore = orch.store
-    cfg = orch.cfg
-    t = store.get_target(target_id)
-    if t is None:
-        return
-    shared = Path(str(t["shared_folder"]))
-    dossier_ready = (shared / "surface-dossier.md").is_file()
-
-    # 1. Stage 0 -> Stage 1 lazy transition (spawn web_broad & web_deep once dossier exists & cartographer is done or ready).
-    # Count only `running`/`done` runs as completed so an `errored`/`ended` run (e.g. after web_proxy_dead or timeout)
-    # cleanly respawns on resume instead of closing the target early.
-    hunt_epoch = int(t["hunt_epoch"]) if t["hunt_epoch"] is not None else 1
-    runs = store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
-    carto_live = store.live_run(target_id, "cartographer")
-    has_carto_done = any(r["role"] == "cartographer" and str(r["status"]) == "done" for r in runs)
-    has_broad = any(r["role"] == "web_broad" and str(r["status"]) in ("running", "done") for r in runs)
-    has_deep = any(r["role"] == "web_deep" and str(r["status"]) in ("running", "done") for r in runs)
-    if not dossier_ready and carto_live is None and not has_carto_done and not has_broad and not has_deep:
-        if not _can_spawn_web_role(orch, target_id, runs, "cartographer"):
-            return
-        orch.new_run(target_id, "cartographer")
-    elif dossier_ready and carto_live is None:
-        if not has_broad:
-            if not _can_spawn_web_role(orch, target_id, runs, "web_broad"):
-                return
-            orch.new_run(target_id, "web_broad")
-            has_broad = True
-        if not has_deep:
-            if not _can_spawn_web_role(orch, target_id, runs, "web_deep"):
-                return
-            orch.new_run(target_id, "web_deep")
-            has_deep = True
-
-    cands = store.list_candidates(target_id)
-    queued = sorted([c for c in cands if str(c["status"]) == "queued"], key=lambda c: candidate_priority_key(store, c))
-    tiebreaks = sorted([c for c in cands if str(c["status"]) == "tiebreak"], key=lambda c: candidate_priority_key(store, c))
-
-    # 2. Lazily spawn verifier ONLY when queued candidates exist (and enforce priority order)
-    if queued:
-        ver_live = store.live_run(target_id, "verifier")
-        if ver_live is None:
-            if not _can_spawn_web_role(orch, target_id, runs, "verifier"):
-                return
-            orch.new_run(target_id, "verifier")
-        elif ver_live["current_cand_id"] is None and getattr(orch, "idle", None) and orch.idle(ver_live):
-            top = queued[0]
-            cid = int(top["cand_id"])
-            store.set_candidate_status(cid, "checking")
-            store.set_current_cand(str(ver_live["run_id"]), cid)
-            orch.post(ver_live, f"Verify candidate {cid}: `{top['title']}`. Inspect `hb candidate show {cid}` and raw flows, then submit `hb verdict {cid} ...`.")
-
-    # 3 & 4. Stage 1 + Pass A drained -> render Settled Target Ledger & lazily spawn Pass B Chainer (if worthwhile),
-    # then advance unified verification & target completion via `advance_web_verification`.
-    stage1_live = any(store.live_run(target_id, r) is not None for r in ("cartographer", "web_broad", "web_deep"))
-    pass_a_pending = bool(queued) or any(str(c["status"]) in ("proving", "checking") for c in cands)
-    has_chainer = any(
-        r["role"] == "chainer" and str(r["status"]) in ("running", "done")
-        for r in store.list_runs(target_id=target_id, hunt_epoch=hunt_epoch)
-    )
-    producers_done = False
-    if not stage1_live and not pass_a_pending and not has_chainer and (has_broad or has_deep):
-        ver_live = store.live_run(target_id, "verifier")
-        if ver_live is not None:
-            store.update_run_status(str(ver_live["run_id"]), "done", ended=True)
-            orch.outbox.append(("end", str(ver_live["run_id"]), ""))
-        if should_spawn_chainer(store, cfg, target_id):
-            if not _can_spawn_web_role(orch, target_id, runs, "chainer"):
-                return
-            store.set_target_status(target_id, "chaining")
-            orch.new_run(target_id, "chainer")
-        else:
-            producers_done = True
-    elif not stage1_live and not pass_a_pending and has_chainer:
-        producers_done = store.live_run(target_id, "chainer") is None
-
-    advance_web_verification(orch, target_id, producers_done=producers_done)
+    """Dispatch web target progression directly through the `var-04-solo` pipeline."""
+    dispatch_solo_target(orch, target_id)

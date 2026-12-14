@@ -151,12 +151,10 @@ def _seed_web_target_and_tiebreak(
 
 
 @pytest.mark.parametrize(
-    ("harness", "web_variant", "expected_label"),
+    "harness",
     [
-        ("droid", "var-04-solo", "solo"),
-        ("droid", "var-08-relay", "relay"),
-        ("droid", "template-1", ""),
-        (next(iter(DAEMON_HARNESS.keys())), "var-04-solo", "solo"),
+        "droid",
+        next(iter(DAEMON_HARNESS.keys())),
     ],
 )
 def test_dispatch_fresh_final_gate_and_launch_builds_once_off_event_loop(
@@ -165,11 +163,9 @@ def test_dispatch_fresh_final_gate_and_launch_builds_once_off_event_loop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     harness: str,
-    web_variant: str,
-    expected_label: str,
 ) -> None:
-    cfg = replace(tmp_cfg, web_variant=web_variant, final_gate=(harness, "gemini-test"))
-    tid, cid, _ = _seed_web_target_and_tiebreak(store, tmp_path, target_id=f"tgt_{harness}_{web_variant}".replace("-", "_"))
+    cfg = replace(tmp_cfg, final_gate=(harness, "gemini-test"))
+    tid, cid, _ = _seed_web_target_and_tiebreak(store, tmp_path, target_id=f"tgt_{harness}_solo".replace("-", "_"))
     daemon = FakeDaemon()
     orch = Orchestrator(store, daemon, config=cfg, target_ids=[tid])
 
@@ -178,7 +174,7 @@ def test_dispatch_fresh_final_gate_and_launch_builds_once_off_event_loop(
     orig_prepare = web_pipe.prepare_final_gate_candidate
 
     def _spy_prepare(*args: Any, **kwargs: Any) -> str:
-        calls.append({"thread_id": threading.get_ident(), "label": web_pipe.final_gate_variant_label(args[1])})
+        calls.append({"thread_id": threading.get_ident()})
         return orig_prepare(*args, **kwargs)
 
     monkeypatch.setattr(web_pipe, "prepare_final_gate_candidate", _spy_prepare)
@@ -204,16 +200,12 @@ def test_dispatch_fresh_final_gate_and_launch_builds_once_off_event_loop(
     asyncio.run(orch.flush())
     assert len(calls) == 1, f"expected prepare_final_gate_candidate to run once, got {len(calls)}"
     assert calls[0]["thread_id"] != main_tid, "prepare_final_gate_candidate must run via asyncio.to_thread"
-    assert calls[0]["label"] == expected_label
 
     fg_after = store.get_run(str(fg["run_id"]))
     assert fg_after["chat_id"]
     first_prompt = daemon.chats[str(fg_after["chat_id"])]["prompt"]
     assert "## Assigned Candidate" in first_prompt
-    if expected_label:
-        assert f"Final Gate review for {expected_label} candidate {cid}" in first_prompt
-    else:
-        assert f"Final gate review for proved candidate {cid}" in first_prompt
+    assert f"Final Gate review for solo candidate {cid}" in first_prompt
 
 
 def test_orchestrator_replace_final_gate_builds_once_during_flush(

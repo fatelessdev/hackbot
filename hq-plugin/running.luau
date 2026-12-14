@@ -178,50 +178,6 @@ return function(zeron: any, hb: any, P: any): any
 							end,
 						},
 					},
-					Settings.Row {
-						label = "Default web variant",
-						description = function(): string
-							local cur = read().settings.default_web_variant or "var-04-solo"
-							for _, v in (read().web_variants or {}) do
-								if v.name == cur then
-									return `{v.label} ({v.name}) — {v.description}`
-								end
-							end
-							return `Used for new web targets without an explicit variant ({cur})`
-						end,
-						control = ui.presence(function(): string
-							return tostring(read().settings.default_web_variant or "var-04-solo")
-						end, function(cur: string): Node
-							local variants = read().web_variants or {
-								{ name = "var-04-solo", label = "Solo" },
-								{ name = "var-08-relay", label = "Cross-Model Relay" },
-								{ name = "template-1", label = "Staged (Template 1)" },
-							}
-							local btns: { Node } = {}
-							for _, v in variants do
-								local active = v.name == cur
-								table.insert(btns, Button {
-									v.label or v.name,
-									tone = if active then "primary" else "secondary",
-									size = "sm",
-									disabled = active,
-									on_click = function()
-										if not active then
-											hb({ "hq", "default-variant", v.name }, function(data: any, why: string?)
-												if data then
-													zeron.toast(`Default web variant set to {v.label or v.name}`)
-												else
-													zeron.toast(why or "That didn't work")
-												end
-												props.changed()
-											end)
-										end
-									end,
-								})
-							end
-							return ui.row { gap = "$space.2", items = "center", flex_wrap = true, table.unpack(btns) }
-						end),
-					},
 					Settings.Row { label = "Full log", on_click = props.log },
 				},
 			}

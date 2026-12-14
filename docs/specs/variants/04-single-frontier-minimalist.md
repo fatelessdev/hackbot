@@ -1,11 +1,11 @@
 # Variant 04: Single-Frontier Minimalist (0-Token Recon + 1 Unbroken Hunter)
 
-> **Module Path:** `src/hackbot/variants/solo.py` (selectable via `--variant var-04-solo` / `--variant solo`, default)  
+> **Module Path:** `src/hackbot/surfaces/web/pipeline.py` (sole active web pipeline; `src/hackbot/variants/`, `template-1`, and `var-08-relay` retired and deleted)  
 > **Template Inheritance:** **100% Template 0** ([`core-foundation.md`](../templates/core-foundation.md)) + **Partial Template 1** (keeps `WebScopeProxy`, single-source `hb` CLI, conditional `site-repo/`, `PreCompact`, Stop #1 coverage hook, watchdog, and detached fresh `final_gate` per candidate; **eliminates** `cartographer` and separate `verifier`/`chainer` stages)
 
 ---
 
-## 1. Exact Delta Over Shared Templates (`src/hackbot/variants/solo.py`)
+## 1. Exact Architecture (`src/hackbot/surfaces/web/pipeline.py`)
 Takes `eval1-blindtest-flash/BASELINES.md` to its cleanest extreme — **zero multi-agent hunting coordination tax**:
 
 1. **Step 0 — 0-Token Deterministic Host Recon + Conditional `site-repo/` Decompile (`surfaces/web/{stage0,site_repo}.py`):**

@@ -60,7 +60,6 @@ def seed_run(
     run_id: str,
     target_id: str,
     role: str,
-    wave_epoch: int = 1,
     cand_id: int | None = None,
     harness: str = "acp.daemon-droid",
     model: str = "test",
@@ -68,7 +67,6 @@ def seed_run(
     tok, tok_hash = generate_cap_token(
         run_id=run_id,
         role=role,
-        wave_epoch=wave_epoch,
         cand_id=cand_id,
         allowed_ops=ROLE_PROJECTIONS[role].allowed_ops if role in ROLE_PROJECTIONS else None,
     )
@@ -87,7 +85,6 @@ def seed_run(
             started_at=now,
             last_progress_at=now,
             current_cand_id=cand_id,
-            wave_epoch=wave_epoch,
         )
     )
     return tok
@@ -245,7 +242,6 @@ def test_final_gate_blind_until_prior_and_obs_scoped(store: HuntStore, tmp_cfg: 
     tok_fg, tok_fg_hash = generate_cap_token(
         run_id="run_fg_blind",
         role="final_gate",
-        wave_epoch=1,
         cand_id=cid,
         allowed_ops=ROLE_PROJECTIONS["final_gate"].allowed_ops,
     )
@@ -271,7 +267,6 @@ def test_final_gate_blind_until_prior_and_obs_scoped(store: HuntStore, tmp_cfg: 
             started_at=now,
             last_progress_at=now,
             current_cand_id=cid,
-            wave_epoch=1,
         )
     )
 
@@ -364,27 +359,13 @@ def test_wave2_epoch_and_final_gate_fact_projections(store: HuntStore, tmp_cfg: 
                 fact_kind=kind,
                 summary=summary,
                 created_at=utc_now_iso(),
-                wave_epoch=1,
             )
         )
-    # Wave 2 inserts its own ruled_out fact
-    store.insert_fact(
-        Fact(
-            fact_id="fct_w2_ro",
-            program_id=_pid,
-            target_id=tid,
-            fact_kind="ruled_out",
-            summary="WAVE2_OWN_RULED_OUT: /api/healthz is static",
-            created_at=utc_now_iso(),
-            wave_epoch=2,
-        )
-    )
 
     now = utc_now_iso()
     tok_w2, tok_w2_hash = generate_cap_token(
         run_id="run_w2",
         role="web_deep",
-        wave_epoch=2,
         allowed_ops=ROLE_PROJECTIONS["web_deep"].allowed_ops,
     )
     store.insert_run(
@@ -400,14 +381,12 @@ def test_wave2_epoch_and_final_gate_fact_projections(store: HuntStore, tmp_cfg: 
             status="running",
             started_at=now,
             last_progress_at=now,
-            wave_epoch=2,
         )
     )
 
     tok_fg, tok_fg_hash = generate_cap_token(
         run_id="run_fg_proj",
         role="final_gate",
-        wave_epoch=2,
         allowed_ops=ROLE_PROJECTIONS["final_gate"].allowed_ops,
     )
     store.insert_run(
@@ -423,43 +402,34 @@ def test_wave2_epoch_and_final_gate_fact_projections(store: HuntStore, tmp_cfg: 
             status="running",
             started_at=now,
             last_progress_at=now,
-            wave_epoch=2,
         )
     )
 
     gw = GatewayHandler(store, config=tmp_cfg)
 
-    # Wave 2 _op_fact list & brief exclude Wave 1 ruled_out and gate rows
+    # web_deep _op_fact list & brief include auth and policy facts
     w2_list = gw.handle_rpc({"token": tok_w2, "op": "fact", "action": "list"})
     assert w2_list["ok"] is True
     w2_summaries = "\n".join(f["summary"] for f in w2_list["facts"])
-    assert "WAVE1_DEAD_END" not in w2_summaries
-    assert "WAVE1_GATE" not in w2_summaries
     assert "WAVE1_AUTH" in w2_summaries
     assert "POLICY_RULE" in w2_summaries
-    assert "WAVE2_OWN_RULED_OUT" in w2_summaries
 
     w2_brief = gw.handle_rpc({"token": tok_w2, "op": "fact", "action": "brief"})
     assert w2_brief["ok"] is True
-    w2_brief_text = "\n".join(w2_brief.get("lines") or w2_brief.get("brief") or [])
-    assert "WAVE1_DEAD_END" not in w2_brief_text
-    assert "WAVE1_GATE" not in w2_brief_text
 
-    # compile_target_brief & compact_brief & PreCompact CLI hook for Wave 2
-    proj_w2 = ProjectionContext(run_id="run_w2", role="web_deep", wave_epoch=2)
-    ctb_w2 = "\n".join(store.compile_target_brief(tid, role=proj_w2.role, wave_epoch=proj_w2.wave_epoch))
-    assert "WAVE1_DEAD_END" not in ctb_w2 and "WAVE1_GATE" not in ctb_w2
+    # compile_target_brief & compact_brief & PreCompact CLI hook for web_deep
+    proj_w2 = ProjectionContext(run_id="run_w2", role="web_deep")
+    ctb_w2 = "\n".join(store.compile_target_brief(tid, role=proj_w2.role))
     assert "WAVE1_AUTH" in ctb_w2
 
-    cb_w2 = store.compact_brief(tid, role=proj_w2.role, wave_epoch=proj_w2.wave_epoch)
-    assert "WAVE1_DEAD_END" not in cb_w2 and "WAVE1_GATE" not in cb_w2
+    cb_w2 = store.compact_brief(tid, role=proj_w2.role)
     assert "WAVE1_AUTH" in cb_w2
 
-    # PreCompact hook CLI parser supports --role and --wave-epoch
+    # PreCompact hook CLI parser supports --role
     parsed = build_parser(sandboxed=False).parse_args(
-        ["compact-brief", "--target", tid, "--role", "web_deep", "--wave-epoch", "2"]
+        ["compact-brief", "--target", tid, "--role", "web_deep"]
     )
-    assert parsed.role == "web_deep" and parsed.wave_epoch == 2
+    assert parsed.role == "web_deep"
 
     # final_gate receives ONLY policy facts and NO shared/primitives.md
     fg_list = gw.handle_rpc({"token": tok_fg, "op": "fact", "action": "list"})

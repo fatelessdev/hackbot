@@ -472,12 +472,9 @@ class Orchestrator:
         *,
         replacing: Any = None,
         model_override: tuple[str, str] | None = None,
-        wave: int | None = None,
-        wave_epoch: int | None = None,
     ) -> Any:
         harness, model = model_override if model_override is not None else self.model_for(target_id, role, replacing=replacing)
-        eff_wave = max(1, int(wave_epoch if wave_epoch is not None else (wave if wave is not None else 1)))
-        run, token = self.launcher.new_run(target_id, role, harness, model, wave=eff_wave, wave_epoch=eff_wave)
+        run, token = self.launcher.new_run(target_id, role, harness, model)
         self.tokens[str(run["run_id"])] = token
         self.outbox.append(("start", str(run["run_id"]), ""))
         return run
@@ -1108,7 +1105,6 @@ class Orchestrator:
                     role,
                     replacing=None,
                     model_override=(str(run["harness"]), str(run["model_id"])),
-                    wave=int(run["wave"] or 1),
                 )
                 if cand is not None:
                     cand_row = self.store.get_candidate(int(cand))

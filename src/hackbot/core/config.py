@@ -201,124 +201,6 @@ def prod_models_enabled() -> bool:
     return os.environ.get("HACKBOT_PROD_MODELS", "0").strip() == "1"
 
 
-def _default_relay_fallback_models() -> tuple[tuple[str, str], ...]:
-    return (
-        TEST_FLASH_MODEL,
-        PROD_OPUS_MODEL if prod_models_enabled() else TEST_CROSS_MODEL,
-        PROD_GLM_MODEL,
-    )
-DEFAULT_WEB_VARIANT: str = "var-04-solo"
-WEB_VARIANT_ALIASES: dict[str, str] = {
-    "solo": "var-04-solo",
-    "var-04": "var-04-solo",
-    "var-04-solo": "var-04-solo",
-    "relay": "var-08-relay",
-    "var-08": "var-08-relay",
-    "var-08-relay": "var-08-relay",
-    "template-1": "template-1",
-    "template1": "template-1",
-    "staged": "template-1",
-}
-WEB_VARIANT_METADATA: dict[str, dict[str, Any]] = {
-    "var-04-solo": {
-        "label": "Solo",
-        "description": "Single unbroken CodeMode hunter with 0-token Step 0 and detached final_gate.",
-        "web_deep_script_mode": True,
-    },
-    "var-08-relay": {
-        "label": "Cross-Model Relay",
-        "description": "Multi-wave cross-model hunter with unanchored handoffs and detached final_gate.",
-        "web_deep_script_mode": True,
-    },
-    "template-1": {
-        "label": "Staged (Template 1)",
-        "description": "Classic staged pipeline: cartographer -> web_broad + web_deep -> verifier -> chainer -> final_gate.",
-        "web_deep_script_mode": False,
-    },
-}
-
-
-def normalize_web_variant(raw: str | None) -> str:
-    """Resolve canonical web variant name or alias; fail loud on unknown variants."""
-    key = str(raw or "").strip().lower()
-    if not key:
-        return DEFAULT_WEB_VARIANT
-    canonical = WEB_VARIANT_ALIASES.get(key)
-    if canonical is None:
-        valid = ", ".join(sorted(set(WEB_VARIANT_ALIASES.values())))
-        raise ValueError(f"unknown web variant {raw!r} (expected one of: {valid}, or aliases solo, relay)")
-    return canonical
-
-
-def web_variant_label(name: str | None) -> str:
-    """Return human-readable label for a web variant name or alias."""
-    canonical = normalize_web_variant(name)
-    return str(WEB_VARIANT_METADATA[canonical]["label"])
-
-
-def web_variant_aliases(canonical: str) -> list[str]:
-    """Return sorted non-canonical aliases for a canonical web variant name."""
-    norm = normalize_web_variant(canonical)
-    return sorted(alias for alias, target in WEB_VARIANT_ALIASES.items() if target == norm and alias != norm)
-
-
-def _read_hq_default_web_variant(cfg: Any | None) -> str | None:
-    """Read explicit `default_web_variant` from `<var_dir>/hq.json` if present and valid."""
-    if cfg is None:
-        return None
-    var_dir = getattr(cfg, "var_dir", None)
-    if not var_dir:
-        return None
-    path = Path(var_dir) / "hq.json"
-    if not path.is_file():
-        return None
-    try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(saved, dict):
-        return None
-    raw = saved.get("default_web_variant")
-    if isinstance(raw, str) and raw.strip():
-        try:
-            return normalize_web_variant(raw)
-        except ValueError:
-            return None
-    return None
-
-
-def resolve_target_web_variant(target: Any | None, cfg: Any | None = None) -> str:
-    """Single-source per-target web variant resolver.
-
-    Precedence:
-      1. `target["web_variant"]` (or `target.web_variant`) if non-empty
-      2. `default_web_variant` in `<cfg.var_dir>/hq.json` if explicitly set
-      3. `cfg.web_variant` if provided
-      4. `DEFAULT_WEB_VARIANT`
-    """
-    raw_target_variant: Any = None
-    if target is not None:
-        if isinstance(target, dict):
-            raw_target_variant = target.get("web_variant")
-        else:
-            try:
-                raw_target_variant = target["web_variant"]
-            except (KeyError, IndexError, TypeError):
-                raw_target_variant = getattr(target, "web_variant", None)
-    if isinstance(raw_target_variant, str) and raw_target_variant.strip():
-        return normalize_web_variant(raw_target_variant)
-
-    hq_default = _read_hq_default_web_variant(cfg)
-    if hq_default:
-        return hq_default
-
-    cfg_variant = getattr(cfg, "web_variant", None) if cfg is not None else None
-    if isinstance(cfg_variant, str) and cfg_variant.strip():
-        return normalize_web_variant(cfg_variant)
-
-    return DEFAULT_WEB_VARIANT
-
-
 def _web_role_default(
     role: str,
     prod_default: tuple[str, str],
@@ -401,31 +283,8 @@ class HackbotConfig:
     verifier: tuple[str, str] = field(default_factory=lambda: _web_role_default("VERIFIER", PROD_OPUS_MODEL))
     chainer: tuple[str, str] = field(default_factory=lambda: _web_role_default("CHAINER", PROD_OPUS_MODEL))
     final_gate: tuple[str, str] = field(default_factory=lambda: _web_role_default("FINAL_GATE", ("agy", "gemini-4-neon-high")))
-    web_variant: str = field(
-        default_factory=lambda: normalize_web_variant(os.environ.get("HACKBOT_WEB_VARIANT", DEFAULT_WEB_VARIANT))
-    )
     max_role_error_retries: int = 3
     paused_proxy_wrapup_seconds: float = 300.0
-    relay_max_waves: int = field(default_factory=lambda: max(1, int(os.environ.get("HACKBOT_RELAY_MAX_WAVES", "2"))))
-    relay_min_wave2_minutes: float = field(default_factory=lambda: max(1.0, float(os.environ.get("HACKBOT_RELAY_MIN_WAVE2_MINUTES", "12"))))
-    relay_wave1_soft_share: float = 0.60
-    relay_wave1_hard_share: float = 0.68
-    relay_stall_window_minutes: float = 20.0
-    relay_fixation_steer_threshold: int = 2
-    relay_wrapup_grace_minutes: float = 5.0
-    relay_wave1_model: tuple[str, str] = field(
-        default_factory=lambda: _role_from_env(
-            "RELAY_WAVE1",
-            _web_role_default("WEB_DEEP", TEST_FLASH_MODEL),
-        )
-    )
-    relay_wave2_model: tuple[str, str] = field(
-        default_factory=lambda: _web_role_default(
-            "RELAY_WAVE2",
-            PROD_OPUS_MODEL,
-            test_default=TEST_CROSS_MODEL,
-        )
-    )
     role_reasoning: str = field(
         default_factory=lambda: os.environ.get("HACKBOT_ROLE_REASONING", "high").strip().lower() or "high"
     )
@@ -436,8 +295,7 @@ class HackbotConfig:
         TEST_FLASH_MODEL,
         (DEFAULT_DROID_HARNESS, "custom:opencode-go-muse-spark-1.3-contributor"),
     )
-    relay_fallback_models: tuple[tuple[str, str], ...] = field(default_factory=_default_relay_fallback_models)
-    # §3.7 #9: cut from 900s to 180s; §3.7 #7: 4-hour wall-clock budget (shared across all variants).
+    # §3.7 #9: cut from 900s to 180s; §3.7 #7: 4-hour wall-clock budget.
     lead_quiet_seconds: int = 180
     max_hunt_minutes: int = field(
         default_factory=lambda: max(1, int(float(os.environ.get("HACKBOT_MAX_HUNT_MINUTES", "240"))))
@@ -445,18 +303,14 @@ class HackbotConfig:
     max_tokens_per_run: int = field(
         default_factory=lambda: max(0, int(os.environ.get("HACKBOT_MAX_TOKENS_PER_RUN", "0")))
     )
-    # Per-role scriptMode defaults (implementation.md §3.4; active solo/relay variants enable CodeMode for web_deep)
-    def script_mode_for(self, role: str, web_variant: str | None = None) -> str:
+    # Per-role scriptMode defaults (implementation.md §3.4; solo web pipeline enables CodeMode for web_deep)
+    def script_mode_for(self, role: str) -> str:
         # Verification / judging roles execute short linear read+prior+verdict flows where script_only
         # adds pre-call JS contract friction without batching benefit; always run them in direct tool mode.
         if role in ("final_gate", "verifier", "checker", "tiebreaker"):
             return "off"
-        if role in ("cartographer", "web_broad"):
+        if role in ("cartographer", "web_broad", "web_deep"):
             return "on"
-        if role == "web_deep":
-            canonical = normalize_web_variant(web_variant if web_variant is not None else self.web_variant)
-            if WEB_VARIANT_METADATA[canonical]["web_deep_script_mode"]:
-                return "on"
         return self.default_script_mode
 
     def reasoning_for(self, role: str) -> str:

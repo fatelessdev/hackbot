@@ -24,7 +24,7 @@ from hackbot.surfaces.web import ops as web_ops
 from hackbot.surfaces.web import pipeline as web_pipeline
 from hackbot.surfaces.web import site_repo as web_site_repo
 from hackbot.surfaces.web import stage0 as web_stage0
-from hackbot.variants.common import run_deterministic_step0
+from hackbot.surfaces.web.pipeline import run_deterministic_step0
 from tests.conftest import make_program, make_target
 
 
@@ -268,8 +268,8 @@ def test_twin_writers_write_strictly_under_program_id(
     assert store.read_twin_sidecar(pid_a, "hosts") == ["alpha.example"]
     assert store.read_twin_sidecar(pid_b, "hosts") == []
 
-    # 2. variants.common.run_deterministic_step0 writes seed hosts to var/twins/<pid_b>/
-    run_deterministic_step0(store, tmp_cfg, tid_b, variant_name="var-04-solo")
+    # 2. pipeline.run_deterministic_step0 writes seed hosts to var/twins/<pid_b>/
+    run_deterministic_step0(store, tmp_cfg, tid_b)
     assert store.read_twin_sidecar(pid_b, "hosts") == ["beta.example"]
     assert "beta.example" not in store.read_twin_sidecar(pid_a, "hosts")
 

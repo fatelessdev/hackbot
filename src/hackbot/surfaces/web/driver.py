@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from hackbot.core import cvss, fs_safe
-from hackbot.core.config import normalize_web_variant, resolve_target_web_variant, web_variant_label
 from hackbot.core.models import Program, Target, is_anti_ai_eligible
 from hackbot.core.paths import SafePathError, notes_path, run_sandbox, safe_mkdir, safe_read_text, safe_write_text
 from hackbot.core.util import compute_scope_hash, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
@@ -371,7 +370,7 @@ class WebSurfaceDriver:
         for p_cov in Path(cfg.var_dir).glob(f"web-coverage-{target_id}-*.json"):
             p_cov.unlink(missing_ok=True)
         inspected_flows_path(cfg.var_dir, target_id).unlink(missing_ok=True)
-        web_pipe.reset_web_variant_state(cfg, store, target_id)
+        web_pipe.reset_solo_state(cfg, store, target_id)
 
         # Seed hosts sidecar from explicit scope URLs so Stage 0 starts warm immediately
         p = store.get_program(str(t["program_id"]))
@@ -414,7 +413,7 @@ class WebSurfaceDriver:
         return False
 
     def start_target(self, orch: Any, target_id: str) -> bool:
-        from hackbot.variants import resolve_web_variant
+        from hackbot.surfaces.web import pipeline as web_pipe
 
         t = orch.store.get_target(target_id)
         if t is None:
@@ -423,15 +422,14 @@ class WebSurfaceDriver:
             return False
         orch.launcher.prepare(target_id)
         orch.store.set_target_status(target_id, "scouting")
-        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).start_target(orch, target_id)
+        web_pipe.start_solo_target(orch, target_id)
         orch.store.append_event("target_started", {"target_id": target_id, "surface_type": str(t["surface_type"])})
         return True
 
     def dispatch_target(self, orch: Any, target_id: str) -> None:
-        from hackbot.variants import resolve_web_variant
+        from hackbot.surfaces.web import pipeline as web_pipe
 
-        t = orch.store.get_target(target_id)
-        resolve_web_variant(resolve_target_web_variant(t, orch.cfg)).dispatch_target(orch, target_id)
+        web_pipe.dispatch_solo_target(orch, target_id)
 
     def resume_target(self, orch: Any, target_id: str) -> bool:
         t = orch.store.get_target(target_id)
@@ -449,16 +447,13 @@ class WebSurfaceDriver:
         orch.store.resume_target_status(target_id, restored, cleared_by="operator")
 
         # Clear transient 410 watchdog latch and reset prior errored/refused runs to `ended` so
-        # solo (`dispatch_solo_target`) and template-1 (`_can_spawn_web_role`) get a fresh retry budget.
+        # `dispatch_solo_target` gets a fresh retry budget.
         watchdog_state = getattr(orch, "_web_watchdog_state", None)
         retry_after = getattr(orch, "retry_after", None)
-        had_errored_deep = False
         for run in runs:
             rid = str(run["run_id"])
             rstatus = str(run["status"] or "")
             if rstatus in ("errored", "safety_refusal"):
-                if str(run["role"]) == "web_deep":
-                    had_errored_deep = True
                 orch.store.update_run_status(rid, "ended", ended=True)
             if isinstance(watchdog_state, dict):
                 st = watchdog_state.get(rid)
@@ -467,48 +462,6 @@ class WebSurfaceDriver:
             if isinstance(retry_after, dict) and rid in retry_after:
                 retry_after.pop(rid, None)
                 orch.store.update_run_sync(rid, retry_count=0, clear_retry_after=True)
-
-        # Relay variant (`var-08-relay`): restore `relay_state` cleanly so paused/errored waves
-        # relaunch on the next tick instead of immediately re-pausing in `_pause_errored_wave()`.
-        relay_state = orch.store.get_relay_state(target_id)
-        if relay_state is not None:
-            deep_live = orch.store.live_run(target_id, "web_deep")
-            current_wave = int(relay_state["current_wave"] or 0)
-            wave_state = str(relay_state["wave_state"] or "idle")
-            if deep_live is not None:
-                if wave_state == "paused":
-                    orch.store.upsert_relay_state(
-                        target_id,
-                        wave_state="running",
-                        active_run_id=str(deep_live["run_id"]),
-                    )
-            elif current_wave >= 1 and (wave_state == "paused" or had_errored_deep):
-                if current_wave <= 1:
-                    orch.store.upsert_relay_state(
-                        target_id,
-                        current_wave=0,
-                        wave_state="idle",
-                        active_run_id=None,
-                        draining_run_id=None,
-                        draining_reason=None,
-                        wrapup_sent_for_run=None,
-                        wrapup_sent_at=None,
-                        wrapup_trigger=None,
-                    )
-                else:
-                    orch.store.upsert_relay_state(
-                        target_id,
-                        current_wave=current_wave - 1,
-                        wave_state="archived",
-                        active_run_id=None,
-                        draining_run_id=None,
-                        draining_reason="wave_retry",
-                        wrapup_sent_for_run=None,
-                        wrapup_sent_at=None,
-                        wrapup_trigger=None,
-                    )
-            elif current_wave == 0 and wave_state == "paused":
-                orch.store.upsert_relay_state(target_id, wave_state="idle", active_run_id=None)
 
         if restored != "queued":
             for run in orch.store.list_runs(target_id=target_id, status="running"):
@@ -548,12 +501,12 @@ class WebSurfaceDriver:
         tid = str(run["target_id"])
         role = str(run["role"])
         text = base_text
-        custom = web_pipe.variant_first_message(
-            cfg, store, run=run, target=target, base_text=text, work_path=work_path, notes_path=notes_path
+        custom = web_pipe.build_solo_first_message(
+            cfg, store, run=run, target=target, base_text=text
         )
         if custom:
             text = custom
-        role_opts = dict(web_pipe.variant_role_options(cfg, store, run=run, target=target) or {})
+        role_opts = dict(web_pipe.offline_web_broad_role_options(cfg, store, run=run, target=target) or {})
 
         prog = store.get_program(str(target["program_id"]))
         pol = str(prog["policy_text"] or "").strip() if prog else ""
@@ -924,8 +877,6 @@ class WebSurfaceDriver:
         freshness_tier: str | None = kwargs.get("freshness_tier")
         operator_ev: float = float(kwargs.get("operator_ev", 5.0))
         program_id: str | None = kwargs.get("program_id")
-        raw_variant: str | None = kwargs.get("variant")
-        explicit_variant = normalize_web_variant(raw_variant) if raw_variant is not None and str(raw_variant).strip() else None
 
         in_scope = [u.strip() for u in (urls or []) if u.strip()]
         operator_excludes = [e.strip() for e in (excludes or []) if e.strip()]
@@ -1124,11 +1075,9 @@ class WebSurfaceDriver:
                 freshness_tier=target_freshness,
                 ev_score=target_ev,
                 ev_pinned=target_ev_pinned,
-                web_variant=explicit_variant,
                 updated_at=now,
             )
         )
-        resolved_variant = explicit_variant or resolve_target_web_variant(None, cfg)
         store.append_event(
             "operator",
             {
@@ -1137,7 +1086,6 @@ class WebSurfaceDriver:
                 "program_id": pid,
                 "platform": db_plat,
                 "anti_ai_status": anti_ai,
-                "web_variant": resolved_variant,
             },
         )
         out: dict[str, Any] = {
@@ -1153,8 +1101,6 @@ class WebSurfaceDriver:
             "ev_pinned": bool(target_ev_pinned),
             "in_scope_count": len(merged_in_scope),
             "out_of_scope_count": len(merged_out_scope),
-            "web_variant": resolved_variant,
-            "web_variant_label": web_variant_label(resolved_variant),
         }
         warnings: list[str] = []
         if imported_meta is not None:
@@ -1281,9 +1227,9 @@ class WebSurfaceDriver:
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
-            from hackbot.variants import resolve_web_variant
+            from hackbot.surfaces.web import pipeline as web_pipe
 
-            opts = resolve_web_variant(resolve_target_web_variant(t, cfg)).role_options(
+            opts = web_pipe.offline_web_broad_role_options(
                 cfg, store, run={"role": role, "target_id": target_id}, target=t
             ) or {}
             if opts.get("allow_live_web_tools") is False:

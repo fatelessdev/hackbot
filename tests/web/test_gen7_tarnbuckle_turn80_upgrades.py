@@ -1,4 +1,4 @@
-"""Turn 80 forensic hardening, deterministic parser-diff sweep, and var-08-relay handoff tests."""
+"""Turn 80 forensic hardening and deterministic parser-diff sweep tests."""
 
 from __future__ import annotations
 
@@ -39,7 +39,6 @@ from hackbot.surfaces.web import race as web_race
 from hackbot.surfaces.web import stage0 as web_stage0
 from hackbot.surfaces.web import sweep as web_sweep
 from hackbot.surfaces.web import watchdog as web_watchdog
-from hackbot.variants import relay as web_relay
 from tests.seed import seed_run, seed_web_target
 
 
@@ -812,97 +811,6 @@ def test_parser_diff_sweep_catches_all_vectors_and_ignores_volatile_noise(
     finally:
         srv.shutdown()
         srv.server_close()
-
-
-def test_var08_relay_five_handoff_upgrades_and_zero_fact_leak(
-    store: HuntStore, tmp_cfg: HackbotConfig
-) -> None:
-    _prog, tid = seed_web_target(store)
-    shared = tmp_cfg.work_dir / tid / "shared"
-    driver_for("web").prepare(tmp_cfg, store, tid)
-    run_w1 = "run_w1_relay80"
-    seed_run(store, run_id=run_w1, target_id=tid, role="web_deep")
-    seed_run(store, run_id="run_fg_relay80", target_id=tid, role="final_gate")
-    store.conn.execute("UPDATE runs SET wave=1 WHERE target_id=?", (tid,))
-    store.conn.commit()
-
-    # 1. Poison Wave-1 ruled_out fact (MUST NOT leak into relay-handoff-w2.md!)
-    store.insert_fact(
-        Fact(
-            fact_id="f_ro_poison",
-            program_id="prg_gw",
-            target_id=tid,
-            fact_kind="ruled_out",
-            summary="POISON_RULED_OUT_NEVER_APPEAR",
-            created_at=utc_now_iso(),
-            run_id=run_w1,
-            wave=1,
-        )
-    )
-    # 2. Discovered unprobed HTML form & unprobed sidecar route & delta.new_links flow
-    (shared / "site-repo" / "api").mkdir(parents=True, exist_ok=True)
-    (shared / "site-repo" / "api" / "forms.json").write_text(
-        json.dumps({"forms": [{"action": "https://api.example.com/api/v2/export", "action_path": "/api/v2/export", "method": "POST", "fields": [{"name": "fmt"}]}]}),
-        encoding="utf-8",
-    )
-    store.merge_twin_sidecar("prg_gw", "routes", ["/api/v2/admin/audit"])
-    _seed_flow(
-        store,
-        tmp_cfg,
-        tid,
-        "flow_w1_sig",
-        url="https://api.example.com/api/v1/items",
-        entities_json=json.dumps({"signals": ["CANARY_LEAK:user_a:CAN123"], "delta": {"new_links": ["/api/v2/hidden-seam"]}}),
-        run_id=run_w1,
-    )
-    # 3. Held candidate with actionable final_gate missing evidence note
-    cid_held = store.add_candidate(
-        target_id=tid,
-        reporter=store.get_run(run_w1),
-        title="Held CSRF candidate",
-        locations=["POST /api/v1/review"],
-        shipped_version="live",
-        attacker_story="Story",
-    )
-    store.set_candidate_status(cid_held, "held")
-    store.add_verdict(
-        cand_id=cid_held,
-        run=store.get_run("run_fg_relay80"),
-        verdict="proved",
-        reason="Missing post-escalation state readback flow_id",
-        proof_artifacts_json=json.dumps({"proof_flows": ["flow_w1_sig"], "control_flows": []}),
-    )
-    # 4. Verified OOB hit
-    store.add_oob_probe(probe_id="oob_p1", target_id=tid, run_id=run_w1, label="ssrf-hook", canary_host="p1.oast.test")
-    store.add_oob_hit(hit_id="oob_h1", probe_id="oob_p1", target_id=tid, protocol="http", remote_ip="192.0.2.10", raw_request="GET / HTTP/1.1")
-
-    # Preserve Turn-1 snapshot untouched while refreshing live surface-dossier.md & evidence-index.json
-    (shared / "surface-dossier.turn1.md").write_text("# TURN1 FROZEN SNAPSHOT\n", encoding="utf-8")
-
-    handoff_p = web_relay._prepare_next_wave_handoff(
-        store,
-        tmp_cfg,
-        tid,
-        shared,
-        prev_wave=1,
-        next_wave=2,
-        remaining_m=45.0,
-        budget_m=90.0,
-    )
-    text = handoff_p.read_text(encoding="utf-8")
-    assert "POISON_RULED_OUT_NEVER_APPEAR" not in text
-    assert "/api/v2/export" in text
-    assert "/api/v2/hidden-seam" in text
-    assert "/api/v2/admin/audit" in text
-    assert "CANARY_LEAK:user_a:CAN123" in text
-    assert "Missing post-escalation state readback flow_id" in text
-    assert "oob_h1" in text and "ssrf-hook" in text
-
-    idx = json.loads((shared / "evidence-index.json").read_text(encoding="utf-8"))
-    assert idx["wave_refreshed"] == 2
-    assert "/api/v1/items" in idx["routes"]
-    assert "TURN1 FROZEN SNAPSHOT" in (shared / "surface-dossier.turn1.md").read_text(encoding="utf-8")
-    assert "/api/v2/export" in (shared / "surface-dossier.md").read_text(encoding="utf-8")
 
 
 def test_gateway_sd_notify_on_start_and_stop(

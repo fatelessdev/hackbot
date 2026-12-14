@@ -306,13 +306,12 @@ def test_orchestrator_resume_registered_surfaces_and_targeted_retry(
         assert tid not in orch2.paused_why
 
 
-def test_web_resume_target_handles_solo_relay_and_template1_cleanly(
+def test_web_resume_target_handles_solo_cleanly(
     store: HuntStore, tmp_cfg: HackbotConfig
 ) -> None:
     ipc = _FakeIpc()
 
-    # 1. `var-04-solo`: errored web_deep hitting retry cap -> pause -> retry -> fresh web_deep spawned
-    tmp_cfg.web_variant = "var-04-solo"
+    # Solo web_deep: errored web_deep hitting retry cap -> pause -> retry -> fresh web_deep spawned
     tmp_cfg.max_role_error_retries = 3
     tid_solo = hq.add_web_target(store, tmp_cfg, handle="solo-resume", urls=["https://solo.example.com"])["target"]
     store.set_target_status(tid_solo, "scouting")
@@ -329,75 +328,6 @@ def test_web_resume_target_handles_solo_relay_and_template1_cleanly(
     dispatch_web_target(orch_solo, tid_solo)
     assert store.get_target(tid_solo)["status"] == "scouting"
     assert store.live_run(tid_solo, "web_deep") is not None
-
-    # 2. `var-08-relay`: Wave 1 errored -> retry relaunches Wave 1; Wave 2 errored -> retry relaunches Wave 2
-    tmp_cfg.web_variant = "var-08-relay"
-    tmp_cfg.relay_max_waves = 2
-    tid_relay = hq.add_web_target(store, tmp_cfg, handle="relay-resume", urls=["https://relay.example.com"])["target"]
-    store.set_target_status(tid_relay, "scouting")
-    orch_relay = Orchestrator(store, ipc, config=tmp_cfg, follow_hq=False, notifier=lambda *a: None)
-    seed_run(store, run_id="run_w1_err", target_id=tid_relay, role="web_deep")
-    store.update_run_status("run_w1_err", "errored", ended=True)
-    store.upsert_relay_state(
-        tid_relay,
-        current_wave=1,
-        wave_state="paused",
-        active_run_id="run_w1_err",
-    )
-    orch_relay._pause(tid_relay, "relay wave 1 (run_w1_err) ended with status=errored")
-    assert store.get_target(tid_relay)["status"] == "paused"
-
-    orch_relay.resume(tid_relay)
-    assert store.get_target(tid_relay)["status"] == "scouting"
-    dispatch_web_target(orch_relay, tid_relay)
-    w1_live = store.live_run(tid_relay, "web_deep")
-    assert w1_live is not None and int(w1_live["wave"]) == 1
-    assert store.get_target(tid_relay)["status"] == "scouting"
-
-    # Complete Wave 1, fail Wave 2 -> retry relaunches Wave 2 cleanly
-    store.update_run_status(str(w1_live["run_id"]), "done", ended=True)
-    seed_run(store, run_id="run_w2_err", target_id=tid_relay, role="web_deep")
-    store.update_run_status("run_w2_err", "errored", ended=True)
-    store.conn.execute("UPDATE runs SET wave=2 WHERE run_id='run_w2_err'")
-    store.conn.commit()
-    store.upsert_relay_state(
-        tid_relay,
-        current_wave=2,
-        wave_state="paused",
-        active_run_id="run_w2_err",
-    )
-    orch_relay._pause(tid_relay, "relay wave 2 (run_w2_err) ended with status=errored")
-    assert store.get_target(tid_relay)["status"] == "paused"
-
-    orch_relay.resume(tid_relay)
-    assert store.get_target(tid_relay)["status"] == "scouting"
-    dispatch_web_target(orch_relay, tid_relay)
-    w2_live = store.live_run(tid_relay, "web_deep")
-    assert w2_live is not None and int(w2_live["wave"]) == 2
-    assert store.get_target(tid_relay)["status"] == "scouting"
-
-    # 3. `template-1`: errored web_deep hitting retry cap with dossier ready -> retry spawns fresh web_deep
-    tmp_cfg.web_variant = "template-1"
-    tid_t1 = hq.add_web_target(store, tmp_cfg, handle="t1-resume", urls=["https://t1.example.com"])["target"]
-    store.set_target_status(tid_t1, "scouting")
-    shared_t1 = Path(str(store.get_target(tid_t1)["shared_folder"]))
-    shared_t1.mkdir(parents=True, exist_ok=True)
-    (shared_t1 / "surface-dossier.md").write_text("# Surface Dossier\n", encoding="utf-8")
-    seed_run(store, run_id="run_t1_broad", target_id=tid_t1, role="web_broad")
-    store.update_run_status("run_t1_broad", "done", ended=True)
-    for i in range(3):
-        rid = f"run_t1_err_{i}"
-        seed_run(store, run_id=rid, target_id=tid_t1, role="web_deep")
-        store.update_run_status(rid, "errored", ended=True)
-    orch_t1 = Orchestrator(store, ipc, config=tmp_cfg, follow_hq=False, notifier=lambda *a: None)
-    dispatch_web_target(orch_t1, tid_t1)
-    assert store.get_target(tid_t1)["status"] == "paused"
-
-    orch_t1.resume(tid_t1)
-    assert store.get_target(tid_t1)["status"] == "scouting"
-    dispatch_web_target(orch_t1, tid_t1)
-    assert store.get_target(tid_t1)["status"] == "scouting"
-    assert store.live_run(tid_t1, "web_deep") is not None
 
 
 def test_gone_410_breaker_saves_paused_from_status_lockout_and_notifies(

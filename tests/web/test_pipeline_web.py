@@ -299,13 +299,10 @@ def test_web_pipeline_routing_settled_ledger_filtering_lazy_dispatch_and_neon_id
             self.spawned.append((t_id, role))
             seed_run(store, run_id=f"run_auto_{role}", target_id=t_id, role=role)
 
-    tmp_cfg.web_variant = "template-1"
     orch = FakeOrch()
     dispatch_web_target(orch, tid)
     roles_spawned = [r for _, r in orch.spawned]
     assert "final_gate" in roles_spawned
-    assert "chainer" in roles_spawned
-    assert store.get_target(tid)["status"] == "chaining"
 
 
 def test_web_deep_draft_report_handoff_and_final_gate_approval(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -568,13 +565,9 @@ def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(
 
 
 def test_dispatch_web_target_respawns_after_errored_hunter_runs(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
-    """If Stage-1 hunters were hard-failed (`errored`, e.g. web_proxy_dead), resume must respawn them rather than marking target done."""
+    """If a solo web_deep hunter was hard-failed (`errored`, e.g. web_proxy_dead), dispatch must respawn it rather than marking target done."""
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
-    seed_run(store, run_id="run_c_done", target_id=tid, role="cartographer")
-    store.update_run_status("run_c_done", "done", ended=True)
-    seed_run(store, run_id="run_b_err", target_id=tid, role="web_broad")
-    store.update_run_status("run_b_err", "errored", ended=True)
     seed_run(store, run_id="run_d_err", target_id=tid, role="web_deep")
     store.update_run_status("run_d_err", "errored", ended=True)
 
@@ -593,9 +586,8 @@ def test_dispatch_web_target_respawns_after_errored_hunter_runs(store: HuntStore
     from hackbot.surfaces.web import pipeline as web_pipe
 
     orch = _FakeOrch()
-    dispatch_fn = getattr(web_pipe, "_dispatch_template1_web_target", web_pipe.dispatch_web_target)
-    dispatch_fn(orch, tid)
-    assert "web_broad" in orch.spawned and "web_deep" in orch.spawned
+    web_pipe.dispatch_web_target(orch, tid)
+    assert "web_deep" in orch.spawned
     assert store.get_target(tid)["status"] != "done"
 
 
@@ -655,87 +647,6 @@ def test_final_gate_hold_report_syncs_authoritative_cvss_and_clears_auto_submit_
     events = [json.loads(line) for line in tmp_cfg.events_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     ev_reasons = [e.get("reason") for e in events if e.get("kind") == "auto_submit_skipped"]
     assert "held_for_operator" in ev_reasons
-
-
-def test_template1_dispatch_rerun_launches_fresh_stage_runs_in_new_epoch(
-    store: HuntStore, tmp_cfg: HackbotConfig
-) -> None:
-    """Rerunning a `done` template-1 target in `hunt_epoch=2` launches fresh `cartographer`, `web_broad`,
-    `web_deep`, and `chainer` runs while keeping historical epoch 1 runs intact."""
-    from hackbot.runtime import hq
-    from hackbot.runtime.runner import Launcher
-    from hackbot.surfaces.web.pipeline import _dispatch_template1_web_target
-
-    tmp_cfg.web_variant = "template-1"
-    _prog, tid = seed_web_target(store)
-    shared = Path(str(store.get_target(tid)["shared_folder"]))
-    launcher = Launcher(store, None, tmp_cfg)
-
-    # Seed completed epoch 1 runs for every template-1 stage + parked primitives so chainer is eligible
-    for role in ("cartographer", "web_broad", "web_deep", "chainer"):
-        r, _ = launcher.new_run(tid, role, *getattr(tmp_cfg, role))
-        assert int(r["hunt_epoch"]) == 1
-        store.update_run_status(str(r["run_id"]), "done", ended=True)
-    (shared / "primitives.md").write_text(
-        "- VERIFIED(flow_p1) Primitive A\n- VERIFIED(flow_p2) Primitive B\n",
-        encoding="utf-8",
-    )
-    store.set_target_status(tid, "done")
-
-    # Rerun via HQ -> hunt_epoch=2
-    hq.set_hunting(store, tmp_cfg, tid, True)
-    assert store.get_target(tid)["status"] == "queued"
-    assert int(store.get_target(tid)["hunt_epoch"]) == 2
-    store.set_target_status(tid, "scouting")
-    (shared / "surface-dossier.md").unlink(missing_ok=True)
-
-    class _FakeOrch:
-        def __init__(self) -> None:
-            self.store = store
-            self.cfg = tmp_cfg
-            self.spawned: list[tuple[str, int]] = []
-            self.outbox: list[tuple[str, str, str]] = []
-
-        def new_run(self, t_id: str, role: str) -> Any:
-            run, _ = launcher.new_run(t_id, role, *getattr(tmp_cfg, role))
-            self.spawned.append((role, int(run["hunt_epoch"])))
-            return run
-
-        def idle(self, run: Any) -> bool:
-            del run
-            return True
-
-    orch = _FakeOrch()
-
-    # 1. No dossier yet -> spawns fresh cartographer in epoch 2
-    _dispatch_template1_web_target(orch, tid)
-    assert orch.spawned == [("cartographer", 2)]
-    carto = store.live_run(tid, "cartographer")
-    assert carto is not None
-    (shared / "surface-dossier.md").write_text("# Surface Dossier\n", encoding="utf-8")
-    store.update_run_status(str(carto["run_id"]), "done", ended=True)
-
-    # 2. Dossier ready & cartographer done -> spawns fresh web_broad & web_deep in epoch 2
-    _dispatch_template1_web_target(orch, tid)
-    assert ("web_broad", 2) in orch.spawned
-    assert ("web_deep", 2) in orch.spawned
-    for role in ("web_broad", "web_deep"):
-        live = store.live_run(tid, role)
-        assert live is not None and int(live["hunt_epoch"]) == 2
-        store.update_run_status(str(live["run_id"]), "done", ended=True)
-
-    # 3. Stage 1 drained with >= 2 primitives -> spawns fresh chainer in epoch 2
-    _dispatch_template1_web_target(orch, tid)
-    assert ("chainer", 2) in orch.spawned
-    chainer = store.live_run(tid, "chainer")
-    assert chainer is not None and int(chainer["hunt_epoch"]) == 2
-    store.update_run_status(str(chainer["run_id"]), "done", ended=True)
-
-    # 4. Chainer done -> target closes cleanly while all 4 epoch 1 runs remain preserved
-    _dispatch_template1_web_target(orch, tid)
-    assert store.get_target(tid)["status"] == "done"
-    assert len(store.list_runs(target_id=tid, hunt_epoch=1)) == 4
-    assert len(store.list_runs(target_id=tid, hunt_epoch=2)) == 4
 
 
 def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -> None:
