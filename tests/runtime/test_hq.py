@@ -1224,3 +1224,87 @@ def test_hq_refuses_mid_run_variant_switch_unless_resting_or_paused(store: HuntS
     target_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
     assert "can_switch" in target_luau and "disabled = active or not can_switch" in target_luau
 
+
+def test_hq_luau_every_polling_timers_register_cleanup() -> None:
+    import re
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    luau_files = sorted(p for p in plugin_dir.glob("*.luau") if p.name != "zeron.luau")
+    assert luau_files, "expected hq-plugin/*.luau files"
+
+    found_calls = 0
+    for path in luau_files:
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        assert lines and lines[0].strip() == "--!strict", f"{path.name} must start with --!strict"
+
+        for idx, line in enumerate(lines):
+            code = line.split("--", 1)[0]
+            if "zeron.every(" not in code:
+                continue
+            found_calls += 1
+            m = re.search(r"\blocal\s+(\w+)\s*=\s*zeron\.every\(", code)
+            assert m is not None, f"{path.name}:{idx + 1} must assign zeron.every() stop handle: {line!r}"
+            stop_var = m.group(1)
+
+            # Find enclosing ui.effect(function() ... end) block by matching indentation of ui.effect.
+            effect_idx = None
+            for j in range(idx, -1, -1):
+                if re.match(r"^\s*ui\.effect\(function\(\)", lines[j]):
+                    effect_idx = j
+                    break
+            assert effect_idx is not None, f"{path.name}:{idx + 1} zeron.every() must be inside ui.effect()"
+            indent = re.match(r"^(\s*)", lines[effect_idx]).group(1)
+            end_idx = None
+            for j in range(effect_idx + 1, len(lines)):
+                if lines[j] == f"{indent}end)":
+                    end_idx = j
+                    break
+            assert end_idx is not None, f"{path.name}:{effect_idx + 1} could not find closing end) for ui.effect()"
+            block = "\n".join(lines[effect_idx : end_idx + 1])
+            assert "ui.on_cleanup(" in block, f"{path.name}:{idx + 1} ui.effect() missing ui.on_cleanup()"
+            assert (
+                f"ui.on_cleanup({stop_var})" in block or f"{stop_var}()" in block
+            ), f"{path.name}:{idx + 1} ui.on_cleanup() does not invoke {stop_var}"
+
+    assert found_calls == 4, f"expected 4 zeron.every() calls across hq-plugin/*.luau, found {found_calls}"
+
+
+def test_hq_luau_presence_key_hash_and_refresh_queue_contracts() -> None:
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    init_luau = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    target_luau = (plugin_dir / "target.luau").read_text(encoding="utf-8")
+    finding_luau = (plugin_dir / "finding.luau").read_text(encoding="utf-8")
+    parts_luau = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
+
+    # parts.luau defines deterministic strict FNV-1a M.hash(s: string): number
+    assert "function M.hash(s: string): number" in parts_luau
+    assert "2166136261" in parts_luau and "16777619" in parts_luau and "string.byte(" in parts_luau
+
+    # init.luau queues overlapping refreshes with pending_reload + load_seq and guards log_view
+    assert "local pending_reload = false" in init_luau
+    assert "local load_seq = 0" in init_luau
+    assert "pending_reload = true" in init_luau
+    assert "if pending_reload then" in init_luau
+    log_view = init_luau[init_luau.index("local function log_view(): Node") :]
+    log_view = log_view[: log_view.index("return P.page(")]
+    assert "local alive = true" in log_view and "ui.on_cleanup(" in log_view and "if not alive then" in log_view
+
+    # target.luau and finding.luau guard async load() callbacks with alive + req_seq
+    for name, src in (("target.luau", target_luau), ("finding.luau", finding_luau)):
+        assert "local alive = true" in src, f"{name} missing alive guard"
+        assert "local req_seq = 0" in src, f"{name} missing req_seq guard"
+        assert "if not alive or seq ~= req_seq then" in src, f"{name} missing stale callback guard"
+
+    # finding.luau outer ui.presence key omits volatile r.filing.words and hashes markdown with P.hash
+    presence_start = finding_luau.rindex("ui.presence(function(): string")
+    presence_block = finding_luau[presence_start : finding_luau.index("end, function(kind: string): Node", presence_start)]
+    assert "r.filing.words" not in presence_block, "outer ui.presence key must not include volatile r.filing.words"
+    assert "#(r.markdown" not in presence_block, "outer ui.presence key must use P.hash instead of markdown byte length"
+    assert "P.hash(r.markdown or \"\")" in presence_block
+
+    # finding.luau foot() keeps stopped caption and interrupted retry check reactive via said()
+    assert "return `Auto-submit stopped: {said()}`" in finding_luau
+    assert 'string.find(said(), "Filing started and didn\'t finish", 1, true)' in finding_luau
+
+

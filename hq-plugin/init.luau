@@ -152,32 +152,44 @@ local data = ui.state("hackbot_hq.data", nil :: any)
 local err = ui.state("hackbot_hq.err", nil :: string?)
 local show_archived = ui.state("hackbot_hq.show_archived", false)
 local reading = false
+local pending_reload = false
+local load_seq = 0
 local function load()
 	if reading then
+		pending_reload = true
 		return
 	end
 	reading = true
+	load_seq += 1
+	local seq = load_seq
 	local args: { string } = if show_archived:peek() then { "hq", "show", "--include-archived" } else { "hq", "show" }
 	hb(args, function(d: any, why: string?)
 		reading = false
-		if d then
-			-- Neighbours never share a hue.
-			local last: string? = nil
-			for _, t in d.targets do
-				local h = hue_of(t.name)
-				if h == last then
-					h = HUES[(table.find(HUES, h) or 1) % #HUES + 1]
+		if seq == load_seq then
+			if d then
+				-- Neighbours never share a hue.
+				local last: string? = nil
+				for _, t in d.targets do
+					local h = hue_of(t.name)
+					if h == last then
+						h = HUES[(table.find(HUES, h) or 1) % #HUES + 1]
+					end
+					t.hue, last = h, h
 				end
-				t.hue, last = h, h
+				data:set(d)
 			end
-			data:set(d)
+			err:set(why)
 		end
-		err:set(why)
+		if pending_reload then
+			pending_reload = false
+			load()
+		end
 	end)
 end
 ui.effect(function()
 	ui.after(0, load)
-	zeron.every(IDLE, load)
+	local stop = zeron.every(IDLE, load)
+	ui.on_cleanup(stop)
 end)
 
 local HQ = ui.component(function(props: { page: any, panel: any? }): Node
@@ -190,7 +202,8 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 
 	ui.effect(function()
 		ui.after(0, load)
-		zeron.every(EVERY, load)
+		local stop = zeron.every(EVERY, load)
+		ui.on_cleanup(stop)
 	end)
 	ui.effect(function()
 		if changed:get() > 0 then
@@ -789,8 +802,18 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	local function log_view(): Node
 		local log = ui.use_state(nil :: any)
 		ui.effect(function()
+			local alive = true
+			ui.on_cleanup(function()
+				alive = false
+			end)
 			ui.after(0, function()
+				if not alive then
+					return
+				end
 				hb({ "hq", "log" }, function(d: any)
+					if not alive then
+						return
+					end
 					log:set(d or { events = {}, file = "" })
 				end)
 			end)

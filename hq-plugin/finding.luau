@@ -478,8 +478,18 @@ return function(zeron: any, hb: any, P: any): any
 		local ev_cache = ui.use_state({} :: { [string]: any })
 		local ev_loading = ui.use_state(nil :: string?)
 		local ev_err = ui.use_state({} :: { [string]: string })
+		local alive = true
+		local req_seq = 0
 		local function load()
+			if not alive then
+				return
+			end
+			req_seq += 1
+			local seq = req_seq
 			hb({ "hq", "finding", props.id }, function(data: any, why: string?)
+				if not alive or seq ~= req_seq then
+					return
+				end
 				if data then
 					d:set(data)
 				end
@@ -487,8 +497,13 @@ return function(zeron: any, hb: any, P: any): any
 			end)
 		end
 		ui.effect(function()
+			alive = true
 			ui.after(0, load)
-			zeron.every(15, load)
+			local stop = zeron.every(15, load)
+			ui.on_cleanup(function()
+				alive = false
+				stop()
+			end)
 		end)
 
 		local function act(args: { string }, after: (data: any) -> ())
@@ -1098,10 +1113,9 @@ return function(zeron: any, hb: any, P: any): any
 			local open = r.operator == "pending" or r.operator == "held" or r.operator == "captcha_paused"
 			local can_reopen = is_approved or r.operator == "dismissed"
 			local can_retry = not is_filed and r.operator ~= "dismissed" and r.operator ~= "captcha_paused" and is_stopped
-			local interrupted = is_stopped and string.find(r.filing.words or "", "Filing started and didn't finish", 1, true) ~= nil
 			local function said(): string
 				local now = d:get()
-				return if now and now.report then now.report.filing.words else ""
+				return if now and now.report and now.report.filing then (now.report.filing.words or "") else ""
 			end
 			local sa = if type(r.secret_audit) == "table" then r.secret_audit else nil
 			local blocked = sa ~= nil and not sa.clean
@@ -1270,6 +1284,7 @@ return function(zeron: any, hb: any, P: any): any
 					size = "sm",
 					busy = is_busy("retry-filing"),
 					on_click = function()
+						local interrupted = is_stopped and string.find(said(), "Filing started and didn't finish", 1, true) ~= nil
 						if interrupted then
 							asking:set(false)
 							filing:set(false)
@@ -1351,7 +1366,17 @@ return function(zeron: any, hb: any, P: any): any
 						gap = "$space.2",
 						items = "center",
 						P.glyph("info-circle", P.STUCK),
-						ui.text { `Auto-submit stopped: {r.filing.words}`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = P.STUCK, wrap = true, grow = 1, min_w = 0 },
+						ui.text {
+							function(): string
+								return `Auto-submit stopped: {said()}`
+							end,
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = P.STUCK,
+							wrap = true,
+							grow = 1,
+							min_w = 0,
+						},
 					}
 					else ui.show(function(): boolean
 						return said() ~= ""
@@ -1506,7 +1531,7 @@ return function(zeron: any, hb: any, P: any): any
 				if f then
 					local r = f.report
 					local sa_key = if r and type(r.secret_audit) == "table" then `{r.secret_audit.clean}|{r.secret_audit.issue_count}` else ""
-					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.url or ""}|{r.split}|{r.filing.state}|{r.filing.words or ""}|{r.title or ""}|{#(r.markdown or "")}|{if r.neon then r.neon.verdict else ""}|{sa_key}` else ""}`
+					return `{f.status}|{#f.verdicts}|{if r then `{r.operator}|{r.url or ""}|{r.split}|{r.filing.state}|{r.title or ""}|{P.hash(r.markdown or "")}|{if r.neon then r.neon.verdict else ""}|{sa_key}` else ""}`
 				end
 				return if err:get() then "failed" else "loading"
 			end, function(kind: string): Node

@@ -96,8 +96,18 @@ return function(zeron: any, hb: any, P: any): any
 			policy_text:set(tostring(data.policy_text or ""))
 			settings_synced:set(true)
 		end
+		local alive = true
+		local req_seq = 0
 		local function load()
+			if not alive then
+				return
+			end
+			req_seq += 1
+			local seq = req_seq
 			hb({ "hq", "target", props.id }, function(data: any, why: string?)
+				if not alive or seq ~= req_seq then
+					return
+				end
 				if data then
 					d:set(data)
 					if not settings_synced:peek() then
@@ -118,8 +128,13 @@ return function(zeron: any, hb: any, P: any): any
 			end)
 		end
 		ui.effect(function()
+			alive = true
 			ui.after(0, load)
-			zeron.every(10, load)
+			local stop = zeron.every(10, load)
+			ui.on_cleanup(function()
+				alive = false
+				stop()
+			end)
 		end)
 		local function act(args: { string }, said: (string | ((data: any) -> string?))?, opts: { stdin: string?, timeout: number? }?, after: ((data: any) -> ())?)
 			if busy:peek() then
