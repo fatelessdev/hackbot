@@ -116,7 +116,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
     # 1. Path-scoped inclusions and host-only vs path-scoped exclusions
     scope_paths = {
         "include": ["https://app.example.com/api/v1", "portal.example.com/v2/*"],
-        "exclude": ["billing.example.com", "https://app.example.com/api/v1/admin"],
+        "exclude": ["billing.example.com", "https://whole.example.com/", "https://app.example.com/api/v1/admin"],
         "blocked_paths": [],
     }
     checker = ScopeChecker(scope_paths, compute_scope_hash(scope_paths), anti_ai_status="allowed")
@@ -124,6 +124,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
     assert not checker.check_host("").allowed
     assert not checker.check_host("   ").allowed
     assert not checker.check_host("127.0.0.1").allowed
+    assert not checker.check_host("::1").allowed
     assert not checker.check_host("10.0.0.5").allowed
 
     # Path-scoped include allows host CONNECT, then check_url enforces paths
@@ -137,6 +138,7 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
 
     # Host-only exclusion rejects CONNECT immediately; path-scoped exclusion allows CONNECT and blocks in check_url
     assert not checker.check_host("billing.example.com").allowed
+    assert not checker.check_host("whole.example.com").allowed
     assert checker.check_host("app.example.com").allowed
     assert not checker.check_url("https://app.example.com/api/v1/admin").allowed
     assert not checker.check_url("https://app.example.com/api/v1/admin/users").allowed
@@ -190,8 +192,6 @@ def test_scope_checker_check_host_and_split_blocklists() -> None:
         for meta_host in ("169.254.169.254", "metadata.google.internal", "metadata.goog"):
             assert not meta_checker.check_host(meta_host).allowed
             assert not meta_checker.check_url(f"http://{meta_host}/latest/meta-data/").allowed
-
-
 
 
 def test_port_qualified_exclusions_fail_closed_on_every_port() -> None:

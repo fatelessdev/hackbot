@@ -581,15 +581,19 @@ class WebSurfaceDriver:
         if role_opts.get("allow_live_web_tools") is False:
             # Strict 0-RPS offline analyst (e.g., Var 06 web_broad): keep offline even in proxy mode.
             sandbox["allowNetwork"] = False
+            sandbox.pop("proxySocketPath", None)
             sandbox.pop("proxyUrl", None)
             sandbox.pop("proxyCaFile", None)
-        elif sandbox.get("allowNetwork") and sandbox.get("proxyUrl"):
+            sandbox.pop("proxyNoProxy", None)
+        elif sandbox.get("proxySocketPath"):
             eff_rps = cfg.effective_host_rps(float(prog["max_rps"]) if prog else cfg.max_rps_per_host)
             text += (
                 "\n\n---\n"
-                "## Native Web Network via Local Transparent Scope Proxy\n"
-                "- `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
-                "are **automatically exported** in every shell command (`--share-net`, `$HOME` secrets hidden). "
+                "## Native Web Network via Kernel-Enforced Local Scope Proxy\n"
+                "- Your sandbox runs in an **unshared network namespace** (`--unshare-all`, no `--share-net`, `$HOME` secrets hidden) "
+                "bridged strictly over a bind-mounted `AF_UNIX` socket to `WebScopeProxy`. "
+                "`HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, and `HB_PROXY_URL` "
+                "are **automatically exported** in every shell command pointing to the in-sandbox loopback bridge. "
                 "Run native `curl`, `python3` (`httpx`/`requests`/`websockets`), or `agent-browser --proxy \"$HB_PROXY_URL\"` directly.\n"
                 "- **Multi-actor sessions (works inside your sandbox):** Register as many distinct named test accounts as needed via "
                 "`hb session import <actor> --from-flow <flow_id>` or `hb session set <actor> --cookies-stdin` (e.g. `user_a`, `user_b`, `user_c`, `staff`, `org_b`; keeping raw cookies off argv), verify via `hb session check`, "
@@ -597,7 +601,8 @@ class WebSurfaceDriver:
                 "The proxy keeps zero shared cookie jar and binds strictly the chosen actor's credentials.\n"
                 f"- The proxy transparently enforces scope/redirects/SSRF, `<= {eff_rps:g} RPS/host` + WAF cooldowns, "
                 "program safe-harbor headers, and stamps `X-HB-Flow-Id: flow_...` on every response (accepted directly as `proof_flows` by `hb verdict`).\n"
-                "- **Never bypass the proxy** (never unset proxy env vars, pass proxy-bypass flags, or open direct socket/TLS connections such as `openssl`): if the proxy refuses connections, report the failure immediately and stop.\n"
+                "- **Direct egress is kernel-blocked** (`ENETUNREACH`/`ECONNREFUSED` for any socket bypassing the proxy, including raw TCP/UDP/DNS/TLS): "
+                "if the proxy refuses connections, report the failure immediately and stop.\n"
             )
 
         attach_stop_hook = (
@@ -721,6 +726,8 @@ class WebSurfaceDriver:
 
         with contextlib.suppress(OSError, ValueError):
             pjson.unlink(missing_ok=True)
+        with contextlib.suppress(OSError, ValueError):
+            proxy_mod.proxy_socket_path(orch.cfg, target_id).unlink(missing_ok=True)
         orch.store.append_event(
             "web_proxy_dead",
             {
@@ -749,6 +756,10 @@ class WebSurfaceDriver:
             if not proxy.is_alive():
                 await self._hard_fail_dead_proxy(orch, target_id, proxy.url, "server not serving")
                 return False
+            ok, reason = await proxy_mod.probe_proxy_socket(str(proxy.socket_path))
+            if not ok:
+                await self._hard_fail_dead_proxy(orch, target_id, proxy.url, reason)
+                return False
             ok, reason = await proxy_mod.probe_proxy_url(proxy.url)
             if not ok:
                 await self._hard_fail_dead_proxy(orch, target_id, proxy.url, reason)
@@ -762,16 +773,22 @@ class WebSurfaceDriver:
         ]
         pjson = proxy_mod.proxy_state_path(orch.cfg, target_id)
         stale_url = "(missing)"
+        stale_sock = ""
         if pjson.is_file() and not pjson.is_symlink():
             try:
                 pdata = json.loads(pjson.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(pdata, dict) and pdata.get("proxy_url"):
-                    stale_url = str(pdata["proxy_url"])
+                if isinstance(pdata, dict):
+                    if pdata.get("proxy_url"):
+                        stale_url = str(pdata["proxy_url"])
+                    if pdata.get("proxy_socket"):
+                        stale_sock = str(pdata["proxy_socket"])
             except Exception:
                 stale_url = "(corrupt proxy state)"
         if live_net_runs:
-            ok, reason = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
-            if not ok:
+            ok_url, reason_url = (await proxy_mod.probe_proxy_url(stale_url)) if stale_url.startswith("http") else (False, "missing proxy state")
+            ok_sock, reason_sock = (await proxy_mod.probe_proxy_socket(stale_sock)) if stale_sock else (False, "missing proxy_socket")
+            if not ok_url or not ok_sock:
+                reason = reason_url if not ok_url else reason_sock
                 await self._hard_fail_dead_proxy(
                     orch, target_id, stale_url, f"proxy dead while {len(live_net_runs)} live run(s) active: {reason}"
                 )
@@ -1275,9 +1292,10 @@ class WebSurfaceDriver:
         if t is None:
             raise KeyError(f"target {target_id} not found")
         out = run_sandbox(cfg, store, target_id, hunter=False)
-        # Web proxy architecture: retire `--unshare-net` airgap for live web roles so agents can run native
-        # curl/python3/httpx/websockets/agent-browser while bwrap still hides operator $HOME secrets and routes
-        # traffic through Hackbot's local transparent Scope/Rate/Header/Flow Proxy (host-owned `<var_dir>/proxies/<target_id>.json`).
+        # Kernel-enforced proxy-only networking: keep `--unshare-all` (allowNetwork=False) for all web roles
+        # and route live web traffic exclusively through a bind-mounted host-owned AF_UNIX socket (`proxySocketPath`,
+        # configured in host-owned `<var_dir>/proxies/<target_id>.json`) bridged to a local loopback listener
+        # inside the unshared network namespace.
         out.pop("hostsFile", None)
         live_web_role = role in ("cartographer", "web_broad", "web_deep", "verifier", "chainer")
         if live_web_role:
@@ -1288,7 +1306,7 @@ class WebSurfaceDriver:
             ) or {}
             if opts.get("allow_live_web_tools") is False:
                 live_web_role = False
-        out["allowNetwork"] = bool(live_web_role)
+        out["allowNetwork"] = False
         out["surface"] = "web"
         out["socketPath"] = str(cfg.gateway_socket_path)
         shared_dir = self._shared_dir(cfg, t, target_id)
@@ -1297,9 +1315,11 @@ class WebSurfaceDriver:
         raw_proxy_url = ""
         if live_web_role:
             from hackbot.surfaces.web.proxy import (
+                probe_proxy_socket_sync,
                 probe_proxy_url_sync,
                 proxy_state_path,
                 validate_proxy_ca_bundle,
+                validate_proxy_socket,
                 validate_proxy_url,
             )
 
@@ -1315,9 +1335,14 @@ class WebSurfaceDriver:
                         validated_ca: Path | None = None
                         if pdata.get("ca_bundle"):
                             validated_ca = validate_proxy_ca_bundle(cfg, str(pdata["ca_bundle"]))
+                        validated_sock: Path | None = None
+                        if pdata.get("proxy_socket"):
+                            validated_sock = validate_proxy_socket(cfg, target_id, str(pdata["proxy_socket"]))
                     except ValueError as exc:
                         proxy_invalid_reason = str(exc)
                     else:
+                        if validated_sock is not None:
+                            out["proxySocketPath"] = str(validated_sock)
                         raw_proxy_url = raw_url
                         if run_id and "://" in raw_url and "@" not in raw_url:
                             scheme, rest = raw_url.split("://", 1)
@@ -1332,11 +1357,15 @@ class WebSurfaceDriver:
                 else:
                     proxy_invalid_reason = f"corrupt or empty proxy state file: {pjson}"
         if live_web_role and getattr(cfg, "web_proxy_enabled", False):
-            # Fail closed: never launch a live-network web sandbox without a live, reachable scope proxy
-            # (NO silent direct-egress fallback).
-            if not raw_proxy_url:
+            # Fail closed: never launch a live web sandbox without a live, reachable scope proxy
+            # (NO silent direct-egress or TCP-only fallback).
+            proxy_socket = str(out.get("proxySocketPath") or "").strip()
+            if not raw_proxy_url or not proxy_socket:
                 detail = f" ({proxy_invalid_reason})" if proxy_invalid_reason else ""
-                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state for target {target_id}{detail} (refusing direct egress)")
+                raise RuntimeError(f"web_proxy_dead: missing or invalid live proxy state/socket for target {target_id}{detail} (refusing direct egress)")
+            alive, reason = probe_proxy_socket_sync(proxy_socket)
+            if not alive:
+                raise RuntimeError(f"web_proxy_dead: scope proxy socket {proxy_socket} for target {target_id} is not reachable ({reason})")
             alive, reason = probe_proxy_url_sync(raw_proxy_url)
             if not alive:
                 raise RuntimeError(f"web_proxy_dead: scope proxy {raw_proxy_url} for target {target_id} is not reachable ({reason})")

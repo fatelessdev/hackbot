@@ -267,6 +267,59 @@ def validate_proxy_ca_bundle(cfg: "HackbotConfig", ca_bundle: str | Path) -> Pat
     return resolved
 
 
+def validate_proxy_socket(cfg: "HackbotConfig", target_id: str, socket_path: str | Path) -> Path:
+    """Verify socket_path is not a symlink and matches the expected host-owned proxy socket path."""
+    raw = str(socket_path or "").strip()
+    if not raw:
+        raise ValueError("missing proxy socket path")
+    sock_path = Path(raw)
+    if sock_path.is_symlink():
+        raise ValueError(f"proxy socket must not be a symlink: {sock_path}")
+    expected = proxy_socket_path(cfg, target_id)
+    if sock_path.parent.resolve() != expected.parent.resolve() or sock_path.name != expected.name:
+        raise ValueError(f"proxy socket {sock_path} does not match expected host socket {expected}")
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return expected
+    except OSError as exc:
+        raise ValueError(f"proxy socket is not accessible: {sock_path} ({exc})") from exc
+    if not stat.S_ISSOCK(st.st_mode):
+        raise ValueError(f"proxy socket is not a UNIX socket: {sock_path}")
+    return expected
+
+
+def probe_proxy_socket_sync(socket_path: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """Synchronously verify the local scope proxy AF_UNIX listener is accepting connections."""
+    sp = (socket_path or "").strip()
+    if not sp:
+        return False, "empty proxy_socket"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout_s)
+        sock.connect(sp)
+        return True, "ok"
+    except OSError as exc:
+        return False, f"{sp} unreachable ({exc})"
+    finally:
+        sock.close()
+
+
+async def probe_proxy_socket(socket_path: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
+    """Asynchronously verify the local scope proxy AF_UNIX listener is accepting connections."""
+    sp = (socket_path or "").strip()
+    if not sp:
+        return False, "empty proxy_socket"
+    try:
+        _r, writer = await asyncio.wait_for(asyncio.open_unix_connection(sp), timeout=timeout_s)
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        return True, "ok"
+    except Exception as exc:
+        return False, f"{sp} unreachable ({exc})"
+
+
 def probe_proxy_url_sync(proxy_url: str, *, timeout_s: float = 1.5) -> tuple[bool, str]:
     """Synchronously verify the local scope proxy TCP listener is accepting connections."""
     try:
@@ -667,6 +720,21 @@ def proxy_state_path(cfg: "HackbotConfig", target_id: str) -> Path:
     return proxy_state_dir(cfg) / f"{tid}.json"
 
 
+def proxy_socket_path(cfg: "HackbotConfig", target_id: str) -> Path:
+    """Per-target host-owned AF_UNIX proxy socket path (defaults to ``<var_dir>/proxies/<target_id>.sock``).
+
+    Linux enforces a 108-byte ``sun_path`` limit for ``AF_UNIX`` sockets; if the host path
+    exceeds 104 UTF-8 bytes (e.g., deep temp paths in tests), fall back to a deterministic short
+    socket path under ``tempfile.gettempdir()``.
+    """
+    tid = _validate_target_id_segment(target_id, label="proxy socket")
+    candidate = proxy_state_dir(cfg) / f"{tid}.sock"
+    if len(str(candidate).encode("utf-8")) <= 104:
+        return candidate
+    digest = sha256_text(str(candidate.resolve()))[:16]
+    return Path(tempfile.gettempdir()) / f"hb-proxy-{digest}.sock"
+
+
 def proxy_control_dir(cfg: "HackbotConfig") -> Path:
     return cfg.var_dir / "run"
 
@@ -862,6 +930,7 @@ class WebScopeProxy:
         self._path_baselines: dict[tuple[str, str, str, str, str], tuple[set[str], set[str]]] = {}
         self.ca = ProxyCA(proxy_ca_dir(cfg))
         self._server: asyncio.AbstractServer | None = None
+        self._unix_server: asyncio.AbstractServer | None = None
         self._active_writers: set[asyncio.StreamWriter] = set()
         self._ctl_server: asyncio.AbstractServer | None = None
         self._ctl_token: str = ""
@@ -869,15 +938,19 @@ class WebScopeProxy:
         self._ctl_token_path: Path = proxy_control_token_path(cfg, target_id)
         self._client: httpx.AsyncClient | None = None
         self.port: int = port
+        self.socket_path: Path = proxy_socket_path(cfg, target_id)
         self._last_error: str | None = None
         self._stopped_at: str | None = None
 
     def is_alive(self) -> bool:
-        """True only while the proxy's asyncio TCP server is actively bound and serving."""
+        """True only while both TCP and AF_UNIX proxy servers are actively bound and serving."""
         return (
             self._server is not None
             and self._server.is_serving()
             and bool(self._server.sockets)
+            and self._unix_server is not None
+            and self._unix_server.is_serving()
+            and bool(self._unix_server.sockets)
             and self._client is not None
             and not self._client.is_closed
         )
@@ -964,17 +1037,23 @@ class WebScopeProxy:
         except Exception:
             ctl_sock.close()
             raise
-        # Persist proxy metadata exclusively in host-owned `<var_dir>/proxies/<target_id>.json` (0o700 dir)
+        # Persist proxy metadata and AF_UNIX socket exclusively in host-owned `<var_dir>/proxies/` (0o700 dir)
         # and point `ca_bundle` at the host-owned CA bundle (`0o644`) outside all agent `writableRoots`.
         state_dir = proxy_state_dir(self.cfg)
         state_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(state_dir, 0o700)
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            self.socket_path.unlink(missing_ok=True)
+        self._unix_server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
         state_file = proxy_state_path(self.cfg, self.target_id)
         upstream_summary = self.upstream_transport.safe_summary()
         info = {
             "ok": True,
             "target_id": self.target_id,
             "proxy_url": self.url,
+            "proxy_socket": str(self.socket_path),
             "control_socket": str(self.control_socket_path),
             "pid": os.getpid(),
             "ca_cert": str(self.ca.cert_path),
@@ -993,6 +1072,7 @@ class WebScopeProxy:
             {
                 "target_id": self.target_id,
                 "proxy_url": self.url,
+                "proxy_socket": str(self.socket_path),
                 "control_socket": str(self.control_socket_path),
                 "pid": os.getpid(),
                 "program_max_rps": self.program_max_rps,
@@ -1016,9 +1096,10 @@ class WebScopeProxy:
                 {"target_id": self.target_id, "upstream_transport": upstream_summary},
             )
         log.info(
-            "web_proxy_started target=%s url=%s ctl=%s pid=%d upstream_proxy=%s",
+            "web_proxy_started target=%s url=%s socket=%s ctl=%s pid=%d upstream_proxy=%s",
             self.target_id,
             self.url,
+            self.socket_path,
             self.control_socket_path,
             os.getpid(),
             upstream_summary["upstream_proxy"],
@@ -1026,7 +1107,7 @@ class WebScopeProxy:
         return info
 
     async def stop(self) -> None:
-        was_running = self._server is not None or self._ctl_server is not None
+        was_running = self._server is not None or self._unix_server is not None or self._ctl_server is not None
         self._stopped_at = utc_now_iso()
         if self._ctl_server is not None:
             self._ctl_server.close()
@@ -1039,9 +1120,15 @@ class WebScopeProxy:
                     w.close()
             await self._server.wait_closed()
             self._server = None
+        if self._unix_server is not None:
+            self._unix_server.close()
+            await self._unix_server.wait_closed()
+            self._unix_server = None
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+        with contextlib.suppress(OSError):
+            self.socket_path.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             self.control_socket_path.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
@@ -1050,7 +1137,7 @@ class WebScopeProxy:
             proxy_state_path(self.cfg, self.target_id).unlink(missing_ok=True)
         self.ca.cleanup()
         if was_running:
-            log.info("web_proxy_stopped target=%s url=%s", self.target_id, self.url)
+            log.info("web_proxy_stopped target=%s url=%s socket=%s", self.target_id, self.url, self.socket_path)
 
     def _maybe_reload_program_config(self, *, force: bool = False) -> bool:
         """Hot-reload scope, required headers, max_rps, and anti_ai_status from SQLite on a 2s TTL.
@@ -2661,12 +2748,17 @@ class WebScopeProxy:
             )
             await writer.drain()
             return
-        host, sep, port_str = target.rpartition(":")
-        if not sep:
-            host, port = target, 443
-        else:
-            host = host.strip("[]")
+        if target.startswith("["):
+            host, _, rest = target[1:].partition("]")
+            port_str = rest[1:] if rest.startswith(":") else ""
             port = int(port_str) if port_str.isdigit() else 443
+        else:
+            host, sep, port_str = target.rpartition(":")
+            if not sep:
+                host, port = target, 443
+            else:
+                host = host.strip("[]")
+                port = int(port_str) if port_str.isdigit() else 443
         self._maybe_reload_program_config()
         host_fmt = f"[{host}]" if ":" in host else host
         probe_url = f"https://{host_fmt}:{port}/" if port != 443 else f"https://{host_fmt}/"

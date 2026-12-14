@@ -299,27 +299,34 @@ def test_real_curl_and_httpx_through_transparent_web_proxy(tmp_path: Path) -> No
                 assert len(obs_after) > obs_before
                 assert any(h["path"] == "/api/from-chromium" and h["headers"].get("x-yeswehack") == "researcher-proxy" for h in up["in_hits"])
 
-            # 8. WebSurfaceDriver.role_sandbox() exposes allowNetwork=True + proxyUrl/proxyCaFile for live roles
+            # 8. WebSurfaceDriver.role_sandbox() exposes allowNetwork=False + proxySocketPath/proxyUrl/proxyCaFile for live roles
             from hackbot.surfaces.web.proxy import proxy_state_path
 
             drv = driver_for("web")
             sb_deep = drv.role_sandbox(cfg, store, tid, "web_deep")
-            assert sb_deep["allowNetwork"] is True
+            assert sb_deep["allowNetwork"] is False
+            assert sb_deep["proxySocketPath"] == str(proxy.socket_path)
             assert sb_deep["proxyUrl"] == proxy.url
+            assert proxy.socket_path.is_socket()
+            assert (os.stat(proxy.socket_path).st_mode & 0o777) == 0o600
             shared_dir = Path(str(store.get_target(tid)["shared_folder"]))
             assert sb_deep["proxyCaFile"] == str(proxy.ca_bundle.resolve())
             assert proxy_state_path(cfg, tid).is_file()
+            pdata = json.loads(proxy_state_path(cfg, tid).read_text(encoding="utf-8"))
+            assert pdata["proxy_socket"] == str(proxy.socket_path)
             assert not (shared_dir / "proxy.json").exists()
             assert not (shared_dir / "proxy-ca-bundle.pem").exists()
             assert not (shared_dir / "proxy.env").exists()
             assert "hostsFile" not in sb_deep
             sb_fg = drv.role_sandbox(cfg, store, tid, "final_gate", run_id="run_fg_proxy")
             assert sb_fg["allowNetwork"] is False
+            assert "proxySocketPath" not in sb_fg
             assert "proxyUrl" not in sb_fg
             assert sb_fg["readOnlyRoots"] == []
             assert sb_fg["writableRoots"] == [str(cfg.work_dir / tid / "notes" / "final_gate" / "run_fg_proxy")]
         finally:
             _stop_proxy_thread(loop, th, holder)
+        assert not proxy.socket_path.exists()
     finally:
         store.close()
         up["http_srv"].shutdown()
@@ -820,6 +827,220 @@ def test_proxy_decodes_zstd_gzip_and_strips_unsupported_accept_encoding(tmp_path
     finally:
         store.close()
         srv.shutdown()
+
+
+def test_path_scoped_https_connect_precheck_and_post_mitm_enforcement(tmp_path: Path) -> None:
+    """Path-scoped HTTPS targets pass CONNECT host pre-check and enforce exact paths post-MITM,
+    while whole-host exclusions and blocklisted hosts reject CONNECT with HTTP 403 before TLS MITM."""
+    import socket as _socket
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        https_base = up["https_url"]
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="path-scoped-https",
+            platform="yeswehack",
+            urls=[f"{https_base}/api/v1"],
+            excludes=[f"{https_base}/api/v1/admin"],
+            headers={"X-YesWeHack": "path-scoped"},
+        )["target"]
+
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            tls_ctx = ssl.create_default_context(cafile=str(proxy.ca_bundle))
+            with httpx.Client(proxy=proxy.url, verify=tls_ctx, timeout=10.0) as client:
+                # 1. In-scope path passes CONNECT + TLS MITM and hits upstream with X-HB-Flow-Id
+                r_ok = client.get(f"{https_base}/api/v1/users")
+                assert r_ok.status_code == 200
+                assert r_ok.headers.get("x-hb-flow-id", "").startswith("flow_")
+                assert r_ok.json()["path"] == "/api/v1/users"
+
+                # 2. Root path, sibling path, excluded subpath, and self-lockout path return 403 without hitting upstream
+                hits_before = len(up["in_hits"])
+                for blocked_path in ("/", "/other", "/api/v1/admin", "/logout"):
+                    r_blk = client.get(f"{https_base}{blocked_path}")
+                    assert r_blk.status_code == 403, f"expected 403 for {blocked_path}, got {r_blk.status_code}"
+                    assert "scope_denied" in r_blk.text
+                assert len(up["in_hits"]) == hits_before
+
+            # 3. Raw CONNECT to third-party blocklisted host is rejected with 403 before TLS MITM
+            with _socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as s:
+                s.sendall(b"CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n")
+                resp_raw = s.recv(4096).decode("iso-8859-1", errors="replace")
+            assert resp_raw.startswith("HTTP/1.1 403 Forbidden")
+            assert "hardcoded CDN/cloud/SSO blocklist hit" in resp_raw
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+
+        # 4. Whole-host exclusion rejects CONNECT with HTTP 403 before TLS MITM
+        added_ex = hq.add_web_target(
+            store,
+            cfg,
+            handle="whole-host-exclude",
+            platform="yeswehack",
+            urls=["https://example.com/api/v1"],
+            excludes=["example.com"],
+        )
+        tid_ex = added_ex["target"]
+        store.conn.execute("UPDATE programs SET anti_ai_status='allowed' WHERE program_id=?", (added_ex["program"],))
+        store.conn.commit()
+        proxy_ex = WebScopeProxy(store, cfg, tid_ex, port=0, allow_local_fixture_scope=False)
+        loop2, th2, holder2 = _run_proxy_in_thread(proxy_ex)
+        try:
+            with _socket.create_connection(("127.0.0.1", proxy_ex.port), timeout=5.0) as s:
+                s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                resp_raw = s.recv(4096).decode("iso-8859-1", errors="replace")
+            assert resp_raw.startswith("HTTP/1.1 403 Forbidden")
+            assert "explicit program exclusion matched" in resp_raw
+        finally:
+            _stop_proxy_thread(loop2, th2, holder2)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        up["up_ca"].cleanup()
+
+
+def test_unshared_netns_af_unix_proxy_bridge_blocks_direct_egress_and_proxies_native_clients(tmp_path: Path) -> None:
+    """Real Linux unshared network namespace (`unshare -Urn`) running the loopback TCP-to-UNIX bridge:
+    1. Direct TCP to host loopback, metadata IP `169.254.169.254`, external IP, and UDP DNS fail in the kernel
+       with `ECONNREFUSED` or `ENETUNREACH` when `HTTP_PROXY` is unset.
+    2. Native `curl` (HTTP & HTTPS MITM without `-k`) and `python3` (`httpx`) succeed through the in-sandbox
+       loopback bridge to `WebScopeProxy.socket_path` and persist `X-HB-Flow-Id` in SQLite `observations`.
+    """
+    import shutil
+    import sys
+    import pytest
+    from hackbot.gateway.proxy_bridge import BRIDGE_INLINE_SCRIPT
+
+    unshare_bin = shutil.which("unshare")
+    if not unshare_bin:
+        pytest.skip("unshare binary unavailable")
+    probe = subprocess.run([unshare_bin, "-Urn", "true"], capture_output=True, text=True, timeout=5, check=False)
+    if probe.returncode != 0:
+        pytest.skip(f"unprivileged user+net namespace unavailable: {probe.stderr.strip()}")
+
+    up = _start_upstream_servers(tmp_path)
+    cfg = _make_cfg(tmp_path)
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        tid = hq.add_web_target(
+            store,
+            cfg,
+            handle="netns-bridge-lab",
+            platform="yeswehack",
+            urls=[up["http_url"], f"{up['https_url']}/api/v1"],
+            excludes=[f"{up['https_url']}/api/v1/admin"],
+            headers={"X-YesWeHack": "netns-bridge"},
+        )["target"]
+
+        proxy = WebScopeProxy(
+            store,
+            cfg,
+            tid,
+            port=0,
+            allow_local_fixture_scope=True,
+            upstream_transport=UpstreamTransportConfig(upstream_verify_tls=False),
+        )
+        loop, th, holder = _run_proxy_in_thread(proxy)
+        try:
+            http_port = int(up["http_url"].rsplit(":", 1)[1])
+            inner_script = (
+                "import errno, json, os, socket, ssl, subprocess, sys, httpx\n"
+                f"http_port = {http_port}\n"
+                f"http_url = {up['http_url']!r}\n"
+                f"https_url = {up['https_url']!r}\n"
+                f"ca_file = {str(proxy.ca_bundle)!r}\n"
+                "# 1. Direct TCP to host loopback port fails with ECONNREFUSED\n"
+                "try:\n"
+                "    socket.create_connection(('127.0.0.1', http_port), timeout=2)\n"
+                "    raise AssertionError('host loopback unexpectedly reachable')\n"
+                "except OSError as e:\n"
+                "    assert e.errno in (errno.ECONNREFUSED, errno.ENETUNREACH), e\n"
+                "# 2. Direct TCP to metadata IP and external IP fails with ENETUNREACH\n"
+                "for ip, p in (('169.254.169.254', 80), ('1.1.1.1', 443)):\n"
+                "    try:\n"
+                "        socket.create_connection((ip, p), timeout=2)\n"
+                "        raise AssertionError(f'{ip}:{p} unexpectedly reachable')\n"
+                "    except OSError as e:\n"
+                "        assert e.errno in (errno.ENETUNREACH, errno.ECONNREFUSED), e\n"
+                "# 3. Direct UDP DNS fails with ENETUNREACH\n"
+                "u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "try:\n"
+                "    u.sendto(b'dns', ('8.8.8.8', 53))\n"
+                "    raise AssertionError('UDP 8.8.8.8 unexpectedly succeeded')\n"
+                "except OSError as e:\n"
+                "    assert e.errno in (errno.ENETUNREACH, errno.ECONNREFUSED), e\n"
+                "finally:\n"
+                "    u.close()\n"
+                "# 4. Native curl HTTP & HTTPS MITM succeed via exported HTTP_PROXY/HTTPS_PROXY/HB_PROXY_URL\n"
+                "assert os.environ['HTTP_PROXY'].startswith('http://127.0.0.1:')\n"
+                "assert os.environ['HTTPS_PROXY'] == os.environ['HTTP_PROXY']\n"
+                "assert os.environ['HB_PROXY_URL'] == os.environ['HTTP_PROXY']\n"
+                "curl_env = {**os.environ, 'NO_PROXY': '', 'no_proxy': '', 'CURL_CA_BUNDLE': ca_file, 'SSL_CERT_FILE': ca_file}\n"
+                "c_http = subprocess.run(['curl', '-sS', '-i', f'{http_url}/via-netns-curl'], env=curl_env, capture_output=True, text=True, timeout=10)\n"
+                "assert c_http.returncode == 0, c_http.stderr\n"
+                "assert 'x-hb-flow-id:' in c_http.stdout.lower()\n"
+                "c_https = subprocess.run(['curl', '-sS', '-i', f'{https_url}/api/v1/from-netns-curl'], env=curl_env, capture_output=True, text=True, timeout=10)\n"
+                "assert c_https.returncode == 0, c_https.stderr\n"
+                "assert 'x-hb-flow-id:' in c_https.stdout.lower()\n"
+                "assert 'netns-bridge' in c_https.stdout\n"
+                "# 5. Native python3 httpx over HTTPS MITM allows in-scope path and blocks out-of-scope path\n"
+                "tls_ctx = ssl.create_default_context(cafile=ca_file)\n"
+                "with httpx.Client(proxy=os.environ['HB_PROXY_URL'], verify=tls_ctx, timeout=10.0) as client:\n"
+                "    r1 = client.get(f'{https_url}/api/v1/from-netns-httpx')\n"
+                "    assert r1.status_code == 200\n"
+                "    fid = r1.headers.get('x-hb-flow-id', '')\n"
+                "    assert fid.startswith('flow_')\n"
+                "    r2 = client.get(f'{https_url}/api/v1/admin')\n"
+                "    assert r2.status_code == 403\n"
+                "print(json.dumps({'ok': True, 'flow_id': fid}))\n"
+            )
+            proc = subprocess.run(
+                [
+                    unshare_bin,
+                    "-Urn",
+                    sys.executable,
+                    "-c",
+                    BRIDGE_INLINE_SCRIPT,
+                    str(proxy.socket_path),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    inner_script,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+            res = json.loads(proc.stdout.strip().splitlines()[-1])
+            assert res["ok"] is True
+            obs = store.get_observation(res["flow_id"])
+            assert obs is not None and obs["target_id"] == tid
+        finally:
+            _stop_proxy_thread(loop, th, holder)
+    finally:
+        store.close()
+        up["http_srv"].shutdown()
+        up["https_srv"].shutdown()
+        up["oos_srv"].shutdown()
+        if "up_ca" in up:
+            up["up_ca"].cleanup()
 
 
 def test_proxy_waf_freeze_persists_to_sqlite_inserts_fact_notifies_discord_and_blocks_gateway(tmp_path: Path) -> None:
@@ -1423,7 +1644,7 @@ def test_realtime_signals_har_parsing_and_micro_skill_recommendation(tmp_path: P
 
 
 def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) -> None:
-    """Proxy state and CA bundle live in host-owned dirs outside hunter writableRoots,
+    """Proxy state, AF_UNIX socket, and CA bundle live in host-owned dirs outside hunter writableRoots,
     forged `<shared>/proxy.json` is ignored, and non-loopback URLs / outside or symlinked CA paths are rejected."""
     import stat
 
@@ -1459,15 +1680,18 @@ def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) 
                 assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
                 assert stat.S_IMODE(proxy.ca_bundle.stat().st_mode) == 0o644
                 assert info["ca_bundle"] == str(proxy.ca_bundle)
+                assert info["proxy_socket"] == str(proxy.socket_path)
                 assert not (shared_dir / "proxy.json").exists()
+                assert not (shared_dir / "proxy.sock").exists()
                 assert not (shared_dir / "proxy-ca-bundle.pem").exists()
 
                 drv = WebSurfaceDriver()
-                # Confirm proxy state file and CA bundle are outside all hunter writableRoots
+                # Confirm proxy state file, AF_UNIX socket, and CA bundle are outside all hunter writableRoots
                 for hunter_role in ("cartographer", "web_broad", "web_deep"):
                     hunter_sb = drv.role_sandbox(cfg, store, tid, hunter_role)
                     wroots = [Path(str(r)).resolve() for r in hunter_sb["writableRoots"]]
                     assert not any(state_file.resolve().is_relative_to(wr) for wr in wroots)
+                    assert not any(proxy.socket_path.resolve().is_relative_to(wr) for wr in wroots)
                     assert not any(proxy.ca_bundle.resolve().is_relative_to(wr) for wr in wroots)
 
                 # Overwrite <shared>/proxy.json with decoy loopback URL and outside host file path
@@ -1484,6 +1708,7 @@ def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) 
                 for role in ("verifier", "chainer", "web_deep"):
                     sb = drv.role_sandbox(cfg, store, tid, role)
                     assert sb["proxyUrl"] == info["proxy_url"]
+                    assert sb["proxySocketPath"] == info["proxy_socket"]
                     assert sb["proxyCaFile"] == str(proxy.ca_bundle.resolve())
                     assert sb["proxyCaFile"] != str(outside_canary)
 
@@ -1522,23 +1747,34 @@ def test_proxy_state_host_owned_and_validates_url_and_ca_bundle(tmp_path: Path) 
                 with pytest.raises(ValueError):
                     validate_proxy_ca_bundle(cfg, sym_in)
 
-                # Tampered host state with non-loopback URL or outside/symlinked CA is rejected
+                # Tampered host state with non-loopback URL, outside/symlinked CA, or missing proxy_socket is rejected
                 for bad_payload in (
-                    {"proxy_url": "http://192.0.2.1:8080", "ca_bundle": str(proxy.ca_bundle)},
-                    {"proxy_url": info["proxy_url"], "ca_bundle": str(outside_canary)},
-                    {"proxy_url": info["proxy_url"], "ca_bundle": str(sym_out)},
+                    {"proxy_url": "http://192.0.2.1:8080", "proxy_socket": info["proxy_socket"], "ca_bundle": str(proxy.ca_bundle)},
+                    {"proxy_url": info["proxy_url"], "proxy_socket": info["proxy_socket"], "ca_bundle": str(outside_canary)},
+                    {"proxy_url": info["proxy_url"], "proxy_socket": info["proxy_socket"], "ca_bundle": str(sym_out)},
+                    {"proxy_url": info["proxy_url"], "proxy_socket": str(shared_dir / "proxy.sock"), "ca_bundle": str(proxy.ca_bundle)},
                 ):
                     state_file.write_text(json.dumps(bad_payload), encoding="utf-8")
                     cfg.web_proxy_enabled = False
                     sb_soft = drv.role_sandbox(cfg, store, tid, "verifier")
                     assert "proxyUrl" not in sb_soft
+                    assert "proxySocketPath" not in sb_soft
                     assert "proxyCaFile" not in sb_soft
                     cfg.web_proxy_enabled = True
                     with pytest.raises(RuntimeError, match="web_proxy_dead"):
                         drv.role_sandbox(cfg, store, tid, "verifier")
+                # Missing proxy_socket must fail closed when web_proxy_enabled=True (zero fallback)
+                state_file.write_text(
+                    json.dumps({"proxy_url": info["proxy_url"], "ca_bundle": str(proxy.ca_bundle)}),
+                    encoding="utf-8",
+                )
+                cfg.web_proxy_enabled = True
+                with pytest.raises(RuntimeError, match="web_proxy_dead"):
+                    drv.role_sandbox(cfg, store, tid, "verifier")
             finally:
                 await proxy.stop()
             assert not proxy_state_path(cfg, tid).exists()
+            assert not proxy.socket_path.exists()
 
         asyncio.run(_run())
     finally:

@@ -443,7 +443,7 @@ def test_final_gate_receives_assigned_candidate_on_turn_one_without_proxy_networ
         assert "## Assigned Candidate" in prompt, harness
         assert f"candidate {cid}" in prompt, harness
         assert f"report-{cid}.md" in prompt, harness
-        assert "Native Web Network via Local Transparent Scope Proxy" not in prompt, harness
+        assert "Native Web Network via" not in prompt, harness
 
 
 def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
@@ -452,18 +452,20 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
 
     _prog, tid = seed_web_target(store)
     driver_for("web").prepare(tmp_cfg, store, tid)
-    from hackbot.surfaces.web.proxy import proxy_ca_dir, proxy_state_path
+    from hackbot.surfaces.web.proxy import proxy_ca_dir, proxy_socket_path, proxy_state_path
 
     ca_dir = proxy_ca_dir(tmp_cfg)
     ca_dir.mkdir(parents=True, exist_ok=True)
     ca_bundle = ca_dir / "ca-bundle.pem"
     ca_bundle.write_text("DUMMY CA", encoding="utf-8")
+    sock_path = str(proxy_socket_path(tmp_cfg, tid))
     pstate = proxy_state_path(tmp_cfg, tid)
     pstate.parent.mkdir(parents=True, exist_ok=True)
     pstate.write_text(
         json.dumps(
             {
                 "proxy_url": "http://127.0.0.1:18080",
+                "proxy_socket": sock_path,
                 "ca_bundle": str(ca_bundle),
                 "allow_local_fixture_scope": True,
             }
@@ -472,10 +474,12 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
     )
 
     seen_ds: list[dict[str, Any]] = []
+    seen_prompts: list[str] = []
 
     class _FakeIpc:
-        async def create_chat(self, _proj, _cwd, _harness, _model, _r, _prompt, **kw):
+        async def create_chat(self, _proj, _cwd, _harness, _model, _r, prompt, **kw):
             seen_ds.append(dict(kw.get("droid_session") or {}))
+            seen_prompts.append(prompt)
             return {"chatId": "chat_v8_proxy"}
 
         async def list_sessions(self):
@@ -487,12 +491,15 @@ def test_launcher_sends_v8_proxy_sandbox_fields_by_default(store: HuntStore, tmp
 
     assert len(seen_ds) == 1
     sb = seen_ds[0]["hbSandbox"]
-    assert sb["allowNetwork"] is True
+    assert sb["allowNetwork"] is False
+    assert sb["proxySocketPath"] == sock_path
     assert sb["proxyUrl"].startswith(f"http://{run['run_id']}:")
     assert sb["proxyUrl"].endswith("@127.0.0.1:18080")
     assert sb["proxyCaFile"] == str(ca_bundle.resolve())
     assert sb["proxyNoProxy"] == ""
     assert sb["surface"] == "web"
+    assert "unshared network namespace" in seen_prompts[0]
+    assert "(`--share-net`" not in seen_prompts[0]
 
 
 def test_web_pointer_envelope_omits_nonexistent_work_path_and_empty_target_path(

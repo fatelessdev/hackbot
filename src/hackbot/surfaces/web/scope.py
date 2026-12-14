@@ -413,7 +413,7 @@ class ScopeChecker:
                 f"anti_ai_denied: program anti_ai_status={self.anti_ai_status!r} is not eligible for active testing (run `hb hq verify-policy`)",
                 self.anti_ai_status,
             )
-        h = host.strip().lower().strip("[]")
+        h = (host or "").strip().strip("[]").lower().rstrip(".")
         if not h:
             return ScopeDecision(False, "missing hostname")
 
