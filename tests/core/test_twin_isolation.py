@@ -105,7 +105,7 @@ def test_twin_key_sanitizes_program_id_and_ignores_shared_code_family(
     pid_a, pid_b, _, _, _ = _seed_shared_family_programs(store, tmp_cfg)
 
     assert SCHEMA_VERSION == 10
-    assert TWIN_KINDS == ("routes", "graphql_ops", "flags", "sinks", "hosts")
+    assert TWIN_KINDS == ("routes", "graphql_ops", "flags", "sinks", "hosts", "js_urls")
 
     # shared_code_family remains descriptive program metadata
     assert store.get_program(pid_a)["shared_code_family"] == "corp-monorepo"
@@ -131,30 +131,33 @@ def test_cross_program_twin_isolation_across_all_nine_consumers(
 ) -> None:
     pid_a, pid_b, _tid_a, tid_b, tid_b_code = _seed_shared_family_programs(store, tmp_cfg)
 
-    # Write all five TWIN_KINDS for Program A
+    # Write all six TWIN_KINDS for Program A
     alpha_hosts = ["secret-a.alpha.example", "internal-a.alpha.example"]
     alpha_routes = ["/alpha-only-page", "/api/v1/alpha-secret"]
     alpha_gql = ["mutation AlphaSecretTransfer"]
     alpha_flags = ["alpha_dark_launch_flag"]
     alpha_sinks = ["dangerouslySetInnerHTML@alpha-chunk.js"]
+    alpha_js_urls = ["https://secret-a.alpha.example/static/alpha-chunk.js"]
 
     store.write_twin_sidecar(pid_a, "hosts", alpha_hosts)
     store.write_twin_sidecar(pid_a, "routes", alpha_routes)
     store.write_twin_sidecar(pid_a, "graphql_ops", alpha_gql)
     store.write_twin_sidecar(pid_a, "flags", alpha_flags)
     store.write_twin_sidecar(pid_a, "sinks", alpha_sinks)
+    store.write_twin_sidecar(pid_a, "js_urls", alpha_js_urls)
 
     # Verify files exist strictly under var/twins/<pid_a>/ and NOT under family/handle/pid_b
     assert (tmp_cfg.twins_dir / store.twin_key(pid_a) / "hosts.txt").is_file()
+    assert (tmp_cfg.twins_dir / store.twin_key(pid_a) / "js_urls.txt").is_file()
     assert not (tmp_cfg.twins_dir / "corp-monorepo").exists()
     assert not (tmp_cfg.twins_dir / "shared-corp").exists()
     assert not (tmp_cfg.twins_dir / store.twin_key(pid_b)).exists()
 
-    alpha_markers = alpha_hosts + alpha_routes + alpha_gql + alpha_flags + alpha_sinks
+    alpha_markers = alpha_hosts + alpha_routes + alpha_gql + alpha_flags + alpha_sinks + alpha_js_urls
 
     # 1. compile_target_brief
     brief_b = "\n".join(store.compile_target_brief(tid_b))
-    assert f"TWIN ({store.twin_key(pid_b)}): routes=0, graphql_ops=0, flags=0, sinks=0, hosts=0" in brief_b
+    assert f"TWIN ({store.twin_key(pid_b)}): routes=0, graphql_ops=0, flags=0, sinks=0, hosts=0, js_urls=0" in brief_b
     for marker in alpha_markers:
         assert marker not in brief_b
 

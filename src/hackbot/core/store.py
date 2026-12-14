@@ -31,7 +31,7 @@ from hackbot.core.paths import droid_session_slug_dir, find_droid_session_file
 from hackbot.core.redact import redact_text, scan_secret_leaks
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
-TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
+TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts", "js_urls")
 SCHEMA_VERSION = 10
 ENV_REPORT_KINDS: tuple[str, ...] = ("auth_broken", "tool_missing", "proxy_error", "target_down", "other")
 ENV_REPORT_STATUSES: tuple[str, ...] = ("open", "resolved", "dismissed")
