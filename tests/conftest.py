@@ -8,7 +8,7 @@ from typing import Iterator
 import pytest
 from _pytest.tmpdir import TempPathFactory
 
-from hackbot.core.config import HackbotConfig, set_config
+from hackbot.core.config import HackbotConfig, get_config, set_config
 from hackbot.core.models import Program, Target
 from hackbot.core.store import HuntStore
 from hackbot.core.util import compute_scope_hash, utc_now_iso
@@ -64,11 +64,12 @@ def _isolated_default_config(tmp_path_factory: pytest.TempPathFactory) -> Iterat
 def tmp_cfg(tmp_path: Path) -> Iterator[HackbotConfig]:
     cfg = _cfg_in(tmp_path)
     cfg.ensure_dirs()
+    prev = get_config()
     set_config(cfg)
     try:
         yield cfg
     finally:
-        set_config(None)
+        set_config(prev)
 
 
 @pytest.fixture()
