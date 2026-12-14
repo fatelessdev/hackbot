@@ -445,3 +445,286 @@ def test_minified_vendor_runtimes_cannot_flood_dossier_or_attack_targets(tmp_pat
     for expected in ("**[cspt]**", "**[postmessage_receiver]**", "**[angular_bypass_security]**", "**[vue_v_html]**", "**[svelte_at_html]**"):
         assert expected in attack_targets, f"First-party lead {expected} starved out of attack-targets.md"
 
+
+def test_js_mirror_auto_discovers_http_parameterized_urls_and_mixed_case_content_type(tmp_path: Path) -> None:
+    from hackbot.core.flows import write_flow_gz
+    from hackbot.core.models import Observation
+    from hackbot.core.util import canonical_path_shape
+    from tests.seed import seed_run
+
+    requested_paths: list[str] = []
+    num_path = "/assets/12345/app.js?v=2"
+    uuid_path = "/bundles/550e8400-e29b-41d4-a716-446655440000/chunk.mjs"
+    hex_ct_path = "/cdn/0123456789abcdef0123456789abcdef/loader"
+
+    class _JsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            requested_paths.append(self.path)
+            if self.path == num_path:
+                body = b"console.log('num-js');\n"
+                ct = "application/javascript"
+            elif self.path == uuid_path:
+                body = b"export const ok = true;\n"
+                ct = "text/javascript"
+            elif self.path == hex_ct_path:
+                body = b"window.__LOADER = 1;\n"
+                ct = "Application/JavaScript; charset=utf-8"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _JsHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        cfg, store, _shared = _seed_target(tmp_path, base, tid="tgt_js_auto", pid="prg_js_auto")
+        now = utc_now_iso()
+
+        # 1. Numeric segment + HTTP scheme + query string
+        f1 = cfg.flows_dir / "flow_num.json.gz"
+        write_flow_gz(f1, {"url": base + num_path, "method": "GET", "status": 200})
+        store.insert_observation(
+            Observation(
+                flow_id="flow_num",
+                target_id="tgt_js_auto",
+                actor_profile="user_a",
+                method="GET",
+                host=f"127.0.0.1:{port}",
+                path_shape=canonical_path_shape(num_path),
+                status=200,
+                content_type="application/javascript",
+                body_len=24,
+                body_hash="h_num",
+                scope_status="in_scope",
+                flow_file_ref=str(f1),
+                ts=now,
+            )
+        )
+        # 2. UUID segment + .mjs
+        f2 = cfg.flows_dir / "flow_uuid.json.gz"
+        write_flow_gz(f2, {"url": base + uuid_path, "method": "GET", "status": 200})
+        store.insert_observation(
+            Observation(
+                flow_id="flow_uuid",
+                target_id="tgt_js_auto",
+                actor_profile="user_a",
+                method="GET",
+                host=f"127.0.0.1:{port}",
+                path_shape=canonical_path_shape(uuid_path),
+                status=200,
+                content_type="text/javascript",
+                body_len=24,
+                body_hash="h_uuid",
+                scope_status="in_scope",
+                flow_file_ref=str(f2),
+                ts=now,
+            )
+        )
+        # 3. Hex segment + mixed-case Content-Type without .js extension
+        f3 = cfg.flows_dir / "flow_hex.json.gz"
+        write_flow_gz(f3, {"url": base + hex_ct_path, "method": "GET", "status": 200})
+        store.insert_observation(
+            Observation(
+                flow_id="flow_hex",
+                target_id="tgt_js_auto",
+                actor_profile="user_a",
+                method="GET",
+                host=f"127.0.0.1:{port}",
+                path_shape=canonical_path_shape(hex_ct_path),
+                status=200,
+                content_type="Application/JavaScript; charset=utf-8",
+                body_len=24,
+                body_hash="h_hex",
+                scope_status="in_scope",
+                flow_file_ref=str(f3),
+                ts=now,
+            )
+        )
+        # 4. Missing/corrupt flow_file_ref with PATH_PLACEHOLDERS must be skipped without crashing or 404ing
+        corrupt_flow = cfg.flows_dir / "flow_corrupt.json.gz"
+        corrupt_flow.write_bytes(b"not-valid-gzip-or-json")
+        store.insert_observation(
+            Observation(
+                flow_id="flow_missing_placeholder",
+                target_id="tgt_js_auto",
+                actor_profile="user_a",
+                method="GET",
+                host=f"127.0.0.1:{port}",
+                path_shape="/assets/:num/ghost.js",
+                status=200,
+                content_type="application/javascript",
+                body_len=10,
+                body_hash="h_corrupt",
+                scope_status="in_scope",
+                flow_file_ref=str(corrupt_flow),
+                ts=now,
+            )
+        )
+
+        tok = seed_run(store, run_id="run_js_auto", target_id="tgt_js_auto", role="web_deep")
+        gw = GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
+        try:
+            res = gw.handle_rpc({"token": tok, "op": "js_mirror", "actor": "user_a"})
+            assert res["ok"] is True
+            assert res["count"] == 3
+            mirrored_urls = {m["url"] for m in res["mirrored"]}
+            assert mirrored_urls == {base + num_path, base + uuid_path, base + hex_ct_path}
+            assert not any(":num" in p or ":uuid" in p or ":hex" in p for p in requested_paths)
+        finally:
+            gw.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_crawl_persists_js_urls_sidecar_for_js_mirror_auto_discovery(tmp_path: Path) -> None:
+    from tests.seed import seed_run
+
+    class _CrawlJsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/":
+                body = (
+                    "<html><head>"
+                    '<script src="/static/9988/portal.js?rev=7"></script>'
+                    "</head><body><h1>Portal</h1></body></html>"
+                ).encode("utf-8")
+                ct = "text/html"
+            elif self.path == "/static/9988/portal.js?rev=7":
+                body = b'fetch("/api/v2/portal/secret");\n'
+                ct = "application/javascript"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CrawlJsHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        cfg, store, shared = _seed_target(tmp_path, base, tid="tgt_crawl_js", pid="prg_crawl_js")
+        tok = seed_run(store, run_id="run_crawl_js", target_id="tgt_crawl_js", role="web_deep")
+        gw = GatewayHandler(store, config=cfg, allow_local_fixture_scope=True)
+        try:
+            crawl_res = gw.handle_rpc({"token": tok, "op": "crawl", "actor": "user_a", "url": base + "/"})
+            assert crawl_res["ok"] is True
+            expected_js = f"{base}/static/9988/portal.js?rev=7"
+            assert expected_js in store.read_twin_sidecar("prg_crawl_js", "js_urls")
+
+            # js_mirror without explicit url/urls must pick up the crawled script URL from the js_urls sidecar
+            mir = gw.handle_rpc({"token": tok, "op": "js_mirror", "actor": "user_a"})
+            assert mir["ok"] is True
+            assert mir["count"] == 1
+            assert mir["mirrored"][0]["url"] == expected_js
+            assert Path(mir["mirrored"][0]["file"]).is_file()
+            assert (shared / "js").is_dir()
+        finally:
+            gw.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_js_extract_diff_prev_computes_incremental_changes(tmp_path: Path, monkeypatch: Any) -> None:
+    import asyncio
+
+    from hackbot.surfaces.web import js_intel
+    from tests.seed import seed_run
+
+    cfg, store, shared = _seed_target(tmp_path, "https://diff.example.test", tid="tgt_diff", pid="prg_diff")
+    cfg.ast_grep_bin = "/nonexistent/ast-grep"
+    cfg.wasm_decompile_bin = "/nonexistent/wasm-decompile"
+    cfg.wakaru_bin = "/nonexistent/wakaru"
+    cfg.jsluice_bin = _dummy_bin(tmp_path, "jsluice")
+    cfg.bwrap_bin = _dummy_bin(tmp_path, "bwrap")
+
+    js_dir = shared / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    (js_dir / "v1.js").write_text(
+        'fetch(`/api/v1/orders/${orderId}`);\n'
+        'const Q1 = `query GetOrder { order { id } }`;\n',
+        encoding="utf-8",
+    )
+
+    secret_stage = {"stage": 1}
+
+    async def fake_async_runner(wrapped: list[str], env: dict[str, str], timeout_s: float) -> hostexec.ProcResult:
+        sep = wrapped.index("--")
+        inner = wrapped[sep + 1 :]
+        if inner[0] == cfg.jsluice_bin and inner[1] == "urls":
+            if secret_stage["stage"] == 1:
+                return hostexec.ProcResult(0, b'{"url":"/api/v1/orders"}\n', b"")
+            return hostexec.ProcResult(0, b'{"url":"/api/v1/orders"}\n{"url":"/api/v2/admin/export"}\n', b"")
+        if inner[0] == cfg.jsluice_bin and inner[1] == "secrets":
+            if secret_stage["stage"] == 1:
+                return hostexec.ProcResult(0, b'{"kind":"stripe_key","filename":"v1.js"}\n', b"")
+            return hostexec.ProcResult(
+                0,
+                b'{"kind":"stripe_key","filename":"v1.js"}\n{"kind":"aws_access_key","filename":"v2.js"}\n',
+                b"",
+            )
+        return hostexec.ProcResult(0, b"", b"")
+
+    tok = seed_run(store, run_id="run_diff", target_id="tgt_diff", role="web_deep")
+    run_row = store.get_run("run_diff")
+    assert run_row is not None
+    gw = GatewayHandler(store, config=cfg)
+    monkeypatch.setattr(gw, "subprocess_runner", fake_async_runner)
+    try:
+        # 1. First run with diff_prev=True and no prior evidence-index.json -> all items are newly added
+        first = asyncio.run(js_intel.extract_async(gw, dict(run_row), {"path": None, "diff_prev": True}))
+        assert first["ok"] is True
+        assert "diff" in first
+        assert "/api/v1/orders" in first["diff"]["routes"]
+        assert "query GetOrder" in first["diff"]["graphql_ops"]
+        assert any(tag.startswith("cspt@v1.js") for tag in first["diff"]["sink_tags"])
+        assert first["diff"]["secrets"] == [{"kind": "stripe_key", "file": "v1.js"}]
+
+        # 2. Repeat run with no changes -> empty diff
+        repeat = asyncio.run(js_intel.extract_async(gw, dict(run_row), {"path": None, "diff_prev": True}))
+        assert repeat["ok"] is True
+        assert repeat["diff"] == {"routes": [], "graphql_ops": [], "sink_tags": [], "secrets": []}
+
+        # 3. Add a new bundle with new route, GraphQL op, sink, and secret -> only newly added items in diff
+        secret_stage["stage"] = 2
+        (js_dir / "v2.js").write_text(
+            'const M2 = `mutation ExportAdminData { exportAdminData { url } }`;\n'
+            'obj.__proto__.admin = true;\n',
+            encoding="utf-8",
+        )
+        second = asyncio.run(js_intel.extract_async(gw, dict(run_row), {"path": None, "diff_prev": True}))
+        assert second["ok"] is True
+        assert second["diff"]["routes"] == ["/api/v2/admin/export"]
+        assert second["diff"]["graphql_ops"] == ["mutation ExportAdminData"]
+        assert any(tag.startswith("prototype_pollution@v2.js") for tag in second["diff"]["sink_tags"])
+        assert not any("v1.js" in tag for tag in second["diff"]["sink_tags"])
+        assert second["diff"]["secrets"] == [{"kind": "aws_access_key", "file": "v2.js"}]
+
+        # 4. diff_prev=False omits the diff key
+        no_diff = gw.handle_rpc({"token": tok, "op": "js_extract", "path": None, "diff_prev": False})
+        assert no_diff["ok"] is True
+        assert "diff" not in no_diff
+    finally:
+        gw.close()
+
+
