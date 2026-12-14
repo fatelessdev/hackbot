@@ -13,7 +13,7 @@ import pytest
 from hackbot import cli as hb
 from hackbot.core.config import HackbotConfig
 from hackbot.core.export import export_reports, load_export_records, render_sarif
-from hackbot.core.redact import redact_text
+from hackbot.core.redact import is_sensitive_key, redact_data, redact_headers, redact_text, scan_secret_leaks
 from hackbot.core.report_lint import lint_report_text
 from hackbot.core.store import HuntStore
 from tests.conftest import make_program, make_target
@@ -414,3 +414,161 @@ def test_host_status_enriches_reports_with_severity_cvss_and_cwe(store: HuntStor
     assert by_cwe["CWE-502"]["cvss_vector"] == "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
     assert by_cwe["CWE-639"]["severity"] == "medium"
     assert by_cwe["CWE-639"]["cvss_vector"] == "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+
+
+def test_redact_and_scan_escaped_json_and_embedded_quotes() -> None:
+    escaped_bearer = "bearer_escaped_tok_987654321"
+    escaped_api_key = "rapid_secret_escaped_11223344"
+    embedded_quote_secret = r'part1\"quoted\"part2_secret'
+    raw = (
+        r'{"payload": "{\"authorization\":\"Bearer ' + escaped_bearer + r'\",\"api_key\":\"' + escaped_api_key + r'\",\"status_code\":\"200\"}"}'
+        "\n"
+        r'{"api_key": "' + embedded_quote_secret + r'", "primary_key": "user_id_12345"}'
+    )
+
+    audit = scan_secret_leaks(raw)
+    assert audit["clean"] is False
+    kinds = {i["kind"] for i in audit["issues"]}
+    assert "json_secret" in kinds
+    serialized = json.dumps(audit)
+    assert escaped_bearer not in serialized
+    assert escaped_api_key not in serialized
+    assert "part1" not in serialized and "part2_secret" not in serialized
+
+    cleaned = redact_text(raw)
+    assert escaped_bearer not in cleaned
+    assert escaped_api_key not in cleaned
+    assert "part1" not in cleaned and "part2_secret" not in cleaned
+    # Surrounding JSON escape quotes and benign fields are preserved
+    assert r'\"authorization\":\"[REDACTED]\"' in cleaned
+    assert r'\"api_key\":\"[REDACTED]\"' in cleaned
+    assert r'\"status_code\":\"200\"' in cleaned
+    assert '"api_key": "[REDACTED]"' in cleaned
+    assert '"primary_key": "user_id_12345"' in cleaned
+    # Idempotency and clean re-scan
+    assert redact_text(cleaned) == cleaned
+    recheck = scan_secret_leaks(cleaned)
+    assert recheck["clean"] is True, recheck["issues"]
+
+
+def test_redact_and_scan_custom_x_key_headers_and_benign_keys() -> None:
+    for sensitive in ("x-rapidapi-key", "X-Vendor-Key", "x-custom-service-key", "x-key", "x_partner_key"):
+        assert is_sensitive_key(sensitive) is True, sensitive
+    for benign in ("primary_key", "foreign_key", "sort_key", "cache_key", "status_code", "x-cache-key", "x-sort-key"):
+        assert is_sensitive_key(benign) is False, benign
+
+    rapid_val = "rapidapi_live_secret_99887766"
+    vendor_val = "vendor_live_secret_55443322"
+    raw_text = (
+        f"X-RapidAPI-Key: {rapid_val}\n"
+        f"X-Vendor-Key: {vendor_val}\n"
+        "X-Cache-Key: /api/v1/items\n"
+    )
+    audit = scan_secret_leaks(raw_text)
+    assert audit["clean"] is False
+    assert any(i["kind"] == "auth_header" for i in audit["issues"])
+    assert rapid_val not in json.dumps(audit)
+    assert vendor_val not in json.dumps(audit)
+
+    cleaned = redact_text(raw_text)
+    assert rapid_val not in cleaned
+    assert vendor_val not in cleaned
+    assert "X-RapidAPI-Key: [REDACTED]" in cleaned
+    assert "X-Vendor-Key: [REDACTED]" in cleaned
+    assert "X-Cache-Key: /api/v1/items" in cleaned
+    assert redact_text(cleaned) == cleaned
+    assert scan_secret_leaks(cleaned)["clean"] is True
+
+    # Structured redaction via redact_headers() and redact_data()
+    hdrs = redact_headers(
+        {
+            "X-RapidAPI-Key": rapid_val,
+            "X-Vendor-Key": vendor_val,
+            "X-Cache-Key": "/api/v1/items",
+        }
+    )
+    assert hdrs["X-RapidAPI-Key"] == "[REDACTED]"
+    assert hdrs["X-Vendor-Key"] == "[REDACTED]"
+    assert hdrs["X-Cache-Key"] == "/api/v1/items"
+
+    data = redact_data(
+        {
+            "x-rapidapi-key": rapid_val,
+            "primary_key": "usr_42",
+            "status_code": 200,
+            "headers": {"x-vendor-key": vendor_val},
+        }
+    )
+    assert data["x-rapidapi-key"] == "[REDACTED]"
+    assert data["primary_key"] == "usr_42"
+    assert data["status_code"] == 200
+    assert data["headers"]["x-vendor-key"] == "[REDACTED]"
+
+
+def test_redact_and_scan_apikey_aws4_and_escaped_crlf_headers() -> None:
+    apikey_secret = "ak_live_custom_scheme_secret_778899"
+    aws_sig = "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024"
+    aws_cred = "AKIAIOSFODNN7EXAMPLE/20261214/us-east-1/s3/aws4_request"
+    digest_resp = "6629fae49393a05397450978507c4ef1"
+    cookie_val = "sess_live_escaped_crlf_998877"
+    rapid_val = "rapid_escaped_crlf_secret_665544"
+    raw_auth = "opaque_raw_auth_token_1234567890"
+
+    escaped_http = (
+        r"GET /v1/data HTTP/1.1\r\n"
+        r"Host: api.example.com\r\n"
+        f"Authorization: ApiKey {apikey_secret}" + r"\r\n"
+        f"Authorization: AWS4-HMAC-SHA256 Credential={aws_cred}, SignedHeaders=host;x-amz-date, Signature={aws_sig}" + r"\r\n"
+        f'Authorization: Digest username="alice", realm="api", response="{digest_resp}"' + r"\r\n"
+        f"Authorization: {raw_auth}" + r"\r\n"
+        f"X-RapidAPI-Key: {rapid_val}" + r"\r\n"
+        f"Cookie: sid={cookie_val}; theme=dark" + r"\r\n"
+        r"Accept: application/json\r\n"
+    )
+
+    audit = scan_secret_leaks(escaped_http)
+    assert audit["clean"] is False
+    kinds = {i["kind"] for i in audit["issues"]}
+    assert {"raw_bearer", "auth_header", "raw_cookie"} <= kinds
+    serialized = json.dumps(audit)
+    for leaked in (apikey_secret, aws_sig, digest_resp, cookie_val, rapid_val, raw_auth):
+        assert leaked not in serialized
+
+    cleaned = redact_text(escaped_http)
+    for leaked in (apikey_secret, aws_sig, digest_resp, cookie_val, rapid_val, raw_auth):
+        assert leaked not in cleaned
+
+    # Subsequent headers and escaped \r\n delimiters are preserved intact
+    assert r"Host: api.example.com\r\n" in cleaned
+    assert r"Authorization: ApiKey [REDACTED]\r\n" in cleaned
+    assert r"Authorization: AWS4-HMAC-SHA256 [REDACTED]\r\n" in cleaned
+    assert r"Authorization: Digest [REDACTED]\r\n" in cleaned
+    assert r"Authorization: [REDACTED]\r\n" in cleaned
+    assert r"X-RapidAPI-Key: [REDACTED]\r\n" in cleaned
+    assert r"Cookie: sid=[REDACTED]; theme=[REDACTED]\r\n" in cleaned
+    assert r"Accept: application/json\r\n" in cleaned
+
+    # Idempotency and clean re-scan
+    assert redact_text(cleaned) == cleaned
+    recheck = scan_secret_leaks(cleaned)
+    assert recheck["clean"] is True, recheck["issues"]
+
+
+def test_store_active_session_secrets_extracts_x_rapidapi_key(store: HuntStore) -> None:
+    _prog, tid = seed_web_target(store)
+    rapid_secret = "rapidapi_session_secret_value_12345"
+    store.save_session(
+        tid,
+        "vendor_user",
+        headers={
+            "X-RapidAPI-Key": rapid_secret,
+            "X-Cache-Key": "cache_key_should_not_extract_12345",
+            "Content-Type": "application/json",
+        },
+    )
+    secrets = store.active_session_secrets(tid)
+    assert rapid_secret in secrets
+    assert "cache_key_should_not_extract_12345" not in secrets
+    assert redact_text(f"Leaked bare key: {rapid_secret}", extra_secrets=secrets) == "Leaked bare key: [REDACTED]"
+    assert scan_secret_leaks(f"Leaked bare key: {rapid_secret}", extra_secrets=secrets)["clean"] is False
+
