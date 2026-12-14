@@ -211,9 +211,9 @@ def test_wave_fact_isolation_across_cli_gateway_and_briefs(tmp_path: Path) -> No
     cfg = _cfg(tmp_path)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
-        assert SCHEMA_VERSION == 9
+        assert SCHEMA_VERSION == 10
         uv = store.conn.execute("PRAGMA user_version").fetchone()[0]
-        assert int(uv) == 9
+        assert int(uv) == 10
 
         tid, prog_id, _shared = _seed_web_target(store, cfg, "relay-fact-iso")
         now = utc_now_iso()

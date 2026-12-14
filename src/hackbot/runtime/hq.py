@@ -350,6 +350,7 @@ _EVENTS = {
     "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
     "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
     "anti_ai_policy_prohibited": ("danger-triangle", "Paused: program policy now prohibits AI"),
+    "env_report_created": ("danger-triangle", "Environment failure reported"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
