@@ -867,12 +867,15 @@ def test_hq_evidence_caps_response_payload_size_and_finding_uses_settings_group_
 
 
 def test_hq_plugin_renders_stale_poll_error_banner_and_reads_stdout_json() -> None:
-    plugin_path = Path(__file__).resolve().parents[2] / "hq-plugin" / "init.luau"
-    src = plugin_path.read_text(encoding="utf-8")
+    plugin_dir = Path(__file__).resolve().parents[2] / "hq-plugin"
+    src = (plugin_dir / "init.luau").read_text(encoding="utf-8")
+    parts_src = (plugin_dir / "parts.luau").read_text(encoding="utf-8")
 
-    # Root view renders a Banner when both data and err are non-nil (stale reading on background poll failure)
-    assert "data:get() ~= nil and err:get() ~= nil" in src
-    assert "Showing last reading" in src
+    # Root view renders shared P.stale_banner when both data and err are non-nil (stale reading on background poll failure)
+    assert "P.stale_banner(" in src
+    assert "data:get() ~= nil" in src and "err:get()" in src
+    assert "has_data() and get_err() ~= nil" in parts_src
+    assert "Showing last reading" in parts_src
 
     # hb() decodes machine-readable JSON error payloads from stdout (zero stderr JSON fallback shims)
     assert 'pcall(ui.json.decode, res.stdout or "")' in src
@@ -1223,4 +1226,83 @@ def test_hq_refuses_mid_run_variant_switch_unless_resting_or_paused(store: HuntS
     # Target Luau disables variant switching while mid-run
     target_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
     assert "can_switch" in target_luau and "disabled = active or not can_switch" in target_luau
+
+
+def test_hq_plugin_zero_hex_tokens_and_error_ux_contracts() -> None:
+    import re
+
+    plugin = Path(__file__).resolve().parents[2] / "hq-plugin"
+    luau_files = sorted(plugin.glob("*.luau"))
+    assert luau_files, "expected hq-plugin/*.luau files"
+
+    hex_re = re.compile(r'"#[0-9a-fA-F]{3,8}"')
+    for path in luau_files:
+        src = path.read_text(encoding="utf-8")
+        assert src.startswith("--!strict\n"), f"{path.name} must start with --!strict"
+        matches = hex_re.findall(src)
+        assert not matches, f"{path.name} contains raw hex color token(s): {matches}"
+
+    parts = (plugin / "parts.luau").read_text(encoding="utf-8")
+    init = (plugin / "init.luau").read_text(encoding="utf-8")
+    target = (plugin / "target.luau").read_text(encoding="utf-8")
+    finding = (plugin / "finding.luau").read_text(encoding="utf-8")
+    running = (plugin / "running.luau").read_text(encoding="utf-8")
+
+    # Shared stale-data banner helper used across init, target, and finding
+    assert "function M.stale_banner(" in parts
+    assert 'tone = "warning"' in parts and 'label = "Try again"' in parts
+    assert "P.stale_banner(" in init
+    assert "Showing last reading — refresh failed" not in init
+    assert "P.stale_banner(" in target
+    assert "P.stale_banner(" in finding
+
+    # finding.luau uses P.severity_tone(severity) and ui.text (not @ds/text with color)
+    assert "tone = P.severity_tone(severity)" in finding
+    assert not re.search(r"Text\s*\{[^}\n]*\bcolor\s*=", finding)
+    assert "must be scrubbed before approving or filing." in finding
+    assert re.search(r'ui\.text\s*\{[^\n]*must be scrubbed before approving or filing\.[^\n]*color\s*=\s*P\.STUCK', finding)
+
+    # init.luau log_view surfaces CLI errors with retry instead of silent empty state
+    log_view = init[init.index("local function log_view(): Node") : init.index("\n\treturn ui.column {")]
+    assert "log_err" in log_view
+    assert "local function load_log()" in log_view
+    assert "function(d: any, why: string?)" in log_view
+    assert "Can't read the log" in log_view
+    assert "on_click = load_log" in log_view
+
+    # target.luau guards session-delete with inline confirmation
+    assert "confirm_delete_actor" in target
+    sess_delete_idx = target.index('"session-delete"')
+    sess_window = target[max(0, sess_delete_idx - 700) : sess_delete_idx + 200]
+    assert "confirm_delete_actor:get() == actor" in sess_window
+    assert '"Confirm delete"' in sess_window
+    assert 'tone = "danger"' in sess_window
+    assert '"Cancel"' in sess_window
+
+    # target.luau export_selected reports data.count and handles empty exports
+    exp_fn = target[target.index("local function export_selected()") : target.index("\n\t\tlocal function candidate(")]
+    assert "tonumber(data.count)" in exp_fn
+    assert "Selected candidates have no reports to export" in exp_fn
+    assert 'P.count(n, "redacted report")' in exp_fn
+    assert 'P.count(#ids, "redacted report")' not in exp_fn
+
+    # running.luau rolls back NumberStepper on hb hq limit failure
+    limit_idx = running.index('"limit"')
+    limit_window = running[max(0, limit_idx - 150) : limit_idx + 260]
+    assert "local prev = read().settings.max_parallel" in limit_window
+    assert "limit:set(prev)" in limit_window
+
+    # P.Ask and target notes preserve input text until async hb succeeds
+    ask_block = parts[parts.index("M.Ask = ui.component(") :]
+    assert "on_send: (text: string, clear: () -> ()) -> ()" in ask_block
+    assert re.search(r'props\.on_send\(text:peek\(\),\s*function\(\)\s*\n\s*text:set\(""\)', ask_block)
+    assert "on_send = function(text: string, clear: () -> ())" in target
+    assert "run_bulk(\"dismiss\", text, clear)" in target
+    assert finding.count("on_send = function(text: string, clear: () -> ())") == 2
+    assert finding.count("clear()") >= 2
+
+    note_idx = target.index('"Agents will read it"')
+    note_window = target[max(0, note_idx - 120) : note_idx + 160]
+    assert re.search(r'act\(\{\s*"hq",\s*"note",[^\n]*"Agents will read it",\s*nil,\s*function\(\)\s*\n\s*note:set\(""\)', note_window)
+
 

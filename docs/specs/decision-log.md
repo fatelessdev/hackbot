@@ -2008,6 +2008,17 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — HQ Plugin Silent Errors, Raw Hex Tokens, and UX Traps Remediation
+
+- **Scope (`hq-plugin/*.luau`, `tests/runtime/test_hq.py`, `docs/specs/decision-log.md`):**
+  1. **Zero raw hex colors & token parity (`parts.luau`, `target.luau`, `finding.luau`):** Replaced hardcoded `"#00000000"` backgrounds with `nil` in `parts.luau` (`segment`) and `target.luau` (candidate checkbox); replaced inline severity tone ternary in `finding.luau` with `P.severity_tone(severity)` so medium findings render `"warning"`; replaced `@ds/text` with invalid `color = P.STUCK` in `finding.luau` with `ui.text` using `$font.size.sm` / `$font.line.sm`.
+  2. **Error visibility & shared stale-data banner (`parts.luau`, `init.luau`, `target.luau`, `finding.luau`):** Extracted `M.stale_banner(has_data, get_err, retry)` in `parts.luau`, deleted the inline banner in `init.luau`, and mounted `P.stale_banner` in `init.luau`, `target.luau`, and `finding.luau`; updated `log_view()` in `init.luau` to track `log_err` + `load_log()` and render `EmptyState` (`"Can't read the log"` + `"Try again"`) on CLI failure instead of an empty log.
+  3. **Operator safety & async input preservation (`parts.luau`, `target.luau`, `finding.luau`, `running.luau`):** Guarded `session-delete` in `target.luau` with inline `confirm_delete_actor` `ui.switch` (`"Confirm delete"` / `"Cancel"`); updated `export_selected` in `target.luau` to report `data.count` and skip clipboard write when empty; added `limit:set(prev)` rollback in `running.luau` on `hb hq limit` failure; changed `M.Ask` in `parts.luau` and target notes in `target.luau` to clear input only after `hb` succeeds.
+  4. **Contract enforcement (`tests/runtime/test_hq.py`):** Added `test_hq_plugin_zero_hex_tokens_and_error_ux_contracts` locking `--!strict`, zero raw hex strings, token parity, stale banners, `log_view` error handling, session-delete confirmation, export count reporting, stepper rollback, and deferred input clearing.
+- **External Check — PASS:**
+  - **PASS:** `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/runtime/test_hq.py` and `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/test_architecture_boundaries.py tests/test_spec_parity.py` pass with `0` failures; zero backend `hq.py` schema changes and zero frozen-zone edits.
+  - **FAIL:** Any raw hex string in `hq-plugin/*.luau`, any failing HQ/boundary/spec-parity test, or any silent error/unconfirmed delete regression.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

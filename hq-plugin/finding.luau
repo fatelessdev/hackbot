@@ -1034,7 +1034,7 @@ return function(zeron: any, hb: any, P: any): any
 
 			local top_row: { Node } = {}
 			if severity ~= "" then
-				table.insert(top_row, Badge { P.SEVERITY[severity] or severity, tone = if severity == "high" or severity == "critical" then "danger" else "neutral" })
+				table.insert(top_row, Badge { P.SEVERITY[severity] or severity, tone = P.severity_tone(severity) })
 			end
 			table.insert(top_row, P.caption(P.join { f.target, `candidate {f.id}`, f.stage, P.ago(f.age) }))
 
@@ -1405,8 +1405,9 @@ return function(zeron: any, hb: any, P: any): any
 					placeholder = `Why isn't it a bug? Agents on {f.target} will read this.`,
 					send = "Dismiss",
 					busy = is_busy("dismiss"),
-					on_send = function(text: string)
+					on_send = function(text: string, clear: () -> ())
 						act({ "hq", "dismiss", tostring(f.id), "--reason", text }, function()
+							clear()
 							asking:set(false)
 							zeron.toast("Saved to what agents learned")
 						end)
@@ -1417,14 +1418,15 @@ return function(zeron: any, hb: any, P: any): any
 					placeholder = "The report's URL on the platform",
 					send = "Save",
 					busy = is_busy("submitted"),
-					on_send = function(text: string)
+					on_send = function(text: string, clear: () -> ())
 						act({ "hq", "submitted", tostring(f.id), "--url", (string.gsub(text, "%s", "")) }, function()
+							clear()
 							filing:set(false)
 							zeron.toast("Saved as filed")
 						end)
 					end,
 				},
-				if (open or is_approved) and blocked then Text { `{P.count(leak_count, "secret")} must be scrubbed before approving or filing.`, style = "caption", color = P.STUCK, wrap = true } else nil,
+				if (open or is_approved) and blocked then ui.text { `{P.count(leak_count, "secret")} must be scrubbed before approving or filing.`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = P.STUCK, wrap = true } else nil,
 				ui.show(function(): boolean
 					return exporting:get()
 				end, ui.row {
@@ -1501,6 +1503,11 @@ return function(zeron: any, hb: any, P: any): any
 		return ui.column {
 			w_full = true,
 			h_full = true,
+			P.stale_banner(function(): boolean
+				return d:get() ~= nil
+			end, function(): string?
+				return err:get()
+			end, load),
 			ui.presence(function(): string
 				local f = d:get()
 				if f then

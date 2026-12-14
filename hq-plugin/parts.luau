@@ -4,6 +4,7 @@
 -- design system throughout; every value is a token.
 
 local Text = require("@ds/text")
+local Banner = require("@ds/banner").Banner
 local Icon = require("@ds/icon")
 local Settings = require("@ds/settings")
 local status = require("@ds/status")
@@ -131,7 +132,7 @@ local function segment(state: string, h: number, dim: () -> boolean, props: { [s
 			w_full = true,
 			h = h,
 			rounded = "$radius.sm",
-			bg = if hollow then "#00000000" else fill,
+			bg = if hollow then nil else fill,
 			border = if hollow then 1 else 0,
 			border_color = M.STUCK,
 		},
@@ -266,8 +267,33 @@ function M.event(e: any, open: (() -> ())?): Node
 	}
 end
 
+-- Shown above already-loaded data when a background refresh fails.
+function M.stale_banner(has_data: () -> boolean, get_err: () -> string?, retry: () -> ()): Node
+	return ui.presence(function(): string
+		if has_data() and get_err() ~= nil then
+			return get_err() or ""
+		end
+		return ""
+	end, function(why: string): Node
+		if why == "" then
+			return ui.div {}
+		end
+		return ui.div {
+			w_full = true,
+			px = "$space.4",
+			pt = "$space.3",
+			Banner {
+				tone = "warning",
+				title = "Showing last reading — refresh failed",
+				body = why,
+				action = { label = "Try again", on_click = retry },
+			},
+		}
+	end, { w_full = true })
+end
+
 -- What opens under a thing to take some words: a box, Send and Cancel.
-M.Ask = ui.component(function(props: { open: State<boolean>, placeholder: string, send: string, busy: () -> boolean, on_send: (text: string) -> () }): Node
+M.Ask = ui.component(function(props: { open: State<boolean>, placeholder: string, send: string, busy: () -> boolean, on_send: (text: string, clear: () -> ()) -> () }): Node
 	local TextArea = require("@ds/text_area")
 	local Button = require("@ds/button")
 	local text = ui.use_state("")
@@ -286,8 +312,9 @@ M.Ask = ui.component(function(props: { open: State<boolean>, placeholder: string
 				busy = props.busy,
 				on_click = function()
 					if string.match(text:peek(), "%S") then
-						props.on_send(text:peek())
-						text:set("")
+						props.on_send(text:peek(), function()
+							text:set("")
+						end)
 					end
 				end,
 			},

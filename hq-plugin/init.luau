@@ -788,12 +788,20 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 
 	local function log_view(): Node
 		local log = ui.use_state(nil :: any)
-		ui.effect(function()
-			ui.after(0, function()
-				hb({ "hq", "log" }, function(d: any)
-					log:set(d or { events = {}, file = "" })
-				end)
+		local log_err = ui.use_state(nil :: string?)
+		local function load_log()
+			log_err:set(nil)
+			hb({ "hq", "log" }, function(d: any, why: string?)
+				if d then
+					log:set(d)
+					log_err:set(nil)
+				else
+					log_err:set(why or "Couldn't read the log")
+				end
 			end)
+		end
+		ui.effect(function()
+			ui.after(0, load_log)
 		end)
 		return P.page(
 			width,
@@ -804,13 +812,26 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 				Text { "Full log", style = "title", heading = 1 },
 			},
 			ui.presence(function(): string
-				return if log:get() then "ready" else "loading"
+				if log:get() ~= nil then
+					return "ready"
+				end
+				return if log_err:get() ~= nil then "failed" else "loading"
 			end, function(kind: string): Node
 				if kind == "loading" then
 					return ui.column { w_full = true, py = "$space.7", items = "center", label = "Full log", status.Spinner { size = 16 } }
+				elseif kind == "failed" then
+					return EmptyState {
+						icon = "danger-triangle",
+						title = "Can't read the log",
+						body = function(): string
+							return log_err:get() or ""
+						end,
+						size = "sm",
+						action = { label = "Try again", on_click = load_log },
+					}
 				end
 				local out: { Node } = {}
-				for _, e in log:peek().events do
+				for _, e in (log:peek().events or {}) do
 					table.insert(out, P.event(e, if e.candidate
 						then function()
 							open_finding(e.candidate)
@@ -843,27 +864,11 @@ local HQ = ui.component(function(props: { page: any, panel: any? }): Node
 	return ui.column {
 		w_full = true,
 		h_full = true,
-		ui.presence(function(): string
-			if data:get() ~= nil and err:get() ~= nil then
-				return err:get() or ""
-			end
-			return ""
-		end, function(why: string): Node
-			if why == "" then
-				return ui.div {}
-			end
-			return ui.div {
-				w_full = true,
-				px = "$space.4",
-				pt = "$space.3",
-				Banner {
-					tone = "warning",
-					title = "Showing last reading — refresh failed",
-					body = why,
-					action = { label = "Try again", on_click = load },
-				},
-			}
-		end, { w_full = true }),
+		P.stale_banner(function(): boolean
+			return data:get() ~= nil
+		end, function(): string?
+			return err:get()
+		end, load),
 		ui.presence(function(): string
 			local v = view:get()
 			if data:get() == nil then
