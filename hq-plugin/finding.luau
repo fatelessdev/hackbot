@@ -491,7 +491,7 @@ return function(zeron: any, hb: any, P: any): any
 			zeron.every(15, load)
 		end)
 
-		local function act(args: { string }, after: (data: any) -> ())
+		local function act(args: { string }, after: (data: any) -> (), opts: { stdin: string?, timeout: number? }?)
 			if busy:peek() then
 				return
 			end
@@ -507,7 +507,7 @@ return function(zeron: any, hb: any, P: any): any
 				else
 					zeron.toast(why or "That didn't work")
 				end
-			end)
+			end, opts)
 		end
 
 		local function is_busy(what: string): () -> boolean
@@ -782,10 +782,14 @@ return function(zeron: any, hb: any, P: any): any
 										busy = is_busy("edit-report"),
 										on_click = function()
 											if string.match(edit_title:peek(), "%S") and string.match(edit_md:peek(), "%S") then
-												act({ "hq", "edit-report", tostring(f.id), "--title", edit_title:peek(), "--markdown", edit_md:peek() }, function()
-													editing:set(false)
-													zeron.toast("Report saved")
-												end)
+												act(
+													{ "hq", "edit-report", tostring(f.id), "--title", edit_title:peek(), "--markdown-stdin" },
+													function()
+														editing:set(false)
+														zeron.toast("Report saved")
+													end,
+													{ stdin = edit_md:peek() }
+												)
 											end
 										end,
 									},

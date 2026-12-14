@@ -43,7 +43,7 @@ _AUTH_RAW_RE = re.compile(
 # 4. Custom auth / CSRF / API-key headers
 _CUSTOM_AUTH_HEADER_RE = re.compile(
     r"(?im)(?:^|(?<=[\s`\"']))("
-    r"(?:x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|"
+    r"(?:x-api-key|x-[a-z0-9-]+-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|"
     r"x-access-token|x-session-id|x-secret-key|api-key)"
     r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>))\S[^\r\n`\"']*"
 )
@@ -88,6 +88,7 @@ _CSRF_INPUT_2_RE = re.compile(
 # 9. URL query secrets & embedded JSON secrets
 _URL_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&\s\"'<>#]+)")
 _JSON_KV_RE = re.compile(r'(?i)"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]{4,})"')
+_ESCAPED_JSON_KV_RE = re.compile(r'(?i)\\"([A-Za-z0-9_.-]+)\\"(\s*:\s*)\\"([^"\\\r\n]{4,})\\"')
 # 10. Luhn-validated payment cards (PAN)
 _CARD_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9_-])"
@@ -268,6 +269,8 @@ def is_sensitive_key(key: str) -> bool:
         return True
     if "key" in tok_set and (tok_set & {"api", "private", "access", "signing", "encryption", "master"}):
         return True
+    if len(tokens) >= 2 and tokens[0] == "x" and tokens[-1] == "key":
+        return True
     if tokens[-1] == "code" and len(tokens) >= 2 and (set(tokens[:-1]) & _SENSITIVE_CODE_PREFIXES):
         return True
     return False
@@ -397,6 +400,13 @@ def _redact_json_kv_in_text(match: re.Match[str]) -> str:
     return match.group(0)
 
 
+def _redact_escaped_json_kv_in_text(match: re.Match[str]) -> str:
+    key, colon, val = match.group(1), match.group(2), match.group(3)
+    if is_sensitive_key(key) and not _is_placeholder(val):
+        return rf'\"{key}\"{colon}\"[REDACTED]\"'
+    return match.group(0)
+
+
 def _redact_home_paths(text: str) -> str:
     out = text
     home = str(Path.home()).rstrip("/\\")
@@ -462,6 +472,7 @@ def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
     out = _EMAIL_RE.sub(_redact_email_in_text, out)
     out = _URL_QUERY_PARAM_RE.sub(_redact_url_query_in_text, out)
     out = _JSON_KV_RE.sub(_redact_json_kv_in_text, out)
+    out = _ESCAPED_JSON_KV_RE.sub(_redact_escaped_json_kv_in_text, out)
     out = _redact_home_paths(out)
     for sec in extra_secrets or []:
         if is_extractable_session_secret(sec):
@@ -658,7 +669,10 @@ def redact_body_text(
         except ValueError:
             return redact_text(body, extra_secrets=extra_secrets)
         if isinstance(parsed, (_JsonObjectPairs, list)):
-            return _dump_json_pairs(_redact_json_pairs(parsed, extra_secrets=extra_secrets))
+            redacted = _redact_json_pairs(parsed, extra_secrets=extra_secrets)
+            if redacted == parsed and redact_text(body, extra_secrets=extra_secrets) == body:
+                return body
+            return _dump_json_pairs(redacted)
     if ct == "application/x-www-form-urlencoded" or (not ct and _looks_like_form_urlencoded(body)):
         return _redact_form_urlencoded(body, extra_secrets=extra_secrets)
     return redact_text(body, extra_secrets=extra_secrets)
@@ -767,6 +781,11 @@ def scan_secret_leaks(text: str, *, extra_secrets: list[str] | None = None) -> d
                 _add("url_secret", f"{sep}{key}=[REDACTED_PREVIEW]"[:80])
 
         for m in _JSON_KV_RE.finditer(line):
+            key, val = m.group(1), m.group(3)
+            if is_sensitive_key(key) and not _is_placeholder(val):
+                _add("json_secret", f'"{key}": "[REDACTED_PREVIEW]"'[:80])
+
+        for m in _ESCAPED_JSON_KV_RE.finditer(line):
             key, val = m.group(1), m.group(3)
             if is_sensitive_key(key) and not _is_placeholder(val):
                 _add("json_secret", f'"{key}": "[REDACTED_PREVIEW]"'[:80])

@@ -2008,6 +2008,17 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — Fail-Closed Hackbot HQ Redaction & Stdin-Only `hb hq edit-report`
+
+- **Decision:** Enforce fail-closed secret redaction (including `store.active_session_secrets(...)`, generic `x-*-key` headers/keys, and escaped JSON secrets `\"key\":\"val\"`) across every Hackbot HQ view, evidence preview, cURL generator, and report export, and remove the unsafe `--markdown` CLI argv flag from `hb hq edit-report` so report markdown only enters via `--markdown-stdin` (`opts.stdin` in `hq-plugin/finding.luau`).
+- **Key Changes:**
+  1. **`src/hackbot/core/redact.py` & `src/hackbot/core/flows.py`:** Classified generic `x-*-key` keys in `is_sensitive_key()` and `x-[a-z0-9-]+-key` header lines in `_CUSTOM_AUTH_HEADER_RE`; added `_ESCAPED_JSON_KV_RE` scrubbing/detection to `redact_text()` and `scan_secret_leaks()`; deleted duplicate `_redact_url`/`_redact_headers` in `core/flows.py` in favor of direct `core.redact.redact_url`/`redact_headers` calls (zero shims).
+  2. **`src/hackbot/runtime/hq.py` & `src/hackbot/core/export.py`:** Enforced fail-closed redaction with `store.active_session_secrets(...)` in `_resolve_hq_flow()` (including `build_curl_command(..., redact=True)`), `_enrich_web_proof()`, `finding_detail()` (`exploit_cmd`/`control_cmd` + `web_proof`), `evidence_detail()` (`flow`, `oob`, and bounded-margin `artifact` previews), and `load_export_records()` (cached per target).
+  3. **`src/hackbot/cli.py` & `hq-plugin/finding.luau`:** Removed `--markdown` from `hb hq edit-report` (zero shim), updated missing-argument error to `"edit-report requires --title and/or --markdown-stdin"`, extended `act()` in `finding.luau` to forward `opts`, and switched Save to `--markdown-stdin` with `{ stdin = edit_md:peek() }` without changing `hq-plugin/zeron-plugin.json`.
+- **External Check — PASS:**
+  - **PASS:** (1) `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/core/test_redact_and_export.py tests/runtime/test_hq.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` and the full isolated pytest suite pass with `0` failures; (2) synthetic negative-control tests confirm `0` raw secret matches across `_resolve_hq_flow`, `evidence_detail` (`flow`/`oob`/`artifact`), `finding_detail`, and `export_reports` (`sarif`/`jsonl`/`html`/`markdown`), including truncation boundaries; (3) `build_parser().parse_args(["hq", "edit-report", "1", "--markdown", "body"])` exits with error and `hq-plugin/finding.luau` contains zero `"--markdown"` argv calls; (4) `scripts/build-hb-zipapp.sh` builds and self-verifies the zipapp cleanly with zero frozen-zone edits.
+  - **FAIL:** Any raw secret match in HQ payloads or exports, any `--markdown` argv shim remaining in `cli.py` or `finding.luau`, any architecture/parity test failure, or any edit to frozen zones.
+
 ---
 ## External Check (Pass / Fail Criterion)
 
