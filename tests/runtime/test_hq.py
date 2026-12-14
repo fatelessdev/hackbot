@@ -1425,3 +1425,373 @@ def test_add_target_luau_spec_drop_contract_and_graphql_hq_add_web(
         store.close()
 
 
+def test_hq_fail_closed_redaction_across_flow_evidence_and_finding_detail(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import gzip
+    import json
+    from hackbot.core.models import Observation, SessionRecord
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_sec_hq", target_id=tid, role="web_deep")
+    run = store.get_run("run_sec_hq")
+
+    opaque_tok = "OpaqueActorSessionTok_77889900"
+    bearer_tok = "bearer_secret_hq_11223344"
+    cookie_val = "cookie_secret_hq_55667788"
+    set_cookie_val = "setcookie_secret_hq_99001122"
+    partner_key = "partner_secret_hq_33445566"
+    escaped_tok = "escaped_json_secret_hq_778899"
+
+    store.upsert_session(
+        SessionRecord(
+            session_id="sess_hq_redact",
+            program_id=str(store.get_target(tid)["program_id"]),
+            target_id=tid,
+            actor_profile="user_b",
+            cookies_json=json.dumps({"sid": opaque_tok}),
+            headers_json=json.dumps({}),
+            jwt_raw="",
+            expires_at=None,
+            status="active",
+            updated_at=utc_now_iso(),
+        )
+    )
+
+    flow_file = tmp_path / "flow_sec_hq.json.gz"
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": f"https://acme.test/api/v1/orders?x-partner-key={partner_key}&trace={opaque_tok}",
+                "method": "POST",
+                "actor": "user_b",
+                "status": 200,
+                "content_type": "application/json",
+                "request_headers": {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {bearer_tok}",
+                    "Cookie": f"sid={cookie_val}",
+                    "X-Partner-Key": partner_key,
+                    "X-Custom-Trace": f"ctx-{opaque_tok}",
+                },
+                "request_body": json.dumps(
+                    {
+                        "note": rf'{{\"token\":\"{escaped_tok}\"}}',
+                        "opaque": opaque_tok,
+                    }
+                ),
+                "response_headers": {
+                    "Content-Type": "application/json",
+                    "Set-Cookie": f"sid={set_cookie_val}; HttpOnly; Path=/",
+                    "X-Partner-Key": partner_key,
+                },
+                "response_body": json.dumps(
+                    {
+                        "leaked_escaped": rf'{{\"token\":\"{escaped_tok}\"}}',
+                        "session": opaque_tok,
+                    }
+                ),
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_sec_hq",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_b",
+            host="acme.test",
+            method="POST",
+            path_shape="/api/v1/orders",
+            status=200,
+            content_type="application/json",
+            body_hash="sec123",
+            body_len=128,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+
+    probe_id = store.add_oob_probe(target_id=tid, run_id="run_sec_hq", label="ssrf", canary_host="sec.oob.test")
+    hit_id = store.add_oob_hit(
+        probe_id=probe_id,
+        target_id=tid,
+        protocol="http",
+        remote_ip="198.51.100.7",
+        raw_request=(
+            f"GET /cb?token={opaque_tok} HTTP/1.1\r\n"
+            f"Authorization: Bearer {bearer_tok}\r\n"
+            f"Cookie: sid={cookie_val}\r\n"
+            f"X-Partner-Key: {partner_key}\r\n"
+            rf'{{\"token\":\"{escaped_tok}\"}}'
+        ),
+        hit_id="hit_sec_hq",
+    )
+
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=run,
+        title="IDOR on orders",
+        locations=["POST /api/v1/orders"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a order",
+    )
+    cand_dir = store.candidate_dir(cid)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "leak.log").write_text(
+        (
+            f"Authorization: Bearer {bearer_tok}\n"
+            f"Cookie: sid={cookie_val}\n"
+            f"Set-Cookie: sid={set_cookie_val}; HttpOnly\n"
+            f"X-Partner-Key: {partner_key}\n"
+            rf'Escaped: {{\"token\":\"{escaped_tok}\"}}'
+            f"\nOpaque: {opaque_tok}\n"
+        ),
+        encoding="utf-8",
+    )
+
+    store.add_verdict(
+        cand_id=cid,
+        run=run,
+        verdict="proved",
+        reason="Confirmed IDOR",
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-639",
+        exploit_cmd=f"curl -H 'Authorization: Bearer {bearer_tok}' -H 'X-Partner-Key: {partner_key}' -b 'sid={opaque_tok}' https://acme.test/api/v1/orders",
+        control_cmd=f"curl -H 'Cookie: sid={cookie_val}' https://acme.test/api/v1/orders",
+        proof_artifacts_json=json.dumps(
+            {
+                "proof_flows": ["flow_sec_hq"],
+                "oob_hits": [hit_id],
+                "artifacts": ["leak.log"],
+                "meta_note": f"X-Partner-Key: {partner_key} {opaque_tok}",
+            }
+        ),
+    )
+    store.add_report(
+        cand_id=cid,
+        written_by="web_deep",
+        title=f"IDOR {opaque_tok}",
+        markdown=f"## Proof\nAuthorization: Bearer {bearer_tok}\nX-Partner-Key: {partner_key}\n{opaque_tok}\n",
+        self_proved=True,
+        auto_submit_after=None,
+    )
+
+    all_secrets = (opaque_tok, bearer_tok, cookie_val, set_cookie_val, partner_key, escaped_tok)
+
+    # 1. _resolve_hq_flow (direct call without explicit extra_secrets still scrubs active_session_secrets)
+    resolved = hq._resolve_hq_flow(store, "flow_sec_hq")
+    resolved_json = json.dumps(resolved)
+    for sec in all_secrets:
+        assert sec not in resolved_json, f"_resolve_hq_flow leaked {sec}"
+    assert "Authorization: Bearer [REDACTED]" in resolved["curl"]
+    assert "sid=[REDACTED]" in resolved["curl"]
+
+    # 2. evidence_detail across flow, oob, and artifact
+    for kind, ref in (("flow", "flow_sec_hq"), ("oob", hit_id), ("artifact", "leak.log")):
+        ev = hq.evidence_detail(store, tmp_cfg, cid, kind, ref)
+        ev_json = json.dumps(ev)
+        for sec in all_secrets:
+            assert sec not in ev_json, f"evidence_detail({kind}) leaked {sec}"
+
+    # 3. finding_detail (web_proof, exploit.cmd, control.cmd, report)
+    fd = hq.finding_detail(store, cid, tmp_cfg)
+    fd_json = json.dumps(fd)
+    for sec in all_secrets:
+        assert sec not in fd_json, f"finding_detail leaked {sec}"
+
+
+def test_hq_edit_report_stdin_only_cli_luau_and_boundary_rejections(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    parser = hb.build_parser()
+
+    # Zero backward-compat shim: --markdown argv flag must be rejected by parser
+    with pytest.raises(SystemExit):
+        parser.parse_args(["hq", "edit-report", str(cand), "--markdown", "body"])
+
+    # Missing both --title and --markdown-stdin reports updated error message
+    with pytest.raises(ValueError, match="edit-report requires --title and/or --markdown-stdin"):
+        hq.edit_report(store, cand)
+
+    # --markdown-stdin accepts markdown starting with `---` and redacts secrets
+    host = hb.HbClient(config=tmp_cfg)
+    host.cap_token = None
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO("---\nfrontmatter: true\n---\nAuthorization: Bearer stdin_secret_9999\n"),
+    )
+    edited = hb.dispatch(
+        parser.parse_args(["hq", "edit-report", str(cand), "--title", "Stdin Edited", "--markdown-stdin"]),
+        host,
+        tmp_cfg,
+    )
+    assert edited["ok"] is True
+    assert edited["title"] == "Stdin Edited"
+    assert edited["markdown"].startswith("---\nfrontmatter: true\n---")
+    assert "stdin_secret_9999" not in edited["markdown"]
+    assert "[REDACTED]" in edited["markdown"]
+
+    # Worker cap_token calls to finding, evidence, edit-report, and export fail closed
+    worker = hb.HbClient(config=tmp_cfg)
+    worker.cap_token = "hb_worker_cap_tok"
+    for argv in (
+        ["hq", "edit-report", str(cand), "--title", "nope"],
+        ["hq", "finding", str(cand)],
+        ["hq", "evidence", str(cand), "--kind", "artifact", "--ref", "proof.log"],
+        ["hq", "export", "--cand-id", str(cand), "--format", "markdown"],
+    ):
+        with pytest.raises(hb.HbError, match="not available to agents"):
+            hb.dispatch(parser.parse_args(argv), worker, tmp_cfg)
+
+    # Luau finding.luau passes --markdown-stdin via opts.stdin and has zero --markdown argv calls
+    finding_src = (Path(__file__).resolve().parents[2] / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    assert finding_src.startswith("--!strict")
+    assert '"--markdown-stdin"' in finding_src
+    assert "{ stdin = edit_md:peek() }" in finding_src
+    assert '"--markdown"' not in finding_src
+
+    # Cross-target flow/OOB references fail closed
+    _p2, tid2 = seed_web_target(store)
+    seed_run(store, run_id="run_other_tgt", target_id=tid2, role="web_deep")
+    flow_file = tmp_path / "other_flow.json.gz"
+    flow_file.write_text(json.dumps({"url": "https://other.test/a"}), encoding="utf-8")
+    store.insert_observation(
+        Observation(
+            flow_id="flow_other_tgt",
+            ts=utc_now_iso(),
+            target_id=tid2,
+            actor_profile="user_a",
+            host="other.test",
+            method="GET",
+            path_shape="/a",
+            status=200,
+            content_type="text/plain",
+            body_hash="h_other",
+            body_len=2,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+    probe2 = store.add_oob_probe(target_id=tid2, run_id="run_other_tgt", label="ssrf", canary_host="other.oob.test")
+    hit2 = store.add_oob_hit(
+        probe_id=probe2,
+        target_id=tid2,
+        protocol="dns",
+        remote_ip="198.51.100.9",
+        raw_request="DNS other.oob.test",
+        hit_id="hit_other_tgt",
+    )
+    with pytest.raises(ValueError, match="does not belong to target"):
+        hq.evidence_detail(store, tmp_cfg, cand, "flow", "flow_other_tgt")
+    with pytest.raises(ValueError, match="does not belong to target"):
+        hq.evidence_detail(store, tmp_cfg, cand, "oob", hit2)
+    with pytest.raises(ValueError, match="candidate folder"):
+        hq.evidence_detail(store, tmp_cfg, cand, "artifact", "../outside.txt")
+
+
+def test_hq_evidence_truncates_oversized_inputs_without_leaking_boundary_secrets(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import gzip
+    import json
+    from hackbot.core.models import Observation, SessionRecord
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_bound_sec", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_bound_sec"),
+        title="Bounded truncation candidate",
+        locations=["POST /api/v1/blob"],
+        shipped_version="live",
+        attacker_story="oversized response with boundary secret",
+    )
+    boundary_secret = "BoundaryOpaqueSecretToken_1234567890"
+    store.upsert_session(
+        SessionRecord(
+            session_id="sess_bound",
+            program_id=str(store.get_target(tid)["program_id"]),
+            target_id=tid,
+            actor_profile="user_a",
+            cookies_json=json.dumps({"sid": boundary_secret}),
+            headers_json=json.dumps({}),
+            jwt_raw="",
+            expires_at=None,
+            status="active",
+            updated_at=utc_now_iso(),
+        )
+    )
+
+    # Place secret right across the EVIDENCE_MAX_BYTES boundary in both flow body and artifact
+    prefix = "A" * (hq.EVIDENCE_MAX_BYTES - 10)
+    payload_with_boundary_secret = f"{prefix}{boundary_secret}{'B' * 5_000}"
+
+    flow_file = tmp_path / "flow_boundary.json.gz"
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://acme.test/api/v1/blob",
+                "method": "POST",
+                "actor": "user_a",
+                "status": 200,
+                "request_headers": {"Content-Type": "text/plain"},
+                "request_body": payload_with_boundary_secret,
+                "response_headers": {"Content-Type": "text/plain"},
+                "response_body": payload_with_boundary_secret,
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_boundary",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_a",
+            host="acme.test",
+            method="POST",
+            path_shape="/api/v1/blob",
+            status=200,
+            content_type="text/plain",
+            body_hash="bnd123",
+            body_len=len(payload_with_boundary_secret),
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+
+    flow_ev = hq.evidence_detail(store, tmp_cfg, cid, "flow", "flow_boundary")
+    assert flow_ev["ok"] is True and flow_ev["truncated"] is True
+    assert len(json.dumps(flow_ev, ensure_ascii=False).encode("utf-8")) <= hq.EVIDENCE_MAX_RESPONSE_BYTES
+    assert boundary_secret not in json.dumps(flow_ev)
+    assert "BoundaryOpaqueSecret" not in json.dumps(flow_ev)
+
+    cand_dir = store.candidate_dir(cid)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "boundary.log").write_text(payload_with_boundary_secret, encoding="utf-8")
+    art_ev = hq.evidence_detail(store, tmp_cfg, cid, "artifact", "boundary.log")
+    assert art_ev["ok"] is True and art_ev["truncated"] is True
+    assert len(json.dumps(art_ev, ensure_ascii=False).encode("utf-8")) <= hq.EVIDENCE_MAX_RESPONSE_BYTES
+    assert boundary_secret not in art_ev["text"]
+    assert "BoundaryOpaqueSecret" not in art_ev["text"]
+
+

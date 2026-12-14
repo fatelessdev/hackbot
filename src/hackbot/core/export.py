@@ -88,6 +88,7 @@ def load_export_records(
 
     rows = store.list_reports(target_id=target_id, operator_status=norm_status)
     records: list[dict[str, Any]] = []
+    secrets_by_target: dict[str, list[str]] = {}
 
     for rep in rows:
         cid = int(rep["cand_id"])
@@ -99,6 +100,9 @@ def load_export_records(
 
         cand = store.get_candidate(cid)
         tid = str(cand["target_id"]) if cand is not None else str(rep["target_id"] or "")
+        if tid not in secrets_by_target:
+            secrets_by_target[tid] = store.active_session_secrets(tid) if tid else []
+        target_secrets = secrets_by_target[tid]
         tgt = store.get_target(tid) if tid else None
         prog = store.get_program(str(tgt["program_id"])) if tgt is not None else None
         verdict = resolve_report_verdict(store, rep)
@@ -111,14 +115,18 @@ def load_export_records(
         cvss_score = _compute_cvss_score(cvss_vector)
         cwe = str(verdict["cwe"] or "").strip() if verdict is not None else ""
         raw_locations = safe_json_loads(cand["locations_json"], []) if cand is not None else []
-        locations = [redact_text(str(loc)) for loc in raw_locations if str(loc).strip()] if isinstance(raw_locations, list) else []
+        locations = (
+            [redact_text(str(loc), extra_secrets=target_secrets) for loc in raw_locations if str(loc).strip()]
+            if isinstance(raw_locations, list)
+            else []
+        )
 
         raw_proof = (
             safe_json_loads(verdict["proof_artifacts_json"], {})
             if verdict is not None and "proof_artifacts_json" in verdict.keys()
             else {}
         )
-        proof_artifacts = redact_data(raw_proof) if isinstance(raw_proof, dict) else {}
+        proof_artifacts = redact_data(raw_proof, extra_secrets=target_secrets) if isinstance(raw_proof, dict) else {}
 
         raw_title = str(rep["polished_title"] or rep["title"] or "").strip()
         raw_markdown = str(rep["polished_markdown"] or rep["markdown"] or "").strip()
@@ -126,28 +134,32 @@ def load_export_records(
         rec: dict[str, Any] = {
             "report_id": str(rep["report_id"]),
             "cand_id": cid,
-            "target_id": redact_text(tid),
-            "program_id": redact_text(str(tgt["program_id"])) if tgt is not None else "",
-            "program_handle": redact_text(str(prog["handle"])) if prog is not None else redact_text(tid),
+            "target_id": redact_text(tid, extra_secrets=target_secrets),
+            "program_id": redact_text(str(tgt["program_id"]), extra_secrets=target_secrets) if tgt is not None else "",
+            "program_handle": (
+                redact_text(str(prog["handle"]), extra_secrets=target_secrets)
+                if prog is not None
+                else redact_text(tid, extra_secrets=target_secrets)
+            ),
             "platform": str(prog["platform"]) if prog is not None else "",
             "surface_type": str(tgt["surface_type"]) if tgt is not None else "",
-            "shipped_version": redact_text(str(cand["shipped_version"] or "")) if cand is not None else "",
-            "title": redact_text(raw_title),
-            "markdown": redact_text(raw_markdown),
-            "attacker_story": redact_text(str(cand["attacker_story"] or "")) if cand is not None else "",
+            "shipped_version": redact_text(str(cand["shipped_version"] or ""), extra_secrets=target_secrets) if cand is not None else "",
+            "title": redact_text(raw_title, extra_secrets=target_secrets),
+            "markdown": redact_text(raw_markdown, extra_secrets=target_secrets),
+            "attacker_story": redact_text(str(cand["attacker_story"] or ""), extra_secrets=target_secrets) if cand is not None else "",
             "locations": locations,
             "severity": severity,
             "cvss_vector": cvss_vector,
             "cvss_score": cvss_score,
             "cwe": cwe,
-            "verdict_reason": redact_text(str(verdict["reason"] or "")) if verdict is not None else "",
+            "verdict_reason": redact_text(str(verdict["reason"] or ""), extra_secrets=target_secrets) if verdict is not None else "",
             "written_by": str(rep["written_by"] or ""),
             "self_proved": bool(rep["self_proved"]),
             "neon_verdict": str(rep["neon_verdict"]) if rep["neon_verdict"] else None,
-            "neon_note": redact_text(str(rep["neon_note"])) if rep["neon_note"] else None,
+            "neon_note": redact_text(str(rep["neon_note"]), extra_secrets=target_secrets) if rep["neon_note"] else None,
             "operator_status": str(rep["operator_status"] or ""),
-            "operator_note": redact_text(str(rep["operator_note"])) if rep["operator_note"] else None,
-            "submission_url": redact_text(str(rep["submission_url"])) if rep["submission_url"] else None,
+            "operator_note": redact_text(str(rep["operator_note"]), extra_secrets=target_secrets) if rep["operator_note"] else None,
+            "submission_url": redact_text(str(rep["submission_url"]), extra_secrets=target_secrets) if rep["submission_url"] else None,
             "created_at": str(rep["created_at"] or ""),
             "proof_artifacts": proof_artifacts,
         }

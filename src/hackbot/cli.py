@@ -308,7 +308,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "bulk":
             return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
         if what == "edit-report":
-            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
+            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else None
             return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
         if what == "resume-captcha":
             return hq.resume_captcha(store, cfg, args.id, retry_filing=bool(getattr(args, "retry", False)))
@@ -1718,7 +1718,6 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ed_hq = hq_sub.add_parser("edit-report", help="Edit a candidate report's title and/or markdown")
     ed_hq.add_argument("id", type=int)
     ed_hq.add_argument("--title", default=None)
-    ed_hq.add_argument("--markdown", default=None)
     ed_hq.add_argument("--markdown-stdin", action="store_true", help="Read markdown body from stdin")
     rc_hq = hq_sub.add_parser("resume-captcha", help="Focus/open bounty browser for a CAPTCHA-paused report or retry filing")
     rc_hq.add_argument("id", type=int)
