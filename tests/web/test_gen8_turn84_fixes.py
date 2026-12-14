@@ -390,10 +390,15 @@ def test_t84_dead_oracle_replay_allowed_removed_from_role_projection() -> None:
 
 
 def test_t84_archive_flow_scrub_and_events_path(tmp_path: Path) -> None:
-    import sys
+    import importlib.util
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "evals" / "bbarena-ctf"))
-    import run_ctf
+    run_ctf_path = Path(__file__).resolve().parents[2] / "evals" / "bbarena-ctf" / "run_ctf.py"
+    if not run_ctf_path.is_file():
+        pytest.skip("gitignored evals/bbarena-ctf/run_ctf.py not present")
+    spec = importlib.util.spec_from_file_location("run_ctf_t84", run_ctf_path)
+    assert spec is not None and spec.loader is not None
+    run_ctf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_ctf)
 
     assert run_ctf.DEFAULT_GENERATION == "gen8-v8-turn85"
 
