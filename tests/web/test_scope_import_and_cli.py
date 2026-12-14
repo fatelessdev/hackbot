@@ -497,3 +497,71 @@ def test_scope_url_entries_are_origins_and_websockets_ride_their_http_origin() -
     assert not c.check_url("https://app.example.com:8443/").allowed  # scheme-qualified entry = default port only
     assert c.check_url("ws://127.0.0.1:5000/feed").allowed and not c.check_url("ws://127.0.0.1:5001/feed").allowed
     assert c.check_url("https://v2.api.example.com/").allowed and not c.check_url("https://api.example.com/").allowed
+
+
+def test_import_graphql_introspection_and_sdl_and_scope_test(tmp_path: Path, tmp_cfg: HackbotConfig) -> None:
+    # 1. Bare __schema introspection JSON without endpoint URL emits warning
+    bare = {"__schema": {"queryType": {"name": "Query"}, "types": []}}
+    res_bare = import_scope_text(json.dumps(bare), fmt="auto")
+    assert res_bare.format == "graphql"
+    assert res_bare.include == []
+    assert any("omits a base/endpoint URL" in w for w in res_bare.warnings)
+
+    # 2. Wrapped data.__schema with explicit servers list
+    wrapped = {
+        "servers": [{"url": "https://api.acme.test:8443/graphql"}],
+        "data": {"__schema": {"queryType": {"name": "Query"}, "types": []}},
+    }
+    res_wrapped = import_scope_text(json.dumps(wrapped), fmt="auto")
+    assert res_wrapped.format == "graphql"
+    assert res_wrapped.include == ["https://api.acme.test:8443/graphql"]
+    assert res_wrapped.warnings == []
+
+    # 3. GraphQL SDL with explicit comment endpoint and directive endpoint, ignoring @link federation spec URL
+    sdl_text = """
+# endpoint: https://gql.acme.test/graphql
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.0")
+type Query @server(url: "https://edge.acme.test/gql") {
+  viewer: String
+}
+type Subscription {
+  events: String
+}
+"""
+    sdl_file = tmp_path / "api.graphql"
+    sdl_file.write_text(sdl_text, encoding="utf-8")
+
+    res_sdl_auto = import_scope_file(sdl_file, fmt="auto")
+    assert res_sdl_auto.format == "graphql"
+    assert res_sdl_auto.include == ["https://gql.acme.test/graphql", "https://edge.acme.test/gql"]
+    assert not any("apollo.dev" in u for u in res_sdl_auto.include)
+
+    res_sdl_explicit = import_scope_file(sdl_file, fmt="graphql")
+    assert res_sdl_explicit.format == "graphql"
+    assert res_sdl_explicit.include == ["https://gql.acme.test/graphql", "https://edge.acme.test/gql"]
+
+    # 4. Invalid explicit fmt="graphql" raises ValueError
+    with pytest.raises(ValueError, match="failed to parse graphql"):
+        import_scope_text("not a graphql schema at all", fmt="graphql")
+
+    # 5. hb scope test --import-format graphql works end-to-end
+    parser = build_parser()
+    host_client = HbClient(socket_path=tmp_cfg.gateway_socket_path, cap_token="", config=tmp_cfg)
+    test_args = parser.parse_args(
+        [
+            "scope",
+            "test",
+            "https://gql.acme.test/graphql",
+            "https://other.acme.test/graphql",
+            "--scope-file",
+            str(sdl_file),
+            "--import-format",
+            "graphql",
+        ]
+    )
+    res_cli = dispatch(test_args, host_client, cfg=tmp_cfg)
+    assert res_cli["ok"] is True
+    assert res_cli["format"] == "graphql"
+    assert res_cli["allowed_count"] == 1
+    assert res_cli["denied_count"] == 1
+

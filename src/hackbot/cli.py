@@ -1758,11 +1758,18 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--program", default=None, help="Existing program_id to attach this web target to (e.g. prg_acme)")
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
-    adw.add_argument("--import-file", action="append", default=[], help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, or URL list (repeatable)")
+    from hackbot.surfaces.web.scope_import import SUPPORTED_IMPORT_FORMATS
+
+    adw.add_argument(
+        "--import-file",
+        action="append",
+        default=[],
+        help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, GraphQL, or URL list (repeatable)",
+    )
     adw.add_argument(
         "--import-format",
         default="auto",
-        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        choices=SUPPORTED_IMPORT_FORMATS,
         help="Format of --import-file inputs (default: auto)",
     )
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
@@ -2252,7 +2259,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sc_t.add_argument(
         "--import-format",
         default="auto",
-        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        choices=SUPPORTED_IMPORT_FORMATS,
         help="Format of --scope-file inputs (default: auto)",
     )
     sc_t.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/private fixture IPs during dry-run")
