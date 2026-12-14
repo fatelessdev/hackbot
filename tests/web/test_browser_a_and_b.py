@@ -308,7 +308,7 @@ def test_browser_b_yeswehack_captcha_pause_profile_guard_and_otp_fallback(tmp_cf
             return subprocess.CompletedProcess(argv, 0, "Please complete cf-turnstile verify you are human", "")
         return subprocess.CompletedProcess(argv, 0, '{"submitted":true}', "")
 
-    drv = OpencodeBrowseDriver(browse_bin="/home/fate1ess/.local/bin/browse", cmd_runner=fake_browse)
+    drv = OpencodeBrowseDriver(browse_bin=str(tmp_path / "browse"), cmd_runner=fake_browse)
     submitter = BountyChromeSubmitter(tmp_cfg, driver=drv)
 
     # YesWeHack platform pauses cleanly on CAPTCHA/Turnstile wall (never bypasses!)

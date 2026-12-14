@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from hackbot import cli
-from hackbot.core.config import HackbotConfig, set_config
+from hackbot.core.config import HackbotConfig, get_config, set_config
 from hackbot.core.models import ActorObject
 from hackbot.core.store import HuntStore
 from hackbot.core.util import new_ulid, utc_now_iso
@@ -45,6 +45,7 @@ def test_hq_and_cli_program_linking_registers_distinct_targets_under_one_program
     monkeypatch.setenv("HACKBOT_DATA_DIR", str(cfg.data_dir))
     monkeypatch.setenv("HACKBOT_VAR_DIR", str(cfg.var_dir))
     monkeypatch.setenv("HACKBOT_WORK_DIR", str(cfg.work_dir))
+    prev = get_config()
     set_config(cfg)
     try:
         repo = tmp_path / "acme"
@@ -83,7 +84,7 @@ def test_hq_and_cli_program_linking_registers_distinct_targets_under_one_program
         assert out_bad["ok"] is False
         assert "not found" in out_bad["error"]
     finally:
-        set_config(None)
+        set_config(prev)
 
     # Verify DB has exactly ONE program row and three distinct targets under prg_acme
     store = HuntStore(cfg.db_path, config=cfg)
