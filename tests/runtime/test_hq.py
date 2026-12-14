@@ -1306,3 +1306,573 @@ def test_hq_plugin_zero_hex_tokens_and_error_ux_contracts() -> None:
     assert re.search(r'act\(\{\s*"hq",\s*"note",[^\n]*"Agents will read it",\s*nil,\s*function\(\)\s*\n\s*note:set\(""\)', note_window)
 
 
+def test_add_target_luau_spec_drop_contract_and_graphql_hq_add_web(
+    tmp_path: Path, tmp_cfg: HackbotConfig
+) -> None:
+    import json
+    import re
+    from hackbot import cli as hb
+    from hackbot.core.util import compute_scope_hash
+    from hackbot.surfaces.web.scope_import import SUPPORTED_IMPORT_FORMATS
+
+    # 1. Static Luau contract for hq-plugin/add_target.luau spec-drop UI
+    add_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "add_target.luau").read_text(encoding="utf-8")
+    assert add_luau.startswith("--!strict\n")
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", add_luau), "hardcoded hex color found in add_target.luau"
+    assert "local IMPORT_FORMATS" in add_luau
+    for fmt in ("auto", "openapi", "postman", "har", "graphql", "burp", "urls"):
+        assert f'value = "{fmt}"' in add_luau
+        assert fmt in SUPPORTED_IMPORT_FORMATS
+    assert "local m_import_files = ui.use_state" in add_luau
+    assert 'local m_import_format = ui.use_state("auto")' in add_luau
+    assert "value = m_import_files" in add_luau
+    assert 'choice_row("Spec format", m_import_format, IMPORT_FORMATS)' in add_luau
+
+    submit_fn = add_luau[add_luau.index("local function submit_manual()") : add_luau.index("local function submit_local()")]
+    assert "split_lines(m_import_files:peek())" in submit_fn
+    assert "#urls == 0 and #import_files == 0" in submit_fn
+    assert '"--import-file"' in submit_fn
+    assert '"--import-format"' in submit_fn
+    assert "m_import_format:peek()" in submit_fn
+    # Errors render in m_err without clearing form inputs
+    assert 'm_err:set(why or "Couldn\'t add web target")' in submit_fn
+    assert "m_import_files:set(" not in submit_fn
+    assert "m_urls:set(" not in submit_fn
+
+    # 2. End-to-end hb hq add-web with GraphQL introspection JSON (explicit endpoint)
+    parser = hb.build_parser()
+    host_client = hb.HbClient(socket_path=tmp_cfg.gateway_socket_path, cap_token="", config=tmp_cfg)
+
+    gql_introspection = tmp_path / "schema.json"
+    gql_introspection.write_text(
+        json.dumps(
+            {
+                "endpoint": "https://api.gql-acme.test/graphql",
+                "data": {
+                    "__schema": {
+                        "queryType": {"name": "Query"},
+                        "types": [{"kind": "OBJECT", "name": "Query"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    added_json = hb.dispatch(
+        parser.parse_args(
+            [
+                "hq",
+                "add-web",
+                "--handle",
+                "gql-json",
+                "--import-file",
+                str(gql_introspection),
+                "--import-format",
+                "graphql",
+            ]
+        ),
+        host_client,
+        cfg=tmp_cfg,
+    )
+    assert added_json["ok"] is True
+    assert added_json["target"] == "tgt_gql-json"
+    assert added_json["in_scope_count"] == 1
+    assert added_json["imported"]["format"] == "graphql"
+    assert added_json["anti_ai_status"] == "unknown"
+    assert any("verify-policy" in w for w in added_json.get("warnings") or [])
+
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        prog = store.get_program("prg_gql-json")
+        assert prog is not None
+        scope_obj = json.loads(str(prog["scope_json"]))
+        assert scope_obj["include"] == ["https://api.gql-acme.test/graphql"]
+        assert str(prog["approved_scope_hash"]) == compute_scope_hash(scope_obj)
+    finally:
+        store.close()
+
+    # 3. GraphQL SDL without endpoint URL fails cleanly alone, succeeds with --url + warning
+    gql_sdl_no_url = tmp_path / "schema_no_url.graphql"
+    gql_sdl_no_url.write_text(
+        "schema { query: Query mutation: Mutation }\ntype Query { viewer: String }\ntype Mutation { ping: Boolean }\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(hb.HbError, match="requires at least one in-scope"):
+        hb.dispatch(
+            parser.parse_args(
+                [
+                    "hq",
+                    "add-web",
+                    "--handle",
+                    "gql-no-url",
+                    "--import-file",
+                    str(gql_sdl_no_url),
+                    "--import-format",
+                    "graphql",
+                ]
+            ),
+            host_client,
+            cfg=tmp_cfg,
+        )
+
+    added_sdl = hb.dispatch(
+        parser.parse_args(
+            [
+                "hq",
+                "add-web",
+                "--handle",
+                "gql-sdl-combo",
+                "--url",
+                "https://portal.gql-acme.test",
+                "--import-file",
+                str(gql_sdl_no_url),
+                "--import-format",
+                "auto",
+            ]
+        ),
+        host_client,
+        cfg=tmp_cfg,
+    )
+    assert added_sdl["ok"] is True
+    assert added_sdl["imported"]["format"] == "graphql"
+    assert any("omits a base/endpoint URL" in w for w in added_sdl.get("warnings") or [])
+
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        assert store.get_target("tgt_gql-no-url") is None
+        prog_sdl = store.get_program("prg_gql-sdl-combo")
+        assert prog_sdl is not None
+        scope_sdl = json.loads(str(prog_sdl["scope_json"]))
+        assert scope_sdl["include"] == ["https://portal.gql-acme.test"]
+        assert str(prog_sdl["approved_scope_hash"]) == compute_scope_hash(scope_sdl)
+    finally:
+        store.close()
+
+    # 4. GraphQL SDL with explicit endpoint + prohibited anti-AI policy is refused
+    gql_sdl_with_url = tmp_path / "schema_with_url.graphql"
+    gql_sdl_with_url.write_text(
+        "# endpoint: https://graph.gql-acme.test/v1/graphql\ntype Query { me: String }\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(hb.HbError, match="prohibits AI"):
+        hb.dispatch(
+            parser.parse_args(
+                [
+                    "hq",
+                    "add-web",
+                    "--handle",
+                    "gql-prohibited",
+                    "--import-file",
+                    str(gql_sdl_with_url),
+                    "--import-format",
+                    "graphql",
+                    "--policy-text",
+                    "Use of AI or automated LLM testing tools is strictly prohibited.",
+                ]
+            ),
+            host_client,
+            cfg=tmp_cfg,
+        )
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        assert store.get_target("tgt_gql-prohibited") is None
+    finally:
+        store.close()
+
+    # 5. Missing spec file fails cleanly without DB write
+    with pytest.raises(hb.HbError, match="not found"):
+        hb.dispatch(
+            parser.parse_args(
+                [
+                    "hq",
+                    "add-web",
+                    "--handle",
+                    "gql-missing",
+                    "--import-file",
+                    str(tmp_path / "does-not-exist.graphql"),
+                    "--import-format",
+                    "graphql",
+                ]
+            ),
+            host_client,
+            cfg=tmp_cfg,
+        )
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        assert store.get_target("tgt_gql-missing") is None
+    finally:
+        store.close()
+
+
+def test_hq_fail_closed_redaction_across_flow_evidence_and_finding_detail(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import gzip
+    import json
+    from hackbot.core.models import Observation, SessionRecord
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_sec_hq", target_id=tid, role="web_deep")
+    run = store.get_run("run_sec_hq")
+
+    opaque_tok = "OpaqueActorSessionTok_77889900"
+    bearer_tok = "bearer_secret_hq_11223344"
+    cookie_val = "cookie_secret_hq_55667788"
+    set_cookie_val = "setcookie_secret_hq_99001122"
+    partner_key = "partner_secret_hq_33445566"
+    escaped_tok = "escaped_json_secret_hq_778899"
+
+    store.upsert_session(
+        SessionRecord(
+            session_id="sess_hq_redact",
+            program_id=str(store.get_target(tid)["program_id"]),
+            target_id=tid,
+            actor_profile="user_b",
+            cookies_json=json.dumps({"sid": opaque_tok}),
+            headers_json=json.dumps({}),
+            jwt_raw="",
+            expires_at=None,
+            status="active",
+            updated_at=utc_now_iso(),
+        )
+    )
+
+    flow_file = tmp_path / "flow_sec_hq.json.gz"
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": f"https://acme.test/api/v1/orders?x-partner-key={partner_key}&trace={opaque_tok}",
+                "method": "POST",
+                "actor": "user_b",
+                "status": 200,
+                "content_type": "application/json",
+                "request_headers": {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {bearer_tok}",
+                    "Cookie": f"sid={cookie_val}",
+                    "X-Partner-Key": partner_key,
+                    "X-Custom-Trace": f"ctx-{opaque_tok}",
+                },
+                "request_body": json.dumps(
+                    {
+                        "note": rf'{{\"token\":\"{escaped_tok}\"}}',
+                        "opaque": opaque_tok,
+                    }
+                ),
+                "response_headers": {
+                    "Content-Type": "application/json",
+                    "Set-Cookie": f"sid={set_cookie_val}; HttpOnly; Path=/",
+                    "X-Partner-Key": partner_key,
+                },
+                "response_body": json.dumps(
+                    {
+                        "leaked_escaped": rf'{{\"token\":\"{escaped_tok}\"}}',
+                        "session": opaque_tok,
+                    }
+                ),
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_sec_hq",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_b",
+            host="acme.test",
+            method="POST",
+            path_shape="/api/v1/orders",
+            status=200,
+            content_type="application/json",
+            body_hash="sec123",
+            body_len=128,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+
+    probe_id = store.add_oob_probe(target_id=tid, run_id="run_sec_hq", label="ssrf", canary_host="sec.oob.test")
+    hit_id = store.add_oob_hit(
+        probe_id=probe_id,
+        target_id=tid,
+        protocol="http",
+        remote_ip="198.51.100.7",
+        raw_request=(
+            f"GET /cb?token={opaque_tok} HTTP/1.1\r\n"
+            f"Authorization: Bearer {bearer_tok}\r\n"
+            f"Cookie: sid={cookie_val}\r\n"
+            f"X-Partner-Key: {partner_key}\r\n"
+            rf'{{\"token\":\"{escaped_tok}\"}}'
+        ),
+        hit_id="hit_sec_hq",
+    )
+
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=run,
+        title="IDOR on orders",
+        locations=["POST /api/v1/orders"],
+        shipped_version="live",
+        attacker_story="user_b reads user_a order",
+    )
+    cand_dir = store.candidate_dir(cid)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "leak.log").write_text(
+        (
+            f"Authorization: Bearer {bearer_tok}\n"
+            f"Cookie: sid={cookie_val}\n"
+            f"Set-Cookie: sid={set_cookie_val}; HttpOnly\n"
+            f"X-Partner-Key: {partner_key}\n"
+            rf'Escaped: {{\"token\":\"{escaped_tok}\"}}'
+            f"\nOpaque: {opaque_tok}\n"
+        ),
+        encoding="utf-8",
+    )
+
+    store.add_verdict(
+        cand_id=cid,
+        run=run,
+        verdict="proved",
+        reason="Confirmed IDOR",
+        severity="high",
+        cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+        cwe="CWE-639",
+        exploit_cmd=f"curl -H 'Authorization: Bearer {bearer_tok}' -H 'X-Partner-Key: {partner_key}' -b 'sid={opaque_tok}' https://acme.test/api/v1/orders",
+        control_cmd=f"curl -H 'Cookie: sid={cookie_val}' https://acme.test/api/v1/orders",
+        proof_artifacts_json=json.dumps(
+            {
+                "proof_flows": ["flow_sec_hq"],
+                "oob_hits": [hit_id],
+                "artifacts": ["leak.log"],
+                "meta_note": f"X-Partner-Key: {partner_key} {opaque_tok}",
+            }
+        ),
+    )
+    store.add_report(
+        cand_id=cid,
+        written_by="web_deep",
+        title=f"IDOR {opaque_tok}",
+        markdown=f"## Proof\nAuthorization: Bearer {bearer_tok}\nX-Partner-Key: {partner_key}\n{opaque_tok}\n",
+        self_proved=True,
+        auto_submit_after=None,
+    )
+
+    all_secrets = (opaque_tok, bearer_tok, cookie_val, set_cookie_val, partner_key, escaped_tok)
+
+    # 1. _resolve_hq_flow (direct call without explicit extra_secrets still scrubs active_session_secrets)
+    resolved = hq._resolve_hq_flow(store, "flow_sec_hq")
+    resolved_json = json.dumps(resolved)
+    for sec in all_secrets:
+        assert sec not in resolved_json, f"_resolve_hq_flow leaked {sec}"
+    assert "Authorization: Bearer [REDACTED]" in resolved["curl"]
+    assert "sid=[REDACTED]" in resolved["curl"]
+
+    # 2. evidence_detail across flow, oob, and artifact
+    for kind, ref in (("flow", "flow_sec_hq"), ("oob", hit_id), ("artifact", "leak.log")):
+        ev = hq.evidence_detail(store, tmp_cfg, cid, kind, ref)
+        ev_json = json.dumps(ev)
+        for sec in all_secrets:
+            assert sec not in ev_json, f"evidence_detail({kind}) leaked {sec}"
+
+    # 3. finding_detail (web_proof, exploit.cmd, control.cmd, report)
+    fd = hq.finding_detail(store, cid, tmp_cfg)
+    fd_json = json.dumps(fd)
+    for sec in all_secrets:
+        assert sec not in fd_json, f"finding_detail leaked {sec}"
+
+
+def test_hq_edit_report_stdin_only_cli_luau_and_boundary_rejections(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    from hackbot.core.models import Observation
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    rid = _report(store)
+    cand = int(store.get_report(rid)["cand_id"])
+    parser = hb.build_parser()
+
+    # Zero backward-compat shim: --markdown argv flag must be rejected by parser
+    with pytest.raises(SystemExit):
+        parser.parse_args(["hq", "edit-report", str(cand), "--markdown", "body"])
+
+    # Missing both --title and --markdown-stdin reports updated error message
+    with pytest.raises(ValueError, match="edit-report requires --title and/or --markdown-stdin"):
+        hq.edit_report(store, cand)
+
+    # --markdown-stdin accepts markdown starting with `---` and redacts secrets
+    host = hb.HbClient(config=tmp_cfg)
+    host.cap_token = None
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO("---\nfrontmatter: true\n---\nAuthorization: Bearer stdin_secret_9999\n"),
+    )
+    edited = hb.dispatch(
+        parser.parse_args(["hq", "edit-report", str(cand), "--title", "Stdin Edited", "--markdown-stdin"]),
+        host,
+        tmp_cfg,
+    )
+    assert edited["ok"] is True
+    assert edited["title"] == "Stdin Edited"
+    assert edited["markdown"].startswith("---\nfrontmatter: true\n---")
+    assert "stdin_secret_9999" not in edited["markdown"]
+    assert "[REDACTED]" in edited["markdown"]
+
+    # Worker cap_token calls to finding, evidence, edit-report, and export fail closed
+    worker = hb.HbClient(config=tmp_cfg)
+    worker.cap_token = "hb_worker_cap_tok"
+    for argv in (
+        ["hq", "edit-report", str(cand), "--title", "nope"],
+        ["hq", "finding", str(cand)],
+        ["hq", "evidence", str(cand), "--kind", "artifact", "--ref", "proof.log"],
+        ["hq", "export", "--cand-id", str(cand), "--format", "markdown"],
+    ):
+        with pytest.raises(hb.HbError, match="not available to agents"):
+            hb.dispatch(parser.parse_args(argv), worker, tmp_cfg)
+
+    # Luau finding.luau passes --markdown-stdin via opts.stdin and has zero --markdown argv calls
+    finding_src = (Path(__file__).resolve().parents[2] / "hq-plugin" / "finding.luau").read_text(encoding="utf-8")
+    assert finding_src.startswith("--!strict")
+    assert '"--markdown-stdin"' in finding_src
+    assert "{ stdin = edit_md:peek() }" in finding_src
+    assert '"--markdown"' not in finding_src
+
+    # Cross-target flow/OOB references fail closed
+    _p2, tid2 = seed_web_target(store)
+    seed_run(store, run_id="run_other_tgt", target_id=tid2, role="web_deep")
+    flow_file = tmp_path / "other_flow.json.gz"
+    flow_file.write_text(json.dumps({"url": "https://other.test/a"}), encoding="utf-8")
+    store.insert_observation(
+        Observation(
+            flow_id="flow_other_tgt",
+            ts=utc_now_iso(),
+            target_id=tid2,
+            actor_profile="user_a",
+            host="other.test",
+            method="GET",
+            path_shape="/a",
+            status=200,
+            content_type="text/plain",
+            body_hash="h_other",
+            body_len=2,
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+    probe2 = store.add_oob_probe(target_id=tid2, run_id="run_other_tgt", label="ssrf", canary_host="other.oob.test")
+    hit2 = store.add_oob_hit(
+        probe_id=probe2,
+        target_id=tid2,
+        protocol="dns",
+        remote_ip="198.51.100.9",
+        raw_request="DNS other.oob.test",
+        hit_id="hit_other_tgt",
+    )
+    with pytest.raises(ValueError, match="does not belong to target"):
+        hq.evidence_detail(store, tmp_cfg, cand, "flow", "flow_other_tgt")
+    with pytest.raises(ValueError, match="does not belong to target"):
+        hq.evidence_detail(store, tmp_cfg, cand, "oob", hit2)
+    with pytest.raises(ValueError, match="candidate folder"):
+        hq.evidence_detail(store, tmp_cfg, cand, "artifact", "../outside.txt")
+
+
+def test_hq_evidence_truncates_oversized_inputs_without_leaking_boundary_secrets(
+    store: HuntStore, tmp_cfg: HackbotConfig, tmp_path: Path
+) -> None:
+    import gzip
+    import json
+    from hackbot.core.models import Observation, SessionRecord
+    from hackbot.core.util import utc_now_iso
+    from tests.seed import seed_run, seed_web_target
+
+    _prog, tid = seed_web_target(store)
+    seed_run(store, run_id="run_bound_sec", target_id=tid, role="web_deep")
+    cid = store.add_candidate(
+        target_id=tid,
+        reporter=store.get_run("run_bound_sec"),
+        title="Bounded truncation candidate",
+        locations=["POST /api/v1/blob"],
+        shipped_version="live",
+        attacker_story="oversized response with boundary secret",
+    )
+    boundary_secret = "BoundaryOpaqueSecretToken_1234567890"
+    store.upsert_session(
+        SessionRecord(
+            session_id="sess_bound",
+            program_id=str(store.get_target(tid)["program_id"]),
+            target_id=tid,
+            actor_profile="user_a",
+            cookies_json=json.dumps({"sid": boundary_secret}),
+            headers_json=json.dumps({}),
+            jwt_raw="",
+            expires_at=None,
+            status="active",
+            updated_at=utc_now_iso(),
+        )
+    )
+
+    # Place secret right across the EVIDENCE_MAX_BYTES boundary in both flow body and artifact
+    prefix = "A" * (hq.EVIDENCE_MAX_BYTES - 10)
+    payload_with_boundary_secret = f"{prefix}{boundary_secret}{'B' * 5_000}"
+
+    flow_file = tmp_path / "flow_boundary.json.gz"
+    with gzip.open(flow_file, "wt", encoding="utf-8") as gz:
+        json.dump(
+            {
+                "url": "https://acme.test/api/v1/blob",
+                "method": "POST",
+                "actor": "user_a",
+                "status": 200,
+                "request_headers": {"Content-Type": "text/plain"},
+                "request_body": payload_with_boundary_secret,
+                "response_headers": {"Content-Type": "text/plain"},
+                "response_body": payload_with_boundary_secret,
+            },
+            gz,
+        )
+    store.insert_observation(
+        Observation(
+            flow_id="flow_boundary",
+            ts=utc_now_iso(),
+            target_id=tid,
+            actor_profile="user_a",
+            host="acme.test",
+            method="POST",
+            path_shape="/api/v1/blob",
+            status=200,
+            content_type="text/plain",
+            body_hash="bnd123",
+            body_len=len(payload_with_boundary_secret),
+            flow_file_ref=str(flow_file),
+            entities_json="{}",
+            scope_status="in_scope",
+            unreliable=0,
+        )
+    )
+
+    flow_ev = hq.evidence_detail(store, tmp_cfg, cid, "flow", "flow_boundary")
+    assert flow_ev["ok"] is True and flow_ev["truncated"] is True
+    assert len(json.dumps(flow_ev, ensure_ascii=False).encode("utf-8")) <= hq.EVIDENCE_MAX_RESPONSE_BYTES
+    assert boundary_secret not in json.dumps(flow_ev)
+    assert "BoundaryOpaqueSecret" not in json.dumps(flow_ev)
+
+    cand_dir = store.candidate_dir(cid)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    (cand_dir / "boundary.log").write_text(payload_with_boundary_secret, encoding="utf-8")
+    art_ev = hq.evidence_detail(store, tmp_cfg, cid, "artifact", "boundary.log")
+    assert art_ev["ok"] is True and art_ev["truncated"] is True
+    assert len(json.dumps(art_ev, ensure_ascii=False).encode("utf-8")) <= hq.EVIDENCE_MAX_RESPONSE_BYTES
+    assert boundary_secret not in art_ev["text"]
+    assert "BoundaryOpaqueSecret" not in art_ev["text"]
+
+

@@ -494,8 +494,9 @@ def test_item_b_real_archive_replay_tarnblisset_and_gablewrick(tmp_cfg: HackbotC
     inert during healthy Rung-1 discovery, triggers cleanly once the 403/404 spirals begin."""
     from hackbot.surfaces.web.watchdog import evaluate_web_hunter_steer
 
-    tarn_db = Path("/home/fate1ess/hackbot/evals/bbarena-ctf/archive/tarnblisset-solo-20261206-174035/var-04-solo-hunt.sqlite")
-    gab_db = Path("/home/fate1ess/hackbot/evals/bbarena-ctf/archive/gablewrick-20261206-141807/dbs/var-04-solo-hunt.sqlite")
+    repo_root = Path(__file__).resolve().parents[2]
+    tarn_db = repo_root / "evals" / "bbarena-ctf" / "archive" / "tarnblisset-solo-20261206-174035" / "var-04-solo-hunt.sqlite"
+    gab_db = repo_root / "evals" / "bbarena-ctf" / "archive" / "gablewrick-20261206-141807" / "dbs" / "var-04-solo-hunt.sqlite"
     if not (tarn_db.is_file() and gab_db.is_file()):
         pytest.skip("Archived CTF SQLite DBs not present")
 

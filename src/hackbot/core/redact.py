@@ -669,7 +669,10 @@ def redact_body_text(
         except ValueError:
             return redact_text(body, extra_secrets=extra_secrets)
         if isinstance(parsed, (_JsonObjectPairs, list)):
-            return _dump_json_pairs(_redact_json_pairs(parsed, extra_secrets=extra_secrets))
+            redacted = _redact_json_pairs(parsed, extra_secrets=extra_secrets)
+            if redacted == parsed and redact_text(body, extra_secrets=extra_secrets) == body:
+                return body
+            return _dump_json_pairs(redacted)
     if ct == "application/x-www-form-urlencoded" or (not ct and _looks_like_form_urlencoded(body)):
         return _redact_form_urlencoded(body, extra_secrets=extra_secrets)
     return redact_text(body, extra_secrets=extra_secrets)

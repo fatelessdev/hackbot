@@ -32,7 +32,7 @@ from hackbot.core.util import safe_json_dumps
 OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
-    "candidate", "verdict", "prior", "scope", "fact", "static", "build",
+    "candidate", "verdict", "prior", "scope", "fact", "static", "build", "env-report",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
     "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "oracle",
 })
@@ -308,7 +308,7 @@ def _host_hq(args: argparse.Namespace, cfg: HackbotConfig, client: HbClient) -> 
         if what == "bulk":
             return hq.bulk_decide(store, cfg, list(args.ids), args.action, getattr(args, "reason", None))
         if what == "edit-report":
-            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else getattr(args, "markdown", None)
+            md = sys.stdin.read() if getattr(args, "markdown_stdin", False) else None
             return hq.edit_report(store, args.id, title=getattr(args, "title", None), markdown=md)
         if what == "resume-captcha":
             return hq.resume_captcha(store, cfg, args.id, retry_filing=bool(getattr(args, "retry", False)))
@@ -1718,7 +1718,6 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     ed_hq = hq_sub.add_parser("edit-report", help="Edit a candidate report's title and/or markdown")
     ed_hq.add_argument("id", type=int)
     ed_hq.add_argument("--title", default=None)
-    ed_hq.add_argument("--markdown", default=None)
     ed_hq.add_argument("--markdown-stdin", action="store_true", help="Read markdown body from stdin")
     rc_hq = hq_sub.add_parser("resume-captcha", help="Focus/open bounty browser for a CAPTCHA-paused report or retry filing")
     rc_hq.add_argument("id", type=int)
@@ -1758,11 +1757,18 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     adw.add_argument("--program", default=None, help="Existing program_id to attach this web target to (e.g. prg_acme)")
     adw.add_argument("--url", action="append", default=[], help="In-scope base URL or domain (repeatable)")
     adw.add_argument("--exclude", action="append", default=[], help="Out-of-scope host/path pattern (repeatable)")
-    adw.add_argument("--import-file", action="append", default=[], help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, or URL list (repeatable)")
+    from hackbot.surfaces.web.scope_import import SUPPORTED_IMPORT_FORMATS
+
+    adw.add_argument(
+        "--import-file",
+        action="append",
+        default=[],
+        help="Scope file to import: Burp JSON, OpenAPI, Postman, HAR, GraphQL, or URL list (repeatable)",
+    )
     adw.add_argument(
         "--import-format",
         default="auto",
-        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        choices=SUPPORTED_IMPORT_FORMATS,
         help="Format of --import-file inputs (default: auto)",
     )
     adw.add_argument("-H", "--header", action="append", default=[], help="Required safe-harbor header 'Key: Value' (repeatable)")
@@ -2252,7 +2258,7 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sc_t.add_argument(
         "--import-format",
         default="auto",
-        choices=("auto", "burp", "openapi", "postman", "har", "urls"),
+        choices=SUPPORTED_IMPORT_FORMATS,
         help="Format of --scope-file inputs (default: auto)",
     )
     sc_t.add_argument("--allow-local-scope", action="store_true", help="Allow loopback/private fixture IPs during dry-run")
@@ -2274,9 +2280,51 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sa_sl = sa_sub.add_parser("slither", help="slither (foundry framework, FFI disabled, offline)")
     sa_sl.add_argument("subpath", help="Foundry project path relative to the run workspace")
 
+    er = _add("env-report", help="Report an environment, auth, tool, or proxy failure to operators")
+    er.add_argument(
+        "--kind",
+        required=True,
+        choices=("auth_broken", "tool_missing", "proxy_error", "target_down", "other"),
+        help="Failure category",
+    )
+    er.add_argument("--summary", required=True, help="Concise description of the environment failure")
+    er.add_argument("--evidence-flow", dest="evidence_flow", default=None, help="Optional flow_id showing the failure")
+    er.add_argument("--blocking", action="store_true", help="Mark the failure as blocking the hunt")
+    if not in_sandbox:
+        er.add_argument("--target", default=None, help="Target id (host only)")
+
     if in_sandbox or surf in ("web", "code"):
         sub.metavar = "{" + ",".join(visible_cmds) + "}"
     return p
+
+
+def _env_report_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
+    if cl.cap_token:
+        return cl.call(
+            "env_report",
+            kind=str(args.kind),
+            summary=str(args.summary),
+            evidence_flow_id=getattr(args, "evidence_flow", None),
+            blocking=bool(getattr(args, "blocking", False)),
+        )
+    from hackbot.core.store import HuntStore
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        record = store.create_env_report(
+            kind=str(args.kind),
+            summary=str(args.summary),
+            target_id=getattr(args, "target", None),
+            role="host",
+            evidence_flow_id=getattr(args, "evidence_flow", None),
+            blocking=bool(getattr(args, "blocking", False)),
+        )
+    except (ValueError, KeyError) as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        store.close()
+    return {"ok": True, **record}
 
 
 def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None = None) -> dict[str, Any]:
@@ -2363,6 +2411,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return _run_orchestrator(args, config)
     if cmd == "status":
         return _host_status(config, cl)
+    if cmd == "env-report":
+        return _env_report_cmd(args, config, cl)
     if cmd == "req":
         return _req_cmd(args, config, cl)
     if cmd == "report":

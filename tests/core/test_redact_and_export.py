@@ -416,6 +416,144 @@ def test_host_status_enriches_reports_with_severity_cvss_and_cwe(store: HuntStor
     assert by_cwe["CWE-639"]["cvss_vector"] == "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
 
 
+def test_redact_and_scan_cover_generic_x_key_headers_and_escaped_json_secrets() -> None:
+    from hackbot.core.flows import build_curl_command, build_har_archive
+    from hackbot.core.redact import is_sensitive_key, scan_secret_leaks
+
+    assert is_sensitive_key("X-Partner-Key") is True
+    assert is_sensitive_key("x-custom-billing-key") is True
+    assert is_sensitive_key("x-key") is True
+    assert is_sensitive_key("X-Request-Id") is False
+    assert is_sensitive_key("X-Forwarded-For") is False
+
+    raw = (
+        "X-Partner-Key: partner-secret-val-991\n"
+        r'Log line: {\"token\":\"escaped_json_secret_772\",\"x-partner-key\":\"escaped_partner_883\",\"status\":\"ok\"}'
+        "\n"
+    )
+    scan_before = scan_secret_leaks(raw)
+    assert scan_before["ok"] is False
+    kinds = {i["kind"] for i in scan_before["issues"]}
+    assert "auth_header" in kinds
+    assert "json_secret" in kinds
+    for leaked in ("partner-secret-val-991", "escaped_json_secret_772", "escaped_partner_883"):
+        assert leaked not in json.dumps(scan_before)
+
+    redacted = redact_text(raw)
+    for leaked in ("partner-secret-val-991", "escaped_json_secret_772", "escaped_partner_883"):
+        assert leaked not in redacted
+    assert "X-Partner-Key: [REDACTED]" in redacted
+    assert r'\"token\":\"[REDACTED]\"' in redacted
+    assert r'\"x-partner-key\":\"[REDACTED]\"' in redacted
+    assert r'\"status\":\"ok\"' in redacted
+    assert redact_text(redacted) == redacted
+    assert scan_secret_leaks(redacted)["ok"] is True
+
+    # Single-source flows.py cURL & HAR redaction uses core.redact (preserves Cookie names & Authorization scheme)
+    opaque = "opaque_actor_tok_9876543210"
+    flow = {
+        "method": "POST",
+        "url": f"https://api.example.com/v1/items?x-partner-key=url_partner_11&ref={opaque}",
+        "request_headers": {
+            "Authorization": "Bearer bearer_secret_12345",
+            "Cookie": "sid=cookie_secret_456; theme=dark",
+            "X-Partner-Key": "hdr_partner_secret_789",
+            "X-Safe": f"trace-{opaque}",
+        },
+        "response_headers": {
+            "Set-Cookie": "sid=setcookie_secret_321; HttpOnly; Path=/",
+            "X-Partner-Key": "resp_partner_secret_654",
+        },
+        "request_body": r'{"blob":"{\"token\":\"escaped_body_tok_555\"}"}',
+        "response_body": f"ok {opaque}",
+    }
+    curl_cmd = build_curl_command(flow, redact=True, extra_secrets=[opaque])
+    har_str = json.dumps(build_har_archive([flow], redact=True, extra_secrets=[opaque]))
+    for blob in (curl_cmd, har_str):
+        for leaked in (
+            "url_partner_11",
+            "bearer_secret_12345",
+            "cookie_secret_456",
+            "hdr_partner_secret_789",
+            "escaped_body_tok_555",
+            opaque,
+        ):
+            assert leaked not in blob, f"leaked {leaked}"
+    assert "Authorization: Bearer [REDACTED]" in curl_cmd
+    assert "sid=[REDACTED]" in curl_cmd
+    assert "setcookie_secret_321" not in har_str
+    assert "resp_partner_secret_654" not in har_str
+
+
+def test_export_reports_scrubs_registered_opaque_session_secrets_across_all_formats(
+    store: HuntStore, tmp_path: Path
+) -> None:
+    from hackbot.core.models import SessionRecord
+    from hackbot.core.util import utc_now_iso
+
+    ids = _seed_two_reports(store)
+    t_web = ids["t_web"]
+    rep2 = ids["rep2"]
+    c2 = ids["c2"]
+
+    opaque_cookie = "OpaqueSessionCookieVal998877"
+    opaque_hdr = "OpaqueCustomHeaderToken665544"
+    store.upsert_session(
+        SessionRecord(
+            session_id="sess_export_1",
+            program_id=str(store.get_target(t_web)["program_id"]),
+            target_id=t_web,
+            actor_profile="user_b",
+            cookies_json=json.dumps({"sid": opaque_cookie}),
+            headers_json=json.dumps({"X-Partner-Key": opaque_hdr}),
+            jwt_raw="",
+            expires_at=None,
+            status="active",
+            updated_at=utc_now_iso(),
+        )
+    )
+    store.conn.execute(
+        "UPDATE reports SET polished_title=?, polished_markdown=? WHERE report_id=?",
+        (
+            f"IDOR with {opaque_cookie}",
+            (
+                f"Replay with {opaque_cookie} and {opaque_hdr}\n"
+                "X-Partner-Key: export_partner_secret_111\n"
+                r'Escaped: {\"token\":\"export_escaped_secret_222\"}'
+                "\nCookie: sid=export_cookie_secret_333\n"
+                "Authorization: Bearer export_bearer_secret_444\n"
+            ),
+            rep2,
+        ),
+    )
+    store.conn.commit()
+    status_before = store.get_report(rep2)["operator_status"]
+
+    for fmt in ("sarif", "jsonl", "html", "markdown"):
+        out_path = tmp_path / f"exp_{fmt}"
+        res = export_reports(store, fmt=fmt, output=out_path, cand_id=c2)
+        assert res["ok"] is True and res["count"] == 1
+        blobs = (
+            [Path(p).read_text(encoding="utf-8") for p in res["files"]]
+            if fmt == "markdown"
+            else [out_path.read_text(encoding="utf-8")]
+        )
+        combined = "\n".join(blobs)
+        for leaked in (
+            opaque_cookie,
+            opaque_hdr,
+            "export_partner_secret_111",
+            "export_escaped_secret_222",
+            "export_cookie_secret_333",
+            "export_bearer_secret_444",
+        ):
+            assert leaked not in combined, f"{fmt} export leaked {leaked}"
+        assert "[REDACTED]" in combined
+
+    # Strictly read-only: operator_status must remain unchanged
+    assert store.get_report(rep2)["operator_status"] == status_before
+
+
 def test_redact_and_scan_escaped_json_and_embedded_quotes() -> None:
     escaped_bearer = "bearer_escaped_tok_987654321"
     escaped_api_key = "rapid_secret_escaped_11223344"

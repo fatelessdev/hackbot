@@ -11,14 +11,14 @@ import shlex
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from hackbot.core.redact import (
-    CREDENTIAL_HEADERS,
     is_sensitive_key,
     redact_body_text,
     redact_headers,
     redact_text,
+    redact_url,
 )
 
 FTS_MAX_BODY_CHARS = 262_144  # 256 KiB per flow body cap for SQLite FTS5
@@ -243,45 +243,6 @@ def extract_fts_trigram_terms(pattern: str) -> list[str]:
     return [pat]
 
 
-def _redact_url(url: str, *, extra_secrets: list[str] | None = None) -> str:
-    """Scrub userinfo, sensitive query parameters, and secret patterns from *url* using `core.redact`."""
-    if not url:
-        return url
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return redact_text(url, extra_secrets=extra_secrets)
-    netloc = parts.netloc
-    if "@" in netloc:
-        _, hostport = netloc.rsplit("@", 1)
-        netloc = f"[REDACTED]@{hostport}"
-    path = redact_text(parts.path, extra_secrets=extra_secrets)
-    fragment = redact_text(parts.fragment, extra_secrets=extra_secrets) if parts.fragment else ""
-    if parts.query:
-        red_pairs: list[tuple[str, str]] = []
-        for qk, qv in parse_qsl(parts.query, keep_blank_values=True):
-            if is_sensitive_key(qk):
-                red_pairs.append((qk, "[REDACTED]"))
-            else:
-                red_pairs.append((qk, redact_text(qv, extra_secrets=extra_secrets)))
-        query = urlencode(red_pairs, doseq=True)
-    else:
-        query = ""
-    return redact_text(urlunsplit((parts.scheme, netloc, path, query, fragment)), extra_secrets=extra_secrets)
-
-
-def _redact_headers(headers: dict[str, str], *, extra_secrets: list[str] | None = None) -> dict[str, str]:
-    """Scrub credential headers and secret patterns using unified `core.redact` rules."""
-    cleaned: dict[str, str] = {}
-    for k, v in headers.items():
-        kl = str(k).lower()
-        if kl in CREDENTIAL_HEADERS or is_sensitive_key(str(k)):
-            cleaned[k] = "[REDACTED]"
-        else:
-            cleaned[k] = redact_text(str(v), extra_secrets=extra_secrets)
-    return cleaned
-
-
 def _redact_flow_body(
     body: str | None,
     content_type: str = "",
@@ -313,13 +274,13 @@ def build_curl_command(
     method = str(flow.get("method") or "GET").upper()
     url = str(flow.get("url") or "").strip()
     if redact:
-        url = _redact_url(url, extra_secrets=extra_secrets)
+        url = redact_url(url, extra_secrets=extra_secrets)
     headers = strip_hop_by_hop_headers(flow.get("request_headers"))
     # Also strip internal Hackbot routing header so exported cURL runs cleanly outside proxy
     headers = {k: v for k, v in headers.items() if k.lower() != "x-hb-actor"}
     req_ct = _header_get_ci(headers, "content-type")
     if redact:
-        headers = _redact_headers(headers, extra_secrets=extra_secrets)
+        headers = redact_headers(headers, extra_secrets=extra_secrets)
 
     req_body = flow.get("request_body")
     body_str = _stringify_body(req_body)
@@ -394,7 +355,7 @@ def build_har_archive(
         ts = str(item.get("ts") or "1970-01-01T00:00:00Z")
         method = str(item.get("method") or "GET").upper()
         raw_url = str(item.get("url") or "")
-        url = _redact_url(raw_url, extra_secrets=extra_secrets) if redact else raw_url
+        url = redact_url(raw_url, extra_secrets=extra_secrets) if redact else raw_url
         status = int(item.get("status") or 0)
 
         req_hdrs = dict(item.get("request_headers") or {})
@@ -406,8 +367,8 @@ def build_har_archive(
         resp_ct = str(item.get("content_type") or _header_get_ci(resp_hdrs, "content-type") or "application/octet-stream")
 
         if redact:
-            req_hdrs = _redact_headers(req_hdrs, extra_secrets=extra_secrets)
-            resp_hdrs = _redact_headers(resp_hdrs, extra_secrets=extra_secrets)
+            req_hdrs = redact_headers(req_hdrs, extra_secrets=extra_secrets)
+            resp_hdrs = redact_headers(resp_hdrs, extra_secrets=extra_secrets)
 
         req_body = _stringify_body(item.get("request_body"))
         resp_body = _stringify_body(item.get("response_body")) or ""

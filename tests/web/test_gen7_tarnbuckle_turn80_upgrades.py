@@ -119,8 +119,41 @@ def test_fts5_header_redaction_and_archive_scrub_plus_steer_and_leases(
     assert "trace-visible-123" in req_h
     assert "secret_setcookie_888" not in resp_h
 
-    # 2. run_ctf._scrub_archived_sqlite scrubs raw JSON & header-line credentials inside observations_fts
+    # 2. compact_brief excludes synthetic Web coverage gate & Script Output user messages, keeping genuine operator steer
+    _prog, tid = seed_web_target(store)
+    driver_for("web").prepare(tmp_cfg, store, tid)
+    tmp_cfg.droid_sessions_dir = tmp_path
+    tp = tmp_path / "sess-run_cb_t80.jsonl"
+    tp.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "message", "message": {"role": "user", "content": "Turn 1 initial prompt"}}),
+                json.dumps({"type": "message", "message": {"role": "user", "content": "Web coverage gate (20.0m left): unread routes"}}),
+                json.dumps({"type": "message", "message": {"role": "user", "content": "Script Output from call_xyz\nok"}}),
+                json.dumps({"type": "message", "message": {"role": "user", "content": "Focus on multi-tenant export roles"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    seed_run(store, run_id="run_cb_t80", target_id=tid, role="web_deep")
+    brief = store.compact_brief(tid, transcript_path=str(tp))
+    assert "OPERATOR_STEER: Focus on multi-tenant export roles" in brief
+    assert "Web coverage gate" not in brief
+    assert "Script Output" not in brief
+
+    # 3. Terminal update_run_status clears actor_leases
+    store.acquire_actor_lease(tid, "user_a", "run_cb_t80", ttl_seconds=600)
+    assert store.conn.execute("SELECT COUNT(*) FROM actor_leases WHERE target_id=?", (tid,)).fetchone()[0] == 1
+    store.update_run_status("run_cb_t80", "done", ended=True)
+    assert store.conn.execute("SELECT COUNT(*) FROM actor_leases WHERE target_id=?", (tid,)).fetchone()[0] == 0
+
+
+def test_run_ctf_scrub_archived_sqlite_redacts_observations_fts(tmp_path: Path) -> None:
+    # run_ctf._scrub_archived_sqlite scrubs raw JSON & header-line credentials inside observations_fts
     run_ctf_path = Path(__file__).resolve().parents[2] / "evals" / "bbarena-ctf" / "run_ctf.py"
+    if not run_ctf_path.is_file():
+        pytest.skip("gitignored evals/bbarena-ctf/run_ctf.py not present")
     spec = importlib.util.spec_from_file_location("run_ctf_mod", run_ctf_path)
     assert spec is not None and spec.loader is not None
     run_ctf_mod = importlib.util.module_from_spec(spec)
@@ -153,35 +186,6 @@ def test_fts5_header_redaction_and_archive_scrub_plus_steer_and_leases(
     for secret in ("old_leak_bearer_555", "old_leak_cookie_444", "old_setcookie_333", "ArchiveBodySecret99"):
         assert secret not in "\n".join(str(c) for c in row)
     assert "safe_val" in row[0]
-
-    # 3. compact_brief excludes synthetic Web coverage gate & Script Output user messages, keeping genuine operator steer
-    _prog, tid = seed_web_target(store)
-    driver_for("web").prepare(tmp_cfg, store, tid)
-    tmp_cfg.droid_sessions_dir = tmp_path
-    tp = tmp_path / "sess-run_cb_t80.jsonl"
-    tp.write_text(
-        "\n".join(
-            [
-                json.dumps({"type": "message", "message": {"role": "user", "content": "Turn 1 initial prompt"}}),
-                json.dumps({"type": "message", "message": {"role": "user", "content": "Web coverage gate (20.0m left): unread routes"}}),
-                json.dumps({"type": "message", "message": {"role": "user", "content": "Script Output from call_xyz\nok"}}),
-                json.dumps({"type": "message", "message": {"role": "user", "content": "Focus on multi-tenant export roles"}}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    seed_run(store, run_id="run_cb_t80", target_id=tid, role="web_deep")
-    brief = store.compact_brief(tid, transcript_path=str(tp))
-    assert "OPERATOR_STEER: Focus on multi-tenant export roles" in brief
-    assert "Web coverage gate" not in brief
-    assert "Script Output" not in brief
-
-    # 4. Terminal update_run_status clears actor_leases
-    store.acquire_actor_lease(tid, "user_a", "run_cb_t80", ttl_seconds=600)
-    assert store.conn.execute("SELECT COUNT(*) FROM actor_leases WHERE target_id=?", (tid,)).fetchone()[0] == 1
-    store.update_run_status("run_cb_t80", "done", ended=True)
-    assert store.conn.execute("SELECT COUNT(*) FROM actor_leases WHERE target_id=?", (tid,)).fetchone()[0] == 0
 
 
 def test_stage0_pd_httpx_diagnostics_and_auto_parser_diff_bypass(

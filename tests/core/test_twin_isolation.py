@@ -104,7 +104,7 @@ def test_twin_key_sanitizes_program_id_and_ignores_shared_code_family(
 ) -> None:
     pid_a, pid_b, _, _, _ = _seed_shared_family_programs(store, tmp_cfg)
 
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
     assert TWIN_KINDS == ("routes", "graphql_ops", "flags", "sinks", "hosts", "js_urls")
 
     # shared_code_family remains descriptive program metadata

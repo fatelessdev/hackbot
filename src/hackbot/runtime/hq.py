@@ -29,7 +29,14 @@ from hackbot.core.config import (
 from hackbot.core.export import export_reports as _core_export_reports
 from hackbot.core.flows import build_curl_command, load_raw_flow
 from hackbot.core.models import ANTI_AI_STATUSES, Fact, Program, is_anti_ai_eligible
-from hackbot.core.redact import redact_text, scan_secret_leaks
+from hackbot.core.redact import (
+    redact_body_text,
+    redact_data,
+    redact_headers,
+    redact_text,
+    redact_url,
+    scan_secret_leaks,
+)
 from hackbot.core.report_lint import format_lint_errors, lint_report_text
 from hackbot.core.store import OPERATOR_NOTE, OPERATOR_NOTE_MAX, HuntStore
 from hackbot.core.util import compute_run_budget, compute_scope_hash, new_ulid, parse_iso_ts, safe_json_loads, utc_now_iso
@@ -350,6 +357,7 @@ _EVENTS = {
     "relay_wrapup_nudge": ("clock-circle", "Asked the relay to wrap up"),
     "web_coverage_gateway_down": ("danger-triangle", "Coverage check couldn't reach the gateway"),
     "anti_ai_policy_prohibited": ("danger-triangle", "Paused: program policy now prohibits AI"),
+    "env_report_created": ("danger-triangle", "Environment failure reported"),
     "operator_action": ("check", "You"),
     "operator": ("check", "You"),
 }
@@ -919,32 +927,60 @@ def _enrich_chain_of(store: HuntStore, raw_chain: Any) -> list[dict[str, Any]]:
 HQ_FLOW_PREVIEW_CAP = 8_192
 
 
-def _resolve_hq_flow(store: HuntStore, flow_id: str, *, max_body: int = HQ_FLOW_PREVIEW_CAP) -> dict[str, Any]:
-    """Resolve one flow_id for Hackbot HQ with headers, bounded 8 KiB body previews, and preformatted cURL."""
+def _resolve_hq_flow(
+    store: HuntStore,
+    flow_id: str,
+    *,
+    max_body: int = HQ_FLOW_PREVIEW_CAP,
+    extra_secrets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve one flow_id for Hackbot HQ with fail-closed redacted headers, bounded 8 KiB body previews, and cURL."""
     fid = str(flow_id).strip()
     row = store.get_observation(fid)
     if not row:
         return {"flow_id": fid, "found": False}
     obs = dict(row)
+    secrets = (
+        extra_secrets
+        if extra_secrets is not None
+        else (store.active_session_secrets(str(obs["target_id"])) if obs.get("target_id") else [])
+    )
     raw = load_raw_flow(obs.get("flow_file_ref"))
-    url = str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}")
+    raw_url = str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}")
     method = str(raw.get("method") or obs["method"] or "GET").upper()
     actor = str(raw.get("actor") or obs["actor_profile"] or "")
     status = int(raw.get("status") if raw.get("status") is not None else obs["status"])
-    req_hdrs = dict(raw.get("request_headers") or {})
-    resp_hdrs = dict(raw.get("response_headers") or {})
+    raw_req_hdrs = dict(raw.get("request_headers") or {})
+    raw_resp_hdrs = dict(raw.get("response_headers") or {})
     req_body_full = raw.get("request_body")
     resp_body_full = str(raw.get("response_body") or "")
 
-    req_truncated = isinstance(req_body_full, str) and len(req_body_full) > max_body
-    resp_truncated = len(resp_body_full) > max_body
-    req_preview = req_body_full[:max_body] if isinstance(req_body_full, str) else None
-    resp_preview = resp_body_full[:max_body]
+    req_ct = next((str(v) for k, v in raw_req_hdrs.items() if str(k).lower() == "content-type"), "")
+    resp_ct = str(
+        raw.get("content_type")
+        or obs.get("content_type")
+        or next((str(v) for k, v in raw_resp_hdrs.items() if str(k).lower() == "content-type"), "")
+    )
+
+    clean_url = redact_url(raw_url, extra_secrets=secrets)
+    clean_req_hdrs = redact_headers(raw_req_hdrs, extra_secrets=secrets)
+    clean_resp_hdrs = redact_headers(raw_resp_hdrs, extra_secrets=secrets)
+    clean_req_body = (
+        redact_body_text(req_body_full, content_type=req_ct, extra_secrets=secrets)
+        if isinstance(req_body_full, str)
+        else None
+    )
+    clean_resp_body = redact_body_text(resp_body_full, content_type=resp_ct, extra_secrets=secrets) or ""
+
+    req_truncated = isinstance(clean_req_body, str) and len(clean_req_body) > max_body
+    resp_truncated = len(clean_resp_body) > max_body
+    req_preview = clean_req_body[:max_body] if isinstance(clean_req_body, str) else None
+    resp_preview = clean_resp_body[:max_body]
 
     curl_flow = {
         "method": method,
-        "url": url,
-        "request_headers": req_hdrs,
+        "url": raw_url,
+        "request_headers": raw_req_hdrs,
         "request_body": req_body_full,
     }
     return {
@@ -953,29 +989,44 @@ def _resolve_hq_flow(store: HuntStore, flow_id: str, *, max_body: int = HQ_FLOW_
         "ts": obs.get("ts"),
         "actor": actor,
         "method": method,
-        "url": url,
+        "url": clean_url,
         "status": status,
         "content_type": raw.get("content_type") or obs.get("content_type"),
         "body_len": len(resp_body_full.encode("utf-8")) if raw else int(obs.get("body_len") or 0),
-        "request_headers": req_hdrs,
-        "response_headers": resp_hdrs,
+        "request_headers": clean_req_hdrs,
+        "response_headers": clean_resp_hdrs,
         "request_body": req_preview,
         "request_body_truncated": req_truncated,
         "response_body": resp_preview,
         "response_body_truncated": resp_truncated,
-        "curl": build_curl_command(curl_flow),
+        "curl": build_curl_command(curl_flow, redact=True, extra_secrets=secrets),
     }
 
 
-def _enrich_web_proof(store: HuntStore, raw_artifacts: dict[str, Any]) -> dict[str, Any]:
-    """Attach resolved HTTP transcript details + cURL commands for `proof_flows` and `control_flows`."""
-    enriched = dict(raw_artifacts)
+def _enrich_web_proof(
+    store: HuntStore,
+    raw_artifacts: dict[str, Any],
+    *,
+    extra_secrets: list[str] | None = None,
+) -> dict[str, Any]:
+    """Attach resolved HTTP transcript details + redacted cURL commands for `proof_flows` and `control_flows`."""
+    enriched = redact_data(dict(raw_artifacts), extra_secrets=extra_secrets)
+    if not isinstance(enriched, dict):
+        enriched = {}
     proof_ids = raw_artifacts.get("proof_flows")
     if isinstance(proof_ids, list) and proof_ids:
-        enriched["proof_flow_details"] = [_resolve_hq_flow(store, str(fid)) for fid in proof_ids if str(fid).strip()]
+        enriched["proof_flow_details"] = [
+            _resolve_hq_flow(store, str(fid), extra_secrets=extra_secrets)
+            for fid in proof_ids
+            if str(fid).strip()
+        ]
     control_ids = raw_artifacts.get("control_flows")
     if isinstance(control_ids, list) and control_ids:
-        enriched["control_flow_details"] = [_resolve_hq_flow(store, str(fid)) for fid in control_ids if str(fid).strip()]
+        enriched["control_flow_details"] = [
+            _resolve_hq_flow(store, str(fid), extra_secrets=extra_secrets)
+            for fid in control_ids
+            if str(fid).strip()
+        ]
     return enriched
 
 
@@ -1025,7 +1076,7 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
             has_web_proof = isinstance(raw_artifacts, dict) and any(
                 raw_artifacts.get(k) for k in ("proof_flows", "control_flows", "oob_hits", "artifacts")
             )
-            web_proof = _enrich_web_proof(store, raw_artifacts) if has_web_proof else None
+            web_proof = _enrich_web_proof(store, raw_artifacts, extra_secrets=extra_secrets) if has_web_proof else None
             exp_out = _output(v["exploit_output_path"], extra_secrets=extra_secrets)
             ctl_out = _output(v["control_output_path"], extra_secrets=extra_secrets)
             exp_text = exp_out.get("text", "")
@@ -1034,9 +1085,11 @@ def finding_detail(store: HuntStore, cand_id: int, cfg: HackbotConfig | None = N
                 proof_outputs.append(exp_text)
             if ctl_text and ctl_text != "(missing)":
                 proof_outputs.append(ctl_text)
+            exp_cmd = redact_text(str(v["exploit_cmd"]), extra_secrets=extra_secrets) if v["exploit_cmd"] else v["exploit_cmd"]
+            ctl_cmd = redact_text(str(v["control_cmd"]), extra_secrets=extra_secrets) if v["control_cmd"] else v["control_cmd"]
             item |= {
-                "exploit": {"cmd": v["exploit_cmd"], "out": exp_out},
-                "control": {"cmd": v["control_cmd"], "out": ctl_out},
+                "exploit": {"cmd": exp_cmd, "out": exp_out},
+                "control": {"cmd": ctl_cmd, "out": ctl_out},
                 "web_proof": web_proof,
                 "proof_by": ROLES.get(str(v["proof_author"] or v["role"]), str(v["proof_author"] or v["role"])),
                 "cwe": v["cwe"],
@@ -1209,6 +1262,7 @@ def evidence_detail(
     ref = str(ref or "").strip()
     if not ref or "\x00" in ref:
         raise ValueError("evidence reference is required")
+    extra_secrets = store.active_session_secrets(str(c["target_id"]))
 
     if kind == "flow":
         obs = store.get_observation(ref)
@@ -1217,6 +1271,22 @@ def evidence_detail(
         if str(obs["target_id"]) != str(c["target_id"]):
             raise ValueError(f"flow {ref} does not belong to target {c['target_id']}")
         raw = _read_flow_json(Path(str(obs["flow_file_ref"] or "")))
+        raw_req_hdrs = raw.get("request_headers")
+        raw_resp_hdrs = raw.get("response_headers") or raw.get("headers")
+        req_ct = (
+            next((str(v) for k, v in raw_req_hdrs.items() if str(k).lower() == "content-type"), "")
+            if isinstance(raw_req_hdrs, dict)
+            else ""
+        )
+        resp_ct = str(
+            obs["content_type"]
+            or raw.get("content_type")
+            or (
+                next((str(v) for k, v in raw_resp_hdrs.items() if str(k).lower() == "content-type"), "")
+                if isinstance(raw_resp_hdrs, dict)
+                else ""
+            )
+        )
         req_body_raw = raw.get("request_body")
         resp_body_raw = raw.get("response_body") if "response_body" in raw else raw.get("body")
         req_body_str = (
@@ -1229,9 +1299,19 @@ def evidence_detail(
             if isinstance(resp_body_raw, str)
             else (json.dumps(resp_body_raw, indent=2) if resp_body_raw is not None else "")
         )
-        req_hdrs, req_hdrs_trunc = _cap_headers(raw.get("request_headers"))
-        resp_hdrs, resp_hdrs_trunc = _cap_headers(raw.get("response_headers") or raw.get("headers"))
-        truncated = len(req_body_str) > max_bytes or len(resp_body_str) > max_bytes or req_hdrs_trunc or resp_hdrs_trunc
+        clean_req_body = redact_body_text(req_body_str, content_type=req_ct, extra_secrets=extra_secrets) or ""
+        clean_resp_body = redact_body_text(resp_body_str, content_type=resp_ct, extra_secrets=extra_secrets) or ""
+        clean_req_hdrs_raw = (
+            redact_headers(raw_req_hdrs, extra_secrets=extra_secrets) if isinstance(raw_req_hdrs, dict) else raw_req_hdrs
+        )
+        clean_resp_hdrs_raw = (
+            redact_headers(raw_resp_hdrs, extra_secrets=extra_secrets) if isinstance(raw_resp_hdrs, dict) else raw_resp_hdrs
+        )
+        req_hdrs, req_hdrs_trunc = _cap_headers(clean_req_hdrs_raw)
+        resp_hdrs, resp_hdrs_trunc = _cap_headers(clean_resp_hdrs_raw)
+        raw_url = str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}")
+        clean_url = redact_url(raw_url, extra_secrets=extra_secrets)
+        truncated = len(clean_req_body) > max_bytes or len(clean_resp_body) > max_bytes or req_hdrs_trunc or resp_hdrs_trunc
         return _cap_evidence_payload(
             {
                 "ok": True,
@@ -1243,14 +1323,14 @@ def evidence_detail(
                 "method": str(raw.get("method") or obs["method"]),
                 "host": str(obs["host"]),
                 "path_shape": str(obs["path_shape"]),
-                "url": str(raw.get("url") or f"https://{obs['host']}{obs['path_shape']}"),
+                "url": clean_url,
                 "status": int(raw.get("status", obs["status"])),
                 "content_type": str(obs["content_type"] or ""),
                 "body_len": int(obs["body_len"]),
                 "request_headers": req_hdrs,
-                "request_body": req_body_str[:max_bytes],
+                "request_body": clean_req_body[:max_bytes],
                 "response_headers": resp_hdrs,
-                "response_body": resp_body_str[:max_bytes],
+                "response_body": clean_resp_body[:max_bytes],
                 "truncated": truncated,
             },
             max_response_bytes=max_response_bytes,
@@ -1262,7 +1342,7 @@ def evidence_detail(
             raise KeyError(f"OOB hit {ref} not found")
         if str(hit["target_id"]) != str(c["target_id"]):
             raise ValueError(f"OOB hit {ref} does not belong to target {c['target_id']}")
-        raw_req = str(hit["raw_request"] or "")
+        raw_req = redact_text(str(hit["raw_request"] or ""), extra_secrets=extra_secrets)
         return _cap_evidence_payload(
             {
                 "ok": True,
@@ -1310,9 +1390,10 @@ def evidence_detail(
             raise KeyError(f"artifact {ref} not found")
 
         total_bytes = resolved.stat().st_size
+        # Read a bounded boundary margin past max_bytes so secrets straddling max_bytes are fully redacted before slicing.
         with resolved.open("rb") as f:
-            sample = f.read(max_bytes)
-        is_binary = (resolved.suffix.lower() in _BINARY_EXTS) or (b"\x00" in sample)
+            sample = f.read(max_bytes + 4_096)
+        is_binary = (resolved.suffix.lower() in _BINARY_EXTS) or (b"\x00" in sample[:max_bytes])
         if is_binary:
             return _cap_evidence_payload(
                 {
@@ -1327,6 +1408,8 @@ def evidence_detail(
                 },
                 max_response_bytes=max_response_bytes,
             )
+        decoded = sample.decode("utf-8", errors="replace")
+        clean_text = redact_text(decoded, extra_secrets=extra_secrets)
         return _cap_evidence_payload(
             {
                 "ok": True,
@@ -1335,8 +1418,8 @@ def evidence_detail(
                 "name": resolved.name,
                 "binary": False,
                 "total_bytes": total_bytes,
-                "truncated": total_bytes > max_bytes,
-                "text": sample.decode("utf-8", errors="replace"),
+                "truncated": total_bytes > max_bytes or len(clean_text) > max_bytes,
+                "text": clean_text[:max_bytes],
             },
             max_response_bytes=max_response_bytes,
         )
@@ -1925,7 +2008,7 @@ def edit_report(
     if rep["operator_status"] in ("submitted", "auto_submitted_neon"):
         raise ValueError(f"report {rep['report_id']} was already filed; cannot edit")
     if title is None and markdown is None:
-        raise ValueError("edit-report requires --title and/or --markdown")
+        raise ValueError("edit-report requires --title and/or --markdown-stdin")
     c = store.get_candidate(int(cand_id))
     extra_secrets = store.active_session_secrets(str(c["target_id"])) if c else []
     clean_title: str | None = None

@@ -86,8 +86,8 @@ def test_schema_v9_fresh_init_and_v8_migration(tmp_path: Path, tmp_cfg: HackbotC
     fresh_db = tmp_path / "fresh.sqlite"
     fresh = HuntStore(fresh_db, config=tmp_cfg)
     try:
-        assert fresh.conn.execute("PRAGMA user_version").fetchone()[0] == 9
-        assert SCHEMA_VERSION == 9
+        assert fresh.conn.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert SCHEMA_VERSION == 10
         t_cols = {r[1] for r in fresh.conn.execute("PRAGMA table_info(targets)")}
         assert "paused_from_status" in t_cols
         l_cols = [r[1] for r in fresh.conn.execute("PRAGMA table_info(target_lockouts)")]
