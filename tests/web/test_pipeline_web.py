@@ -745,7 +745,7 @@ def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -
 
     from hackbot.core.store import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
     db_path = tmp_path / "legacy_pre_v9_no_epoch.sqlite"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
@@ -794,7 +794,7 @@ def test_store_schema_v9_migrates_legacy_db_without_hunt_epoch(tmp_path: Path) -
     fresh = HuntStore(fresh_db, config=cfg)
     try:
         uv = fresh.conn.execute("PRAGMA user_version").fetchone()[0]
-        assert uv == 9
+        assert uv == 10
         _prog, tid = seed_web_target(fresh)
         seed_run(fresh, target_id=tid, run_id="r1", role="web_deep")
         assert int(fresh.get_target(tid)["hunt_epoch"]) == 1

@@ -2008,6 +2008,16 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — Store-Gated `env-report` Channel (`SCHEMA_VERSION = 10`, `hb env-report`, `env_report` RPC & `env_report_created` Event)
+
+- **Context:** Unattended code and web agents lacked a safe channel to alert operators when credentials break, tools are missing, proxies fail, or targets go down.
+- **Changes Applied (Zero Shims, Strict Layer Boundaries):**
+  1. **Schema v10 & Fail-Closed Store Gate (`core/store.py`):** Bumped `SCHEMA_VERSION` from `9` to `10` (preserving strict fail-fast `PRAGMA user_version` enforcement with zero migration shims), added `env_reports` table + status/target indexes to `SCHEMA_SQL`, and implemented `create_env_report`, `get_env_report`, `list_env_reports`, and `resolve_env_report`. Every `create_env_report` call scrubs `summary` and optional `evidence_flow_id` via `redact_text` and enforces fail-closed `scan_secret_leaks` before writing to SQLite or emitting `env_report_created` to `events.jsonl` (never echoing raw secret values on rejection).
+  2. **Gateway & CLI (`gateway/ops.py`, `cli.py`, `runtime/hq.py`):** Added `env_report` to `V7Ops.V7_SYNC_OPS` and every role in `ROLE_PROJECTIONS` (kept out of `LIVE_NETWORK_OPS` so offline roles can report failures), deriving `target_id`/`run_id`/`role` strictly from the authenticated run; added `env-report` to `AGENT_COMMANDS` and `build_parser` (visible to both code and web agents, with host-only `--target` fallback to `HuntStore` when no capability token is present); registered `"env_report_created"` in `hq._EVENTS`.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_env_reports.py`, `tests/gateway/test_env_report_gateway_cli.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the 4 updated `SCHEMA_VERSION == 10` tests pass cleanly; `scripts/build-hb-zipapp.sh` builds `hb` with `hb env-report --help` working cleanly.
+  - **FAIL:** Any unredacted secret/PII reaching `env_reports` or `events.jsonl`, any raw secret echoed in error payloads, any architecture boundary violation, or any schema-version regression.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

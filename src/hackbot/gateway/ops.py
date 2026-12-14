@@ -63,7 +63,7 @@ class RoleProjection:
     blind_until_prior: bool = False
 
 
-_BASE_READ_OPS = frozenset({"status", "scope", "compact_brief"})
+_BASE_READ_OPS = frozenset({"status", "scope", "compact_brief", "env_report"})
 _FACT_READ_OPS = frozenset({"fact"})
 _FACT_WRITE_OPS = _FACT_READ_OPS
 _OBS_READ_OPS = frozenset({"obs"})
@@ -119,7 +119,7 @@ _WEB_VERIFIER_OPS = (
     }
 )
 _WEB_FINAL_GATE_OPS = (
-    frozenset({"status", "scope"})
+    frozenset({"status", "scope", "env_report"})
     | _FACT_READ_OPS
     | _OBS_READ_OPS
     | _SESSION_READ_OPS
@@ -283,7 +283,7 @@ class V7Ops:
     config: HackbotConfig
     V7_SYNC_OPS = frozenset({
         "candidate",
-        "verdict", "prior", "scope", "sandbox_spec", "compact_brief", "evidence_index",
+        "verdict", "prior", "scope", "sandbox_spec", "compact_brief", "evidence_index", "env_report",
     })
 
     def init_v7(self) -> None:
@@ -1273,3 +1273,24 @@ class V7Ops:
                 self.config, self.store, str(run["target_id"]), str(run["role"]), run_id=str(run["run_id"])
             ),
         }
+
+    def _op_env_report(self, run: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Store-gated environment failure report from any authenticated agent run (including offline roles)."""
+        kind = str(payload.get("kind") or "").strip()
+        summary = str(payload.get("summary") or "")
+        raw_flow = payload.get("evidence_flow_id")
+        evidence_flow_id = str(raw_flow).strip() or None if raw_flow is not None else None
+        blocking = bool(payload.get("blocking", False))
+        try:
+            record = self.store.create_env_report(
+                kind=kind,
+                summary=summary,
+                target_id=str(run["target_id"]),
+                run_id=str(run["run_id"]),
+                role=str(run["role"]),
+                evidence_flow_id=evidence_flow_id,
+                blocking=blocking,
+            )
+        except (ValueError, KeyError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, **record}

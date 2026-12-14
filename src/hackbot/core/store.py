@@ -28,10 +28,13 @@ from hackbot.core.models import (
     Target,
 )
 from hackbot.core.paths import droid_session_slug_dir, find_droid_session_file
+from hackbot.core.redact import redact_text, scan_secret_leaks
 from hackbot.core.util import new_ulid, parse_iso_ts, safe_json_dumps, safe_json_loads, utc_now_iso
 
 TWIN_KINDS: tuple[str, ...] = ("routes", "graphql_ops", "flags", "sinks", "hosts")
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+ENV_REPORT_KINDS: tuple[str, ...] = ("auth_broken", "tool_missing", "proxy_error", "target_down", "other")
+ENV_REPORT_STATUSES: tuple[str, ...] = ("open", "resolved", "dismissed")
 POLICY_ONLY_FACT_ROLES: frozenset[str] = frozenset({"final_gate", "verifier"})
 
 ROLES: tuple[str, ...] = (
@@ -520,6 +523,20 @@ CREATE TABLE IF NOT EXISTS sweep_checkpoints (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS env_reports (
+    report_id TEXT PRIMARY KEY,
+    target_id TEXT REFERENCES targets(target_id),
+    run_id TEXT REFERENCES runs(run_id),
+    role TEXT NOT NULL DEFAULT 'host',
+    kind TEXT NOT NULL CHECK (kind IN ('auth_broken','tool_missing','proxy_error','target_down','other')),
+    summary TEXT NOT NULL,
+    evidence_flow_id TEXT,
+    blocking INTEGER NOT NULL DEFAULT 0 CHECK (blocking IN (0,1)),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_targets_status ON targets(campaign_mode, status);
 CREATE INDEX IF NOT EXISTS idx_runs_target_role ON runs(target_id, role, status);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
@@ -544,6 +561,8 @@ CREATE INDEX IF NOT EXISTS idx_workflow_breaks_graph ON workflow_breaks(graph_id
 CREATE INDEX IF NOT EXISTS idx_lockouts_target_open ON target_lockouts(target_id, kind, cleared_at);
 CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_sweep_checkpoints_target ON sweep_checkpoints(target_id, op_kind, updated_at);
+CREATE INDEX IF NOT EXISTS idx_env_reports_status ON env_reports(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_env_reports_target ON env_reports(target_id, status, created_at);
 """
 
 
@@ -3669,6 +3688,158 @@ class HuntStore:
         if not cur.rowcount:
             raise KeyError(f"handoff {handoff_id} not found")
         row = self.get_handoff(handoff_id)
+        assert row is not None
+        return row
+
+    # ------------------------------------------------------------ env reports
+    def create_env_report(
+        self,
+        *,
+        kind: str,
+        summary: str,
+        target_id: str | None = None,
+        run_id: str | None = None,
+        role: str = "host",
+        evidence_flow_id: str | None = None,
+        blocking: bool = False,
+        extra_secrets: list[str] | None = None,
+    ) -> dict[str, Any]:
+        norm_kind = str(kind or "").strip()
+        if norm_kind not in ENV_REPORT_KINDS:
+            raise ValueError(
+                f"invalid env report kind {kind!r}; expected one of {', '.join(ENV_REPORT_KINDS)}"
+            )
+        raw_summary = str(summary or "").strip()
+        if not raw_summary:
+            raise ValueError("env report summary must not be empty")
+
+        norm_target = str(target_id).strip() or None if target_id is not None else None
+        norm_run = str(run_id).strip() or None if run_id is not None else None
+        norm_role = str(role or "host").strip() or "host"
+        raw_flow = str(evidence_flow_id).strip() or None if evidence_flow_id is not None else None
+
+        if norm_target is not None and self.get_target(norm_target) is None:
+            raise KeyError(f"target {norm_target} not found")
+        if norm_run is not None and self.get_run(norm_run) is None:
+            raise KeyError(f"run {norm_run} not found")
+
+        clean_summary = redact_text(raw_summary, extra_secrets=extra_secrets).strip()
+        if not clean_summary:
+            raise ValueError("env report summary must not be empty")
+        summary_scan = scan_secret_leaks(clean_summary, extra_secrets=extra_secrets)
+        if not summary_scan.get("ok"):
+            leak_kinds = sorted({str(i.get("kind") or "secret") for i in summary_scan.get("issues") or []})
+            raise ValueError(
+                f"env report rejected: residual secret/PII detected in summary ({', '.join(leak_kinds)})"
+            )
+
+        clean_flow: str | None = None
+        if raw_flow is not None:
+            clean_flow = redact_text(raw_flow, extra_secrets=extra_secrets).strip() or None
+            if clean_flow is not None:
+                flow_scan = scan_secret_leaks(clean_flow, extra_secrets=extra_secrets)
+                if not flow_scan.get("ok"):
+                    leak_kinds = sorted({str(i.get("kind") or "secret") for i in flow_scan.get("issues") or []})
+                    raise ValueError(
+                        f"env report rejected: residual secret/PII detected in evidence_flow_id ({', '.join(leak_kinds)})"
+                    )
+
+        report_id = new_ulid("env_")
+        now = utc_now_iso()
+        blocking_int = 1 if blocking else 0
+        self.conn.execute(
+            """
+            INSERT INTO env_reports (
+                report_id, target_id, run_id, role, kind, summary,
+                evidence_flow_id, blocking, status, created_at, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, NULL)
+            """,
+            (
+                report_id,
+                norm_target,
+                norm_run,
+                norm_role,
+                norm_kind,
+                clean_summary,
+                clean_flow,
+                blocking_int,
+                now,
+            ),
+        )
+        self.conn.commit()
+        self.append_event(
+            "env_report_created",
+            {
+                "report_id": report_id,
+                "target_id": norm_target,
+                "run_id": norm_run,
+                "role": norm_role,
+                "report_kind": norm_kind,
+                "summary": clean_summary,
+                "evidence_flow_id": clean_flow,
+                "blocking": bool(blocking_int),
+                "status": "open",
+            },
+        )
+        return {
+            "report_id": report_id,
+            "target_id": norm_target,
+            "run_id": norm_run,
+            "role": norm_role,
+            "kind": norm_kind,
+            "summary": clean_summary,
+            "evidence_flow_id": clean_flow,
+            "blocking": bool(blocking_int),
+            "status": "open",
+            "created_at": now,
+            "resolved_at": None,
+        }
+
+    def get_env_report(self, report_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM env_reports WHERE report_id=?", (report_id,))
+
+    def list_env_reports(
+        self,
+        *,
+        target_id: str | None = None,
+        status: str | None = None,
+        kind: str | None = None,
+        blocking: bool | None = None,
+        limit: int = 100,
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target_id is not None:
+            clauses.append("target_id=?")
+            params.append(target_id)
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        if kind is not None:
+            clauses.append("kind=?")
+            params.append(kind)
+        if blocking is not None:
+            clauses.append("blocking=?")
+            params.append(1 if blocking else 0)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        return self._all(
+            f"SELECT * FROM env_reports{where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            tuple(params),
+        )
+
+    def resolve_env_report(self, report_id: str, *, status: str = "resolved") -> sqlite3.Row:
+        if status not in ("resolved", "dismissed"):
+            raise ValueError(f"invalid resolved env report status {status!r}")
+        now = utc_now_iso()
+        cur = self.conn.execute(
+            "UPDATE env_reports SET status=?, resolved_at=? WHERE report_id=?",
+            (status, now, report_id),
+        )
+        self.conn.commit()
+        if not cur.rowcount:
+            raise KeyError(f"env report {report_id} not found")
+        row = self.get_env_report(report_id)
         assert row is not None
         return row
 
