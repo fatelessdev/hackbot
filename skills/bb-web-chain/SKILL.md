@@ -27,5 +27,4 @@ Every `guard-holds` entry proves an **inline** check rather than global middlewa
 - Workflow transitions (`hb sweep <workflow_id> --mode workflow` Step-Skip / Replay-After-Revoke).
 
 ## 3. Proof & Filing
-- Actively prove every hypothesized chain live through `hb req`, `curl`/`python3`/`agent-browser --proxy "$HB_PROXY_URL"`, `hb probe`, `hb sweep`, `hb race`, and `hb oob`.
-- File **only** genuinely distinct new chains or newly broken sibling endpoints (`chain_of: [id1, id2]`) via `hb candidate add` + `hb verdict <N>` with full `flow_id`s, negative control, and linted draft `report-<N>.md` (routed to `final_gate`). Never re-file duplicates.
+Actively prove every hypothesized chain live through `hb req`, `curl`/`python3`/`agent-browser --proxy "$HB_PROXY_URL"`, `hb probe`, `hb sweep`, `hb race`, and `hb oob`. File **only** genuinely distinct new chains or newly broken sibling endpoints (`chain_of: [id1, id2]`) via `hb candidate add` + `hb verdict <N>` with full `flow_id`s, negative control, and linted draft `report-<N>.md` (routed to `final_gate`). Never re-file duplicates.

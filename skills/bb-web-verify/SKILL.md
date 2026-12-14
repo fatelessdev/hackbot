@@ -22,13 +22,13 @@ Submit via `hb verdict <N> <notes>/verdict-<N>.md`:
 - **`proved`:** Attach clean redacted report (`report-<N>.md`, zero `/home/...` paths, zero raw cookies/JWTs/PII) with verified `proof_flows`, `control_flows`, `severity`, `cvss`, and `cwe`.
 - **`drop` / `unproved`:**
   - If the behavior is **real** (sub-bar `bar`/`drop-list`, excluded `policy`, inline `guard-holds` showing manual authz check, `duplicate` sibling sink, or `unproved` missing 1 precondition) → write a factual 1-line `primitive_summary` citing `flow_id` (fuels Pass B Chainer!).
-  - If **hallucinated / fake / nonexistent** → leave `primitive_summary = null` so fake noise NEVER reaches Pass B!
+  - If **hallucinated / fake / nonexistent** → leave `primitive_summary = null` so fake noise never reaches Pass B!
 
 ## 3. Final Filing Gate (`final_gate` — Fresh Neon Per Finding)
 1. Start by inspecting `evidence-<N>.json` (contains `proof_flows`, `control_flows`, `related_entity_flows`, `cited_extra_flows`, `value_lineage`, `jwt_inspections`, `cvss_metrics_to_verify`, `draft_lint`, and `overlapping_candidates`). Use `hb obs jwt <flow_id>`, `hb obs diff <flow_a> <flow_b>`, `hb obs get <id1> ...`, `hb obs list` (run `obs list` before declaring any claim unbacked), `hb oracle replay <flow_id> [--actor ... | --idempotency]` (`<= 5` missing-control replays), `hb scope`, and `hb cvss <vector>` (copy exact score verbatim; bind every non-None `C`/`I`/`A`/`S:C` metric to an observed `flow_id`). Do not anchor on hunter prose (`shared/attack-targets.md` or `shared/primitives.md`).
 2. **Server-side bot/async writes (CSRF / stored XSS):** A server-side review bot runs outside `WebScopeProxy`, so its own POST is uncaptured; corroborated before/after state-readback `flow_id`s plus a benign-page negative control satisfy proof without a proxy-recorded bot POST.
 3. Stay focused (`<= 12` tool calls): if borderline, under-evidenced, or overlapping a prior root cause, file `--file hold --hold-reason "..."` (`--duplicate-of <N>` for overlaps) rather than running an open-ended hunt.
-4. Run `hb report lint report-<N>.md` cleanly, write `verdict-<N>.md` (`verdict:` MUST be `proved|drop|unproved` — holding uses `verdict: proved` + `--file hold`), then run `hb verdict <N> verdict-<N>.md`:
+4. Run `hb report lint report-<N>.md` cleanly, write `verdict-<N>.md` (`verdict:` must be `proved|drop|unproved` — holding uses `verdict: proved` + `--file hold`), then run `hb verdict <N> verdict-<N>.md`:
    - `--report report-<N>.md --file approve` **only** if you would stake your own reputation on filing as-is before the 10-minute auto-submit timer.
    - `--report report-<N>.md --file hold --hold-reason "..." [--duplicate-of <N>]` for policy ambiguity, root-cause overlap, or borderline impact.
    - `hb verdict <N> drop --rule <rule> [--duplicate-of <N>] --reason "..."` (or `unproved --reason "..."`) if invalid or unproven.

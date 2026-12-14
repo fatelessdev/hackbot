@@ -505,7 +505,7 @@ def build_decompile_first_message(
         + "Keep this offline index concise (`<= 6` tool steps, target `< 45s`) so live hunting starts right away.\n"
         + f"- Index `{repo}` (`manifest.json`, `pages/`, `src/sourcemap-recovered/`, `src/unbundled/`, `api/routes.json`, `api/forms.json`, `api/graphql-schema.graphql`) and `{shared / 'evidence-index.json'}`.\n"
         + f"- Update `{targets_md}` with a **strictly factual, unranked code & doc inventory**: endpoints, HTTP methods, request/response field names, auth headers, feature flags, GraphQL ops, DOM sinks, and verbatim doc quotes with exact `file:line` citations.\n"
-        + "- **DO NOT speculate offline:** NEVER invent milestone/rung numbers (`Rung 1/2/3/4`), NEVER label any lead 'most likely' or 'intended privileged channel', and NEVER prescribe untested copy-paste JSON/header exploit payloads (leave all prioritization and payload construction to live `web_deep`).\n\n"
+        + "- **DO NOT speculate offline:** never invent milestone/rung numbers (`Rung 1/2/3/4`), never label any lead 'most likely' or 'intended privileged channel', and never prescribe untested copy-paste JSON/header exploit payloads (leave all prioritization and payload construction to live `web_deep`).\n\n"
         + preview
         + "\n"
     )
