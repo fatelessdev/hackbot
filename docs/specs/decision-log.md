@@ -2008,6 +2008,17 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — Clean-Checkout Test Path Portability, `evals/` Skip Guards & Isolated Config Teardown
+
+- **Root Cause:** Tracked web tests hardcoded `/home/fate1ess` paths (including a vacuous 0-file skill budget glob in `tests/web/test_turn62_hardening.py`), loaded gitignored `evals/bbarena-ctf/run_ctf.py` without `pytest.skip` guards, and called `set_config(None)` in `finally` blocks (`tests/conftest.py`, `tests/core/test_program_scoped_handoffs.py`, `tests/gateway/test_hb_client_reconnect.py`), clearing `_isolated_default_config` so subsequent `get_config()` calls fell back to `~/.local/share/hackbot/hunt.sqlite`.
+- **Fixes Shipped (Tests + Parity Invariants Only; Zero Runtime / Frozen-Zone Edits):**
+  1. **Repo-relative test paths & non-vacuous skill checks (`tests/web/{test_gen4_regressions,test_gen8_turn85_fixes,test_turn62_hardening,test_web_coverage_watchdog_actors,test_browser_a_and_b,test_harness_overhaul_v8}.py`):** Replaced all hardcoded `/home/fate1ess` literals with `Path(__file__).resolve().parents[2]`, `tmp_path`, or `/home/alice/secret`, and asserted `len(skill_files) >= 8` in `test_turn62_hardening.py`.
+  2. **Guarded gitignored `evals/` tests (`tests/web/{test_gen4_regressions,test_gen7_tarnbuckle_turn80_upgrades,test_gen8_turn84_fixes,test_gen8_turn85_fixes}.py`):** Added `if not run_ctf_path.is_file(): pytest.skip(...)` guards using `importlib.util.spec_from_file_location` (removing `sys.path.insert`), and split `run_ctf` archive checks into dedicated guarded test functions so live FTS5 redaction, `compact_brief`, and `--cookies-json` parity assertions always execute on clean checkouts.
+  3. **Airtight config teardown (`tests/conftest.py`, `tests/core/test_program_scoped_handoffs.py`, `tests/gateway/test_hb_client_reconnect.py`):** Captured `prev = get_config()` and restored `set_config(prev)` in `finally`, and passed explicit `data_dir`/`var_dir`/`work_dir` under `tmp_path` to `fail_cfg`/`pass_cfg`.
+  4. **Parity & negative-control guards (`tests/test_spec_parity.py`):** Added static checks banning `/home/fate1ess` literals in `tests/**/*.py` and `set_config(None)` outside `tests/conftest.py`, plus a runtime teardown check verifying `get_config().db_path` remains under pytest `basetemp` and never falls back to `~/.local/share/hackbot/hunt.sqlite`.
+- **External Check — PASS:**
+  - **PASS:** `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q tests/test_architecture_boundaries.py tests/test_spec_parity.py` and full `TMPDIR=/tmp python -m pytest -p no:cacheprovider -q` pass on a clean checkout with `0` failures, `0` hardcoded author paths, `>= 8` web skills validated in `test_turn62_hardening.py`, and `0` host DB touches.
+  - **FAIL:** Any clean-checkout failure, any hardcoded `/home/fate1ess` literal in `tests/`, any `set_config(None)` outside `tests/conftest.py`, or any `get_config().db_path` escaping pytest `basetemp`.
 ## Turn 86 — JS Auto-Mirror Raw URL Resolution, Crawl `js_urls` Sidecar Persistence & `js_extract --diff-prev`
 
 - **Primary Evidence:**
@@ -2028,6 +2039,15 @@
 - **External Check — PASS:**
   - **PASS:** `TMPDIR=/tmp pytest -p no:cacheprovider -q tests/runtime/test_hq.py tests/web/test_scope_import_and_cli.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with `0` failures; `hq-plugin/add_target.luau` starts with `--!strict`, uses only `@ds/*` components and `$space.*` tokens, wires `--import-file`/`--import-format` with empty-URL support when spec files exist; GraphQL introspection JSON and SDL imports verify `approved_scope_hash`, emit omission warnings when base URLs are absent, fail cleanly without DB writes when no origins exist, and preserve anti-AI `prohibited` refusal; `hb` zipapp builds and exposes `graphql` in `hb hq add-web --help` and `hb scope test --help`.
   - **FAIL:** Any regression in existing tests, any bypass of anti-AI refusal or `approved_scope_hash`, or any missing `graphql` choice in CLI or HQ Luau plugin.
+## Turn 87 — Store-Gated `env-report` Channel (`SCHEMA_VERSION = 10`, `hb env-report`, `env_report` RPC & `env_report_created` Event)
+
+- **Context:** Unattended code and web agents lacked a safe channel to alert operators when credentials break, tools are missing, proxies fail, or targets go down.
+- **Changes Applied (Zero Shims, Strict Layer Boundaries):**
+  1. **Schema v10 & Fail-Closed Store Gate (`core/store.py`):** Bumped `SCHEMA_VERSION` from `9` to `10` (preserving strict fail-fast `PRAGMA user_version` enforcement with zero migration shims), added `env_reports` table + status/target indexes to `SCHEMA_SQL`, and implemented `create_env_report`, `get_env_report`, `list_env_reports`, and `resolve_env_report`. Every `create_env_report` call scrubs `summary` and optional `evidence_flow_id` via `redact_text` and enforces fail-closed `scan_secret_leaks` before writing to SQLite or emitting `env_report_created` to `events.jsonl` (never echoing raw secret values on rejection).
+  2. **Gateway & CLI (`gateway/ops.py`, `cli.py`, `runtime/hq.py`):** Added `env_report` to `V7Ops.V7_SYNC_OPS` and every role in `ROLE_PROJECTIONS` (kept out of `LIVE_NETWORK_OPS` so offline roles can report failures), deriving `target_id`/`run_id`/`role` strictly from the authenticated run; added `env-report` to `AGENT_COMMANDS` and `build_parser` (visible to both code and web agents, with host-only `--target` fallback to `HuntStore` when no capability token is present); registered `"env_report_created"` in `hq._EVENTS`.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_env_reports.py`, `tests/gateway/test_env_report_gateway_cli.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the 4 updated `SCHEMA_VERSION == 10` tests pass cleanly; `scripts/build-hb-zipapp.sh` builds `hb` with `hb env-report --help` working cleanly.
+  - **FAIL:** Any unredacted secret/PII reaching `env_reports` or `events.jsonl`, any raw secret echoed in error payloads, any architecture boundary violation, or any schema-version regression.
 
 ---
 ## External Check (Pass / Fail Criterion)

@@ -32,7 +32,7 @@ from hackbot.core.util import safe_json_dumps
 OP_TIMEOUT_S: dict[str, float] = {"race": 120.0, "desync": 120.0, "oob_poll": 90.0, "probe": 120.0, "crawl": 120.0}
 # Commands agents run through the gateway; on the host they find their token in `.hb-token`.
 AGENT_COMMANDS = frozenset({
-    "candidate", "verdict", "prior", "scope", "fact", "static", "build",
+    "candidate", "verdict", "prior", "scope", "fact", "static", "build", "env-report",
     "req", "probe", "crawl", "report", "cvss", "sweep", "obs", "obj",
     "race", "desync", "oob", "js", "jwt", "proto", "compact-brief", "evidence-index", "session", "oracle",
 })
@@ -2281,9 +2281,51 @@ def build_parser(*, surface: str | None = None, sandboxed: bool | None = None) -
     sa_sl = sa_sub.add_parser("slither", help="slither (foundry framework, FFI disabled, offline)")
     sa_sl.add_argument("subpath", help="Foundry project path relative to the run workspace")
 
+    er = _add("env-report", help="Report an environment, auth, tool, or proxy failure to operators")
+    er.add_argument(
+        "--kind",
+        required=True,
+        choices=("auth_broken", "tool_missing", "proxy_error", "target_down", "other"),
+        help="Failure category",
+    )
+    er.add_argument("--summary", required=True, help="Concise description of the environment failure")
+    er.add_argument("--evidence-flow", dest="evidence_flow", default=None, help="Optional flow_id showing the failure")
+    er.add_argument("--blocking", action="store_true", help="Mark the failure as blocking the hunt")
+    if not in_sandbox:
+        er.add_argument("--target", default=None, help="Target id (host only)")
+
     if in_sandbox or surf in ("web", "code"):
         sub.metavar = "{" + ",".join(visible_cmds) + "}"
     return p
+
+
+def _env_report_cmd(args: argparse.Namespace, cfg: HackbotConfig, cl: HbClient) -> dict[str, Any]:
+    if cl.cap_token:
+        return cl.call(
+            "env_report",
+            kind=str(args.kind),
+            summary=str(args.summary),
+            evidence_flow_id=getattr(args, "evidence_flow", None),
+            blocking=bool(getattr(args, "blocking", False)),
+        )
+    from hackbot.core.store import HuntStore
+
+    cfg.ensure_dirs()
+    store = HuntStore(cfg.db_path, config=cfg)
+    try:
+        record = store.create_env_report(
+            kind=str(args.kind),
+            summary=str(args.summary),
+            target_id=getattr(args, "target", None),
+            role="host",
+            evidence_flow_id=getattr(args, "evidence_flow", None),
+            blocking=bool(getattr(args, "blocking", False)),
+        )
+    except (ValueError, KeyError) as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        store.close()
+    return {"ok": True, **record}
 
 
 def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None = None) -> dict[str, Any]:
@@ -2370,6 +2412,8 @@ def dispatch(args: argparse.Namespace, cl: HbClient, cfg: HackbotConfig | None =
         return _run_orchestrator(args, config)
     if cmd == "status":
         return _host_status(config, cl)
+    if cmd == "env-report":
+        return _env_report_cmd(args, config, cl)
     if cmd == "req":
         return _req_cmd(args, config, cl)
     if cmd == "report":
