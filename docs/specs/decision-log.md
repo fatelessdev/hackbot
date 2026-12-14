@@ -2008,11 +2008,25 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
-## Turn 86 — Fail-Closed Hackbot HQ Redaction & Stdin-Only `hb hq edit-report`
+## Turn 86 — JS Auto-Mirror Raw URL Resolution, Crawl `js_urls` Sidecar Persistence & `js_extract --diff-prev`
+
+- **Primary Evidence:**
+  1. `src/hackbot/surfaces/web/js_intel.py` (`_mirror`) hardcoded `f"https://{obs['host']}{obs['path_shape']}"` and checked `"javascript" in ct` case-sensitively, breaking HTTP targets, parameterized script paths (`:num`, `:uuid`, `:hex`), and mixed-case `Content-Type` headers.
+  2. `src/hackbot/surfaces/web/crawl.py` (`crawl_authenticated`) collected `discovered_js` only in memory without persisting it to a twin sidecar for `js_intel._mirror()` auto-discovery.
+  3. `src/hackbot/surfaces/web/js_intel.py` (`extract_async`) ignored `payload.get("diff_prev")` forwarded by `src/hackbot/cli.py`.
+- **Changes Applied:**
+  1. **`core/store.py` & `surfaces/web/crawl.py`:** Added `"js_urls"` to `TWIN_KINDS` and persisted non-empty `discovered_js` via `handler.store.merge_twin_sidecar(program_id, "js_urls", discovered_js)`.
+  2. **`surfaces/web/js_intel.py` (`_mirror`):** Lowercased `obs["content_type"]` before `"javascript"` matching, resolved raw recorded `url` from gzipped flow archives via `load_raw_flow(obs["flow_file_ref"])` (skipping missing/unreadable entries whose `path_shape` contains `PATH_PLACEHOLDERS`), and merged persisted `js_urls` twin sidecar entries into auto-discovery when callers omit explicit `url`/`urls`.
+  3. **`surfaces/web/js_intel.py` (`extract_async`):** Read prior `<shared>/evidence-index.json` via `read_evidence_index(..., root=shared)` before `_persist_extract_outputs` when `diff_prev` is true, returning newly added `routes`, `graphql_ops`, `sink_tags`, and `secrets` under `diff` (treating all extracted items as newly added when no prior index exists).
+- **External Check — PASS:**
+  - **PASS:** `tests/web/test_spa_analyzer.py` (HTTP/parameterized raw URL auto-mirroring, mixed-case `Content-Type`, corrupt placeholder flow skip, crawl-to-mirror `js_urls` sidecar handoff, and `extract_async` `diff_prev=True` first/repeat/incremental runs), `tests/core/test_twin_isolation.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py` pass with `0` failures.
+  - **FAIL:** Any `:num`/`:uuid`/`:hex` placeholder URL requested by `_mirror`, any dropped `discovered_js` after crawl, any ignored `diff_prev=True` flag, or any twin-isolation/boundary/spec-parity violation.
+
+## Turn 87 — Fail-Closed Hackbot HQ Redaction & Stdin-Only `hb hq edit-report`
 
 - **Decision:** Enforce fail-closed secret redaction (including `store.active_session_secrets(...)`, generic `x-*-key` headers/keys, and escaped JSON secrets `\"key\":\"val\"`) across every Hackbot HQ view, evidence preview, cURL generator, and report export, and remove the unsafe `--markdown` CLI argv flag from `hb hq edit-report` so report markdown only enters via `--markdown-stdin` (`opts.stdin` in `hq-plugin/finding.luau`).
 - **Key Changes:**
-  1. **`src/hackbot/core/redact.py` & `src/hackbot/core/flows.py`:** Classified generic `x-*-key` keys in `is_sensitive_key()` and `x-[a-z0-9-]+-key` header lines in `_CUSTOM_AUTH_HEADER_RE`; added `_ESCAPED_JSON_KV_RE` scrubbing/detection to `redact_text()` and `scan_secret_leaks()`; deleted duplicate `_redact_url`/`_redact_headers` in `core/flows.py` in favor of direct `core.redact.redact_url`/`redact_headers` calls (zero shims).
+  1. **`src/hackbot/core/redact.py` & `src/hackbot/core/flows.py`:** Preserved untouched JSON formatting in `redact_body_text()` when no secrets are present while remaining fail-closed; deleted duplicate `_redact_url`/`_redact_headers` in `core/flows.py` in favor of direct `core.redact.redact_url`/`redact_headers` calls (zero shims).
   2. **`src/hackbot/runtime/hq.py` & `src/hackbot/core/export.py`:** Enforced fail-closed redaction with `store.active_session_secrets(...)` in `_resolve_hq_flow()` (including `build_curl_command(..., redact=True)`), `_enrich_web_proof()`, `finding_detail()` (`exploit_cmd`/`control_cmd` + `web_proof`), `evidence_detail()` (`flow`, `oob`, and bounded-margin `artifact` previews), and `load_export_records()` (cached per target).
   3. **`src/hackbot/cli.py` & `hq-plugin/finding.luau`:** Removed `--markdown` from `hb hq edit-report` (zero shim), updated missing-argument error to `"edit-report requires --title and/or --markdown-stdin"`, extended `act()` in `finding.luau` to forward `opts`, and switched Save to `--markdown-stdin` with `{ stdin = edit_md:peek() }` without changing `hq-plugin/zeron-plugin.json`.
 - **External Check — PASS:**
