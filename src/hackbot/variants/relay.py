@@ -8,7 +8,7 @@ Directly targets `var-04-solo`'s empirically observed Hard-lab failure modes:
 Architecture (zero Workstream chatter, zero concurrent state clobbering, SQLite state machine):
   - Step 0: Shared 0-token deterministic Stage 0 + conditional 0-RPS `site-repo/` pre-pass.
   - Wave 1 (`web_deep`, Model A): Unbroken CodeMode hunter using `WebScopeProxy` + single-source `hb` CLI.
-  - Smart Adaptive Handoff (natural finish, stall-only rotation, or watchdog-fixation early rotation;
+  - Smart Adaptive Handoff (natural finish or stall-only rotation;
     wave-local clocks + active-candidate-only timestamps; never interrupts productive streaks).
   - Explicit `draining` -> `archived` -> `running` SQLite state machine (`relay_state` table + `runs.wave`):
     interrupts busy waves during `draining` and delays archival + next-wave launch until shutdown confirms.
@@ -40,7 +40,6 @@ from hackbot.core.util import (
     utc_now_iso,
 )
 from hackbot.surfaces.web import coverage
-from hackbot.surfaces.web.watchdog import FIXATION_STEER_TRIGGERS
 from hackbot.variants.common import (
     load_dossier_brief_parts,
     start_step0_and_optional_decompile,
@@ -195,42 +194,6 @@ def _active_candidate_clock(
             latest_ts = ts
     ref_ts = latest_ts if latest_ts is not None else wave_start_ts
     return max(0.0, (now - ref_ts) / 60.0), latest_ts
-
-
-def _count_fixation_steers_since(
-    orch: Any,
-    store: "HuntStore",
-    run_id: str,
-    *,
-    since_ts: float,
-) -> int:
-    """Count watchdog fixation steers emitted for *run_id* since *since_ts*."""
-    state_count = 0
-    wd_map = getattr(orch, "_web_watchdog_state", None)
-    if isinstance(wd_map, dict):
-        rstate = wd_map.get(run_id)
-        if isinstance(rstate, dict):
-            ts_list = rstate.get("fixation_steer_timestamps") or []
-            state_count = sum(1 for t in ts_list if isinstance(t, (int, float)) and float(t) >= since_ts)
-
-    event_count = 0
-    ev_path = store.config.events_log_path
-    if ev_path.is_file():
-        try:
-            for raw in ev_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                ev = safe_json_loads(raw, None)
-                if not isinstance(ev, dict):
-                    continue
-                if ev.get("kind") != "hunter_steered" or str(ev.get("run_id") or "") != run_id:
-                    continue
-                if str(ev.get("trigger") or "") not in FIXATION_STEER_TRIGGERS:
-                    continue
-                dt = parse_iso_ts(str(ev.get("ts") or ""))
-                if dt is not None and dt.timestamp() >= since_ts:
-                    event_count += 1
-        except OSError:
-            pass
-    return max(state_count, event_count)
 
 
 def _send_wrapup_steer(orch: Any, run: Any, text: str) -> None:
@@ -1003,8 +966,6 @@ def dispatch_relay_target(
     soft_share = float(getattr(cfg, "relay_wave1_soft_share", 0.60))
     hard_share = float(getattr(cfg, "relay_wave1_hard_share", 0.68))
     stall_window_m = float(getattr(cfg, "relay_stall_window_minutes", 20.0))
-    fixation_thresh = max(1, int(getattr(cfg, "relay_fixation_steer_threshold", 2)))
-    wrapup_grace_m = float(getattr(cfg, "relay_wrapup_grace_minutes", 5.0))
 
     now = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
     _target_elapsed_m, budget_m, remaining_m = _elapsed_and_remaining_minutes(
@@ -1091,7 +1052,7 @@ def dispatch_relay_target(
         advance_web_verification(orch, target_id, producers_done=False, label="relay")
         return
 
-    # 4. Active wave monitoring: wave-local clock, active-candidate-only stall tracking, watchdog fixation escalation.
+    # 4. Active wave monitoring: wave-local clock and active-candidate-only stall tracking.
     if deep_live is not None and current_wave < max_waves and (budget_m <= 0 or remaining_m >= min_w2_m):
         rid = str(deep_live["run_id"])
         if state.get("active_run_id") != rid:
@@ -1125,21 +1086,11 @@ def dispatch_relay_target(
                 wrapup_dt = None
 
         is_stalled = since_cand_m >= stall_window_m
-        wave_start_dt = parse_iso_ts(wave_started_at)
-        steer_since_ts = latest_active_ts if latest_active_ts is not None else (wave_start_dt.timestamp() if wave_start_dt else 0.0)
-        fixation_steers = _count_fixation_steers_since(orch, store, rid, since_ts=steer_since_ts)
 
         # Check hard rotation -> enter `draining` state (interrupt Wave N; archive & launch Wave N+1 on next tick once stopped).
         if wrapup_rid == rid:
-            wrapup_trigger = str(state.get("wrapup_trigger") or "stall_timer")
-            should_drain = False
+            should_drain = is_stalled and wave_budget_m > 0 and wave_elapsed_m >= wave_budget_m * hard_share
             drain_reason = "stall_rotation"
-            if wrapup_trigger == "watchdog_fixation":
-                drain_reason = "watchdog_fixation_rotation"
-                if wrapup_dt is not None and (now - wrapup_dt.timestamp()) / 60.0 >= wrapup_grace_m:
-                    should_drain = True
-            elif is_stalled and wave_budget_m > 0 and wave_elapsed_m >= wave_budget_m * hard_share:
-                should_drain = True
 
             if should_drain:
                 store.upsert_relay_state(
@@ -1160,36 +1111,6 @@ def dispatch_relay_target(
                     },
                 )
                 return
-
-        # Check early wrap-up steer triggered by repeated watchdog fixation steers with 0 new active candidates.
-        if wrapup_rid != rid and fixation_steers >= fixation_thresh:
-            store.upsert_relay_state(
-                target_id,
-                wrapup_sent_for_run=rid,
-                wrapup_sent_at=_now_iso(now),
-                wrapup_trigger="watchdog_fixation",
-            )
-            _send_wrapup_steer(
-                orch,
-                deep_live,
-                f"[Relay Checkpoint] Watchdog issued {fixation_steers} fixation steers with 0 new active candidates "
-                f"(wave elapsed {wave_elapsed_m:.1f}m, {remaining_m:.0f}m remaining). File any verified finding or "
-                f"primitive (`primitives.md`) now and wrap up cleanly so a fresh cross-model Wave {current_wave + 1} "
-                f"hunter can take over.",
-            )
-            store.append_event(
-                "relay_wrapup_nudge",
-                {
-                    "target_id": target_id,
-                    "wave": current_wave,
-                    "run_id": rid,
-                    "wave_elapsed_m": wave_elapsed_m,
-                    "trigger": "watchdog_fixation",
-                    "fixation_steers": fixation_steers,
-                },
-            )
-            advance_web_verification(orch, target_id, producers_done=False, label="relay")
-            return
 
         # Check timer-based soft wrap-up steer (wave-local elapsed >= wave_budget_m * soft_share AND stalled).
         if (

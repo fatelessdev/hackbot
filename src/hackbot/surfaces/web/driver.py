@@ -822,7 +822,6 @@ class WebSurfaceDriver:
             from hackbot.surfaces.web import watchdog
 
             state = orch._web_watchdog_state.setdefault(rid, {})
-            before_json = safe_json_dumps(state)
             await orch._ensure_run_session_id(run)
 
             gone = watchdog.is_target_gone_410(orch.store, tid, now=now)
@@ -840,48 +839,6 @@ class WebSurfaceDriver:
                     "File any already-proved findings now and wrap up."
                 )
                 await orch.ipc.command(chat_id, {"kind": "steer", "prompt": stop_prompt})
-                return
-
-            decision = watchdog.evaluate_web_hunter_steer(orch.store, orch.cfg, run, now=now, state=state)
-            if decision is not None:
-                trigger, prompt = decision
-                orch.store.set_run_watchdog_state(rid, state)
-                await orch.ipc.command(chat_id, {"kind": "steer", "prompt": prompt})
-                orch.store.update_run_sync(rid, nudge_count=int(run["nudge_count"] or 0) + 1)
-                orch.store.append_event(
-                    "hunter_steered",
-                    {"run_id": rid, "target_id": tid, "role": role, "trigger": trigger},
-                )
-                log.info("hunter_steered target=%s run=%s role=%s trigger=%s", tid, rid, role, trigger)
-                return
-
-            handoff_note = watchdog.should_escalate_unrecovered_fixation(orch.store, run, now=now, state=state)
-            if safe_json_dumps(state) != before_json:
-                orch.store.set_run_watchdog_state(rid, state)
-            if handoff_note is not None:
-                state["escalated"] = True
-                orch.store.set_run_watchdog_state(rid, state)
-                t_row = orch.store.get_target(tid)
-                if t_row is not None and t_row["shared_folder"]:
-                    with contextlib.suppress(OSError):
-                        sf = Path(str(t_row["shared_folder"]))
-                        sf.mkdir(parents=True, exist_ok=True)
-                        safe_write_text(sf, "watchdog-handoff.md", handoff_note + "\n")
-                orch.store.append_event(
-                    "watchdog_escalated",
-                    {
-                        "run_id": rid,
-                        "target_id": tid,
-                        "role": role,
-                        "steer_count": int(state.get("steer_count") or 0),
-                        "consecutive_unrecovered_steers": int(state.get("consecutive_unrecovered_steers") or 0),
-                    },
-                )
-                log.warning("watchdog_escalated target=%s run=%s role=%s — rotating session", tid, rid, role)
-                await orch.replace(
-                    run,
-                    f"exhausted {int(state.get('consecutive_unrecovered_steers') or 0)} unrecovered fixation steers; ruled-out handoff written to watchdog-handoff.md",
-                )
                 return
         except Exception as exc:
             log.warning("hunter_steer_failed run=%s error=%s", rid, exc)

@@ -411,8 +411,6 @@ class HackbotConfig:
     relay_wave1_soft_share: float = 0.60
     relay_wave1_hard_share: float = 0.68
     relay_stall_window_minutes: float = 20.0
-    relay_fixation_steer_threshold: int = 2
-    relay_wrapup_grace_minutes: float = 5.0
     relay_wave1_model: tuple[str, str] = field(
         default_factory=lambda: _role_from_env(
             "RELAY_WAVE1",

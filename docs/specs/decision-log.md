@@ -2008,6 +2008,17 @@
   - **PASS:** Full `pytest -p no:cacheprovider -q tests/ evals/bbarena-ctf/test_harness.py` passes with `0` failures (including all 10 new Turn-85 tests in `tests/web/test_gen8_turn85_fixes.py`, `tests/test_architecture_boundaries.py`, and `tests/test_spec_parity.py`); `/opt/hb-tools/bin/hb` rebuilt and restarted `hackbot-gateway.service` passes `hb doctor` (`ok: true`).
   - **FAIL:** Any pre-prior candidate/sibling title leak into launch prompt or `evidence-N.json`, any mid-run `budget` leak on hunter `candidate`/`verdict` at `> 15m`, any `0644` archived flow/DB/transcript or raw secret echo in `report_lint`, or any test/doctor failure.
 
+## Turn 86 — Remove Heuristic Watchdog Steers & Preserve Physical `is_target_gone_410` Breaker
+
+- **Primary Evidence:** Unhobbling audit (`hackbot-v9-stitch-implementation-brief.md` §3.1 & §6) across 9 archived runs showed 43 heuristic watchdog steers (`evaluate_web_hunter_steer` / `should_escalate_unrecovered_fixation` in `src/hackbot/surfaces/web/watchdog.py`) rescued `0/43` flags and disrupted active hunts on Tarnblisset Gen 7 and Tarnbuckle A.
+- **Changes Applied (Zero Fallbacks, Zero Feature Flags):**
+  1. **Watchdog (`src/hackbot/surfaces/web/watchdog.py`):** Deleted `evaluate_web_hunter_steer`, `should_escalate_unrecovered_fixation`, and all 6 heuristic steer detectors, constants, and helpers; kept `_iso_from_ts` and the 35-line physical `is_target_gone_410` dead-target breaker intact.
+  2. **Driver, Relay & Config (`src/hackbot/surfaces/web/driver.py`, `src/hackbot/variants/relay.py`, `src/hackbot/core/config.py`):** Deleted heuristic steer and `watchdog-handoff.md` escalation blocks from `WebSurfaceDriver.maybe_steer_run()` while preserving `is_target_gone_410`, the persisted `gone_410_paused` latch (`runs.watchdog_state_json`), and its reset on `WebSurfaceDriver.resume_target()`. Deleted `FIXATION_STEER_TRIGGERS`, `_count_fixation_steers_since`, and watchdog-fixation early wrap-up/drain logic from `relay.py`, and removed dead `relay_fixation_steer_threshold` / `relay_wrapup_grace_minutes` config fields. Retained historical `hunter_steered` event label in `runtime/hq.py`.
+  3. **Specs & Tests (`docs/specs/implementation.md`, `tests/web/`):** Updated `docs/specs/implementation.md` §3.6 to document only the physical `is_target_gone_410` breaker; removed obsolete heuristic steer tests across `tests/web/` and added focused `is_target_gone_410` and `gone_410_paused` unit/resume tests in `tests/web/test_watchdog_state_machine.py`.
+- **External Check — PASS:**
+  - **PASS:** (1) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_watchdog_state_machine.py`, and full sandbox-compatible pytest suites pass with `0` failures; (2) `grep` confirms zero remaining references to `evaluate_web_hunter_steer`, `should_escalate_unrecovered_fixation`, `FIXATION_STEER_TRIGGERS`, `watchdog-handoff`, `watchdog_escalated`, `_underexplored_2xx_endpoints`, or `relay_fixation_steer_threshold` in `src/` and `tests/`; (3) `scripts/build-hb-zipapp.sh` builds and self-verifies `hb`.
+  - **FAIL:** Any remaining heuristic steer code/call-site/test, any regression in `is_target_gone_410` or `gone_410_paused` persistence/resume reset, or any red boundary/spec/unit test.
+
 ---
 ## External Check (Pass / Fail Criterion)
 

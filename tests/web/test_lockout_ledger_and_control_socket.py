@@ -37,7 +37,6 @@ from hackbot.surfaces.web.proxy import (
     proxy_control_socket_path,
     proxy_control_token_path,
 )
-from hackbot.surfaces.web.watchdog import evaluate_web_hunter_steer
 from tests.seed import seed_run, seed_web_target
 
 
@@ -639,75 +638,3 @@ def test_proxy_control_socket_alerts_and_cli_unfreeze_subsecond(
     # stop() must unlink control socket and host-only token cleanly
     assert not ctl_path.exists()
     assert not proxy_control_token_path(tmp_cfg, tid).exists()
-
-
-def test_watchdog_excludes_merged_lockouts_across_restarts(
-    store: HuntStore, tmp_cfg: HackbotConfig
-) -> None:
-    _prog, tid = seed_web_target(store)
-    start_ts = 1_700_000_000.0
-    seed_run(store, run_id="run_wd", target_id=tid, role="web_deep")
-    store.set_run_session("run_wd", chat_id="chat_wd", session_id="sess_wd")
-    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (_iso_at(start_ts), "run_wd"))
-    store.conn.commit()
-    run = store.get_run("run_wd")
-
-    # Seed 25 distinct 200 observations spread over the run so total_obs >= 20 and no fixation/404 triggers
-    for i in range(25):
-        store.insert_observation(
-            Observation(
-                flow_id=new_ulid("flow_"),
-                ts=_iso_at(start_ts + 60 + i * 30),
-                target_id=tid,
-                actor_profile="user_a",
-                host="app.example.com",
-                method="GET",
-                path_shape=f"/api/v1/ok/{i}",
-                status=200,
-                body_hash=f"ok{i}",
-                body_len=100,
-                flow_file_ref="/tmp/ok.json.gz",
-                scope_status="in_scope",
-            )
-        )
-
-    # Record overlapping lockouts totaling 40 minutes:
-    # waf_freeze: [start+600, start+2400] (30m) + session_expired: [start+1800, start+3000] (20m) => merged [600, 3000] = 40m
-    store.open_lockout(
-        tid,
-        "waf_freeze",
-        scope_key="app.example.com",
-        reason="waf",
-        started_at=_iso_at(start_ts + 600),
-        expires_at=_iso_at(start_ts + 2400),
-    )
-    store.open_lockout(
-        tid,
-        "session_expired",
-        scope_key="user_a",
-        reason="401",
-        started_at=_iso_at(start_ts + 1800),
-    )
-    store.close_lockouts(
-        tid,
-        kind="session_expired",
-        scope_key="user_a",
-        cleared_by="session_refresh",
-        cleared_at=_iso_at(start_ts + 3000),
-    )
-
-    # At wall-clock +230m (budget=240m): raw remaining would be 10m (<=15m),
-    # but locked_s=40m => active elapsed=190m, active remaining=50m -> MUST NOT trigger low_budget_zero_candidates!
-    now_230m = start_ts + 230 * 60
-    fresh_state_after_restart: dict[str, Any] = {"last_checkpoint_ts": now_230m, "last_checkpoint_obs": 25}
-    decision = evaluate_web_hunter_steer(store, tmp_cfg, run, now=now_230m, state=fresh_state_after_restart)
-    assert decision is None
-
-    # At wall-clock +270m: active elapsed=230m, active remaining=10m (<=15m) -> triggers low_budget_zero_candidates!
-    now_270m = start_ts + 270 * 60
-    fresh_state_2: dict[str, Any] = {"last_checkpoint_ts": now_270m, "last_checkpoint_obs": 25}
-    decision2 = evaluate_web_hunter_steer(store, tmp_cfg, run, now=now_270m, state=fresh_state_2)
-    assert decision2 is not None
-    trigger, prompt = decision2
-    assert trigger == "low_budget_checkpoint"
-    assert "~10m remaining of your 240m budget" in prompt

@@ -200,39 +200,6 @@ def test_t85_3_budget_hidden_in_ops_above_15m_and_sigusr1_extension_resets_low_b
     assert list_res["ok"] is True
     assert "budget" not in list_res
 
-    # Watchdog: if low_budget_steered already fired and budget was extended (remaining > 17m),
-    # watchdog clears low_budget_steered and emits `budget_extended` anti-wrap-up steer!
-    now_ts = datetime.now(timezone.utc).timestamp()
-    state: dict[str, Any] = {"low_budget_steered": True}
-    start_iso = datetime.fromtimestamp(now_ts - 72 * 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (start_iso, "run_bud85"))
-    for i in range(30):
-        obs_iso = datetime.fromtimestamp(now_ts - 60 * 60 + i, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        store.insert_observation(
-            Observation(
-                flow_id=f"flow_bud85_{i:02d}", ts=obs_iso, target_id="tgt_bud85",
-                actor_profile="user_a", host="app.example.test", method="GET",
-                path_shape=f"/api/p/{i}", status=200, content_type="application/json",
-                body_hash=f"{i:064x}", body_len=10, flow_file_ref="",
-                entities_json="{}", scope_status="in_scope", unreliable=0, run_id="run_bud85",
-            )
-        )
-    store.conn.commit()
-    (tmp_cfg.var_dir / ".hunt-budget-minutes").write_text("115\n", encoding="utf-8")
-    (tmp_cfg.data_dir / ".hunt-budget-minutes").write_text("115\n", encoding="utf-8")
-    res = web_wd.evaluate_web_hunter_steer(
-        store,
-        tmp_cfg,
-        store.get_run("run_bud85"),
-        now=now_ts,
-        state=state,
-    )
-    assert res is not None
-    trig, prompt = res
-    assert trig == "budget_extended"
-    assert state["low_budget_steered"] is False
-    assert "extended" in prompt.lower() and "do not wrap up early" in prompt.lower()
-
 
 def test_t85_4_obs_list_no_filter_returns_total_and_has_more(store: HuntStore, tmp_cfg: HackbotConfig) -> None:
     _seed_web(store, tmp_cfg, "tgt_obs85")

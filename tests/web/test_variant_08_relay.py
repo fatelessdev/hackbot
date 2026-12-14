@@ -704,8 +704,8 @@ def test_max_waves_3_gives_wave2_own_wave_local_clock(tmp_path: Path) -> None:
         store.close()
 
 
-def test_watchdog_fixation_steers_trigger_early_wrapup_via_steer_and_flush(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path, max_hunt_minutes=100, relay_fixation_steer_threshold=2, relay_wrapup_grace_minutes=5.0)
+def test_orchestrator_flush_dispatches_steer_via_ipc_command(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path, max_hunt_minutes=100)
     store = HuntStore(cfg.db_path, config=cfg)
     try:
         tid, _prog_id, _shared = _seed_web_target(store, cfg, "relay-wd")
@@ -713,34 +713,6 @@ def test_watchdog_fixation_steers_trigger_early_wrapup_via_steer_and_flush(tmp_p
         start_relay_target(orch, tid)
         w1 = store.live_run(tid, "web_deep")
         assert w1 is not None
-        w1_id = str(w1["run_id"])
-
-        t0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
-        t0_iso = t0.isoformat().replace("+00:00", "Z")
-        store.upsert_relay_state(tid, started_at=t0_iso, wave_started_at=t0_iso, wave_budget_m=100.0)
-        store.conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (t0_iso, w1_id))
-        store.conn.commit()
-
-        # Simulate 2 watchdog fixation steers early in Wave 1 (only 18m elapsed, well before 60% soft share)
-        orch._web_watchdog_state[w1_id] = {
-            "fixation_steer_timestamps": [
-                (t0 + timedelta(minutes=8)).timestamp(),
-                (t0 + timedelta(minutes=18)).timestamp(),
-            ]
-        }
-        orch.outbox.clear()
-        dispatch_relay_target(orch, tid, now_ts=(t0 + timedelta(minutes=19)).timestamp())
-        assert orch.posted == []
-        assert len(orch.steered) == 1
-        assert ("steer", w1_id, orch.steered[0][1]) in orch.outbox
-        assert "fixation steers" in orch.steered[0][1]
-        assert store.get_relay_state(tid)["wrapup_trigger"] == "watchdog_fixation"
-
-        # After 5m grace period with 0 new candidates -> enters `draining`
-        orch.outbox.clear()
-        dispatch_relay_target(orch, tid, now_ts=(t0 + timedelta(minutes=24)).timestamp())
-        assert store.get_relay_state(tid)["wave_state"] == "draining"
-        assert ("end", w1_id, "") in orch.outbox
 
         # Verify real Orchestrator.flush() dispatches ("steer", rid, text) via ipc.command
         commands: list[tuple[str, dict[str, Any]]] = []
