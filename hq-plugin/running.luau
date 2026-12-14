@@ -169,8 +169,10 @@ return function(zeron: any, hb: any, P: any): any
 							max = 8,
 							name = "Targets at once",
 							on_change = function(n: number)
+								local prev = read().settings.max_parallel
 								hb({ "hq", "limit", tostring(n) }, function(data: any, why: string?)
 									if not data then
+										limit:set(prev)
 										zeron.toast(why or "That didn't work")
 									end
 									props.changed()

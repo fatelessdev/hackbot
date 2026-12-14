@@ -67,6 +67,7 @@ return function(zeron: any, hb: any, P: any): any
 		local policy_text = ui.use_state("")
 		local settings_synced = ui.use_state(false)
 		local confirm_delete = ui.use_state(false)
+		local confirm_delete_actor = ui.use_state(nil :: string?)
 		local expanded_actor = ui.use_state(nil :: string?)
 		local cookies_in = ui.use_state("")
 		local header_in = ui.use_state("")
@@ -192,7 +193,7 @@ return function(zeron: any, hb: any, P: any): any
 			table.sort(out)
 			return out
 		end
-		local function run_bulk(action: string, reason: string?)
+		local function run_bulk(action: string, reason: string?, on_done: (() -> ())?)
 			local ids = selected_ids()
 			if #ids == 0 or busy:peek() then
 				return
@@ -210,6 +211,9 @@ return function(zeron: any, hb: any, P: any): any
 				busy:set(false)
 				if data then
 					local n = if type(data.updated) == "table" then #data.updated else #ids
+					if on_done then
+						on_done()
+					end
 					clear_selection()
 					zeron.toast(`Updated {P.count(n, "candidate")}`)
 					load()
@@ -233,8 +237,13 @@ return function(zeron: any, hb: any, P: any): any
 			hb(args, function(data: any, why: string?)
 				busy:set(false)
 				if data and type(data.content) == "string" then
+					local n = tonumber(data.count) or 0
+					if n == 0 or data.content == "" then
+						zeron.toast("Selected candidates have no reports to export")
+						return
+					end
 					local copied = pcall(ui.clipboard.write, data.content)
-					zeron.toast(if copied then `Copied {P.count(#ids, "redacted report")}` else "Exported, but clipboard write failed")
+					zeron.toast(if copied then `Copied {P.count(n, "redacted report")}` else "Exported, but clipboard write failed")
 				else
 					zeron.toast(why or "Export failed")
 				end
@@ -270,8 +279,8 @@ return function(zeron: any, hb: any, P: any): any
 					border_color = function(): string
 						return if is_checked() then P.YOU else "$text.disabled"
 					end,
-					bg = function(): string
-						return if is_checked() then P.YOU else "#00000000"
+					bg = function(): string?
+						return if is_checked() then P.YOU else nil
 					end,
 					on_click = function()
 						toggle_select(cid)
@@ -550,8 +559,8 @@ return function(zeron: any, hb: any, P: any): any
 					placeholder = `Why aren't these bugs? Agents on {props.id} will read this.`,
 					send = "Dismiss selected",
 					busy = is_busy,
-					on_send = function(text: string)
-						run_bulk("dismiss", text)
+					on_send = function(text: string, clear: () -> ())
+						run_bulk("dismiss", text, clear)
 					end,
 				},
 			})
@@ -863,17 +872,42 @@ return function(zeron: any, hb: any, P: any): any
 								end)
 							end,
 						},
-						IconButton {
-							icon = "close",
-							label = `Delete {actor}`,
-							size = "sm",
-							on_click = function()
-								if expanded_actor:peek() == actor then
-									expanded_actor:set(nil)
-								end
-								act({ "hq", "session-delete", props.id, actor }, `Deleted {actor}`)
-							end,
-						},
+						ui.switch(function(): string
+							return if confirm_delete_actor:get() == actor then "confirm" else "idle"
+						end, {
+							idle = IconButton {
+								icon = "close",
+								label = `Delete {actor}`,
+								size = "sm",
+								on_click = function()
+									confirm_delete_actor:set(actor)
+								end,
+							},
+							confirm = ui.row {
+								gap = "$space.2",
+								Button {
+									"Confirm delete",
+									tone = "danger",
+									size = "sm",
+									busy = is_busy,
+									on_click = function()
+										confirm_delete_actor:set(nil)
+										if expanded_actor:peek() == actor then
+											expanded_actor:set(nil)
+										end
+										act({ "hq", "session-delete", props.id, actor }, `Deleted {actor}`)
+									end,
+								},
+								Button {
+									"Cancel",
+									tone = "ghost",
+									size = "sm",
+									on_click = function()
+										confirm_delete_actor:set(nil)
+									end,
+								},
+							},
+						}),
 					},
 				},
 				ui.show(function(): boolean
@@ -1044,8 +1078,9 @@ return function(zeron: any, hb: any, P: any): any
 							busy = is_busy,
 							on_click = function()
 								if string.match(note:peek(), "%S") then
-									act({ "hq", "note", props.id, note:peek() }, "Agents will read it")
-									note:set("")
+									act({ "hq", "note", props.id, note:peek() }, "Agents will read it", nil, function()
+										note:set("")
+									end)
 								end
 							end,
 						},
@@ -1484,6 +1519,11 @@ return function(zeron: any, hb: any, P: any): any
 					},
 					rule = true,
 				},
+				P.stale_banner(function(): boolean
+					return d:get() ~= nil
+				end, function(): string?
+					return err:get()
+				end, load),
 				ui.presence(function(): string
 					return if d:get() == nil then (if err:get() then "failed" else "loading") else tab:get()
 				end, function(kind: string): Node
