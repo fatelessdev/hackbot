@@ -55,7 +55,7 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
     Every request goes through `GatewayHandler._execute_scoped_http` (enforcing `ScopeChecker`,
     `RateAndWafGuard`, DNS SSRF pinning, safe-harbor headers, actor credentials, and SQLite
     observation recording), then updates `<shared>/site-repo/api/{forms.json,openapi-inferred.json}`,
-    twin `routes` sidecar, and `<shared>/surface-dossier.md`.
+    twin `routes`/`js_urls` sidecars, and `<shared>/surface-dossier.md`.
     """
     tid = str(run["target_id"])
     t = handler.store.get_target(tid)
@@ -185,12 +185,14 @@ def crawl_authenticated(handler: "GatewayHandler", run: dict[str, Any], payload:
             }
         )
 
-    # Persist discovered forms, meta_csrf, routes, refreshed OpenAPI schema, and surface dossier
+    # Persist discovered forms, meta_csrf, routes, js_urls, refreshed OpenAPI schema, and surface dossier
     forms_path = html_forms.write_forms_artifact(shared, discovered_forms, meta_csrf=discovered_meta_csrf)
     all_forms = html_forms.read_forms_artifact(shared)
     all_meta_csrf = html_forms.read_meta_csrf_artifact(shared)
     if discovered_routes:
         handler.store.merge_twin_sidecar(program_id, "routes", discovered_routes)
+    if discovered_js:
+        handler.store.merge_twin_sidecar(program_id, "js_urls", discovered_js)
     openapi_doc = schema.learn_openapi_from_observations(
         handler.store,
         tid,
