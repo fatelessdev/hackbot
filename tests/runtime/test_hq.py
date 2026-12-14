@@ -1225,3 +1225,204 @@ def test_hq_refuses_mid_run_variant_switch_unless_resting_or_paused(store: HuntS
     target_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "target.luau").read_text(encoding="utf-8")
     assert "can_switch" in target_luau and "disabled = active or not can_switch" in target_luau
 
+
+def test_add_target_luau_spec_drop_contract_and_graphql_hq_add_web(
+    tmp_path: Path, tmp_cfg: HackbotConfig
+) -> None:
+    import json
+    import re
+    from hackbot import cli as hb
+    from hackbot.core.util import compute_scope_hash
+    from hackbot.surfaces.web.scope_import import SUPPORTED_IMPORT_FORMATS
+
+    # 1. Static Luau contract for hq-plugin/add_target.luau spec-drop UI
+    add_luau = (Path(__file__).resolve().parents[2] / "hq-plugin" / "add_target.luau").read_text(encoding="utf-8")
+    assert add_luau.startswith("--!strict\n")
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", add_luau), "hardcoded hex color found in add_target.luau"
+    assert "local IMPORT_FORMATS" in add_luau
+    for fmt in ("auto", "openapi", "postman", "har", "graphql", "burp", "urls"):
+        assert f'value = "{fmt}"' in add_luau
+        assert fmt in SUPPORTED_IMPORT_FORMATS
+    assert "local m_import_files = ui.use_state" in add_luau
+    assert 'local m_import_format = ui.use_state("auto")' in add_luau
+    assert "value = m_import_files" in add_luau
+    assert 'choice_row("Spec format", m_import_format, IMPORT_FORMATS)' in add_luau
+
+    submit_fn = add_luau[add_luau.index("local function submit_manual()") : add_luau.index("local function submit_local()")]
+    assert "split_lines(m_import_files:peek())" in submit_fn
+    assert "#urls == 0 and #import_files == 0" in submit_fn
+    assert '"--import-file"' in submit_fn
+    assert '"--import-format"' in submit_fn
+    assert "m_import_format:peek()" in submit_fn
+    # Errors render in m_err without clearing form inputs
+    assert 'm_err:set(why or "Couldn\'t add web target")' in submit_fn
+    assert "m_import_files:set(" not in submit_fn
+    assert "m_urls:set(" not in submit_fn
+
+    # 2. End-to-end hb hq add-web with GraphQL introspection JSON (explicit endpoint)
+    parser = hb.build_parser()
+    host_client = hb.HbClient(socket_path=tmp_cfg.gateway_socket_path, cap_token="", config=tmp_cfg)
+
+    gql_introspection = tmp_path / "schema.json"
+    gql_introspection.write_text(
+        json.dumps(
+            {
+                "endpoint": "https://api.gql-acme.test/graphql",
+                "data": {
+                    "__schema": {
+                        "queryType": {"name": "Query"},
+                        "types": [{"kind": "OBJECT", "name": "Query"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    added_json = hb.dispatch(
+        parser.parse_args(
+            [
+                "hq",
+                "add-web",
+                "--handle",
+                "gql-json",
+                "--import-file",
+                str(gql_introspection),
+                "--import-format",
+                "graphql",
+            ]
+        ),
+        host_client,
+        cfg=tmp_cfg,
+    )
+    assert added_json["ok"] is True
+    assert added_json["target"] == "tgt_gql-json"
+    assert added_json["in_scope_count"] == 1
+    assert added_json["imported"]["format"] == "graphql"
+    assert added_json["anti_ai_status"] == "unknown"
+    assert any("verify-policy" in w for w in added_json.get("warnings") or [])
+
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        prog = store.get_program("prg_gql-json")
+        assert prog is not None
+        scope_obj = json.loads(str(prog["scope_json"]))
+        assert scope_obj["include"] == ["https://api.gql-acme.test/graphql"]
+        assert str(prog["approved_scope_hash"]) == compute_scope_hash(scope_obj)
+    finally:
+        store.close()
+
+    # 3. GraphQL SDL without endpoint URL fails cleanly alone, succeeds with --url + warning
+    gql_sdl_no_url = tmp_path / "schema_no_url.graphql"
+    gql_sdl_no_url.write_text(
+        "schema { query: Query mutation: Mutation }\ntype Query { viewer: String }\ntype Mutation { ping: Boolean }\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(hb.HbError, match="requires at least one in-scope"):
+        hb.dispatch(
+            parser.parse_args(
+                [
+                    "hq",
+                    "add-web",
+                    "--handle",
+                    "gql-no-url",
+                    "--import-file",
+                    str(gql_sdl_no_url),
+                    "--import-format",
+                    "graphql",
+                ]
+            ),
+            host_client,
+            cfg=tmp_cfg,
+        )
+
+    added_sdl = hb.dispatch(
+        parser.parse_args(
+            [
+                "hq",
+                "add-web",
+                "--handle",
+                "gql-sdl-combo",
+                "--url",
+                "https://portal.gql-acme.test",
+                "--import-file",
+                str(gql_sdl_no_url),
+                "--import-format",
+                "auto",
+            ]
+        ),
+        host_client,
+        cfg=tmp_cfg,
+    )
+    assert added_sdl["ok"] is True
+    assert added_sdl["imported"]["format"] == "graphql"
+    assert any("omits a base/endpoint URL" in w for w in added_sdl.get("warnings") or [])
+
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        assert store.get_target("tgt_gql-no-url") is None
+        prog_sdl = store.get_program("prg_gql-sdl-combo")
+        assert prog_sdl is not None
+        scope_sdl = json.loads(str(prog_sdl["scope_json"]))
+        assert scope_sdl["include"] == ["https://portal.gql-acme.test"]
+        assert str(prog_sdl["approved_scope_hash"]) == compute_scope_hash(scope_sdl)
+    finally:
+        store.close()
+
+    # 4. GraphQL SDL with explicit endpoint + prohibited anti-AI policy is refused
+    gql_sdl_with_url = tmp_path / "schema_with_url.graphql"
+    gql_sdl_with_url.write_text(
+        "# endpoint: https://graph.gql-acme.test/v1/graphql\ntype Query { me: String }\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(hb.HbError, match="prohibits AI"):
+        hb.dispatch(
+            parser.parse_args(
+                [
+                    "hq",
+                    "add-web",
+                    "--handle",
+                    "gql-prohibited",
+                    "--import-file",
+                    str(gql_sdl_with_url),
+                    "--import-format",
+                    "graphql",
+                    "--policy-text",
+                    "Use of AI or automated LLM testing tools is strictly prohibited.",
+                ]
+            ),
+            host_client,
+            cfg=tmp_cfg,
+        )
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        assert store.get_target("tgt_gql-prohibited") is None
+    finally:
+        store.close()
+
+    # 5. Missing spec file fails cleanly without DB write
+    with pytest.raises(hb.HbError, match="not found"):
+        hb.dispatch(
+            parser.parse_args(
+                [
+                    "hq",
+                    "add-web",
+                    "--handle",
+                    "gql-missing",
+                    "--import-file",
+                    str(tmp_path / "does-not-exist.graphql"),
+                    "--import-format",
+                    "graphql",
+                ]
+            ),
+            host_client,
+            cfg=tmp_cfg,
+        )
+    store = HuntStore(tmp_cfg.db_path, config=tmp_cfg)
+    try:
+        assert store.get_target("tgt_gql-missing") is None
+    finally:
+        store.close()
+
+

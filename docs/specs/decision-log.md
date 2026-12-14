@@ -2045,6 +2045,23 @@
   - **PASS:** (1) `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, `tests/web/test_watchdog_state_machine.py`, and full sandbox-compatible pytest suites pass with `0` failures; (2) `grep` confirms zero remaining references to `evaluate_web_hunter_steer`, `should_escalate_unrecovered_fixation`, `FIXATION_STEER_TRIGGERS`, `watchdog-handoff`, `watchdog_escalated`, `_underexplored_2xx_endpoints`, or `relay_fixation_steer_threshold` in `src/` and `tests/`; (3) `scripts/build-hb-zipapp.sh` builds and self-verifies `hb`.
   - **FAIL:** Any remaining heuristic steer code/call-site/test, any regression in `is_target_gone_410` or `gone_410_paused` persistence/resume reset, or any red boundary/spec/unit test.
 
+## Turn 87 — HQ Manual Web API Spec Drop & GraphQL Scope Import
+
+- **Decision:** Wired repeatable API/scope spec file paths (`m_import_files`) and format selection (`m_import_format`, `IMPORT_FORMATS` = `auto`, `openapi`, `postman`, `har`, `graphql`, `burp`, `urls`) into `hq-plugin/add_target.luau` (`manual_tab()` and `submit_manual()`), allowing empty raw URLs when spec files are attached and forwarding `--import-file` / `--import-format` to `hb hq add-web`. Added GraphQL introspection JSON (`__schema` / `data.__schema`) and SDL (`schema`, `type Query|Mutation|Subscription`) parsing to `src/hackbot/surfaces/web/scope_import.py` (`SUPPORTED_IMPORT_FORMATS`) and wired `SUPPORTED_IMPORT_FORMATS` into `src/hackbot/cli.py` (`hq add-web` and `scope test`). Kept `WebDriver.register_target()` anti-AI policy verification, `prohibited` refusal, and `approved_scope_hash` calculation unchanged.
+- **External Check — PASS:**
+  - **PASS:** `TMPDIR=/tmp pytest -p no:cacheprovider -q tests/runtime/test_hq.py tests/web/test_scope_import_and_cli.py tests/test_architecture_boundaries.py tests/test_spec_parity.py` passes with `0` failures; `hq-plugin/add_target.luau` starts with `--!strict`, uses only `@ds/*` components and `$space.*` tokens, wires `--import-file`/`--import-format` with empty-URL support when spec files exist; GraphQL introspection JSON and SDL imports verify `approved_scope_hash`, emit omission warnings when base URLs are absent, fail cleanly without DB writes when no origins exist, and preserve anti-AI `prohibited` refusal; `hb` zipapp builds and exposes `graphql` in `hb hq add-web --help` and `hb scope test --help`.
+  - **FAIL:** Any regression in existing tests, any bypass of anti-AI refusal or `approved_scope_hash`, or any missing `graphql` choice in CLI or HQ Luau plugin.
+
+## Turn 87 — Store-Gated `env-report` Channel (`SCHEMA_VERSION = 10`, `hb env-report`, `env_report` RPC & `env_report_created` Event)
+
+- **Context:** Unattended code and web agents lacked a safe channel to alert operators when credentials break, tools are missing, proxies fail, or targets go down.
+- **Changes Applied (Zero Shims, Strict Layer Boundaries):**
+  1. **Schema v10 & Fail-Closed Store Gate (`core/store.py`):** Bumped `SCHEMA_VERSION` from `9` to `10` (preserving strict fail-fast `PRAGMA user_version` enforcement with zero migration shims), added `env_reports` table + status/target indexes to `SCHEMA_SQL`, and implemented `create_env_report`, `get_env_report`, `list_env_reports`, and `resolve_env_report`. Every `create_env_report` call scrubs `summary` and optional `evidence_flow_id` via `redact_text` and enforces fail-closed `scan_secret_leaks` before writing to SQLite or emitting `env_report_created` to `events.jsonl` (never echoing raw secret values on rejection).
+  2. **Gateway & CLI (`gateway/ops.py`, `cli.py`, `runtime/hq.py`):** Added `env_report` to `V7Ops.V7_SYNC_OPS` and every role in `ROLE_PROJECTIONS` (kept out of `LIVE_NETWORK_OPS` so offline roles can report failures), deriving `target_id`/`run_id`/`role` strictly from the authenticated run; added `env-report` to `AGENT_COMMANDS` and `build_parser` (visible to both code and web agents, with host-only `--target` fallback to `HuntStore` when no capability token is present); registered `"env_report_created"` in `hq._EVENTS`.
+- **External Check — PASS:**
+  - **PASS:** `tests/core/test_env_reports.py`, `tests/gateway/test_env_report_gateway_cli.py`, `tests/test_architecture_boundaries.py`, `tests/test_spec_parity.py`, and the 4 updated `SCHEMA_VERSION == 10` tests pass cleanly; `scripts/build-hb-zipapp.sh` builds `hb` with `hb env-report --help` working cleanly.
+  - **FAIL:** Any unredacted secret/PII reaching `env_reports` or `events.jsonl`, any raw secret echoed in error payloads, any architecture boundary violation, or any schema-version regression.
+
 ---
 ## External Check (Pass / Fail Criterion)
 
