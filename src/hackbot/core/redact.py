@@ -25,30 +25,32 @@ _PEM_TRUNCATED_RE = re.compile(
 )
 _PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 
-# 2. Digest Authorization / Proxy-Authorization (spans full challenge/response header line)
+# 2. Digest & AWS4-HMAC-SHA256 Authorization / Proxy-Authorization (spans full header line up to CR/LF or escaped \r/\n)
 _AUTH_DIGEST_RE = re.compile(
-    r"(?i)((?:proxy-)?authorization\s*[:=]\s*digest\s+)"
-    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)[^\r\n]+"
+    r"(?i)((?:proxy-)?authorization[ \t]*[:=][ \t]*(?:digest|aws4-hmac-sha256)[ \t]+)"
+    r"(?!\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)"
+    r"(?:[^\r\n\\]|\\(?![rn]))+"
 )
-# 3. Bearer / Basic / Token Authorization & raw Authorization values
+# 3. Bearer / Basic / Token / ApiKey Authorization & raw Authorization values
 _AUTH_SCHEME_RE = re.compile(
-    r"(?i)((?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)\s+)"
+    r"(?i)((?:proxy-)?authorization[ \t]*[:=][ \t]*(?:bearer|basic|token|apikey)[ \t]+)"
     r"(?!\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)[A-Za-z0-9\-._~+/\u2026]+=*"
 )
 _AUTH_RAW_RE = re.compile(
-    r"(?i)((?:proxy-)?authorization\s*[:=]\s*)"
-    r"(?!(?:bearer|basic|token|digest)\b|\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)"
+    r"(?i)((?:proxy-)?authorization[ \t]*[:=][ \t]*)"
+    r"(?!(?:bearer|basic|token|apikey|digest|aws4-hmac-sha256)\b|\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>)"
     r"[A-Za-z0-9\-._~+/\u2026]{12,}=*"
 )
-# 4. Custom auth / CSRF / API-key headers
+# 4. Custom auth / CSRF / API-key headers (including arbitrary x-*-key / x-*-token / x-*-secret)
 _CUSTOM_AUTH_HEADER_RE = re.compile(
-    r"(?im)(?:^|(?<=[\s`\"']))("
-    r"(?:x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|"
-    r"x-access-token|x-session-id|x-secret-key|api-key)"
-    r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>))\S[^\r\n`\"']*"
+    r"(?im)(?:^|(?<=[\s`\"'])|(?<=\\n)|(?<=\\r))("
+    r"(?:(?!x-(?:cache|sort|primary|foreign)-key\b)x-(?:[a-z0-9-]+-)?(?:key|token|secret)|"
+    r"x-session-id|api-key)"
+    r"[ \t]*:[ \t]*)(?![ \t]*(?:\[REDACTED(?:_[A-Z0-9_]+)?(?::[0-9a-f]{6,16})?\]|<[^>\r\n]+>))"
+    r"(?:[^\s\r\n`\"'\\]|\\(?![rn\"]))(?:[^\r\n`\"'\\]|\\(?![rn\"]))*"
 )
-# 5. Cookie / Set-Cookie headers (stop at backtick/double-quote boundaries so markdown prose survives)
-_COOKIE_HEADER_RE = re.compile(r'(?i)((?:set-)?cookie\s*[:=]\s*)([^\r\n`"]+)')
+# 5. Cookie / Set-Cookie headers (stop at backtick/double-quote or escaped \r/\n boundaries so markdown prose and headers survive)
+_COOKIE_HEADER_RE = re.compile(r'(?i)((?:set-)?cookie[ \t]*[:=][ \t]*)((?:[^\r\n`"\\]|\\(?![rn"]))+)')
 # 6. Signed and unsigned (alg:none) JWTs
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.(?:[A-Za-z0-9_-]{4,}\b|(?![A-Za-z0-9_-]))"
@@ -87,7 +89,10 @@ _CSRF_INPUT_2_RE = re.compile(
 )
 # 9. URL query secrets & embedded JSON secrets
 _URL_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&\s\"'<>#]+)")
-_JSON_KV_RE = re.compile(r'(?i)"([A-Za-z0-9_.-]+)"(\s*:\s*)"([^"\r\n]{4,})"')
+_JSON_KV_RE = re.compile(r'(?i)(?<!\\)"([A-Za-z0-9_.-]+)"(\s*:\s*)"((?:\\.|[^"\\\r\n]){4,})"')
+_ESCAPED_JSON_KV_RE = re.compile(
+    r'(?i)\\"([A-Za-z0-9_.-]+)\\"(\s*:\s*)\\"((?:\\\\\\"|\\\\(?!\\")|[^"\\\r\n]|\\(?![\\"])){4,})\\"'
+)
 # 10. Luhn-validated payment cards (PAN)
 _CARD_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9_-])"
@@ -241,6 +246,7 @@ _BENIGN_CODE_PREFIXES = frozenset(
         "city",
     }
 )
+_BENIGN_X_KEY_PREFIXES = frozenset({"cache", "sort", "primary", "foreign"})
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _KEY_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
@@ -268,6 +274,9 @@ def is_sensitive_key(key: str) -> bool:
         return True
     if "key" in tok_set and (tok_set & {"api", "private", "access", "signing", "encryption", "master"}):
         return True
+    if tokens[0] == "x" and tokens[-1] == "key" and len(tokens) >= 2:
+        if not (len(tokens) >= 3 and tokens[-2] in _BENIGN_X_KEY_PREFIXES):
+            return True
     if tokens[-1] == "code" and len(tokens) >= 2 and (set(tokens[:-1]) & _SENSITIVE_CODE_PREFIXES):
         return True
     return False
@@ -393,7 +402,8 @@ def _redact_url_query_in_text(match: re.Match[str]) -> str:
 def _redact_json_kv_in_text(match: re.Match[str]) -> str:
     key, colon, val = match.group(1), match.group(2), match.group(3)
     if is_sensitive_key(key) and not _is_placeholder(val):
-        return f'"{key}"{colon}"[REDACTED]"'
+        q = '\\"' if match.re is _ESCAPED_JSON_KV_RE else '"'
+        return f"{q}{key}{q}{colon}{q}[REDACTED]{q}"
     return match.group(0)
 
 
@@ -462,6 +472,7 @@ def redact_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
     out = _EMAIL_RE.sub(_redact_email_in_text, out)
     out = _URL_QUERY_PARAM_RE.sub(_redact_url_query_in_text, out)
     out = _JSON_KV_RE.sub(_redact_json_kv_in_text, out)
+    out = _ESCAPED_JSON_KV_RE.sub(_redact_json_kv_in_text, out)
     out = _redact_home_paths(out)
     for sec in extra_secrets or []:
         if is_extractable_session_secret(sec):
@@ -766,10 +777,11 @@ def scan_secret_leaks(text: str, *, extra_secrets: list[str] | None = None) -> d
             if is_sensitive_key(key) and not _is_placeholder(val):
                 _add("url_secret", f"{sep}{key}=[REDACTED_PREVIEW]"[:80])
 
-        for m in _JSON_KV_RE.finditer(line):
-            key, val = m.group(1), m.group(3)
-            if is_sensitive_key(key) and not _is_placeholder(val):
-                _add("json_secret", f'"{key}": "[REDACTED_PREVIEW]"'[:80])
+        for pat in (_JSON_KV_RE, _ESCAPED_JSON_KV_RE):
+            for m in pat.finditer(line):
+                key, val = m.group(1), m.group(3)
+                if is_sensitive_key(key) and not _is_placeholder(val):
+                    _add("json_secret", f'"{key}": "[REDACTED_PREVIEW]"'[:80])
 
         for sec in clean_secrets:
             if sec in line:
